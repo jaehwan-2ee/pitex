@@ -945,7 +945,7 @@
 "command.export_submission_bundle" = "导出投稿包…";
 "submission.exported" = "已将 %@ 个文件导出到 %@。";
 "submission.exported_flattened" = "已将 %@ 个文件导出到 %@（已用 latexpand 展开）。";
-"submission.missing_figures" = "缺少图片：%@";
+"submission.missing_figures" = "缺少文件：%@";
 "submission.failed" = "导出失败：%@";
 "submission.stale_bibliography" = "%@ 早于参考文献文件，且无法自动更新。请选择“清理生成的文件”，构建项目，然后重新导出。";
 "submission.unreadable_input" = "无法读取 %@。请确认该文件仍然存在，然后重新导出。";

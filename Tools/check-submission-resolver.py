@@ -56,12 +56,20 @@ enum WorkspaceModel {
             }
             return root
         }
-        func inputs(_ root: URL, _ main: String = "main.tex") -> (files: [String], missing: [String]) {
+        func inputs(_ root: URL, _ main: String = "main.tex", recorders: [URL] = []) -> (files: [String], missing: [String]) {
             var resolver = TeXProjectResolver()
-            let found = resolver.submissionInputs(for: root.appendingPathComponent(main))
+            let found = resolver.submissionInputs(for: root.appendingPathComponent(main), recorders: recorders)
             let prefix = root.path + "/"
             return (found.files.map { $0.path.hasPrefix(prefix) ? String($0.path.dropFirst(prefix.count)) : $0.path }.sorted(),
-                    found.missingFigures)
+                    found.missingFigures.sorted())
+        }
+        // What a latexmk run records: the working directory, then each file read.
+        func record(_ root: URL, _ read: [String], as name: String = "main.fls") throws -> URL {
+            let url = root.appendingPathComponent(name)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try (["PWD \(root.path)"] + read.map { "INPUT \($0)" } + ["OUTPUT main.pdf", ""]).joined(separator: "\n")
+                .write(to: url, atomically: true, encoding: .utf8)
+            return url
         }
         let head = "\\documentclass{article}\n\\usepackage{graphicx}\n"
 
@@ -169,14 +177,40 @@ enum WorkspaceModel {
         ])
         require(inputs(conditional).files == ["chap.tex", "data.csv", "inner.tex", "main.tex"], "MAC-13 conditional inputs: \(inputs(conditional))")
 
-        // MAC-14: a required source the project lacks is listed where TeX
-        // looks first, so the export fails naming it; from a chapter too.
-        let absent = try project("absent", [
+        // MAC-14: a required source the last build read and the project now
+        // lacks is listed where TeX read it, so the export fails naming it;
+        // from a chapter too.
+        let absentFiles = [
             "main.tex": head + "\\begin{document}\n\\input{chap}\n\\input{missing}\n\\subimport{parts/}{gone}\n\\end{document}\n",
             "chap.tex": "\\include{lost}\n\\input{\\jobname-macros}\n", "parts/.keep": "",
-        ])
-        require(inputs(absent).files == ["chap.tex", "lost.tex", "main.tex", "missing.tex", "parts/gone.tex"],
+        ]
+        let absent = try project("absent", absentFiles)
+        _ = try record(absent, ["./main.tex", "./chap.tex", "lost.tex", "./missing.tex", "\(absent.path)/parts/gone.tex",
+                                "/usr/share/texmf/tex/latex/base/article.cls"])
+        require(inputs(absent) == (["chap.tex", "lost.tex", "main.tex", "missing.tex", "parts/gone.tex"], []),
                 "MAC-14 absent required sources: \(inputs(absent))")
+        // The live preview's recorder counts as well.
+        let live = try project("absent-live", absentFiles)
+        let liveRecorder = try record(live, ["./chap.tex", "./lost.tex", "./missing.tex", "./parts/gone.tex"], as: ".pitex-live/main/main.fls")
+        require(inputs(live, recorders: [liveRecorder]).files == ["chap.tex", "lost.tex", "main.tex", "missing.tex", "parts/gone.tex"],
+                "MAC-14 absent sources a live build read: \(inputs(live, recorders: [liveRecorder]))")
+        // R5M-01: with no build to tell, a name only the text holds is reported, not required.
+        let unbuilt = try project("absent-unbuilt", absentFiles)
+        require(inputs(unbuilt) == (["chap.tex", "main.tex"], ["lost.tex", "missing.tex", "parts/gone.tex"]),
+                "R5M-01 unbuilt absent sources are reported: \(inputs(unbuilt))")
+        // R5M-01: an input in a branch TeX skips, or printed as code, never fails an export that compiles.
+        for (name, body, reported) in [
+            ("iffalse", "\\iffalse \\input{oldnotes} \\fi\n", ["oldnotes.tex"]),
+            ("ifdraft", "\\newif\\ifdraft\\draftfalse\n\\ifdraft\\input{notes}\\fi\n", ["notes.tex"]),
+            ("lstinline", "\\lstinline|\\input{yourfile}|\n", nil),
+            ("bbl", "\\input{main.bbl}\n", []),
+        ] as [(String, String, [String]?)] {
+            let paper = try project("skipped-" + name, ["main.tex": head + "\\begin{document}\n" + body + "\\end{document}\n"])
+            _ = try record(paper, ["./main.tex", "/usr/share/texmf/tex/latex/base/article.cls"])
+            let found = inputs(paper)
+            require(found.files == ["main.tex"] && (reported == nil || found.missing == reported!),
+                    "R5M-01 \(name): a skipped input stays out of the bundle: \(found)")
+        }
 
         // MAC-15: a list set inside a group ends with it; both plot files ship.
         let grouped = try project("grouped", [
@@ -238,7 +272,7 @@ enum WorkspaceModel {
 
         if failed { exit(1) }
         print("PASS submission resolver: lookup order, graphicspath per figure and group, linked names, draft parse cache, "
-              + "conditional and absent inputs, non-UTF-8 sources, stamped disk cache")
+              + "conditional and absent inputs gated on the build recorder, non-UTF-8 sources, stamped disk cache")
     }
 }
 '''

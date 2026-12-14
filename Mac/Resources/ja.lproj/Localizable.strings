@@ -946,7 +946,7 @@
 "command.export_submission_bundle" = "提出用バンドルを書き出す…";
 "submission.exported" = "%@ 個のファイルを %@ に書き出しました。";
 "submission.exported_flattened" = "%@ 個のファイルを %@ に書き出しました（latexpand で展開済み）。";
-"submission.missing_figures" = "見つからない図: %@";
+"submission.missing_figures" = "見つからないファイル: %@";
 "submission.failed" = "書き出しに失敗しました: %@";
 "submission.stale_bibliography" = "%@ が文献データより古く、更新できませんでした。「生成ファイルを削除」を実行してプロジェクトをビルドし、もう一度書き出してください。";
 "submission.unreadable_input" = "%@ を読み込めませんでした。ファイルがまだあることを確認してから、もう一度書き出してください。";

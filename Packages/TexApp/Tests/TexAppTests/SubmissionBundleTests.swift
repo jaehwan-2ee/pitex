@@ -703,4 +703,14 @@ final class SubmissionBundleTests: XCTestCase {
             XCTAssertEqual(try String(contentsOf: zip, encoding: .utf8), "previous archive", path)
         }
     }
+
+    /// R5M-01: what a build's recorder says TeX read, the gate for failing an export.
+    func testRecordedInputsResolveAgainstTheirWorkingDirectory() {
+        let fls = "PWD /p/paper\r\nINPUT ./chap.tex\r\nINPUT parts/../lost.tex\nOUTPUT main.pdf\n"
+            + "INPUT /usr/share/texmf/tex/latex/base/article.cls\nPWD /other\nINPUT  spaced name.tex\nINPUTX odd.tex\n"
+        XCTAssertEqual(SubmissionBundle.recordedInputs(fls), [
+            "/p/paper/chap.tex", "/p/paper/lost.tex", "/usr/share/texmf/tex/latex/base/article.cls", "/other/ spaced name.tex",
+        ])
+        XCTAssertEqual(SubmissionBundle.recordedInputs(""), [])
+    }
 }

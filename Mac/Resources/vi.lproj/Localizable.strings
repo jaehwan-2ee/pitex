@@ -945,7 +945,7 @@
 "command.export_submission_bundle" = "Xuất gói nộp bài…";
 "submission.exported" = "Đã xuất %@ tệp tới %@.";
 "submission.exported_flattened" = "Đã xuất %@ tệp tới %@ (đã gộp bằng latexpand).";
-"submission.missing_figures" = "Hình bị thiếu: %@";
+"submission.missing_figures" = "Tệp bị thiếu: %@";
 "submission.failed" = "Xuất thất bại: %@";
 "submission.stale_bibliography" = "%@ cũ hơn tệp tài liệu tham khảo và không thể cập nhật. Hãy chọn “Xóa tệp đã tạo”, biên dịch dự án rồi xuất lại.";
 "submission.unreadable_input" = "Không thể đọc %@. Hãy kiểm tra tệp vẫn còn, rồi xuất lại.";

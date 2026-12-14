@@ -945,7 +945,7 @@
 "command.export_submission_bundle" = "Exportar paquete de envío…";
 "submission.exported" = "Se exportaron %@ archivos a %@.";
 "submission.exported_flattened" = "Se exportaron %@ archivos a %@ (aplanado con latexpand).";
-"submission.missing_figures" = "Figuras faltantes: %@";
+"submission.missing_figures" = "Archivos faltantes: %@";
 "submission.failed" = "Error al exportar: %@";
 "submission.stale_bibliography" = "%@ es anterior a la bibliografía y no se pudo actualizar. Elige «Limpiar archivos generados», compila el proyecto y vuelve a exportar.";
 "submission.unreadable_input" = "No se pudo leer %@. Comprueba que todavía existe y vuelve a exportar.";

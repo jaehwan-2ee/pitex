@@ -32,6 +32,22 @@ public enum SubmissionBundle {
         public var errorDescription: String? { "\(path) could not be read." }
     }
 
+    /// The files a TeX run read, as absolute standardized paths, from its
+    /// recorder file (`.fls`, which latexmk writes by default): each
+    /// `INPUT` line, relative ones resolved against the `PWD` line before it.
+    public static func recordedInputs(_ fls: String) -> Set<String> {
+        var directory = URL(fileURLWithPath: "/", isDirectory: true)
+        var inputs = Set<String>()
+        for line in fls.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("PWD ") {
+                directory = URL(fileURLWithPath: String(line.dropFirst(4)), isDirectory: true)
+            } else if line.hasPrefix("INPUT ") {
+                inputs.insert(URL(fileURLWithPath: String(line.dropFirst(6)), relativeTo: directory).standardizedFileURL.path)
+            }
+        }
+        return inputs
+    }
+
     /// The `\graphicspath` list in force where a figure is included, as far
     /// as its own file tells (graphicx keeps one list, set by any file).
     public enum GraphicsPathInForce: Equatable, Sendable {

@@ -946,7 +946,7 @@
 "command.export_submission_bundle" = "제출용 번들 내보내기…";
 "submission.exported" = "%@개 파일을 %@에 내보냈습니다.";
 "submission.exported_flattened" = "%@개 파일을 %@에 내보냈습니다(latexpand로 통합).";
-"submission.missing_figures" = "누락된 그림: %@";
+"submission.missing_figures" = "누락된 파일: %@";
 "submission.failed" = "내보내기 실패: %@";
 "submission.stale_bibliography" = "%@ 파일이 참고문헌보다 오래되었고 자동으로 갱신하지 못했습니다. ‘생성된 파일 정리’를 실행하고 프로젝트를 빌드한 다음 다시 내보내세요.";
 "submission.unreadable_input" = "%@ 파일을 읽을 수 없습니다. 파일이 아직 있는지 확인한 다음 다시 내보내세요.";

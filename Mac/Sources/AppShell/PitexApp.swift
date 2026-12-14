@@ -5349,10 +5349,14 @@ final class WorkspaceModel: ObservableObject {
             } else {
                 pathEnv = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
             }
+            // The live preview's recorder, beside the final build's that the resolver reads.
+            let liveRecorder = (try? Self.relativePath(for: main, root: root)).map {
+                root.appendingPathComponent(Self.livePDFPath(forSourcePath: $0.rawValue)).deletingPathExtension().appendingPathExtension("fls")
+            }
             do {
                 let report = try await Task.detached(priority: .userInitiated) {
                     var resolver = TeXProjectResolver()
-                    let (files, missing) = resolver.submissionInputs(for: main)
+                    let (files, missing) = resolver.submissionInputs(for: main, recorders: liveRecorder.map { [$0] } ?? [])
                     return try SubmissionBundle.export(
                         root: root,
                         main: main,
