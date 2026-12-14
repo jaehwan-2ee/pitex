@@ -9448,7 +9448,7 @@ mod line_comment {
     fn lone_carriage_returns_end_toggled_lines() {
         assert_eq!(toggled("alpha\rbeta", (2, 0)), (0..6, "%alpha\r".into()));
         assert_eq!(toggled("alpha\rbeta", (6, 0)), (6..10, "%beta".into()));
-        assert_eq!(toggled("a\rb\r\nc", (0, 7)), (0..7, "%a\r%b\r\n%c".into()));
+        assert_eq!(toggled("a\rb\r\nc", (0, 6)), (0..6, "%a\r%b\r\n%c".into()));
         assert_eq!(toggled("%a\r%b\n", (0, 6)), (0..6, "a\rb\n".into()));
         // A caret between the CR and LF of a CRLF is on the line they end.
         assert_eq!(toggled("ab\r\ncd", (3, 0)), (0..4, "%ab\r\n".into()));
