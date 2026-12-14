@@ -435,6 +435,47 @@ fn guard_refusal(
     runner.run(root, &guard.status_args()).map_or_else(Some, |raw| guard.refusal(&raw))
 }
 
+/// The row's content as its confirmation prompt opened (`git_row_snapshot`).
+pub struct GitRowSnapshot {
+    root: String,
+    read: std::thread::JoinHandle<Result<String, String>>,
+}
+
+impl GitRowSnapshot {
+    /// Runs on the Git worker after `guard_refusal`: the confirmed read
+    /// must finish and match a fresh one in the same repository.
+    fn refusal(self, runner: &GitRunner, root: &str, guard: &git_core::RowGuard) -> Option<String> {
+        let changed = || Some(guard.changed_message());
+        if self.root != root {
+            return changed();
+        }
+        let confirmed = match self.read.join() {
+            Ok(Ok(confirmed)) => confirmed,
+            Ok(Err(error)) => return Some(error),
+            Err(_) => return changed(),
+        };
+        match row_snapshot(runner, root, guard) {
+            Ok(now) if now == confirmed => None,
+            Ok(_) => changed(),
+            Err(error) => Some(error),
+        }
+    }
+}
+
+/// Every index entry, listed file and file content under the row's
+/// names, as one comparable text.
+fn row_snapshot(runner: &GitRunner, root: &str, guard: &git_core::RowGuard) -> Result<String, String> {
+    let status = runner.run(root, &guard.snapshot_status_args())?;
+    let mut snapshot = runner.run(root, &guard.snapshot_index_args())?;
+    snapshot.push_str("\0\0");
+    snapshot.push_str(&status);
+    for files in git_core::snapshot_files(&status).chunks(200) {
+        snapshot.push_str("\0\0");
+        snapshot.push_str(&runner.run(root, &git_core::hash_object_args(files))?);
+    }
+    Ok(snapshot)
+}
+
 fn report_pull(tx: &Sender<WorkspaceMessage>, runner: &GitRunner) {
     let GitRunner::Remote(sync) = runner else { return };
     let _ = tx.send(WorkspaceMessage::RemotePullFinished {
@@ -610,7 +651,7 @@ impl WorkspaceModel {
     /// wins. Remote ops pull afterward, so device-side writes
     /// (checkout, switch, pull) reach the mirror and open editors.
     fn git_operation(&mut self, steps: Vec<Vec<String>>, clear_commit: bool) {
-        self.git_operation_with_rollback(steps, None, None, clear_commit);
+        self.git_operation_with_rollback(steps, None, None, None, clear_commit);
     }
 
     fn git_operation_with_rollback(
@@ -618,6 +659,7 @@ impl WorkspaceModel {
         steps: Vec<Vec<String>>,
         rollback: Option<Vec<String>>,
         guard: Option<git_core::RowGuard>,
+        confirmed: Option<GitRowSnapshot>,
         clear_commit: bool,
     ) {
         if self.git_busy { return; }
@@ -634,7 +676,9 @@ impl WorkspaceModel {
         let needs_pull = steps.iter().any(|args| git_rewrites_worktree(args));
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
-            if let Some(error) = guard_refusal(&runner, &root, guard.as_ref()) {
+            let refusal = guard_refusal(&runner, &root, guard.as_ref())
+                .or_else(|| confirmed.and_then(|confirmed| confirmed.refusal(&runner, &root, guard.as_ref()?)));
+            if let Some(error) = refusal {
                 let _ = tx.send(WorkspaceMessage::GitOpFinished { context, error: Some(error), clear_commit });
                 return;
             }
@@ -699,7 +743,7 @@ impl WorkspaceModel {
     pub fn git_stage(&mut self, change: &GitChange) {
         let stage = vec![git_core::stage_args(&change.path).to_vec()];
         let guard = self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown));
-        self.git_operation_with_rollback(stage, None, guard, false);
+        self.git_operation_with_rollback(stage, None, guard, None, false);
     }
 
     pub fn git_unstage(&mut self, change: &GitChange) {
@@ -733,7 +777,7 @@ impl WorkspaceModel {
         }) else {
             return;
         };
-        self.git_operation_with_rollback(steps, rollback, None, true);
+        self.git_operation_with_rollback(steps, rollback, None, None, true);
     }
 
     pub fn git_pull(&mut self) {
@@ -807,7 +851,7 @@ impl WorkspaceModel {
         };
         let stage = git_core::stage_args(&change.path).map(String::from).to_vec();
         let guard = self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown));
-        self.git_operation_with_rollback(vec![checkout, stage], None, guard, false);
+        self.git_operation_with_rollback(vec![checkout, stage], None, guard, None, false);
     }
 
     pub fn blame_line(&mut self, line_1based: usize) {
@@ -947,10 +991,28 @@ impl WorkspaceModel {
     }
 
     pub fn git_discard(&mut self, change: &GitChange) {
+        self.git_discard_confirmed(change, None);
+    }
+
+    /// Starts reading what `change` holds now, as its Discard prompt opens.
+    /// `git_discard_confirmed` then refuses unless the files and index
+    /// entries under the row are still exactly that.
+    pub fn git_row_snapshot(&self, change: &GitChange) -> Option<GitRowSnapshot> {
+        let shown = self.git_status.as_deref()?;
+        let guard = git_core::row_guard(change, shown);
+        let root = shown.root.clone();
+        let runner = GitRunner::for_workspace(self.remote.as_ref());
+        let thread_root = root.clone();
+        let read = std::thread::spawn(move || row_snapshot(&runner, &thread_root, &guard));
+        Some(GitRowSnapshot { root, read })
+    }
+
+    pub fn git_discard_confirmed(&mut self, change: &GitChange, confirmed: Option<GitRowSnapshot>) {
         self.git_operation_with_rollback(
             git_core::discard_steps(change),
             git_core::discard_rollback_args(change),
             self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown)),
+            confirmed,
             false,
         );
     }
@@ -1285,8 +1347,8 @@ impl AppState {
     }
 
     /// See `git_core::discard_steps`.
-    pub fn git_discard(&mut self, change: &GitChange) {
-        self.model.git_discard(change);
+    pub fn git_discard(&mut self, change: &GitChange, confirmed: Option<GitRowSnapshot>) {
+        self.model.git_discard_confirmed(change, confirmed);
         self.refresh_git_panel();
     }
 
@@ -1786,6 +1848,77 @@ mod tests {
         action: fn(&mut WorkspaceModel, &GitChange),
     ) -> Option<String> {
         act_on_row(project, listed_row(project, path, staged), action)
+    }
+
+    /// LX-05: Discard binds to what the row held when its prompt opened.
+    /// A later save that keeps the status letter, a new file in a listed
+    /// untracked folder, or a re-staged file needs a fresh confirmation.
+    #[test]
+    fn discard_refuses_content_that_changed_after_the_prompt_opened() {
+        let project = TestProject::new();
+        project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::write(project.0.join("a.tex"), "base\n").unwrap();
+        std::fs::write(project.0.join("b.tex"), "base\n").unwrap();
+        project.commit("base");
+        std::fs::write(project.0.join("a.tex"), "shown\n").unwrap();
+        std::fs::write(project.0.join("b.tex"), "shown\n").unwrap();
+        std::fs::write(project.0.join("fresh.tex"), "shown\n").unwrap();
+        std::fs::create_dir_all(project.0.join("sub")).unwrap();
+        std::fs::write(project.0.join("sub/one.tex"), "shown\n").unwrap();
+        let read = |path: &str| std::fs::read_to_string(project.0.join(path)).ok();
+        // Prompt opens (snapshot), the file changes, then Discard is accepted.
+        let confirm_then = |path: &str, staged: bool, change: &dyn Fn()| {
+            let (status, row) = listed_row(&project, path, staged);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut model = WorkspaceModel::new();
+            model.set_event_sink(tx);
+            model.project_url = Some(project.0.clone());
+            model.git_status = Some(status);
+            let snapshot = model.git_row_snapshot(&row).unwrap();
+            while !snapshot.read.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            change();
+            model.git_discard_confirmed(&row, Some(snapshot));
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                WorkspaceMessage::GitOpFinished { error, .. } => error,
+                other => panic!("expected GitOpFinished, got {other:?}"),
+            }
+        };
+        let changed = |error: Option<String>| assert!(error.as_ref().is_some_and(|e| e.contains("changed after")), "{error:?}");
+
+        // M to M.
+        changed(confirm_then("a.tex", false, &|| std::fs::write(project.0.join("a.tex"), "new work\n").unwrap()));
+        assert_eq!(read("a.tex").as_deref(), Some("new work\n"));
+        // Untracked to untracked.
+        changed(confirm_then("fresh.tex", false, &|| std::fs::write(project.0.join("fresh.tex"), "new work\n").unwrap()));
+        assert_eq!(read("fresh.tex").as_deref(), Some("new work\n"));
+        // A new child of a listed untracked folder.
+        changed(confirm_then("sub/", false, &|| std::fs::write(project.0.join("sub/late.tex"), "late\n").unwrap()));
+        assert_eq!(read("sub/late.tex").as_deref(), Some("late\n"));
+        assert_eq!(read("sub/one.tex").as_deref(), Some("shown\n"));
+        // An edited child of a listed untracked folder.
+        std::fs::remove_file(project.0.join("sub/late.tex")).unwrap();
+        changed(confirm_then("sub/", false, &|| std::fs::write(project.0.join("sub/one.tex"), "edited\n").unwrap()));
+        assert_eq!(read("sub/one.tex").as_deref(), Some("edited\n"));
+        // A staged row whose index entry is staged again with other bytes.
+        run_git(&project.0, ["add", "b.tex"]).unwrap();
+        changed(confirm_then("b.tex", true, &|| {
+            std::fs::write(project.0.join("b.tex"), "restaged\n").unwrap();
+            run_git(&project.0, ["add", "b.tex"]).unwrap();
+        }));
+        assert_eq!(read("b.tex").as_deref(), Some("restaged\n"));
+
+        // Unchanged rows are still discarded.
+        assert_eq!(confirm_then("a.tex", false, &|| ()), None);
+        assert_eq!(read("a.tex").as_deref(), Some("base\n"));
+        assert_eq!(confirm_then("sub/", false, &|| ()), None);
+        assert!(!project.0.join("sub").exists());
+        assert_eq!(confirm_then("b.tex", true, &|| ()), None);
+        assert_eq!(read("b.tex").as_deref(), Some("base\n"));
+        assert_eq!(confirm_then("fresh.tex", false, &|| ()), None);
+        assert!(read("fresh.tex").is_none());
     }
 
     #[test]

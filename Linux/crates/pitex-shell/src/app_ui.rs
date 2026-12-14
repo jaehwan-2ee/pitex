@@ -570,6 +570,9 @@ pub struct AppState {
     pub tx: Option<Sender<WorkspaceMessage>>,
     /// Change awaiting the discard confirmation dialog (`discardTarget`).
     pub git_pending_discard: Option<GitChange>,
+    /// What the pending row held when its prompt opened; Discard refuses
+    /// if the files or index entries changed since.
+    pub git_pending_discard_snapshot: Option<crate::git::GitRowSnapshot>,
     /// Stash awaiting the drop confirmation dialog (`dropStashTarget`).
     pub git_pending_stash_drop: Option<git_core::GitStashEntry>,
     /// Guards the branch dropdown's `selected` notify while a refresh
@@ -764,6 +767,7 @@ impl AppState {
             autosave_flag: Rc::new(Cell::new(false)),
             tx: Some(tx),
             git_pending_discard: None,
+            git_pending_discard_snapshot: None,
             git_pending_stash_drop: None,
             git_branch_updating: Cell::new(false),
             pending_remote_save: None,
@@ -7192,6 +7196,7 @@ impl AppState {
         let Some(change) = self.git_pending_discard.clone() else {
             return;
         };
+        self.git_pending_discard_snapshot = self.model.git_row_snapshot(&change);
         let lang = self.language;
         let window = UI.with(|ui| ui.window.borrow().clone());
         let key = if change.kind == git_core::GitChangeKind::Untracked {
@@ -7214,7 +7219,8 @@ impl AppState {
             if response == gtk4::ResponseType::Accept {
                 with_app_state_mut(|st| {
                     if let Some(change) = st.git_pending_discard.take() {
-                        st.git_discard(&change);
+                        let confirmed = st.git_pending_discard_snapshot.take();
+                        st.git_discard(&change, confirmed);
                     }
                 });
             }

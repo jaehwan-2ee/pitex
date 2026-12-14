@@ -355,9 +355,28 @@ impl RowGuard {
         } else {
             now.unstaged
         };
-        (worktree_changed || !rows.contains(&self.row)).then(|| {
-            format!("Cannot change '{}': it changed after the list was shown. Check the list again; nothing was changed.", self.row.path)
-        })
+        (worktree_changed || !rows.contains(&self.row)).then(|| self.changed_message())
+    }
+
+    pub fn changed_message(&self) -> String {
+        format!("Cannot change '{}': it changed after the list was shown. Check the list again; nothing was changed.", self.row.path)
+    }
+
+    /// What a confirmation binds to, with `snapshot_index_args` and the
+    /// `hash_object_args` of `snapshot_files`: every entry under the
+    /// row's names, each untracked file on its own line. Ignored files are
+    /// left out, as Discard leaves them alone.
+    pub fn snapshot_status_args(&self) -> Vec<String> {
+        let mut args: Vec<String> =
+            ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--"].map(String::from).to_vec();
+        args.extend(self.names().map(|name| literal_pathspec(name)));
+        args
+    }
+
+    pub fn snapshot_index_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = ["ls-files", "--stage", "-z", "--"].map(String::from).to_vec();
+        args.extend(self.names().map(|name| literal_pathspec(name)));
+        args
     }
 
     fn entry_inside(&self, raw: &str) -> Option<String> {
@@ -377,6 +396,29 @@ impl RowGuard {
         }
         None
     }
+}
+/// The worktree files `RowGuard::snapshot_status_args` output lists; a
+/// deleted file has no content to read, and a nested repository's `dir/`
+/// line is not a file.
+pub fn snapshot_files(raw: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut fields = raw.split('\0');
+    while let Some(field) = fields.next() {
+        let (Some(&[x, y, b' ']), Some(path)) = (field.as_bytes().get(..3), field.get(3..)) else { continue };
+        if matches!(x, b'R' | b'C') {
+            fields.next();
+        }
+        let absent = (y == b'D' && x != b'U') || (x == b'D' && y == b' ');
+        if !absent && !path.is_empty() && !path.ends_with('/') {
+            files.push(path.to_owned());
+        }
+    }
+    files
+}
+pub fn hash_object_args(files: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = ["hash-object", "--no-filters", "--"].map(String::from).to_vec();
+    args.extend(files.iter().cloned());
+    args
 }
 /// No-HEAD repos can only unstage by dropping the index entry.
 pub fn unstage_no_head_args(path: &str) -> [String; 4] {
@@ -1838,6 +1880,13 @@ pub fn resolve_conflict_at_line(text: &str, caret_line: usize, choice: GitConfli
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_files_lists_present_files_only() {
+        let raw = " M a.tex\0?? sub/new.tex\0 D gone.tex\0D  staged-gone.tex\0R  new.tex\0old.tex\0UD theirs.tex\0DD both.tex\0?? nested/\0";
+        assert_eq!(snapshot_files(raw), ["a.tex", "sub/new.tex", "new.tex", "theirs.tex"]);
+        assert_eq!(hash_object_args(&["-x".into()]), ["hash-object", "--no-filters", "--", "-x"]);
+    }
 
     #[test]
     fn top_level_keeps_the_exact_folder_name_and_refuses_non_utf8() {
