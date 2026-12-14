@@ -20,6 +20,7 @@ products = Path(sys.argv[1]).resolve()
 check = r'''
 import AppKit
 import AppPorts
+import BuildCore
 import Darwin
 import Foundation
 import LanguageCore
@@ -480,6 +481,36 @@ import ProjectCore
                 "Read-only Save wrote main.tex or gave no reason: \(String(describing: saveProblem))")
         // The edit stays unsaved, so the model is not closed: closing would ask about it.
         print("PASS a mode-0444 main.tex opens read-only and refuses Save, Replace All, TODO edits and Rename Label")
+
+        // R5M-05: the Apple Foundation Models tools never wait on a pipe or a
+        // child left holding the output, and never replace text they did not see.
+        let fmRoot = root.appendingPathComponent("applefm", isDirectory: true)
+        try fm.createDirectory(at: fmRoot, withIntermediateDirectories: true)
+        let fmTools = AppleFMProjectTools(root: fmRoot)
+        require(mkfifo(fmRoot.appendingPathComponent("pipe.tex").path, 0o644) == 0, "mkfifo failed")
+        require(fmTools.read("pipe.tex").1, "Reading a FIFO must fail at once")
+        require(!fmTools.write("new.tex", contents: "a").1 && disk(fmRoot.appendingPathComponent("new.tex")) == "a", "A new file is written")
+        let fmOld = fmRoot.appendingPathComponent("old.tex")
+        try "disk".write(to: fmOld, atomically: true, encoding: .utf8)
+        require(fmTools.write("old.tex", contents: "x").1 && disk(fmOld) == "disk", "A file never read is not replaced")
+        require(fmTools.read("old.tex") == ("disk", false) && !fmTools.write("old.tex", contents: "x").1 && disk(fmOld) == "x",
+                "A file read first is replaced")
+        try "edited".write(to: fmOld, atomically: true, encoding: .utf8)
+        require(fmTools.write("old.tex", contents: "y").1 && disk(fmOld) == "edited", "An edit made since the read is kept")
+        let fmStart = Date()
+        let big = await fmTools.command("head -c 200000 /dev/zero | tr '\\0' a") { _ in }
+        require(!big.1 && big.0 == String(repeating: "a", count: AppleFMProjectTools.outputLimit), "Large output is cut, not deadlocked: \(big.0.count)")
+        let lingering = await fmTools.command("sleep 60 & echo started") { _ in }
+        require(lingering == ("started\n", false), "A backgrounded child does not hold the result: \(lingering)")
+        require(Date().timeIntervalSince(fmStart) < 15, "The commands took \(Date().timeIntervalSince(fmStart)) s")
+        final class RunBox: @unchecked Sendable { var run: Task<ProcessResult, Error>? }
+        let box = RunBox()
+        let slow = Task { await fmTools.command("sleep 20") { if let run = $0 { box.run = run } } }
+        try await waitUntil("command tracked") { box.run != nil }
+        box.run?.cancel()
+        let cancelled = await slow.value
+        require(cancelled == ("The turn was cancelled.", true), "Aborting the turn stops the command: \(cancelled)")
+        print("PASS Apple Foundation Models tools: no FIFO wait, no unseen overwrite, bounded output, lingering child and abort")
 
         print(String(format: "PASS parseTodos (%.2f ms), warm 250-file resolver (%.2f ms), and off-actor workspace settle", todoMs, warmMs))
         fflush(nil)
