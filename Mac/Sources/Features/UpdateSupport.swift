@@ -281,25 +281,10 @@ final class UpdateChecker: ObservableObject {
         _ = try files.replaceItemAt(destination, withItemAt: staged, options: .usingNewMetadataOnly)
     }
 
-    /// Exit so the new build runs. A detached helper waits for this process
-    /// to leave, then opens the freshly installed bundle — `open` on the
-    /// bundle path reuses the same Dock icon, so no second instance appears
-    /// (the old `createsNewApplicationInstance` relaunch produced two).
-    /// The wait is bounded: if the user cancels the quit (e.g. unsaved
-    /// changes), nothing relaunches behind their back.
+    /// Exit so the new build runs. The relaunch is only asked for here:
+    /// it starts once the quit really goes through (`UpdateRelaunch`).
     private func relaunch() throws {
-        let bundle = Bundle.main.bundleURL.path
-            .replacingOccurrences(of: "'", with: "'\\''")
-        let pid = getpid()
-        let script = """
-            n=0
-            while kill -0 \(pid) 2>/dev/null && [ $n -lt 600 ]; do sleep 0.2; n=$((n+1)); done
-            kill -0 \(pid) 2>/dev/null || open '\(bundle)'
-            """
-        let helper = Process()
-        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
-        helper.arguments = ["-c", script]
-        try helper.run()
+        UpdateRelaunch.requested = true
         NSApp.quitFromRunLoop()
     }
 
@@ -341,6 +326,34 @@ extension NSApplication {
     /// terminate called from a Task would wait forever for applicationShouldTerminate's reply.
     func quitFromRunLoop() {
         RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+    }
+}
+
+/// The relaunch after an update, tied to the quit that installs it. A
+/// cancelled quit (unsaved changes) drops it, so a later ordinary quit does
+/// not reopen the app; a successful quit starts it however long the saves
+/// before it took.
+@MainActor
+enum UpdateRelaunch {
+    static var requested = false
+
+    /// `applicationWillTerminate`: the quit is certain. A detached helper
+    /// waits for this process to leave, then opens the freshly installed
+    /// bundle — `open` on the bundle path reuses the same Dock icon, so no
+    /// second instance appears.
+    static func startIfRequested() {
+        guard requested else { return }
+        requested = false
+        let bundle = Bundle.main.bundleURL.path
+            .replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+            while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done
+            open '\(bundle)'
+            """
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = ["-c", script]
+        try? helper.run()
     }
 }
 

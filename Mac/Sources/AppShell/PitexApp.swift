@@ -810,10 +810,22 @@ final class WorkspaceModel: ObservableObject {
         return path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
     }
 
-    /// An empty window (nothing open, nothing loading) takes the next open.
+    /// An empty window (nothing open, nothing loading, not claimed by an
+    /// open that has not started loading) takes the next open.
     var acceptsNewProject: Bool {
         if case .loading = phase { return false }
-        return !hasProject
+        return !hasProject && !openClaimed
+    }
+
+    /// Set by `claimAndOpen` until its open reaches `.loading`.
+    private var openClaimed = false
+
+    /// Opens `url` here, claiming the window at once: a batch of routed
+    /// opens delivered together cannot pick this window again before its
+    /// open has begun loading.
+    func claimAndOpen(_ url: URL) {
+        openClaimed = true
+        Task { await open(url) }
     }
 
     /// This window's unsaved buffers, for the crash-recovery copies.
@@ -1498,7 +1510,10 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func open(_ selectedURL: URL) async {
-        guard let generation = await close(), documentLoadGeneration == generation else { return }
+        let closed = await close()
+        // `.loading` holds the window from here on; no suspension in between.
+        openClaimed = false
+        guard let generation = closed, documentLoadGeneration == generation else { return }
         phase = .loading(selectedURL)
         // A remote project's mirror is refreshed from the device before any
         // file is read; an unreachable device with nothing cached fails here.
@@ -6054,6 +6069,8 @@ final class PitexAppDelegate: NSObject, NSApplicationDelegate {
             for workspace in WorkspaceWindows.live {
                 if await workspace.prepareForTermination(keepFrozen: true) == false {
                     prepared.forEach { $0.cancelTerminationPreparation() }
+                    // The update's relaunch belonged to this quit.
+                    UpdateRelaunch.requested = false
                     NSApp.reply(toApplicationShouldTerminate: false)
                     return
                 }
@@ -6074,6 +6091,7 @@ final class PitexAppDelegate: NSObject, NSApplicationDelegate {
                 workspace.terminateEmbeddedPreviewNow()
                 workspace.agent?.shutdown()
             }
+            UpdateRelaunch.startIfRequested()
         }
     }
 }
@@ -6265,10 +6283,13 @@ private struct WorkspaceWindow: View {
                 // even if the app was backgrounded when the event arrived.
                 if initialURL != nil { workspace.present() }
                 if let url = initialURL ?? WorkspaceWindows.takePending() {
-                    Task { await workspace.open(url) }
+                    workspace.claimAndOpen(url)
                 } else {
                     BufferRecovery.offer(in: workspace)
                 }
+                // Opens that arrived together before any window existed each
+                // get their own window now that one can be created.
+                WorkspaceWindows.routePending()
             }
             .onDisappear { Task { await workspace.close() } }
     }
@@ -6319,6 +6340,14 @@ enum WorkspaceWindows {
         pending.isEmpty ? nil : pending.removeFirst()
     }
 
+    /// Routes every open still waiting for a window.
+    static func routePending() {
+        guard openWindow != nil else { return }
+        let waiting = pending
+        pending.removeAll()
+        waiting.forEach { route($0) }
+    }
+
     /// The window whose project contains `url` shows it; otherwise the
     /// requesting window if it is empty, then any empty window, then a new
     /// window.
@@ -6335,7 +6364,7 @@ enum WorkspaceWindows {
             // The event can arrive while the app is inactive — present()
             // activates it and fronts the window.
             empty.present()
-            Task { await empty.open(url) }
+            empty.claimAndOpen(url)
         } else if let openWindow {
             NSApp.activate()
             openWindow(value: WindowOpenRequest(url: url))
