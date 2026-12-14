@@ -3863,6 +3863,14 @@ impl WorkspaceModel {
         if snapshot.text.len() as u64 > MAX_TEXT_BYTES {
             return Some(WorkspaceOpenError::SaveTooLarge(url.display().to_string()).to_string());
         }
+        // Its own name: an ordinary save, so the session takes the new
+        // baseline and a change made on disk meanwhile is a conflict (LX-20).
+        if let Some(root) = self.project_url.clone() {
+            if Self::relative_path(&url, &root).is_ok_and(|rel| rel == snapshot.path) {
+                let own = root.join(snapshot.path.raw_value());
+                return self.persist_dirty_sessions_matching(|file| file == own);
+            }
+        }
         {
             let _write_gate = remote_core::MirrorWrites::shared().ticket();
             if let Err(error) = AtomicDocumentStore::replace_bytes(snapshot.text.as_bytes(), &url) {

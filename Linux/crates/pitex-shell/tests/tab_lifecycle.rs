@@ -1019,6 +1019,38 @@ fn a_source_replaced_by_a_fifo_never_blocks_reload_or_save() {
     assert!(std::fs::symlink_metadata(&a).unwrap().file_type().is_fifo());
 }
 
+/// LX-20: Save As onto the active file's own name is a Save. The session
+/// takes the new baseline, so the next Save All and the watcher's echo of
+/// the write find nothing to report.
+#[test]
+fn save_as_onto_its_own_name_commits_the_session() {
+    let (mut model, _dir, a) = dirty_a("save-as-self");
+    model.phase = WorkspacePhase::Ready;
+    let (tx, _rx) = channel();
+    assert_eq!(model.save_as(a.clone(), tx), None);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine\n");
+    let snapshot = model.document_snapshot.clone().unwrap();
+    assert_eq!(snapshot.save_state, DocumentSaveState::Clean);
+    assert_eq!(snapshot.disk_baseline_hash, DiskContentHash::hashing("mine\n"));
+    assert_eq!(model.persist_dirty_sessions(), None);
+    model.process_disk_change(&a, true);
+    assert_eq!(save_state(&model), DocumentSaveState::Clean);
+    assert_eq!(model.document_snapshot.as_ref().unwrap().text, "mine\n");
+}
+
+/// LX-20: a change made on disk since the file was read still wins a
+/// conflict, not a silent overwrite, when Save As names the same file.
+#[test]
+fn save_as_onto_its_own_changed_name_keeps_the_external_version() {
+    let (mut model, _dir, a) = dirty_a("save-as-self-changed");
+    std::fs::write(&a, "external\n").unwrap();
+    let (tx, _rx) = channel();
+    assert!(model.save_as(a.clone(), tx).is_some());
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "external\n");
+    assert_eq!(save_state(&model), DocumentSaveState::Conflicted);
+    assert_eq!(model.document_snapshot.as_ref().unwrap().text, "mine\n");
+}
+
 /// LX-26: a draft over the 32 MB the editor opens is never written, by
 /// Save All or Save As, and stays in the editor; one at the cap saves and
 /// opens again. The byte past the cap is half of a two-byte character.
