@@ -3603,6 +3603,12 @@ impl RemoteSync {
     }
 }
 
+/// A remote build stopped by a cancel: it placed nothing here, so nothing
+/// at its outputs is its own.
+fn cancelled_remote_build() -> BuildProcessResult {
+    BuildProcessResult { exit_code: 130, placed_outputs: Some(BTreeSet::new()) }
+}
+
 fn remote_io(error: std::io::Error) -> SshError {
     SshError::Remote {
         status: -1,
@@ -3939,7 +3945,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
         }
         if scope.is_cancelled() {
             lock(&self.running).remove(&request.build_id.raw_value);
-            return Ok(BuildProcessResult::exited(130));
+            return Ok(cancelled_remote_build());
         }
         let client = self.sync.client.clone();
         // The isolated output tree (never files) is created on the device
@@ -3962,7 +3968,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
             );
             if scope.is_cancelled() || matches!(prepared, Err(SshError::Cancelled)) {
                 lock(&self.running).remove(&request.build_id.raw_value);
-                return Ok(BuildProcessResult::exited(130));
+                return Ok(cancelled_remote_build());
             }
             match prepared {
                 Ok(0) => {}
@@ -3984,7 +3990,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
             }
         } else if scope.is_cancelled() {
             lock(&self.running).remove(&request.build_id.raw_value);
-            return Ok(BuildProcessResult::exited(130));
+            return Ok(cancelled_remote_build());
         }
         let mut arguments = vec![directory];
         arguments.extend(words);
@@ -4007,7 +4013,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
         );
         lock(&self.running).remove(&request.build_id.raw_value);
         let status = match streamed {
-            Err(SshError::Cancelled) => return Ok(BuildProcessResult::exited(130)),
+            Err(SshError::Cancelled) => return Ok(cancelled_remote_build()),
             Err(error) => {
                 return Err(BuildProcessExecutorError::LaunchFailed(error.to_string()))
             }

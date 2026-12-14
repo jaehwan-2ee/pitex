@@ -2144,3 +2144,49 @@ fn an_untouched_pdf_over_the_cap_is_left_in_place() {
     assert_eq!(file_identity(&fixture.output_url).unwrap().unwrap().0, found);
     assert!(restore_files(&fixture.output_url).is_empty());
 }
+
+/// A backup a failed restore kept goes back only over the build's own file:
+/// a PDF another program saved at the output before the next build stays,
+/// and the old PDF moves beside it.
+#[test]
+fn a_kept_backup_never_replaces_a_pdf_saved_before_the_next_build() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new(&[]);
+    let output = fixture.output_url.clone();
+    write_oversized(&output, b"ORIGINAL");
+    let folder = output.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let ignores_modes = std::fs::write(folder.join(".probe"), "").is_ok();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if ignores_modes {
+        return;
+    }
+    let fake = Arc::new(FakeExecutor::new(vec![
+        Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: None },
+        Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: None },
+    ]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator.select(fixture.target.clone(), pdflatex()).unwrap();
+    let (blocked, locked) = (output.clone(), folder.clone());
+    let handler: EventHandler = Arc::new(move |event| {
+        if matches!(event, BuildEvent::StageStarted { .. }) {
+            std::fs::write(&blocked, "replaced").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    });
+    assert_eq!(
+        orchestrator.build(BuildID::new("blocked").unwrap(), handler).unwrap_err(),
+        BuildOrchestratorError::ArtifactRestorationFailed
+    );
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Another program saves its own PDF there before the next build.
+    let staged = folder.join(".saved.pdf");
+    std::fs::write(&staged, "%PDF-saved").unwrap();
+    std::fs::rename(&staged, &output).unwrap();
+    let _ = orchestrator.build(BuildID::new("next").unwrap(), EventRecorder::new().handler());
+    assert_eq!(std::fs::read(&output).unwrap(), b"%PDF-saved");
+    let kept = folder.join("main (before failed build).pdf");
+    assert_eq!(&head(&kept), b"ORIGINAL");
+    assert_eq!(std::fs::metadata(&kept).unwrap().len(), MAX_BUILD_PDF_BYTES + 1);
+    assert!(restore_files(&output).is_empty());
+}

@@ -62,8 +62,9 @@ pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
     let name_end = (at + 1..bytes.len())
         .find(|&i| !bytes[i].is_ascii_alphabetic())
         .unwrap_or(bytes.len());
+    let name = &text[at + 1..name_end];
     // (star, options, language group, brace rule)
-    let (star, options, language, brace) = match &text[at + 1..name_end] {
+    let (star, options, language, brace) = match name {
         "verb" => (true, false, false, Brace::Char),
         "Verb" => (true, true, false, Brace::Char),
         "lstinline" => (false, true, false, Brace::FirstClose),
@@ -72,51 +73,64 @@ pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
         "href" => (false, false, false, Brace::Only),
         _ => return None,
     };
-    // Found only after the name matched: the lexer asks at every command.
-    let line_end = bytes[name_end..]
-        .iter()
-        .position(|&b| b == b'\n' || b == b'\r')
-        .map_or(bytes.len(), |n| name_end + n);
+    // Every scan stops at the line's end, found as it is reached: the lexer
+    // asks at every command, so nothing reads the rest of the line ahead.
+    let stop = |i: usize| i >= bytes.len() || matches!(bytes[i], b'\n' | b'\r');
+    let line_end = |mut i: usize| {
+        while !stop(i) {
+            i += 1;
+        }
+        i
+    };
     let blanks = |mut p: usize| {
-        while p < line_end && matches!(bytes[p], b' ' | b'\t') {
+        while !stop(p) && matches!(bytes[p], b' ' | b'\t') {
             p += 1;
         }
         p
     };
-    let after = |p: usize, close: u8| {
-        bytes[p..line_end]
-            .iter()
-            .position(|&b| b == close)
-            .map(|n| p + n + 1)
+    // After the first `close` from `p`, or the line's end without one.
+    let after = |mut p: usize, close: u8| {
+        while !stop(p) {
+            if bytes[p] == close {
+                return p + 1;
+            }
+            p += 1;
+        }
+        p
     };
     let mut p = name_end;
-    if star && p < line_end && bytes[p] == b'*' {
+    if star && !stop(p) && bytes[p] == b'*' {
         p += 1;
     }
+    // TeX skips the spaces after a command name before `\verb` reads its
+    // delimiter (pdfTeX prints `a %b` for `\verb |a %b|`).
     p = blanks(p);
-    while options && p < line_end && bytes[p] == b'[' {
-        p = blanks(after(p + 1, b']').unwrap_or(line_end));
+    while options && !stop(p) && bytes[p] == b'[' {
+        p = blanks(after(p + 1, b']'));
     }
     if language {
-        if p >= line_end || bytes[p] != b'{' {
-            return Some(line_end);
+        if stop(p) || bytes[p] != b'{' {
+            return Some(line_end(p));
         }
-        p = blanks(after(p + 1, b'}').unwrap_or(line_end));
+        p = blanks(after(p + 1, b'}'));
     }
-    if p >= line_end {
-        return (brace != Brace::Only).then_some(line_end);
+    if stop(p) {
+        return (brace != Brace::Only).then_some(p);
     }
     let delimiter = bytes[p];
-    if &text[at + 1..name_end] == "path"
-        && (matches!(delimiter, b'[' | b'(' | b'-' | b'+') || delimiter.is_ascii_alphanumeric())
+    // TikZ's `\path` starts with options, a coordinate, a step, an overlay
+    // spec, a keyword or a comment; url's takes a delimiter.
+    if name == "path"
+        && (matches!(delimiter, b'[' | b'(' | b'-' | b'+' | b'<' | b'%' | b'\\' | b';')
+            || delimiter.is_ascii_alphanumeric())
     {
         return None;
     }
     if delimiter == b'{' && matches!(brace, Brace::Nested | Brace::Only) {
         let mut depth = 0usize;
-        while p < line_end {
+        while !stop(p) {
             match bytes[p] {
-                b'\\' => p += 1,
+                b'\\' if !stop(p + 1) => p += 1,
                 b'{' => depth += 1,
                 b'}' => {
                     depth -= 1;
@@ -128,7 +142,7 @@ pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
             }
             p += 1;
         }
-        return Some(line_end);
+        return Some(p);
     }
     if brace == Brace::Only {
         return None;
@@ -140,17 +154,18 @@ pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
     };
     // A multi-byte delimiter closes on the same bytes.
     let width = text[p..].chars().next().map_or(1, char::len_utf8);
-    let open = &bytes[p..p + width];
-    let body = p + width;
     if width == 1 {
-        return Some(after(body, close).unwrap_or(line_end));
+        return Some(after(p + 1, close));
     }
-    Some(
-        bytes[body..line_end]
-            .windows(width)
-            .position(|w| w == open)
-            .map_or(line_end, |n| body + n + width),
-    )
+    let open = &bytes[p..p + width];
+    let mut q = p + width;
+    while !stop(q) {
+        if bytes[q..].starts_with(open) {
+            return Some(q + width);
+        }
+        q += 1;
+    }
+    Some(q)
 }
 
 /// Where TeX starts a comment, one line at a time. A `%` starts one unless
@@ -318,6 +333,13 @@ mod tests {
             ("\\path (0,0) node {x}; % c", None),
             ("\\path node {x};", None),
             ("\\path -- (1,1);", None),
+            ("\\path<2->[draw] (a); % c", None),
+            ("\\path % c", None),
+            ("\\path\\pgfextra{x};", None),
+            // A backslash at the line's end does not carry a group past it.
+            ("\\url{a\\\nb}", Some("\\url{a\\")),
+            ("\\verb\u{e9}a\u{e9}", Some("\\verb\u{e9}a\u{e9}")),
+            ("\\verb\u{e9}a\nb\u{e9}", Some("\\verb\u{e9}a")),
         ] {
             assert_eq!(literal(text), span, "{text:?}");
         }

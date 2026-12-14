@@ -432,3 +432,13 @@ fn a_command_printed_by_a_literal_is_not_a_token() {
     // TikZ's `\path` is no literal.
     assert_eq!(key("\\path (0,0) node {\\ref{a|}};").as_deref(), Some("a"));
 }
+
+/// A line longer than the scan window, cut inside a character, still
+/// navigates.
+#[test]
+fn a_long_line_of_multibyte_text_navigates() {
+    let text = format!("{}\\ref{{a|}}", "\u{ac00}".repeat(400));
+    assert_eq!(key(&text).as_deref(), Some("a"));
+    let text = format!("{}% \\ref{{a|}}", "\u{ac00}".repeat(400));
+    assert_eq!(key(&text), None);
+}

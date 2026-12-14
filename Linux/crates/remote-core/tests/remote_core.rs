@@ -1110,6 +1110,8 @@ fn session_build_output_arrives_before_the_job_ends() {
     })
     .unwrap();
     assert_eq!(result.exit_code, 130);
+    // A cancelled remote build placed nothing here: nothing at its outputs is its own.
+    assert_eq!(result.placed_outputs, Some(Default::default()));
     let first_line = first_line.expect("the job's output arrived");
     assert!(first_line < std::time::Duration::from_secs(3), "{first_line:?}");
 }

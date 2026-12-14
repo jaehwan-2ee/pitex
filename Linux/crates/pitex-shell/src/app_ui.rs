@@ -10691,15 +10691,28 @@ const EDITOR_SHORTCUTS: [(&str, &str); 3] = [
 
 /// (0-based line, 0-based column in characters) → UTF-16 offset.
 fn line_col_to_utf16(text: &str, line: usize, column: usize) -> usize {
+    // TeX and GTK lines: LF, CRLF and a lone CR each end one.
+    let utf16 = |s: &str| s.chars().map(char::len_utf16).sum::<usize>();
     let mut units = 0usize;
-    for (i, l) in text.split('\n').enumerate() {
+    for (i, (start, content_end, end)) in tex_domain::line_end::lines_with_breaks(text).enumerate() {
         if i == line {
-            units += l.chars().take(column).map(|c| c.len_utf16()).sum::<usize>();
-            return units;
+            return units + text[start..content_end].chars().take(column).map(char::len_utf16).sum::<usize>();
         }
-        units += l.chars().map(|c| c.len_utf16()).sum::<usize>() + 1;
+        units += utf16(&text[start..end]);
     }
     units
+}
+
+#[cfg(test)]
+#[test]
+fn jump_lines_count_lone_carriage_returns() {
+    let text = "\\section{A}\r\\label{x}\rText\n\\ref{x}";
+    assert_eq!(line_col_to_utf16(text, 1, 0), text.find("\\label").unwrap());
+    assert_eq!(line_col_to_utf16(text, 3, 1), text.find("ref").unwrap());
+    assert_eq!(line_col_to_utf16("a\r\nb", 0, 9), 1);
+    assert_eq!(line_col_to_utf16("é\rb", 1, 1), 3);
+    assert_eq!(line_col_to_utf16("a\n", 1, 0), 2);
+    assert_eq!(line_col_to_utf16("a\n", 5, 0), 2);
 }
 
 /// `.font(.system(size:))` for labels — pt size via Pango attributes.

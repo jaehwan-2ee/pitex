@@ -2347,7 +2347,9 @@ struct OrchestratorState {
     last_successful_pdf: Option<Vec<u8>>,
     last_successful_pdf_path: Option<PathBuf>,
     /// Backups a failed restore left on disk.
-    kept_backups: HashSet<PathBuf>,
+    /// Backups a failed restore kept, each with the file the build left at
+    /// the output (None: none of its own), the only one it may replace.
+    kept_backups: HashMap<PathBuf, Option<FileIdentity>>,
     most_recent_outcome: Option<BuildOutcome>,
     log_sequence: u64,
 }
@@ -2373,7 +2375,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 active: None,
                 last_successful_pdf: None,
                 last_successful_pdf_path: None,
-                kept_backups: HashSet::new(),
+                kept_backups: HashMap::new(),
                 most_recent_outcome: None,
                 log_sequence: 0,
             }),
@@ -2895,18 +2897,27 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
     }
 
     /// A backup this orchestrator kept is a restore that never finished: the
-    /// next build moves it back first, and fails while it cannot.
+    /// next build moves it back first, and fails while it cannot. It goes
+    /// back only over the build's own file or nothing; when another program
+    /// has put something at the output since, the backup moves beside it.
     fn finish_kept_restore(&self, output_url: &Path) -> std::io::Result<()> {
         let backup = kept_pdf_backup(output_url);
         let mut state = self.state.lock().unwrap();
-        if state.kept_backups.contains(&backup) {
-            if let Err(error) = std::fs::rename(&backup, output_url) {
-                if backup.exists() {
-                    return Err(error);
-                }
+        let Some(&own) = state.kept_backups.get(&backup) else {
+            return Ok(());
+        };
+        let destination = match file_identity(output_url)? {
+            Some((current, _)) if Some(current) != own => {
+                beside_name(output_url).ok_or_else(|| std::io::Error::other("no free name beside the output"))?
             }
-            state.kept_backups.remove(&backup);
+            _ => output_url.to_path_buf(),
+        };
+        if let Err(error) = std::fs::rename(&backup, destination) {
+            if backup.exists() {
+                return Err(error);
+            }
         }
+        state.kept_backups.remove(&backup);
         Ok(())
     }
 
@@ -2956,9 +2967,14 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         match self.roll_back(previous, output_url, ownership) {
             Ok(disposition) => Ok(disposition),
             Err(error) => {
-                // The restore failed: the backup may be the only copy left, so it stays.
+                // The restore failed: the backup may be the only copy left, so
+                // it stays, to go back only over what is the build's own now.
                 if let Some(backup) = previous.backup.take() {
-                    self.state.lock().unwrap().kept_backups.insert(backup);
+                    let own = match file_identity(output_url) {
+                        Ok(Some((current, true))) if ownership.owns(current, previous.identity) => Some(current),
+                        _ => None,
+                    };
+                    self.state.lock().unwrap().kept_backups.insert(backup, own);
                 }
                 let lifecycle = BuildLifecycle::Failed {
                     exit_code: None,
@@ -3513,15 +3529,7 @@ fn keep_beside(previous: &mut PdfSnapshot, output: &Path) -> BuildOrchestratorEr
     if !previous.exists() {
         return BuildOrchestratorError::OutputReplacedDuringBuild { path, kept_as: None };
     }
-    let stem = output.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let extension = output.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    let Some(copy) = (1..=99)
-        .map(|n| {
-            let number = if n == 1 { String::new() } else { format!(" {n}") };
-            output.with_file_name(format!("{stem} (before failed build{number}){extension}"))
-        })
-        .find(|candidate| std::fs::symlink_metadata(candidate).is_err())
-    else {
+    let Some(copy) = beside_name(output) else {
         return BuildOrchestratorError::ArtifactRestorationFailed;
     };
     let moved = match (&previous.backup, previous.bytes.as_deref()) {
@@ -3543,6 +3551,18 @@ fn keep_beside(previous: &mut PdfSnapshot, output: &Path) -> BuildOrchestratorEr
         },
         Err(_) => BuildOrchestratorError::ArtifactRestorationFailed,
     }
+}
+
+/// The first free `<stem> (before failed build[ N]).<ext>` beside `output`.
+fn beside_name(output: &Path) -> Option<PathBuf> {
+    let stem = output.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let extension = output.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (1..=99)
+        .map(|n| {
+            let number = if n == 1 { String::new() } else { format!(" {n}") };
+            output.with_file_name(format!("{stem} (before failed build{number}){extension}"))
+        })
+        .find(|candidate| std::fs::symlink_metadata(candidate).is_err())
 }
 
 /// Whether the output still holds what the build found: the same bytes, or

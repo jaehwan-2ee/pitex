@@ -68,6 +68,10 @@ impl ReferenceToken {
         while line > lo && !matches!(bytes[line - 1], b'\n' | b'\r') {
             line -= 1;
         }
+        // The window's byte bound may fall inside a character.
+        while line < utf8_offset && !source.is_char_boundary(line) {
+            line += 1;
+        }
         let line_end = bytes[line..].iter().position(|&b| matches!(b, b'\n' | b'\r')).map_or(bytes.len(), |n| line + n);
         if TexCommentScan::default().comment_start(&source[line..line_end]).is_some_and(|at| line + at < utf8_offset) {
             return None;

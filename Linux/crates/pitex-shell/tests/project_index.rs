@@ -407,3 +407,22 @@ fn ref_and_cite_completions_come_from_the_project_index() {
     p.activate(&other);
     assert_eq!(completions(&p.model, "\\ref{sec:"), ["sec:methods", "sec:other"]);
 }
+
+/// Outline, label and issue lines count a lone CR or a CRLF as one line
+/// end, as TeX and the editor do: a classic Mac chapter reads the same.
+#[test]
+fn lines_count_lone_carriage_returns_and_crlf() {
+    for ending in ["\r", "\r\n"] {
+        let mut p = project("cr");
+        let expected = (p.labels(), {
+            let mut issues: Vec<_> = p.model.static_issues.iter().map(|i| (i.line, i.column)).collect();
+            issues.sort();
+            issues
+        });
+        p.edit(&CHAPTER.replace('\n', ending));
+        let mut issues: Vec<_> = p.model.static_issues.iter().map(|i| (i.line, i.column)).collect();
+        issues.sort();
+        assert_eq!((p.labels(), issues), expected, "{ending:?}");
+        assert!(p.outline().contains(&("Methods".into(), p.chapter.clone(), 1, 2)), "{ending:?}");
+    }
+}

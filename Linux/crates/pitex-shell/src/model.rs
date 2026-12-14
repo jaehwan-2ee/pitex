@@ -4513,7 +4513,11 @@ impl WorkspaceModel {
         let newlines: HashMap<&str, Vec<usize>> = index
             .snapshots
             .iter()
-            .map(|(id, s)| (id.as_str(), s.source.match_indices('\n').map(|(i, _)| i).collect()))
+            .map(|(id, s)| {
+                // The byte ending each TeX line: LF, CRLF and a lone CR each end one.
+                let bytes = s.source.as_bytes();
+                (id.as_str(), (0..bytes.len()).filter(|&i| tex_domain::line_end::ends_line(bytes, i)).collect())
+            })
             .collect();
         // 1-based line and 0-based char column of a UTF-8 offset.
         let position = |id: &str, offset: i64| {
@@ -4907,15 +4911,13 @@ impl WorkspaceModel {
     ) -> impl Iterator<Item = (usize, std::ops::Range<usize>, (usize, usize, usize, bool))> + '_
     {
         let mut comments = language_core::TexCommentScan::default();
-        let mut start = 0;
-        text.split_inclusive('\n')
+        // TeX lines: LF, CRLF and a lone CR each end one.
+        tex_domain::line_end::lines_with_breaks(text)
             .enumerate()
-            .filter_map(move |(index, chunk)| {
-                let range = start..start + chunk.len();
-                start = range.end;
-                let line = chunk.trim_end_matches(['\r', '\n']);
+            .filter_map(move |(index, (start, content_end, end))| {
+                let line = &text[start..content_end];
                 let comment = comments.comment_start(line)?;
-                Self::todo_marker(line, comment).map(|marker| (index + 1, range, marker))
+                Self::todo_marker(line, comment).map(|marker| (index + 1, start..end, marker))
             })
     }
 
@@ -9452,6 +9454,20 @@ mod line_comment {
         assert_eq!(toggled("%a\r%b\n", (0, 6)), (0..6, "a\rb\n".into()));
         // A caret between the CR and LF of a CRLF is on the line they end.
         assert_eq!(toggled("ab\r\ncd", (3, 0)), (0..4, "%ab\r\n".into()));
+    }
+
+    /// TODO items sit on TeX lines: a lone CR ends one, and an edit never
+    /// reaches the lines around it.
+    #[test]
+    fn todo_lines_count_lone_carriage_returns() {
+        let text = "a\r% TODO: fix\rb\r\n% DONE: done\r\nc";
+        let items = WorkspaceModel::parse_todos(text, Path::new("/p/main.tex"), None);
+        let found: Vec<_> = items.iter().map(|i| (i.line, i.text.as_str(), i.done)).collect();
+        assert_eq!(found, [(2, "fix", false), (4, "done", true)]);
+        let (range, replacement) = WorkspaceModel::todo_transform_for(text, &items[0], &TodoLineEdit::Delete).unwrap();
+        let mut edited = text.to_string();
+        edited.replace_range(range, &replacement);
+        assert_eq!(edited, "a\rb\r\n% DONE: done\r\nc");
     }
 
     #[test]
