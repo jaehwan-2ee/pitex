@@ -829,12 +829,15 @@ extension WorkspaceModel {
     }
 
     /// Schedules a final build after explicit remote save already uploaded.
+    /// The main is taken now: the run builds it even if another main is
+    /// activated while it waits or saves.
     func requestFinalBuild() async {
         let context = projectGeneration
         let editor = environment?.editor
+        let target = buildSourceURL()
         await editor?.flushPendingChanges()
         guard projectGeneration == context, environment?.editor === editor else { return }
-        performLiveRequests(liveScheduler.requestManual())
+        performLiveRequests(liveScheduler.requestManual(target: target))
     }
 
     func cancelBuild() async {
@@ -1065,6 +1068,7 @@ extension WorkspaceModel {
         // Read before the save: an edit acknowledged while it is under way
         // may miss the written text, so it must stay above the floor.
         let savedEditRevision = embeddedPreview.ledger.editRevision
+        await buildSaveProbe?()
         if !remoteBuild, let problem = await persistDirtySessions() {
             if runStillCurrent(token, context: context, root: root) {
                 buildState = .failed(problem)
@@ -1077,8 +1081,10 @@ extension WorkspaceModel {
             return
         }
         refreshBuildTarget()
+        // A manual run builds the main it was asked for; activating another
+        // main during the save does not redirect it.
         guard case .ready = phase,
-              let sourceURL = remoteBuild ? remoteSavedBuildTarget : buildSourceURL() else {
+              let sourceURL = remoteBuild ? remoteSavedBuildTarget : (token.target ?? buildSourceURL()) else {
             let reason = buildTargetMessage ?? WorkspaceBuildError.noActiveDocument.localizedDescription
             // Every UI side effect sits inside the context check: a manual
             // run retired by a workspace close must not open panels in the
@@ -1109,10 +1115,9 @@ extension WorkspaceModel {
                    documentID: StableDocumentID(rawValue: Self.documentID(for: relative.rawValue)),
                    path: relative
                ),
-               let session = try? await registry.open(
-                   projectRoot: root, file: file,
-                   initialText: text, diskBaselineHash: .hashing(text)
-               ), runStillCurrent(token, context: context, root: root) {
+               // A session still in the registry is reconciled with this read.
+               let session = try? await registry.open(projectRoot: root, file: file, diskText: text),
+               runStillCurrent(token, context: context, root: root) {
                 registeredSessions.append(session)
             }
         }
@@ -1338,7 +1343,7 @@ extension WorkspaceModel {
                 // The await may have raced cancellation or a context change —
                 // verify ownership again before publishing this run's PDF.
                 guard runStillCurrent(token, context: context, root: root) else { break }
-                latestBuiltPDFName = outputPDF
+                latestBuiltPDF = BuiltPDF(path: outputPDF, source: relativeSource)
                 // nil above the in-memory cap: the PDF stays on disk, unread.
                 guard let pdfData = kept else {
                     // An older PDF is not left on screen as this build's.

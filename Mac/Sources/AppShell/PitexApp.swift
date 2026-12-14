@@ -523,9 +523,11 @@ final class WorkspaceModel: ObservableObject {
     /// Chapters sharing the same main keep it.
     @Published internal(set) var retainedPDF: RetainedPDF?
     var activeBuildID: BuildID?
-    /// Name (relative to the project root) of the PDF produced by the most
-    /// recent successful build; surfaced to the agent as preview context.
-    internal(set) var latestBuiltPDFName: String?
+    /// The PDF the most recent successful build produced, with its main.
+    internal(set) var latestBuiltPDF: BuiltPDF?
+    /// `latestBuiltPDF`'s project-relative path while its main is the
+    /// current build target; surfaced to the agent as preview context.
+    var latestBuiltPDFName: String? { latestBuiltPDF?.path(for: buildSourceRelativePath()) }
     /// Bottom console tab (Assistant / Terminal / Issues / Build Log).
     @Published var consoleSection: ConsoleSection = .assistant
     /// Left sidebar tab (Outline / Labels / BibTeX).
@@ -686,6 +688,8 @@ final class WorkspaceModel: ObservableObject {
     var fileOperationProbe: ((String) async -> Void)?
     /// Tools/check-multifile-project.py holds a watcher's disk read here, after it read `url`.
     var diskReadProbe: ((URL) async -> Void)?
+    /// Tools/check-multifile-project.py holds a build here, just before it saves open documents.
+    var buildSaveProbe: (() async -> Void)?
     /// Tools/check-multifile-project.py receives save and document failures here; nil shows the alert.
     var failureAlertProbe: ((String) -> Void)?
     private var fileWatchers: [URL: DispatchSourceFileSystemObject] = [:]
@@ -806,10 +810,22 @@ final class WorkspaceModel: ObservableObject {
         return path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
     }
 
-    /// An empty window (nothing open, nothing loading) takes the next open.
+    /// An empty window (nothing open, nothing loading, not claimed by an
+    /// open that has not started loading) takes the next open.
     var acceptsNewProject: Bool {
         if case .loading = phase { return false }
-        return !hasProject
+        return !hasProject && !openClaimed
+    }
+
+    /// Set by `claimAndOpen` until its open reaches `.loading`.
+    private var openClaimed = false
+
+    /// Opens `url` here, claiming the window at once: a batch of routed
+    /// opens delivered together cannot pick this window again before its
+    /// open has begun loading.
+    func claimAndOpen(_ url: URL) {
+        openClaimed = true
+        Task { await open(url) }
     }
 
     /// This window's unsaved buffers, for the crash-recovery copies.
@@ -1494,7 +1510,10 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func open(_ selectedURL: URL) async {
-        guard let generation = await close(), documentLoadGeneration == generation else { return }
+        let closed = await close()
+        // `.loading` holds the window from here on; no suspension in between.
+        openClaimed = false
+        guard let generation = closed, documentLoadGeneration == generation else { return }
         phase = .loading(selectedURL)
         // A remote project's mirror is refreshed from the device before any
         // file is read; an unreachable device with nothing cached fails here.
@@ -2468,7 +2487,7 @@ final class WorkspaceModel: ObservableObject {
         documentSnapshot = nil
         agent = nil
         completion = nil
-        latestBuiltPDFName = nil
+        latestBuiltPDF = nil
         retainedPDF = nil
         syncTeXBinding = nil
         // Retire in-flight SyncTeX refreshes/queries with the workspace.
@@ -2679,9 +2698,10 @@ final class WorkspaceModel: ObservableObject {
                 try? Self.relativePath(for: $0, root: root).rawValue
             }
         }
-        if case let .succeeded(pdf, _) = buildState {
+        // A success of the previous target is not this target's PDF.
+        if case let .succeeded(pdf, _) = buildState, let path = latestBuiltPDFName {
             context.pdfData = pdf
-            context.pdfPath = latestBuiltPDFName
+            context.pdfPath = path
         }
         return context
     }
@@ -2750,12 +2770,8 @@ final class WorkspaceModel: ObservableObject {
         if keepRetained, let retained = retainedPDF {
             names = [retained.artifactPath]
         } else {
-            var candidates: [String] = []
-            if let latest = latestBuiltPDFName { candidates.append(latest) }
-            let live = Self.livePDFPath(forSourcePath: relative)
-            if !candidates.contains(live) { candidates.append(live) }
-            let sibling = (relative as NSString).deletingPathExtension + ".pdf"
-            if !candidates.contains(sibling) { candidates.append(sibling) }
+            let candidates = BuiltPDF.previewCandidates(
+                for: relative, latest: latestBuiltPDF, livePath: Self.livePDFPath(forSourcePath: relative))
             usableNames = candidates.filter {
                 synctexCompanionUsable(pdfURL: root.appendingPathComponent($0))
             }
@@ -2764,10 +2780,8 @@ final class WorkspaceModel: ObservableObject {
         var chosen: (name: String, data: Data)?
         for candidate in names {
             let url = root.appendingPathComponent(candidate)
-            var info = stat()
-            guard stat(url.path, &info) == 0, info.st_size <= off_t(Self.maxPreviewPDFBytes),
-                  let bytes = try? Data(contentsOf: url),
-                  bytes.count <= Self.maxPreviewPDFBytes,
+            // A FIFO or device swapped in at the path is refused, never waited on.
+            guard let bytes = try? RegularFile.read(url, maxBytes: Self.maxPreviewPDFBytes),
                   bytes.starts(with: Data("%PDF".utf8)) else { continue }
             chosen = (candidate, bytes)
             break
@@ -2793,7 +2807,7 @@ final class WorkspaceModel: ObservableObject {
             if syncTeXBinding != nil { return }
         } else {
             retainedPDF = RetainedPDF(data: data, artifactPath: name, sourceTarget: relative)
-            latestBuiltPDFName = name
+            latestBuiltPDF = BuiltPDF(path: name, source: relative)
             buildState = .succeeded(pdf: data, log: buildLogText)
         }
         let usable = usableNames.contains(name)
@@ -2847,13 +2861,17 @@ final class WorkspaceModel: ObservableObject {
     /// Forward sync at an explicit position — used by the editor's
     /// Cmd-click gesture (the reference editor's Ctrl-click equivalent).
     func syncForward(line: Int, column: Int) async {
+        // The position is in this document: a tab switch while the binding
+        // loads must not look it up in another file.
+        let requested = activeDocumentURL
         await ensureSyncTeXBinding()
         if let refusal = await embeddedPreviewSyncTeXRefusal() {
             syncTeXState = .stale(refusal)
             return
         }
+        guard activeDocumentURL == requested else { return }
         guard let binding = syncTeXBinding,
-              let url = activeDocumentURL else {
+              let url = requested else {
             syncTeXState = .unavailable("SyncTeX requires a completed build.")
             return
         }
@@ -3135,6 +3153,7 @@ final class WorkspaceModel: ObservableObject {
             ), stillOwns() {
                 // Background tabs have no documentSnapshot; their dot follows here.
                 publishSessionSnapshot(updated, from: generation)
+                if updated.contentHash != snapshot.contentHash { noteBackgroundInputEdit(session.path.rawValue) }
                 await refreshEditors(showing: url)
             }
         } else if let updated = try? await session.applyTextNeutral(
@@ -4421,7 +4440,14 @@ final class WorkspaceModel: ObservableObject {
             case .permissionFailure?, .interruptedWrite?: return .failed
             }
         }.value
-        if case .saved = result, projectGeneration == generation { await processDiskChange(url) }
+        if case .saved = result, projectGeneration == generation {
+            // A tab holding the file adopts the write below, which counts it;
+            // a file no tab holds is counted here.
+            if let path = try? Self.relativePath(for: url, root: root), !registeredSessions.contains(where: { $0.path == path }) {
+                noteBackgroundInputEdit(path.rawValue)
+            }
+            await processDiskChange(url)
+        }
         return result
     }
 
@@ -5454,7 +5480,7 @@ final class WorkspaceModel: ObservableObject {
         }
         // A PDF that could not be removed is still the latest build.
         if !failed.contains("\(stem).pdf") {
-            latestBuiltPDFName = nil
+            if latestBuiltPDF?.path(for: relative) != nil { latestBuiltPDF = nil }
             // The binding's PDF and .synctex are gone; an editing preview's live in its session.
             if retainedPDF?.isEmbeddedPreview != true {
                 invalidateSyncTeX(reason: "SyncTeX requires a completed build of the main document.")
@@ -6043,6 +6069,8 @@ final class PitexAppDelegate: NSObject, NSApplicationDelegate {
             for workspace in WorkspaceWindows.live {
                 if await workspace.prepareForTermination(keepFrozen: true) == false {
                     prepared.forEach { $0.cancelTerminationPreparation() }
+                    // The update's relaunch belonged to this quit.
+                    UpdateRelaunch.requested = false
                     NSApp.reply(toApplicationShouldTerminate: false)
                     return
                 }
@@ -6063,6 +6091,7 @@ final class PitexAppDelegate: NSObject, NSApplicationDelegate {
                 workspace.terminateEmbeddedPreviewNow()
                 workspace.agent?.shutdown()
             }
+            UpdateRelaunch.startIfRequested()
         }
     }
 }
@@ -6254,10 +6283,13 @@ private struct WorkspaceWindow: View {
                 // even if the app was backgrounded when the event arrived.
                 if initialURL != nil { workspace.present() }
                 if let url = initialURL ?? WorkspaceWindows.takePending() {
-                    Task { await workspace.open(url) }
+                    workspace.claimAndOpen(url)
                 } else {
                     BufferRecovery.offer(in: workspace)
                 }
+                // Opens that arrived together before any window existed each
+                // get their own window now that one can be created.
+                WorkspaceWindows.routePending()
             }
             .onDisappear { Task { await workspace.close() } }
     }
@@ -6308,6 +6340,14 @@ enum WorkspaceWindows {
         pending.isEmpty ? nil : pending.removeFirst()
     }
 
+    /// Routes every open still waiting for a window.
+    static func routePending() {
+        guard openWindow != nil else { return }
+        let waiting = pending
+        pending.removeAll()
+        waiting.forEach { route($0) }
+    }
+
     /// The window whose project contains `url` shows it; otherwise the
     /// requesting window if it is empty, then any empty window, then a new
     /// window.
@@ -6324,7 +6364,7 @@ enum WorkspaceWindows {
             // The event can arrive while the app is inactive — present()
             // activates it and fronts the window.
             empty.present()
-            Task { await empty.open(url) }
+            empty.claimAndOpen(url)
         } else if let openWindow {
             NSApp.activate()
             openWindow(value: WindowOpenRequest(url: url))

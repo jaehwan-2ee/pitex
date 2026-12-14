@@ -18,6 +18,7 @@ products = Path(sys.argv[1]).resolve()
 check = r'''
 import AppKit
 import BuildCore
+import BuildFeature
 import DocumentSessionCore
 import PDFKit
 import ProjectFeature
@@ -545,6 +546,74 @@ import SyncTeXCore
         for _ in 0..<100 where workspace.projectWordCount != nil { try await Task.sleep(for: .milliseconds(50)) }
         require(workspace.projectWordCount == nil, "A file outside the pinned target's tree has no project word count")
 
+        // MAC-17: two independent mains in one folder. A's PDF is never shown,
+        // named or bound to SyncTeX for B, with or without B's own PDF.
+        let targets = root.appendingPathComponent("targets")
+        let mainA = targets.appendingPathComponent("a.tex"), mainB = targets.appendingPathComponent("b.tex")
+        let pdfA = targets.appendingPathComponent("a.pdf"), pdfB = targets.appendingPathComponent("b.pdf")
+        func requireBuilt(_ label: String) {
+            guard case .succeeded = workspace.buildState else {
+                print("FAIL build", label, workspace.buildState, workspace.buildLogText.suffix(5000)); fflush(nil); exit(1)
+            }
+        }
+        func shown() -> String { "\(String(describing: workspace.retainedPDF?.artifactPath)) for \(String(describing: workspace.retainedPDF?.sourceTarget))" }
+        await workspace.open(mainA)
+        require(workspace.buildSourceURL() == mainA, "targets/a.tex must build itself")
+        await startAndWaitForBuild()
+        requireBuilt("a.tex")
+        require(workspace.latestBuiltPDFName == "a.pdf" && workspace.retainedPDF?.sourceTarget == "a.tex",
+                "A's build must be A's preview, got \(shown())")
+        await workspace.activateDocument(mainB)
+        require(workspace.buildSourceURL() == mainB, "targets/b.tex must build itself")
+        require(workspace.retainedPDF == nil && workspace.latestBuiltPDFName == nil && workspace.syncTeXBinding == nil,
+                "B without its own PDF must show nothing, got \(shown())")
+        if case .succeeded = workspace.buildState { require(false, "A's build result must not stand as B's") }
+        await startAndWaitForBuild()
+        requireBuilt("b.tex")
+        await workspace.activateDocument(mainA)
+        require(workspace.retainedPDF?.artifactPath == "a.pdf" && workspace.retainedPDF?.sourceTarget == "a.tex",
+                "A must find its own PDF beside it after B was built, got \(shown())")
+        await workspace.activateDocument(mainB)
+        require(workspace.retainedPDF?.artifactPath == "b.pdf" && workspace.retainedPDF?.sourceTarget == "b.tex",
+                "B must show its own PDF, got \(shown())")
+        print("PASS each main shows only its own PDF")
+
+        // MAC-26: a manual build of A held at its save while B is activated
+        // still builds A, and nothing is built for B.
+        actor BuildGate {
+            var entered = false
+            private var open = false
+            private var waiter: CheckedContinuation<Void, Never>?
+            func hold() async {
+                entered = true
+                if !open { await withCheckedContinuation { waiter = $0 } }
+            }
+            func release() { open = true; waiter?.resume(); waiter = nil }
+        }
+        await workspace.activateDocument(mainA)
+        try FileManager.default.removeItem(at: pdfA)
+        try FileManager.default.removeItem(at: pdfB)
+        let buildGate = BuildGate()
+        workspace.buildSaveProbe = { await buildGate.hold() }
+        await workspace.startBuild()
+        var gateTries = 0
+        while await !buildGate.entered, gateTries < 250 { gateTries += 1; try await Task.sleep(for: .milliseconds(20)) }
+        require(await buildGate.entered, "The manual build of a.tex never reached its save")
+        workspace.buildSaveProbe = nil
+        await workspace.activateDocument(mainB)
+        require(workspace.buildSourceURL() == mainB, "b.tex must be the target while A's build saves")
+        await buildGate.release()
+        while let task = workspace.activeBuildTask {
+            await task.value
+            if workspace.activeBuildTask == task { break }
+        }
+        require(FileManager.default.fileExists(atPath: pdfA.path) && !FileManager.default.fileExists(atPath: pdfB.path),
+                "A's build request must build a.tex only, a.pdf=\(FileManager.default.fileExists(atPath: pdfA.path)) b.pdf=\(FileManager.default.fileExists(atPath: pdfB.path))")
+        require(workspace.latestBuiltPDF == BuiltPDF(path: "a.pdf", source: "a.tex") && workspace.latestBuiltPDFName == nil,
+                "A's build is recorded as A's, never named for B: \(String(describing: workspace.latestBuiltPDF))")
+        require(workspace.retainedPDF?.artifactPath != "a.pdf", "A's PDF must not be shown under B, got \(shown())")
+        print("PASS a manual build keeps the main it was asked for")
+
         // Submission bundle: each chapter's own \graphicspath finds its own
         // plot.png and a linked figure ships under its own name, so the staged
         // entries compile, with and without flattening, in both chapter orders.
@@ -664,6 +733,8 @@ MainTarget.
     for name in ['first', 'second']:
         write('roots/' + name + '.tex', '\\documentclass{article}\n\\begin{document}\n\\input{chapters/shared}\n\\end{document}\n')
     write('roots/chapters/shared.tex', 'Shared source.\n')
+    for name in ['a', 'b']:
+        write('targets/' + name + '.tex', '\\documentclass{article}\n\\begin{document}\nTarget ' + name + '.\n\\end{document}\n')
     write('roots/chapters/hinted.tex', '% !TeX root = "../second"\nExplicit source.\n')
     write('roots/chapters/cycle-a.tex', '% !TeX root = cycle-b.tex\n')
     write('roots/chapters/cycle-b.tex', '% !TeX root = cycle-a.tex\n')
