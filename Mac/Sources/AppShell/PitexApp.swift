@@ -1087,8 +1087,10 @@ final class WorkspaceModel: ObservableObject {
         // Name choice and write as one step against a remote sync commit.
         await MirrorWrites.shared.enter()
         let url = ProjectTemplate.untitledURL(in: root, fileExtension: format.fileExtension)
+        // Expects no file: one that appeared at the chosen name since is never replaced.
+        let saved = FoundationAtomicDocumentStore().save(text: format.initialText, to: url, expectedBaselineHash: nil, inside: root)
         let written = Result {
-            try format.initialText.write(to: url, atomically: true, encoding: .utf8)
+            guard case .saved? = saved else { throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path]) }
         }
         MirrorWrites.shared.leave()
         do {
@@ -4213,27 +4215,34 @@ final class WorkspaceModel: ObservableObject {
         if root != nil, !ensureWritableProject() {
             throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: url.path])
         }
-        let text = try BibliographyImport.appending(entries, to: exists ? Self.readExactUTF8(url) : "")
         await MirrorWrites.shared.enter()
         guard owns(origin) else {
             MirrorWrites.shared.leave()
             throw CancellationError()
         }
-        let written: Result<Void, any Error>
-        if let root {
-            // Created only where it stays inside the project, and only if still missing.
-            switch FoundationAtomicDocumentStore().save(text: text, to: url, expectedBaselineHash: nil, inside: root) {
-            case .saved?: written = .success(())
-            default: written = .failure(failure)
+        // Read under the gate, with no suspension before the write, and write
+        // against the bytes read: another import into the same shared .bib,
+        // or any other change since, fails this one instead of being lost (MAC-11).
+        let disk = Result { FileManager.default.fileExists(atPath: url.path) ? try Self.readExactUTF8(url) : nil }
+        let written: DocumentSaveOutcome?
+        switch disk {
+        case let .success(diskText):
+            let text = BibliographyImport.appending(entries, to: diskText ?? "")
+            let baseline = diskText.map(DiskContentHash.hashing)
+            if let root {
+                // Written only where it stays inside the project.
+                written = FoundationAtomicDocumentStore().save(text: text, to: url, expectedBaselineHash: baseline, inside: root)
+            } else {
+                written = FoundationAtomicDocumentStore().save(text: text, to: url, expectedBaselineHash: baseline)
             }
-        } else {
-            written = Result { try text.write(to: url, atomically: true, encoding: .utf8) }
+        case .failure:
+            written = nil
         }
         MirrorWrites.shared.leave()
-        try written.get()
+        guard case .saved? = written, case let .success(diskText) = disk else { throw failure }
         Task { await uploadDiskEdits([url]) }
-        if exists { scheduleStructureRefresh() } else { await rescanProjectNow() }
-        return exists ? nil : url
+        if diskText != nil { scheduleStructureRefresh() } else { await rescanProjectNow() }
+        return diskText != nil ? nil : url
     }
 
     /// GETs `address` for a reference import like the Linux `curl -f
