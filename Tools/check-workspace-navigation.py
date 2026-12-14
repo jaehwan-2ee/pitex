@@ -674,6 +674,13 @@ import SyncTeXCore
         try await press("x", keyCode: 7)
         require(editor.string == "alpha alpha\nxbody",
                 "Typing after a jump must edit only the new caret, got \(editor.string.debugDescription)")
+        // R5M-03: a TODO in a file with mixed line endings is the line a jump reaches.
+        try await setEditorText("a\rb\n% TODO: x\n")
+        let mixedTodo = WorkspaceModel.parseTodos(editor.string, file: "mixed.tex", url: URL(fileURLWithPath: "/mixed.tex"))
+        require(mixedTodo.count == 1, "the mixed-ending fixture has one TODO: \(mixedTodo)")
+        workspace.jumpTo(line: mixedTodo[0].line)
+        try await settle()
+        require(editor.selectedRange().location == 4, "a TODO jump in a CR/LF file landed at \(editor.selectedRange())")
         try await setEditorText("alpha alpha\nbody")
         editor.setSelectedRange(NSRange(location: 0, length: 5))
         try await occurrenceCommand(.pitexAddNextOccurrence)

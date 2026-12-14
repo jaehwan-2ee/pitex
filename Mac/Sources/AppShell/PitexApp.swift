@@ -2852,6 +2852,14 @@ final class WorkspaceModel: ObservableObject {
 
     /// The 1-based line and the UTF-16 column of `offset` in `text`, with
     /// lines ending at LF, CRLF or a lone CR, as TeX ends them.
+    /// 1-based line and UTF-16 column of `utf8Offset` in `source`, whose `lines` count UTF-8.
+    nonisolated static func lineAndColumn(in source: String, utf8Offset: Int, lines: TeXLines) -> (line: Int, column: Int) {
+        let line = lines.line(at: utf8Offset)
+        let start = lines.start(ofLine: line)
+        let prefix = source.utf8.dropFirst(start).prefix(max(0, utf8Offset - start))
+        return (line, String(decoding: prefix, as: UTF8.self).utf16.count)
+    }
+
     nonisolated static func lineAndColumn(in text: String, at offset: Int) -> (line: Int, column: Int) {
         let lines = LineBlock.lines((text as NSString).substring(to: offset))
         let current = lines.last.flatMap { $0.terminator.isEmpty ? $0.body : nil }
@@ -2993,19 +3001,15 @@ final class WorkspaceModel: ObservableObject {
         // The live text view is authoritative — documentSnapshot trails edits
         // made since the last flush, which would misplace the caret.
         let nsText = editor.textView.string as NSString
-        var location = 0
-        var currentLine = 1
-        while currentLine < line {
-            let nextRange = nsText.range(of: "\n", options: [], range: NSRange(location: location, length: nsText.length - location))
-            guard nextRange.location != NSNotFound else { break }
-            location = nextRange.location + 1
-            currentLine += 1
-        }
+        // Lines as TeX, SyncTeX, the index and TODOs count them (LF, CRLF, CR).
+        let location = TeXLines(editor.textView.string.utf16).start(ofLine: line)
         var contentsEnd = location
         nsText.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: location, length: 0))
         let target = location + min(max(column, 0), contentsEnd - location)
         if let folds = editor.textView.layoutManager?.delegate as? FoldEngine {
-            for region in folds.regions where region.folded && region.hiddenLineRange.contains(currentLine - 1) {
+            // Fold regions number lines the editor's way.
+            let foldLine = EditorContainerView.Coordinator.lineAndColumn(for: target, in: editor.textView).0 - 1
+            for region in folds.regions where region.folded && region.hiddenLineRange.contains(foldLine) {
                 folds.unfold(atLine: region.headerLine)
             }
         }
@@ -3667,26 +3671,11 @@ final class WorkspaceModel: ObservableObject {
         func relative(_ id: String) -> String? { id.hasPrefix(rootPrefix) ? String(id.dropFirst(rootPrefix.count)) : nil }
         func url(_ id: String) -> URL { relative(id).map { projectURL.appendingPathComponent($0) } ?? URL(fileURLWithPath: id) }
         // UTF-8 offsets of line starts per indexed file, built once off the main actor.
-        let lineStarts: [String: [Int]] = index.snapshots.mapValues { snapshot in
-            var starts = [0]
-            func scan(_ buf: UnsafeBufferPointer<UInt8>) {
-                for offset in 0..<buf.count where buf[offset] == 10 { starts.append(offset + 1) }
-            }
-            if snapshot.source.utf8.withContiguousStorageIfAvailable(scan) == nil {
-                for (offset, byte) in snapshot.source.utf8.enumerated() where byte == 10 { starts.append(offset + 1) }
-            }
-            return starts
-        }
+        let lineStarts: [String: TeXLines] = index.snapshots.mapValues { TeXLines($0.source.utf8) }
         // 1-based line and UTF-16 column of a UTF-8 offset in an indexed file.
         func position(_ id: String, _ utf8Offset: Int) -> (line: Int, column: Int) {
-            guard let source = index.snapshots[id]?.source, let starts = lineStarts[id] else { return (1, 0) }
-            var lo = 0, hi = starts.count - 1
-            while lo < hi {
-                let mid = (lo + hi + 1) / 2
-                if starts[mid] <= utf8Offset { lo = mid } else { hi = mid - 1 }
-            }
-            let prefix = source.utf8.dropFirst(starts[lo]).prefix(max(0, utf8Offset - starts[lo]))
-            return (lo + 1, String(decoding: prefix, as: UTF8.self).utf16.count)
+            guard let source = index.snapshots[id]?.source, let lines = lineStarts[id] else { return (1, 0) }
+            return Self.lineAndColumn(in: source, utf8Offset: utf8Offset, lines: lines)
         }
 
         let outline = index.recursiveOutline(from: indexed.root).map { item in
@@ -3796,12 +3785,8 @@ final class WorkspaceModel: ObservableObject {
         let active = activeDocumentURL.flatMap { url in projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } }
         var caret = (0, 0)
         if let textView = environment?.editor.textView {
-            let text = textView.string as NSString
-            let location = min(textView.selectedRange().location, text.length)
-            let newline = text.range(of: "\n", options: .backwards, range: NSRange(location: 0, length: location))
-            let lineStart = newline.location == NSNotFound ? 0 : NSMaxRange(newline)
-            let line = text.substring(to: location).utf16.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
-            caret = (line, location - lineStart)
+            let text = textView.string
+            caret = Self.lineAndColumn(in: text, at: min(textView.selectedRange().location, (text as NSString).length))
         }
         if let target = Self.issueStep(issues, active: active, caret: caret, forward: forward) {
             await open(target)
@@ -4625,9 +4610,8 @@ final class WorkspaceModel: ObservableObject {
             return
         }
         let source = indexed.index.snapshots[location.sourceID]?.source ?? ""
-        let lines = source.utf8.prefix(location.range.utf8Offset).split(separator: 10, omittingEmptySubsequences: false)
-        await reveal(file: isActiveDocument(url) ? nil : url, line: lines.count,
-                     column: lines.last.map { String(decoding: $0, as: UTF8.self).utf16.count } ?? 0)
+        let place = Self.lineAndColumn(in: source, utf8Offset: location.range.utf8Offset, lines: TeXLines(source.utf8))
+        await reveal(file: isActiveDocument(url) ? nil : url, line: place.line, column: place.column)
     }
 
     /// F2 and F12 belong to the focused view: the editor runs `command`;
@@ -5203,14 +5187,10 @@ final class WorkspaceModel: ObservableObject {
 
     nonisolated static func parseBibliographyItems(in text: String, url: URL, root: URL?) -> [BibliographyItem] {
         let name = (try? relativePath(for: url, root: root ?? url.deletingLastPathComponent()).rawValue) ?? url.lastPathComponent
-        let bytes = Array(text.utf8)
-        var line = 1
-        var counted = 0
+        let lines = TeXLines(text.utf8)
         return LanguageIndex.bibliographyEntries(in: text).map { entry in
             let offset = entry.range.utf8Offset
-            line += bytes[counted..<offset].reduce(0) { $1 == 10 ? $0 + 1 : $0 }
-            counted = offset
-            return BibliographyItem(id: "\(url.path)#\(offset)", entry: entry, file: name, url: url, line: line)
+            return BibliographyItem(id: "\(url.path)#\(offset)", entry: entry, file: name, url: url, line: lines.line(at: offset))
         }
     }
 
