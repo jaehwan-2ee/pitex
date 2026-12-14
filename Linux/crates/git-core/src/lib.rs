@@ -70,6 +70,9 @@ pub struct GitStatus {
     pub behind: u32,
     pub staged: Vec<GitChange>,
     pub unstaged: Vec<GitChange>,
+    /// Tracked or staged entries left out of `staged`/`unstaged` because
+    /// their names are not UTF-8. A commit would include them unseen.
+    pub hidden: usize,
 }
 
 /// A changed path inside one commit (`git show --name-status`).
@@ -523,7 +526,9 @@ impl GitStatus {
     /// `commit -a` when nothing else is staged. Not while a file is unmerged:
     /// `commit -a` would commit its conflict markers.
     pub fn has_committable_changes(&self) -> bool {
-        self.has_committable_staged_changes()
+        // Hidden entries keep Commit enabled so it can say why it refuses.
+        self.hidden > 0
+            || self.has_committable_staged_changes()
             || (self.unstaged.iter().any(|c| c.kind != GitChangeKind::Untracked)
                 && !self.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted))
     }
@@ -560,7 +565,7 @@ pub fn commit_failure_rollback_args(status: &GitStatus) -> Option<Vec<String>> {
 /// message.
 pub fn commit_steps(status: &GitStatus, message: &str) -> Option<Vec<Vec<String>>> {
     let message = message.trim();
-    if message.is_empty() || !status.has_committable_changes() {
+    if message.is_empty() || status.hidden > 0 || !status.has_committable_changes() {
         return None;
     }
     Some(vec![
@@ -1373,6 +1378,7 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
     let mut behind = 0;
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
+    let mut hidden = 0;
 
     let mut fields = raw
         .as_ref()
@@ -1398,6 +1404,7 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
             std::str::from_utf8(&bytes[3..]),
             source.map(std::str::from_utf8).transpose(),
         ) else {
+            hidden += usize::from(!matches!((x, y), ('?', '?') | ('!', '!')));
             continue;
         };
         let path = path.to_string();
@@ -1464,6 +1471,7 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
         behind,
         staged,
         unstaged,
+        hidden,
     }
 }
 
@@ -1882,6 +1890,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_counts_hidden_tracked_entries_and_commit_refuses_them() {
+        let s = parse_status(&b"## main\0A  a\xFF.tex\0 M b\xFF.tex\0?? c\xFF.tex\0 M ok.tex\0"[..], "/r");
+        assert_eq!(s.hidden, 2);
+        assert_eq!(s.unstaged.len(), 1);
+        assert!(s.has_committable_changes());
+        assert_eq!(commit_steps(&s, "msg"), None);
+        assert_eq!(parse_status(&b"?? c\xFF.tex\0"[..], "/r").hidden, 0);
+    }
+
+    #[test]
     fn snapshot_files_lists_present_files_only() {
         let raw = " M a.tex\0?? sub/new.tex\0 D gone.tex\0D  staged-gone.tex\0R  new.tex\0old.tex\0UD theirs.tex\0DD both.tex\0?? nested/\0";
         assert_eq!(snapshot_files(raw), ["a.tex", "sub/new.tex", "new.tex", "theirs.tex"]);
@@ -1903,6 +1921,7 @@ mod tests {
     fn commit_with_nothing_staged_commits_tracked_changes_only() {
         let change = |path: &str, kind, staged| GitChange { path: path.into(), original_path: None, kind, staged };
         let status = |staged: Vec<GitChange>, unstaged: Vec<GitChange>| GitStatus {
+            hidden: 0,
             root: "/p".into(),
             repo_name: "p".into(),
             branch: "main".into(),

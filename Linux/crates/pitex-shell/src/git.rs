@@ -771,6 +771,12 @@ impl WorkspaceModel {
     }
 
     pub fn git_commit(&mut self) {
+        if let Some(hidden) = self.git_status.as_ref().map(|status| status.hidden).filter(|&n| n > 0) {
+            self.git_error = Some(format!(
+                "{hidden} changed file(s) have names Pitex cannot show, so a commit here could include them unseen. Commit from a terminal."
+            ));
+            return;
+        }
         let Some((steps, rollback)) = self.git_status.as_ref().and_then(|status| {
             let steps = git_core::commit_steps(status, &self.git_commit_message)?;
             Some((steps, git_core::commit_failure_rollback_args(status)))
@@ -1848,6 +1854,43 @@ mod tests {
         action: fn(&mut WorkspaceModel, &GitChange),
     ) -> Option<String> {
         act_on_row(project, listed_row(project, path, staged), action)
+    }
+
+    /// LX-06: a staged name the panel cannot show must not widen or hide
+    /// the commit's scope.
+    #[cfg(unix)]
+    #[test]
+    fn commit_refuses_while_status_hides_an_entry() {
+        use std::os::unix::ffi::OsStrExt;
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("paper.tex"), "base\n").unwrap();
+        let head = project.commit("base");
+        std::fs::write(project.0.join("paper.tex"), "left unstaged\n").unwrap();
+        let raw = project.0.join(std::ffi::OsStr::from_bytes(b"a\xFF.tex"));
+        if std::fs::write(&raw, "raw\n").is_err() {
+            return eprintln!("skipped: the file system refuses non-UTF-8 names");
+        }
+        std::process::Command::new("git").arg("add").arg("--").arg(&raw).current_dir(&project.0).status().unwrap();
+        let status = listed_status(&project);
+        assert!(status.staged.is_empty());
+        assert_eq!(status.hidden, 1);
+        assert!(git_core::commit_steps(&status, "msg").is_none());
+        let mut model = WorkspaceModel::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.git_status = Some(status);
+        model.git_commit_message = "msg".into();
+        model.git_commit();
+        assert!(!model.git_busy);
+        assert!(model.git_error.as_ref().is_some_and(|e| e.contains("1 changed file")), "{:?}", model.git_error);
+        assert_eq!(run_git(&project.0, ["rev-parse", "HEAD"]).unwrap().trim(), head);
+        // An untracked unrepresentable name does not change the commit's scope.
+        std::process::Command::new("git").args(["rm", "-q", "--cached", "--"]).arg(&raw).current_dir(&project.0).status().unwrap();
+        let status = listed_status(&project);
+        assert_eq!(status.hidden, 0);
+        assert!(git_core::commit_steps(&status, "msg").is_some());
     }
 
     /// LX-05: Discard binds to what the row held when its prompt opened.
