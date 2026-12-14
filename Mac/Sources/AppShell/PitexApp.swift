@@ -3471,7 +3471,7 @@ final class WorkspaceModel: ObservableObject {
                                              bibtexCache: &bibtexCache)
         let indexedStructure = buildIndexedStructure(indexed, projectURL: root)
         // An unsettled .bib gets a key of its own, so it is parsed again.
-        let key = bibFiles.map { "\($0.path)#\(settledStamp($0).map { "\($0)" } ?? UUID().uuidString)" }
+        let key = bibFiles.map { "\($0.path)#\(modificationTime($0).map { "\($0)" } ?? UUID().uuidString)" }
         let tex = files.filter { $0.pathExtension.lowercased() == "tex" }
         let stamps = settledStamps(tex)
         let todos = scanTodos(
@@ -3492,16 +3492,16 @@ final class WorkspaceModel: ObservableObject {
         )
     }
 
-    /// The file's version as `stat` tells it (device, inode, size, both
-    /// times), or nil while it is so recent that a write in the same clock
+    /// The file's modification as `stat` tells it (device, inode, size, both
+    /// times: a `DiskStamp`), or nil while it is so recent that a write in the same clock
     /// tick could leave it as it is: nothing keyed on it is kept (MAC-28).
-    nonisolated private static func settledStamp(_ file: URL) -> TeXProjectResolver.DiskStamp? {
+    nonisolated private static func modificationTime(_ file: URL) -> TeXProjectResolver.DiskStamp? {
         guard let stamp = TeXProjectResolver.DiskStamp(file), !stamp.isRecent(Date()) else { return nil }
         return stamp
     }
 
     nonisolated private static func settledStamps(_ files: [URL]) -> [URL: TeXProjectResolver.DiskStamp] {
-        Dictionary(files.compactMap { file in settledStamp(file).map { (file, $0) } }, uniquingKeysWith: { first, _ in first })
+        Dictionary(files.compactMap { file in modificationTime(file).map { (file, $0) } }, uniquingKeysWith: { first, _ in first })
     }
 
     /// A resolver parse of `file` still true of the disk version `stamp`.
