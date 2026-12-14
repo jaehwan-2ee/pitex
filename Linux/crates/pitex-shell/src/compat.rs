@@ -538,7 +538,12 @@ pub fn run_in_external_terminal(command: &str, dir: Option<&Path>) -> bool {
 /// command finishes so sign-in output remains readable.
 #[cfg(unix)]
 fn spawn_external_terminal(command: &str, dir: Option<&Path>) -> bool {
-    let dir_arg = dir.map(|d| d.to_string_lossy().into_owned());
+    // The native folder name: a lossy one could name another folder.
+    let dir_arg = dir.map(|d| {
+        let mut arg = std::ffi::OsString::from("--working-directory=");
+        arg.push(d);
+        arg
+    });
     let hold = format!("{command}; exec bash");
     let candidates: [(&str, Vec<String>); 4] = [
         (
@@ -561,7 +566,7 @@ fn spawn_external_terminal(command: &str, dir: Option<&Path>) -> bool {
         // inherit the app's cwd.
         if let Some(d) = &dir_arg {
             if matches!(bin, "kgx" | "gnome-terminal") {
-                cmd.arg(format!("--working-directory={d}"));
+                cmd.arg(d);
             }
         }
         if cmd.args(&args).spawn().is_ok() {

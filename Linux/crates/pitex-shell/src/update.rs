@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const USER_AGENT: &str = "pitex-update";
 
@@ -38,7 +39,7 @@ pub enum InstallOutcome {
     ManualFallback,
 }
 
-pub(crate) fn curl(arguments: &[&str], timeout_secs: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn curl(arguments: &[impl AsRef<std::ffi::OsStr>], timeout_secs: u64) -> Result<Vec<u8>, String> {
     let mut command = Command::new("curl");
     command
         .arg("--max-time")
@@ -241,6 +242,38 @@ fn release_install() {
     CLAIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
 }
 
+/// Set while an install command waits or runs in a terminal window.
+static IN_TERMINAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const IN_TERMINAL_MESSAGE: &str = "The update is already being installed in a terminal window.";
+
+/// `command` wrapped so the terminal holds `lock` while it runs; closing
+/// the window ends `flock` and frees it too.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn terminal_command_holding(lock: &Path, command: &str) -> String {
+    format!("flock {} sh -c {}", shell_quote(&lock.to_string_lossy()), shell_quote(command))
+}
+
+/// After a terminal took the install: this window's claim, which other
+/// windows see, and `IN_TERMINAL`, which this window sees, stay until the
+/// terminal has held `lock` and let it go. A terminal that never takes it
+/// within `start` gives the claim back.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn hold_claim_for_terminal(lock: PathBuf, start: Duration, poll: Duration) {
+    IN_TERMINAL.store(true, std::sync::atomic::Ordering::Release);
+    std::thread::spawn(move || {
+        let held = || matches!(document_session_core::try_lock_file(&lock, true), Ok(None));
+        let deadline = std::time::Instant::now() + start;
+        while !held() && std::time::Instant::now() < deadline {
+            std::thread::sleep(poll);
+        }
+        while held() {
+            std::thread::sleep(poll);
+        }
+        release_install();
+        IN_TERMINAL.store(false, std::sync::atomic::Ordering::Release);
+    });
+}
+
 /// Download the asset and install it. Every call downloads into its own
 /// request directory, so another window fetching the same release — or
 /// failing halfway — never rewrites the file this call installs. One
@@ -250,11 +283,15 @@ pub fn download_and_install(info: &UpdateInfo) -> Result<InstallOutcome, String>
     let Ok(_installing) = INSTALLING.try_lock() else {
         return Err("Another update is already being installed.".to_string());
     };
+    if IN_TERMINAL.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(IN_TERMINAL_MESSAGE.to_string());
+    }
     let root = download_directory()?;
     claim_install(&root)?;
     let downloaded = download_into(&root, info);
     let outcome = downloaded.as_ref().map_err(String::clone).and_then(|downloaded| install(downloaded, info));
-    if !matches!(outcome, Ok(InstallOutcome::ExitRequested)) {
+    // A terminal install keeps the claim until its command ends (`hold_claim_for_terminal`).
+    if !matches!(outcome, Ok(InstallOutcome::ExitRequested | InstallOutcome::HandedToTerminal)) {
         release_install();
     }
     let downloaded = downloaded?;
@@ -274,7 +311,9 @@ fn download_into(root: &Path, info: &UpdateInfo) -> Result<PathBuf, String> {
     let request = root.join(crate::model::uuid_v4());
     std::fs::create_dir_all(&request).map_err(|e| e.to_string())?;
     let path = request.join(&info.asset_name);
-    if let Err(error) = curl(&["-fSL", "-o", &path.to_string_lossy(), &info.asset_url], 600) {
+    // The native path: a lossy one would write somewhere `install` never reads.
+    let arguments: [&std::ffi::OsStr; 4] = ["-fSL".as_ref(), "-o".as_ref(), path.as_os_str(), info.asset_url.as_ref()];
+    if let Err(error) = curl(&arguments, 600) {
         let _ = std::fs::remove_dir_all(&request);
         return Err(error);
     }
@@ -337,10 +376,11 @@ fn install_impl(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, 
         _ => {}
     }
     // No polkit agent (or it failed): hand the install to the user.
-    if crate::compat::run_in_external_terminal(
-        &format!("sudo apt install -y {}; rm -rf -- {}", shell_quote(&deb), shell_quote(&staging.to_string_lossy())),
-        None,
-    ) {
+    // In the staging folder: an ASCII path `flock` and this process both name exactly.
+    let lock = staging.join("terminal.lock");
+    let command = format!("sudo apt install -y {}; rm -rf -- {}", shell_quote(&deb), shell_quote(&staging.to_string_lossy()));
+    if crate::compat::run_in_external_terminal(&terminal_command_holding(&lock, &command), None) {
+        hold_claim_for_terminal(lock, Duration::from_secs(60), Duration::from_millis(250));
         return Ok(InstallOutcome::HandedToTerminal);
     }
     reveal(&staged);
@@ -703,6 +743,64 @@ mod tests {
         assert!(install(&package, &info).is_err());
         let staged = PathBuf::from(std::fs::read_to_string(&observed).unwrap());
         assert!(!staged.parent().unwrap().exists(), "Query failure left staging behind");
+    }
+
+    /// LX-32: after the automatic install fails, the terminal install keeps
+    /// the cross-window claim and refuses a second request in this window
+    /// until the terminal command exits.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn terminal_install_holds_the_claim_until_its_command_exits() {
+        if std::env::var("PITEX_UPDATE_INSTALL_TEST_CHILD").as_deref() != Ok("1") {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "update::tests::terminal_install_holds_the_claim_until_its_command_exits", "--nocapture"])
+                .env("PITEX_UPDATE_INSTALL_TEST_CHILD", "1")
+                .output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "Isolated updater check failed:\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let on_path = |tool: &str| std::env::var_os("PATH")
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()));
+        if !on_path("flock") || !on_path("curl") || !on_path("bash") {
+            return eprintln!("skipped: flock, curl or bash is not installed");
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("terminal-claim");
+        let stand_in = |name: &str, body: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let (started, go) = (root.join("sudo-started"), root.join("sudo-go"));
+        stand_in("pkexec", "exit 1");
+        // A terminal: runs `-- bash -c ...` on its own and returns at once.
+        stand_in("kgx", "shift; (\"$@\" </dev/null >/dev/null 2>&1 &)");
+        stand_in("sudo", &format!("touch {}; while [ ! -e {} ]; do sleep 0.05; done", shell_quote(&started.to_string_lossy()), shell_quote(&go.to_string_lossy())));
+        std::env::set_var("PATH", std::env::join_paths(std::iter::once(root.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap());
+        std::env::set_var("XDG_CACHE_HOME", root.join("cache"));
+        std::fs::write(root.join("asset.deb"), "package").unwrap();
+        let info = UpdateInfo { tag: "v9.0.0".into(), asset_name: "update.deb".into(), asset_url: format!("file://{}", root.join("asset.deb").display()) };
+        let wait = |label: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        assert!(matches!(download_and_install(&info), Ok(InstallOutcome::HandedToTerminal)));
+        wait("the terminal command started", &|| started.exists());
+        assert_eq!(download_and_install(&info).unwrap_err(), IN_TERMINAL_MESSAGE);
+        let lock = download_directory().unwrap().join("install.lock");
+        assert!(document_session_core::try_lock_file(&lock, true).unwrap().is_none(), "another window could start an install");
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(IN_TERMINAL.load(std::sync::atomic::Ordering::Acquire), "the claim ended while the command ran");
+
+        std::fs::write(&go, "").unwrap();
+        wait("the claim was released", &|| !IN_TERMINAL.load(std::sync::atomic::Ordering::Acquire));
+        assert!(document_session_core::try_lock_file(&lock, true).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]

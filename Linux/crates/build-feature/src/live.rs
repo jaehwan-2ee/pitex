@@ -251,6 +251,12 @@ impl LiveCompileScheduler {
         requests
     }
 
+    /// Cancel Build: a manual request still queued behind the active run
+    /// must not start when that run ends.
+    pub fn cancel_queued_manual(&mut self) {
+        self.queued_manual = false;
+    }
+
     /// Timer poll: emit the pending live start once its deadline passed,
     /// the slot is free and no IME composition is in progress. Emits at
     /// most one start per poll.
@@ -482,6 +488,20 @@ mod tests {
         let next = live_start(&s.poll(1_600, false));
         let (status, _) = s.completed(next, 2_000, false);
         assert_eq!(status, LiveCompletion::Current(next));
+    }
+
+    /// LX-24 sibling: Cancel Build while a manual run waits behind a live
+    /// run leaves nothing to start when the live run ends.
+    #[test]
+    fn cancelled_queued_manual_does_not_start() {
+        let mut s = enabled();
+        s.note_edit(0);
+        let live = live_start(&s.poll(700, false));
+        assert_eq!(s.request_manual(), [LiveRequest::Cancel { token: live }]);
+        s.cancel_queued_manual();
+        let (_, requests) = s.completed(live, 1_000, false);
+        assert!(requests.is_empty(), "{requests:?}");
+        assert!(s.active().is_none());
     }
 
     #[test]

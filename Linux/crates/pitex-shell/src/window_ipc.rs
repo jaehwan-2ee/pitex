@@ -81,6 +81,14 @@ fn is_pid_entry(path: &Path, extension: &str) -> bool {
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// `file` as the text of an `OPEN` line, or `None` when the line could not
+/// carry it unchanged: a lossy name (byte FF) or a line break would make
+/// the peer show another file. Such a file is not offered; this window
+/// opens it itself.
+fn request_path(file: &Path) -> Option<&str> {
+    file.to_str().filter(|path| !path.contains(['\n', '\r']))
+}
+
 /// Time left before `deadline`, or `TimedOut` once it has passed (a zero
 /// socket timeout would mean "wait forever" or be rejected).
 fn remaining(deadline: Instant) -> std::io::Result<Duration> {
@@ -275,6 +283,9 @@ pub fn stop() {
 
 #[cfg(unix)]
 fn peers(dir: &Path, file: &Path) -> Vec<(PathBuf, String)> {
+    let Some(path) = request_path(file) else {
+        return Vec::new();
+    };
     let own = own_socket();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -283,7 +294,7 @@ fn peers(dir: &Path, file: &Path) -> Vec<(PathBuf, String)> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| *p != own && is_app_socket(p))
-        .map(|p| (p, format!("OPEN {}\n", file.display())))
+        .map(|p| (p, format!("OPEN {path}\n")))
         .collect()
 }
 
@@ -430,6 +441,9 @@ fn parse_request(line: &str) -> Option<(&str, PathBuf)> {
 
 #[cfg(windows)]
 fn peers(dir: &Path, file: &Path) -> Vec<((PathBuf, u16), String)> {
+    let Some(path) = request_path(file) else {
+        return Vec::new();
+    };
     let own = own_entry();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -440,7 +454,7 @@ fn peers(dir: &Path, file: &Path) -> Vec<((PathBuf, u16), String)> {
         .filter(|p| *p != own && is_app_entry(p))
         .filter_map(|entry| {
             let (port, token) = read_entry(&entry)?;
-            Some(((entry, port), format!("OPEN {token} {}\n", file.display())))
+            Some(((entry, port), format!("OPEN {token} {path}\n")))
         })
         .collect()
 }
@@ -522,6 +536,43 @@ mod tests {
             });
         });
         (shown, server)
+    }
+
+    /// LX-19: a name the text line cannot carry unchanged is never offered,
+    /// so no peer can show a sibling whose name differs by byte FF versus
+    /// U+FFFD, or is cut at a line break; this window opens it instead.
+    #[cfg(unix)]
+    #[test]
+    fn unrepresentable_names_are_not_offered() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = test_dir("unrepresentable");
+        let raw = dir.join(std::ffi::OsStr::from_bytes(b"a\xFF.tex"));
+        let broken = dir.join("a.tex\nb.tex");
+        assert_eq!(request_path(&raw), None);
+        assert_eq!(request_path(&broken), None);
+        assert_eq!(request_path(&dir.join("a\r.tex")), None);
+        let sibling = dir.join("a\u{FFFD}.tex");
+        assert_eq!(request_path(&sibling), sibling.to_str());
+        let shown = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = Listener::bind(dir.join("1234.sock")).unwrap();
+        let record = shown.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let record = record.clone();
+                let _ = answer_with(stream, parse_request, |_| true, move |file| record.lock().unwrap().push(file));
+            }
+        });
+        assert!(peers(&dir, &raw).is_empty() && peers(&dir, &broken).is_empty());
+        assert!(!offer_in_dir(&dir, &raw, soon()));
+        assert!(!offer_in_dir(&dir, &broken, soon()));
+        // The UTF-8 sibling itself still routes, exactly.
+        assert!(offer_in_dir(&dir, &sibling, soon()));
+        let deadline = Instant::now() + TIMEOUT;
+        while shown.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*shown.lock().unwrap(), [sibling]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A live peer that owns the file answers MINE, gets SHOW and shows it.
