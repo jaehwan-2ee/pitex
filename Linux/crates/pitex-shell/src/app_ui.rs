@@ -11977,8 +11977,31 @@ fn open_in_new_window(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `run_with_args` takes UTF-8 text. A native argument that is not (a
+/// Linux file name with byte FF) travels as its `file://` URI, which
+/// GApplication opens as the same bytes; `std::env::args` would panic.
+fn startup_args(args: impl IntoIterator<Item = std::ffi::OsString>, cwd: &Path) -> Result<Vec<String>, String> {
+    args.into_iter()
+        .enumerate()
+        .map(|(index, arg)| match arg.into_string() {
+            Ok(text) => Ok(text),
+            Err(raw) if index == 0 => Ok(raw.to_string_lossy().into_owned()),
+            Err(raw) => glib::filename_to_uri(cwd.join(&raw), None).map(String::from).map_err(|error| {
+                format!("Pitex cannot open {}: {error}", Path::new(&raw).display())
+            }),
+        })
+        .collect()
+}
+
 pub fn run(app_version: &str) -> i32 {
-    let mut args: Vec<String> = std::env::args().collect();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut args = match startup_args(std::env::args_os(), &cwd) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
     let new_window = args.iter().position(|a| a == NEW_WINDOW_FLAG).map(|i| args.remove(i)).is_some();
     let mut flags = gio::ApplicationFlags::HANDLES_OPEN;
     if new_window {
@@ -19509,3 +19532,32 @@ mod languagetool_gtk_tests {
     }
 }
 
+
+#[cfg(all(test, unix))]
+mod startup_args_tests {
+    use super::*;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    /// LX-18: a launcher's byte-FF file name reaches the open handler as
+    /// the same native path; UTF-8 arguments, Korean included, pass as is.
+    #[test]
+    fn non_utf8_arguments_open_as_the_same_native_path() {
+        let cwd = Path::new("/work");
+        let raw = std::ffi::OsString::from_vec(b"a\xFF.tex".to_vec());
+        let args = startup_args(
+            [std::ffi::OsString::from_vec(b"pitex\xFF".to_vec()), "--new-window".into(), "논문.tex".into(), raw],
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(args[..3], ["pitex\u{FFFD}", "--new-window", "논문.tex"]);
+        let file = gio::File::for_commandline_arg(&args[3]);
+        assert_eq!(file.path().unwrap().as_os_str().as_bytes(), b"/work/a\xFF.tex");
+        // An absolute argument keeps its own folder.
+        let absolute = std::ffi::OsString::from_vec(b"/data/b\xFF.tex".to_vec());
+        let args = startup_args(["pitex".into(), absolute], cwd).unwrap();
+        assert_eq!(gio::File::for_commandline_arg(&args[1]).path().unwrap().as_os_str().as_bytes(), b"/data/b\xFF.tex");
+        // No folder to resolve a relative name against: refused, not guessed.
+        let relative = std::ffi::OsString::from_vec(b"c\xFF.tex".to_vec());
+        assert!(startup_args(["pitex".into(), relative], Path::new("")).is_err());
+    }
+}
