@@ -403,3 +403,92 @@ fn editing_a_move_destination_during_the_move_keeps_both_drafts() {
     open.sort();
     assert_eq!(open, vec![dst, src]);
 }
+
+/// A sparse file of `len` bytes.
+fn sized(path: &Path, len: u64) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::File::create(path).unwrap().set_len(len).unwrap();
+}
+
+fn device_len(fx: &Fixture, name: &str) -> Option<u64> {
+    std::fs::metadata(fx.device.join(name)).ok().map(|m| m.len())
+}
+
+/// LX-10: a file an SSH project cannot sync (50 MB or more) is refused
+/// before anything is displaced or copied, to a free name and over an
+/// existing one; one byte under the limit is copied and uploaded.
+#[test]
+fn a_file_too_large_to_sync_never_displaces_the_remote_file() {
+    let limit = remote_core::RemoteSyncRules::MAXIMUM_FILE_SIZE;
+    let fx = Fixture::new("too-large", &[("main.tex", "body\n"), ("taken.pdf", "old poster")]);
+    let root = fx.root();
+    let external = fx.base.join("external");
+    for (len, ok) in [(limit - 1, true), (limit, false), (limit + 1, false)] {
+        for target in ["fresh.pdf", "taken.pdf"] {
+            let source = external.join(len.to_string()).join(target);
+            sized(&source, len);
+            let ops = workspace_ops::plan_copy_in(std::slice::from_ref(&source), &root, &root).unwrap();
+            assert_eq!(ops[0].conflict, target == "taken.pdf");
+            let ((created, error), pushed) =
+                workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+            if ok {
+                assert_eq!((created, error), (vec![root.join(target)], None), "{len} {target}");
+                assert!(pushed.unwrap().is_ok());
+                assert_eq!(device_len(&fx, target), Some(len));
+                assert_eq!(std::fs::metadata(fx.mirror(target)).unwrap().len(), len);
+                // Back to the starting state for the next size.
+                fx.sync().trash_entry(target).unwrap();
+                if target == "taken.pdf" {
+                    write(&fx.device.join("taken.pdf"), "old poster");
+                    fx.sync().pull().unwrap();
+                }
+            } else {
+                assert!(created.is_empty() && error.is_some() && pushed.is_none(), "{len} {target}");
+                assert!(!fx.mirror("fresh.pdf").exists());
+                assert_eq!(device_len(&fx, "fresh.pdf"), None);
+                assert_eq!(fx.device("taken.pdf"), "old poster");
+                assert_eq!(std::fs::read_to_string(fx.mirror("taken.pdf")).unwrap(), "old poster");
+            }
+        }
+    }
+    // A requested upload that cannot happen is an error, never success.
+    sized(&fx.mirror("big.pdf"), limit);
+    let refused = fx.sync().push_paths(&["big.pdf".to_string()]);
+    assert!(refused.is_err(), "{refused:?}");
+}
+
+/// LX-11: Replace compares the device's destination with the version the
+/// prompt listed. A collaborator's save on the device only (the mirror
+/// still old) is never displaced, by a move or by a copy.
+#[test]
+fn a_device_only_edit_is_never_displaced_by_replace() {
+    let fx = Fixture::new(
+        "device-only",
+        &[("src/p.tex", "orig A\n"), ("dst/p.tex", "orig B\n"), ("copy/p.tex", "orig C\n")],
+    );
+    let root = fx.root();
+    let move_ops = workspace_ops::plan_move(&[fx.mirror("src/p.tex")], &fx.mirror("dst"), &root).unwrap();
+    let external = fx.base.join("external");
+    write(&external.join("p.tex"), "copy\n");
+    let copy_ops = workspace_ops::plan_copy_in(&[external.join("p.tex")], &fx.mirror("copy"), &root).unwrap();
+    assert!(move_ops[0].conflict && copy_ops[0].conflict);
+    write(&fx.device.join("dst/p.tex"), "collaborator update\n");
+    write(&fx.device.join("copy/p.tex"), "collaborator copy update\n");
+
+    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &move_ops, ConflictChoice::Replace);
+    assert!(moved.is_empty() && error.is_some(), "{moved:?} {error:?}");
+    assert_eq!(fx.device("dst/p.tex"), "collaborator update\n");
+    assert_eq!(fx.device("src/p.tex"), "orig A\n");
+
+    let ((created, error), pushed) =
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &copy_ops, ConflictChoice::Replace);
+    assert!(created.is_empty() && error.is_some() && pushed.is_none(), "{created:?} {error:?}");
+    assert_eq!(fx.device("copy/p.tex"), "collaborator copy update\n");
+    assert_eq!(std::fs::read_to_string(fx.mirror("copy/p.tex")).unwrap(), "orig C\n");
+
+    // Unchanged on the device, Replace goes ahead.
+    write(&fx.device.join("dst/p.tex"), "orig B\n");
+    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &move_ops, ConflictChoice::Replace);
+    assert_eq!((moved.len(), error), (1, None));
+    assert_eq!(fx.device("dst/p.tex"), "orig A\n");
+}

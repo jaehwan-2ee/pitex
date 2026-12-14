@@ -2302,8 +2302,34 @@ impl RemoteSync {
 
     /// `push` limited to `paths`: uploads what one edit wrote, while other
     /// pending mirror changes wait for an explicit Save.
+    /// A requested file that did not reach the device (50 MB or more, an
+    /// excluded name, unreadable) is an error naming it, never a silent
+    /// success.
     pub fn push_paths(&self, paths: &[String]) -> Result<SyncReport, SshError> {
-        self.push_matching(|path| paths.iter().any(|p| p == path))
+        let report = self.push_matching(|path| paths.iter().any(|p| p == path))?;
+        let inner = lock(&self.inner);
+        let missing: Vec<&str> = paths
+            .iter()
+            .filter(|path| {
+                let Some(local) = self.local_hash(path) else {
+                    // Gone since it was written: nothing to upload.
+                    return self.contained_url(path, false).is_some_and(|url| item_exists(&url));
+                };
+                !inner.conflicts.contains(*path) && inner.manifest.get(*path) != Some(&local)
+            })
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(SshError::Remote {
+                status: -1,
+                message: format!(
+                    "Could not upload {} to {}: an SSH project only syncs regular files under 50 MB with names it does not exclude.",
+                    missing.join(", "),
+                    self.device_name()
+                ),
+            });
+        }
+        Ok(report)
     }
 
     fn push_matching(&self, wanted: impl Fn(&str) -> bool) -> Result<SyncReport, SshError> {
@@ -2742,6 +2768,9 @@ impl RemoteSync {
             });
         }
         let mut inner = lock(&self.inner);
+        if replace {
+            self.ensure_unchanged_on_device(&inner, to)?;
+        }
         let trash_cmd = remote_scripts::TRASH_TARGET_FN;
         let script = if replace {
             format!(
@@ -2860,8 +2889,21 @@ impl RemoteSync {
     /// if the remote host has no Trash tool, returns an explicit error and
     /// leaves both remote and local copies intact.
     pub fn trash_entry(&self, path: &str) -> Result<(), SshError> {
+        self.trash(path, false)
+    }
+
+    /// `trash_entry` for an entry a Replace prompt showed: refused when the
+    /// device no longer holds what the mirror last recorded there.
+    pub fn trash_replaced_entry(&self, path: &str) -> Result<(), SshError> {
+        self.trash(path, true)
+    }
+
+    fn trash(&self, path: &str, as_shown: bool) -> Result<(), SshError> {
         self.validate_workspace_path(path)?;
         let mut inner = lock(&self.inner);
+        if as_shown {
+            self.ensure_unchanged_on_device(&inner, path)?;
+        }
         let script = format!(
             "cd -- \"$1\" || exit 3; {ancestry}; {trash_cmd}; p=$2; \
              a \"$p\" || exit 11; [ -e \"$p\" ] || [ -L \"$p\" ] || exit 14; \
@@ -3024,6 +3066,39 @@ impl RemoteSync {
             return Err(SshError::Remote {
                 status: -1,
                 message: format!("{path} is not a valid filename on Windows."),
+            });
+        }
+        Ok(())
+    }
+
+    /// Refuses to displace `path` unless the device still holds what the
+    /// mirror last recorded at and under it (the version the user was
+    /// shown), and nothing there the mirror never recorded. A collaborator's
+    /// newer save would otherwise go to the Trash unasked.
+    fn ensure_unchanged_on_device(&self, inner: &SyncInner, path: &str) -> Result<(), SshError> {
+        let prefix = format!("{path}/");
+        let mut paths: Vec<String> = inner
+            .manifest
+            .keys()
+            .filter(|p| *p == path || p.starts_with(&prefix))
+            .cloned()
+            .collect();
+        if !inner.manifest.contains_key(path) {
+            paths.push(path.to_string());
+        }
+        let states = self.probe(&paths)?;
+        let changed = paths.iter().any(|p| match (inner.manifest.get(p), states.get(p)) {
+            (Some(recorded), Some(RemoteFileState::File(hash))) => recorded != hash,
+            (Some(_), _) => true,
+            (None, state) => matches!(state, Some(RemoteFileState::File(_))),
+        });
+        if changed {
+            return Err(SshError::Remote {
+                status: -1,
+                message: format!(
+                    "{path} changed on {} after it was listed, so it was not replaced. Sync the project and try again.",
+                    self.device_name()
+                ),
             });
         }
         Ok(())

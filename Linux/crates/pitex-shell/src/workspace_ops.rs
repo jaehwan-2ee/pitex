@@ -840,6 +840,11 @@ pub fn commit_destination(
     if lexical_normalize(&resolved) != lexical_normalize(parent) {
         return Err(WorkspaceOpError::OutsideProject(op.dest.clone()));
     }
+    // The item the prompt showed as a conflict follows the choice made for
+    // it, even when its destination has gone since.
+    if op.conflict && matches!(policy, ConflictChoice::Skip | ConflictChoice::Cancel) {
+        return Ok(None);
+    }
     let Some(now) = entry_stamp(&op.dest) else {
         return Ok(Some((op.dest.clone(), false)));
     };
@@ -880,6 +885,57 @@ pub fn commit_destination(
             Ok(Some((op.dest.clone(), true)))
         }
     }
+}
+
+/// A hidden name beside `dest` for an incoming item that is not in place
+/// yet. SSH projects never sync `.pitex-*.tmp` names.
+fn staging_name(dest: &Path) -> PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let mut n = 0usize;
+    loop {
+        let candidate = parent.join(format!(".pitex-incoming-{}-{n}.tmp", std::process::id()));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn remove_entry(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+/// Replaces the entry at `dest` only once the incoming item is proven: it
+/// is first `stage`d at a hidden name beside `dest` (a move renames the
+/// source there, a copy copies it), then the old entry is `displace`d and
+/// the staged one takes its name. A missing source, a failed copy or a
+/// refused displacement leaves `dest` as it was and `unstage`s the item.
+fn replace_staged(
+    dest: &Path,
+    stage: impl FnOnce(&Path) -> Result<(), WorkspaceOpError>,
+    displace: impl FnOnce() -> Result<(), WorkspaceOpError>,
+    unstage: impl FnOnce(&Path),
+) -> Result<(), WorkspaceOpError> {
+    let staged = staging_name(dest);
+    if let Err(error) = stage(&staged).and_then(|()| displace()) {
+        unstage(&staged);
+        return Err(error);
+    }
+    std::fs::rename(&staged, dest).map_err(|e| {
+        WorkspaceOpError::Io(format!(
+            "The replaced {} is in the Trash, but the new item could not take its name ({e}); it is at {}.",
+            dest.display(),
+            staged.display()
+        ))
+    })
 }
 
 pub fn plan_copy_in(
@@ -942,9 +998,15 @@ pub fn execute_copy_in(
                 return Ok(None);
             };
             if replace {
-                trash_existing(&final_dest).map_err(WorkspaceOpError::Io)?;
+                replace_staged(
+                    &final_dest,
+                    |staged| copy_entry_recursive(&op.source, staged),
+                    || trash_existing(&final_dest).map_err(WorkspaceOpError::Io),
+                    remove_entry,
+                )?;
+            } else {
+                copy_entry_recursive(&op.source, &final_dest)?;
             }
-            copy_entry_recursive(&op.source, &final_dest)?;
             Ok(Some(final_dest))
         });
         match copied {
@@ -1038,11 +1100,24 @@ pub fn execute_move(
             let Some((final_dest, replace)) = landing else {
                 return Ok(None);
             };
+            let move_to = |to: &Path| {
+                std::fs::rename(&op.source, to)
+                    .map_err(|e| WorkspaceOpError::Io(format!("Could not move {}: {e}", op.source.display())))
+            };
             if replace {
-                trash_existing(&final_dest).map_err(WorkspaceOpError::Io)?;
+                replace_staged(
+                    &final_dest,
+                    move_to,
+                    || trash_existing(&final_dest).map_err(WorkspaceOpError::Io),
+                    |staged| {
+                        if std::fs::symlink_metadata(staged).is_ok() {
+                            let _ = std::fs::rename(staged, &op.source);
+                        }
+                    },
+                )?;
+            } else {
+                move_to(&final_dest)?;
             }
-            std::fs::rename(&op.source, &final_dest)
-                .map_err(|e| WorkspaceOpError::Io(format!("Could not move {}: {e}", op.source.display())))?;
             Ok(Some(final_dest))
         });
         match result {
@@ -1123,14 +1198,30 @@ pub fn execute_remote_copy_in(
             let Some((final_dest, replace)) = landing else {
                 return Ok(None);
             };
-            if replace {
-                // Before the write ticket: `trash_entry` commits to the
-                // mirror, which waits for every ticket to drain.
-                sync.trash_entry(&remote_rel(&final_dest, root)?)
-                    .map_err(remote_error)?;
+            if let Some(large) = first_unsyncable_file(&op.source) {
+                return Err(WorkspaceOpError::Io(format!(
+                    "{} is 50 MB or larger, and an SSH project only syncs smaller files, so {} was not copied.",
+                    large.display(),
+                    op.source.display()
+                )));
             }
-            let _write_gate = remote_core::MirrorWrites::shared().ticket();
-            copy_entry_recursive(&op.source, &final_dest)?;
+            // Each write holds a ticket; the device's Trash step commits to
+            // the mirror, which waits for every ticket to drain.
+            let copy = |to: &Path| {
+                let _write_gate = remote_core::MirrorWrites::shared().ticket();
+                copy_entry_recursive(&op.source, to)
+            };
+            if !replace {
+                copy(&final_dest)?;
+                return Ok(Some(final_dest));
+            }
+            let rel = remote_rel(&final_dest, root)?;
+            replace_staged(
+                &final_dest,
+                copy,
+                || sync.trash_replaced_entry(&rel).map_err(remote_error),
+                remove_entry,
+            )?;
             Ok(Some(final_dest))
         });
         match copied {
@@ -1174,6 +1265,20 @@ pub fn execute_remote_copy_in(
         .map(|report| report.conflicts)
         .map_err(|e| e.to_string());
     ((created, first_error), Some(pushed))
+}
+
+/// The first file under `from` (itself, or inside a folder, followed like
+/// `copy_entry_recursive` does) an SSH project cannot upload for its size.
+fn first_unsyncable_file(from: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(from).ok()?;
+    if meta.is_dir() {
+        return std::fs::read_dir(from)
+            .ok()?
+            .flatten()
+            .find_map(|entry| first_unsyncable_file(&entry.path()));
+    }
+    let len = std::fs::metadata(from).ok().filter(|m| m.is_file())?.len();
+    (len >= remote_core::RemoteSyncRules::MAXIMUM_FILE_SIZE).then(|| from.to_path_buf())
 }
 
 pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<(), WorkspaceOpError> {
@@ -2624,5 +2729,101 @@ mod tests {
             plan_reference_updates(&moves, &root, &[(root.join("main.tex"), text.to_string())]),
             Vec::new()
         );
+    }
+
+    /// No `.pitex-incoming-*` staging entry is left in `dir`.
+    fn no_staging_left(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".pitex-incoming-"))
+    }
+
+    /// LX-27: Replace displaces the destination only once the incoming item
+    /// is in place. A source gone since the prompt, or a refused Trash,
+    /// leaves the destination with its bytes and the source where it was.
+    #[test]
+    fn replace_never_displaces_a_destination_before_the_source_is_in_place() {
+        let dir = TempDir::new("staged-replace");
+        let root = dir.0.canonicalize().unwrap();
+        let bin = root.join(".bin");
+        write(&root.join("src/a.tex"), "incoming a");
+        write(&root.join("dst/a.tex"), "kept a");
+        let mut taken = Vec::new();
+
+        // The source vanishes after planning: move and copy.
+        let plan = plan_move(&[root.join("src/a.tex")], &root.join("dst"), &root).unwrap();
+        std::fs::rename(root.join("src/a.tex"), root.join("aside.tex")).unwrap();
+        let (moved, error) = execute_move(&plan, ConflictChoice::Replace, &mut |p| trash_into(&bin, &mut taken, p));
+        assert!(moved.is_empty() && error.is_some());
+        assert!(taken.is_empty(), "{taken:?}");
+        assert_eq!(read(&root.join("dst/a.tex")), "kept a");
+        std::fs::rename(root.join("aside.tex"), root.join("src/a.tex")).unwrap();
+
+        let ext = TempDir::new("staged-replace-ext");
+        write(&ext.0.join("a.tex"), "external a");
+        write(&ext.0.join("folder/x.tex"), "x");
+        write(&root.join("dst/folder/old.tex"), "old");
+        let plan = plan_copy_in(&[ext.0.join("a.tex"), ext.0.join("folder")], &root.join("dst"), &root).unwrap();
+        assert!(plan.iter().all(|op| op.conflict));
+        std::fs::remove_file(ext.0.join("a.tex")).unwrap();
+        let (created, error) =
+            execute_copy_in(&plan, ConflictChoice::Replace, &mut |p| trash_into(&bin, &mut taken, p));
+        assert!(error.is_some());
+        assert_eq!(created, vec![root.join("dst/folder")]);
+        assert_eq!(taken, vec![root.join("dst/folder")], "only the folder whose copy was ready");
+        assert_eq!(read(&root.join("dst/a.tex")), "kept a");
+        assert_eq!(read(&root.join("dst/folder/x.tex")), "x");
+        assert!(!root.join("dst/folder/old.tex").exists());
+        taken.clear();
+
+        // The Trash refuses: nothing is displaced, nothing is left behind.
+        write(&ext.0.join("a.tex"), "external a");
+        let mut refuse = |_: &Path| -> Result<(), String> { Err("no Trash here".into()) };
+        let plan = plan_move(&[root.join("src/a.tex")], &root.join("dst"), &root).unwrap();
+        let (moved, error) = execute_move(&plan, ConflictChoice::Replace, &mut refuse);
+        assert!(moved.is_empty() && error.is_some());
+        assert_eq!(read(&root.join("src/a.tex")), "incoming a");
+        let plan = plan_copy_in(&[ext.0.join("a.tex")], &root.join("dst"), &root).unwrap();
+        let (created, error) = execute_copy_in(&plan, ConflictChoice::Replace, &mut refuse);
+        assert!(created.is_empty() && error.is_some());
+        assert_eq!(read(&root.join("dst/a.tex")), "kept a");
+        assert!(no_staging_left(&root.join("dst")) && no_staging_left(&root.join("src")));
+
+        // And when everything is ready, Replace still lands under the shown name.
+        let plan = plan_move(&[root.join("src/a.tex")], &root.join("dst"), &root).unwrap();
+        let bin = root.join(".bin2");
+        let (moved, error) = execute_move(&plan, ConflictChoice::Replace, &mut |p| trash_into(&bin, &mut taken, p));
+        assert_eq!((moved, error), (vec![(root.join("src/a.tex"), root.join("dst/a.tex"))], None));
+        assert_eq!(read(&root.join("dst/a.tex")), "incoming a");
+        assert_eq!(taken, vec![root.join("dst/a.tex")]);
+        assert!(no_staging_left(&root.join("dst")));
+    }
+
+    /// LX-33: Skip leaves the item the prompt showed as a conflict where it
+    /// is, even when its destination has gone since; the free one moves.
+    #[test]
+    fn skip_keeps_the_item_shown_as_a_conflict_after_its_destination_goes() {
+        let dir = TempDir::new("skip-shown");
+        let root = dir.0.canonicalize().unwrap();
+        write(&root.join("src/a.tex"), "a");
+        write(&root.join("src/b.tex"), "b");
+        write(&root.join("dst/a.tex"), "theirs");
+        let plan = plan_move(&[root.join("src/a.tex"), root.join("src/b.tex")], &root.join("dst"), &root).unwrap();
+        assert!(plan[0].conflict && !plan[1].conflict);
+        std::fs::remove_file(root.join("dst/a.tex")).unwrap();
+        let (moved, error) = execute_move(&plan, ConflictChoice::Skip, &mut |_| unreachable!());
+        assert_eq!((moved, error), (vec![(root.join("src/b.tex"), root.join("dst/b.tex"))], None));
+        assert_eq!(read(&root.join("src/a.tex")), "a");
+        assert!(!root.join("dst/a.tex").exists());
+
+        let ext = TempDir::new("skip-shown-ext");
+        write(&ext.0.join("a.tex"), "ext a");
+        write(&root.join("copy/a.tex"), "theirs");
+        let plan = plan_copy_in(&[ext.0.join("a.tex")], &root.join("copy"), &root).unwrap();
+        std::fs::remove_file(root.join("copy/a.tex")).unwrap();
+        let (created, error) = execute_copy_in(&plan, ConflictChoice::Skip, &mut |_| unreachable!());
+        assert!(created.is_empty() && error.is_none());
+        assert!(!root.join("copy/a.tex").exists());
     }
 }
