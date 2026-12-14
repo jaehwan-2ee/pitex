@@ -1668,6 +1668,33 @@ fn extract_graphics_paths(text: &str, excluded: &[(usize, usize)]) -> Vec<String
     dirs
 }
 
+/// The names TeX and graphicx try for `token`, in order, each with the
+/// suffix it added: `token.ext` for each default suffix unless `token`
+/// already ends in one, then `token` itself.
+fn reference_names<'a>(token: &str, default_exts: &[&'a str]) -> Vec<(String, Option<&'a str>)> {
+    let has_known_ext = Path::new(token)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| default_exts.iter().any(|known| e.eq_ignore_ascii_case(known)));
+    let mut names: Vec<(String, Option<&'a str>)> = Vec::new();
+    if !has_known_ext {
+        names.extend(default_exts.iter().map(|ext| (format!("{token}.{ext}"), Some(*ext))));
+    }
+    names.push((token.to_string(), None));
+    names
+}
+
+/// The file a reference to `token` reads now: the first existing name in
+/// search order across every folder.
+fn resolve_reference(token: &str, default_exts: &[&str], search_bases: &[PathBuf]) -> Option<PathBuf> {
+    reference_names(token, default_exts).iter().find_map(|(name, _)| {
+        search_bases
+            .iter()
+            .map(|base| lexical_normalize(&base.join(name)))
+            .find(|resolved| resolved.is_file())
+    })
+}
+
 fn rewrite_target_for_move(
     raw_token: &str,
     default_exts: &[&str],
@@ -1678,19 +1705,7 @@ fn rewrite_target_for_move(
     if trimmed.is_empty() {
         return None;
     }
-    let has_known_ext = Path::new(trimmed)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| default_exts.iter().any(|known| e.eq_ignore_ascii_case(known)));
-    let mut names: Vec<(String, Option<&str>)> = Vec::new();
-    if !has_known_ext {
-        names.extend(
-            default_exts
-                .iter()
-                .map(|ext| (format!("{trimmed}.{ext}"), Some(*ext))),
-        );
-    }
-    names.push((trimmed.to_string(), None));
+    let names = reference_names(trimmed, default_exts);
     let moved_to = |path: &Path| {
         moves.iter().find_map(|(old_path, new_path)| {
             if path == old_path {
@@ -1722,10 +1737,20 @@ fn rewrite_target_for_move(
             }
             None => resolved.is_file().then_some((base, None, ext)),
         })?;
-    let mut new_rel = relative_path_between(base, &new_resolved?)?;
+    let new_resolved = new_resolved?;
+    let full_rel = relative_path_between(base, &new_resolved)?;
+    // The rewritten reference must still read the moved file: without its
+    // suffix it could pick another file the search tries first (chart.pdf
+    // before chart.png), and in an earlier folder even with it.
+    let mut candidates = Vec::new();
     if let Some(ext) = implied_ext {
-        new_rel = strip_extension_ci(&new_rel, ext).to_string();
+        candidates.push(strip_extension_ci(&full_rel, ext).to_string());
     }
+    candidates.push(full_rel);
+    let new_rel = candidates.into_iter().find(|candidate| {
+        resolve_reference(candidate, default_exts, search_bases)
+            .map_or(true, |found| found == new_resolved || is_same_filesystem_entry(&found, &new_resolved))
+    })?;
     (new_rel != trimmed).then_some(new_rel)
 }
 
@@ -2904,5 +2929,32 @@ mod tests {
         let plan = plan_copy_in(&[ext.0.join("plain")], &root, &root).unwrap();
         let (created, error) = execute_copy_in(&plan, ConflictChoice::KeepBoth, &mut |_| unreachable!());
         assert_eq!((created, error), (vec![root.join("plain")], None));
+    }
+
+    /// LX-14: a rewritten reference reads the moved file after the move.
+    /// Without its suffix `chart` would read an unrelated chart.pdf, so the
+    /// suffix stays; when no spelling from that folder reads the moved file
+    /// (an earlier folder holds the same name), nothing is rewritten.
+    #[test]
+    fn a_rewritten_reference_never_picks_another_file() {
+        let dir = TempDir::new("ref-new-winner");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        write(&root.join("chart.pdf"), "unrelated");
+        write(&root.join("figure.png"), "png");
+        std::fs::rename(root.join("figure.png"), root.join("chart.png")).unwrap();
+        let text = "\\includegraphics[width=3cm]{figure}\n";
+        let moves = [(root.join("figure.png"), root.join("chart.png"))];
+        let updates = plan_reference_updates(&moves, &root, &[(main.clone(), text.to_string())]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].updated_text, "\\includegraphics[width=3cm]{chart.png}\n");
+
+        // An earlier graphics folder holds the new name: no rewrite at all.
+        write(&root.join("figs/old.png"), "moved");
+        write(&root.join("new.png"), "unrelated");
+        std::fs::rename(root.join("figs/old.png"), root.join("figs/new.png")).unwrap();
+        let moves = [(root.join("figs/old.png"), root.join("figs/new.png"))];
+        let text = "\\graphicspath{{figs/}}\n\\includegraphics{old}\n";
+        assert_eq!(plan_reference_updates(&moves, &root, &[(main, text.to_string())]), Vec::new());
     }
 }
