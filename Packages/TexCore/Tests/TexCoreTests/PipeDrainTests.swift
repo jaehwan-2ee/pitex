@@ -1,4 +1,4 @@
-import BuildFeature
+import BuildCore
 import Foundation
 import XCTest
 
