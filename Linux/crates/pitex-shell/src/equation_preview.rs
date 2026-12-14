@@ -1418,7 +1418,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("main.tex");
         let _ = std::fs::remove_file(&fifo);
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
         // Should the read block, a writer frees it so the test fails, not hangs.
         let opener = fifo.clone();
         std::thread::spawn(move || {

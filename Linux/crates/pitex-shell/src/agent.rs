@@ -5285,7 +5285,12 @@ pub mod pi_installer {
         let spec = format!("{PACKAGE_NAME}@{version}");
         let runtime_str = runtime
             .to_str()
-            .ok_or_else(|| format!("Pitex cannot install into {} because its name is not valid UTF-8.", runtime.display()))?
+            .ok_or_else(|| {
+                format!(
+                    "Pitex cannot install into {} because its name is not valid UTF-8.",
+                    runtime.display()
+                )
+            })?
             .to_owned();
         // npm is a real fallback even when bun exists: `bun add` can exit 0
         // while laying down nothing (stale tree it won't re-extract, corrupt
@@ -5437,8 +5442,12 @@ pub mod pi_installer {
         let result = (|| {
             let archive = staging.join(format!("{name}.{extension}"));
             let url = format!("https://nodejs.org/dist/v{PINNED_NODE_VERSION}/{name}.{extension}");
-            let (Some(archive_text), Some(staging_text)) = (archive.to_str(), staging.to_str()) else {
-                return Err(format!("Pitex cannot install Node.js into {} because its name is not valid UTF-8.", staging.display()));
+            let (Some(archive_text), Some(staging_text)) = (archive.to_str(), staging.to_str())
+            else {
+                return Err(format!(
+                    "Pitex cannot install Node.js into {} because its name is not valid UTF-8.",
+                    staging.display()
+                ));
             };
             crate::update::curl(&["-fsSL", "-o", archive_text, &url], 600)
                 .map_err(|e| format!("Node.js could not be downloaded from nodejs.org: {e}"))?;
@@ -5494,9 +5503,12 @@ pub mod pi_installer {
         timeout_secs: u64,
     ) -> Result<build_core::ProcessResult, String> {
         // A lossy name could run a sibling executable, or in a sibling folder.
-        let executable = executable
-            .to_str()
-            .ok_or_else(|| format!("Pitex cannot run {} because its name is not valid UTF-8.", executable.display()))?;
+        let executable = executable.to_str().ok_or_else(|| {
+            format!(
+                "Pitex cannot run {} because its name is not valid UTF-8.",
+                executable.display()
+            )
+        })?;
         let plan = build_core::DirectCommandPlan::new(
             executable,
             arguments.to_vec(),
@@ -5731,7 +5743,8 @@ pub mod pi_installer {
         #[test]
         fn install_commands_keep_non_utf8_paths_exact() {
             use std::os::unix::ffi::OsStrExt;
-            let base = std::env::temp_dir().join(format!("pitex-install-ff-{}", std::process::id()));
+            let base =
+                std::env::temp_dir().join(format!("pitex-install-ff-{}", std::process::id()));
             let exact = base.join(std::ffi::OsStr::from_bytes(b"cwd\xFF"));
             let lossy = base.join("cwd\u{FFFD}");
             if std::fs::create_dir_all(&exact).is_err() {
@@ -5739,10 +5752,15 @@ pub mod pi_installer {
             }
             std::fs::create_dir_all(&lossy).unwrap();
             let args = ["-c".to_string(), "touch here".to_string()];
-            let result = run_install(Path::new("/bin/sh"), &args, &HashMap::new(), &exact, 10).unwrap();
-            assert_eq!(result.termination, build_core::ProcessTermination::Exited { code: 0 });
+            let result =
+                run_install(Path::new("/bin/sh"), &args, &HashMap::new(), &exact, 10).unwrap();
+            assert_eq!(
+                result.termination,
+                build_core::ProcessTermination::Exited { code: 0 }
+            );
             assert!(exact.join("here").exists() && !lossy.join("here").exists());
-            let error = run_install(&exact.join("sh"), &args, &HashMap::new(), &lossy, 10).unwrap_err();
+            let error =
+                run_install(&exact.join("sh"), &args, &HashMap::new(), &lossy, 10).unwrap_err();
             assert!(error.contains("not valid UTF-8"), "{error}");
             let _ = std::fs::remove_dir_all(&base);
         }
@@ -6137,7 +6155,14 @@ mod toolchain_tests {
         }
         std::fs::create_dir_all(&lossy).unwrap();
         let env = HashMap::new();
-        assert!(run_probe("/bin/sh", &["-c".into(), "touch here".into()], &env, &exact, 5).is_some());
+        assert!(run_probe(
+            "/bin/sh",
+            &["-c".into(), "touch here".into()],
+            &env,
+            &exact,
+            5
+        )
+        .is_some());
         assert!(exact.join("here").exists() && !lossy.join("here").exists());
         // Only the lossy-named sibling is a Node.js new enough.
         executable(&lossy.join("node"), "#!/bin/sh\necho v99.0.0\n");

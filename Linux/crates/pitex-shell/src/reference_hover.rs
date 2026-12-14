@@ -318,7 +318,10 @@ fn thumbnail(path: &Path, scale: f64) -> Option<gdk::Texture> {
                 let (fit_w, fit_h) = (width.min(w as f64 * unit), height.min(h as f64 * unit));
                 // Aspect kept, as from_file_at_scale did.
                 let ratio = (fit_w / w as f64).min(fit_h / h as f64);
-                loader.set_size(((w as f64 * ratio) as i32).max(1), ((h as f64 * ratio) as i32).max(1));
+                loader.set_size(
+                    ((w as f64 * ratio) as i32).max(1),
+                    ((h as f64 * ratio) as i32).max(1),
+                );
             });
             loader.write(&bytes).ok()?;
             loader.close().ok()?;
@@ -412,7 +415,11 @@ mod tests {
         let dir = scratch("fifo");
         for name in ["logo.png", "plot.pdf"] {
             let fifo = dir.join(name);
-            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
             // Should the read block, a writer frees it so the test fails, not hangs.
             let opener = fifo.clone();
             std::thread::spawn(move || {
@@ -432,11 +439,15 @@ mod tests {
     fn a_regular_figure_still_previews() {
         let dir = scratch("figure");
         let png = dir.join("dot.png");
-        let pixbuf = gtk4::gdk_pixbuf::Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 40, 20).unwrap();
+        let pixbuf =
+            gtk4::gdk_pixbuf::Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 40, 20)
+                .unwrap();
         pixbuf.savev(&png, "png", &[]).unwrap();
         let texture = thumbnail(&png, 1.0).expect("png");
         assert_eq!((texture.width(), texture.height()), (40, 20));
-        let wide = gtk4::gdk_pixbuf::Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 4000, 1000).unwrap();
+        let wide =
+            gtk4::gdk_pixbuf::Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 4000, 1000)
+                .unwrap();
         wide.savev(&png, "png", &[]).unwrap();
         let texture = thumbnail(&png, 1.0).expect("wide png");
         assert!(texture.width() as f64 <= THUMBNAIL.0 && texture.height() as f64 <= THUMBNAIL.1);

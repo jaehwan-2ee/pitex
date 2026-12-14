@@ -1266,7 +1266,12 @@ pub fn execute_remote_copy_in(
             }
         }
         if let Ok(entries) = std::fs::read_dir(&path) {
-            pending.extend(entries.flatten().filter(|e| !is_sync_excluded(e)).map(|entry| entry.path()));
+            pending.extend(
+                entries
+                    .flatten()
+                    .filter(|e| !is_sync_excluded(e))
+                    .map(|entry| entry.path()),
+            );
         }
     }
     let pushed = sync

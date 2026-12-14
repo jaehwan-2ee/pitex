@@ -1632,14 +1632,21 @@ fn a_tikz_path_keeps_its_comments_and_figures_visible() {
         ],
     );
     let inputs = TeXProjectResolver::new().submission_inputs(&main);
-    assert!(inputs.missing_figures.is_empty(), "{:?}", inputs.missing_figures);
+    assert!(
+        inputs.missing_figures.is_empty(),
+        "{:?}",
+        inputs.missing_figures
+    );
     assert_eq!(relative(&dir.0, &inputs.files), ["logo.png", "main.tex"]);
     let zip = dir.0.join("out.zip");
     export(&dir.0, &main, &zip).unwrap();
     let Some(read) = read_zip(&zip) else { return };
     let main_member = String::from_utf8(read["main.tex"].clone()).unwrap();
     assert!(!main_member.contains("reviewer 2"), "{main_member}");
-    assert!(main_member.contains("\\path[draw,->] (a) -- (b);"), "{main_member}");
+    assert!(
+        main_member.contains("\\path[draw,->] (a) -- (b);"),
+        "{main_member}"
+    );
     assert!(read.contains_key("logo.png"));
 }
 

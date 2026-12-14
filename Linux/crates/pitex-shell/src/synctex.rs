@@ -50,7 +50,10 @@ fn path_is_within(child: &Path, ancestor: &Path) -> bool {
 /// UTF-8: a lossy name could name a sibling file or folder.
 fn native_text(path: &Path) -> Result<String, SyncTeXSupportError> {
     path.to_str().map(str::to_owned).ok_or_else(|| {
-        SyncTeXSupportError::Query(format!("SyncTeX cannot use {} because its name is not valid UTF-8.", path.display()))
+        SyncTeXSupportError::Query(format!(
+            "SyncTeX cannot use {} because its name is not valid UTF-8.",
+            path.display()
+        ))
     })
 }
 
@@ -322,7 +325,10 @@ impl SyncTeXRunner {
         column: i64,
     ) -> Result<String, SyncTeXSupportError> {
         #[cfg(not(windows))]
-        let (output_path, query_directory) = (native_text(&binding.pdf_url)?, native_text(&binding.source_root)?);
+        let (output_path, query_directory) = (
+            native_text(&binding.pdf_url)?,
+            native_text(&binding.source_root)?,
+        );
         let synctex = self.resolved_tool()?;
         self.validate(binding)?;
         #[cfg(windows)]
@@ -498,7 +504,10 @@ impl SyncTeXRunner {
         point: &PDFPoint,
     ) -> Result<String, SyncTeXSupportError> {
         #[cfg(not(windows))]
-        let (output_path, query_directory) = (native_text(&binding.pdf_url)?, native_text(&binding.source_root)?);
+        let (output_path, query_directory) = (
+            native_text(&binding.pdf_url)?,
+            native_text(&binding.source_root)?,
+        );
         let synctex = self.resolved_tool()?;
         self.validate(binding)?;
         #[cfg(windows)]
@@ -1122,14 +1131,29 @@ mod binding_tests {
             index: None,
         };
         let runner = SyncTeXRunner::new();
-        let refused = |result: Result<SyncTeXQueryCandidate, SyncTeXSupportError>| {
-            matches!(result, Err(SyncTeXSupportError::Query(message)) if message.contains("not valid UTF-8"))
-        };
-        assert!(refused(runner.forward(&binding, &root.join("main.tex"), 1, 0)));
-        assert!(refused(runner.inverse(&binding, 1, &PDFPoint { x: 1.0, y: 1.0 })));
+        let refused = |result: Result<SyncTeXQueryCandidate, SyncTeXSupportError>| matches!(result, Err(SyncTeXSupportError::Query(message)) if message.contains("not valid UTF-8"));
+        assert!(refused(runner.forward(
+            &binding,
+            &root.join("main.tex"),
+            1,
+            0
+        )));
+        assert!(refused(runner.inverse(
+            &binding,
+            1,
+            &PDFPoint { x: 1.0, y: 1.0 }
+        )));
         // A UTF-8 source in a non-UTF-8 project folder: the folder is refused.
-        let binding = SyncTeXBinding { source_paths: HashMap::from([("main.tex".into(), PathBuf::from("/w/main.tex"))]), ..binding };
-        assert!(refused(runner.forward(&binding, Path::new("/w/main.tex"), 1, 0)));
+        let binding = SyncTeXBinding {
+            source_paths: HashMap::from([("main.tex".into(), PathBuf::from("/w/main.tex"))]),
+            ..binding
+        };
+        assert!(refused(runner.forward(
+            &binding,
+            Path::new("/w/main.tex"),
+            1,
+            0
+        )));
     }
 
     /// An editing preview's PDF lives in the helper's session directory,

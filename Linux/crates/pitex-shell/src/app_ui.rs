@@ -15193,7 +15193,11 @@ mod assistant_close_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("shot.png");
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
         // Should the read block, a writer frees it so the test fails, not hangs.
         let opener = fifo.clone();
         std::thread::spawn(move || {
@@ -15203,7 +15207,13 @@ mod assistant_close_tests {
         let started = std::time::Instant::now();
         state.attach_files_action(vec![fifo.to_string_lossy().into_owned()]);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        let status = state.agent.as_ref().unwrap().status_message.clone().unwrap_or_default();
+        let status = state
+            .agent
+            .as_ref()
+            .unwrap()
+            .status_message
+            .clone()
+            .unwrap_or_default();
         assert!(status.contains("not a regular file"), "{status}");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -771,7 +771,12 @@ impl WorkspaceModel {
     }
 
     pub fn git_commit(&mut self) {
-        if let Some(hidden) = self.git_status.as_ref().map(|status| status.hidden_in_commit()).filter(|&n| n > 0) {
+        if let Some(hidden) = self
+            .git_status
+            .as_ref()
+            .map(|status| status.hidden_in_commit())
+            .filter(|&n| n > 0)
+        {
             self.git_error = Some(format!(
                 "{hidden} changed file(s) have names Pitex cannot show, so a commit here could include them unseen. Commit from a terminal."
             ));
@@ -2516,10 +2521,15 @@ mod tests {
             document_id: tex_domain::StableDocumentID::new("a").unwrap(),
             path: tex_domain::NormalizedRelativePath::new("a.tex").unwrap(),
         };
-        model.document_snapshot = Some(document_session_core::DocumentSession::new(&file, "mine\n".into(), None).snapshot());
+        model.document_snapshot = Some(
+            document_session_core::DocumentSession::new(&file, "mine\n".into(), None).snapshot(),
+        );
         model.refresh_active_git_head();
         model.blame_line(1);
-        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "no Git read may run for a lossy name");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "no Git read may run for a lossy name"
+        );
         assert_eq!(model.git_head_text, None);
         model.pinned_build_target = Some(raw.clone());
         let commit = git_core::GitCommit {

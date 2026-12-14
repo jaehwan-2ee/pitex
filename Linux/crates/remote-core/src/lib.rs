@@ -3114,16 +3114,22 @@ impl RemoteSync {
         let listing = listing.stdout_text();
         let mut lines = listing.lines();
         let is_folder = lines.next() == Some("D");
-        let unrecorded = lines.any(|line| !line.strip_prefix("./").is_some_and(|p| inner.manifest.contains_key(p)));
+        let unrecorded = lines.any(|line| {
+            !line
+                .strip_prefix("./")
+                .is_some_and(|p| inner.manifest.contains_key(p))
+        });
         let changed = unrecorded
-            || paths.iter().any(|p| match (inner.manifest.get(p), states.get(p)) {
-                (Some(recorded), Some(RemoteFileState::File(hash))) => recorded != hash,
-                (Some(_), _) => true,
-                // Only the target itself is unrecorded: it may be gone or
-                // a folder, never a file, link or unreadable entry.
-                (None, Some(RemoteFileState::Absent)) => false,
-                (None, _) => !is_folder,
-            });
+            || paths
+                .iter()
+                .any(|p| match (inner.manifest.get(p), states.get(p)) {
+                    (Some(recorded), Some(RemoteFileState::File(hash))) => recorded != hash,
+                    (Some(_), _) => true,
+                    // Only the target itself is unrecorded: it may be gone or
+                    // a folder, never a file, link or unreadable entry.
+                    (None, Some(RemoteFileState::Absent)) => false,
+                    (None, _) => !is_folder,
+                });
         if changed {
             return Err(SshError::Remote {
                 status: -1,

@@ -1920,7 +1920,10 @@ mod tests {
         // alone, so the hidden entry cannot widen it.
         let s = parse_status(&b" M b\xFF.tex\0M  ok.tex\0"[..], "/r");
         assert_eq!((s.hidden, s.hidden_in_commit()), (1, 0));
-        assert_eq!(commit_steps(&s, "msg").unwrap()[1], commit_args("msg", false));
+        assert_eq!(
+            commit_steps(&s, "msg").unwrap()[1],
+            commit_args("msg", false)
+        );
         // Staged and unstaged at once (MM): staged, so it always counts.
         let s = parse_status(&b"MM b\xFF.tex\0M  ok.tex\0"[..], "/r");
         assert_eq!(s.hidden_in_commit(), 1);

@@ -1389,7 +1389,11 @@ fn resolved_executable(
         let candidate = folder.join(executable);
         if let Ok(meta) = std::fs::metadata(&candidate) {
             // Only an exact name: a lossy one could run a sibling's tool.
-            if let (false, true, Some(found)) = (meta.is_dir(), is_executable_file(&candidate), candidate.to_str()) {
+            if let (false, true, Some(found)) = (
+                meta.is_dir(),
+                is_executable_file(&candidate),
+                candidate.to_str(),
+            ) {
                 return Ok(found.to_owned());
             }
             error_code = libc::EACCES;

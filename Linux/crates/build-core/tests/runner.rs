@@ -115,10 +115,15 @@ fn executable_search_never_runs_a_lossy_named_sibling() {
     }
     std::fs::create_dir_all(&lossy).unwrap();
     for dir in [&exact, &lossy] {
-        write_test_executable(&dir.join("pitex-test-tool"), "#!/bin/sh\nprintf '%s' \"$0\"\n", 0o755);
+        write_test_executable(
+            &dir.join("pitex-test-tool"),
+            "#!/bin/sh\nprintf '%s' \"$0\"\n",
+            0o755,
+        );
     }
     let mut p = plan("pitex-test-tool", &[]);
-    p.environment = EnvironmentPolicy::Replace([("PATH".to_string(), String::new())].into_iter().collect());
+    p.environment =
+        EnvironmentPolicy::Replace([("PATH".to_string(), String::new())].into_iter().collect());
     match ProcessRunner::default().run(&p, &exact, None, None, None, None) {
         Err(ProcessRunnerError::SpawnFailed { .. }) => {}
         other => panic!("must not run the lossy-named sibling: {other:?}"),

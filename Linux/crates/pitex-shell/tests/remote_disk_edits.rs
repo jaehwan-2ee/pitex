@@ -469,7 +469,10 @@ fn an_import_skips_names_the_project_never_syncs() {
     write(&external.join("paper/a.tex"), "a\n");
     write(&external.join("paper/.DS_Store"), "finder");
     write(&external.join("paper/.git/HEAD"), "ref: refs/heads/main\n");
-    sized(&external.join("paper/.git/objects/pack/big.pack"), limit + 1);
+    sized(
+        &external.join("paper/.git/objects/pack/big.pack"),
+        limit + 1,
+    );
     write(&external.join("paper/node_modules/x/index.js"), "x");
     let ops = workspace_ops::plan_copy_in(&[external.join("paper")], &root, &root).unwrap();
     let ((created, error), pushed) =
@@ -482,7 +485,10 @@ fn an_import_skips_names_the_project_never_syncs() {
     }
     // Asked directly, an excluded name is skipped, not reported as failed.
     write(&fx.mirror(".DS_Store"), "finder");
-    assert!(fx.sync().push_paths(&[".DS_Store".to_string(), "paper/.git/HEAD".to_string()]).is_ok());
+    assert!(fx
+        .sync()
+        .push_paths(&[".DS_Store".to_string(), "paper/.git/HEAD".to_string()])
+        .is_ok());
 }
 
 /// LX-11: Replace compares the device's destination with the version the
@@ -529,14 +535,19 @@ fn a_device_only_edit_is_never_displaced_by_replace() {
 fn a_device_only_file_in_a_replaced_folder_is_never_displaced() {
     let fx = Fixture::new(
         "device-only-folder",
-        &[("src/fig/a.tex", "mine\n"), ("dst/fig/a.tex", "theirs\n"), ("other/fig/a.tex", "o\n")],
+        &[
+            ("src/fig/a.tex", "mine\n"),
+            ("dst/fig/a.tex", "theirs\n"),
+            ("other/fig/a.tex", "o\n"),
+        ],
     );
     let root = fx.root();
     let ops = workspace_ops::plan_move(&[fx.mirror("src/fig")], &fx.mirror("dst"), &root).unwrap();
     assert!(ops[0].conflict);
     write(&fx.device.join("dst/fig/new.tex"), "collaborator file\n");
 
-    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+    let (moved, error) =
+        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
     assert!(moved.is_empty() && error.is_some(), "{moved:?} {error:?}");
     assert!(fx.sync().trash_replaced_entry("dst/fig").is_err());
     assert_eq!(fx.device("dst/fig/new.tex"), "collaborator file\n");
@@ -550,7 +561,8 @@ fn a_device_only_file_in_a_replaced_folder_is_never_displaced() {
 
     // Gone again, the recorded folder is replaced as shown.
     std::fs::remove_file(fx.device.join("dst/fig/new.tex")).unwrap();
-    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+    let (moved, error) =
+        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
     assert_eq!((moved.len(), error), (1, None));
     assert_eq!(fx.device("dst/fig/a.tex"), "mine\n");
     assert!(fx.sync().trash_replaced_entry("other/fig").is_ok());
