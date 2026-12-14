@@ -1307,6 +1307,8 @@ extension WorkspaceModel {
         let updates = planned.updates
         guard let root = projectURL, !updates.isEmpty else { return }
         var modifiedPaths: Set<String> = []
+        /// Path → the text the update gave it, to tell which saves reached the disk.
+        var updatedTexts: [String: String] = [:]
         var skippedConflicted: [String] = []
         var skippedChanged: [String] = []
         var skippedOutside: [String] = []
@@ -1333,6 +1335,7 @@ extension WorkspaceModel {
 
         for update in updates {
             let currentRel = currentPath(for: update.fileRelativePath)
+            updatedTexts[currentRel] = update.updatedText
             let url = root.appendingPathComponent(currentRel).standardizedFileURL
             // The update replaces the whole text: a file an agent or another program changed since
             // the plan (the prompt and an SSH move take time) keeps that change instead.
@@ -1411,11 +1414,26 @@ extension WorkspaceModel {
                 problems.append(problem)
             }
             await waitForPendingWrites()
-            if let remote, !saved.isEmpty {
-                do {
-                    try await remote.sync.uploadAddedFiles(Array(saved).sorted(), overwritePaths: saved)
-                } catch {
-                    problems.append(error.localizedDescription)
+            if remote != nil, !saved.isEmpty {
+                // Only files whose disk now holds the update go up, each against its synced
+                // baseline as an ordinary push: a device edit since the last pull becomes a
+                // conflict instead of being replaced.
+                let onDisk = saved.filter { rel in
+                    let url = root.appendingPathComponent(rel).standardizedFileURL
+                    return updatedTexts[rel] != nil && (try? Self.readExactUTF8(url)) == updatedTexts[rel]
+                }
+                let unsaved = saved.subtracting(onDisk)
+                if !unsaved.isEmpty {
+                    problems.append("Did not upload reference updates that were not saved: \(unsaved.sorted().joined(separator: ", ")).")
+                }
+                if !onDisk.isEmpty {
+                    if let problem = await pushRemote(only: onDisk) {
+                        problems.append(problem)
+                    }
+                    let conflicted = onDisk.filter { remote?.conflicts.contains($0) == true }.sorted()
+                    if !conflicted.isEmpty {
+                        problems.append("Kept reference updates as conflicts in file(s) that changed on the device since the last sync: \(conflicted.joined(separator: ", ")).")
+                    }
                 }
             }
             scheduleStructureRefresh()

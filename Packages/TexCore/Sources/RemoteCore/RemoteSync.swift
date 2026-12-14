@@ -1033,7 +1033,11 @@ public actor RemoteSync {
         }
         await acquire()
         defer { release() }
+        let changedHere = SSHError.remote(
+            status: 2, message: "“\(newPath)” has changes here that are not on \(deviceName). Save or pull before replacing it."
+        )
         if overwrite {
+            guard localMatchesManifest(newPath) else { throw changedHere }
             let state = try await probe([newPath])[newPath] ?? .unavailable
             if case let .file(remoteHash) = state, manifest[newPath] != remoteHash {
                 throw SSHError.remote(
@@ -1070,6 +1074,9 @@ public actor RemoteSync {
                     }
                 } else {
                     if overwrite, itemExists(destination) {
+                        // Checked again at the moment of removal: the device already moved, and
+                        // a later pull reports this path as a conflict instead.
+                        guard localMatchesManifest(newPath) else { throw changedHere }
                         try fm.removeItem(at: destination)
                     }
                     try fm.moveItem(at: source, to: destination)
@@ -1124,23 +1131,15 @@ public actor RemoteSync {
         }
     }
 
-    /// Uploads files copied into the local mirror (e.g. Finder drag-in), probing
-    /// remote hashes for paths the user explicitly chose to replace.
+    /// Uploads files copied into the local mirror (e.g. Finder drag-in). A path
+    /// the user chose to replace replaces only the device copy last synced (the
+    /// manifest's), as `push` does; one changed on the device since is refused.
     public func uploadAddedFiles(_ relativePaths: [String], overwritePaths: Set<String> = []) async throws {
         let safe = relativePaths.filter { RemoteSyncRules.isSafeRelativePath($0) && !RemoteSyncRules.isExcludedPath($0) }
         guard !safe.isEmpty else { return }
         await acquire()
         defer { release() }
-        var expected: [String: String] = [:]
-        let toProbe = safe.filter { overwritePaths.contains($0) }
-        if !toProbe.isEmpty {
-            let states = try await probe(toProbe)
-            for path in toProbe {
-                if case let .file(hash) = states[path] {
-                    expected[path] = hash
-                }
-            }
-        }
+        let expected = manifest.filter { overwritePaths.contains($0.key) }
         let outcomes = try await upload(safe, expected: expected)
         var failed: [String] = []
         var conflicted: [String] = []
@@ -1158,7 +1157,7 @@ public actor RemoteSync {
         }
         try saveManifest()
         if !conflicted.isEmpty {
-            throw SSHError.remote(status: 2, message: "Already exists on \(deviceName): \(conflicted.joined(separator: ", ")).")
+            throw SSHError.remote(status: 2, message: "Already exists or changed since the last sync on \(deviceName): \(conflicted.joined(separator: ", ")).")
         }
         if !failed.isEmpty {
             throw SSHError.remote(status: -1, message: "Could not upload \(failed.joined(separator: ", ")) to \(deviceName).")
@@ -1367,6 +1366,13 @@ public actor RemoteSync {
             }
         }
         return url.appendingPathComponent(components[components.count - 1])
+    }
+
+    /// Nothing here, or the regular file last synced: replacing it loses no local change.
+    private func localMatchesManifest(_ path: String) -> Bool {
+        guard let url = containedURL(path, create: false), itemExists(url) else { return true }
+        localCache[path] = nil
+        return localHash(path).map { $0 == manifest[path] } ?? false
     }
 
     private func itemExists(_ url: URL) -> Bool {
