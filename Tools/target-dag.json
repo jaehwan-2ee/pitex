@@ -96,6 +96,7 @@
   "EditorFeature": {
    "package": "Packages/TexApp",
    "dependencies": [
+    "TexDomain",
     "DocumentSessionCore",
     "LanguageCore",
     "AppPorts"

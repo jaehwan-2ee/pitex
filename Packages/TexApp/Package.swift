@@ -47,6 +47,7 @@ let package = Package(
         .target(
             name: "EditorFeature",
             dependencies: [
+                .product(name: "TexDomain", package: "TexCore"),
                 .product(name: "DocumentSessionCore", package: "TexCore"),
                 .product(name: "LanguageCore", package: "TexCore"),
                 "AppPorts"

@@ -1,4 +1,5 @@
 import Foundation
+import TexDomain
 
 /// Optional LanguageTool grammar checker (`/v2/check`). Off by default;
 /// defaults to a local server (`http://localhost:8081`).
@@ -114,23 +115,10 @@ public enum LanguageTool {
         }
     }
 
-    /// 1-based line and 0-based UTF-16 column for `utf16Offset` in `source`.
+    /// 1-based TeX line (LF, CRLF and a lone CR each end one) and 0-based
+    /// UTF-16 column for `utf16Offset` in `source`.
     public static func lineAndColumn(utf16Offset: Int, in source: String) -> (line: Int, column: Int) {
-        let target = max(utf16Offset, 0)
-        var line = 1
-        var column = 0
-        var count = 0
-        for unit in source.utf16 {
-            if count == target { break }
-            if unit == 0x0A {
-                line += 1
-                column = 0
-            } else {
-                column += 1
-            }
-            count += 1
-        }
-        return (line, column)
+        UTF16LineIndex(source: source).lineAndColumn(utf16Offset: utf16Offset)
     }
 
     private struct UTF16LineIndex {
@@ -138,31 +126,14 @@ public enum LanguageTool {
         let totalUTF16: Int
 
         init(source: String) {
-            var starts: [Int] = [0]
-            var offset = 0
-            for unit in source.utf16 {
-                offset += 1
-                if unit == 0x0A {
-                    starts.append(offset)
-                }
-            }
-            self.lineStarts = starts
-            self.totalUTF16 = offset
+            self.lineStarts = TeXLineEnd.lineStarts(source.utf16)
+            self.totalUTF16 = source.utf16.count
         }
 
         func lineAndColumn(utf16Offset: Int) -> (line: Int, column: Int) {
             let target = min(max(utf16Offset, 0), totalUTF16)
-            var lo = 0
-            var hi = lineStarts.count - 1
-            while lo < hi {
-                let mid = (lo + hi + 1) / 2
-                if lineStarts[mid] <= target {
-                    lo = mid
-                } else {
-                    hi = mid - 1
-                }
-            }
-            return (lo + 1, target - lineStarts[lo])
+            let line = TeXLineEnd.lineIndex(at: target, in: lineStarts)
+            return (line + 1, target - lineStarts[line])
         }
     }
 

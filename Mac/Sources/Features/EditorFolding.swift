@@ -1,6 +1,7 @@
 import AppKit
 import EditorMacAdapter
 import LanguageCore
+import TexDomain
 
 /// One foldable region: an environment (\begin{X} … \end{X}) or a section
 /// command (\section … up to the next same-or-higher-level section). Line
@@ -125,16 +126,23 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     private func signature(of region: FoldRegion) -> String {
         guard let text = textView?.string as NSString?, region.headerLine < lineStarts.count,
               lineStarts[region.headerLine] <= text.length else { return region.command + "|" }
-        let range = text.lineRange(for: NSRange(location: lineStarts[region.headerLine], length: 0))
+        let range = Self.lineRange(region.headerLine, starts: lineStarts, length: text.length)
         return region.command + "|" + text.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// TeX lines (`TeXLineEnd`), the numbering the gutter and jumps use.
     static func computeLineStarts(_ text: NSString) -> [Int] {
-        var starts = [0]
-        for index in 0..<text.length where text.character(at: index) == 0x0A {
-            starts.append(index + 1)
-        }
-        return starts
+        var units = [unichar](repeating: 0, count: text.length)
+        text.getCharacters(&units, range: NSRange(location: 0, length: text.length))
+        return TeXLineEnd.lineStarts(units)
+    }
+
+    /// Line `line` with its break, by TeX lines rather than NSString.lineRange,
+    /// which also breaks at U+2028, U+2029 and U+0085.
+    static func lineRange(_ line: Int, starts: [Int], length: Int) -> NSRange {
+        let start = min(starts[line], length)
+        let end = line + 1 < starts.count ? min(starts[line + 1], length) : length
+        return NSRange(location: start, length: end - start)
     }
 
     /// Pairs \begin{X}/\end{X} by name and folds section commands through
@@ -198,6 +206,11 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     /// True when `line` is currently collapsed inside a folded region — the
     /// gutter uses this to skip drawing numbers for hidden rows.
     func isLineHidden(_ line: Int) -> Bool { hiddenLines.contains(line) }
+
+    /// `line` with its break, in UTF-16 units of a text `length` long.
+    func lineRange(_ line: Int, length: Int) -> NSRange {
+        Self.lineRange(line, starts: lineStarts, length: length)
+    }
 
     /// UTF-16 offset of the first character of `line`, or -1 when out of range.
     func lineStart(for line: Int) -> Int {
@@ -623,7 +636,7 @@ final class FoldChipOverlayView: NSView {
             let headerStart = engine.lineStart(for: region.headerLine)
             guard headerStart >= 0, headerStart < text.length else { continue }
             guard headerStart >= minVisibleChar, headerStart <= maxVisibleChar else { continue }
-            let headerRange = text.lineRange(for: NSRange(location: headerStart, length: 0))
+            let headerRange = engine.lineRange(region.headerLine, length: text.length)
             let glyphs = layoutManager.glyphRange(forCharacterRange: headerRange, actualCharacterRange: nil)
             guard glyphs.length > 0 else { continue }
             let used = layoutManager.boundingRect(forGlyphRange: glyphs, in: container)

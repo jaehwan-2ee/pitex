@@ -1083,8 +1083,8 @@ public enum GitSupport {
     public static func gutterDiff(head: String, current: String) -> [Int: GitGutterMark] {
         var marks: [Int: GitGutterMark] = [:]
         if head == current { return marks }
-        let oldLines = head.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
-        let newLines = current.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
+        let oldLines = head.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" })
+        let newLines = current.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" })
         if oldLines == newLines { return marks }
         var prefix = 0
         while prefix < oldLines.count, prefix < newLines.count, oldLines[prefix] == newLines[prefix] {
@@ -1253,16 +1253,16 @@ public enum GitSupport {
         var lineStart = scalars.startIndex
         var idx = lineStart
         while idx < scalars.endIndex {
-            if scalars[idx] == "\n" {
-                let contentEnd = (idx > lineStart && scalars[scalars.index(before: idx)] == "\r")
-                    ? scalars.index(before: idx)
-                    : idx
-                let next = scalars.index(after: idx)
+            let next = scalars.index(after: idx)
+            // TeX lines: LF, CRLF and a lone CR each end one.
+            if scalars[idx] == "\n" || (scalars[idx] == "\r" && (next == scalars.endIndex || scalars[next] != "\n")) {
+                let crlf = scalars[idx] == "\n" && idx > lineStart && scalars[scalars.index(before: idx)] == "\r"
+                let contentEnd = crlf ? scalars.index(before: idx) : idx
                 result.append((content: text[lineStart..<contentEnd], raw: text[lineStart..<next]))
                 lineStart = next
                 idx = next
             } else {
-                idx = scalars.index(after: idx)
+                idx = next
             }
         }
         if lineStart < scalars.endIndex {

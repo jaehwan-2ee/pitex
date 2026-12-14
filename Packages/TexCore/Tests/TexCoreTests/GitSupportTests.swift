@@ -982,6 +982,21 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(bigMarks[1199], .added)
     }
 
+    func testGutterAndConflictLinesCountLoneCarriageReturnsLikeTheEditor() {
+        // The gutter and the caret count TeX lines: LF, CRLF and a lone CR each end one.
+        XCTAssertEqual(GitSupport.gutterDiff(head: "a\rb\nc\n", current: "a\rb\nC\n"), [2: .modified])
+        XCTAssertTrue(GitSupport.gutterDiff(head: "a\nb\nc\n", current: "a\rb\r\nc\n").isEmpty)
+
+        let text = "x\ry\n<<<<<<< HEAD\rone\r=======\rtwo\r>>>>>>> b\r<<<<<<< HEAD\nthree\n=======\nfour\n>>>>>>> b\nend\r"
+        let blocks = GitSupport.findConflictBlocks(text)
+        XCTAssertEqual(blocks.map(\.startLine), [2, 7])
+        // Caret on TeX line 8 ("three") picks the second block, and the lone CRs survive.
+        XCTAssertEqual(GitSupport.resolveConflict(in: text, caretLine: 8, choice: .incoming),
+                       "x\ry\n<<<<<<< HEAD\rone\r=======\rtwo\r>>>>>>> b\rfour\nend\r")
+        XCTAssertEqual(GitSupport.resolveConflict(in: text, caretLine: 3, choice: .current),
+                       "x\ry\none\r<<<<<<< HEAD\nthree\n=======\nfour\n>>>>>>> b\nend\r")
+    }
+
     func testStashBlameAndConflictHelpers() {
         XCTAssertEqual(GitSupport.stashPushArgs(""), ["stash", "push", "-u"])
         XCTAssertEqual(GitSupport.stashPushArgs("wip"), ["stash", "push", "-u", "-m", "wip"])

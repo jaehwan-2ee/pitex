@@ -67,6 +67,17 @@ final class LanguageToolTests: XCTestCase {
         XCTAssertEqual(largeIssues[399].column, 45)
     }
 
+    func testIssueLinesCountLoneCarriageReturnsLikeTeX() throws {
+        for source in ["a\rb\nc wrld\n", "a\r\nb\r\nc wrld", "a\r\rc wrld"] {
+            let offset = (source as NSString).range(of: "wrld").location
+            let json = #"{"matches": [{"message": "m", "offset": \#(offset), "length": 4}]}"#
+            let issues = try LanguageTool.parseResponse(Data(json.utf8), source: source, file: "cr.tex")
+            XCTAssertEqual(issues.map(\.line), [3], source.debugDescription)
+            XCTAssertEqual(issues.map(\.column), [2], source.debugDescription)
+            XCTAssertEqual(LanguageTool.lineAndColumn(utf16Offset: offset, in: source).line, 3)
+        }
+    }
+
     func testEndpointAndLanguageCodeValidation() throws {
         XCTAssertEqual(LanguageTool.languageCode(from: ""), "auto")
         XCTAssertEqual(LanguageTool.languageCode(from: "en_US"), "en-US")
