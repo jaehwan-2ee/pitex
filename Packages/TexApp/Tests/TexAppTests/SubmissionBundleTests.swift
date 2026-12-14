@@ -34,6 +34,10 @@ final class SubmissionBundleTests: XCTestCase {
             "% !TeX program = xelatex\n%!TEX root = main.tex\n\\documentclass{article}\n"
         ),
         ("a % x\r\n% y\r\nb\r\n", "a %\r\nb\r\n"),
+        ("\\lstinline|% TODO: PRINT| and \\label{after} % d\n", "\\lstinline|% TODO: PRINT| and \\label{after} %\n"),
+        ("\\lstinline[style={a]b}] {%x} % d\n\\lstinline!%!% d\n", "\\lstinline[style={a]b}] {%x} %\n\\lstinline!%!%\n"),
+        ("\\lstinline|%open\ra % x\r% y\rb", "\\lstinline|%open\ra %\rb"),
+        ("\\lstinlinex % d\n", "\\lstinlinex %\n"),
         ("a % no newline", "a %"),
         ("é % ü\n", "é %\n"),
         ("", ""),

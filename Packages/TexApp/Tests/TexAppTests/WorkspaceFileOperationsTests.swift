@@ -214,6 +214,20 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertEqual(updates[0].updatedText, expected)
     }
 
+    func testReferenceUpdaterLeavesInlineListingsAloneAndCountsTeXLines() {
+        let mainTex = "\\lstinline|\\input{old}| \\input{old}\r"
+            + "\\lstinline[language={[LaTeX]TeX}]{\\input{old}} % \\input{old}\r\n"
+            + "\\lstinline !\\input{old}! \\verb+\\input{old}+\n"
+            + "\\lstinline|\\input{old}\r"
+            + "\\lstinlinex\\input{old}"
+        let updates = plan(["main.tex": mainTex], "old.tex", "new.tex", existing: ["main.tex", "old.tex"])
+        XCTAssertEqual(updates.count, 1)
+        XCTAssertEqual(updates[0].edits.map(\.line), [1, 5])
+        XCTAssertEqual(updates[0].updatedText, mainTex
+            .replacingOccurrences(of: "| \\input{old}\r", with: "| \\input{new}\r")
+            .replacingOccurrences(of: "\\lstinlinex\\input{old}", with: "\\lstinlinex\\input{new}"))
+    }
+
     func testReferenceUpdaterRewritesNonTexInputsLikeTikz() {
         let mainTex = "\\input{figures/diagram.tikz}\n"
         let updates = plan(["main.tex": mainTex], "figures/diagram.tikz", "figures/chart.tikz", existing: ["main.tex"])

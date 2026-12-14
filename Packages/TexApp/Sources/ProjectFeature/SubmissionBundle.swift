@@ -165,7 +165,7 @@ public enum SubmissionBundle {
     /// - Drops whole-line comments (including their line ending).
     /// - Replaces trailing `% text` with `%` (preserving end-of-line space suppression).
     /// - Honours odd/even backslashes before `%`.
-    /// - Leaves verbatim/Verbatim/lstlisting/minted/comment environments, `\verb`,
+    /// - Leaves verbatim/Verbatim/lstlisting/minted/comment environments, `\verb`, `\lstinline`,
     ///   and the URL argument of `\url`/`\href` untouched.
     public static func stripComments(_ source: String) -> String {
         let bytes = Array(source.utf8)
@@ -214,20 +214,14 @@ public enum SubmissionBundle {
 
         let beginBytes = Array("begin".utf8)
         let endBytes = Array("end".utf8)
-        let verbBytes = Array("verb".utf8)
         let urlBytes = Array("url".utf8)
         let hrefBytes = Array("href".utf8)
 
         while i < n {
             // Find current line bounds [lineStart, contentEnd) and line ending [contentEnd, lineEnd).
             let lineStart = i
-            var contentEnd = i
-            while contentEnd < n, bytes[contentEnd] != 0x0A, bytes[contentEnd] != 0x0D {
-                contentEnd += 1
-            }
-            var lineEnd = contentEnd
-            if lineEnd < n, bytes[lineEnd] == 0x0D { lineEnd += 1 }
-            if lineEnd < n, bytes[lineEnd] == 0x0A { lineEnd += 1 }
+            let contentEnd = TeXSourceScan.contentEnd(bytes, from: i)
+            let lineEnd = contentEnd + TeXSourceScan.lineBreakLength(bytes, at: contentEnd)
 
             if verbatimEnd == nil, atTop, isMagicComment(bytes[lineStart..<contentEnd]) {
                 out.append(contentsOf: bytes[lineStart..<lineEnd])
@@ -269,22 +263,17 @@ public enum SubmissionBundle {
                         atTop = false
                         continue
                     }
-                    // Check \verb or \verb*
-                    if p + 1 + verbBytes.count < contentEnd,
-                       bytes[(p + 1)..<(p + 1 + verbBytes.count)].elementsEqual(verbBytes) {
-                        var q = p + 1 + verbBytes.count
-                        if q < contentEnd, bytes[q] == 0x2A { q += 1 } // '*'
-                        if q < contentEnd, !((0x41...0x5A).contains(bytes[q]) || (0x61...0x7A).contains(bytes[q])) {
-                            let delim = bytes[q]
-                            q += 1
-                            while q < contentEnd, bytes[q] != delim { q += 1 }
-                            if q < contentEnd { q += 1 }
-                            lineOut.append(contentsOf: bytes[p..<q])
-                            p = q
-                            onlyWhitespaceBeforeComment = false
-                            atTop = false
-                            continue
-                        }
+                    // Check \verb, \verb* and \lstinline: their text is printed as is.
+                    var nameEnd = p + 1
+                    while nameEnd < contentEnd, (0x41...0x5A).contains(bytes[nameEnd]) || (0x61...0x7A).contains(bytes[nameEnd]) {
+                        nameEnd += 1
+                    }
+                    if let q = TeXSourceScan.literalEnd(bytes, name: (p + 1)..<nameEnd) {
+                        lineOut.append(contentsOf: bytes[p..<q])
+                        p = q
+                        onlyWhitespaceBeforeComment = false
+                        atTop = false
+                        continue
                     }
                     // Check \url{...} or \href{...}
                     var matchedUrl = false
