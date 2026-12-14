@@ -170,7 +170,7 @@ extension WorkspaceModel {
                                           onCopied: { copied = $0 }),
                   let saved = copied.first else { return }
             // Edits made while copying move the paste target; fall back to the caret.
-            let inserted = environment?.editor === editor && (editor.text == textAtPaste
+            let inserted = environment?.editor === editor && (editor.text.sameUTF8(textAtPaste)
                 ? editor.performFileDrop(copied, at: selection.location, replacing: selection.length)
                 : editor.performFileDrop(copied))
             // Another tab or an input method took the editor meanwhile: say where the image went.
@@ -1167,7 +1167,7 @@ extension WorkspaceModel {
                        initialText: snapshot.text,
                        diskBaselineHash: snapshot.diskBaselineHash
                    ),
-                   await session.snapshot().text == snapshot.text {
+                   await session.snapshot().text.sameUTF8(snapshot.text) {
                     if !registeredSessions.contains(where: { $0 === session }) { registeredSessions.append(session) }
                     startWatcher(for: url)
                     carried.append((url, path.rawValue))
@@ -1347,7 +1347,7 @@ extension WorkspaceModel {
             } else {
                 current = try? Self.readExactUTF8(url)
             }
-            guard let original = planned.originals[update.fileRelativePath], current == original else {
+            guard let original = planned.originals[update.fileRelativePath], current?.sameUTF8(original) == true else {
                 skippedChanged.append(currentRel)
                 continue
             }
@@ -1377,12 +1377,14 @@ extension WorkspaceModel {
                     skippedConflicted.append(currentRel)
                     continue
                 }
-                guard snap.text == original else {
+                guard snap.text.sameUTF8(original) else {
                     skippedChanged.append(currentRel)
                     continue
                 }
                 if let updated = try? await session.apply(.replaceText(update.updatedText), expectedRevision: snap.revision) {
                     noteSaveState(updated)
+                    // Its later save is an own write, which counts no edit (MAC-27).
+                    noteBackgroundInputEdit(currentRel)
                     modifiedPaths.insert(currentRel)
                     await refreshEditors(showing: url)
                 } else {
@@ -1396,7 +1398,9 @@ extension WorkspaceModel {
                 )
                 MirrorWrites.shared.leave()
                 switch written {
-                case .saved?: modifiedPaths.insert(currentRel)
+                case .saved?:
+                    noteBackgroundInputEdit(currentRel)
+                    modifiedPaths.insert(currentRel)
                 case .staleBaseline?: skippedChanged.append(currentRel)
                 case .permissionFailure?, .interruptedWrite?: failed.append(currentRel)
                 case nil: skippedOutside.append(currentRel)
@@ -1420,7 +1424,7 @@ extension WorkspaceModel {
                 // conflict instead of being replaced.
                 let onDisk = saved.filter { rel in
                     let url = root.appendingPathComponent(rel).standardizedFileURL
-                    return updatedTexts[rel] != nil && (try? Self.readExactUTF8(url)) == updatedTexts[rel]
+                    return updatedTexts[rel].map { (try? Self.readExactUTF8(url))?.sameUTF8($0) == true } ?? false
                 }
                 let unsaved = saved.subtracting(onDisk)
                 if !unsaved.isEmpty {

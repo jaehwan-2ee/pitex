@@ -32,6 +32,22 @@ public enum SubmissionBundle {
         public var errorDescription: String? { "\(path) could not be read." }
     }
 
+    /// The files a TeX run read, as absolute standardized paths, from its
+    /// recorder file (`.fls`, which latexmk writes by default): each
+    /// `INPUT` line, relative ones resolved against the `PWD` line before it.
+    public static func recordedInputs(_ fls: String) -> Set<String> {
+        var directory = URL(fileURLWithPath: "/", isDirectory: true)
+        var inputs = Set<String>()
+        for line in fls.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("PWD ") {
+                directory = URL(fileURLWithPath: String(line.dropFirst(4)), isDirectory: true)
+            } else if line.hasPrefix("INPUT ") {
+                inputs.insert(URL(fileURLWithPath: String(line.dropFirst(6)), relativeTo: directory).standardizedFileURL.path)
+            }
+        }
+        return inputs
+    }
+
     /// The `\graphicspath` list in force where a figure is included, as far
     /// as its own file tells (graphicx keeps one list, set by any file).
     public enum GraphicsPathInForce: Equatable, Sendable {
@@ -68,14 +84,18 @@ public enum SubmissionBundle {
     private static let groupRegex = try? NSRegularExpression(
         pattern: #"\\(begin(?:group)?|bgroup)(?![a-zA-Z])|\\(end(?:group)?|egroup)(?![a-zA-Z])|\\.|(\{)|(\})"#
     )
+    /// What follows the `\end` of `\end{document}`.
+    private static let documentNameRegex = try? NSRegularExpression(pattern: #"\s*\{\s*document\s*\}"#)
 
     /// The figures comment-free `source` includes, in source order, each
-    /// `\graphicspath` list it sets, and the list in force where it ends.
-    /// A list set inside a group (braces, an environment) ends with it.
+    /// `\graphicspath` list it sets, and the list in force where it ends,
+    /// which the files it reads inherit: for a main file, where its body
+    /// ends, before `\end{document}` closes the body's group. A list set
+    /// inside any other group (braces, an environment) ends with it.
     public static func graphics(in source: String) -> (
         references: [Graphic], graphicsPaths: [[String]], atEnd: GraphicsPathInForce
     ) {
-        enum Event { case figure(String), list([String]), readsFile, open, close }
+        enum Event { case figure(String), list([String]), readsFile, open, close(endsDocument: Bool) }
         let source = blankingLiterals(source)
         let text = source as NSString
         let full = NSRange(location: 0, length: text.length)
@@ -90,8 +110,12 @@ public enum SubmissionBundle {
             if match.range(at: 1).location != NSNotFound || match.range(at: 3).location != NSNotFound {
                 return (match.range.location, .open)
             }
-            if match.range(at: 2).location != NSNotFound || match.range(at: 4).location != NSNotFound {
-                return (match.range.location, .close)
+            if match.range(at: 4).location != NSNotFound { return (match.range.location, .close(endsDocument: false)) }
+            if match.range(at: 2).location != NSNotFound {
+                let rest = NSRange(location: NSMaxRange(match.range), length: text.length - NSMaxRange(match.range))
+                let endsDocument = text.substring(with: match.range(at: 2)) == "end"
+                    && documentNameRegex?.firstMatch(in: source, options: .anchored, range: rest) != nil
+                return (match.range.location, .close(endsDocument: endsDocument))
             }
             return nil
         }
@@ -101,6 +125,7 @@ public enum SubmissionBundle {
             + groups
         var inForce = GraphicsPathInForce.inherited
         var outer: [GraphicsPathInForce] = []
+        var bodyEnd: GraphicsPathInForce?
         var references: [Graphic] = []
         for (_, event) in events.sorted(by: { $0.0 < $1.0 }) {
             switch event {
@@ -108,11 +133,13 @@ public enum SubmissionBundle {
             case let .list(paths): inForce = .declared(paths)
             case .readsFile: inForce = .unknown
             case .open: outer.append(inForce)
-            // A group this file did not open began in another file.
-            case .close: inForce = outer.popLast() ?? .unknown
+            case let .close(endsDocument):
+                if endsDocument, bodyEnd == nil { bodyEnd = inForce }
+                // A group this file did not open began in another file.
+                inForce = outer.popLast() ?? .unknown
             }
         }
-        return (references, lists.map(\.paths), outer.isEmpty ? inForce : .unknown)
+        return (references, lists.map(\.paths), bodyEnd ?? (outer.isEmpty ? inForce : .unknown))
     }
 
     /// `text` with the printed text of `\verb` and `\lstinline` blanked, so

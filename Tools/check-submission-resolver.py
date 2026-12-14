@@ -25,6 +25,7 @@ resolver = imports + source[start:end]
 check = r'''
 import DocumentSessionCore
 import Foundation
+import LanguageCore
 import ProjectFeature
 
 // The app members the resolver reads; resolve(active:files:), their only
@@ -56,12 +57,20 @@ enum WorkspaceModel {
             }
             return root
         }
-        func inputs(_ root: URL, _ main: String = "main.tex") -> (files: [String], missing: [String]) {
+        func inputs(_ root: URL, _ main: String = "main.tex", recorders: [URL] = []) -> (files: [String], missing: [String]) {
             var resolver = TeXProjectResolver()
-            let found = resolver.submissionInputs(for: root.appendingPathComponent(main))
+            let found = resolver.submissionInputs(for: root.appendingPathComponent(main), recorders: recorders)
             let prefix = root.path + "/"
             return (found.files.map { $0.path.hasPrefix(prefix) ? String($0.path.dropFirst(prefix.count)) : $0.path }.sorted(),
-                    found.missingFigures)
+                    found.missingFigures.sorted())
+        }
+        // What a latexmk run records: the working directory, then each file read.
+        func record(_ root: URL, _ read: [String], as name: String = "main.fls") throws -> URL {
+            let url = root.appendingPathComponent(name)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try (["PWD \(root.path)"] + read.map { "INPUT \($0)" } + ["OUTPUT main.pdf", ""]).joined(separator: "\n")
+                .write(to: url, atomically: true, encoding: .utf8)
+            return url
         }
         let head = "\\documentclass{article}\n\\usepackage{graphicx}\n"
 
@@ -151,7 +160,7 @@ enum WorkspaceModel {
         // A fresh resolver given the same draft takes the kept parse: swap in another draft's parse to see it is not redone.
         let (_, other) = children("\\input{two}\n", [:])
         var planted = cache
-        planted[chapter] = TeXProjectResolver.DiskEntry(mtime: .nan, size: 0, info: other[chapter]!.info, source: "\\input{one}\n")
+        planted[chapter] = TeXProjectResolver.DiskEntry(info: other[chapter]!.info, source: "\\input{one}\n")
         require(children("\\input{one}\n", planted).0 == ["two.tex"], "an unchanged draft is not parsed again")
         require(children("\\input{one}\n\\input{two}\n", planted).0 == ["one.tex", "two.tex"], "a changed draft is parsed again")
         var saved = TeXProjectResolver()
@@ -169,14 +178,40 @@ enum WorkspaceModel {
         ])
         require(inputs(conditional).files == ["chap.tex", "data.csv", "inner.tex", "main.tex"], "MAC-13 conditional inputs: \(inputs(conditional))")
 
-        // MAC-14: a required source the project lacks is listed where TeX
-        // looks first, so the export fails naming it; from a chapter too.
-        let absent = try project("absent", [
+        // MAC-14: a required source the last build read and the project now
+        // lacks is listed where TeX read it, so the export fails naming it;
+        // from a chapter too.
+        let absentFiles = [
             "main.tex": head + "\\begin{document}\n\\input{chap}\n\\input{missing}\n\\subimport{parts/}{gone}\n\\end{document}\n",
             "chap.tex": "\\include{lost}\n\\input{\\jobname-macros}\n", "parts/.keep": "",
-        ])
-        require(inputs(absent).files == ["chap.tex", "lost.tex", "main.tex", "missing.tex", "parts/gone.tex"],
+        ]
+        let absent = try project("absent", absentFiles)
+        _ = try record(absent, ["./main.tex", "./chap.tex", "lost.tex", "./missing.tex", "\(absent.path)/parts/gone.tex",
+                                "/usr/share/texmf/tex/latex/base/article.cls"])
+        require(inputs(absent) == (["chap.tex", "lost.tex", "main.tex", "missing.tex", "parts/gone.tex"], []),
                 "MAC-14 absent required sources: \(inputs(absent))")
+        // The live preview's recorder counts as well.
+        let live = try project("absent-live", absentFiles)
+        let liveRecorder = try record(live, ["./chap.tex", "./lost.tex", "./missing.tex", "./parts/gone.tex"], as: ".pitex-live/main/main.fls")
+        require(inputs(live, recorders: [liveRecorder]).files == ["chap.tex", "lost.tex", "main.tex", "missing.tex", "parts/gone.tex"],
+                "MAC-14 absent sources a live build read: \(inputs(live, recorders: [liveRecorder]))")
+        // R5M-01: with no build to tell, a name only the text holds is reported, not required.
+        let unbuilt = try project("absent-unbuilt", absentFiles)
+        require(inputs(unbuilt) == (["chap.tex", "main.tex"], ["lost.tex", "missing.tex", "parts/gone.tex"]),
+                "R5M-01 unbuilt absent sources are reported: \(inputs(unbuilt))")
+        // R5M-01: an input in a branch TeX skips, or printed as code, never fails an export that compiles.
+        for (name, body, reported) in [
+            ("iffalse", "\\iffalse \\input{oldnotes} \\fi\n", ["oldnotes.tex"]),
+            ("ifdraft", "\\newif\\ifdraft\\draftfalse\n\\ifdraft\\input{notes}\\fi\n", ["notes.tex"]),
+            ("lstinline", "\\lstinline|\\input{yourfile}|\n", nil),
+            ("bbl", "\\input{main.bbl}\n", []),
+        ] as [(String, String, [String]?)] {
+            let paper = try project("skipped-" + name, ["main.tex": head + "\\begin{document}\n" + body + "\\end{document}\n"])
+            _ = try record(paper, ["./main.tex", "/usr/share/texmf/tex/latex/base/article.cls"])
+            let found = inputs(paper)
+            require(found.files == ["main.tex"] && (reported == nil || found.missing == reported!),
+                    "R5M-01 \(name): a skipped input stays out of the bundle: \(found)")
+        }
 
         // MAC-15: a list set inside a group ends with it; both plot files ship.
         let grouped = try project("grouped", [
@@ -190,6 +225,15 @@ enum WorkspaceModel {
         let groupedMain = grouped.appendingPathComponent("main.tex")
         require(groupNavigation.graphic("plot", in: groupedMain, main: groupedMain)?.deletingLastPathComponent().lastPathComponent == "B",
                 "Go to Definition takes the list in force at the first use")
+
+        // R5M-11: a chapter read in the body sees the body's list, not the preamble's.
+        let body = try project("body-path", [
+            "main.tex": head + "\\graphicspath{{A/}}\n\\begin{document}\n\\graphicspath{{B/}}\n\\input{chapter}\n\\end{document}\n",
+            "chapter.tex": "\\includegraphics{plot}\n", "A/plot.pdf": "A", "B/plot.pdf": "B",
+        ])
+        var bodyNavigation = TeXProjectResolver()
+        let bodyFigure = bodyNavigation.graphic("plot", in: body.appendingPathComponent("chapter.tex"), main: body.appendingPathComponent("main.tex"))
+        require(bodyFigure?.deletingLastPathComponent().lastPathComponent == "B", "R5M-11 a chapter's figure under the body's list: \(String(describing: bodyFigure))")
 
         // MAC-16: a Latin-1 chapter is still followed for its own inputs and figures.
         let latin = try project("latin", [
@@ -229,16 +273,43 @@ enum WorkspaceModel {
         let oldParse = warm.diskCache[aKey]!.info
         var checked = TeXProjectResolver()
         checked.diskCache = [aKey: TeXProjectResolver.DiskEntry(
-            mtime: 0, size: 0, info: oldParse, stamp: TeXProjectResolver.DiskStamp(aKey), unsettled: DiskContentHash.hashing("other text"))]
+            info: oldParse, stamp: TeXProjectResolver.DiskStamp(aKey), unsettled: DiskContentHash.hashing("other text"))]
         require((try? checked.resolve(active: chapterFile, files: staleFiles)) == nil, "MAC-28 a recent stamp is checked against the text")
         var trusted = TeXProjectResolver()
-        trusted.diskCache = [aKey: TeXProjectResolver.DiskEntry(mtime: 0, size: 0, info: oldParse, stamp: TeXProjectResolver.DiskStamp(aKey))]
+        trusted.diskCache = [aKey: TeXProjectResolver.DiskEntry(info: oldParse, stamp: TeXProjectResolver.DiskStamp(aKey))]
         require((try? trusted.resolve(active: chapterFile, files: staleFiles))?.lastPathComponent == "a.tex",
                 "MAC-28 a settled stamp reuses the parse")
 
+        // R5M-10: a .bib rewritten in place with its size and old time is parsed again;
+        // an unchanged one is taken from the cache.
+        let bibProject = try project("bib-stamp", [
+            "main.tex": head + "\\begin{document}\n\\cite{aaaa}\n\\bibliography{refs}\n\\end{document}\n",
+            "refs.bib": "@misc{aaaa,}\n",
+        ])
+        let bibMain = bibProject.appendingPathComponent("main.tex")
+        let bib = bibProject.appendingPathComponent("refs.bib").resolvingSymlinksInPath().standardizedFileURL
+        let bibDate = Date(timeIntervalSince1970: 1_600_000_000)
+        try fm.setAttributes([.modificationDate: bibDate], ofItemAtPath: bib.path)
+        func bibKeys(_ cache: inout [URL: (stamp: TeXProjectResolver.DiskStamp, snapshot: LanguageFileSnapshot)]) -> [String] {
+            var resolver = TeXProjectResolver()
+            let indexed = resolver.languageIndex(main: bibMain, active: bibMain, bibliographies: [bib], bibtexCache: &cache)
+            return (indexed?.index.bibliography ?? []).map(\.entry.key).sorted()
+        }
+        let plantedBib = try LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: "@misc{zzzz,}\n", dialect: .bibtex, includeTokens: false)
+        var bibCache = [bib: (stamp: TeXProjectResolver.DiskStamp(bib)!, snapshot: plantedBib)]
+        let cachedKeys = bibKeys(&bibCache)
+        require(cachedKeys == ["zzzz"], "R5M-10 an unchanged .bib is taken from the cache: \(cachedKeys)")
+        let bibHandle = try FileHandle(forWritingTo: bib)
+        try bibHandle.write(contentsOf: Data("@misc{bbbb,}\n".utf8))
+        try bibHandle.close()
+        try fm.setAttributes([.modificationDate: bibDate], ofItemAtPath: bib.path)
+        let rewrittenKeys = bibKeys(&bibCache)
+        require(rewrittenKeys == ["bbbb"], "R5M-10 a same-size, same-mtime .bib rewrite is parsed again: \(rewrittenKeys)")
+        require(bibCache[bib] == nil, "R5M-10 a parse from the current clock tick is not kept")
+
         if failed { exit(1) }
         print("PASS submission resolver: lookup order, graphicspath per figure and group, linked names, draft parse cache, "
-              + "conditional and absent inputs, non-UTF-8 sources, stamped disk cache")
+              + "conditional and absent inputs gated on the build recorder, non-UTF-8 sources, stamped disk and .bib caches")
     }
 }
 '''

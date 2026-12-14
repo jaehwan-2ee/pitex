@@ -110,6 +110,7 @@ import SwiftUI
 
         // 3. Rename with \input reference update + Undo.
         await workspace.activateDocument(projectDir.appendingPathComponent("chapters/intro.tex"))
+        let revisionBeforeRename = workspace.embeddedPreview.ledger.editRevision
         var refPromptSawCount = 0
         let renamed = await workspace.renameWorkspaceItem(
             at: "chapters/intro.tex",
@@ -127,6 +128,9 @@ import SwiftUI
         require(workspace.activeDocumentURL?.lastPathComponent == "overview.tex", "Open active tab must track rename")
         let updatedMain = try String(contentsOf: projectDir.appendingPathComponent("main.tex"), encoding: .utf8)
         require(updatedMain.contains("\\input{chapters/overview}"), "main.tex must update \\input reference: \(updatedMain)")
+        // R5M-04: the rewrite of main.tex, not the active document, counts as an edit (MAC-27).
+        require(workspace.embeddedPreview.ledger.editRevision > revisionBeforeRename,
+                "A reference update in main.tex must count as a build-input edit")
 
         // Undo rename restores filename and original \input reference without coalescing prior New File.
         workspace.workspaceUndoManager.undo()

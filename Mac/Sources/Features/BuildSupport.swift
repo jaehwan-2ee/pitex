@@ -194,12 +194,11 @@ struct TeXProjectResolver {
     }
 
     /// A parse of a file on disk, or, with `source`, of an open tab's
-    /// unsaved text (its `mtime` is NaN, so it never matches a disk date).
-    /// A disk parse is reused while the file keeps its `stamp`; one read
-    /// while the stamp was recent also needs its text to hash to `unsettled`.
+    /// unsaved text (it has no `stamp`, so it never matches a disk version).
+    /// A disk parse is reused while the file keeps its `stamp`, taken before
+    /// the read; one read while the stamp was recent also needs its text to
+    /// hash to `unsettled`.
     struct DiskEntry: Sendable {
-        let mtime: Double
-        let size: Int
         let info: FileInfo
         var source: String? = nil
         var stamp: DiskStamp? = nil
@@ -237,13 +236,6 @@ struct TeXProjectResolver {
         canonicalCache[url] = resolved
         canonicalCache[resolved] = resolved
         return resolved
-    }
-
-    private static func diskKey(_ file: URL) -> (mtime: Double, size: Int)? {
-        guard let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-              let mtime = values.contentModificationDate?.timeIntervalSince1970,
-              let size = values.fileSize else { return nil }
-        return (mtime, size)
     }
 
     private static func parseFileInfo(file: URL, text: String) -> FileInfo? {
@@ -293,7 +285,7 @@ struct TeXProjectResolver {
             }
             guard let info = Self.parseFileInfo(file: file, text: text) else { return nil }
             infos[file] = info
-            diskCache[file] = DiskEntry(mtime: .nan, size: text.utf8.count, info: info, source: text)
+            diskCache[file] = DiskEntry(info: info, source: text)
             return info
         }
         let now = Date()
@@ -314,10 +306,7 @@ struct TeXProjectResolver {
         guard let text = read ?? Self.readUTF8(file), let info = Self.parseFileInfo(file: file, text: text) else { return nil }
         infos[file] = info
         // The stamp was taken before the read: a write since then changes it.
-        diskCache[file] = DiskEntry(
-            mtime: Self.diskKey(file)?.mtime ?? .nan, size: Int(stamp.size), info: info, stamp: stamp,
-            unsettled: stamp.isRecent(now) ? DiskContentHash.hashing(text) : nil
-        )
+        diskCache[file] = DiskEntry(info: info, stamp: stamp, unsettled: stamp.isRecent(now) ? DiskContentHash.hashing(text) : nil)
         return info
     }
 
@@ -329,8 +318,8 @@ struct TeXProjectResolver {
         return Self.parseFileInfo(file: canonical(url), text: String(decoding: data, as: UTF8.self))
     }
 
-    /// The main file's `\graphicspath` where it ends, which the files it
-    /// reads see unless they set their own.
+    /// The main file's `\graphicspath` where its body ends, which the files
+    /// it reads see unless they set their own.
     private mutating func mainGraphicsPath(_ main: URL) -> [String] {
         guard let info = fileInfo(main) else { return [] }
         return switch info.graphicsPathAtEnd {
@@ -458,9 +447,10 @@ struct TeXProjectResolver {
     /// referenced by the sources. Local styles and classes are sources too:
     /// their own dependencies are followed. A file a conditional input tests
     /// ships too, or the paper takes its other branch. A required source
-    /// found neither in the project nor by TeX's own search is listed where
-    /// TeX looks for it first, so reading it fails the export by name.
-    mutating func submissionInputs(for main: URL) -> (files: [URL], missingFigures: [String]) {
+    /// found neither in the project nor by TeX's own search fails the export
+    /// by name when a build's `recorders` (`.fls`) show TeX read it there; one
+    /// only the text names (`\iffalse`, a false `\ifdraft`) is reported missing.
+    mutating func submissionInputs(for main: URL, recorders: [URL] = []) -> (files: [URL], missingFigures: [String]) {
         struct Visit: Hashable { let file: URL, path: URL }
         let main = canonical(main)
         let base = main.deletingLastPathComponent()
@@ -474,12 +464,14 @@ struct TeXProjectResolver {
         var bibStyles: [URL] = []
         var tested: [URL] = []
         var absent: [URL] = []
+        // The export ships the build's own `.bbl` beside main.
+        let bbl = main.deletingPathExtension().lastPathComponent + ".bbl"
         func require(_ name: String, in directory: URL) {
             guard !name.contains("#"), !name.contains("\\") else { return }
             let named = (name as NSString).pathExtension.isEmpty ? name + ".tex" : name
             let file = directory.appendingPathComponent(named).standardizedFileURL
             // A file of the TeX installation (`glyphtounicode`) is not the project's.
-            guard !absent.contains(file), Self.kpsewhichLine(name.hasPrefix("-") ? "./" + name : name, from: base) == nil
+            guard named != bbl, !absent.contains(file), Self.kpsewhichLine(name.hasPrefix("-") ? "./" + name : name, from: base) == nil
             else { return }
             absent.append(file)
         }
@@ -545,7 +537,16 @@ struct TeXProjectResolver {
         for source in sources { push(source.file) }
         bibStyles.forEach(push)
         tested.forEach(push)
-        absent.forEach(push)
+        // What a build read fails the export when it is gone; a name only the
+        // text holds may sit in a branch TeX skips, so it is only reported.
+        let read = recordedInputs([main.deletingPathExtension().appendingPathExtension("fls")] + recorders)
+        for file in absent {
+            if read.contains(file.path) {
+                push(file)
+            } else {
+                missing.append(file.path.hasPrefix(base.path + "/") ? String(file.path.dropFirst(base.path.count + 1)) : file.lastPathComponent)
+            }
+        }
 
         for (file, directories) in sources {
             guard let info = sourceInfo(file) else { continue }
@@ -573,6 +574,19 @@ struct TeXProjectResolver {
             }
         }
         return (files, missing)
+    }
+
+    /// The files the runs behind `recorders` read, as canonical paths.
+    private mutating func recordedInputs(_ recorders: [URL]) -> Set<String> {
+        var read = Set<String>()
+        for recorder in recorders {
+            guard let data = try? RegularFile.read(recorder, maxBytes: WorkspaceModel.maxTextBytes) else { continue }
+            for path in SubmissionBundle.recordedInputs(String(decoding: data, as: UTF8.self)) {
+                let file = URL(fileURLWithPath: path)
+                read.insert(canonical(file.deletingLastPathComponent()).appendingPathComponent(file.lastPathComponent).path)
+            }
+        }
+        return read
     }
 
     /// Where TeX finds `\includegraphics{name}` written in `file` (Go to
@@ -722,8 +736,7 @@ struct TeXProjectResolver {
         let path = (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin") + ":/Library/TeX/texbin:/opt/homebrew/bin:/usr/local/bin"
         guard let tool = path.split(separator: ":").map({ URL(fileURLWithPath: String($0)).appendingPathComponent("kpsewhich") })
             .first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else { return nil }
-        // The timeout below ends it from another queue; Process allows that.
-        nonisolated(unsafe) let process = Process()
+        let process = Process()
         process.executableURL = tool
         process.arguments = [argument]
         process.currentDirectoryURL = directory
@@ -731,8 +744,9 @@ struct TeXProjectResolver {
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if process.isRunning { process.terminate() } }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
+        // An mktex* helper it started may hold the pipe: two seconds in all.
+        let data = PipeDrain.drain(output.fileHandleForReading.fileDescriptor, until: .now + .seconds(2))
+        if process.isRunning { process.terminate() }
         process.waitUntilExit()
         let line = String(decoding: data, as: UTF8.self).split(separator: "\n").first.map { $0.trimmingCharacters(in: .whitespaces) }
         return line?.isEmpty == false ? line : nil
@@ -771,7 +785,7 @@ struct TeXProjectResolver {
         main: URL?,
         active: URL?,
         bibliographies: [URL],
-        bibtexCache: inout [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)]
+        bibtexCache: inout [URL: (stamp: DiskStamp, snapshot: LanguageFileSnapshot)]
     ) -> (index: ProjectLanguageIndex, root: String, isProject: Bool)? {
         let activeFile = active.map { canonical($0) }.flatMap { $0.pathExtension.lowercased() == "tex" ? $0 : nil }
         var root = main.map { canonical($0) }
@@ -791,15 +805,17 @@ struct TeXProjectResolver {
                 }
                 continue
             }
-            guard let key = Self.diskKey(bib), key.size <= WorkspaceModel.maxTextBytes else { continue }
-            if let entry = bibtexCache[bib], entry.mtime == key.mtime, entry.size == key.size {
+            // Taken before the read, so a write during it changes the stamp.
+            guard let stamp = DiskStamp(bib), stamp.size <= WorkspaceModel.maxTextBytes else { continue }
+            if let entry = bibtexCache[bib], entry.stamp == stamp {
                 snapshots.append(entry.snapshot)
                 continue
             }
             guard let text = Self.readUTF8(bib),
                   let parsed = try? LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: text, dialect: .bibtex, includeTokens: false)
             else { continue }
-            bibtexCache[bib] = (key.mtime, key.size, parsed)
+            // A stamp from the current clock tick may not move on the next write.
+            bibtexCache[bib] = stamp.isRecent(Date()) ? nil : (stamp, parsed)
             snapshots.append(parsed)
         }
         guard let index = try? ProjectLanguageIndex(snapshots: snapshots) else { return nil }

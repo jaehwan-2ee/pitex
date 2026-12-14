@@ -630,6 +630,24 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertEqual(SubmissionBundle.graphics(in: "\\begin{figure}\\graphicspath{{B/}}").atEnd, .unknown)
     }
 
+    func testFilesAMainReadsInheritTheListWhereItsBodyEnds() {
+        // R5M-11: \end{document} closes the body's group, but the chapters
+        // read in the body saw the body's list, as TeX does.
+        let preamble = "\\documentclass{article}\n\\graphicspath{{A/}}\n"
+        XCTAssertEqual(SubmissionBundle.graphics(in: preamble + "\\begin{document}\n\\graphicspath{{B/}}\n\\end{document}\n").atEnd,
+                       .declared(["B/"]))
+        XCTAssertEqual(SubmissionBundle.graphics(in: "\\begin{document}\\graphicspath{{B/}}\\end {document}").atEnd, .declared(["B/"]))
+        // A chapter read after the body's list may set its own: unknown, never the preamble's A.
+        XCTAssertEqual(SubmissionBundle.graphics(in: preamble + "\\begin{document}\\graphicspath{{B/}}\\input{ch}\\end{document}").atEnd,
+                       .unknown)
+        // A list inside a figure in the body still ends with the figure.
+        XCTAssertEqual(SubmissionBundle.graphics(
+            in: "\\begin{document}\\graphicspath{{B/}}\\begin{figure}\\graphicspath{{C/}}\\end{figure}\\end{document}").atEnd,
+            .declared(["B/"]))
+        // \endgroup and \end{documentation} are not the body's end.
+        XCTAssertEqual(SubmissionBundle.graphics(in: "\\begin{documentation}\\graphicspath{{B/}}\\end{documentation}").atEnd, .inherited)
+    }
+
     func testReferencesListTheFilesAConditionalInputTests() {
         // MAC-13: the paper reads chap.tex only when it exists, so it must ship.
         for newline in ["\n", "\r\n", "\r"] {
@@ -702,5 +720,15 @@ final class SubmissionBundleTests: XCTestCase {
             ), path) { XCTAssertEqual(($0 as? SubmissionBundle.UnreadableInputError)?.path, "chap.tex", path) }
             XCTAssertEqual(try String(contentsOf: zip, encoding: .utf8), "previous archive", path)
         }
+    }
+
+    /// R5M-01: what a build's recorder says TeX read, the gate for failing an export.
+    func testRecordedInputsResolveAgainstTheirWorkingDirectory() {
+        let fls = "PWD /p/paper\r\nINPUT ./chap.tex\r\nINPUT parts/../lost.tex\nOUTPUT main.pdf\n"
+            + "INPUT /usr/share/texmf/tex/latex/base/article.cls\nPWD /other\nINPUT  spaced name.tex\nINPUTX odd.tex\n"
+        XCTAssertEqual(SubmissionBundle.recordedInputs(fls), [
+            "/p/paper/chap.tex", "/p/paper/lost.tex", "/usr/share/texmf/tex/latex/base/article.cls", "/other/ spaced name.tex",
+        ])
+        XCTAssertEqual(SubmissionBundle.recordedInputs(""), [])
     }
 }
