@@ -18,6 +18,7 @@ products = Path(sys.argv[1]).resolve()
 check = r'''
 import AppKit
 import BuildCore
+import DocumentSessionCore
 import PDFKit
 import ProjectFeature
 import SyncTeXCore
@@ -396,6 +397,129 @@ import SyncTeXCore
             await owners.close()
         }
 
+        // Forward search counts lines as TeX does: LF, CRLF and a lone CR each end one.
+        for (text, offset, line, column) in [("a\nb\nc", 4, 3, 0), ("a\r\nb\r\nc", 6, 3, 0), ("a\rbc\rd", 4, 2, 2),
+                                             ("ab", 1, 1, 1), ("a\r\n", 3, 2, 0), ("", 0, 1, 0)] {
+            let position = WorkspaceModel.lineAndColumn(in: text, at: offset)
+            require(position.line == line && position.column == column,
+                    "Forward search position in \(text.debugDescription) at \(offset): \(position)")
+        }
+        print("PASS forward search counts LF, CRLF and CR line ends")
+
+        // Async results and queued saves stay with the session that asked (MAC-10, MAC-31, MAC-32),
+        // and a restore keeps a draft's exact bytes (MAC-33).
+        do {
+            let sessions = WorkspaceModel()
+            sessions.failureAlertProbe = { print("FAIL unexpected failure alert:", $0); fflush(nil); exit(1) }
+            sessions.saveChangesChoice = { names in print("FAIL unexpected Save Changes prompt for", names); fflush(nil); exit(1) }
+            let mainURL = root.appendingPathComponent("sessions/main.tex")
+            let otherURL = root.appendingPathComponent("sessions/other.tex")
+            func text() -> String { sessions.environment!.editor.textView.string }
+            func disk(_ url: URL) throws -> String { try String(contentsOf: url, encoding: .utf8) }
+            func settle(_ what: String, _ condition: () throws -> Bool) async throws {
+                for _ in 0..<250 {
+                    if try condition() { return }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                require(false, "Timed out: \(what)")
+            }
+            func type(_ line: String) async throws {
+                sessions.environment!.editor.textView.insertText(line, replacementRange: NSRange(location: 0, length: 0))
+                try await settle("edit published") { sessions.documentSaveState == .dirty }
+            }
+            // Released by a continuation, never a polling sleep (see the late-disk-read check above).
+            actor Hold {
+                var entered = false
+                private var waiter: CheckedContinuation<Void, Never>?
+                func hold() async {
+                    entered = true
+                    await withCheckedContinuation { waiter = $0 }
+                }
+                func release() { waiter?.resume(); waiter = nil }
+            }
+            await sessions.open(mainURL)
+            require(sessions.activeDocumentURL == mainURL, "sessions/main.tex did not open")
+
+            // MAC-10: a read of version B held until version C was read and shown never replaces C.
+            let heldRead = Hold()
+            sessions.diskReadProbe = { _ in await heldRead.hold() }
+            let versionB = "\\documentclass{article}\n\\begin{document}\nVersion B.\n\\end{document}\n"
+            let versionC = "\\documentclass{article}\n\\begin{document}\nVersion C.\n\\end{document}\n"
+            try versionB.write(to: mainURL, atomically: false, encoding: .utf8)
+            var tries = 0
+            while await !heldRead.entered, tries < 250 { tries += 1; try await Task.sleep(for: .milliseconds(20)) }
+            require(await heldRead.entered, "The watcher did not read version B")
+            sessions.diskReadProbe = nil
+            try versionC.write(to: mainURL, atomically: false, encoding: .utf8)
+            try await settle("version C shown") { text().contains("Version C.") }
+            await heldRead.release()
+            try await Task.sleep(for: .milliseconds(500))
+            require(text() == versionC && sessions.documentSnapshot?.text == versionC
+                    && sessions.documentSnapshot?.diskBaselineHash == .hashing(versionC) && sessions.documentSaveState == .clean,
+                    "A superseded disk read replaced the newer version: \(String(describing: sessions.documentSnapshot?.text))")
+            print("PASS a superseded disk read never replaces the newer version")
+
+            // MAC-31: Save of main.tex queued behind a file operation saves main.tex, even after other.tex is shown.
+            await sessions.activateDocument(otherURL)
+            try await type("% other edit\n")
+            await sessions.activateDocument(mainURL)
+            try await type("% main edit\n")
+            let operation = Hold()
+            let running = Task { @MainActor in await sessions.withFileOperation { await operation.hold() } }
+            tries = 0
+            while await !operation.entered, tries < 250 { tries += 1; try await Task.sleep(for: .milliseconds(20)) }
+            let saving = Task { @MainActor in await sessions.save() }
+            try await Task.sleep(for: .milliseconds(200))
+            await sessions.activateDocument(otherURL)
+            await operation.release()
+            await running.value
+            await saving.value
+            await sessions.waitForPendingWrites()
+            require(try disk(mainURL).hasPrefix("% main edit\n"), "A Save queued behind a file operation did not save its own tab")
+            require(try !disk(otherURL).contains("% other edit"), "A Save queued behind a file operation saved the tab shown later")
+            require(sessions.activeDocumentURL == otherURL && sessions.documentSaveState == .dirty, "The shown tab must stay unsaved")
+            print("PASS a queued Save writes the tab it was invoked on")
+
+            // MAC-32: a dirty tab's autosave runs after switching to a clean tab, and each tab keeps its own timer.
+            await sessions.flushEditors()
+            require(await sessions.persistDirtySessions() == nil, "Save All failed")
+            let autoSave = sessions.settings.autoSave, autoSaveDelay = sessions.settings.autoSaveDelay
+            sessions.settings.autoSave = true
+            sessions.settings.autoSaveDelay = 1
+            await sessions.activateDocument(mainURL)
+            try await type("% autosaved main\n")
+            await sessions.activateDocument(otherURL)
+            try await settle("main.tex autosaved after switching to a clean tab") { try disk(mainURL).hasPrefix("% autosaved main\n") }
+            try await type("% autosaved other\n")
+            await sessions.activateDocument(mainURL)
+            try await settle("other.tex autosaved on its own timer") { try disk(otherURL).hasPrefix("% autosaved other\n") }
+            sessions.settings.autoSave = autoSave
+            sessions.settings.autoSaveDelay = autoSaveDelay
+            print("PASS autosave follows each tab's own timer across tab switches")
+            await sessions.close()
+
+            // MAC-33: a recovered draft that only changed "café" to a decomposed spelling is restored, not dropped.
+            let nfdURL = root.appendingPathComponent("sessions/nfd.tex")
+            let composed = try disk(nfdURL)
+            let decomposed = composed.replacingOccurrences(of: "caf\u{E9}", with: "cafe\u{301}")
+            require(composed == decomposed && !composed.utf8.elementsEqual(decomposed.utf8), "Fixture must differ only in normalization")
+            let draft = try JSONDecoder().decode(RecoveredBuffer.self, from: JSONSerialization.data(withJSONObject: [
+                "root": root.appendingPathComponent("sessions").standardizedFileURL.path, "path": "nfd.tex",
+                "diskBaselineHash": DiskContentHash.hashing(composed).rawValue, "text": decomposed,
+            ] as [String: Any]))
+            let recovering = WorkspaceModel()
+            recovering.failureAlertProbe = sessions.failureAlertProbe
+            // The restored draft is left unsaved when the check closes it.
+            recovering.saveChangesChoice = { _ in .discard }
+            let restored = await recovering.restore([draft])
+            let restoredText = recovering.documentSnapshot?.text ?? ""
+            require(restored.count == 1 && recovering.activeDocumentURL == nfdURL && restoredText.utf8.elementsEqual(decomposed.utf8)
+                    && recovering.documentSaveState == .dirty,
+                    "A normalization-only draft was not restored byte for byte: \(restoredText.unicodeScalars.map { String($0.value, radix: 16) })")
+            print("PASS a normalization-only recovered draft is restored with its exact bytes")
+            await recovering.close()
+        }
+
         let roots = root.appendingPathComponent("roots")
         let files = try WorkspaceModel.discoverTexFiles(root: roots, selected: roots, isDirectory: true).files
         var resolver = TeXProjectResolver()
@@ -533,6 +657,9 @@ MainTarget.
     write('owners/a/other.tex', 'Other A.\n')
     write('owners/a/third.tex', 'Third A.\n')
     (root / 'owners/a/bad.tex').write_bytes(b'\xff\xfe not UTF-8\n')
+    for name in ['main', 'other']:
+        write('sessions/' + name + '.tex', '\\documentclass{article}\n\\begin{document}\nSession ' + name + '.\n\\end{document}\n')
+    (root / 'sessions/nfd.tex').write_bytes('Caf\u00e9 au lait at the caf\u00e9.\n'.encode())
     write('clean/main.tex', '\\documentclass{article}\n\\begin{document}\nClean.\n\\end{document}\n')
     for name in ['first', 'second']:
         write('roots/' + name + '.tex', '\\documentclass{article}\n\\begin{document}\n\\input{chapters/shared}\n\\end{document}\n')
