@@ -3619,13 +3619,35 @@ impl AppState {
         self.refresh_build_ui();
     }
 
+    /// Also withdraws a remote Build still uploading or queued: its sources
+    /// still upload, but `finish_remote_save` then starts no compiler.
     pub fn cancel_build_action(&mut self) {
+        let not_started = |action: &mut Option<RemoteSaveAction>| {
+            if matches!(action, Some(RemoteSaveAction::Build)) {
+                *action = Some(RemoteSaveAction::Save);
+            }
+        };
+        // A pending Build that already runs is the model's to cancel.
+        if !self.remote_save_building {
+            not_started(&mut self.pending_remote_save);
+        }
+        not_started(&mut self.queued_remote_save);
+        // Nor may a manual build queued behind a live run start when it ends.
+        self.model.live.cancel_queued_manual();
         self.model.cancel_build();
         self.refresh_build_ui();
     }
 
+    /// A build runs, or a remote one waits for its upload.
+    fn build_requested(&self) -> bool {
+        self.model.is_building()
+            || [&self.pending_remote_save, &self.queued_remote_save]
+                .iter()
+                .any(|action| matches!(action, Some(RemoteSaveAction::Build)))
+    }
+
     pub fn toggle_build_action(&mut self) {
-        if self.model.is_building() {
+        if self.build_requested() {
             self.cancel_build_action();
         } else {
             self.start_build_action();
@@ -16641,6 +16663,26 @@ mod remote_save_lifecycle_tests {
                 && st.queued_remote_save.is_none()
                 && !st.model.is_building()
         });
+
+        // LX-24: Cancel Build while the build's upload (and a Save queued
+        // behind it) is still running: the sources upload, no compiler starts.
+        let cancelled = edit(&state, "% cancelled before the compiler\n");
+        state.borrow_mut().start_build_action();
+        save();
+        assert!(matches!(state.borrow().pending_remote_save, Some(RemoteSaveAction::Build)));
+        assert!(matches!(state.borrow().queued_remote_save, Some(RemoteSaveAction::Build)));
+        let cancel = gio::prelude::ActionMapExt::lookup_action(&window, "cancelbuild").unwrap();
+        assert!(cancel.is_enabled());
+        cancel.activate(None);
+        assert!(!state.borrow().model.is_building());
+        drive_until("cancelled build's uploads finished", || {
+            let st = state.borrow();
+            st.pending_remote_save.is_none() && st.queued_remote_save.is_none()
+        });
+        drive_for(Duration::from_secs(2));
+        assert_eq!(read(device.join("main.tex")), cancelled, "the sources still upload");
+        assert!(!device.join("build-started-3").exists(), "a cancelled build started");
+        assert!(!state.borrow().model.is_building());
 
         let chapter = mirror.root().join("chapter.tex");
         state.borrow_mut().activate_document(chapter.clone());
