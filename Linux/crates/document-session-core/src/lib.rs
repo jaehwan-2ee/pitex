@@ -642,6 +642,8 @@ pub enum DocumentSessionRegistryError {
         existing: StableDocumentID,
         requested: StableDocumentID,
     },
+    /// Another session already holds the path a moved session was to take.
+    PathOccupied { path: NormalizedRelativePath },
 }
 
 impl fmt::Display for DocumentSessionRegistryError {
@@ -726,6 +728,45 @@ impl DocumentSessionRegistry {
             }
         }
         let session = DocumentSession::new(file, initial_text, disk_baseline_hash);
+        sessions.insert(key, session.clone());
+        Ok(session)
+    }
+
+    /// Moves the session for a file that moved (`old`, when it had one) to
+    /// `file`'s path in one step: refused, with `old` still registered, when
+    /// another session already holds that path. Handing that session out
+    /// would show one draft under two tabs and drop the other.
+    pub fn rekey(
+        &self,
+        project_root: &Path,
+        old: Option<&DocumentSession>,
+        file: &project_core::ProjectFile,
+        text: String,
+        disk_baseline_hash: Option<DiskContentHash>,
+    ) -> Result<DocumentSession, DocumentSessionRegistryError> {
+        let root = canonical_root(project_root)?;
+        let key = RegistryKey {
+            canonical_project_root: root.clone(),
+            path: file.path.clone(),
+        };
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(held) = sessions.get(&key) {
+            if !old.is_some_and(|old| held.same_session(old)) {
+                return Err(DocumentSessionRegistryError::PathOccupied {
+                    path: file.path.clone(),
+                });
+            }
+        }
+        if let Some(old) = old {
+            let old_key = RegistryKey {
+                canonical_project_root: root,
+                path: old.path().clone(),
+            };
+            if sessions.get(&old_key).is_some_and(|held| held.same_session(old)) {
+                sessions.remove(&old_key);
+            }
+        }
+        let session = DocumentSession::new(file, text, disk_baseline_hash);
         sessions.insert(key, session.clone());
         Ok(session)
     }

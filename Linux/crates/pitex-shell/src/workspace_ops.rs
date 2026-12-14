@@ -495,6 +495,20 @@ pub fn validate_entry_name(raw: &str) -> Result<String, WorkspaceOpError> {
     Ok(trimmed.to_string())
 }
 
+/// Refuses a project-relative destination the project cannot key: a tab
+/// moved there could not keep its session, and its unsaved edits would go.
+/// At the top of the project a name with `:` as its second character reads
+/// as a drive (`1:2.tex`).
+pub fn ensure_project_key(rel: &str) -> Result<(), WorkspaceOpError> {
+    tex_domain::NormalizedRelativePath::new(rel)
+        .map(|_| ())
+        .map_err(|_| {
+            WorkspaceOpError::InvalidName(format!(
+                "Pitex cannot open a file at \"{rel}\" in this project (a top-level name with \":\" as its second character reads as a drive). Choose another name."
+            ))
+        })
+}
+
 /// Strips Windows `\\?\` verbatim prefixes where safe so lexical comparisons
 /// match ordinary paths on Windows.
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
@@ -826,6 +840,11 @@ pub fn commit_destination(
     if lexical_normalize(&resolved) != lexical_normalize(parent) {
         return Err(WorkspaceOpError::OutsideProject(op.dest.clone()));
     }
+    // The item the prompt showed as a conflict follows the choice made for
+    // it, even when its destination has gone since.
+    if op.conflict && matches!(policy, ConflictChoice::Skip | ConflictChoice::Cancel) {
+        return Ok(None);
+    }
     let Some(now) = entry_stamp(&op.dest) else {
         return Ok(Some((op.dest.clone(), false)));
     };
@@ -866,6 +885,57 @@ pub fn commit_destination(
             Ok(Some((op.dest.clone(), true)))
         }
     }
+}
+
+/// A hidden name beside `dest` for an incoming item that is not in place
+/// yet. SSH projects never sync `.pitex-*.tmp` names.
+fn staging_name(dest: &Path) -> PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let mut n = 0usize;
+    loop {
+        let candidate = parent.join(format!(".pitex-incoming-{}-{n}.tmp", std::process::id()));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn remove_entry(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+/// Replaces the entry at `dest` only once the incoming item is proven: it
+/// is first `stage`d at a hidden name beside `dest` (a move renames the
+/// source there, a copy copies it), then the old entry is `displace`d and
+/// the staged one takes its name. A missing source, a failed copy or a
+/// refused displacement leaves `dest` as it was and `unstage`s the item.
+fn replace_staged(
+    dest: &Path,
+    stage: impl FnOnce(&Path) -> Result<(), WorkspaceOpError>,
+    displace: impl FnOnce() -> Result<(), WorkspaceOpError>,
+    unstage: impl FnOnce(&Path),
+) -> Result<(), WorkspaceOpError> {
+    let staged = staging_name(dest);
+    if let Err(error) = stage(&staged).and_then(|()| displace()) {
+        unstage(&staged);
+        return Err(error);
+    }
+    std::fs::rename(&staged, dest).map_err(|e| {
+        WorkspaceOpError::Io(format!(
+            "The replaced {} is in the Trash, but the new item could not take its name ({e}); it is at {}.",
+            dest.display(),
+            staged.display()
+        ))
+    })
 }
 
 pub fn plan_copy_in(
@@ -919,6 +989,7 @@ pub fn execute_copy_in(
 ) -> BatchOutcome<PathBuf> {
     let mut created = Vec::new();
     let mut first_error = None;
+    let mut skipped = Vec::new();
     if policy == ConflictChoice::Cancel {
         return (created, first_error);
     }
@@ -928,10 +999,17 @@ pub fn execute_copy_in(
                 return Ok(None);
             };
             if replace {
-                trash_existing(&final_dest).map_err(WorkspaceOpError::Io)?;
+                replace_staged(
+                    &final_dest,
+                    |staged| copy_complete(&op.source, staged),
+                    || trash_existing(&final_dest).map_err(WorkspaceOpError::Io),
+                    remove_entry,
+                )?;
+            } else {
+                skipped.extend(copy_entry_recursive(&op.source, &final_dest)?);
             }
-            copy_entry_recursive(&op.source, &final_dest)?;
-            Ok(Some(final_dest))
+            // Left out whole (a pipe): nothing was created.
+            Ok(std::fs::symlink_metadata(&final_dest).is_ok().then_some(final_dest))
         });
         match copied {
             Ok(Some(dest)) => created.push(dest),
@@ -940,6 +1018,9 @@ pub fn execute_copy_in(
                 first_error.get_or_insert(error);
             }
         }
+    }
+    if let Some(partial) = skipped_entries_error(&skipped) {
+        first_error.get_or_insert(partial);
     }
     (created, first_error)
 }
@@ -981,6 +1062,9 @@ pub fn plan_move(
         if lexical_normalize(&source) == lexical_normalize(&dest) {
             continue;
         }
+        if let Some(rel) = relative_posix_path(&dest, project_root) {
+            ensure_project_key(&rel)?;
+        }
         if is_dir && is_same_or_descendant(&target, &source) {
             return Err(WorkspaceOpError::CannotMoveIntoSelf {
                 source,
@@ -1021,11 +1105,24 @@ pub fn execute_move(
             let Some((final_dest, replace)) = landing else {
                 return Ok(None);
             };
+            let move_to = |to: &Path| {
+                std::fs::rename(&op.source, to)
+                    .map_err(|e| WorkspaceOpError::Io(format!("Could not move {}: {e}", op.source.display())))
+            };
             if replace {
-                trash_existing(&final_dest).map_err(WorkspaceOpError::Io)?;
+                replace_staged(
+                    &final_dest,
+                    move_to,
+                    || trash_existing(&final_dest).map_err(WorkspaceOpError::Io),
+                    |staged| {
+                        if std::fs::symlink_metadata(staged).is_ok() {
+                            let _ = std::fs::rename(staged, &op.source);
+                        }
+                    },
+                )?;
+            } else {
+                move_to(&final_dest)?;
             }
-            std::fs::rename(&op.source, &final_dest)
-                .map_err(|e| WorkspaceOpError::Io(format!("Could not move {}: {e}", op.source.display())))?;
             Ok(Some(final_dest))
         });
         match result {
@@ -1098,6 +1195,7 @@ pub fn execute_remote_copy_in(
 ) -> (BatchOutcome<PathBuf>, Option<Result<Vec<String>, String>>) {
     let mut created = Vec::new();
     let mut first_error = None;
+    let mut skipped = Vec::new();
     if policy == ConflictChoice::Cancel {
         return ((created, first_error), None);
     }
@@ -1106,14 +1204,31 @@ pub fn execute_remote_copy_in(
             let Some((final_dest, replace)) = landing else {
                 return Ok(None);
             };
-            if replace {
-                // Before the write ticket: `trash_entry` commits to the
-                // mirror, which waits for every ticket to drain.
-                sync.trash_entry(&remote_rel(&final_dest, root)?)
-                    .map_err(remote_error)?;
+            if let Some(large) = first_unsyncable_file(&op.source) {
+                return Err(WorkspaceOpError::Io(format!(
+                    "{} is 50 MB or larger, and an SSH project only syncs smaller files, so {} was not copied.",
+                    large.display(),
+                    op.source.display()
+                )));
             }
-            let _write_gate = remote_core::MirrorWrites::shared().ticket();
-            copy_entry_recursive(&op.source, &final_dest)?;
+            // Each write holds a ticket; the device's Trash step commits to
+            // the mirror, which waits for every ticket to drain.
+            let ticket = remote_core::MirrorWrites::shared().ticket();
+            if !replace {
+                skipped.extend(copy_entry_recursive(&op.source, &final_dest)?);
+                return Ok(std::fs::symlink_metadata(&final_dest).is_ok().then_some(final_dest));
+            }
+            let rel = remote_rel(&final_dest, root)?;
+            replace_staged(
+                &final_dest,
+                |staged| {
+                    let copied = copy_complete(&op.source, staged);
+                    drop(ticket);
+                    copied
+                },
+                || sync.trash_replaced_entry(&rel).map_err(remote_error),
+                remove_entry,
+            )?;
             Ok(Some(final_dest))
         });
         match copied {
@@ -1123,6 +1238,9 @@ pub fn execute_remote_copy_in(
                 first_error.get_or_insert(error);
             }
         }
+    }
+    if let Some(partial) = skipped_entries_error(&skipped) {
+        first_error.get_or_insert(partial);
     }
     if created.is_empty() {
         return ((created, first_error), None);
@@ -1159,8 +1277,27 @@ pub fn execute_remote_copy_in(
     ((created, first_error), Some(pushed))
 }
 
-pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<(), WorkspaceOpError> {
-    fn walk(from: &Path, to: &Path, depth: usize) -> Result<(), WorkspaceOpError> {
+/// The first file under `from` (itself, or inside a folder, followed like
+/// `copy_entry_recursive` does) an SSH project cannot upload for its size.
+fn first_unsyncable_file(from: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(from).ok()?;
+    if meta.is_dir() {
+        return std::fs::read_dir(from)
+            .ok()?
+            .flatten()
+            .find_map(|entry| first_unsyncable_file(&entry.path()));
+    }
+    let len = std::fs::metadata(from).ok().filter(|m| m.is_file())?.len();
+    (len >= remote_core::RemoteSyncRules::MAXIMUM_FILE_SIZE).then(|| from.to_path_buf())
+}
+
+/// Copies `from` to `to`, a folder with everything in it, and returns what
+/// it left out: a link to a folder (never followed, so a cycle cannot run
+/// away) and anything that is neither a file nor a folder (a pipe would
+/// block the copy). The caller reports those, so a partial copy never
+/// looks complete.
+pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<Vec<PathBuf>, WorkspaceOpError> {
+    fn walk(from: &Path, to: &Path, depth: usize, skipped: &mut Vec<PathBuf>) -> Result<(), WorkspaceOpError> {
         if depth > 64 {
             return Err(WorkspaceOpError::Io(
                 "Folder nesting depth limit exceeded while copying.".into(),
@@ -1168,21 +1305,6 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<(), WorkspaceOpErr
         }
         let meta = std::fs::symlink_metadata(from)
             .map_err(|e| WorkspaceOpError::Io(format!("Could not read {}: {e}", from.display())))?;
-        if meta.file_type().is_symlink() {
-            // Follow symlinked files safely; never follow symlinked directories (cycle guard).
-            let target_meta = std::fs::metadata(from).map_err(|e| {
-                WorkspaceOpError::Io(format!("Could not resolve {}: {e}", from.display()))
-            })?;
-            if target_meta.is_file() {
-                if let Some(parent) = to.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| WorkspaceOpError::Io(e.to_string()))?;
-                }
-                std::fs::copy(from, to)
-                    .map_err(|e| WorkspaceOpError::Io(format!("Could not copy {}: {e}", from.display())))?;
-            }
-            return Ok(());
-        }
         if meta.is_dir() {
             std::fs::create_dir_all(to)
                 .map_err(|e| WorkspaceOpError::Io(format!("Could not create {}: {e}", to.display())))?;
@@ -1190,8 +1312,15 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<(), WorkspaceOpErr
                 .map_err(|e| WorkspaceOpError::Io(format!("Could not list {}: {e}", from.display())))?
             {
                 let entry = entry.map_err(|e| WorkspaceOpError::Io(e.to_string()))?;
-                walk(&entry.path(), &to.join(entry.file_name()), depth + 1)?;
+                walk(&entry.path(), &to.join(entry.file_name()), depth + 1, skipped)?;
             }
+            return Ok(());
+        }
+        // A link to a file copies the file.
+        let target_meta = std::fs::metadata(from)
+            .map_err(|e| WorkspaceOpError::Io(format!("Could not resolve {}: {e}", from.display())))?;
+        if !target_meta.is_file() {
+            skipped.push(from.to_path_buf());
             return Ok(());
         }
         if let Some(parent) = to.parent() {
@@ -1201,7 +1330,28 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<(), WorkspaceOpErr
             .map_err(|e| WorkspaceOpError::Io(format!("Could not copy {}: {e}", from.display())))?;
         Ok(())
     }
-    walk(from, to, 0)
+    let mut skipped = Vec::new();
+    walk(from, to, 0, &mut skipped)?;
+    Ok(skipped)
+}
+
+/// A copy that leaves nothing out, or none: what a Replace stages, since
+/// a partial item must not displace a whole one.
+fn copy_complete(from: &Path, to: &Path) -> Result<(), WorkspaceOpError> {
+    let skipped = copy_entry_recursive(from, to)?;
+    skipped_entries_error(&skipped).map_or(Ok(()), Err)
+}
+
+/// The partial outcome of copies that left `skipped` out, if any.
+pub fn skipped_entries_error(skipped: &[PathBuf]) -> Option<WorkspaceOpError> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = skipped.iter().map(|p| p.display().to_string()).collect();
+    Some(WorkspaceOpError::Io(format!(
+        "The copy is incomplete: Pitex does not copy folder links or special files, so it left out {}. Copy what they point to instead.",
+        names.join(", ")
+    )))
 }
 
 pub fn create_new_file(parent_dir: &Path, name: &str, project_root: &Path) -> Result<PathBuf, WorkspaceOpError> {
@@ -1254,6 +1404,20 @@ fn is_same_filesystem_entry(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// True when `dest` reaches the entry at `src` only by another spelling of
+/// its name (a case-insensitive volume): its folder does not list `dest`'s
+/// name. A second directory entry for one file (a hard link) is listed, and
+/// renaming onto it would leave both names and drop one tab's draft.
+fn is_respelling(src: &Path, dest: &Path) -> bool {
+    let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
+        return false;
+    };
+    is_same_filesystem_entry(src, dest)
+        && std::fs::read_dir(parent).is_ok_and(|entries| {
+            !entries.flatten().any(|entry| entry.file_name() == name)
+        })
+}
+
 pub fn rename_entry(source: &Path, new_name: &str, project_root: &Path) -> Result<PathBuf, WorkspaceOpError> {
     let valid = validate_entry_name(new_name)?;
     let src = ensure_within_root(source, project_root)?;
@@ -1267,7 +1431,10 @@ pub fn rename_entry(source: &Path, new_name: &str, project_root: &Path) -> Resul
     if lexical_normalize(&src) == lexical_normalize(&dest) {
         return Ok(dest);
     }
-    if std::fs::symlink_metadata(&dest).is_ok() && !is_same_filesystem_entry(&src, &dest) {
+    if let Some(rel) = relative_posix_path(&dest, project_root) {
+        ensure_project_key(&rel)?;
+    }
+    if std::fs::symlink_metadata(&dest).is_ok() && !is_respelling(&src, &dest) {
         return Err(WorkspaceOpError::AlreadyExists(dest));
     }
     std::fs::rename(&src, &dest)
@@ -1275,8 +1442,12 @@ pub fn rename_entry(source: &Path, new_name: &str, project_root: &Path) -> Resul
     Ok(dest)
 }
 
-/// Duplicates a file or directory beside itself using a non-colliding copy name.
-pub fn duplicate_entry(source: &Path, project_root: &Path) -> Result<PathBuf, WorkspaceOpError> {
+/// Duplicates a file or directory beside itself using a non-colliding copy
+/// name. The duplicate comes back with what it left out, if anything.
+pub fn duplicate_entry(
+    source: &Path,
+    project_root: &Path,
+) -> Result<(PathBuf, Option<WorkspaceOpError>), WorkspaceOpError> {
     let src = ensure_within_root(source, project_root)?;
     let meta = std::fs::symlink_metadata(&src).map_err(|_| WorkspaceOpError::NotFound(src.clone()))?;
     let Some(parent) = src.parent() else {
@@ -1287,8 +1458,8 @@ pub fn duplicate_entry(source: &Path, project_root: &Path) -> Result<PathBuf, Wo
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "item".to_string());
     let dest = next_available_copy_name(parent, &name, meta.is_dir());
-    copy_entry_recursive(&src, &dest)?;
-    Ok(dest)
+    let skipped = copy_entry_recursive(&src, &dest)?;
+    Ok((dest, skipped_entries_error(&skipped)))
 }
 
 // ─── Drag file into editor → LaTeX insertion ────────────────────────────────
@@ -1498,6 +1669,33 @@ fn extract_graphics_paths(text: &str, excluded: &[(usize, usize)]) -> Vec<String
     dirs
 }
 
+/// The names TeX and graphicx try for `token`, in order, each with the
+/// suffix it added: `token.ext` for each default suffix unless `token`
+/// already ends in one, then `token` itself.
+fn reference_names<'a>(token: &str, default_exts: &[&'a str]) -> Vec<(String, Option<&'a str>)> {
+    let has_known_ext = Path::new(token)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| default_exts.iter().any(|known| e.eq_ignore_ascii_case(known)));
+    let mut names: Vec<(String, Option<&'a str>)> = Vec::new();
+    if !has_known_ext {
+        names.extend(default_exts.iter().map(|ext| (format!("{token}.{ext}"), Some(*ext))));
+    }
+    names.push((token.to_string(), None));
+    names
+}
+
+/// The file a reference to `token` reads now: the first existing name in
+/// search order across every folder.
+fn resolve_reference(token: &str, default_exts: &[&str], search_bases: &[PathBuf]) -> Option<PathBuf> {
+    reference_names(token, default_exts).iter().find_map(|(name, _)| {
+        search_bases
+            .iter()
+            .map(|base| lexical_normalize(&base.join(name)))
+            .find(|resolved| resolved.is_file())
+    })
+}
+
 fn rewrite_target_for_move(
     raw_token: &str,
     default_exts: &[&str],
@@ -1508,19 +1706,7 @@ fn rewrite_target_for_move(
     if trimmed.is_empty() {
         return None;
     }
-    let has_known_ext = Path::new(trimmed)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| default_exts.iter().any(|known| e.eq_ignore_ascii_case(known)));
-    let mut names: Vec<(String, Option<&str>)> = Vec::new();
-    if !has_known_ext {
-        names.extend(
-            default_exts
-                .iter()
-                .map(|ext| (format!("{trimmed}.{ext}"), Some(*ext))),
-        );
-    }
-    names.push((trimmed.to_string(), None));
+    let names = reference_names(trimmed, default_exts);
     let moved_to = |path: &Path| {
         moves.iter().find_map(|(old_path, new_path)| {
             if path == old_path {
@@ -1552,10 +1738,20 @@ fn rewrite_target_for_move(
             }
             None => resolved.is_file().then_some((base, None, ext)),
         })?;
-    let mut new_rel = relative_path_between(base, &new_resolved?)?;
+    let new_resolved = new_resolved?;
+    let full_rel = relative_path_between(base, &new_resolved)?;
+    // The rewritten reference must still read the moved file: without its
+    // suffix it could pick another file the search tries first (chart.pdf
+    // before chart.png), and in an earlier folder even with it.
+    let mut candidates = Vec::new();
     if let Some(ext) = implied_ext {
-        new_rel = strip_extension_ci(&new_rel, ext).to_string();
+        candidates.push(strip_extension_ci(&full_rel, ext).to_string());
     }
+    candidates.push(full_rel);
+    let new_rel = candidates.into_iter().find(|candidate| {
+        resolve_reference(candidate, default_exts, search_bases)
+            .map_or(true, |found| found == new_resolved || is_same_filesystem_entry(&found, &new_resolved))
+    })?;
     (new_rel != trimmed).then_some(new_rel)
 }
 
@@ -2125,8 +2321,9 @@ mod tests {
             Err(WorkspaceOpError::AlreadyExists(_))
         ));
 
-        let dup1 = duplicate_entry(&file, &project.0).unwrap();
-        let dup2 = duplicate_entry(&file, &project.0).unwrap();
+        let (dup1, partial) = duplicate_entry(&file, &project.0).unwrap();
+        assert!(partial.is_none());
+        let (dup2, _) = duplicate_entry(&file, &project.0).unwrap();
         assert!(dup1.ends_with("intro copy.tex"));
         assert!(dup2.ends_with("intro copy 2.tex"));
         assert_eq!(std::fs::read_to_string(&dup1).unwrap(), "content");
@@ -2590,5 +2787,181 @@ mod tests {
             plan_reference_updates(&moves, &root, &[(root.join("main.tex"), text.to_string())]),
             Vec::new()
         );
+    }
+
+    /// No `.pitex-incoming-*` staging entry is left in `dir`.
+    fn no_staging_left(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".pitex-incoming-"))
+    }
+
+    /// LX-27: Replace displaces the destination only once the incoming item
+    /// is in place. A source gone since the prompt, or a refused Trash,
+    /// leaves the destination with its bytes and the source where it was.
+    #[test]
+    fn replace_never_displaces_a_destination_before_the_source_is_in_place() {
+        let dir = TempDir::new("staged-replace");
+        let root = dir.0.canonicalize().unwrap();
+        let bin = root.join(".bin");
+        write(&root.join("src/a.tex"), "incoming a");
+        write(&root.join("dst/a.tex"), "kept a");
+        let mut taken = Vec::new();
+
+        // The source vanishes after planning: move and copy.
+        let plan = plan_move(&[root.join("src/a.tex")], &root.join("dst"), &root).unwrap();
+        std::fs::rename(root.join("src/a.tex"), root.join("aside.tex")).unwrap();
+        let (moved, error) = execute_move(&plan, ConflictChoice::Replace, &mut |p| trash_into(&bin, &mut taken, p));
+        assert!(moved.is_empty() && error.is_some());
+        assert!(taken.is_empty(), "{taken:?}");
+        assert_eq!(read(&root.join("dst/a.tex")), "kept a");
+        std::fs::rename(root.join("aside.tex"), root.join("src/a.tex")).unwrap();
+
+        let ext = TempDir::new("staged-replace-ext");
+        write(&ext.0.join("a.tex"), "external a");
+        write(&ext.0.join("folder/x.tex"), "x");
+        write(&root.join("dst/folder/old.tex"), "old");
+        let plan = plan_copy_in(&[ext.0.join("a.tex"), ext.0.join("folder")], &root.join("dst"), &root).unwrap();
+        assert!(plan.iter().all(|op| op.conflict));
+        std::fs::remove_file(ext.0.join("a.tex")).unwrap();
+        let (created, error) =
+            execute_copy_in(&plan, ConflictChoice::Replace, &mut |p| trash_into(&bin, &mut taken, p));
+        assert!(error.is_some());
+        assert_eq!(created, vec![root.join("dst/folder")]);
+        assert_eq!(taken, vec![root.join("dst/folder")], "only the folder whose copy was ready");
+        assert_eq!(read(&root.join("dst/a.tex")), "kept a");
+        assert_eq!(read(&root.join("dst/folder/x.tex")), "x");
+        assert!(!root.join("dst/folder/old.tex").exists());
+        taken.clear();
+
+        // The Trash refuses: nothing is displaced, nothing is left behind.
+        write(&ext.0.join("a.tex"), "external a");
+        let mut refuse = |_: &Path| -> Result<(), String> { Err("no Trash here".into()) };
+        let plan = plan_move(&[root.join("src/a.tex")], &root.join("dst"), &root).unwrap();
+        let (moved, error) = execute_move(&plan, ConflictChoice::Replace, &mut refuse);
+        assert!(moved.is_empty() && error.is_some());
+        assert_eq!(read(&root.join("src/a.tex")), "incoming a");
+        let plan = plan_copy_in(&[ext.0.join("a.tex")], &root.join("dst"), &root).unwrap();
+        let (created, error) = execute_copy_in(&plan, ConflictChoice::Replace, &mut refuse);
+        assert!(created.is_empty() && error.is_some());
+        assert_eq!(read(&root.join("dst/a.tex")), "kept a");
+        assert!(no_staging_left(&root.join("dst")) && no_staging_left(&root.join("src")));
+
+        // And when everything is ready, Replace still lands under the shown name.
+        let plan = plan_move(&[root.join("src/a.tex")], &root.join("dst"), &root).unwrap();
+        let bin = root.join(".bin2");
+        let (moved, error) = execute_move(&plan, ConflictChoice::Replace, &mut |p| trash_into(&bin, &mut taken, p));
+        assert_eq!((moved, error), (vec![(root.join("src/a.tex"), root.join("dst/a.tex"))], None));
+        assert_eq!(read(&root.join("dst/a.tex")), "incoming a");
+        assert_eq!(taken, vec![root.join("dst/a.tex")]);
+        assert!(no_staging_left(&root.join("dst")));
+    }
+
+    /// LX-33: Skip leaves the item the prompt showed as a conflict where it
+    /// is, even when its destination has gone since; the free one moves.
+    #[test]
+    fn skip_keeps_the_item_shown_as_a_conflict_after_its_destination_goes() {
+        let dir = TempDir::new("skip-shown");
+        let root = dir.0.canonicalize().unwrap();
+        write(&root.join("src/a.tex"), "a");
+        write(&root.join("src/b.tex"), "b");
+        write(&root.join("dst/a.tex"), "theirs");
+        let plan = plan_move(&[root.join("src/a.tex"), root.join("src/b.tex")], &root.join("dst"), &root).unwrap();
+        assert!(plan[0].conflict && !plan[1].conflict);
+        std::fs::remove_file(root.join("dst/a.tex")).unwrap();
+        let (moved, error) = execute_move(&plan, ConflictChoice::Skip, &mut |_| unreachable!());
+        assert_eq!((moved, error), (vec![(root.join("src/b.tex"), root.join("dst/b.tex"))], None));
+        assert_eq!(read(&root.join("src/a.tex")), "a");
+        assert!(!root.join("dst/a.tex").exists());
+
+        let ext = TempDir::new("skip-shown-ext");
+        write(&ext.0.join("a.tex"), "ext a");
+        write(&root.join("copy/a.tex"), "theirs");
+        let plan = plan_copy_in(&[ext.0.join("a.tex")], &root.join("copy"), &root).unwrap();
+        std::fs::remove_file(root.join("copy/a.tex")).unwrap();
+        let (created, error) = execute_copy_in(&plan, ConflictChoice::Skip, &mut |_| unreachable!());
+        assert!(created.is_empty() && error.is_none());
+        assert!(!root.join("copy/a.tex").exists());
+    }
+
+    /// LX-28: a folder copy that leaves a linked folder or a special file
+    /// out says so, for an import, a Replace and a duplicate. A Replace with
+    /// an incomplete item leaves the destination as it was.
+    #[test]
+    #[cfg(unix)]
+    fn a_copy_that_leaves_a_linked_folder_out_reports_it() {
+        let dir = TempDir::new("linked-folder");
+        let root = dir.0.canonicalize().unwrap();
+        let ext = TempDir::new("linked-folder-ext");
+        write(&ext.0.join("pictures-real/a.png"), "png");
+        write(&ext.0.join("photos/cover.png"), "cover");
+        std::os::unix::fs::symlink(ext.0.join("pictures-real"), ext.0.join("photos/pictures")).unwrap();
+        std::os::unix::fs::symlink(ext.0.join("photos/cover.png"), ext.0.join("photos/cover-link.png")).unwrap();
+        let fifo = ext.0.join("photos/pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+
+        let plan = plan_copy_in(&[ext.0.join("photos")], &root, &root).unwrap();
+        let (created, error) = execute_copy_in(&plan, ConflictChoice::KeepBoth, &mut |_| unreachable!());
+        assert_eq!(created, vec![root.join("photos")]);
+        let message = error.expect("a partial copy is reported").to_string();
+        assert!(message.contains("pictures") && message.contains("pipe"), "{message}");
+        assert_eq!(read(&root.join("photos/cover.png")), "cover");
+        assert_eq!(read(&root.join("photos/cover-link.png")), "cover");
+        assert!(!root.join("photos/pictures").exists() && !root.join("photos/pipe").exists());
+
+        // Replace: nothing is displaced for an incomplete item.
+        let mut taken = Vec::new();
+        let plan = plan_copy_in(&[ext.0.join("photos")], &root, &root).unwrap();
+        let (created, error) =
+            execute_copy_in(&plan, ConflictChoice::Replace, &mut |p| trash_into(&root.join(".bin"), &mut taken, p));
+        assert!(created.is_empty() && error.is_some() && taken.is_empty());
+        assert_eq!(read(&root.join("photos/cover.png")), "cover");
+        assert!(no_staging_left(&root));
+
+        // Duplicate inside the project.
+        std::os::unix::fs::symlink(ext.0.join("pictures-real"), root.join("photos/pictures")).unwrap();
+        let (copy, partial) = duplicate_entry(&root.join("photos"), &root).unwrap();
+        assert!(copy.exists());
+        assert!(partial.is_some_and(|e| e.to_string().contains("pictures")));
+
+        // A pipe dropped on its own is left out whole: nothing is created.
+        let plan = plan_copy_in(std::slice::from_ref(&fifo), &root, &root).unwrap();
+        let (created, error) = execute_copy_in(&plan, ConflictChoice::KeepBoth, &mut |_| unreachable!());
+        assert!(created.is_empty() && error.is_some());
+        assert!(std::fs::symlink_metadata(root.join("pipe")).is_err());
+
+        // A folder with nothing left out is complete.
+        write(&ext.0.join("plain/x.tex"), "x");
+        let plan = plan_copy_in(&[ext.0.join("plain")], &root, &root).unwrap();
+        let (created, error) = execute_copy_in(&plan, ConflictChoice::KeepBoth, &mut |_| unreachable!());
+        assert_eq!((created, error), (vec![root.join("plain")], None));
+    }
+
+    /// LX-14: a rewritten reference reads the moved file after the move.
+    /// Without its suffix `chart` would read an unrelated chart.pdf, so the
+    /// suffix stays; when no spelling from that folder reads the moved file
+    /// (an earlier folder holds the same name), nothing is rewritten.
+    #[test]
+    fn a_rewritten_reference_never_picks_another_file() {
+        let dir = TempDir::new("ref-new-winner");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        write(&root.join("chart.pdf"), "unrelated");
+        write(&root.join("figure.png"), "png");
+        std::fs::rename(root.join("figure.png"), root.join("chart.png")).unwrap();
+        let text = "\\includegraphics[width=3cm]{figure}\n";
+        let moves = [(root.join("figure.png"), root.join("chart.png"))];
+        let updates = plan_reference_updates(&moves, &root, &[(main.clone(), text.to_string())]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].updated_text, "\\includegraphics[width=3cm]{chart.png}\n");
+
+        // An earlier graphics folder holds the new name: no rewrite at all.
+        write(&root.join("figs/old.png"), "moved");
+        write(&root.join("new.png"), "unrelated");
+        std::fs::rename(root.join("figs/old.png"), root.join("figs/new.png")).unwrap();
+        let moves = [(root.join("figs/old.png"), root.join("figs/new.png"))];
+        let text = "\\graphicspath{{figs/}}\n\\includegraphics{old}\n";
+        assert_eq!(plan_reference_updates(&moves, &root, &[(main, text.to_string())]), Vec::new());
     }
 }

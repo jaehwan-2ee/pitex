@@ -6470,33 +6470,39 @@ impl WorkspaceModel {
         let old_open = self.open_documents.clone();
         for (idx, url) in old_open.iter().enumerate() {
             let Some(new_url) = remap_path(url) else { continue };
-            let snapshot = self.open_session_snapshot(url);
-            if let Some(pos) = self.registered_sessions.iter().position(|s| {
-                Self::relative_path(url, &root)
-                    .map(|p| s.path() == &p)
-                    .unwrap_or(false)
-            }) {
-                let old_session = self.registered_sessions.remove(pos);
-                let _ = self.registry.close(&root, &old_session);
-            }
-            if let Ok(new_file) = Self::project_file(&new_url, &root) {
-                let disk_text = Self::read_exact_utf8(&new_url).ok();
-                let (text, baseline_hash) = match &snapshot {
-                    Some(snap) => (snap.text.to_string(), Some(snap.disk_baseline_hash)),
-                    None => {
-                        let t = disk_text.clone().unwrap_or_default();
-                        let h = DiskContentHash::hashing(&t);
-                        (t, Some(h))
-                    }
-                };
-                if let Ok(session) = self.registry.open(&root, &new_file, text, baseline_hash) {
-                    self.registered_sessions.push(session.clone());
-                    if self.active_document_url.as_deref() == Some(url.as_path()) {
-                        self.active_document_url = Some(new_url.clone());
-                        self.document_snapshot = Some(session.snapshot());
-                        active_moved = true;
-                    }
+            // A name the project cannot key, or a path another tab's session
+            // holds (a hard link, an edited Replace target), keeps this tab
+            // and its draft under the old name rather than dropping either.
+            let Ok(new_file) = Self::project_file(&new_url, &root) else { continue };
+            let old_pos = Self::relative_path(url, &root).ok().and_then(|rel| {
+                self.registered_sessions.iter().position(|s| s.path() == &rel)
+            });
+            let old_session = old_pos.map(|pos| self.registered_sessions[pos].clone());
+            let (text, baseline_hash) = match &old_session {
+                Some(session) => {
+                    let snap = session.snapshot();
+                    (snap.text.to_string(), snap.disk_baseline_hash)
                 }
+                None => {
+                    let t = Self::read_exact_utf8(&new_url).unwrap_or_default();
+                    let h = DiskContentHash::hashing(&t);
+                    (t, h)
+                }
+            };
+            let Ok(session) =
+                self.registry
+                    .rekey(&root, old_session.as_ref(), &new_file, text, Some(baseline_hash))
+            else {
+                continue;
+            };
+            match old_pos {
+                Some(pos) => self.registered_sessions[pos] = session.clone(),
+                None => self.registered_sessions.push(session.clone()),
+            }
+            if self.active_document_url.as_deref() == Some(url.as_path()) {
+                self.active_document_url = Some(new_url.clone());
+                self.document_snapshot = Some(session.snapshot());
+                active_moved = true;
             }
             self.open_documents[idx] = new_url;
         }

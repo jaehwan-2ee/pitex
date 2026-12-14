@@ -1493,6 +1493,7 @@ impl AppState {
         if new_rel == old_rel {
             return Ok(());
         }
+        workspace_ops::ensure_project_key(&new_rel).map_err(|e| e.to_string())?;
         let old_abs = join_rel(&root, old_rel);
         self.refuse_conflicted_move(std::slice::from_ref(&old_abs))?;
         let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
@@ -1537,7 +1538,32 @@ impl AppState {
 
     fn finish_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], offer_ref_update: bool) {
         let active_moved = self.model.adopt_moved_paths(moves);
-        self.adopt_split_after_moves(moves);
+        // A tab the model could not rebind (another tab holds the new name)
+        // keeps its draft under the old name.
+        let kept: Vec<PathBuf> = self
+            .model
+            .open_documents
+            .iter()
+            .map(|url| standardize(url.clone()))
+            .filter(|url| moves.iter().any(|(old, _)| url.starts_with(standardize(old.clone()))))
+            .collect();
+        if !kept.is_empty() {
+            let names: Vec<String> = kept
+                .iter()
+                .filter_map(|url| url.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            self.toast(&format!(
+                "{} stayed open under the old name because another open tab holds the new one. Use Save As to keep its edits.",
+                names.join(", ")
+            ));
+        }
+        let split_kept = self
+            .editor_split
+            .as_ref()
+            .is_some_and(|split| kept.contains(&standardize(split.other.clone())));
+        if !split_kept {
+            self.adopt_split_after_moves(moves);
+        }
         self.model.rescan_project();
         if active_moved {
             self.mount_active_session_after_rebind();
@@ -1734,7 +1760,11 @@ impl AppState {
                     .filter_map(|rel| {
                         let src = join_rel(&root, &rel);
                         let Some(sync) = &remote else {
-                            return Some(workspace_ops::duplicate_entry(&src, &root).map_err(|e| e.to_string()));
+                            return Some(
+                                workspace_ops::duplicate_entry(&src, &root)
+                                    .map(|(dest, partial)| (dest, partial.map(|e| e.to_string())))
+                                    .map_err(|e| e.to_string()),
+                            );
                         };
                         let parent = src.parent().unwrap_or(&root);
                         let name = src
@@ -1743,7 +1773,7 @@ impl AppState {
                             .unwrap_or_default();
                         let dest = workspace_ops::next_available_copy_name(parent, &name, src.is_dir());
                         let dest_rel = workspace_ops::relative_posix_path(&dest, &root)?;
-                        Some(sync.duplicate_entry(&rel, &dest_rel).map(|_| dest).map_err(|e| e.to_string()))
+                        Some(sync.duplicate_entry(&rel, &dest_rel).map(|_| (dest, None)).map_err(|e| e.to_string()))
                     })
                     .collect::<Vec<_>>())
             },
@@ -1751,7 +1781,12 @@ impl AppState {
                 let mut created_rels = Vec::new();
                 for result in results {
                     match result {
-                        Ok(dest) => created_rels.extend(workspace_ops::relative_posix_path(&dest, &root)),
+                        Ok((dest, partial)) => {
+                            created_rels.extend(workspace_ops::relative_posix_path(&dest, &root));
+                            if let Some(msg) = partial {
+                                st.toast(&msg);
+                            }
+                        }
                         Err(msg) => st.toast(&msg),
                     }
                 }
@@ -2866,23 +2901,17 @@ mod gtk_tests {
         assert_eq!(std::fs::read_to_string(project.join("figures/plot.png")).unwrap(), "original-png");
         assert_eq!(std::fs::read_to_string(project.join("figures/plot (1).png")).unwrap(), "incoming-png");
 
-        // 6b. Copy-in runs off the GTK thread. Reading a FIFO blocks until a
-        // writer opens it, here 2 s later, like a copy of a large folder.
+        // 6b. A dropped FIFO is left out, never read: reading it would block
+        // the copy until a writer opened it (LX-28). The drop returns at once
+        // and the operation settles without creating anything.
         let fifo = external.join("stream.fifo");
         assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-        let writer = {
-            let fifo = fifo.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(2));
-                drop(std::fs::OpenOptions::new().write(true).open(&fifo));
-            })
-        };
         let started = Instant::now();
         state.borrow_mut().handle_workspace_drop(vec![fifo], project.join("figures"));
         let took = started.elapsed();
         assert!(took < Duration::from_millis(500), "copy-in blocked the GTK thread for {took:?}");
-        drive("blocked copy settled", Duration::from_secs(10), &|| writer.is_finished() && !file_op_running());
-        writer.join().unwrap();
+        drive("fifo copy settled", Duration::from_secs(5), &|| !file_op_running());
+        assert!(std::fs::symlink_metadata(project.join("figures/stream.fifo")).is_err());
 
         // 7. In-tree drag-and-drop move: move appendix/proof.tex into chapters/.
         state
