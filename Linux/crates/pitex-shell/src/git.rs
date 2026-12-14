@@ -2493,6 +2493,66 @@ mod tests {
         assert!(empty.is_empty());
     }
 
+    /// LX-04: the gutter's HEAD text, Blame and latexdiff never ask Git or
+    /// TeX about a lossy name, which here names a committed sibling.
+    #[cfg(unix)]
+    #[test]
+    fn head_blame_and_latexdiff_refuse_a_non_utf8_file_name() {
+        use std::os::unix::ffi::OsStrExt;
+        let project = TestProject::new();
+        project.init();
+        let raw = project.0.join(std::ffi::OsStr::from_bytes(b"a\xFF.tex"));
+        if std::fs::write(&raw, "mine\n").is_err() {
+            return eprintln!("skipped: the file system refuses non-UTF-8 names");
+        }
+        std::fs::write(project.0.join("a\u{FFFD}.tex"), "SIBLING\n").unwrap();
+        project.commit("both");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.active_document_url = Some(raw.clone());
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("a").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("a.tex").unwrap(),
+        };
+        model.document_snapshot = Some(document_session_core::DocumentSession::new(&file, "mine\n".into(), None).snapshot());
+        model.refresh_active_git_head();
+        model.blame_line(1);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "no Git read may run for a lossy name");
+        assert_eq!(model.git_head_text, None);
+        model.pinned_build_target = Some(raw.clone());
+        let commit = git_core::GitCommit {
+            hash: "HEAD".into(),
+            subject: String::new(),
+            author: String::new(),
+            relative_date: String::new(),
+            refs: Vec::new(),
+            is_head: true,
+            full_hash: String::new(),
+            message: String::new(),
+        };
+        assert_eq!(model.git_latexdiff(&commit), Err("git.latexdiff_no_main"));
+        assert!(!model.git_busy);
+    }
+
+    /// LX-04: latexdiff's TeX tools run in the main file's exact folder,
+    /// never in the sibling a lossy name would point at.
+    #[cfg(unix)]
+    #[test]
+    fn tex_tools_run_in_the_exact_non_utf8_folder() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = TestProject::new();
+        let exact = base.0.join(std::ffi::OsStr::from_bytes(b"paper\xFF"));
+        let lossy = base.0.join("paper\u{FFFD}");
+        if std::fs::create_dir_all(&exact).is_err() {
+            return eprintln!("skipped: the file system refuses non-UTF-8 names");
+        }
+        std::fs::create_dir_all(&lossy).unwrap();
+        run_tex_tool(&exact, "sh", vec!["-c".into(), "touch here".into()]).unwrap();
+        assert!(exact.join("here").exists() && !lossy.join("here").exists());
+    }
+
     #[test]
     fn blame_line_refuses_unsaved_buffer_and_discards_stale_reply() {
         let project = TestProject::new();
