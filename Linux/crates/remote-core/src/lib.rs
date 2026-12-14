@@ -2302,14 +2302,16 @@ impl RemoteSync {
 
     /// `push` limited to `paths`: uploads what one edit wrote, while other
     /// pending mirror changes wait for an explicit Save.
-    /// A requested file that did not reach the device (50 MB or more, an
-    /// excluded name, unreadable) is an error naming it, never a silent
-    /// success.
+    /// A requested file that did not reach the device (50 MB or more,
+    /// unreadable) is an error naming it, never a silent success. An
+    /// excluded name (`.DS_Store`, `.git/…`) never syncs, so it is skipped
+    /// quietly like every other sync skips it.
     pub fn push_paths(&self, paths: &[String]) -> Result<SyncReport, SshError> {
         let report = self.push_matching(|path| paths.iter().any(|p| p == path))?;
         let inner = lock(&self.inner);
         let missing: Vec<&str> = paths
             .iter()
+            .filter(|path| !RemoteSyncRules::is_excluded_path(path))
             .filter(|path| {
                 let Some(local) = self.local_hash(path) else {
                     // Gone since it was written: nothing to upload.

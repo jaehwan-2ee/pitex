@@ -457,6 +457,34 @@ fn a_file_too_large_to_sync_never_displaces_the_remote_file() {
     assert!(refused.is_err(), "{refused:?}");
 }
 
+/// LX-10: names an SSH project never syncs (`.DS_Store`, `.git/…`,
+/// `node_modules/…`) are skipped by an import, even one too large to
+/// upload, and the rest of the folder still copies and uploads cleanly.
+#[test]
+fn an_import_skips_names_the_project_never_syncs() {
+    let limit = remote_core::RemoteSyncRules::MAXIMUM_FILE_SIZE;
+    let fx = Fixture::new("excluded", &[("main.tex", "body\n")]);
+    let root = fx.root();
+    let external = fx.base.join("external");
+    write(&external.join("paper/a.tex"), "a\n");
+    write(&external.join("paper/.DS_Store"), "finder");
+    write(&external.join("paper/.git/HEAD"), "ref: refs/heads/main\n");
+    sized(&external.join("paper/.git/objects/pack/big.pack"), limit + 1);
+    write(&external.join("paper/node_modules/x/index.js"), "x");
+    let ops = workspace_ops::plan_copy_in(&[external.join("paper")], &root, &root).unwrap();
+    let ((created, error), pushed) =
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip);
+    assert_eq!((created, error), (vec![root.join("paper")], None));
+    assert_eq!(pushed, Some(Ok(Vec::new())));
+    assert_eq!(fx.device("paper/a.tex"), "a\n");
+    for skipped in [".DS_Store", ".git", "node_modules"] {
+        assert!(!fx.device.join("paper").join(skipped).exists(), "{skipped}");
+    }
+    // Asked directly, an excluded name is skipped, not reported as failed.
+    write(&fx.mirror(".DS_Store"), "finder");
+    assert!(fx.sync().push_paths(&[".DS_Store".to_string(), "paper/.git/HEAD".to_string()]).is_ok());
+}
+
 /// LX-11: Replace compares the device's destination with the version the
 /// prompt listed. A collaborator's save on the device only (the mirror
 /// still old) is never displaced, by a move or by a copy.

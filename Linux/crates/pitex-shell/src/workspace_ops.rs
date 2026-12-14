@@ -1266,7 +1266,7 @@ pub fn execute_remote_copy_in(
             }
         }
         if let Ok(entries) = std::fs::read_dir(&path) {
-            pending.extend(entries.flatten().map(|entry| entry.path()));
+            pending.extend(entries.flatten().filter(|e| !is_sync_excluded(e)).map(|entry| entry.path()));
         }
     }
     let pushed = sync
@@ -1274,6 +1274,15 @@ pub fn execute_remote_copy_in(
         .map(|report| report.conflicts)
         .map_err(|e| e.to_string());
     ((created, first_error), Some(pushed))
+}
+
+/// A copied entry an SSH project never syncs (`.git`, `.DS_Store`, …): it
+/// stays in the mirror and is neither uploaded nor size-checked.
+fn is_sync_excluded(entry: &std::fs::DirEntry) -> bool {
+    entry
+        .file_name()
+        .to_str()
+        .is_some_and(remote_core::RemoteSyncRules::is_excluded)
 }
 
 /// The first file under `from` (itself, or inside a folder, followed like
@@ -1284,6 +1293,7 @@ fn first_unsyncable_file(from: &Path) -> Option<PathBuf> {
         return std::fs::read_dir(from)
             .ok()?
             .flatten()
+            .filter(|entry| !is_sync_excluded(entry))
             .find_map(|entry| first_unsyncable_file(&entry.path()));
     }
     let len = std::fs::metadata(from).ok().filter(|m| m.is_file())?.len();
