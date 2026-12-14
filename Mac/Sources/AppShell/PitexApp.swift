@@ -2832,11 +2832,16 @@ final class WorkspaceModel: ObservableObject {
             return
         }
         let cursor = min(editor.selectedRange.location, (text as NSString).length)
-        let nsText = text as NSString
-        let line = nsText.substring(to: cursor).components(separatedBy: "\n").count
-        let lineStart = nsText.range(of: "\n", options: .backwards, range: NSRange(location: 0, length: cursor))
-        let column = lineStart.location == NSNotFound ? cursor : cursor - lineStart.location - 1
-        await syncForward(line: line, column: max(column, 0))
+        let position = Self.lineAndColumn(in: text, at: cursor)
+        await syncForward(line: position.line, column: position.column)
+    }
+
+    /// The 1-based line and the UTF-16 column of `offset` in `text`, with
+    /// lines ending at LF, CRLF or a lone CR, as TeX ends them.
+    nonisolated static func lineAndColumn(in text: String, at offset: Int) -> (line: Int, column: Int) {
+        let lines = LineBlock.lines((text as NSString).substring(to: offset))
+        let current = lines.last.flatMap { $0.terminator.isEmpty ? $0.body : nil }
+        return (lines.count + (current == nil ? 1 : 0), current.map { (String($0) as NSString).length } ?? 0)
     }
 
     /// Forward sync at an explicit position — used by the editor's
@@ -5502,7 +5507,8 @@ final class WorkspaceModel: ObservableObject {
     nonisolated static let maxScanDirectories = FolderScanLimits.maxScanDirectories
     nonisolated static let maxListedSources = FolderScanLimits.maxListedSources
     nonisolated static let maxListedFigures = FolderScanLimits.maxListedFigures
-    nonisolated static let maxTextBytes = 32 * 1024 * 1024
+    /// One limit for what the editor reads and what Replace All may write.
+    nonisolated static let maxTextBytes = ProjectSearch.maxTextBytes
     nonisolated static let maxPreviewPDFBytes = BuildOrchestrator.maxBuildPDFBytes  // the size note names this cap
     nonisolated static let prunedDirectoryNames: Set<String> = ["node_modules", "__pycache__", "venv", ".venv"]
 

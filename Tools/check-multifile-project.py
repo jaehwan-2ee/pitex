@@ -397,6 +397,15 @@ import SyncTeXCore
             await owners.close()
         }
 
+        // Forward search counts lines as TeX does: LF, CRLF and a lone CR each end one.
+        for (text, offset, line, column) in [("a\nb\nc", 4, 3, 0), ("a\r\nb\r\nc", 6, 3, 0), ("a\rbc\rd", 4, 2, 2),
+                                             ("ab", 1, 1, 1), ("a\r\n", 3, 2, 0), ("", 0, 1, 0)] {
+            let position = WorkspaceModel.lineAndColumn(in: text, at: offset)
+            require(position.line == line && position.column == column,
+                    "Forward search position in \(text.debugDescription) at \(offset): \(position)")
+        }
+        print("PASS forward search counts LF, CRLF and CR line ends")
+
         // Async results and queued saves stay with the session that asked (MAC-10, MAC-31, MAC-32),
         // and a restore keeps a draft's exact bytes (MAC-33).
         do {
