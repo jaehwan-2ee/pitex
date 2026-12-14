@@ -98,10 +98,12 @@ impl RecoveryStore {
         let mut keep = HashMap::new();
         for buffer in buffers {
             let name = buffer.file_name();
-            let hash = DiskContentHash::hashing(&buffer.text);
+            // The whole record, not just its text: the same draft over a
+            // newer disk baseline is a new copy (LX-22).
+            let json = serde_json::to_string(buffer).map_err(io::Error::other)?;
+            let hash = DiskContentHash::hashing(&json);
             if self.written.get(&name) != Some(&hash) {
-                let json = serde_json::to_vec(buffer).map_err(io::Error::other)?;
-                if let Err(message) = AtomicDocumentStore::replace_bytes(&json, &self.dir.join(&name)) {
+                if let Err(message) = AtomicDocumentStore::replace_bytes(json.as_bytes(), &self.dir.join(&name)) {
                     result = Err(io::Error::other(message));
                     // The older copy stays until a newer one is written.
                     if let Some(old) = self.written.get(&name) {

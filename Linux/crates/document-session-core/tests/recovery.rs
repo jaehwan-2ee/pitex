@@ -182,3 +182,29 @@ fn the_newest_copy_of_a_file_comes_first() {
     drop(orphans);
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// LX-22: the same draft returns after a save of other text. Its copy
+/// carries the newer disk baseline, so a restore after a crash saves over
+/// the file it was based on without a false conflict.
+#[test]
+fn a_draft_recorded_again_over_a_newer_baseline_is_rewritten() {
+    let base = temp_dir("baseline");
+    let root = PathBuf::from("/projects/paper");
+    let main = session("main.tex", "original");
+    let mut store = RecoveryStore::open(&base).unwrap();
+    edit(&main, "draft");
+    store.record(&unsaved(&root, &[&main])).unwrap();
+    edit(&main, "intermediate");
+    let saved = main.snapshot();
+    main.apply(DocumentMutation::CommitSave { written_disk_hash: saved.content_hash() }, saved.revision).unwrap();
+    // Saved and edited back between two recovery ticks.
+    edit(&main, "draft");
+    store.record(&unsaved(&root, &[&main])).unwrap();
+
+    drop(store);
+    let orphans = Orphans::find(&base, None);
+    assert_eq!(texts(&orphans), [("main.tex".to_string(), "draft".to_string())]);
+    assert_eq!(orphans.buffers[0].disk_baseline_hash, DiskContentHash::hashing("intermediate"));
+    drop(orphans);
+    std::fs::remove_dir_all(&base).unwrap();
+}
