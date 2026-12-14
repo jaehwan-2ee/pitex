@@ -226,6 +226,15 @@ enum WorkspaceModel {
         require(groupNavigation.graphic("plot", in: groupedMain, main: groupedMain)?.deletingLastPathComponent().lastPathComponent == "B",
                 "Go to Definition takes the list in force at the first use")
 
+        // R5M-11: a chapter read in the body sees the body's list, not the preamble's.
+        let body = try project("body-path", [
+            "main.tex": head + "\\graphicspath{{A/}}\n\\begin{document}\n\\graphicspath{{B/}}\n\\input{chapter}\n\\end{document}\n",
+            "chapter.tex": "\\includegraphics{plot}\n", "A/plot.pdf": "A", "B/plot.pdf": "B",
+        ])
+        var bodyNavigation = TeXProjectResolver()
+        let bodyFigure = bodyNavigation.graphic("plot", in: body.appendingPathComponent("chapter.tex"), main: body.appendingPathComponent("main.tex"))
+        require(bodyFigure?.deletingLastPathComponent().lastPathComponent == "B", "R5M-11 a chapter's figure under the body's list: \(String(describing: bodyFigure))")
+
         // MAC-16: a Latin-1 chapter is still followed for its own inputs and figures.
         let latin = try project("latin", [
             "main.tex": head + "\\begin{document}\n\\input{legacy}\n\\end{document}\n",

@@ -318,8 +318,8 @@ struct TeXProjectResolver {
         return Self.parseFileInfo(file: canonical(url), text: String(decoding: data, as: UTF8.self))
     }
 
-    /// The main file's `\graphicspath` where it ends, which the files it
-    /// reads see unless they set their own.
+    /// The main file's `\graphicspath` where its body ends, which the files
+    /// it reads see unless they set their own.
     private mutating func mainGraphicsPath(_ main: URL) -> [String] {
         guard let info = fileInfo(main) else { return [] }
         return switch info.graphicsPathAtEnd {

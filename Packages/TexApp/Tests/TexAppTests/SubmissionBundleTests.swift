@@ -630,6 +630,24 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertEqual(SubmissionBundle.graphics(in: "\\begin{figure}\\graphicspath{{B/}}").atEnd, .unknown)
     }
 
+    func testFilesAMainReadsInheritTheListWhereItsBodyEnds() {
+        // R5M-11: \end{document} closes the body's group, but the chapters
+        // read in the body saw the body's list, as TeX does.
+        let preamble = "\\documentclass{article}\n\\graphicspath{{A/}}\n"
+        XCTAssertEqual(SubmissionBundle.graphics(in: preamble + "\\begin{document}\n\\graphicspath{{B/}}\n\\end{document}\n").atEnd,
+                       .declared(["B/"]))
+        XCTAssertEqual(SubmissionBundle.graphics(in: "\\begin{document}\\graphicspath{{B/}}\\end {document}").atEnd, .declared(["B/"]))
+        // A chapter read after the body's list may set its own: unknown, never the preamble's A.
+        XCTAssertEqual(SubmissionBundle.graphics(in: preamble + "\\begin{document}\\graphicspath{{B/}}\\input{ch}\\end{document}").atEnd,
+                       .unknown)
+        // A list inside a figure in the body still ends with the figure.
+        XCTAssertEqual(SubmissionBundle.graphics(
+            in: "\\begin{document}\\graphicspath{{B/}}\\begin{figure}\\graphicspath{{C/}}\\end{figure}\\end{document}").atEnd,
+            .declared(["B/"]))
+        // \endgroup and \end{documentation} are not the body's end.
+        XCTAssertEqual(SubmissionBundle.graphics(in: "\\begin{documentation}\\graphicspath{{B/}}\\end{documentation}").atEnd, .inherited)
+    }
+
     func testReferencesListTheFilesAConditionalInputTests() {
         // MAC-13: the paper reads chap.tex only when it exists, so it must ship.
         for newline in ["\n", "\r\n", "\r"] {
