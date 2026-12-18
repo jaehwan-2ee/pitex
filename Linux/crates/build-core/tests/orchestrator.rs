@@ -167,13 +167,14 @@ impl FakeExecutor {
 
     fn wait_until_started(&self) {
         let mut state = self.state.lock().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while state.pending.is_none() {
-            let (guard, _) = self
-                .started
-                .wait_timeout(state, std::time::Duration::from_secs(5))
-                .unwrap();
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                panic!("executor never reached the pending state");
+            };
+            let (guard, result) = self.started.wait_timeout(state, remaining).unwrap();
             state = guard;
-            if state.pending.is_none() {
+            if result.timed_out() && state.pending.is_none() {
                 panic!("executor never reached the pending state");
             }
         }

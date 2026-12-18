@@ -14948,7 +14948,10 @@ impl AppState {
     /// Results, a pending preview and a scan still running all belong to
     /// the project being closed or replaced.
     fn reset_project_search(&mut self) {
-        self.stop_and_join_disk_rewrites();
+        for replacing in self.project_search.replacing.drain(..) {
+            replacing.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.project_search.replacing_handles.clear();
         let generation = self.project_search.generation + 1;
         self.project_search = ProjectSearchState { generation, ..Default::default() };
         self.render_project_search();
