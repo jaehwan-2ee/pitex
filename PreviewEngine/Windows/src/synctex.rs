@@ -138,13 +138,17 @@ fn mixed_paths(work: &Path, relative: &Path) -> Vec<String> {
     }
 }
 
-fn normalized(path: &str) -> Option<String> {
+fn normalized_with_parent(path: &str) -> Option<(String, bool)> {
     let slash = path.trim_matches('"').replace('\\', "/");
     let mut components = Vec::new();
+    let mut had_parent = false;
     for part in slash.split('/') {
         match part {
             "" | "." => {}
-            ".." => return None,
+            ".." => {
+                had_parent = true;
+                components.pop()?;
+            }
             _ => components.push(part),
         }
     }
@@ -156,11 +160,17 @@ fn normalized(path: &str) -> Option<String> {
         ""
     };
     let normalized = format!("{prefix}{}", components.join("/"));
-    Some(if cfg!(windows) {
+    let normalized = if cfg!(windows) {
         normalized.to_lowercase()
     } else {
         normalized
-    })
+    };
+    Some((normalized, had_parent))
+}
+
+fn normalized(path: &str) -> Option<String> {
+    let (normalized, had_parent) = normalized_with_parent(path)?;
+    (!had_parent).then_some(normalized)
 }
 
 fn insert_alias(aliases: &mut HashMap<String, Option<PathBuf>>, key: String, relative: &Path) {
@@ -172,9 +182,21 @@ fn insert_alias(aliases: &mut HashMap<String, Option<PathBuf>>, key: String, rel
     }
 }
 
+#[cfg(test)]
 pub fn rewrite<'a>(
     text: &str,
     work: &Path,
+    root: &Path,
+    files: impl IntoIterator<Item = &'a Path>,
+    legacy: impl Fn(&Path) -> Option<String>,
+) -> Option<String> {
+    rewrite_from(text, work, work, root, files, legacy)
+}
+
+pub fn rewrite_from<'a>(
+    text: &str,
+    work: &Path,
+    cwd: &Path,
     root: &Path,
     files: impl IntoIterator<Item = &'a Path>,
     legacy: impl Fn(&Path) -> Option<String>,
@@ -230,9 +252,9 @@ pub fn rewrite<'a>(
             let absolute = if supplied.is_absolute() {
                 supplied
             } else {
-                work.join(supplied)
+                cwd.join(supplied)
             };
-            let key = normalized(&absolute.to_string_lossy())?;
+            let (key, had_parent) = normalized_with_parent(&absolute.to_string_lossy())?;
             match aliases.get(&key) {
                 Some(Some(relative)) => rewritten.push_str(&format!(
                     "Input:{tag}:{}",
@@ -241,9 +263,10 @@ pub fn rewrite<'a>(
                 // An ANSI alias can identify several source names. Returning
                 // no SyncTeX is safer than attaching coordinates to one of them.
                 Some(None) => return None,
-                None if prefixes
-                    .iter()
-                    .any(|prefix| key.starts_with(&format!("{prefix}/"))) =>
+                None if had_parent
+                    || prefixes
+                        .iter()
+                        .any(|prefix| key.starts_with(&format!("{prefix}/"))) =>
                 {
                     return None
                 }
@@ -418,5 +441,27 @@ mod tests {
             decode("Input:1:/논문/café.tex\n".as_bytes().to_vec()).unwrap(),
             "Input:1:/논문/café.tex\n"
         );
+    }
+
+    #[test]
+    fn nested_main_dir_resolves_parent_inputs_inside_snapshot_and_rejects_escapes() {
+        let work = Path::new("/private/sources");
+        let cwd = work.join("tex");
+        let root = Path::new("/project");
+        let files = [Path::new("tex/main.tex"), Path::new("preamble.tex")];
+        let text = "SyncTeX Version:1\nInput:1:/private/sources/tex/./main.tex\nInput:2:/private/sources/tex/./../preamble.tex\nInput:3:../preamble.tex\nContent:\n";
+        let rewritten = rewrite_from(text, work, &cwd, root, files, lossy).unwrap();
+        assert!(rewritten.contains("Input:1:/project/tex/main.tex\n"), "{rewritten}");
+        assert!(rewritten.contains("Input:2:/project/preamble.tex\n"), "{rewritten}");
+        assert!(rewritten.contains("Input:3:/project/preamble.tex\n"), "{rewritten}");
+        assert!(rewrite_from(
+            "Input:1:/private/sources/tex/../../outside.tex\n",
+            work,
+            &cwd,
+            root,
+            files,
+            lossy
+        )
+        .is_none());
     }
 }

@@ -77,6 +77,22 @@ fn tex_path(path: PathBuf) -> PathBuf {
     path
 }
 
+fn remove_file_if_present(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if let Ok(meta) = fs::metadata(path) {
+        let mut permissions = meta.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn canonical(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize().map(tex_path)
 }
@@ -417,7 +433,7 @@ impl Session {
             let target = self.work.join(&path);
             let removed = match self.materialized[&path] {
                 Entry::Directory => fs::remove_dir_all(target),
-                Entry::File(_) => fs::remove_file(target),
+                Entry::File(_) => remove_file_if_present(&target),
             };
             match removed {
                 Ok(()) => {}
@@ -434,16 +450,18 @@ impl Session {
             let target = self.work.join(&path);
             match &entry {
                 Entry::Directory => fs::create_dir_all(&target)?,
-                Entry::File(Stamp::Buffer(text)) => fs::write(&target, text)?,
+                Entry::File(Stamp::Buffer(text)) => {
+                    remove_file_if_present(&target)?;
+                    fs::write(&target, text)?;
+                }
                 Entry::File(Stamp::Disk(..)) => {
-                    fs::copy(self.cfg.root.join(&path), &target)?;
-                    // A read-only source must not make closing an override fail.
-                    #[cfg(windows)]
-                    {
-                        let mut permissions = fs::metadata(&target)?.permissions();
-                        permissions.set_readonly(false);
-                        fs::set_permissions(&target, permissions)?;
-                    }
+                    // Remove any prior target and stream into a fresh normal
+                    // file so Windows hidden/read-only/system attributes from
+                    // the project file are never copied onto the snapshot.
+                    remove_file_if_present(&target)?;
+                    let mut source = File::open(self.cfg.root.join(&path))?;
+                    let mut dest = File::create(&target)?;
+                    io::copy(&mut source, &mut dest)?;
                 }
             }
             self.materialized.insert(path, entry);
@@ -453,16 +471,44 @@ impl Session {
             // A stale log or PDF must never be published for this generation,
             // and an old .bcf would start Biber after biblatex is dropped.
             for extension in ["pdf", "log", "synctex", "synctex.gz", "bcf"] {
-                match fs::remove_file(self.artifact(extension)) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+                remove_file_if_present(&self.artifact(extension))?;
             }
-            fs::create_dir_all(&self.build)
+            fs::create_dir_all(&self.build)?;
+            self.mirror_build_directories()
         } else {
             self.clear_build()
         }
+    }
+
+    fn main_parent(&self) -> Option<&Path> {
+        self.cfg
+            .main
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+    }
+
+    fn main_dir(&self) -> PathBuf {
+        match self.main_parent() {
+            Some(parent) => self.work.join(parent),
+            None => self.work.clone(),
+        }
+    }
+
+    /// Mirror snapshot subdirectories under `build` so `\include{folder/file}`
+    /// can create `<build>/folder/file.aux` under `-output-directory`.
+    fn mirror_build_directories(&self) -> io::Result<()> {
+        let base = self.main_parent().unwrap_or_else(|| Path::new(""));
+        for (path, entry) in &self.materialized {
+            if !matches!(entry, Entry::Directory) {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(base) {
+                if !rel.as_os_str().is_empty() {
+                    fs::create_dir_all(self.build.join(rel))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn clear_build(&self) -> io::Result<()> {
@@ -471,7 +517,8 @@ impl Session {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        fs::create_dir_all(&self.build)
+        fs::create_dir_all(&self.build)?;
+        self.mirror_build_directories()
     }
 
     /// The executable for this generation; only the allowlisted names come
@@ -553,8 +600,9 @@ impl Session {
     fn start_pass(&mut self, pass: u8, total_started: Instant) -> io::Result<()> {
         let capture = File::create(self.build.join("compiler-output.log"))?;
         let mut command = Command::new(self.engine());
+        let main_name = self.cfg.main.file_name().unwrap();
         command
-            .current_dir(&self.work)
+            .current_dir(self.main_dir())
             .arg("-interaction=nonstopmode")
             .arg("-no-shell-escape")
             .arg("-synctex=-1")
@@ -562,7 +610,7 @@ impl Session {
                 "-output-directory={}",
                 self.build.to_string_lossy()
             ))
-            .arg(&self.cfg.main)
+            .arg(main_name)
             .stdin(Stdio::null())
             .stdout(Stdio::from(capture.try_clone()?))
             .stderr(Stdio::from(capture));
@@ -759,9 +807,10 @@ impl Session {
             Err(e) => return Err(e),
         };
         let source = synctex::decode(bytes)?;
-        Ok(synctex::rewrite(
+        Ok(synctex::rewrite_from(
             &source,
             &self.work,
+            &self.main_dir(),
             &self.cfg.root,
             self.materialized
                 .iter()

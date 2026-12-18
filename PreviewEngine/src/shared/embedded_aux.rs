@@ -16,6 +16,85 @@ pub struct Prepared {
     pub bibliography_warning_count: usize,
 }
 
+pub fn vfs_key_for_path(root: &str, main_dir: &str, abs: &str) -> String {
+    let root_path = Path::new(root);
+    let abs_path = Path::new(abs);
+    if !abs_path.starts_with(root_path) {
+        return abs.to_string();
+    }
+    let main_components: Vec<_> = Path::new(main_dir).components().collect();
+    let abs_components: Vec<_> = abs_path.components().collect();
+    let common = main_components
+        .iter()
+        .zip(abs_components.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = Vec::new();
+    for _ in common..main_components.len() {
+        rel.push("..".to_string());
+    }
+    for component in &abs_components[common..] {
+        if let Component::Normal(part) = component {
+            rel.push(part.to_string_lossy().into_owned());
+        }
+    }
+    rel.join("/")
+}
+
+pub fn is_valid_relative_main(main_rel: &str) -> bool {
+    if main_rel.is_empty() {
+        return false;
+    }
+    let mut has_normal = false;
+    for component in Path::new(main_rel).components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
+}
+
+pub fn is_contained_in_root(root_real: &str, candidate_real: &str) -> bool {
+    let root = Path::new(root_real);
+    let candidate = Path::new(candidate_real);
+    candidate.starts_with(root) && candidate != root
+}
+
+pub const MAX_AUX_READ_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn read_regular_file_bounded(
+    path: &Path,
+    nonblock_flag: i32,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nonblock_flag);
+    }
+    #[cfg(not(unix))]
+    let _ = nonblock_flag;
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn normalize(path: &Path) -> String {
     let mut parts = Vec::new();
     for p in path.components() {
@@ -51,8 +130,8 @@ fn group(s: &str, start: usize, open: u8, close: u8) -> Option<(String, usize)> 
     while i < s.len() {
         if s.as_bytes()[i] == b'\\' {
             i += 1;
-            if i < s.len() {
-                i += 1;
+            if let Some(ch) = s[i..].chars().next() {
+                i += ch.len_utf8();
             }
             continue;
         }
@@ -109,6 +188,234 @@ fn package_used(source: &str, name: &str) -> bool {
         })
     })
 }
+const VERBATIM_ENVS: &[&str] = &[
+    "verbatim",
+    "verbatim*",
+    "Verbatim",
+    "Verbatim*",
+    "BVerbatim",
+    "BVerbatim*",
+    "LVerbatim",
+    "LVerbatim*",
+    "SaveVerbatim",
+    "lstlisting",
+    "comment",
+];
+
+fn non_executable_spans(s: &str) -> Vec<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                spans.push((start, i));
+            }
+            b'\\' => {
+                let start = i;
+                i += 1;
+                if i >= bytes.len() {
+                    break;
+                }
+                if !bytes[i].is_ascii_alphabetic() {
+                    if let Some(ch) = s[i..].chars().next() {
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+                let name_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let name = &s[name_start..i];
+                if name == "begin" {
+                    if let Some((env, body_start)) = group(s, i, b'{', b'}') {
+                        let env_trimmed = env.trim();
+                        if VERBATIM_ENVS.contains(&env_trimmed) {
+                            let end_marker = format!("\\end{{{env_trimmed}}}");
+                            let end = s[body_start..]
+                                .find(&end_marker)
+                                .map(|pos| body_start + pos + end_marker.len())
+                                .unwrap_or(bytes.len());
+                            spans.push((start, end));
+                            i = end;
+                            continue;
+                        }
+                    }
+                } else if matches!(name, "verb" | "Verb" | "lstinline") {
+                    let mut j = i;
+                    if bytes.get(j) == Some(&b'*') {
+                        j += 1;
+                    }
+                    if name != "verb" {
+                        if let Some((_, after_opts)) = group(s, j, b'[', b']') {
+                            j = after_opts;
+                        }
+                        j = whitespace(s, j);
+                    }
+                    if name == "lstinline" && bytes.get(j) == Some(&b'{') {
+                        if let Some((_, end)) = group(s, j, b'{', b'}') {
+                            spans.push((start, end));
+                            i = end;
+                            continue;
+                        }
+                    } else if let Some(delim) = s[j..].chars().next() {
+                        if delim != '\n' && delim != '\r' {
+                            let after_open = j + delim.len_utf8();
+                            let line_end = s[after_open..]
+                                .find('\n')
+                                .map(|p| after_open + p)
+                                .unwrap_or(bytes.len());
+                            let end = s[after_open..line_end]
+                                .find(delim)
+                                .map(|p| after_open + p + delim.len_utf8())
+                                .unwrap_or(line_end);
+                            spans.push((start, end));
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    spans
+}
+
+fn strip_non_executable(s: &str) -> String {
+    let spans = non_executable_spans(s);
+    if spans.is_empty() {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    for (start, end) in spans {
+        out.push_str(&s[cursor..start]);
+        for b in s[start..end].bytes() {
+            if b == b'\n' {
+                out.push('\n');
+            }
+        }
+        cursor = end;
+    }
+    out.push_str(&s[cursor..]);
+    out
+}
+
+fn in_spans(spans: &[(usize, usize)], pos: usize) -> bool {
+    let idx = spans.partition_point(|&(_, end)| end <= pos);
+    idx < spans.len() && spans[idx].0 <= pos && pos < spans[idx].1
+}
+
+fn find_executable(
+    s: &str,
+    mut offset: usize,
+    needle: &str,
+    check_word_boundary: bool,
+) -> Option<usize> {
+    let spans = non_executable_spans(s);
+    while let Some(rel) = s[offset..].find(needle) {
+        let pos = offset + rel;
+        let after = pos + needle.len();
+        if in_spans(&spans, pos) {
+            offset = after;
+            continue;
+        }
+        if check_word_boundary
+            && s.as_bytes()
+                .get(after)
+                .map(|b| b.is_ascii_alphabetic())
+                .unwrap_or(false)
+        {
+            offset = after;
+            continue;
+        }
+        return Some(pos);
+    }
+    None
+}
+
+fn option_enables_frozencache(opts: &str) -> bool {
+    split_top(opts, ",").iter().any(|opt| {
+        let opt = opt.trim();
+        if opt == "frozencache" {
+            return true;
+        }
+        if let Some(value) = opt.strip_prefix("frozencache") {
+            if let Some(rhs) = value.trim_start().strip_prefix('=') {
+                return !rhs.trim().eq_ignore_ascii_case("false");
+            }
+        }
+        false
+    })
+}
+
+fn minted_uses_frozencache(source: &str) -> bool {
+    for command in ["usepackage", "RequirePackage"] {
+        let needle = format!("\\{command}");
+        let mut i = 0;
+        while let Some(rel) = source[i..].find(&needle) {
+            let p = i + rel;
+            i = p + needle.len();
+            if source
+                .as_bytes()
+                .get(i)
+                .map(|b| b.is_ascii_alphabetic())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let opts = group(source, i, b'[', b']').map(|(o, end)| {
+                i = end;
+                o
+            });
+            let Some((packages, end)) = group(source, i, b'{', b'}') else {
+                continue;
+            };
+            i = end;
+            let loads_minted = split_top(&packages, ",")
+                .iter()
+                .any(|pkg| pkg.trim() == "minted");
+            if loads_minted && opts.as_deref().is_some_and(option_enables_frozencache) {
+                return true;
+            }
+        }
+    }
+    let needle = "\\PassOptionsToPackage";
+    let mut i = 0;
+    while let Some(rel) = source[i..].find(needle) {
+        let p = i + rel;
+        i = p + needle.len();
+        if source
+            .as_bytes()
+            .get(i)
+            .map(|b| b.is_ascii_alphabetic())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some((opts, after_opts)) = group(source, i, b'{', b'}') else {
+            continue;
+        };
+        let Some((pkg, end)) = group(source, after_opts, b'{', b'}') else {
+            i = after_opts;
+            continue;
+        };
+        i = end;
+        if pkg.trim() == "minted" && option_enables_frozencache(&opts) {
+            return true;
+        }
+    }
+    false
+}
+
 fn uncomment(s: &str) -> String {
     s.lines()
         .map(|line| {
@@ -234,11 +541,16 @@ pub fn prepare(main: &str, mut load: impl FnMut(&str) -> Option<String>) -> Prep
     }
     // A valid frozen Pygments cache is already handled by the installed minted
     // package. Preserve its exact styling and package behavior.
-    if !combined.contains("frozencache")
-        && (package_used(&combined, "minted")
-            || combined.contains("\\begin{minted}")
-            || combined.contains("\\inputminted")
-            || combined.contains("\\mintinline"))
+    let executable_combined = sources
+        .values()
+        .map(|s| strip_non_executable(s))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !minted_uses_frozencache(&executable_combined)
+        && (package_used(&executable_combined, "minted")
+            || executable_combined.contains("\\begin{minted}")
+            || executable_combined.contains("\\inputminted")
+            || executable_combined.contains("\\mintinline"))
     {
         for (path, source) in sources {
             let rewritten = highlight_source(&path, &source, &mut load, &mut result);
@@ -421,6 +733,11 @@ struct BibParser<'a> {
     preamble: String,
 }
 impl<'a> BibParser<'a> {
+    fn advance_char(&mut self) {
+        if let Some(ch) = self.s[self.i..].chars().next() {
+            self.i += ch.len_utf8();
+        }
+    }
     fn skip(&mut self) {
         loop {
             self.i = whitespace(self.s, self.i);
@@ -459,6 +776,8 @@ impl<'a> BibParser<'a> {
                     match self.s.as_bytes()[self.i] {
                         b'\\' => {
                             self.i += 1;
+                            self.advance_char();
+                            continue;
                         }
                         b'{' => braces += 1,
                         b'}' => braces -= 1,
@@ -501,7 +820,7 @@ impl<'a> BibParser<'a> {
                 break;
             };
             if open != b'{' && open != b'(' {
-                self.i += 1;
+                self.advance_char();
                 continue;
             }
             let close = if open == b'{' { b'}' } else { b')' };
@@ -560,7 +879,12 @@ impl<'a> BibParser<'a> {
                 if name.is_empty() || self.s.as_bytes().get(self.i) != Some(&b'=') {
                     self.warnings
                         .push(format!("Malformed BibTeX field in '{key}'"));
-                    self.i += 1;
+                    if !matches!(
+                        self.s.as_bytes().get(self.i).copied(),
+                        Some(b) if b == close || b == b','
+                    ) {
+                        self.advance_char();
+                    }
                     continue;
                 }
                 self.i += 1;
@@ -1422,8 +1746,7 @@ fn highlight_source(
     for command in ["usepackage", "RequirePackage"] {
         let needle = format!("\\{command}");
         let mut start = 0;
-        while let Some(p) = s[start..].find(&needle) {
-            let p = start + p;
+        while let Some(p) = find_executable(&s, start, &needle, true) {
             let mut i = p + needle.len();
             if let Some((_, end)) = group(&s, i, b'[', b']') {
                 i = end;
@@ -1459,8 +1782,7 @@ fn highlight_source(
     for command in ["setminted", "setmintedinline", "usemintedstyle"] {
         let needle = format!("\\{command}");
         let mut offset = 0;
-        while let Some(p) = s[offset..].find(&needle) {
-            let p = offset + p;
+        while let Some(p) = find_executable(&s, offset, &needle, true) {
             let mut i = p + needle.len();
             if let Some((_, end)) = group(&s, i, b'[', b']') {
                 i = end;
@@ -1485,8 +1807,7 @@ fn highlight_source(
         let needle = format!("\\{declaration}");
         let mut offset = 0;
         let mut aliases = Vec::new();
-        while let Some(p) = s[offset..].find(&needle) {
-            let p = p + offset;
+        while let Some(p) = find_executable(&s, offset, &needle, true) {
             let mut i = p + needle.len();
             let alias = group(&s, i, b'[', b']').map(|(name, end)| {
                 i = end;
@@ -1513,8 +1834,7 @@ fn highlight_source(
             if environment {
                 let needle = format!("\\begin{{{alias}}}");
                 let mut offset = 0;
-                while let Some(p) = s[offset..].find(&needle) {
-                    let p = p + offset;
+                while let Some(p) = find_executable(&s, offset, &needle, false) {
                     let mut end = p + needle.len();
                     let mut opts = options.clone();
                     if let Some((extra, next)) = group(&s, end, b'[', b']') {
@@ -1525,22 +1845,19 @@ fn highlight_source(
                     s.replace_range(p..end, &replacement);
                     offset = p + replacement.len();
                 }
-                s = s.replace(&format!("\\end{{{alias}}}"), "\\end{minted}");
+                let end_needle = format!("\\end{{{alias}}}");
+                let mut offset = 0;
+                while let Some(p) = find_executable(&s, offset, &end_needle, false) {
+                    let end = p + end_needle.len();
+                    let replacement = "\\end{minted}";
+                    s.replace_range(p..end, replacement);
+                    offset = p + replacement.len();
+                }
             } else {
                 let needle = format!("\\{alias}");
                 let mut offset = 0;
-                while let Some(p) = s[offset..].find(&needle) {
-                    let p = p + offset;
-                    let end = p + needle.len();
-                    offset = end;
-                    if s.as_bytes()
-                        .get(end)
-                        .map(|c| c.is_ascii_alphabetic())
-                        .unwrap_or(false)
-                    {
-                        continue;
-                    }
-                    let mut end = end;
+                while let Some(p) = find_executable(&s, offset, &needle, true) {
+                    let mut end = p + needle.len();
                     let mut opts = options.clone();
                     if let Some((extra, next)) = group(&s, end, b'[', b']') {
                         end = next;
@@ -1556,8 +1873,7 @@ fn highlight_source(
 
     let mut offset = 0;
     let mut number = 0;
-    while let Some(p) = s[offset..].find("\\begin{minted}") {
-        let p = offset + p;
+    while let Some(p) = find_executable(&s, offset, "\\begin{minted}", false) {
         let mut i = p + "\\begin{minted}".len();
         let mut options = defaults.clone();
         if let Some((opts, end)) = group(&s, i, b'[', b']') {
@@ -1595,8 +1911,7 @@ fn highlight_source(
     for command in ["inputminted", "mintinline", "mint"] {
         let needle = format!("\\{command}");
         let mut offset = 0;
-        while let Some(p) = s[offset..].find(&needle) {
-            let p = offset + p;
+        while let Some(p) = find_executable(&s, offset, &needle, true) {
             let mut i = p + needle.len();
             let mut options = defaults.clone();
             if let Some((opts, end)) = group(&s, i, b'[', b']') {
@@ -1671,7 +1986,7 @@ fn highlight_source(
             offset = p + replacement.len();
         }
     }
-    if s.contains("\\newmint") {
+    if find_executable(&s, 0, "\\newmint", false).is_some() {
         result.warnings.push("minted custom command/environment declarations are not yet supported by the embedded highlighter".into());
     }
     s
@@ -2200,5 +2515,203 @@ mod tests {
         };
         let collected = collect_sources("main.tex", &mut load);
         assert!(collected.contains_key("sections/3.1.tex"));
+    }
+    #[test]
+    fn vfs_key_compares_complete_path_components() {
+        assert_eq!(
+            vfs_key_for_path("/proj", "/proj/doc", "/proj/docs/a.tex"),
+            "../docs/a.tex"
+        );
+        assert_eq!(
+            vfs_key_for_path("/proj", "/proj/doc", "/proj/doc/sub/b.tex"),
+            "sub/b.tex"
+        );
+        assert_eq!(
+            vfs_key_for_path("/proj", "/proj/a/b", "/proj/c.tex"),
+            "../../c.tex"
+        );
+        assert_eq!(
+            vfs_key_for_path("/proj", "/proj/doc", "/proj_other/a.tex"),
+            "/proj_other/a.tex"
+        );
+    }
+    #[test]
+    fn relative_main_allows_double_dots_in_name_and_checks_containment() {
+        assert!(is_valid_relative_main("draft..v2.tex"));
+        assert!(is_valid_relative_main("sub/draft..v2.tex"));
+        assert!(is_valid_relative_main("./draft..v2.tex"));
+        assert!(!is_valid_relative_main(""));
+        assert!(!is_valid_relative_main("../outside.tex"));
+        assert!(!is_valid_relative_main("sub/../main.tex"));
+        assert!(!is_valid_relative_main("/abs/main.tex"));
+        assert!(is_contained_in_root("/proj", "/proj/draft..v2.tex"));
+        assert!(!is_contained_in_root("/proj", "/proj"));
+        assert!(!is_contained_in_root("/proj", "/proj_other/main.tex"));
+        assert!(!is_contained_in_root("/proj", "/outside/main.tex"));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_regular_file_reader_skips_fifo_and_oversized_files() {
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        const LINUX_O_NONBLOCK: i32 = 0o4000;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pitex-aux-fifo-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("unused.tex");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+        assert_eq!(read_regular_file_bounded(&fifo, LINUX_O_NONBLOCK, 1024), None);
+
+        let regular = dir.join("ok.tex");
+        std::fs::write(&regular, "hello").unwrap();
+        assert_eq!(
+            read_regular_file_bounded(&regular, LINUX_O_NONBLOCK, 1024).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(read_regular_file_bounded(&regular, LINUX_O_NONBLOCK, 3), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn malformed_bibtex_with_non_ascii_recovers_without_panicking() {
+        for bib in [
+            "@misc{x,title 한}",
+            "@misc 한",
+            "@misc{x,title = \"\\한\"}",
+            "@misc{x,title}",
+            "@misc{x,title = \"unterminated\\",
+        ] {
+            let main = "\\documentclass{article}\\begin{document}\\cite{x}\\bibliographystyle{plain}\\bibliography{refs}\\end{document}";
+            let prepared = prepare("main.tex", |path| match path {
+                "main.tex" => Some(main.to_string()),
+                "refs.bib" => Some(bib.to_string()),
+                _ => None,
+            });
+            assert!(
+                !prepared.warnings.is_empty() || !prepared.files.is_empty(),
+                "input should recover cleanly: {bib}"
+            );
+        }
+    }
+    #[test]
+    fn commented_minted_markers_do_not_swallow_live_prose() {
+        let source = concat!(
+            "\\documentclass{article}\n",
+            "\\usepackage{minted}\n",
+            "\\begin{document}\n",
+            "% \\begin{minted}{python}\n",
+            "NORMAL PROSE\n",
+            "% \\end{minted}\n",
+            "After\n",
+            "\\begin{minted}{python}\n",
+            "x = 1\n",
+            "\\end{minted}\n",
+            "\\end{document}\n",
+        );
+        let prepared = prepare("main.tex", |path| match path {
+            "main.tex" => Some(source.to_string()),
+            _ => None,
+        });
+        let main = &prepared.files["main.tex"];
+        assert!(main.contains("NORMAL PROSE"), "{main}");
+        assert!(main.contains("% \\begin{minted}{python}"), "{main}");
+        assert!(main.contains("\\input{pitex-code-"), "{main}");
+    }
+    #[test]
+    fn verbatim_and_inline_literal_minted_examples_are_not_replaced() {
+        let without_pkg = concat!(
+            "\\documentclass{article}\n",
+            "\\begin{document}\n",
+            "\\begin{verbatim}\n",
+            "\\mintinline{python}|x|\n",
+            "\\end{verbatim}\n",
+            "\\verb|\\mintinline{python}{y}|\n",
+            "\\end{document}\n",
+        );
+        let prepared = prepare("main.tex", |path| match path {
+            "main.tex" => Some(without_pkg.to_string()),
+            _ => None,
+        });
+        assert!(!prepared.files.contains_key("main.tex"), "{:?}", prepared.files);
+
+        let with_pkg = concat!(
+            "\\documentclass{article}\n",
+            "\\usepackage{minted}\n",
+            "\\begin{document}\n",
+            "\\begin{verbatim}\n",
+            "\\mintinline{python}|x|\n",
+            "\\end{verbatim}\n",
+            "\\verb|\\mintinline{python}{y}|\n",
+            "\\mintinline{python}|z|\n",
+            "\\end{document}\n",
+        );
+        let prepared = prepare("main.tex", |path| match path {
+            "main.tex" => Some(with_pkg.to_string()),
+            _ => None,
+        });
+        let main = &prepared.files["main.tex"];
+        assert!(main.contains("\\begin{verbatim}\n\\mintinline{python}|x|\n\\end{verbatim}"), "{main}");
+        assert!(main.contains("\\verb|\\mintinline{python}{y}|"), "{main}");
+        assert!(main.contains("{\\ttfamily z}"), "{main}");
+    }
+    #[test]
+    fn frozencache_in_prose_does_not_disable_minted_highlighting() {
+        let prose = concat!(
+            "\\documentclass{article}\n",
+            "\\usepackage{minted}\n",
+            "\\begin{document}\n",
+            "The word frozencache appears in prose.\n",
+            "\\mintinline{python}|x|\n",
+            "\\end{document}\n",
+        );
+        let prepared = prepare("main.tex", |path| match path {
+            "main.tex" => Some(prose.to_string()),
+            _ => None,
+        });
+        assert!(prepared.files.contains_key("main.tex"));
+        assert!(prepared.files["main.tex"].contains("{\\ttfamily x}"));
+
+        let frozen = concat!(
+            "\\documentclass{article}\n",
+            "\\usepackage[frozencache]{minted}\n",
+            "\\begin{document}\n",
+            "\\mintinline{python}|x|\n",
+            "\\end{document}\n",
+        );
+        let prepared = prepare("main.tex", |path| match path {
+            "main.tex" => Some(frozen.to_string()),
+            _ => None,
+        });
+        assert!(!prepared.files.contains_key("main.tex"));
+
+        let passed = concat!(
+            "\\documentclass{article}\n",
+            "\\PassOptionsToPackage{frozencache}{minted}\n",
+            "\\usepackage{minted}\n",
+            "\\begin{document}\n",
+            "\\mintinline{python}|x|\n",
+            "\\end{document}\n",
+        );
+        let prepared = prepare("main.tex", |path| match path {
+            "main.tex" => Some(passed.to_string()),
+            _ => None,
+        });
+        assert!(!prepared.files.contains_key("main.tex"));
+
+        let explicit_false = concat!(
+            "\\documentclass{article}\n",
+            "\\usepackage[frozencache=false]{minted}\n",
+            "\\begin{document}\n",
+            "\\mintinline{python}|x|\n",
+            "\\end{document}\n",
+        );
+        let prepared = prepare("main.tex", |path| match path {
+            "main.tex" => Some(explicit_false.to_string()),
+            _ => None,
+        });
+        assert!(prepared.files.contains_key("main.tex"));
     }
 }

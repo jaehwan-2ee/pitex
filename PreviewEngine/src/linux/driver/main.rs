@@ -1990,73 +1990,25 @@ unsafe extern "C" fn vfs_key(
     mut abs: *const ::core::ffi::c_char,
     mut out: *mut ::core::ffi::c_char,
 ) -> bool {
-    let mut rl: size_t = strlen(&raw mut cfg.root as *mut ::core::ffi::c_char);
-    if strncmp(abs, &raw mut cfg.root as *mut ::core::ffi::c_char, rl)
-        != 0 as ::core::ffi::c_int
-        || *abs.offset(rl as isize) as ::core::ffi::c_int != '/' as i32
-            && *abs.offset(rl as isize) as ::core::ffi::c_int != 0 as ::core::ffi::c_int
-    {
-        snprintf(
-            out as *mut ::core::ffi::c_char,
-            PATH_MAX as size_t,
-            b"%s\0" as *const u8 as *const ::core::ffi::c_char,
-            abs,
-        );
-        return true_0 != 0;
-    }
-    let mut ml: size_t = strlen(&raw mut cfg.main_dir as *mut ::core::ffi::c_char);
-    if strncmp(abs, &raw mut cfg.main_dir as *mut ::core::ffi::c_char, ml)
-        == 0 as ::core::ffi::c_int
-        && *abs.offset(ml as isize) as ::core::ffi::c_int == '/' as i32
-    {
-        snprintf(
-            out as *mut ::core::ffi::c_char,
-            PATH_MAX as size_t,
-            b"%s\0" as *const u8 as *const ::core::ffi::c_char,
-            abs.offset(ml as isize).offset(1 as ::core::ffi::c_int as isize),
-        );
-        return true_0 != 0;
-    }
-    let mut a: *const ::core::ffi::c_char = abs;
-    let mut m: *const ::core::ffi::c_char = &raw mut cfg.main_dir
-        as *mut ::core::ffi::c_char;
-    let mut common: size_t = 0 as size_t;
-    let mut i: size_t = 0 as size_t;
-    while *a.offset(i as isize) as ::core::ffi::c_int != 0
-        && *m.offset(i as isize) as ::core::ffi::c_int != 0
-        && *a.offset(i as isize) as ::core::ffi::c_int
-            == *m.offset(i as isize) as ::core::ffi::c_int
-    {
-        if *a.offset(i as isize) as ::core::ffi::c_int == '/' as i32 {
-            common = i;
-        }
-        i = i.wrapping_add(1);
-    }
-    if *m.offset(strlen(m) as isize) as ::core::ffi::c_int == 0 as ::core::ffi::c_int
-        && strncmp(a, m, strlen(m)) == 0 as ::core::ffi::c_int
-    {
-        common = strlen(m);
-    }
-    *out.offset(0 as ::core::ffi::c_int as isize) = 0 as ::core::ffi::c_char;
-    let mut q: *const ::core::ffi::c_char = m.offset(common as isize);
-    while *q != 0 {
-        if *q as ::core::ffi::c_int == '/' as i32 {
-            strncat(
-                out as *mut ::core::ffi::c_char,
-                b"../\0" as *const u8 as *const ::core::ffi::c_char,
-                (PATH_MAX as size_t)
-                    .wrapping_sub(strlen(out as *const ::core::ffi::c_char))
-                    .wrapping_sub(1 as size_t),
-            );
-        }
-        q = q.offset(1);
-    }
-    strncat(
+    let root = std::ffi::CStr::from_ptr(&raw const cfg.root as *const ::core::ffi::c_char)
+        .to_string_lossy();
+    let main_dir =
+        std::ffi::CStr::from_ptr(&raw const cfg.main_dir as *const ::core::ffi::c_char)
+            .to_string_lossy();
+    let abs_str = std::ffi::CStr::from_ptr(abs).to_string_lossy();
+    let key = crate::embedded_aux::vfs_key_for_path(
+        root.as_ref(),
+        main_dir.as_ref(),
+        abs_str.as_ref(),
+    );
+    let Ok(key_c) = std::ffi::CString::new(key) else {
+        return false_0 != 0;
+    };
+    snprintf(
         out as *mut ::core::ffi::c_char,
-        a.offset(common as isize).offset(1 as ::core::ffi::c_int as isize),
-        (PATH_MAX as size_t)
-            .wrapping_sub(strlen(out as *const ::core::ffi::c_char))
-            .wrapping_sub(1 as size_t),
+        PATH_MAX as size_t,
+        b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+        key_c.as_ptr(),
     );
     return true_0 != 0;
 }
@@ -2119,13 +2071,25 @@ static mut AUX_SOURCE_WARNINGS: Vec<String> = Vec::new();
 unsafe fn aux_load_original(path: &str) -> Option<String> {
     if let Some(text) = AUX_ORIGINAL_BUFFERS.get(path) { return Some(text.clone()); }
     let main_dir = std::ffi::CStr::from_ptr(cfg.main_dir.as_ptr()).to_string_lossy();
-    if let Ok(text) = std::fs::read_to_string(std::path::Path::new(main_dir.as_ref()).join(path)) { return Some(text); }
+    if let Some(text) = crate::embedded_aux::read_regular_file_bounded(
+        &std::path::Path::new(main_dir.as_ref()).join(path),
+        libc::O_NONBLOCK,
+        crate::embedded_aux::MAX_AUX_READ_BYTES,
+    ) {
+        return Some(text);
+    }
     // Read package metadata through the same in-process TeX Live provider used
     // by the engine, so BBL version tags match the installed biblatex version.
     if path == "biblatex.sty" || path.ends_with(".bbx") || path.ends_with(".bst") {
         if let Ok(name) = std::ffi::CString::new(path) {
             let found = texlive_file_path(name.as_ptr(), std::ptr::null_mut());
-            if !found.is_null() { return std::fs::read_to_string(std::ffi::CStr::from_ptr(found).to_string_lossy().as_ref()).ok(); }
+            if !found.is_null() {
+                return crate::embedded_aux::read_regular_file_bounded(
+                    std::path::Path::new(std::ffi::CStr::from_ptr(found).to_string_lossy().as_ref()),
+                    libc::O_NONBLOCK,
+                    crate::embedded_aux::MAX_AUX_READ_BYTES,
+                );
+            }
         }
     }
     None
@@ -7045,11 +7009,8 @@ unsafe fn main_0(
                 as *const ::core::ffi::c_char,
         );
     }
-    if *main_rel.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_int
-        == '/' as i32
-        || !strstr(main_rel, b"..\0" as *const u8 as *const ::core::ffi::c_char)
-            .is_null()
-    {
+    let main_rel_str = std::ffi::CStr::from_ptr(main_rel).to_string_lossy();
+    if !crate::embedded_aux::is_valid_relative_main(main_rel_str.as_ref()) {
         usage_error(
             b"--main must be relative to --root\0" as *const u8
                 as *const ::core::ffi::c_char,
@@ -7072,6 +7033,17 @@ unsafe fn main_0(
     {
         usage_error(
             b"main document does not exist\0" as *const u8 as *const ::core::ffi::c_char,
+        );
+    }
+    let root_real_str = std::ffi::CStr::from_ptr(&raw const cfg.root as *const ::core::ffi::c_char)
+        .to_string_lossy();
+    let main_real_str =
+        std::ffi::CStr::from_ptr(&raw const main_real as *const ::core::ffi::c_char)
+            .to_string_lossy();
+    if !crate::embedded_aux::is_contained_in_root(root_real_str.as_ref(), main_real_str.as_ref()) {
+        usage_error(
+            b"--main must be relative to --root\0" as *const u8
+                as *const ::core::ffi::c_char,
         );
     }
     snprintf(
