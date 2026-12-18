@@ -165,16 +165,37 @@ pub fn markdown_preview_dark(theme: &str, app_is_dark: bool) -> bool {
     }
 }
 
-/// (document url, revision, font-size bits, dark) of the last render —
-/// unchanged keys skip the engine round-trip entirely.
+fn hash_text(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// (document url, revision, text hash, text length, font-size bits, dark) of
+/// the last render — unchanged keys skip the engine round-trip entirely.
 #[derive(Default)]
-struct RenderDedup(Option<(PathBuf, u64, u64, bool)>);
+struct RenderDedup(Option<(PathBuf, u64, u64, usize, u64, bool)>);
 
 impl RenderDedup {
     /// First call or a changed input → `true` (push); a repeated key →
     /// `false` (the page already shows exactly this).
-    fn needs_render(&mut self, url: &Path, revision: u64, font_size: f64, dark: bool) -> bool {
-        let key = (url.to_path_buf(), revision, font_size.to_bits(), dark);
+    fn needs_render(
+        &mut self,
+        url: &Path,
+        revision: u64,
+        text: &str,
+        font_size: f64,
+        dark: bool,
+    ) -> bool {
+        let key = (
+            url.to_path_buf(),
+            revision,
+            hash_text(text),
+            text.len(),
+            font_size.to_bits(),
+            dark,
+        );
         if self.0.as_ref() == Some(&key) {
             return false;
         }
@@ -184,6 +205,57 @@ impl RenderDedup {
 
     fn url(&self) -> Option<PathBuf> {
         self.0.as_ref().map(|key| key.0.clone())
+    }
+}
+
+/// Tracks async engine creation (WebView2) so any synchronous or asynchronous
+/// failure resets the in-flight guard and allows a retry on the next map,
+/// while a live controller short-circuits further attempts.
+#[derive(Default)]
+#[cfg_attr(not(any(all(windows, feature = "markdown-preview"), test)), allow(dead_code))]
+pub(crate) struct AsyncInitGate {
+    creating: std::cell::Cell<bool>,
+    ready: std::cell::Cell<bool>,
+}
+
+#[cfg_attr(not(any(all(windows, feature = "markdown-preview"), test)), allow(dead_code))]
+impl AsyncInitGate {
+    pub(crate) fn begin(&self) -> bool {
+        if self.ready.get() || self.creating.replace(true) {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn fail(&self) {
+        self.creating.set(false);
+    }
+
+    pub(crate) fn succeed(&self) {
+        self.creating.set(false);
+        self.ready.set(true);
+    }
+}
+
+/// Handles the synchronous result of starting an async PDF print: on immediate
+/// failure, removes the staging directory and formats the error message so
+/// callers never leak staging folders or fail silently.
+#[cfg_attr(not(any(all(windows, feature = "markdown-preview"), test)), allow(dead_code))]
+pub(crate) fn handle_sync_pdf_start_error(
+    start_result: Result<(), String>,
+    staging_dir: &Path,
+    failed_message: &str,
+) -> Option<String> {
+    match start_result {
+        Ok(()) => None,
+        Err(detail) => {
+            let _ = std::fs::remove_dir_all(staging_dir);
+            if detail.is_empty() {
+                Some(failed_message.to_string())
+            } else {
+                Some(format!("{failed_message}: {detail}"))
+            }
+        }
     }
 }
 
@@ -317,6 +389,10 @@ pub struct MarkdownPreview {
     /// The toolbar's document name, like the PDF toolbar's.
     #[cfg(feature = "markdown-preview")]
     name: gtk4::Label,
+    /// Download PDF button — stays disabled until the preview engine finishes
+    /// its initial page load so exports cannot be triggered before ready.
+    #[cfg(feature = "markdown-preview")]
+    download: gtk4::Button,
     /// In-surface overlays currently covering the web view (toasts) — the
     /// WebView2 child HWND hides while the count is non-zero.
     #[cfg(feature = "markdown-preview")]
@@ -338,12 +414,14 @@ impl MarkdownPreview {
         #[cfg(feature = "markdown-preview")]
         let name = gtk4::Label::new(None);
         #[cfg(feature = "markdown-preview")]
+        let download = gtk4::Button::from_icon_name("document-save-symbolic");
+        #[cfg(feature = "markdown-preview")]
         let widget: gtk4::Widget = {
             // The engine attaches below the toolbar on first render. Windows
             // without the WebView2 runtime gets the status page instead.
             if engine::runtime_available() {
                 let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-                column.append(&download_toolbar(&name, language));
+                column.append(&download_toolbar(&name, &download, language));
                 column.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
                 column.upcast()
             } else {
@@ -370,6 +448,8 @@ impl MarkdownPreview {
             web: Rc::new(RefCell::new(None)),
             #[cfg(feature = "markdown-preview")]
             name,
+            #[cfg(feature = "markdown-preview")]
+            download,
             #[cfg(feature = "markdown-preview")]
             overlays: Rc::new(Cell::new(0)),
             #[cfg(feature = "markdown-preview")]
@@ -413,7 +493,7 @@ impl MarkdownPreview {
         if !self
             .rendered
             .borrow_mut()
-            .needs_render(url, revision, font_size, dark)
+            .needs_render(url, revision, text, font_size, dark)
         {
             return;
         }
@@ -456,8 +536,20 @@ impl MarkdownPreview {
     /// dark palette is screen-only CSS, so the file always comes out light.
     pub fn export_pdf(&self, path: &Path) {
         #[cfg(feature = "markdown-preview")]
-        if let Some(web) = self.web.borrow().as_ref() {
-            web.print_to_pdf(path, &tr(self.language, "preview.markdown.pdf_failed"));
+        {
+            let failed = tr(self.language, "preview.markdown.pdf_failed");
+            let ready = self
+                .web
+                .borrow()
+                .as_ref()
+                .is_some_and(|web| web.loaded.get() && web.engine.borrow().is_some());
+            if !ready {
+                crate::app_ui::with_app_state_mut(move |st| st.toast(&failed));
+                return;
+            }
+            if let Some(web) = self.web.borrow().as_ref() {
+                web.print_to_pdf(path, &failed);
+            }
         }
         #[cfg(not(feature = "markdown-preview"))]
         let _ = path;
@@ -548,8 +640,10 @@ impl MarkdownPreview {
             queued: RefCell::new(None),
         });
         let weak = Rc::downgrade(&web);
+        let download = self.download.clone();
         let hooks = EngineHooks {
             loaded: Rc::new(move || {
+                download.set_sensitive(true);
                 if let Some(web) = weak.upgrade() {
                     web.finish_load();
                 }
@@ -575,7 +669,7 @@ impl MarkdownPreview {
 
 /// Document name + Download, mirroring the PDF preview's toolbar.
 #[cfg(feature = "markdown-preview")]
-fn download_toolbar(name: &gtk4::Label, lang: &'static str) -> gtk4::Box {
+fn download_toolbar(name: &gtk4::Label, download: &gtk4::Button, lang: &'static str) -> gtk4::Box {
     let toolbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     toolbar.set_margin_start(10);
     toolbar.set_margin_end(10);
@@ -586,9 +680,9 @@ fn download_toolbar(name: &gtk4::Label, lang: &'static str) -> gtk4::Box {
     name.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
     name.add_css_class("caption");
     toolbar.append(name);
-    let download = gtk4::Button::from_icon_name("document-save-symbolic");
-    crate::compat::initial_tooltip(&download, &tr(lang, "preview.download"));
-    a11y(&download, "pitex.preview.markdown.download", "preview.download");
+    download.set_sensitive(false);
+    crate::compat::initial_tooltip(download, &tr(lang, "preview.download"));
+    a11y(download, "pitex.preview.markdown.download", "preview.download");
     download.connect_clicked(|button| {
         let pdf_name = crate::app_ui::STATE.with(|s| {
             let slot = s.borrow();
@@ -607,7 +701,7 @@ fn download_toolbar(name: &gtk4::Label, lang: &'static str) -> gtk4::Box {
             crate::app_ui::with_app_state_mut(move |st| st.markdown.export_pdf(&path));
         });
     });
-    toolbar.append(&download);
+    toolbar.append(download);
     toolbar
 }
 
@@ -728,12 +822,13 @@ mod tests {
     fn render_dedup_skips_only_unchanged() {
         let mut dedup = RenderDedup::default();
         let url = Path::new("/tmp/doc.md");
-        assert!(dedup.needs_render(url, 1, 14.0, false));
-        assert!(!dedup.needs_render(url, 1, 14.0, false));
-        assert!(dedup.needs_render(url, 2, 14.0, false));
-        assert!(dedup.needs_render(url, 2, 16.0, false));
-        assert!(dedup.needs_render(url, 2, 16.0, true));
-        assert!(dedup.needs_render(Path::new("/tmp/other.md"), 2, 16.0, true));
+        assert!(dedup.needs_render(url, 1, "a", 14.0, false));
+        assert!(!dedup.needs_render(url, 1, "a", 14.0, false));
+        assert!(dedup.needs_render(url, 1, "b", 14.0, false));
+        assert!(dedup.needs_render(url, 2, "b", 14.0, false));
+        assert!(dedup.needs_render(url, 2, "b", 16.0, false));
+        assert!(dedup.needs_render(url, 2, "b", 16.0, true));
+        assert!(dedup.needs_render(Path::new("/tmp/other.md"), 2, "b", 16.0, true));
         assert_eq!(dedup.url().as_deref(), Some(Path::new("/tmp/other.md")));
     }
 
@@ -785,5 +880,52 @@ mod tests {
         assert!(!markdown_preview_dark("light", true));
         assert!(markdown_preview_dark("dark", false));
         assert!(!markdown_preview_dark("bogus", false));
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn render_dedup_detects_text_change_at_same_url_and_revision() {
+        let mut dedup = RenderDedup::default();
+        let url = Path::new("/tmp/notes.md");
+        assert!(dedup.needs_render(url, 1, "# Old", 14.0, false));
+        assert!(!dedup.needs_render(url, 1, "# Old", 14.0, false));
+        // Same url, same revision, different text (e.g. reopened or externally updated) must re-render.
+        assert!(dedup.needs_render(url, 1, "# New", 14.0, false));
+        assert!(!dedup.needs_render(url, 1, "# New", 14.0, false));
+    }
+
+    #[test]
+    fn async_init_gate_allows_retry_after_failure_until_ready() {
+        let gate = AsyncInitGate::default();
+        assert!(gate.begin(), "first attempt starts");
+        assert!(!gate.begin(), "re-entry while creating is suppressed");
+        // Async failure resets the guard so a subsequent remap can retry.
+        gate.fail();
+        assert!(gate.begin(), "retry after failure starts");
+        gate.succeed();
+        assert!(!gate.begin(), "once live, further attempts short-circuit");
+    }
+
+    #[test]
+    fn sync_pdf_start_error_cleans_staging_dir_and_reports_message() {
+        let dir = std::env::temp_dir().join(format!("pitex-md-pdf-sync-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("placeholder"), b"x").unwrap();
+
+        assert!(handle_sync_pdf_start_error(Ok(()), &dir, "PDF export failed").is_none());
+        assert!(dir.exists(), "successful start keeps staging dir for callback");
+
+        let msg = handle_sync_pdf_start_error(
+            Err("E_FAIL".to_string()),
+            &dir,
+            "PDF export failed",
+        )
+        .expect("sync failure must report an error");
+        assert!(msg.contains("PDF export failed") && msg.contains("E_FAIL"), "{msg}");
+        assert!(!dir.exists(), "sync failure must clean up staging dir");
     }
 }

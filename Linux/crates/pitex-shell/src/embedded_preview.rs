@@ -632,6 +632,7 @@ impl EmbeddedPreview {
     /// keeps its pending floor.
     pub fn stop(&mut self) {
         self.session = None;
+        self.session_program = None;
         self.reset_session_state();
         self.pending_since = None;
         self.status = PreviewStatus::Off;
@@ -764,6 +765,7 @@ impl EmbeddedPreview {
                 #[cfg(all(windows, feature = "embedded-preview"))]
                 job,
             });
+            self.session_program = ctx.program;
             // Generations stay monotonic across respawns (final floor).
             self.reset_session_state();
             Ok(())
@@ -1459,5 +1461,70 @@ mod tests {
         ep.request_flush(500);
         assert!(!ep.pending_force, "the restart is not forced");
         assert_eq!(ep.flush(ctx("main.tex", MAIN)), FlushOutcome::Sent, "equal key, but the stop cleared it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preset_build_engine_reuses_helper_across_consecutive_flushes() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env_lock = crate::TEST_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("pitex-r6-10-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = dir.join("stub-helper.sh");
+        let starts = dir.join("starts.log");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\necho started >> '{}'\nwhile IFS= read -r _line; do :; done\n",
+                starts.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev = std::env::var_os("PITEX_PREVIEW_HELPER");
+        std::env::set_var("PITEX_PREVIEW_HELPER", &helper);
+        struct Guard(Option<std::ffi::OsString>, PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("PITEX_PREVIEW_HELPER", v),
+                    None => std::env::remove_var("PITEX_PREVIEW_HELPER"),
+                }
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let _guard = Guard(prev, dir);
+
+        let mut ep = EmbeddedPreview::default();
+        assert_eq!(
+            ep.flush(UpdateContext { program: Some("pdflatex"), ..ctx("main.tex", MAIN) }),
+            FlushOutcome::Sent
+        );
+        let first_session = ep.session_id().expect("helper spawned");
+
+        // Equal key with the same preset program skips without restarting.
+        assert_eq!(
+            ep.flush(UpdateContext { program: Some("pdflatex"), ..ctx("main.tex", MAIN) }),
+            FlushOutcome::Skipped
+        );
+        assert_eq!(ep.session_id(), Some(first_session));
+
+        // Subsequent edits with the same preset program reuse the running helper.
+        ep.note_edit(10);
+        assert_eq!(
+            ep.flush(UpdateContext { program: Some("pdflatex"), ..ctx("main.tex", &[("/p/main.tex", 2)]) }),
+            FlushOutcome::Sent
+        );
+        assert_eq!(ep.session_id(), Some(first_session));
+
+        // Switching to a different preset engine retires and respawns the helper.
+        assert_eq!(
+            ep.flush(UpdateContext { program: Some("xelatex"), ..ctx("main.tex", &[("/p/main.tex", 2)]) }),
+            FlushOutcome::Sent
+        );
+        let second_session = ep.session_id().expect("helper respawned");
+        assert_ne!(second_session, first_session);
+        ep.terminate_now();
     }
 }

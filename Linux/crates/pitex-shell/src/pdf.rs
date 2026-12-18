@@ -261,12 +261,22 @@ impl PdfDocument {
         }
         let (mut w_pt, mut h_pt) = (0.0, 0.0);
         unsafe { poppler_page_get_size(page, &mut w_pt, &mut h_pt) };
-        let width = (w_pt * scale).ceil().max(1.0) as i32;
-        let height = (h_pt * scale).ceil().max(1.0) as i32;
-        if width > 8192 || height > 8192 {
+        if !scale.is_finite() || scale <= 0.0 || !w_pt.is_finite() || !h_pt.is_finite() || w_pt <= 0.0 || h_pt <= 0.0 {
             unsafe { g_object_unref(page as *mut c_void) };
             return None;
         }
+        // Clamp raster scale so large poster pages (e.g. A0 at high zoom)
+        // still render at the maximum supported texture dimension instead of
+        // turning blank.
+        const MAX_RENDER_DIM: f64 = 8192.0;
+        let max_pt = w_pt.max(h_pt);
+        let render_scale = if max_pt * scale > MAX_RENDER_DIM {
+            MAX_RENDER_DIM / max_pt
+        } else {
+            scale
+        };
+        let width = ((w_pt * render_scale).ceil().max(1.0) as i32).min(MAX_RENDER_DIM as i32);
+        let height = ((h_pt * render_scale).ceil().max(1.0) as i32).min(MAX_RENDER_DIM as i32);
         let stride = unsafe { cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, width) };
         let total = stride.checked_mul(height).and_then(|n| usize::try_from(n).ok());
         let Some(total) = total.filter(|&n| stride > 0 && n > 0) else {
@@ -295,7 +305,7 @@ impl PdfDocument {
         unsafe {
             cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
             cairo_paint(cr);
-            cairo_scale(cr, scale, scale);
+            cairo_scale(cr, render_scale, render_scale);
             poppler_page_render(page, cr);
             cairo_destroy(cr);
             cairo_surface_flush(surface);
@@ -1037,5 +1047,26 @@ mod tests {
             copy
         };
         assert_eq!(pixels, expected);
+    }
+
+    #[test]
+    fn poster_page_clamps_raster_scale_at_high_zoom() {
+        let stream = b"0 0 1 rg 100 100 500 500 re f";
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 2384 3370] /Contents 4 0 R >>",
+            &format!("<< /Length {} >>\nstream\n{}\nendstream", stream.len(), std::str::from_utf8(stream).unwrap()).into_bytes(),
+        ]);
+
+        let doc = PdfDocument::from_data(&pdf).expect("synthetic A0 pdf");
+        let (pixels, width, height, stride) = doc
+            .render_page(0, 2.5)
+            .expect("A0 poster must still render when zoomed past 8192 px");
+        assert_eq!(height, 8192);
+        assert!(width > 0 && width <= 8192);
+        assert_eq!(pixels.len(), (stride * height) as usize);
+        // Must contain rendered non-white pixels (the blue square).
+        assert!(pixels.chunks_exact(4).any(|px| px[0] != 255 || px[1] != 255 || px[2] != 255));
     }
 }

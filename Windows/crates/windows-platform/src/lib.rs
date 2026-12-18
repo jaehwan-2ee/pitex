@@ -212,7 +212,7 @@ impl app_ports::ProcessExecuting for WindowsProcessExecutor {
         command.creation_flags(CREATE_NO_WINDOW);
         command.args(&request.arguments);
         if request.environment.is_empty() {
-            command.envs(std::env::vars());
+            command.envs(std::env::vars_os());
         } else {
             command.env_clear();
             command.envs(request.environment.iter());
