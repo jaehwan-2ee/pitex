@@ -366,4 +366,34 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertEqual(tokenlessBib.minimapRanges, fullBib.minimapRanges)
         XCTAssertEqual(tokenlessBib.diagnostics, fullBib.diagnostics)
     }
+
+    func testBibTeXQuoteInsideBracedFieldDoesNotHideFollowingEntries() throws {
+        let bib = """
+        @article{mueller2001,
+          author = {M"uller, Hans},
+          title = {First}
+        }
+        @book{knuth1984,
+          author = {Knuth, Donald},
+          title = {TeXbook}
+        }
+        @article{schroeder2010,
+          author = {Schr"oder, Eva},
+          title = {Third}
+        }
+        @book{lamport1994,
+          author = {Lamport, Leslie},
+          title = {LaTeX}
+        }
+        """
+        let entries = LanguageIndex.bibliographyEntries(in: bib)
+        XCTAssertEqual(entries.map(\.key), ["mueller2001", "knuth1984", "schroeder2010", "lamport1994"])
+    }
+
+    func testBracelessInputIsIndexedWithoutMalformedGroupDiagnostic() throws {
+        let source = "\\input chapters/intro\n\\input{chapters/method}\n"
+        let snapshot = try LanguageFileSnapshot(sourceID: "main.tex", revision: 0, source: source, includeTokens: false)
+        XCTAssertEqual(snapshot.includes.map(\.target), ["chapters/intro", "chapters/method"])
+        XCTAssertTrue(snapshot.diagnostics.isEmpty)
+    }
 }

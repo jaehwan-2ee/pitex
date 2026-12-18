@@ -270,14 +270,32 @@ public enum InsertSnippet {
         return (lines + captionAndLabel(caption, label) + ["\\end{table}", ""]).joined(separator: "\n")
     }
 
+    private static let unsafeTeXArgumentScalars: Set<Unicode.Scalar> = [
+        "%", "#", "{", "}", "\\", "\n", "\r"
+    ]
+
+    /// True when `value` contains characters that break or comment out a raw TeX argument.
+    public static func containsUnsafeTeXArgumentCharacters(_ value: String) -> Bool {
+        value.unicodeScalars.contains { unsafeTeXArgumentScalars.contains($0) }
+    }
+
+    private static func stripUnsafeTeXArgumentCharacters(_ value: String) -> String {
+        String(value.unicodeScalars.filter { !unsafeTeXArgumentScalars.contains($0) })
+    }
+
     /// `path` is relative to the active document's directory.
     public static func figure(path: String, width: Double, caption: String, label: String, placement: String) -> String {
         var fraction = String(format: "%.2f", width)
         while fraction.hasSuffix("0") { fraction.removeLast() }
         if fraction.hasSuffix(".") { fraction.removeLast() }
-        let lines = [placement.isEmpty ? "\\begin{figure}" : "\\begin{figure}[\(placement)]", "\t\\centering",
-                     "\t\\includegraphics[width=\(fraction)\\linewidth]{\(path)}"]
-        return (lines + captionAndLabel(caption, label) + ["\\end{figure}", ""]).joined(separator: "\n")
+        let safePath = stripUnsafeTeXArgumentCharacters(path)
+        let safeLabel = stripUnsafeTeXArgumentCharacters(label)
+        let safePlacement = stripUnsafeTeXArgumentCharacters(placement)
+            .replacingOccurrences(of: "[", with: "")
+            .replacingOccurrences(of: "]", with: "")
+        let lines = [safePlacement.isEmpty ? "\\begin{figure}" : "\\begin{figure}[\(safePlacement)]", "\t\\centering",
+                     "\t\\includegraphics[width=\(fraction)\\linewidth]{\(safePath)}"]
+        return (lines + captionAndLabel(caption, safeLabel) + ["\\end{figure}", ""]).joined(separator: "\n")
     }
 
     /// Whether a `\usepackage` outside a comment loads booktabs.

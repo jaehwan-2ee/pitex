@@ -109,4 +109,32 @@ final class WorkspaceTransferRegressionTests: XCTestCase {
         let partial = full.restricted(to: [("a.tex", "sub/a.tex", false)])
         XCTAssertEqual(partial.updates.map(\.updatedText), ["\\input{sub/a}\n\\includegraphics{fig}\n"])
     }
+
+    /// R6M-15: Keep Both must not take the name of another dragged item, and
+    /// Replace must never overwrite a destination reserved by an earlier item.
+    func testKeepBothAvoidsSiblingDraggedNamesAndReplaceRefusesReservedNames() {
+        let sources = [
+            WorkspaceTransferSource(sourcePath: "a/x.tex", name: "x.tex", isDirectory: false),
+            WorkspaceTransferSource(sourcePath: "b/x 2.tex", name: "x 2.tex", isDirectory: false),
+        ]
+        var prompts: [String] = []
+        let plan = WorkspaceTransferPlanner.plan(
+            sources: sources, destinationDirectory: "dest", existingDestinationNames: ["x.tex"]
+        ) { name in
+            prompts.append(name)
+            return prompts.count == 1 ? .keepBoth : .replace
+        }
+        XCTAssertEqual(prompts, ["x.tex"])
+        XCTAssertEqual(plan.items.map(\.destinationPath), ["dest/x 3.tex", "dest/x 2.tex"])
+        XCTAssertEqual(plan.items.map(\.replacesExisting), [false, false])
+
+        let duplicate = [
+            WorkspaceTransferSource(sourcePath: "a/x.tex", name: "x.tex", isDirectory: false),
+            WorkspaceTransferSource(sourcePath: "b/x.tex", name: "x.tex", isDirectory: false),
+        ]
+        let dupPlan = WorkspaceTransferPlanner.plan(
+            sources: duplicate, destinationDirectory: "dest", existingDestinationNames: []
+        ) { _ in .replace }
+        XCTAssertEqual(dupPlan.items.map(\.sourcePath), ["a/x.tex"])
+    }
 }

@@ -34,21 +34,97 @@ struct SyncTeXBinding: Sendable, Equatable {
     /// folder. The synctex CLI runs with this as its working directory.
     let sourceRoot: URL
     let sourcePaths: [String: URL]
+    /// File stamps of every mapped source input at binding time so on-disk
+    /// source edits invalidate stale SyncTeX navigation.
+    let sourceStamps: [URL: [Int64]]
+
+    init(
+        revision: SyncTeXRevision,
+        outputHash: String,
+        pdfURL: URL,
+        projectRoot: URL,
+        sourceRoot: URL,
+        sourcePaths: [String: URL],
+        sourceStamps: [URL: [Int64]] = [:]
+    ) {
+        self.revision = revision
+        self.outputHash = outputHash
+        self.pdfURL = pdfURL
+        self.projectRoot = projectRoot
+        self.sourceRoot = sourceRoot
+        self.sourcePaths = sourcePaths
+        self.sourceStamps = sourceStamps
+    }
+}
+
+/// Persisted identities of PDF + SyncTeX companion pairs verified by a real
+/// Pitex build. Allows valid slow conversions (e.g. XeLaTeX writing the PDF
+/// more than two seconds after `.synctex.gz`) to pass usability checks across
+/// app restarts without accepting mismatched collaborator files.
+private enum SyncTeXVerifiedPairs {
+    private static let key = "pitex.synctex.verifiedPairs"
+    private static let lock = NSLock()
+    private static let maxEntries = 128
+
+    static func record(pdfURL: URL, outputHash: String, fingerprint: UInt64) {
+        let path = pdfURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let pair = [outputHash, String(fingerprint, radix: 16)]
+        lock.withLock {
+            var stored = (UserDefaults.standard.dictionary(forKey: key) as? [String: [String]]) ?? [:]
+            if stored.count >= maxEntries, stored[path] == nil {
+                stored.removeAll(keepingCapacity: true)
+            }
+            stored[path] = pair
+            UserDefaults.standard.set(stored, forKey: key)
+        }
+    }
+
+    static func matches(pdfURL: URL, companionURL: URL) -> Bool {
+        let path = pdfURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let expected: [String]? = lock.withLock {
+            let stored = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]]
+            return stored?[path]
+        }
+        guard let expected, expected.count == 2,
+              let pdfDigest = fileSHA256Hex(pdfURL), pdfDigest == expected[0],
+              let syncDigest = fileSHA256Hex(companionURL),
+              let fp = UInt64(syncDigest.prefix(16), radix: 16),
+              String(fp, radix: 16) == expected[1] else {
+            return false
+        }
+        return true
+    }
+
+    private static func fileSHA256Hex(_ url: URL) -> String? {
+        var hasher = SHA256()
+        guard let read = try? FileChunks.read(url, { hasher.update(data: $0) }), read > 0 else { return nil }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// The single companion file upstream `synctex` (both the bundled C parser and
+/// the CLI) actually opens: plain `.synctex` when present, else `.synctex.gz`.
+/// Using one selector for validation, fingerprinting and parsing ensures a
+/// stale plain file can never win after its compressed sibling passed.
+func synctexCompanionURL(for pdfURL: URL) -> URL {
+    let plain = pdfURL.deletingPathExtension().appendingPathExtension("synctex")
+    return FileManager.default.fileExists(atPath: plain.path) ? plain : plain.appendingPathExtension("gz")
 }
 
 func synctexCompanionUsable(pdfURL: URL) -> Bool {
-    let plain = pdfURL.deletingPathExtension().appendingPathExtension("synctex")
-    let gz = plain.appendingPathExtension("gz")
+    let companion = synctexCompanionURL(for: pdfURL)
     let pdfDate = (try? pdfURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-    return [gz, plain].contains { synctexCompanionFileUsable($0, pdfDate: pdfDate) }
+    return synctexCompanionFileUsable(companion, pdfURL: pdfURL, pdfDate: pdfDate)
 }
 
-private func synctexCompanionFileUsable(_ url: URL, pdfDate: Date?) -> Bool {
+private func synctexCompanionFileUsable(_ url: URL, pdfURL: URL, pdfDate: Date?) -> Bool {
     let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey])
     guard values?.isRegularFile == true, let size = values?.fileSize, size > 0 else { return false }
     if let pdfDate, let syncDate = values?.contentModificationDate,
        syncDate.addingTimeInterval(2) < pdfDate {
-        return false
+        guard SyncTeXVerifiedPairs.matches(pdfURL: pdfURL, companionURL: url) else {
+            return false
+        }
     }
     return synctexCompanionHasInput(url)
 }
@@ -121,6 +197,11 @@ actor SyncTeXRunner {
         // every query path is formed against the resolved root.
         let root = projectRoot.resolvingSymlinksInPath().standardizedFileURL
         let pdf = pdfURL.resolvingSymlinksInPath().standardizedFileURL
+        // Restoring/re-entering an existing PDF must never promote a stale
+        // companion that failed usability validation.
+        if buildID == "existing-pdf", !synctexCompanionUsable(pdfURL: pdf) {
+            throw SyncTeXSupportError.staleResult
+        }
         digestCache.removeAll(keepingCapacity: true)
         let outputHash = try fileDigest(pdf)
         if let displayedPDF, Self.hexDigest(displayedPDF) != outputHash { throw SyncTeXQueryError.staleResult }
@@ -142,6 +223,7 @@ actor SyncTeXRunner {
             SyncTeXSourceMapper.recordedProjectRoot(originalMain: $0, mainRelative: mainRelativePath)
         }
         var sourcePaths: [String: URL] = [:]
+        var sourceStamps: [URL: [Int64]] = [:]
         for input in inputs {
             let path = input.path.value
             guard let relative = SyncTeXSourceMapper.projectRelativePath(
@@ -155,6 +237,12 @@ actor SyncTeXRunner {
             guard mapped.path.hasPrefix(root.path + "/"),
                   FileManager.default.isReadableFile(atPath: mapped.path) else { continue }
             sourcePaths[path] = mapped
+            if sourceStamps[mapped] == nil, let stamp = try? Self.fileStamp(mapped) {
+                sourceStamps[mapped] = stamp
+            }
+        }
+        if buildID != "existing-pdf" {
+            SyncTeXVerifiedPairs.record(pdfURL: pdf, outputHash: outputHash, fingerprint: fingerprint)
         }
         return SyncTeXBinding(
             revision: try SyncTeXRevision(buildID: buildID, fingerprint: fingerprint),
@@ -166,7 +254,8 @@ actor SyncTeXRunner {
             sourceRoot: root.appendingPathComponent(
                 (mainRelativePath as NSString).deletingLastPathComponent
             ).standardizedFileURL,
-            sourcePaths: sourcePaths
+            sourcePaths: sourcePaths,
+            sourceStamps: sourceStamps
         )
     }
 
@@ -178,7 +267,13 @@ actor SyncTeXRunner {
     ) async throws -> SyncTeXQueryCandidate {
         let resolvedSource = sourceURL.resolvingSymlinksInPath().standardizedFileURL
         try validate(binding)
-        let inputPath = binding.sourcePaths.first { $0.value == resolvedSource }?.key ?? resolvedSource.path
+        // Require a mapped input with the same file identity; never fall back
+        // to an unmapped path that upstream SyncTeX could match by basename.
+        guard let matchedInput = binding.sourcePaths.first(where: { Self.sameFile($0.value, resolvedSource) }) else {
+            throw SyncTeXSupportError.noResult
+        }
+        let inputPath = matchedInput.key
+        let canonicalSource = matchedInput.value
         let output = try await synctexOutput(
             binding: binding,
             arguments: ["view", "-i", "\(line):\(column):\(inputPath)", "-o", binding.pdfURL.path]
@@ -187,7 +282,7 @@ actor SyncTeXRunner {
         let normalized = Self.normalize(
             output,
             queryFields: [
-                "Input": resolvedSource.path,
+                "Input": canonicalSource.path,
                 "Line": "\(line)",
                 "Column": "\(column)",
                 "Output": Self.outputIdentity(binding),
@@ -203,7 +298,7 @@ actor SyncTeXRunner {
             )
         )
         let sourcePath = try NormalizedSourcePath(
-            String(resolvedSource.path.dropPrefix(binding.projectRoot.path + "/"))
+            String(canonicalSource.path.dropPrefix(binding.projectRoot.path + "/"))
         )
         let pdfPath = try NormalizedSourcePath(Self.outputIdentity(binding))
         return try ExactSyncTeXQuerySelector.forward(
@@ -307,8 +402,7 @@ actor SyncTeXRunner {
     /// the .gz (upstream's open order), so the fingerprint, the parsed index
     /// and the CLI all describe the same file.
     private static func metadataURL(_ pdf: URL) -> URL {
-        let plain = pdf.deletingPathExtension().appendingPathExtension("synctex")
-        return FileManager.default.fileExists(atPath: plain.path) ? plain : plain.appendingPathExtension("gz")
+        synctexCompanionURL(for: pdf)
     }
 
     /// The `Input:` lines of a decompressed .synctex file, joined by \n —
@@ -415,6 +509,19 @@ actor SyncTeXRunner {
         guard try syncTeXFingerprint(pdfURL: binding.pdfURL) == binding.revision.fingerprint,
               try fileDigest(binding.pdfURL) == binding.outputHash
         else { throw SyncTeXQueryError.staleResult }
+        for (url, expectedStamp) in binding.sourceStamps {
+            guard let currentStamp = try? Self.fileStamp(url), currentStamp == expectedStamp else {
+                throw SyncTeXQueryError.staleResult
+            }
+        }
+    }
+
+    private static func sameFile(_ lhs: URL, _ rhs: URL) -> Bool {
+        if lhs == rhs { return true }
+        var a = stat()
+        var b = stat()
+        guard stat(lhs.path, &a) == 0, stat(rhs.path, &b) == 0 else { return false }
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino
     }
 
     /// Fingerprint derived from the .synctex file sitting next to the PDF so

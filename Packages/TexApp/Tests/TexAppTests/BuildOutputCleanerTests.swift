@@ -187,4 +187,40 @@ final class BuildOutputCleanerTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: locked.appendingPathComponent("main.pdf").path))
         XCTAssertFalse(fm.fileExists(atPath: locked.appendingPathComponent("_minted-main").path))
     }
+
+    /// R6M-18: Clean preserves main.bbl when no .bib source exists to rebuild
+    /// it, and preserves main.ind when no .idx/.ilg exists, while removing
+    /// both when their sources are present.
+    func testCleanPreservesNonRegenerableBblAndInd() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("clean-bbl-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        for name in ["main.tex", "main.aux", "main.bbl", "main.ind"] {
+            try Data("x".utf8).write(to: root.appendingPathComponent(name))
+        }
+        let withoutBib = BuildOutputCleaner.targets(
+            stem: "main", extensions: ["aux", "bbl", "idx", "ind", "ilg"],
+            sources: ["main.tex"]
+        )
+        XCTAssertFalse(withoutBib.contains("main.bbl"))
+        XCTAssertEqual(BuildOutputCleaner.clean(withoutBib, in: root), [])
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("main.aux").path))
+        XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("main.bbl").path))
+        XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("main.ind").path))
+
+        // With refs.bib and main.idx present, both main.bbl and main.ind are cleaned.
+        try Data("x".utf8).write(to: root.appendingPathComponent("refs.bib"))
+        try Data("x".utf8).write(to: root.appendingPathComponent("main.idx"))
+        let withSources = BuildOutputCleaner.targets(
+            stem: "main", extensions: ["aux", "bbl", "idx", "ind", "ilg"],
+            sources: ["main.tex", "refs.bib"]
+        )
+        XCTAssertTrue(withSources.contains("main.bbl"))
+        XCTAssertEqual(BuildOutputCleaner.clean(withSources, in: root), [])
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("main.bbl").path))
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("main.idx").path))
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("main.ind").path))
+    }
 }

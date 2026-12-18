@@ -33,4 +33,35 @@ public struct BuiltPDF: Equatable, Sendable {
         }
         return candidates
     }
+
+    /// R6M-69: orders candidates under `root` so the most recently modified
+    /// existing PDF comes first when no in-session `latest` build for `source`
+    /// pins a candidate. Ties preserve the default order.
+    public static func previewCandidates(
+        for source: String,
+        latest: BuiltPDF?,
+        livePath: String,
+        in root: URL
+    ) -> [String] {
+        let base = previewCandidates(for: source, latest: latest, livePath: livePath)
+        let pinned = latest?.path(for: source)
+        let prefix = pinned.map { [$0] } ?? []
+        let rest = base.filter { candidate in
+            pinned.map { !candidate.sameUTF8($0) } ?? true
+        }
+        let stamped: [(index: Int, path: String, modified: Date?)] = rest.enumerated().map { idx, path in
+            let url = root.appendingPathComponent(path)
+            let date = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+            return (idx, path, date)
+        }
+        let sorted = stamped.sorted { lhs, rhs in
+            switch (lhs.modified, rhs.modified) {
+            case let (l?, r?) where l != r: return l > r
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return lhs.index < rhs.index
+            }
+        }
+        return prefix + sorted.map(\.path)
+    }
 }

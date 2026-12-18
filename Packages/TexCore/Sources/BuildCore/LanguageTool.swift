@@ -42,27 +42,71 @@ public enum LanguageTool {
     }
 
     /// Builds LanguageTool's `data` JSON annotation partitioning `source` into
-    /// `{"text": ...}` for each UTF-8 byte range in `proseRanges` and
-    /// `{"markup": ...}` for everything else. Concatenating every fragment
-    /// reproduces `source` byte-for-byte, so match UTF-16 offsets map directly
-    /// back to `source`.
+    /// `{"text": ...}` for each UTF-8 byte range in `proseRanges` (coalescing
+    /// whitespace-only gaps between prose tokens so words are not glued
+    /// together) and `{"markup": ...}` for everything else (with `interpretAs`
+    /// when inter-prose markup carries spacing or a paragraph break).
+    /// Concatenating every `text` and `markup` fragment reproduces `source`
+    /// byte-for-byte, so match UTF-16 offsets map directly back to `source`.
     public static func annotationJSON(source: String, proseRanges: [Range<Int>]) throws -> String {
         let bytes = Array(source.utf8)
         let total = bytes.count
         let slice: (Int, Int) -> String = { start, end in
             String(decoding: bytes[start..<end], as: UTF8.self)
         }
+        func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+            byte == 32 || byte == 9 || byte == 10 || byte == 13
+        }
+        func isWhitespaceOnly(_ start: Int, _ end: Int) -> Bool {
+            (start..<end).allSatisfy { isASCIIWhitespace(bytes[$0]) }
+        }
+        func hasBlankLine(_ start: Int, _ end: Int) -> Bool {
+            var breaks = 0
+            var i = start
+            while i < end {
+                let b = bytes[i]
+                if b == 10 {
+                    breaks += 1
+                    if breaks >= 2 { return true }
+                } else if b == 13 {
+                    breaks += 1
+                    if breaks >= 2 { return true }
+                    if i + 1 < end, bytes[i + 1] == 10 { i += 1 }
+                } else if b != 32 && b != 9 {
+                    breaks = 0
+                }
+                i += 1
+            }
+            return false
+        }
         var items: [[String: String]] = []
         var cursor = 0
         for range in proseRanges {
             let start = min(max(range.lowerBound, cursor), total)
             let end = min(max(range.upperBound, start), total)
+            if end <= start { continue }
             if start > cursor {
-                items.append(["markup": slice(cursor, start)])
+                let afterText = items.last?["text"] != nil
+                if afterText, isWhitespaceOnly(cursor, start) {
+                    items[items.count - 1]["text"]! += slice(cursor, end)
+                    cursor = end
+                    continue
+                }
+                var markupItem: [String: String] = ["markup": slice(cursor, start)]
+                if afterText {
+                    if hasBlankLine(cursor, start) {
+                        markupItem["interpretAs"] = "\n\n"
+                    } else if isASCIIWhitespace(bytes[cursor]) || isASCIIWhitespace(bytes[start - 1]) {
+                        markupItem["interpretAs"] = " "
+                    }
+                }
+                items.append(markupItem)
+            } else if items.last?["text"] != nil {
+                items[items.count - 1]["text"]! += slice(start, end)
+                cursor = end
+                continue
             }
-            if end > start {
-                items.append(["text": slice(start, end)])
-            }
+            items.append(["text": slice(start, end)])
             cursor = end
         }
         if cursor < total {

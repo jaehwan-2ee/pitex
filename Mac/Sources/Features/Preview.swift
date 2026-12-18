@@ -383,8 +383,9 @@ struct Preview: View {
     private var findStatus: String {
         if findQuery.trimmingCharacters(in: .whitespaces).isEmpty || viewControls.searching { return "" }
         guard viewControls.findCount > 0 else { return String(localized: "preview.find_none") }
-        guard let index = viewControls.findIndex else { return "\(viewControls.findCount)" }
-        return "\(index + 1) / \(viewControls.findCount)"
+        let total = viewControls.findTruncated ? "\(viewControls.findCount)+" : "\(viewControls.findCount)"
+        guard let index = viewControls.findIndex else { return total }
+        return "\(index + 1) / \(total)"
     }
 
     /// Outline and thumbnails beside the pages.
@@ -562,27 +563,29 @@ struct Preview: View {
         return "\(stem) (\(String(localized: "preview.embedded_label"))).pdf"
     }
 
-    /// On-disk URL of the last built PDF — the SyncTeX binding carries it
-    /// once a build has succeeded; before binding it derives from the
-    /// retained artifact path (which may live under `.pitex-live`).
+    /// On-disk URL of the displayed built PDF, derived strictly from the
+    /// displayed artifact (never a stale SyncTeX binding from a previous
+    /// target) and verified to still exist on disk.
     /// Editing previews have none: their session artifacts are released
     /// as newer ones arrive.
     private var pdfFileURL: URL? {
-        guard let retained = workspace.retainedPDF, !retained.isEmbeddedPreview else { return nil }
-        if let url = workspace.syncTeXBinding?.pdfURL { return url }
-        guard let root = workspace.projectURL else { return nil }
-        return retained.fileURL(projectRoot: root)
+        guard let retained = workspace.retainedPDF, !retained.isEmbeddedPreview,
+              let root = workspace.projectURL else { return nil }
+        let url = retained.fileURL(projectRoot: root)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
     }
 
     /// Opens the built PDF in the system default PDF viewer (Preview.app);
-    /// an editing preview opens as a labeled copy of the bytes on screen.
+    /// an editing preview — or a retained preview whose disk file was cleaned —
+    /// opens as a copy of the bytes on screen.
     private func openPDFExternally() {
-        if let retained = workspace.retainedPDF, retained.isEmbeddedPreview {
-            guard let url = try? WorkspaceModel.exportEmbeddedPreviewCopy(retained.data, named: exportName) else { return }
+        if let url = pdfFileURL {
             NSWorkspace.shared.open(url)
             return
         }
-        guard let url = pdfFileURL else { return }
+        guard let retained = workspace.retainedPDF,
+              let url = try? WorkspaceModel.exportEmbeddedPreviewCopy(retained.data, named: exportName) else { return }
         NSWorkspace.shared.open(url)
     }
 
@@ -599,8 +602,22 @@ struct Preview: View {
         }
     }
 
+    /// Reflects unsaved in-memory edits to a bound final PDF's source inputs
+    /// even when live compile is off.
+    private var effectiveSyncTeXState: WorkspaceSyncTeXState {
+        if case .current = workspace.syncTeXState,
+           workspace.retainedPDF?.isEmbeddedPreview != true,
+           workspace.documentSaveState == .dirty,
+           let binding = workspace.syncTeXBinding,
+           let active = workspace.activeDocumentURL?.resolvingSymlinksInPath().standardizedFileURL,
+           binding.sourcePaths.values.contains(active) {
+            return .stale("The source has unsaved edits since the last build; SyncTeX locations may be stale.")
+        }
+        return workspace.syncTeXState
+    }
+
     private var syncTeXSymbol: String {
-        switch workspace.syncTeXState {
+        switch effectiveSyncTeXState {
         case .current: "checkmark.circle"
         case .stale: "clock.badge.exclamationmark"
         case .ambiguous: "arrow.triangle.branch"
@@ -609,7 +626,7 @@ struct Preview: View {
     }
 
     private var syncTeXColor: Color {
-        switch workspace.syncTeXState {
+        switch effectiveSyncTeXState {
         case .current: .green
         case .stale, .ambiguous: .orange
         case .unavailable: .secondary
@@ -617,7 +634,7 @@ struct Preview: View {
     }
 
     private var syncTeXMessage: String {
-        switch workspace.syncTeXState {
+        switch effectiveSyncTeXState {
         case .current: "Source and PDF revisions match."
         case let .stale(reason), let .ambiguous(reason), let .unavailable(reason): reason
         }
@@ -1487,12 +1504,14 @@ final class PDFViewControls: ObservableObject {
     @Published private(set) var outline: [PDFOutlineEntry] = []
     @Published private(set) var findCount = 0
     @Published private(set) var findIndex: Int?
+    @Published private(set) var findTruncated = false
     @Published private(set) var searching = false
     /// The attached view; the sidebar's thumbnails bind to it.
     private(set) weak var pdfView: PDFView?
     private var observers: [NSObjectProtocol] = []
     private var findQuery = ""
     private var findGeneration = 0
+    private var findTask: Task<Void, Never>?
     private var found: [PDFSelection] = []
     /// The bytes of the document on screen; searches read their own copy.
     var documentData: Data?
@@ -1566,10 +1585,13 @@ final class PDFViewControls: ObservableObject {
         findQuery = query
         findGeneration += 1
         let generation = findGeneration
+        findTask?.cancel()
+        findTask = nil
         if reveal {
             found = []
             findCount = 0
             findIndex = nil
+            findTruncated = false
             showHits(reveal: false)
         }
         guard !query.trimmingCharacters(in: .whitespaces).isEmpty, let data = documentData else {
@@ -1577,27 +1599,52 @@ final class PDFViewControls: ObservableObject {
             found = []
             findCount = 0
             findIndex = nil
+            findTruncated = false
             showHits(reveal: false)
             return
         }
         searching = true
         let limit = Self.findLimit
-        Task { [weak self] in
-            let hits = await Task.detached(priority: .userInitiated) { () -> [PDFTextHit] in
-                guard let document = PDFDocument(data: data) else { return [] }
-                return document.findString(query, withOptions: [.caseInsensitive]).prefix(limit).compactMap { selection in
-                    guard let page = selection.pages.first else { return nil }
+        findTask = Task { [weak self] in
+            let (hits, truncated) = await Task.detached(priority: .userInitiated) { () -> ([PDFTextHit], Bool) in
+                guard !Task.isCancelled, let document = PDFDocument(data: data) else { return ([], false) }
+                var collected: [PDFTextHit] = []
+                var cursor: PDFSelection? = nil
+                var lastHit: (page: Int, location: Int, length: Int)? = nil
+                while !Task.isCancelled {
+                    guard let selection = document.findString(query, fromSelection: cursor, withOptions: [.caseInsensitive]) else {
+                        return (collected, false)
+                    }
+                    guard let page = selection.pages.first else {
+                        cursor = selection
+                        continue
+                    }
                     let index = document.index(for: page)
-                    return index == NSNotFound ? nil : PDFTextHit(page: index, range: selection.range(at: 0, on: page))
+                    guard index != NSNotFound else {
+                        cursor = selection
+                        continue
+                    }
+                    let range = selection.range(at: 0, on: page)
+                    if let lastHit, lastHit.page == index, lastHit.location == range.location, lastHit.length == range.length {
+                        return (collected, false)
+                    }
+                    lastHit = (index, range.location, range.length)
+                    if collected.count >= limit {
+                        return (collected, true)
+                    }
+                    collected.append(PDFTextHit(page: index, range: range))
+                    cursor = selection
                 }
+                return ([], false)
             }.value
-            guard let self, generation == self.findGeneration, let document = self.pdfView?.document else { return }
+            guard let self, !Task.isCancelled, generation == self.findGeneration, let document = self.pdfView?.document else { return }
             self.searching = false
             let previous = self.findIndex
             self.found = hits.compactMap { hit in
                 document.page(at: hit.page)?.selection(for: hit.range)
             }
             self.findCount = self.found.count
+            self.findTruncated = truncated
             if reveal {
                 // The first hit at or after the page on screen, like the Linux preview.
                 let current = self.pageIndex

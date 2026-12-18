@@ -124,12 +124,72 @@ public enum BibliographyImport {
     }
 
     /// The keys of every entry in a Better BibTeX pick, in order, and the
-    /// source text of the entries whose key is not in `existingKeys`.
+    /// source text of the entries to append. Keys are compared
+    /// case-insensitively against `existingKeys` and across the pick itself;
+    /// distinct entries within the same pick that collide on a key are
+    /// disambiguated so BibTeX never receives a repeated entry.
     public static func zoteroEntries(bibtex: String, existingKeys: Set<String>) -> (keys: [String], newEntries: [String]) {
         let bytes = Array(bibtex.utf8)
         let entries = LanguageIndex.bibliographyEntries(in: bibtex)
-        let newEntries = entries.filter { !existingKeys.contains($0.key) }.map { entryText(bytes, $0) }
-        return (entries.map(\.key), newEntries)
+        let existingByLower = Dictionary(existingKeys.map { (asciiLowercased($0), $0) }, uniquingKeysWith: { first, _ in first })
+        var seenLower = Set(existingByLower.keys)
+        var addedTextsByLower: [String: String] = [:]
+        var keys: [String] = []
+        var newEntries: [String] = []
+        for entry in entries {
+            let raw = entryText(bytes, entry)
+            let lower = asciiLowercased(entry.key)
+            if let existing = existingByLower[lower] {
+                if !keys.contains(existing) { keys.append(existing) }
+                continue
+            }
+            if seenLower.contains(lower) {
+                let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if addedTextsByLower[lower] == trimmedRaw { continue }
+                let unique = disambiguateKey(entry.key, existingLower: seenLower)
+                let rewritten = replacingEntryKey(in: raw, oldKey: entry.key, newKey: unique)
+                let uniqueLower = asciiLowercased(unique)
+                seenLower.insert(uniqueLower)
+                addedTextsByLower[uniqueLower] = rewritten.trimmingCharacters(in: .whitespacesAndNewlines)
+                keys.append(unique)
+                newEntries.append(rewritten)
+            } else {
+                seenLower.insert(lower)
+                addedTextsByLower[lower] = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                keys.append(entry.key)
+                newEntries.append(raw)
+            }
+        }
+        return (keys, newEntries)
+    }
+
+    /// Resolves a fetched DOI/arXiv/ISBN response against a single `.bib`
+    /// snapshot: returns the existing key if `id.doi` is already present,
+    /// else assigns a case-insensitively unique key and appends the entry.
+    public static func importing(
+        response: String, for id: ReferenceIdentifier, into bib: String
+    ) -> (key: String, bib: String, added: Bool)? {
+        if let doi = id.doi, let existing = keyForDOI(bib: bib, doi: doi) {
+            return (existing, bib, false)
+        }
+        let existingKeys = Set(LanguageIndex.bibliographyEntries(in: bib).map(\.key))
+        guard let imported = importedEntry(response: response, for: id, existingKeys: existingKeys) else {
+            return nil
+        }
+        return (imported.key, appending([imported.bibtex], to: bib), true)
+    }
+
+    /// Merges a Better BibTeX pick into a single `.bib` snapshot,
+    /// deduplicating and disambiguating against that snapshot's keys.
+    public static func mergingZotero(
+        bibtex: String, into bib: String
+    ) -> (keys: [String], bib: String, addedCount: Int) {
+        let existingKeys = Set(LanguageIndex.bibliographyEntries(in: bib).map(\.key))
+        let picked = zoteroEntries(bibtex: bibtex, existingKeys: existingKeys)
+        guard !picked.newEntries.isEmpty else {
+            return (picked.keys, bib, 0)
+        }
+        return (picked.keys, appending(picked.newEntries, to: bib), picked.newEntries.count)
     }
 
     /// The key of the first entry in `bib` whose `doi` field is `doi`,
@@ -328,13 +388,30 @@ public enum BibliographyImport {
         key += title?.split(whereSeparator: \.isWhitespace).lazy.map(asciiLetters)
             .first { !$0.isEmpty && !titleStopWords.contains($0) } ?? ""
         if key.isEmpty { key = "ref" }
-        guard existingKeys.contains(key) else { return key }
-        if let letter = "abcdefghijklmnopqrstuvwxyz".first(where: { !existingKeys.contains(key + String($0)) }) {
-            return key + String(letter)
+        let existingLower = Set(existingKeys.map(asciiLowercased))
+        return disambiguateKey(key, existingLower: existingLower)
+    }
+
+    private static func disambiguateKey(_ base: String, existingLower: Set<String>) -> String {
+        let baseLower = asciiLowercased(base)
+        guard existingLower.contains(baseLower) else { return base }
+        if let letter = "abcdefghijklmnopqrstuvwxyz".first(where: { !existingLower.contains(baseLower + String($0)) }) {
+            return base + String(letter)
         }
         var number = 2
-        while existingKeys.contains(key + String(number)) { number += 1 }
-        return key + String(number)
+        while existingLower.contains(baseLower + String(number)) { number += 1 }
+        return base + String(number)
+    }
+
+    private static func replacingEntryKey(in raw: String, oldKey: String, newKey: String) -> String {
+        guard let open = raw.firstIndex(where: { $0 == "{" || $0 == "(" }),
+              let comma = raw[open...].firstIndex(of: ","),
+              let keyRange = raw.range(of: oldKey, range: raw.index(after: open)..<comma) else {
+            return raw
+        }
+        var updated = raw
+        updated.replaceSubrange(keyRange, with: newKey)
+        return updated
     }
 
     /// Lowercase ASCII letters of `text` with diacritics folded (`Ö` → `o`).

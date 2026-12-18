@@ -160,6 +160,14 @@ public struct AgentMessageQueue: Equatable, Sendable {
         return items.remove(at: index)
     }
 
+    /// Takes a queued row back into the composer only when its attachments fit alongside
+    /// the draft's existing images; otherwise leaves the queued row intact and returns nil.
+    public mutating func takeForEdit(_ id: Int, draftImageCount: Int) -> Item? {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return nil }
+        guard draftImageCount + items[index].images.count <= AgentComposer.maxImages else { return nil }
+        return items.remove(at: index)
+    }
+
     public mutating func clear() {
         items = []
         paused = false

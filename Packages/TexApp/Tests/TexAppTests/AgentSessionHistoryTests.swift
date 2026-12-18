@@ -46,4 +46,66 @@ final class AgentSessionHistoryTests: XCTestCase {
         XCTAssertFalse(AgentSessionHistory.matches(title: "Fix the intro", query: "bib"))
         XCTAssertTrue(AgentSessionHistory.matches(title: "한글 질문", query: "질문"))
     }
+
+    func testSessionDirectoryNamesAvoidCollisionsAndStayUnderNameMax() {
+        let punctuationVariants = [
+            "/Users/me/Papers/thesis-v2",
+            "/Users/me/Papers/thesis_v2",
+            "/Users/me/Papers/thesis v2",
+            "/Users/me/Papers/thesis.v2",
+            "/Users/me/Papers/thesis/v2",
+        ]
+        let names = Set(punctuationVariants.map(AgentSessionHistory.sessionDirectoryName(for:)))
+        XCTAssertEqual(names.count, punctuationVariants.count)
+
+        let deepPath = "/" + Array(repeating: String(repeating: "a", count: 70), count: 4).joined(separator: "/")
+        let deepName = AgentSessionHistory.sessionDirectoryName(for: deepPath)
+        XCTAssertLessThanOrEqual(deepName.utf8.count, 255)
+        XCTAssertFalse(deepName.isEmpty)
+    }
+
+    func testSessionTitleHandlesImageOnlyTurnsAndFiltersForeignProjects() {
+        let imageThenText = """
+        {"type":"session","version":1,"cwd":"/tmp/project-a"}
+        {"type":"message","message":{"role":"user","content":[{"type":"text","text":"<editor-context>\\nfile: main.tex\\n</editor-context>\\n"}]}}
+        {"type":"message","message":{"role":"user","content":[{"type":"text","text":"<editor-context>\\nfile: main.tex\\n</editor-context>\\nFix equation 2"}]}}
+        """
+        XCTAssertEqual(
+            AgentSessionHistory.sessionTitle(fromJSONLHead: imageThenText, expectedProjectPath: "/tmp/project-a"),
+            "Fix equation 2"
+        )
+        XCTAssertNil(
+            AgentSessionHistory.sessionTitle(fromJSONLHead: imageThenText, expectedProjectPath: "/tmp/project-b")
+        )
+
+        let imageOnly = """
+        {"type":"session","version":1,"cwd":"/tmp/project-a"}
+        {"type":"message","message":{"role":"user","content":[{"type":"text","text":"<editor-context>\\nfile: main.tex\\n</editor-context>\\n"}]}}
+        """
+        XCTAssertEqual(
+            AgentSessionHistory.sessionTitle(fromJSONLHead: imageOnly, expectedProjectPath: "/tmp/project-a"),
+            "Image message"
+        )
+    }
+
+    func testAuthConfigFingerprintIgnoresOAuthTokenRefreshButDetectsLoginChanges() {
+        let before = Data(#"{"anthropic":{"type":"oauth","access":"tok1","refresh":"ref1","expires":100}}"#.utf8)
+        let refreshed = Data(#"{"anthropic":{"type":"oauth","access":"tok2","refresh":"ref2","expires":999}}"#.utf8)
+        let loggedOut = Data(#"{}"#.utf8)
+        let apiKeyA = Data(#"{"openai":{"type":"api_key","key":"sk-1"}}"#.utf8)
+        let apiKeyB = Data(#"{"openai":{"type":"api_key","key":"sk-2"}}"#.utf8)
+
+        XCTAssertEqual(
+            AgentSessionHistory.authConfigFingerprint(before),
+            AgentSessionHistory.authConfigFingerprint(refreshed)
+        )
+        XCTAssertNotEqual(
+            AgentSessionHistory.authConfigFingerprint(before),
+            AgentSessionHistory.authConfigFingerprint(loggedOut)
+        )
+        XCTAssertNotEqual(
+            AgentSessionHistory.authConfigFingerprint(apiKeyA),
+            AgentSessionHistory.authConfigFingerprint(apiKeyB)
+        )
+    }
 }

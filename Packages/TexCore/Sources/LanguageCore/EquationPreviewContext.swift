@@ -99,7 +99,15 @@ public struct MathProjectContext: Sendable {
         func visit(_ fileID: String) {
             guard visited.count < Self.maximumFiles, visited.insert(fileID).inserted else { return }
             // The active file's in-memory scan wins over any on-disk copy.
-            guard let scan = (fileID == activeFileID ? activeScan : nil) ?? scans[fileID] else { return }
+            guard let scan = (fileID == activeFileID ? activeScan : nil) ?? scans[fileID] else {
+                if fileID == rootFileID, fileID != activeFileID {
+                    let key = MathIncludeKey(fromFileID: fileID, target: fileID)
+                    if resolutions[key] == nil, requested.insert(key).inserted {
+                        unresolved.append(MathIncludeRequest(key: key, candidates: [fileID]))
+                    }
+                }
+                return
+            }
             var marks: [(offset: Int, index: Int)] = []
             var definitionIndex = 0, includeIndex = 0
             while definitionIndex < scan.definitions.count || includeIndex < scan.includes.count {

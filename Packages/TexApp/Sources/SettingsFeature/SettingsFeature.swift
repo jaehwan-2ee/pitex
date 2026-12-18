@@ -1,3 +1,49 @@
+private struct CompatCodingKey: CodingKey {
+    let stringValue: String
+    let intValue: Int?
+
+    init?(stringValue: String) {
+        self.stringValue = stringValue
+        self.intValue = nil
+    }
+
+    init?(intValue: Int) {
+        self.stringValue = String(intValue)
+        self.intValue = intValue
+    }
+
+    init(_ name: String) {
+        self.stringValue = name
+        self.intValue = nil
+    }
+}
+
+private extension KeyedDecodingContainer where Key == CompatCodingKey {
+    func decodeCompat<T: Decodable>(_ type: T.Type, camel: String, snake: String) throws -> T {
+        let camelKey = CompatCodingKey(camel)
+        if contains(camelKey) {
+            return try decode(type, forKey: camelKey)
+        }
+        let snakeKey = CompatCodingKey(snake)
+        if contains(snakeKey) {
+            return try decode(type, forKey: snakeKey)
+        }
+        return try decode(type, forKey: camelKey)
+    }
+
+    func decodeCompatIfPresent<T: Decodable>(_ type: T.Type, camel: String, snake: String) throws -> T? {
+        let camelKey = CompatCodingKey(camel)
+        if contains(camelKey) {
+            return try decodeIfPresent(type, forKey: camelKey)
+        }
+        let snakeKey = CompatCodingKey(snake)
+        if contains(snakeKey) {
+            return try decodeIfPresent(type, forKey: snakeKey)
+        }
+        return nil
+    }
+}
+
 public enum SettingsValidationError: Error, Equatable, Sendable {
     case editorFontSizeOutOfRange
     case editorTabWidthOutOfRange
@@ -46,14 +92,15 @@ public struct EditorPreferences: Codable, Equatable, Sendable {
 
     /// Stored and imported blobs are clamped here, so a hand-edited or older
     /// value loads in range instead of failing the next validated edit.
+    /// Accepts both macOS camelCase and Linux/Windows snake_case keys.
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let c = try decoder.container(keyedBy: CompatCodingKey.self)
         try self.init(
-            fontSize: min(max(try c.decode(UInt8.self, forKey: .fontSize), 8), 72),
-            tabWidth: min(max(try c.decode(UInt8.self, forKey: .tabWidth), 1), 16),
-            wrapsLines: try c.decode(Bool.self, forKey: .wrapsLines),
-            completesDelimiters: try c.decode(Bool.self, forKey: .completesDelimiters),
-            insertsSpaces: try c.decodeIfPresent(Bool.self, forKey: .insertsSpaces) ?? true
+            fontSize: min(max(try c.decodeCompat(UInt8.self, camel: "fontSize", snake: "font_size"), 8), 72),
+            tabWidth: min(max(try c.decodeCompat(UInt8.self, camel: "tabWidth", snake: "tab_width"), 1), 16),
+            wrapsLines: try c.decodeCompat(Bool.self, camel: "wrapsLines", snake: "wraps_lines"),
+            completesDelimiters: try c.decodeCompat(Bool.self, camel: "completesDelimiters", snake: "completes_delimiters"),
+            insertsSpaces: try c.decodeCompatIfPresent(Bool.self, camel: "insertsSpaces", snake: "inserts_spaces") ?? true
         )
     }
 
@@ -83,6 +130,54 @@ public enum TeXEnginePreference: String, Codable, CaseIterable, Sendable {
 public enum ShellExecutionPreference: Codable, Equatable, Sendable {
     case disabled
     case custom(command: String)
+
+    private enum CodingKeys: String, CodingKey {
+        case disabled
+        case custom
+    }
+
+    private enum CustomKeys: String, CodingKey {
+        case command
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let raw = try? single.decode(String.self) {
+            if raw == "disabled" {
+                self = .disabled
+                return
+            }
+            throw DecodingError.dataCorruptedError(
+                in: single,
+                debugDescription: "Unknown ShellExecutionPreference value: \(raw)"
+            )
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if c.contains(.disabled) {
+            self = .disabled
+        } else if c.contains(.custom) {
+            let nested = try c.nestedContainer(keyedBy: CustomKeys.self, forKey: .custom)
+            self = .custom(command: try nested.decode(String.self, forKey: .command))
+        } else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Expected 'disabled' or 'custom' in ShellExecutionPreference"
+                )
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .disabled:
+            _ = c.nestedContainer(keyedBy: CustomKeys.self, forKey: .disabled)
+        case let .custom(command):
+            var nested = c.nestedContainer(keyedBy: CustomKeys.self, forKey: .custom)
+            try nested.encode(command, forKey: .command)
+        }
+    }
 }
 
 public struct BuildPreferences: Codable, Equatable, Sendable {
@@ -112,17 +207,18 @@ public struct BuildPreferences: Codable, Equatable, Sendable {
     /// Turns an unusable custom shell off (and unapproved) rather than
     /// rejecting the whole stored blob. A stored `maximumPasses` from older
     /// versions is ignored: latexmk decides the passes.
+    /// Accepts both macOS camelCase and Linux/Windows snake_case keys.
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        var shell = try c.decode(ShellExecutionPreference.self, forKey: .shellExecution)
-        var acknowledged = try c.decode(Bool.self, forKey: .customShellAcknowledged)
+        let c = try decoder.container(keyedBy: CompatCodingKey.self)
+        var shell = try c.decodeCompat(ShellExecutionPreference.self, camel: "shellExecution", snake: "shell_execution")
+        var acknowledged = try c.decodeCompat(Bool.self, camel: "customShellAcknowledged", snake: "custom_shell_acknowledged")
         if case let .custom(command) = shell, command.isEmpty || command.contains("\0") {
             shell = .disabled
             acknowledged = false
         }
         try self.init(
-            engine: try c.decode(TeXEnginePreference.self, forKey: .engine),
-            stopsAfterFirstError: try c.decode(Bool.self, forKey: .stopsAfterFirstError),
+            engine: try c.decode(TeXEnginePreference.self, forKey: CompatCodingKey("engine")),
+            stopsAfterFirstError: try c.decodeCompat(Bool.self, camel: "stopsAfterFirstError", snake: "stops_after_first_error"),
             shellExecution: shell,
             customShellAcknowledged: acknowledged
         )
@@ -198,6 +294,15 @@ public struct PDFPreferences: Codable, Equatable, Sendable {
     }
 
     public static let safeDefaults = Self()
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CompatCodingKey.self)
+        self.init(
+            autoReloadAfterBuild: try c.decodeCompat(Bool.self, camel: "autoReloadAfterBuild", snake: "auto_reload_after_build"),
+            highlightsSyncLocation: try c.decodeCompat(Bool.self, camel: "highlightsSyncLocation", snake: "highlights_sync_location"),
+            pageLayout: try c.decodeCompat(PDFPageLayout.self, camel: "pageLayout", snake: "page_layout")
+        )
+    }
 }
 
 public enum ConsentPreference: String, Codable, CaseIterable, Sendable {
@@ -218,6 +323,14 @@ public struct DiagnosticsConsentPreferences: Codable, Equatable, Sendable {
     }
 
     public static let safeDefaults = Self()
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CompatCodingKey.self)
+        self.init(
+            evidenceLogging: try c.decodeCompat(ConsentPreference.self, camel: "evidenceLogging", snake: "evidence_logging"),
+            debugLogging: try c.decodeCompat(ConsentPreference.self, camel: "debugLogging", snake: "debug_logging")
+        )
+    }
 }
 
 public enum RootFileBehavior: String, Codable, CaseIterable, Sendable {
@@ -242,6 +355,15 @@ public struct ProjectPreferences: Codable, Equatable, Sendable {
     }
 
     public static let safeDefaults = Self()
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CompatCodingKey.self)
+        self.init(
+            restoresLastProject: try c.decodeCompat(Bool.self, camel: "restoresLastProject", snake: "restores_last_project"),
+            autosavesDocuments: try c.decodeCompat(Bool.self, camel: "autosavesDocuments", snake: "autosaves_documents"),
+            rootFileBehavior: try c.decodeCompat(RootFileBehavior.self, camel: "rootFileBehavior", snake: "root_file_behavior")
+        )
+    }
 }
 
 public struct PersistedSettings: Codable, Equatable, Sendable {
@@ -266,6 +388,21 @@ public struct PersistedSettings: Codable, Equatable, Sendable {
     }
 
     public static let safeDefaults = Self()
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CompatCodingKey.self)
+        self.init(
+            editor: try c.decode(EditorPreferences.self, forKey: CompatCodingKey("editor")),
+            build: try c.decode(BuildPreferences.self, forKey: CompatCodingKey("build")),
+            pdf: try c.decode(PDFPreferences.self, forKey: CompatCodingKey("pdf")),
+            diagnosticsConsent: try c.decodeCompat(
+                DiagnosticsConsentPreferences.self,
+                camel: "diagnosticsConsent",
+                snake: "diagnostics_consent"
+            ),
+            project: try c.decode(ProjectPreferences.self, forKey: CompatCodingKey("project"))
+        )
+    }
 }
 
 public enum CapabilityAvailability: Equatable, Sendable {

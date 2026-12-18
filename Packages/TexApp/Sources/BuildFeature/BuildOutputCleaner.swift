@@ -17,8 +17,14 @@ public enum BuildOutputCleaner {
     /// `stem.ext` outputs, the `.aux` every TeX source of the project writes
     /// (`\include{chapters/ch1}` leaves `chapters/ch1.aux`), and minted's
     /// cache folders beside the main document. A folder ends in `/`.
+    /// R6M-18: `stem.bbl` is omitted unless the project has a `.bib` source
+    /// that can regenerate it.
     public static func targets(stem: String, extensions: [String], sources: [String]) -> [String] {
-        var paths = (extensions + auxiliaryExtensions).map { "\(stem).\($0)" }
+        let hasBibliographySource = sources.contains { $0.lowercased().hasSuffix(".bib") }
+        let filteredExtensions = hasBibliographySource
+            ? extensions
+            : extensions.filter { $0.lowercased() != "bbl" }
+        var paths = (filteredExtensions + auxiliaryExtensions).map { "\(stem).\($0)" }
         for source in sources where source.lowercased().hasSuffix(".tex") && source.split(separator: "/").last.map({ $0.count > 4 }) == true {
             paths.append(String(source.dropLast(4)) + ".aux")
         }
@@ -41,9 +47,24 @@ public enum BuildOutputCleaner {
         let rootDescriptor = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard rootDescriptor >= 0 else { return errno == ENOENT ? [] : targets }
         close(rootDescriptor)
+        // R6M-18: check whether each `.ind` target has a companion `.idx` or
+        // `.ilg` before the loop unlinks `.idx`; keep standalone `.ind` files.
+        let regenerableIndexes: Set<String> = Set(targets.filter { target in
+            guard !target.hasSuffix("/"), target.lowercased().hasSuffix(".ind") else { return false }
+            guard case .success(let parent) = ProjectContainment.lookUpParent(of: target, in: root) else { return false }
+            let stem = String(parent.name.dropLast(4))
+            return ["idx", "ilg"].contains { ext in
+                var info = stat()
+                return fstatat(parent.descriptor, "\(stem).\(ext)", &info, AT_SYMLINK_NOFOLLOW) == 0
+                    && (info.st_mode & S_IFMT) == S_IFREG
+            }
+        })
         var failed: [String] = []
         for target in targets {
             let isFolder = target.hasSuffix("/")
+            if !isFolder, target.lowercased().hasSuffix(".ind"), !regenerableIndexes.contains(target) {
+                continue
+            }
             let parent: ContainedParent
             switch ProjectContainment.lookUpParent(of: target, in: root) {
             case .success(let opened): parent = opened

@@ -1,5 +1,22 @@
 import Foundation
 
+/// A Git subprocess result, shared by `GitSupport`, the portable reader, and native shells.
+public struct GitCommandResult: Sendable {
+    public var code: Int32
+    public var stdout: String
+    public var stderr: String
+
+    public init(code: Int32, stdout: String, stderr: String = "") {
+        self.code = code
+        self.stdout = stdout
+        self.stderr = stderr
+    }
+
+    public var errorText: String {
+        (stderr.isEmpty ? stdout : stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 /// One entry of `git status --porcelain=v1`: what happened to a path.
 public enum GitChangeKind: String, Codable, Sendable {
     case modified = "M"
@@ -209,6 +226,21 @@ extension GitStatus {
 /// file verbatim; platform shells only run the produced argv.
 public enum GitSupport {
     public static let topLevelArgs = ["rev-parse", "--show-toplevel"]
+    /// The repository root printed by `topLevelArgs`. Strips only the single
+    /// protocol newline (and optional CR), preserving trailing spaces in folder names.
+    public static func parseTopLevel(_ stdout: String) -> String? {
+        var bytes = stdout.utf8[...]
+        if bytes.last == 0x0A { bytes = bytes.dropLast() }
+        if bytes.last == 0x0D { bytes = bytes.dropLast() }
+        guard !bytes.isEmpty else { return nil }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+    /// True only when `git rev-parse --show-toplevel` reported that the
+    /// directory is not inside a Git repository. Other failures (dubious
+    /// ownership, corrupt `.git`, missing git, transport errors) are real errors.
+    public static func isNotRepositoryError(_ result: GitCommandResult) -> Bool {
+        result.code == 128 && result.errorText.lowercased().contains("not a git repository")
+    }
     /// `--untracked-files=normal` matches `git_core::status_args`. `-uall`
     /// lists every file in an untracked directory and will hang the machine
     /// when that directory is Downloads. `maxStatusBytes` is the backstop
@@ -229,7 +261,7 @@ public enum GitSupport {
     public static let referencesArgs = ["show-ref", "--head"]
 
     public static func parseReferences(_ raw: String) -> (branches: [String], fingerprint: String) {
-        let refs = raw.split(separator: "\n").filter { !$0.contains(" refs/notes/") }
+        let refs = splitLF(raw).filter { !$0.isEmpty && !$0.contains(" refs/notes/") }
         let branches = refs.compactMap { line -> String? in
             guard let separator = line.firstIndex(of: " ") else { return nil }
             let ref = line[line.index(after: separator)...]
@@ -301,8 +333,13 @@ public enum GitSupport {
     /// No-HEAD repos can only unstage by dropping the index entry.
     public static func unstageNoHeadArgs(_ path: String) -> [String] { ["rm", "--cached", "--", literalPathspec(path)] }
     public static func stageAllArgs() -> [String] { ["add", "--all"] }
-    public static func unstageAllArgs() -> [String] { ["reset"] }
+    /// Path-limited reset so `MERGE_HEAD` / sequencer state is never dropped.
+    public static func unstageAllArgs() -> [String] { ["reset", "-q", "HEAD", "--", "."] }
     public static func unstageAllNoHeadArgs() -> [String] { ["rm", "-r", "--cached", "."] }
+    /// Pseudo-refs present while a merge, cherry-pick, revert, or rebase is in progress.
+    public static let inProgressHeadRefs = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"]
+    public static func verifyRefArgs(_ ref: String) -> [String] { ["rev-parse", "-q", "--verify", ref] }
+    public static let unstageAllInProgressError = "Cannot unstage all changes while a merge, rebase, cherry-pick, or revert is in progress."
     /// `commit -a` stages tracked files only; untracked rows need an
     /// explicit `add` first (same as VSCode's "Commit All").
     public static func commitArgs(_ message: String, all: Bool) -> [String] {
@@ -360,9 +397,18 @@ public enum GitSupport {
     /// `-f` refuses to overwrite a file or directory created at that name since.
     /// shortcut: that refusal also hits a case-only rename on a
     /// case-insensitive disk; compare the names if users report it.
+    /// True when Discard removes a never-committed file from disk (untracked
+    /// or intent-to-add ` A`), so confirmation prompts use the delete wording.
+    public static func discardDeletesFile(_ change: GitChange) -> Bool {
+        change.kind == .untracked || (!change.staged && change.kind == .added)
+    }
+
     public static func discardSteps(_ change: GitChange) -> [[String]] {
         if change.kind == .untracked { return [cleanArgs(change.path)] }
         guard change.staged else {
+            if change.kind == .added {
+                return [unstageNoHeadArgs(change.path), cleanArgs(change.path)]
+            }
             return [change.kind == .deleted ? checkoutIndexArgs(change.path) : discardArgs(change.path)]
         }
         func restoreDeleted(_ path: String) -> [[String]] {
@@ -380,11 +426,65 @@ public enum GitSupport {
     /// or Resolve runs, in the repository that runs it. A file row needs
     /// `all`: under a tracked name `normal` hides untracked files in a folder
     /// now there. A folder row keeps `normal`, which lists it as one `dir/`
-    /// entry however many files it holds.
+    /// entry however many files it holds. Staged rows ignore dirty submodule
+    /// worktrees because resetting a gitlink does not touch submodule files.
     public static func rowProbeArgs(_ change: GitChange) -> [String] {
         let untracked = change.path.hasSuffix("/") ? "normal" : "all"
-        return ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=\(untracked)", "--ignored", "--"]
+        var args = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=\(untracked)", "--ignored"]
+        if change.staged { args.append("--ignore-submodules=dirty") }
+        args.append("--")
+        args.append(contentsOf: [change.originalPath, change.path].compactMap { $0 }.map(literalPathspec))
+        return args
+    }
+    /// Snapshot status for binding a Discard confirmation to the exact files
+    /// present when the prompt opened (`--untracked-files=all` expands folder rows).
+    public static func snapshotStatusArgs(_ change: GitChange) -> [String] {
+        var args = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"]
+        if change.staged { args.append("--ignore-submodules=dirty") }
+        args.append("--")
+        args.append(contentsOf: [change.originalPath, change.path].compactMap { $0 }.map(literalPathspec))
+        return args
+    }
+    public static func snapshotIndexArgs(_ change: GitChange) -> [String] {
+        ["ls-files", "--stage", "-z", "--"]
             + [change.originalPath, change.path].compactMap { $0 }.map(literalPathspec)
+    }
+    /// Worktree files listed by `snapshotStatusArgs` whose contents should be
+    /// hashed with `hashObjectArgs`. Excludes deleted files, nested repo dirs,
+    /// and gitlink/submodule entries (mode 160000 in `indexOutput`).
+    public static func snapshotFiles(_ statusOutput: String, indexOutput: String = "") -> [String] {
+        var gitlinks: Set<String> = []
+        for field in indexOutput.utf8.split(separator: 0) {
+            let line = String(decoding: field, as: UTF8.self)
+            if line.hasPrefix("160000 "), let tab = line.firstIndex(of: "\t") {
+                gitlinks.insert(String(line[line.index(after: tab)...]))
+            }
+        }
+        var files: [String] = []
+        var fields = statusOutput.utf8.split(separator: 0).makeIterator()
+        while let field = fields.next() {
+            guard field.count > 3 else { continue }
+            var it = field.makeIterator()
+            guard let xByte = it.next(), let yByte = it.next(), it.next() == 32,
+                  xByte < 128, yByte < 128 else { continue }
+            let x = Character(UnicodeScalar(xByte))
+            let y = Character(UnicodeScalar(yByte))
+            let path = String(decoding: field.dropFirst(3), as: UTF8.self)
+            if x == "R" || x == "C" || y == "R" || y == "C" {
+                _ = fields.next()
+            }
+            let absent = (y == "D" && x != "U") || (x == "D" && y == " ")
+            if !absent, !path.isEmpty, !path.hasSuffix("/"), !gitlinks.contains(path) {
+                files.append(path)
+            }
+        }
+        return files
+    }
+    public static func hashObjectArgs(_ files: [String]) -> [String] {
+        ["hash-object", "--no-filters", "--"] + files
+    }
+    public static func rowChangedSincePromptMessage(_ path: String) -> String {
+        "Cannot discard '\(path)': it changed after the confirmation opened. Check the list again; nothing was changed."
     }
     /// Refuses a row action when `probe` shows the row no longer describes its
     /// names: the status letter differs, or anything is listed under a file
@@ -404,7 +504,8 @@ public enum GitSupport {
             guard field.count > 3 else { continue }
             let code = String(decoding: field.prefix(2), as: UTF8.self)
             let entry = String(decoding: field.dropFirst(3), as: UTF8.self)
-            let original = code.hasPrefix("R") || code.hasPrefix("C")
+            let hasOrigin = code.first == "R" || code.first == "C" || code.last == "R" || code.last == "C"
+            let original = hasOrigin
                 ? fields.next().map { String(decoding: $0, as: UTF8.self) } : nil
             if change.path.hasSuffix("/") {
                 guard entry.hasPrefix(change.path), code == "??" || code == "!!" else { return changed }
@@ -414,7 +515,11 @@ public enum GitSupport {
             if let name = names.first(where: { entry.hasPrefix($0 + "/") }) {
                 return "Cannot change '\(name)': a folder is now at that path. Refresh and use the folder's own row."
             }
-            if entry == change.path, !change.staged || original == change.originalPath, rowShows(change, code: code) {
+            let columnHasOrigin = change.staged
+                ? (code.first == "R" || code.first == "C")
+                : (code.last == "R" || code.last == "C")
+            let expectedOrigin = columnHasOrigin ? original : nil
+            if entry == change.path, expectedOrigin == change.originalPath, rowShows(change, code: code) {
                 if rewritesWorktree, change.staged, code.last != " ", code.last != "D" {
                     return "'\(change.path)' also has unstaged edits. Stage or discard them first, then try again."
                 }
@@ -455,7 +560,9 @@ public enum GitSupport {
     /// `--staged` describes the pending commit; plain `diff` covers the
     /// commit-everything fallback (untracked files produce no diff — the
     /// caller names them in the prompt's file list).
-    public static func diffArgs(staged: Bool) -> [String] { staged ? ["diff", "--staged"] : ["diff"] }
+    public static func diffArgs(staged: Bool) -> [String] {
+        staged ? ["diff", "--no-color", "--no-ext-diff", "--staged"] : ["diff", "--no-color", "--no-ext-diff"]
+    }
 
     /// `git show` file list for one commit: `STATUS<TAB>path` rows
     /// (`R100<TAB>old<TAB>new` carries both paths). `--diff-merges=
@@ -469,33 +576,71 @@ public enum GitSupport {
     /// emits whole files, letting the view fold unchanged regions itself
     /// (VSCode's `hideUnchangedRegions` behavior needs the full text).
     public static let diffContextLines = 100_000
+    /// Byte cap for diff output before UTF-8 decoding and row construction.
+    public static let maxDiffBytes = 4 * 1024 * 1024
+
+    /// Decodes at most `maxBytes` of UTF-8 diff data, trimming back to the last
+    /// complete line boundary when truncated.
+    public static func truncateUTF8ToLineBoundary(_ data: Data, maxBytes: Int) -> (text: String, truncated: Bool) {
+        guard data.count > maxBytes else {
+            return (String(decoding: data, as: UTF8.self), false)
+        }
+        let prefix = data.prefix(maxBytes)
+        if let lastNL = prefix.lastIndex(of: 0x0A) {
+            return (String(decoding: prefix[...lastNL], as: UTF8.self), true)
+        }
+        return (String(decoding: prefix, as: UTF8.self), true)
+    }
+
+    /// Lists untracked files inside an untracked folder row (`dir/`).
+    public static func untrackedFolderListArgs(_ path: String) -> [String] {
+        ["ls-files", "--others", "--exclude-standard", "-z", "--", literalPathspec(path)]
+    }
+
+    public static func parseNullSeparatedPaths(_ raw: String) -> [String] {
+        raw.utf8.split(separator: 0, omittingEmptySubsequences: true).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// Evaluates whether a diff subprocess succeeded. For `--no-index`, exit 1
+    /// means "files differ" only when stdout is non-empty or stderr is empty.
+    public static func diffCommandSucceeded(_ result: GitCommandResult, acceptsDifferences: Bool) -> Bool {
+        if result.code == 0 { return true }
+        if acceptsDifferences, result.code == 1 {
+            return !result.stdout.isEmpty || result.stderr.isEmpty
+        }
+        return false
+    }
 
     /// One file's patch inside a commit (`diff --git` header + hunks).
     public static func fileDiffArgs(_ hash: String, path: String) -> [String] {
-        ["show", "--format=", "--diff-merges=first-parent",
+        ["show", "--no-color", "--no-ext-diff", "--format=", "--diff-merges=first-parent",
          "--unified=\(diffContextLines)", hash, "--", literalPathspec(path)]
     }
 
     /// Every file's patch inside a commit — the "Open Changes" payload.
     public static func commitDiffArgs(_ hash: String) -> [String] {
-        ["show", "--format=", "--diff-merges=first-parent",
+        ["show", "--no-color", "--no-ext-diff", "--format=", "--diff-merges=first-parent",
          "--unified=\(diffContextLines)", hash]
     }
 
     /// One Changes row's patch: index ↔ worktree normally, HEAD ↔ index
     /// when `staged` (rename rows list both paths so git pairs them
-    /// instead of showing add+delete), and `--no-index` against
-    /// `/dev/null` for untracked files — which exits 1 when the file
-    /// differs, so callers treat codes 0 and 1 as success there.
+    /// instead of showing add+delete), `--ours` for conflicted rows so git
+    /// emits a standard two-way diff instead of combined `diff --cc`, and
+    /// `--no-index` against `/dev/null` for untracked files — which exits 1
+    /// when the file differs, so callers treat codes 0 and 1 as success there.
     public static func workingFileDiffArgs(_ change: GitChange) -> [String] {
         if change.kind == .untracked {
-            return ["diff", "--no-index", "--unified=\(diffContextLines)", "--", "/dev/null", change.path]
+            return ["diff", "--no-color", "--no-ext-diff", "--no-index", "--unified=\(diffContextLines)", "--", "/dev/null", change.path]
+        }
+        if change.kind == .conflicted {
+            return ["diff", "--no-color", "--no-ext-diff", "--ours", "--unified=\(diffContextLines)", "--", literalPathspec(change.path)]
         }
         if change.staged {
-            return ["diff", "--staged", "--unified=\(diffContextLines)", "--"]
+            return ["diff", "--no-color", "--no-ext-diff", "--staged", "--unified=\(diffContextLines)", "--"]
                 + ((change.originalPath.map { [$0] } ?? []) + [change.path]).map(literalPathspec)
         }
-        return ["diff", "--unified=\(diffContextLines)", "--", literalPathspec(change.path)]
+        return ["diff", "--no-color", "--no-ext-diff", "--unified=\(diffContextLines)", "--", literalPathspec(change.path)]
     }
 
     /// `commitFilesArgs` output → badge + path rows. Rename/copy rows end
@@ -514,11 +659,33 @@ public enum GitSupport {
             }
             return files
         }
-        return raw.split(separator: "\n").compactMap { line in
+        return splitLF(raw).compactMap { line in
             let fields = line.split(separator: "\t")
             guard fields.count >= 2, let code = fields[0].first else { return nil }
             let path = unquoteGitPath(String(fields[fields.count - 1]))
             return GitCommitFile(path: path, kind: kind(from: code))
+        }
+    }
+
+    /// Splits text on UTF-8 LF (`\n`), stripping a single trailing CR (`\r`)
+    /// from each line so CRLF files never merge into one Character grapheme.
+    private static func splitLF(_ raw: String) -> [String] {
+        raw.utf8.split(separator: 0x0A, omittingEmptySubsequences: false).map { slice in
+            let trimmed = slice.last == 0x0D ? slice.dropLast() : slice
+            return String(decoding: trimmed, as: UTF8.self)
+        }
+    }
+
+    private static func isBinaryMetaLine(_ line: String) -> Bool {
+        (line.hasPrefix("Binary files ") && line.hasSuffix(" differ")) || line == "GIT binary patch"
+    }
+
+    /// True when parsed diff rows contain a git binary-file metadata header
+    /// (ignoring any text lines inside hunks).
+    public static func isBinaryDiff(_ rows: [GitDiffRow]) -> Bool {
+        rows.contains {
+            if case let .meta(line) = $0 { return isBinaryMetaLine(line) }
+            return false
         }
     }
 
@@ -545,8 +712,7 @@ public enum GitSupport {
             added.removeAll()
         }
 
-        for rawLine in raw.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = String(rawLine)
+        for line in splitLF(raw) {
             if line.hasPrefix("@@") {
                 flush()
                 (oldLine, newLine) = hunkStarts(line)
@@ -639,8 +805,7 @@ public enum GitSupport {
         var blocks: [(path: String, binary: Bool, text: String)] = []
         var current = ""
         var inFile = false
-        for rawLine in raw.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = String(rawLine)
+        for line in splitLF(raw) {
             if line.hasPrefix("diff --git ") {
                 if !current.isEmpty { blocks.append(block(current)); current = "" }
                 inFile = true
@@ -653,26 +818,27 @@ public enum GitSupport {
         func block(_ text: String) -> (path: String, binary: Bool, text: String) {
             var path = ""
             var binary = false
-            for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            var fallbackMinusPath = ""
+            for line in splitLF(text) {
+                // Stop scanning metadata once the first hunk begins so added
+                // content lines (e.g. `++ b/foo` or `Binary files ...`) never
+                // overwrite the file path or binary flag.
+                if line.hasPrefix("@@") { break }
                 if line.hasPrefix("+++ "), line != "+++ /dev/null" {
                     path = patchPath(String(line.dropFirst(4)), prefix: "b/")
+                } else if line.hasPrefix("--- "), line != "--- /dev/null", fallbackMinusPath.isEmpty {
+                    fallbackMinusPath = patchPath(String(line.dropFirst(4)), prefix: "a/")
                 } else if line.hasPrefix("rename to ") {
                     path = unquoteGitPath(String(line.dropFirst(10)))
                 } else if line.hasPrefix("copy to ") {
                     path = unquoteGitPath(String(line.dropFirst(8)))
-                } else if line.hasPrefix("Binary files") {
+                } else if isBinaryMetaLine(line) {
                     binary = true
                 } else if path.isEmpty, line.hasPrefix("diff --git ") {
                     path = diffHeaderPath(String(line.dropFirst(11)))
                 }
             }
-            if path.isEmpty {
-                for line in text.split(separator: "\n", omittingEmptySubsequences: false)
-                where line.hasPrefix("--- ") && line != "--- /dev/null" {
-                    path = patchPath(String(line.dropFirst(4)), prefix: "a/")
-                    break
-                }
-            }
+            if path.isEmpty { path = fallbackMinusPath }
             return (path, binary, text)
         }
     }
@@ -955,8 +1121,10 @@ public enum GitSupport {
             let x = Character(UnicodeScalar(xByte))
             let y = Character(UnicodeScalar(yByte))
             let path = String(decoding: field.dropFirst(3), as: UTF8.self)
+            let xHasOrigin = x == "R" || x == "C"
+            let yHasOrigin = y == "R" || y == "C"
             var originalPath: String?
-            if x == "R" || x == "C", let original = fields.next() {
+            if xHasOrigin || yHasOrigin, let original = fields.next() {
                 originalPath = String(decoding: original, as: UTF8.self)
             }
             if x == "?" && y == "?" {
@@ -969,10 +1137,10 @@ public enum GitSupport {
                 continue
             }
             if x != " " {
-                staged.append(GitChange(path: path, originalPath: originalPath, kind: kind(from: x), staged: true))
+                staged.append(GitChange(path: path, originalPath: xHasOrigin ? originalPath : nil, kind: kind(from: x), staged: true))
             }
             if y != " " {
-                unstaged.append(GitChange(path: path, originalPath: nil, kind: kind(from: y), staged: false))
+                unstaged.append(GitChange(path: path, originalPath: yHasOrigin ? originalPath : nil, kind: kind(from: y), staged: false))
             }
         }
         let repoName = root.split(separator: "/").last.map(String.init) ?? root
@@ -1041,13 +1209,13 @@ public enum GitSupport {
             var isHead = false
             for decoration in fields[3].split(separator: ",") {
                 var d = decoration.trimmingCharacters(in: .whitespaces)
-                if d.hasPrefix("HEAD") {
+                if d == "HEAD" {
                     isHead = true
-                    if let arrow = d.range(of: " -> ") {
-                        d = String(d[arrow.upperBound...])
-                    } else {
-                        continue
-                    }
+                    continue
+                }
+                if d.hasPrefix("HEAD -> ") {
+                    isHead = true
+                    d = String(d.dropFirst("HEAD -> ".count))
                 }
                 if !d.isEmpty { refs.append(d) }
             }
@@ -1070,7 +1238,7 @@ public enum GitSupport {
     }
 
     public static func parseBranches(_ raw: String) -> [String] {
-        raw.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        splitLF(raw).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
     /// `git show HEAD:<relPath>` argv to fetch the committed blob for gutter diffing.
@@ -1192,7 +1360,7 @@ public enum GitSupport {
     }
 
     public static func parseStashList(_ raw: String) -> [GitStashEntry] {
-        raw.split(separator: "\n").compactMap { line in
+        splitLF(raw).compactMap { line in
             let parts = line.split(separator: "\u{1f}", maxSplits: 3, omittingEmptySubsequences: false)
             guard parts.count >= 2 else { return nil }
             let oid = parts[0].trimmingCharacters(in: .whitespaces)
@@ -1210,7 +1378,7 @@ public enum GitSupport {
     }
 
     public static func parseBlamePorcelain(_ raw: String) -> GitBlameLine? {
-        let lines = raw.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = splitLF(raw)
         guard let header = lines.first,
               let fullHash = header.split(whereSeparator: \.isWhitespace).first,
               fullHash.count >= 7,

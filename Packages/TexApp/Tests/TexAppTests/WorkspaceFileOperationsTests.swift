@@ -418,4 +418,126 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertTrue(cancel.cancelled)
         XCTAssertTrue(cancel.items.isEmpty)
     }
+
+    // MARK: - Round-6 reference updater fixes
+
+    func testReferenceUpdaterTracksBuildRootWhenMainMovesWithItsChapters() {
+        let mainTex = "\\documentclass{article}\n\\begin{document}\n\\input{chapters/intro}\n\\include{chapters/method}\n\\end{document}\n"
+        let existing: Set<String> = ["main.tex", "chapters/intro.tex", "chapters/method.tex"]
+        let together = TeXReferencePlan(
+            files: ["main.tex": mainTex],
+            moves: [("chapters", "src/chapters", true), ("main.tex", "src/main.tex", false)],
+            existingPaths: existing,
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(together.updates, [])
+
+        let folderMoved = TeXReferencePlan(
+            files: ["paper/main.tex": mainTex],
+            moves: [("paper", "archive/paper", true)],
+            existingPaths: ["paper/main.tex", "paper/chapters/intro.tex", "paper/chapters/method.tex"],
+            buildRootDirectory: "paper",
+            buildSourcePath: "paper/main.tex"
+        )
+        XCTAssertEqual(folderMoved.updates, [])
+
+        let mainAlone = TeXReferencePlan(
+            files: ["main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{chapters/intro}\n\\end{document}\n"],
+            moves: [("main.tex", "src/main.tex", false)],
+            existingPaths: ["main.tex", "chapters/intro.tex"],
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(mainAlone.updates.first?.updatedText, "\\documentclass{article}\n\\begin{document}\n\\input{../chapters/intro}\n\\end{document}\n")
+    }
+
+    func testReferenceUpdaterIsolatesIndependentDocumentsInSeparateFolders() {
+        let files = [
+            "paper/main.tex": "\\documentclass{article}\n\\input{sections/intro}\n\\includegraphics{figures/arch}\n",
+            "slides/main.tex": "\\documentclass{beamer}\n\\input{sections/intro}\n\\includegraphics{figures/arch}\n",
+        ]
+        let existing: Set<String> = [
+            "paper/main.tex", "paper/sections/intro.tex", "paper/figures/arch.pdf",
+            "slides/main.tex", "slides/sections/intro.tex", "slides/figures/arch.pdf",
+        ]
+        let updates = TeXReferenceUpdater.planUpdates(
+            files: files,
+            moves: [("paper/sections/intro.tex", "paper/sections/introduction.tex", false)],
+            existingPaths: existing,
+            buildRootDirectory: "paper",
+            buildSourcePath: "paper/main.tex"
+        )
+        XCTAssertEqual(updates.map(\.fileRelativePath), ["paper/main.tex"])
+        XCTAssertEqual(updates.first?.updatedText, "\\documentclass{article}\n\\input{sections/introduction}\n\\includegraphics{figures/arch}\n")
+    }
+
+    func testReferenceUpdaterRewritesIncludeonlyGraphicspathListingsPdfImportAndMagicRoot() {
+        let files = [
+            "main.tex": """
+            \\includeonly{chapters/intro, chapters/method}
+            \\graphicspath{{figs/}{other/}}
+            \\begin{document}
+            \\include{chapters/intro}
+            \\lstinputlisting[language=Python]{code.py}
+            \\verbatiminput{notes.txt}
+            \\includepdf[pages=-]{appendix}
+            \\import{ch/}{two}
+            \\end{document}
+            """,
+            "chap.tex": "% !TEX root = main.tex\nBODY\n",
+        ]
+        let existing: Set<String> = [
+            "main.tex", "chap.tex", "chapters/intro.tex", "chapters/method.tex",
+            "figs/plot.pdf", "code.py", "notes.txt", "appendix.pdf", "ch/two.tex",
+        ]
+        let updates = TeXReferenceUpdater.planUpdates(
+            files: files,
+            moves: [
+                ("chapters/intro.tex", "chapters/background.tex", false),
+                ("figs", "figures", true),
+                ("code.py", "src/code.py", false),
+                ("notes.txt", "docs/notes.txt", false),
+                ("appendix.pdf", "pdf/appendix.pdf", false),
+                ("ch", "parts", true),
+                ("main.tex", "thesis.tex", false),
+            ],
+            existingPaths: existing,
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        let mainOut = updates.first { $0.fileRelativePath == "main.tex" }?.updatedText ?? ""
+        XCTAssertTrue(mainOut.contains("\\includeonly{chapters/background, chapters/method}"), mainOut)
+        XCTAssertTrue(mainOut.contains("\\graphicspath{{figures/}{other/}}"), mainOut)
+        XCTAssertTrue(mainOut.contains("\\include{chapters/background}"), mainOut)
+        XCTAssertTrue(mainOut.contains("\\lstinputlisting[language=Python]{src/code.py}"), mainOut)
+        XCTAssertTrue(mainOut.contains("\\verbatiminput{docs/notes.txt}"), mainOut)
+        XCTAssertTrue(mainOut.contains("\\includepdf[pages=-]{pdf/appendix}"), mainOut)
+        XCTAssertTrue(mainOut.contains("\\import{parts/}{two}"), mainOut)
+        XCTAssertEqual(updates.first { $0.fileRelativePath == "chap.tex" }?.updatedText, "% !TEX root = thesis.tex\nBODY\n")
+    }
+
+    func testReferenceUpdaterRefusesTeXUnsafeNamesAndDropsDisplacedFiles() {
+        XCTAssertEqual(
+            plan(["main.tex": "\\input{results}\\input{other}\n"], "results.tex", "results 100%.tex", existing: ["main.tex", "results.tex", "other.tex"]),
+            []
+        )
+        XCTAssertEqual(
+            plan(["main.tex": "\\input{results}\n"], "results.tex", "res}ults.tex", existing: ["main.tex", "results.tex"]),
+            []
+        )
+        XCTAssertEqual(
+            plan(["main.tex": "\\bibliography{refs}\n"], "refs.bib", "refs,old.bib", existing: ["main.tex", "refs.bib"]),
+            []
+        )
+
+        let displaced = TeXReferenceUpdater.planUpdates(
+            files: ["a/x.tex": "A \\input{a/y}\n", "z/x.tex": "Z \\input{a/y}\n"],
+            moves: [("a/x.tex", "z/x.tex", false), ("a/y.tex", "z/y.tex", false)],
+            existingPaths: ["a/x.tex", "a/y.tex", "z/x.tex"],
+            buildRootDirectory: ""
+        )
+        XCTAssertEqual(displaced.map(\.fileRelativePath), ["a/x.tex"])
+        XCTAssertEqual(displaced.first?.updatedText, "A \\input{z/y}\n")
+    }
 }

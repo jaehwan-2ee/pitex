@@ -48,9 +48,44 @@ public enum WritingTools {
         }
     }
 
-    /// `text`, the buffer of `document`, formatted by tex-fmt, else latexindent.
+    /// `text`, the buffer of `document`, formatted by tex-fmt, else latexindent,
+    /// with line endings normalized to match `text`'s own line ending.
     public static func format(text: String, document: URL, environment: EnvironmentPolicy) async throws -> String {
-        try await run(formatters, text: text, document: document, environment: environment).output
+        let raw = try await run(formatters, text: text, document: document, environment: environment).output
+        return normalizeLineEndings(raw, matching: text)
+    }
+
+    /// Rewrites every line break (`\r\n`, lone `\r`, or `\n`) in `output` to
+    /// `source`'s first line break (`\r\n`, `\r`, or `\n`, defaulting to `\n`).
+    public static func normalizeLineEndings(_ output: String, matching source: String) -> String {
+        let target: [UInt8] = {
+            let bytes = Array(source.utf8)
+            var i = 0
+            while i < bytes.count {
+                if bytes[i] == 10 { return [10] }
+                if bytes[i] == 13 { return i + 1 < bytes.count && bytes[i + 1] == 10 ? [13, 10] : [13] }
+                i += 1
+            }
+            return [10]
+        }()
+        let inBytes = Array(output.utf8)
+        var outBytes: [UInt8] = []
+        outBytes.reserveCapacity(inBytes.count + 16)
+        var i = 0
+        while i < inBytes.count {
+            let b = inBytes[i]
+            if b == 13 {
+                outBytes.append(contentsOf: target)
+                i += (i + 1 < inBytes.count && inBytes[i + 1] == 10) ? 2 : 1
+            } else if b == 10 {
+                outBytes.append(contentsOf: target)
+                i += 1
+            } else {
+                outBytes.append(b)
+                i += 1
+            }
+        }
+        return String(decoding: outBytes, as: UTF8.self)
     }
 
     /// The caret offset in `formatted` on the same line as `location` in

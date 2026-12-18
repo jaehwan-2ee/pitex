@@ -364,4 +364,20 @@ final class LiveCompileSchedulerTests: XCTestCase {
         XCTAssertTrue(scheduler.completed(token: live, nowMs: 800, composing: false).requests.isEmpty)
         XCTAssertNil(manualStart(scheduler.requestManual(target: nil)).target)
     }
+
+    func testInvalidatePreservingQueuedManualKeepsCapturedTargetAcrossTabSwitch() {
+        let a = URL(fileURLWithPath: "/project/a.tex")
+        var scheduler = makeEnabled()
+        let first = manualStart(scheduler.requestManual(target: a))
+        // Queue a second manual build of A while the first is still active.
+        XCTAssertTrue(scheduler.requestManual(target: a).isEmpty)
+        XCTAssertTrue(scheduler.hasPendingWork)
+        // An in-project tab switch retires live work without dropping the explicit manual request.
+        XCTAssertTrue(scheduler.invalidate(clearQueuedManual: false).isEmpty)
+        XCTAssertTrue(scheduler.hasPendingWork)
+        let (status, requests) = scheduler.completed(token: first, nowMs: 1_000, composing: false)
+        XCTAssertEqual(status, .current(first))
+        let second = manualStart(requests)
+        XCTAssertEqual(second.target, a)
+    }
 }

@@ -60,6 +60,19 @@ public actor DocumentSessionRegistry {
     private struct Key: Hashable, Sendable {
         let canonicalProjectRoot: String
         let path: NormalizedRelativePath
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.canonicalProjectRoot.utf8.elementsEqual(rhs.canonicalProjectRoot.utf8)
+                && lhs.path == rhs.path
+        }
+
+        func hash(into hasher: inout Hasher) {
+            var rootCopy = canonicalProjectRoot
+            rootCopy.withUTF8 { buffer in
+                hasher.combine(bytes: UnsafeRawBufferPointer(buffer))
+            }
+            hasher.combine(path)
+        }
     }
 
     private var sessions: [Key: DocumentSession] = [:]
@@ -122,7 +135,13 @@ public actor DocumentSessionRegistry {
             return false
         }
         sessions.removeValue(forKey: key)
+        session.retire()
         return true
+    }
+
+    public func contains(projectRoot: URL, session: DocumentSession) throws -> Bool {
+        let key = try makeKey(projectRoot: projectRoot, path: session.path)
+        return sessions[key] === session
     }
 
     public func session(

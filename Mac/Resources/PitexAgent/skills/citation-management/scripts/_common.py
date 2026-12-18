@@ -42,6 +42,10 @@ _NON_ENTRY_TYPES = {'string', 'comment', 'preamble'}
 _FIELD_NAME = re.compile(r'\s*([A-Za-z][A-Za-z0-9_+:.-]*)\s*=\s*(.*)$', re.DOTALL)
 
 
+class BibTeXParseError(ValueError):
+    """Raised when a BibTeX file contains an unterminated or malformed entry."""
+
+
 def _is_outer_braced(value: str) -> bool:
     """True when the whole value is wrapped in one matched brace pair."""
     if not (value.startswith('{') and value.endswith('}')):
@@ -59,14 +63,40 @@ def _is_outer_braced(value: str) -> bool:
     return False
 
 
-def _unwrap(value: str) -> str:
-    """Strip one layer of delimiters, preserving any nested braces inside."""
+def _is_outer_quoted(value: str) -> bool:
+    """True when the whole value is wrapped in one matched double-quote pair."""
+    if len(value) < 2 or not (value.startswith('"') and value.endswith('"')):
+        return False
+    depth = 0
+    for index in range(1, len(value)):
+        char = value[index]
+        if char == '{':
+            depth += 1
+        elif char == '}':
+            depth = max(0, depth - 1)
+        elif char == '"' and depth == 0:
+            return index == len(value) - 1
+    return False
+
+
+def _unwrap_with_kind(value: str) -> tuple[str, bool]:
+    """Return (unwrapped_value, is_expression) for a BibTeX field value.
+
+    Values wrapped in outer braces or quotes are unwrapped as literal text.
+    Bare macros (``jan``, ``jgr``), numbers, and ``#`` concatenations are kept
+    as raw BibTeX expressions so rendering does not quote them into literals.
+    """
     value = value.strip()
     if _is_outer_braced(value):
-        return value[1:-1].strip()
-    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-        return value[1:-1].strip()
-    return value
+        return value[1:-1].strip(), False
+    if _is_outer_quoted(value):
+        return value[1:-1].strip(), False
+    return value, True
+
+
+def _unwrap(value: str) -> str:
+    """Strip one layer of delimiters, preserving any nested braces inside."""
+    return _unwrap_with_kind(value)[0]
 
 
 def _split_top_level(body: str) -> List[str]:
@@ -94,13 +124,15 @@ def _split_top_level(body: str) -> List[str]:
     return parts
 
 
-def parse_bibtex(content: str) -> List[Dict]:
-    """Parse BibTeX source into entry dictionaries.
+def parse_bibtex_document(content: str, *, strict: bool = True) -> tuple[List[str], List[Dict]]:
+    """Parse BibTeX source into ``(non_entry_blocks, entries)``.
 
-    Each entry is ``{'type', 'key', 'fields', 'raw'}`` with ``fields`` an
-    ``OrderedDict`` of lowercased field names to their unwrapped values.
-    Malformed or unterminated entries are skipped rather than raised on.
+    ``non_entry_blocks`` preserves ``@string``, ``@preamble``, and ``@comment``
+    blocks verbatim in source order. Each entry is
+    ``{'type', 'key', 'fields', 'expr_fields', 'raw'}``.
+    When ``strict`` is True, an unterminated entry raises ``BibTeXParseError``.
     """
+    non_entries: List[str] = []
     entries: List[Dict] = []
     length = len(content)
     position = 0
@@ -145,12 +177,17 @@ def parse_bibtex(content: str) -> List[Dict]:
             scan += 1
 
         if end < 0:
-            # Unterminated entry: nothing reliable left to read.
+            if strict:
+                line_no = content.count('\n', 0, at) + 1
+                raise BibTeXParseError(
+                    f'Unterminated @{entry_type} entry starting at line {line_no}'
+                )
             break
 
         position = end + 1
 
         if entry_type in _NON_ENTRY_TYPES:
+            non_entries.append(content[at:end + 1])
             continue
 
         body = content[cursor + 1:end]
@@ -164,21 +201,38 @@ def parse_bibtex(content: str) -> List[Dict]:
             continue
 
         fields: "OrderedDict[str, str]" = OrderedDict()
+        expr_fields: set[str] = set()
         for chunk in chunks[1:]:
             if not chunk.strip():
                 continue
             match = _FIELD_NAME.match(chunk)
             if not match:
                 continue
-            fields[match.group(1).lower()] = _unwrap(match.group(2))
+            field_name = match.group(1).lower()
+            unwrapped, is_expr = _unwrap_with_kind(match.group(2))
+            fields[field_name] = unwrapped
+            if is_expr:
+                expr_fields.add(field_name)
 
         entries.append({
             'type': entry_type,
             'key': citation_key_text,
             'fields': fields,
+            'expr_fields': expr_fields,
             'raw': content[at:end + 1],
         })
 
+    return non_entries, entries
+
+
+def parse_bibtex(content: str) -> List[Dict]:
+    """Parse BibTeX source into entry dictionaries.
+
+    Each entry is ``{'type', 'key', 'fields', 'expr_fields', 'raw'}`` with
+    ``fields`` an ``OrderedDict`` of lowercased field names to their unwrapped
+    values. Malformed or unterminated entries stop the scan rather than raising.
+    """
+    _, entries = parse_bibtex_document(content, strict=False)
     return entries
 
 
@@ -192,11 +246,18 @@ def parse_bibtex_file(filepath: str) -> List[Dict]:
         return []
 
 
-def render_entry(entry_type: str, key: str, fields: Dict[str, str]) -> str:
+def render_entry(
+    entry_type: str,
+    key: str,
+    fields: Dict[str, str],
+    expr_fields: Optional[set[str]] = None,
+) -> str:
     """Render one entry with fields in a stable order and aligned values.
 
     Empty values are dropped, so callers can pass a dictionary built from
-    metadata that may or may not have been populated.
+    metadata that may or may not have been populated. Fields named in
+    ``expr_fields`` are emitted without outer braces (preserving bare macros
+    and ``#`` concatenations).
     """
     present = OrderedDict()
     for name in FIELD_ORDER:
@@ -210,9 +271,15 @@ def render_entry(entry_type: str, key: str, fields: Dict[str, str]) -> str:
     if not present:
         return f'@{entry_type}{{{key},\n}}'
 
+    exprs = expr_fields or set()
     width = max(len(name) for name in present)
     lines = [f'@{entry_type}{{{key},']
-    rendered = [f'  {name.ljust(width)} = {{{value}}}' for name, value in present.items()]
+    rendered = [
+        f'  {name.ljust(width)} = {value}'
+        if name in exprs
+        else f'  {name.ljust(width)} = {{{value}}}'
+        for name, value in present.items()
+    ]
     lines.append(',\n'.join(rendered))
     lines.append('}')
     return '\n'.join(lines)

@@ -379,6 +379,10 @@ private func makeReader(
 public final class ReaderStop: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
+    /// Cap on bytes drained after `stop()` while a live writer still holds
+    /// the pipe open (`POLLHUP` clear), so a flooding descendant cannot spin
+    /// forever while already-queued output from an exited child still drains.
+    private var postStopBytesRemaining = 1 << 20
 
     public init() {}
 
@@ -392,14 +396,38 @@ public final class ReaderStop: @unchecked Sendable {
         return stopped
     }
 
+    private func canDrainPostStop(hungUp: Bool) -> Bool {
+        if hungUp { return true }
+        lock.lock(); defer { lock.unlock() }
+        return postStopBytesRemaining > 0
+    }
+
+    private func recordPostStopBytes(_ count: Int, hungUp: Bool) {
+        guard !hungUp else { return }
+        lock.lock(); defer { lock.unlock() }
+        postStopBytesRemaining = max(0, postStopBytesRemaining - count)
+    }
+
     /// The next bytes from the pipe `fd`, or nil at its end, on a read
-    /// error, or once stopped. Blocks the calling thread, never in read():
-    /// it waits in short polls so a stop is seen within 50 ms.
+    /// error, or once stopped with no ready bytes left. Blocks the calling
+    /// thread, never in read(): it waits in short polls so a stop is seen
+    /// within 50 ms, and after `stop()` still drains bytes already queued
+    /// in the pipe without waiting on lingering descendants.
     public func read(_ fd: Int32) -> Data? {
         var entry = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         while true {
+            var drainingAfterStop = false
+            var hungUp = false
             while true {
-                if isStopped { return nil }
+                entry.revents = 0
+                if isStopped {
+                    let ready = poll(&entry, 1, 0)
+                    guard ready > 0, (entry.revents & Int16(POLLIN)) != 0 else { return nil }
+                    hungUp = (entry.revents & Int16(POLLHUP)) != 0
+                    guard canDrainPostStop(hungUp: hungUp) else { return nil }
+                    drainingAfterStop = true
+                    break
+                }
                 let ready = poll(&entry, 1, 50)
                 if ready > 0 || (ready < 0 && errno != EINTR) { break }
             }
@@ -407,7 +435,10 @@ public final class ReaderStop: @unchecked Sendable {
             let count = buffer.withUnsafeMutableBytes { rawBuffer in
                 systemRead(fd, rawBuffer.baseAddress!, rawBuffer.count)
             }
-            if count > 0 { return Data(buffer.prefix(count)) }
+            if count > 0 {
+                if drainingAfterStop { recordPostStopBytes(count, hungUp: hungUp) }
+                return Data(buffer.prefix(count))
+            }
             if count == 0 || errno != EINTR { return nil }
         }
     }
@@ -443,10 +474,15 @@ private actor ProcessControl {
     }
 
     func requestStop(_ reason: ProcessStopReason) {
+        // R6M-67: once the process has already exited, a late timeout or
+        // cancel only stops waiting on lingering pipe holders; it must not
+        // overwrite the exit's stop reason (e.g. turning exit-0 into timedOut).
+        if exited {
+            readers.stop()
+            return
+        }
         guard stopReason == .completed else { return }
         stopReason = reason
-        // The process is gone and only its output is still open: stop reading.
-        guard !exited else { return readers.stop() }
         signalProcessGroup(SIGTERM)
         let pid = pid
         let gracePeriod = gracePeriod

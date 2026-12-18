@@ -290,11 +290,13 @@ final class SubmissionBundleTests: XCTestCase {
         }
         XCTAssertEqual(try String(contentsOf: live, encoding: .utf8), "live")
 
-        // A LaTeX run after the edit wrote current control files: they rebuild the newest .bbl.
+        // A LaTeX run after the edit wrote current control files: they rebuild into staging without overwriting the project .bbl.
         try setModified(aux, 4)
         let rebuilt = try XCTUnwrap(try SubmissionBundle.bblURL(main: main, root: root, files: files, path: bin.path))
-        XCTAssertEqual(rebuilt.path, live.path)
-        XCTAssertTrue(try String(contentsOf: live, encoding: .utf8).contains("\\citation{new}"))
+        XCTAssertNotEqual(rebuilt.path, live.path)
+        XCTAssertTrue(try String(contentsOf: rebuilt, encoding: .utf8).contains("\\citation{new}"))
+        XCTAssertEqual(try String(contentsOf: live, encoding: .utf8), "live")
+        try? fm.removeItem(at: rebuilt.deletingLastPathComponent())
     }
 
     func testReferencesReadImportsAndListsBrokenByComments() {
@@ -730,5 +732,152 @@ final class SubmissionBundleTests: XCTestCase {
             "/p/paper/chap.tex", "/p/paper/lost.tex", "/usr/share/texmf/tex/latex/base/article.cls", "/other/ spaced name.tex",
         ])
         XCTAssertEqual(SubmissionBundle.recordedInputs(""), [])
+    }
+
+    // MARK: - Round-6 fixes
+
+    func testStripCommentsPreservesExpandedInlineLiteralsAndCodeEnvironments() {
+        let cases: [(String, String)] = [
+            ("\\mintinline{c}{printf(\"%d\")} after % drop\n", "\\mintinline{c}{printf(\"%d\")} after %\n"),
+            ("\\Verb|50% off| after % drop\n", "\\Verb|50% off| after %\n"),
+            ("\\path|a%b| after % drop\n", "\\path|a%b| after %\n"),
+            ("\\nolinkurl{a%b} \\nolinkurl|c%d| % drop\n", "\\nolinkurl{a%b} \\nolinkurl|c%d| %\n"),
+            ("\\doi{10.1/a%3Cb} after % drop\n", "\\doi{10.1/a%3Cb} after %\n"),
+            ("\\verb a%b  after % drop\n", "\\verb a%b  after %\n"),
+            ("\\begin{luacode*}\ns = string.format(\"%d\", 3)\n\\end{luacode*} % drop\n",
+             "\\begin{luacode*}\ns = string.format(\"%d\", 3)\n\\end{luacode*} %\n"),
+            ("\\begin{filecontents*}[overwrite]{rates.csv}\n10%,20%\n\\end{filecontents*}\n",
+             "\\begin{filecontents*}[overwrite]{rates.csv}\n10%,20%\n\\end{filecontents*}\n"),
+            ("\\begin{tcblisting}{}\na % b\n\\end{tcblisting}\n",
+             "\\begin{tcblisting}{}\na % b\n\\end{tcblisting}\n"),
+        ]
+        for (input, expected) in cases {
+            let stripped = SubmissionBundle.stripComments(input)
+            XCTAssertEqual(stripped, expected, input)
+            XCTAssertEqual(SubmissionBundle.stripComments(stripped), stripped, input)
+        }
+    }
+
+    func testFlattenRefusesIncludeonlyAndDirectivesInsideLiteralSpans() throws {
+        let root = try fixture()
+        let main = root.appendingPathComponent("main.tex")
+        let ch1 = root.appendingPathComponent("sections/intro.tex")
+        let bin = try fakeLatexpand("echo flattened", in: root)
+
+        try "\\documentclass{article}\n\\includeonly{sections/intro}\n\\begin{document}\n\\include{sections/intro}\n\\end{document}\n"
+            .write(to: main, atomically: true, encoding: .utf8)
+        XCTAssertNil(SubmissionBundle.flatten(root: root, main: main, files: [main, ch1], bbl: nil, path: bin))
+
+        try "\\begin{verbatim}\n\\input{sections/intro}\n\\end{verbatim}\n\\input{sections/intro}\n"
+            .write(to: main, atomically: true, encoding: .utf8)
+        XCTAssertNil(SubmissionBundle.flatten(root: root, main: main, files: [main, ch1], bbl: nil, path: bin))
+
+        try "Example: \\verb|\\input{sections/intro}|\n\\input{sections/intro}\n"
+            .write(to: main, atomically: true, encoding: .utf8)
+        XCTAssertNil(SubmissionBundle.flatten(root: root, main: main, files: [main, ch1], bbl: nil, path: bin))
+    }
+
+    func testFlattenStagesFinalNewlineStripsCommentedBibAndSkipsExpandBBLForBiblatex() throws {
+        let root = try fixture()
+        let main = root.appendingPathComponent("main.tex")
+        let a = root.appendingPathComponent("a.tex")
+        let bbl = root.appendingPathComponent("main.bbl")
+
+        // R6M-48: included file without trailing newline is staged with a trailing newline.
+        try "\\input{a}\n\nSecond paragraph.\n".write(to: main, atomically: true, encoding: .utf8)
+        try "First paragraph.".write(to: a, atomically: true, encoding: .utf8)
+        let catA = try fakeLatexpand("/bin/cat a.tex", in: root)
+        XCTAssertEqual(SubmissionBundle.flatten(root: root, main: main, files: [main, a], bbl: nil, path: catA), "First paragraph.\n")
+
+        // R6M-50: commented \bibliography is stripped before latexpand --expand-bbl sees it.
+        try "\\documentclass{article}\n\\begin{document}\n%\\bibliography{sample-base}\n\\bibliography{refs}\n\\end{document}\n"
+            .write(to: main, atomically: true, encoding: .utf8)
+        let catMain = try fakeLatexpand("/bin/cat main.tex", in: root)
+        let stagedMain = try XCTUnwrap(SubmissionBundle.flatten(root: root, main: main, files: [main], bbl: bbl, path: catMain))
+        XCTAssertFalse(stagedMain.contains("sample-base"))
+        XCTAssertTrue(stagedMain.contains("\\bibliography{refs}"))
+
+        // R6BM-06: biblatex .bbl is not passed to --expand-bbl.
+        try "\\documentclass{article}\n\\usepackage[backend=biber]{biblatex}\n\\bibliography{refs}\n\\begin{document}\n\\printbibliography\n\\end{document}\n"
+            .write(to: main, atomically: true, encoding: .utf8)
+        try "% $ biblatex auxiliary file $\n\\refsection{0}\n".write(to: bbl, atomically: true, encoding: .utf8)
+        let echoArgs = try fakeLatexpand("printf '%s\\n' \"$*\"", in: root)
+        let args = try XCTUnwrap(SubmissionBundle.flatten(root: root, main: main, files: [main], bbl: bbl, path: echoArgs))
+        XCTAssertFalse(args.contains("--expand-bbl"), args)
+    }
+
+    func testExportFailsWhenResolvedInputLiesOutsideProjectRoot() throws {
+        let root = try fixture()
+        let main = root.appendingPathComponent("main.tex")
+        let outside = root.deletingLastPathComponent().appendingPathComponent("outside.tex")
+        let zip = root.appendingPathComponent("out.zip")
+        XCTAssertThrowsError(try SubmissionBundle.export(
+            root: root, main: main, files: [main, outside], missingFigures: [], destination: zip, path: "/nonexistent"
+        )) { error in
+            XCTAssertEqual((error as? SubmissionBundle.OutsideRootInputError)?.paths, ["../outside.tex"])
+        }
+    }
+
+    func testHandEditedBBLIsPreservedAndRebuiltBBLDoesNotOverwriteProject() throws {
+        let root = try fixture()
+        let fm = FileManager.default
+        let main = root.appendingPathComponent("main.tex")
+        let bib = root.appendingPathComponent("refs.bib")
+        let bbl = root.appendingPathComponent("main.bbl")
+        let blg = root.appendingPathComponent("main.blg")
+        let aux = root.appendingPathComponent("main.aux")
+        try "\\begin{thebibliography}{1}\n\\bibitem{k} HAND-EDITED.\n\\end{thebibliography}\n".write(to: bbl, atomically: true, encoding: .utf8)
+        try "This is BibTeX, Version 0.99d\n".write(to: blg, atomically: true, encoding: .utf8)
+        try "\\citation{k}\n\\gdef\\@abspage@last{1}\n".write(to: aux, atomically: true, encoding: .utf8)
+        let bin = root.appendingPathComponent("bin")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        let bibtex = bin.appendingPathComponent("bibtex")
+        try "#!/bin/sh\nprintf '%s\\n' 'REBUILT' > \"$1.bbl\"\n".write(to: bibtex, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bibtex.path)
+
+        let now = Date()
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-40)], ofItemAtPath: bib.path)
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-30)], ofItemAtPath: blg.path)
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-20)], ofItemAtPath: bbl.path)
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-10)], ofItemAtPath: main.path)
+        try fm.setAttributes([.modificationDate: now], ofItemAtPath: aux.path)
+
+        let kept = try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib], path: bin.path)
+        XCTAssertEqual(kept?.path, bbl.path)
+        XCTAssertTrue(try String(contentsOf: bbl, encoding: .utf8).contains("HAND-EDITED"))
+
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(5)], ofItemAtPath: bib.path)
+        let staged = try XCTUnwrap(try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib], path: bin.path))
+        XCTAssertNotEqual(staged.path, bbl.path)
+        XCTAssertEqual(try String(contentsOf: staged, encoding: .utf8), "REBUILT\n")
+        XCTAssertTrue(try String(contentsOf: bbl, encoding: .utf8).contains("HAND-EDITED"))
+        try? fm.removeItem(at: staged.deletingLastPathComponent())
+    }
+
+    func testRecordedProjectInputsExtractsInRootInputsAndReportsMissing() throws {
+        let root = try fixture()
+        let py = root.appendingPathComponent("code/a.py")
+        try FileManager.default.createDirectory(at: py.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "print(1)\n".write(to: py, atomically: true, encoding: .utf8)
+        let fls = """
+        PWD \(root.path)
+        INPUT ./main.tex
+        INPUT ./code/a.py
+        INPUT ./missing.pdf
+        INPUT ./main.aux
+        OUTPUT ./main.aux
+        OUTPUT ./main.pdf
+        INPUT /usr/share/texlive/article.cls
+        """
+        let result = SubmissionBundle.recordedProjectInputs(fls, root: root)
+        XCTAssertEqual(result.inputs.map(\.lastPathComponent).sorted(), ["a.py", "main.tex"])
+        XCTAssertEqual(result.missing.map(\.lastPathComponent), ["missing.pdf"])
+    }
+
+    func testGraphicFilesSearchPrefixesWinOverRootFallback() {
+        let found = SubmissionBundle.graphicFiles("plot", mainDirectory: "", graphicsPaths: [[]], searchPrefixes: ["ch1/"]) {
+            ["plot.pdf", "ch1/plot.pdf"].contains($0)
+        }
+        XCTAssertEqual(found, ["ch1/plot.pdf"])
     }
 }

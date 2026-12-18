@@ -206,7 +206,11 @@ public struct EquationPreviewEngine {
         if let snapshot, snapshot.fileID != fileID {
             externalScans[snapshot.fileID] = snapshot.scan
         }
-        if let fileID { externalScans[fileID] = nil }
+        if let fileID {
+            externalScans[fileID] = nil
+            resolutions[MathIncludeKey(fromFileID: fileID, target: fileID)] = nil
+        }
+        clearMissingResolutions()
         contextVersion += 1
         self.fileID = fileID
         textRevision = revision
@@ -224,9 +228,15 @@ public struct EquationPreviewEngine {
     /// The main document the context and exact preamble start from; nil
     /// uses the active file as its own root.
     public mutating func setRootFile(_ rootFileID: String?, scan: MathSourceScan?, nowMs: UInt64) -> [EquationPreviewCommand] {
-        if let rootFileID, rootFileID != fileID { externalScans[rootFileID] = scan }
+        if let rootFileID, rootFileID != fileID {
+            externalScans[rootFileID] = scan
+            if scan == nil {
+                resolutions[MathIncludeKey(fromFileID: rootFileID, target: rootFileID)] = nil
+            }
+        }
         guard rootFileID != self.rootFileID || scan != nil else { return [] }
         self.rootFileID = rootFileID
+        clearMissingResolutions()
         contextVersion += 1
         // A changed root/preamble changes exact-render semantics without
         // changing any document text or cache key: stale PDFs must go (C5).
@@ -408,7 +418,8 @@ public struct EquationPreviewEngine {
     /// A project file changed on disk (or an unsaved buffer was left);
     /// nil drops it. Resolutions are re-checked lazily on the next miss.
     public mutating func externalFileChanged(_ changedFileID: String, scan: MathSourceScan?, nowMs: UInt64) -> [EquationPreviewCommand] {
-        guard changedFileID != fileID, externalScans[changedFileID] != scan else { return [] }
+        let clearedMissing = scan != nil ? clearMissingResolutions() : false
+        guard changedFileID != fileID, externalScans[changedFileID] != scan || clearedMissing else { return [] }
         externalScans[changedFileID] = scan
         if scan == nil {
             for (key, value) in resolutions where value == .some(changedFileID) { resolutions[key] = nil }
@@ -417,6 +428,26 @@ public struct EquationPreviewEngine {
         exactCache.removeAll()
         schedule(at: nowMs)
         return []
+    }
+
+    /// Forgets cached missing-include results (e.g. after a save or app
+    /// activation) so newly created project files are resolved on the next pass.
+    public mutating func invalidateMissingIncludes(nowMs: UInt64) -> [EquationPreviewCommand] {
+        guard clearMissingResolutions() else { return [] }
+        contextVersion += 1
+        exactCache.removeAll()
+        schedule(at: nowMs)
+        return []
+    }
+
+    @discardableResult
+    private mutating func clearMissingResolutions() -> Bool {
+        var removed = false
+        for (key, value) in resolutions where value == nil {
+            resolutions[key] = nil
+            removed = true
+        }
+        return removed
     }
 
     // MARK: Renderer results

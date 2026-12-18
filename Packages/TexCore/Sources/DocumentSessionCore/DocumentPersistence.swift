@@ -1,4 +1,5 @@
 import Foundation
+import ProjectCore
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -8,10 +9,20 @@ import Glibc
 public struct PersistedDocument: Equatable, Sendable {
     public let text: String
     public let hash: DiskContentHash
+    /// False when the file replacement succeeded on disk (the new bytes are
+    /// live and the file itself was synced), but syncing the parent directory
+    /// failed. The caller must still commit the new baseline so retries do not
+    /// invent a conflict on the app's own write.
+    public let directorySynchronized: Bool
 
-    public init(text: String, hash: DiskContentHash? = nil) {
+    public init(
+        text: String,
+        hash: DiskContentHash? = nil,
+        directorySynchronized: Bool = true
+    ) {
         self.text = text
         self.hash = hash ?? .hashing(text)
+        self.directorySynchronized = directorySynchronized
     }
 }
 
@@ -59,7 +70,22 @@ public protocol DocumentPersistenceStore: Sendable {
 }
 
 public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable {
-    public init() {}
+    public static let defaultMaxTextBytes = ProjectSearch.maxTextBytes
+    public let maxTextBytes: Int
+    private let directorySync: @Sendable (Int32) -> Int32
+
+    public init(maxTextBytes: Int = defaultMaxTextBytes) {
+        self.maxTextBytes = maxTextBytes
+        self.directorySync = { fd in fsync(fd) == 0 ? 0 : errno }
+    }
+
+    internal init(
+        maxTextBytes: Int = defaultMaxTextBytes,
+        directorySync: @escaping @Sendable (Int32) -> Int32
+    ) {
+        self.maxTextBytes = maxTextBytes
+        self.directorySync = directorySync
+    }
 
     public func load(
         from url: URL,
@@ -87,11 +113,32 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         to url: URL,
         expectedBaselineHash: DiskContentHash?
     ) -> DocumentSaveOutcome {
+        guard text.utf8.count <= maxTextBytes else {
+            return .interruptedWrite(path: url.path)
+        }
         // Write through a symlinked file (refs.bib -> ~/bib/library.bib): the rename below would replace the link.
         // A failure names the file the user opened, not the link's target.
         let isLink = (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
         let destination = isLink ? url.resolvingSymlinksInPath() : url
-        let folder = destination.deletingLastPathComponent().path.withCString { open($0, O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
+        let parentURL = destination.deletingLastPathComponent()
+        var folder = parentURL.path.withCString { open($0, O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
+        if folder < 0 && errno == ENOENT {
+            if let expectedBaselineHash {
+                return .staleBaseline(
+                    DocumentPersistenceConflict(
+                        expectedBaselineHash: expectedBaselineHash,
+                        local: PersistedDocument(text: text),
+                        observedDisk: nil
+                    )
+                )
+            }
+            do {
+                try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+            } catch {
+                return saveFailure(error, path: url.path)
+            }
+            folder = parentURL.path.withCString { open($0, O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
+        }
         guard folder >= 0 else { return saveFailure(POSIXPersistenceError(code: errno), path: url.path) }
         defer { _ = close(folder) }
         return save(
@@ -132,6 +179,9 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         expectedBaselineHash: DiskContentHash?,
         reportedPath: String
     ) -> DocumentSaveOutcome {
+        guard text.utf8.count <= maxTextBytes else {
+            return .interruptedWrite(path: reportedPath)
+        }
         let local = PersistedDocument(text: text)
         // Fixed length, so a legal name of up to 255 bytes still leaves room for its sibling.
         let temporaryName = ".pitex-\(UUID().uuidString).tmp"
@@ -145,6 +195,13 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         if exists, existing.st_mode & S_IFMT != S_IFREG {
             return .interruptedWrite(path: reportedPath)
         }
+        // Preserve inode identity for hard-linked files so sibling links stay in sync.
+        if exists, existing.st_nlink > 1 {
+            return saveInPlace(
+                text: text, in: folder, name: name,
+                expectedBaselineHash: expectedBaselineHash, reportedPath: reportedPath
+            )
+        }
         var ownsTemporaryFile = false
 
         defer {
@@ -155,14 +212,19 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
 
         do {
             let descriptor = openat(folder, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o666)
-            guard descriptor >= 0 else { throw POSIXPersistenceError(code: errno) }
+            if descriptor < 0 {
+                throw POSIXPersistenceError(code: errno)
+            }
             ownsTemporaryFile = true
             let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             do {
-                // Give the file the destination's mode so the rename
-                // does not widen a private file's access or drop executable bits.
+                // Give the file the destination's mode and extended metadata so the rename
+                // does not widen access or drop Finder tags, xattrs, ACLs or flags.
                 if exists, fchmod(descriptor, existing.st_mode & 0o7777) != 0 {
                     throw POSIXPersistenceError(code: errno)
+                }
+                if exists {
+                    copyPreservedMetadata(fromName: name, in: folder, to: descriptor, existingStat: existing)
                 }
                 try handle.write(contentsOf: Data(text.utf8))
                 try handle.synchronize()
@@ -172,7 +234,7 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
                 throw error
             }
 
-            let observedDisk = try readDocument(named: name, in: folder)
+            let observedDisk = try readObservedDocument(named: name, in: folder)
 
             guard observedDisk?.hash == expectedBaselineHash,
                   (observedDisk != nil) == (expectedBaselineHash != nil) else {
@@ -189,20 +251,135 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
                 throw POSIXPersistenceError(code: errno)
             }
             ownsTemporaryFile = false
-            try synchronizeDirectory(folder)
+            let directorySynchronized = synchronizeDirectory(folder)
+            return .saved(
+                PersistedDocument(
+                    text: text,
+                    hash: local.hash,
+                    directorySynchronized: directorySynchronized
+                )
+            )
+        } catch {
+            return saveFailure(error, path: reportedPath)
+        }
+    }
+
+    /// Checked in-place write for hard-linked files and writable files in
+    /// read-only folders. Verifies the baseline before modifying a single byte.
+    private func saveInPlace(
+        text: String,
+        in folder: Int32,
+        name: String,
+        expectedBaselineHash: DiskContentHash?,
+        reportedPath: String
+    ) -> DocumentSaveOutcome {
+        let local = PersistedDocument(text: text)
+        do {
+            let descriptor = openat(folder, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard descriptor >= 0 else { throw POSIXPersistenceError(code: errno) }
+            defer { _ = close(descriptor) }
+
+            let currentData = try RegularFile.readDescriptor(descriptor)
+            let observedHash = DiskContentHash.hashing(currentData)
+            let observedText = String(data: currentData, encoding: .utf8)
+                ?? String(decoding: currentData, as: UTF8.self)
+            let observedDisk = PersistedDocument(text: observedText, hash: observedHash)
+
+            guard expectedBaselineHash == observedHash else {
+                return .staleBaseline(
+                    DocumentPersistenceConflict(
+                        expectedBaselineHash: expectedBaselineHash,
+                        local: local,
+                        observedDisk: observedDisk
+                    )
+                )
+            }
+
+            guard lseek(descriptor, 0, SEEK_SET) == 0 else {
+                throw POSIXPersistenceError(code: errno)
+            }
+            let bytes = Array(text.utf8)
+            var offset = 0
+            while offset < bytes.count {
+                let written = bytes.withUnsafeBytes { raw in
+                    systemWrite(descriptor, raw.baseAddress!.advanced(by: offset), bytes.count - offset)
+                }
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXPersistenceError(code: errno)
+                }
+                offset += written
+            }
+            guard ftruncate(descriptor, off_t(bytes.count)) == 0 else {
+                throw POSIXPersistenceError(code: errno)
+            }
+            if fsync(descriptor) != 0 {
+                let code = errno
+                #if canImport(Darwin)
+                if code != EINVAL && code != ENOTSUP { throw POSIXPersistenceError(code: code) }
+                #elseif canImport(Glibc)
+                if code != EINVAL && code != EOPNOTSUPP && code != EROFS { throw POSIXPersistenceError(code: code) }
+                #endif
+            }
             return .saved(local)
         } catch {
             return saveFailure(error, path: reportedPath)
         }
     }
 
-    /// The document at `name` in `folder`, or nil when there is none.
-    private func readDocument(named name: String, in folder: Int32) throws -> PersistedDocument? {
-        guard let data = try RegularFile.read(named: name, in: folder) else { return nil }
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw PersistenceInternalError.invalidUTF8
+    private func copyPreservedMetadata(
+        fromName name: String,
+        in folder: Int32,
+        to destinationFD: Int32,
+        existingStat: stat
+    ) {
+        let sourceFD = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard sourceFD >= 0 else { return }
+        defer { _ = close(sourceFD) }
+        var info = stat()
+        guard fstat(sourceFD, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return }
+        #if canImport(Darwin)
+        _ = fcopyfile(sourceFD, destinationFD, nil, copyfile_flags_t(COPYFILE_XATTR | COPYFILE_ACL))
+        let copyableFlags = existingStat.st_flags & ~UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND)
+        if copyableFlags != 0 {
+            _ = fchflags(destinationFD, copyableFlags)
         }
-        return PersistedDocument(text: text)
+        #elseif canImport(Glibc)
+        let listSize = linux_flistxattr(sourceFD, nil, 0)
+        guard listSize > 0 else { return }
+        var nameBuffer = [CChar](repeating: 0, count: listSize)
+        let actualListSize = linux_flistxattr(sourceFD, &nameBuffer, listSize)
+        guard actualListSize > 0 else { return }
+        var start = 0
+        while start < actualListSize {
+            var end = start
+            while end < actualListSize && nameBuffer[end] != 0 { end += 1 }
+            if end > start {
+                nameBuffer.withUnsafeBufferPointer { ptr in
+                    let attrName = ptr.baseAddress!.advanced(by: start)
+                    let valueSize = linux_fgetxattr(sourceFD, attrName, nil, 0)
+                    if valueSize >= 0 {
+                        var valueBuffer = [UInt8](repeating: 0, count: max(valueSize, 1))
+                        let readSize = linux_fgetxattr(sourceFD, attrName, &valueBuffer, valueSize)
+                        if readSize >= 0 {
+                            _ = linux_fsetxattr(destinationFD, attrName, valueBuffer, readSize, 0)
+                        }
+                    }
+                }
+            }
+            start = end + 1
+        }
+        #endif
+    }
+
+    /// The document at `name` in `folder`, or nil when there is none.
+    /// Compares raw bytes so non-UTF-8 disk files surface as a stale baseline
+    /// with their exact raw-byte hash rather than an I/O failure.
+    private func readObservedDocument(named name: String, in folder: Int32) throws -> PersistedDocument? {
+        guard let data = try RegularFile.read(named: name, in: folder) else { return nil }
+        let hash = DiskContentHash.hashing(data)
+        let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        return PersistedDocument(text: text, hash: hash)
     }
 
     private func readDocument(at url: URL) throws -> PersistedDocument {
@@ -213,16 +390,15 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         return PersistedDocument(text: text)
     }
 
-    private func synchronizeDirectory(_ descriptor: Int32) throws {
-        guard fsync(descriptor) == 0 else {
-            let code = errno
-            #if canImport(Darwin)
-            if code == EINVAL || code == ENOTSUP { return }
-            #elseif canImport(Glibc)
-            if code == EINVAL || code == EOPNOTSUPP || code == EROFS { return }
-            #endif
-            throw POSIXPersistenceError(code: code)
-        }
+    private func synchronizeDirectory(_ descriptor: Int32) -> Bool {
+        let code = directorySync(descriptor)
+        guard code != 0 else { return true }
+        #if canImport(Darwin)
+        if code == EINVAL || code == ENOTSUP { return true }
+        #elseif canImport(Glibc)
+        if code == EINVAL || code == EOPNOTSUPP || code == EROFS { return true }
+        #endif
+        return false
     }
 
     private func loadFailure(_ error: any Error, path: String) -> DocumentLoadOutcome {
@@ -301,6 +477,10 @@ public enum RegularFile {
 
     private static func readOpened(_ descriptor: Int32, maxBytes: Int) throws -> Data {
         defer { _ = close(descriptor) }
+        return try readDescriptor(descriptor, maxBytes: maxBytes)
+    }
+
+    internal static func readDescriptor(_ descriptor: Int32, maxBytes: Int = .max) throws -> Data {
         var info = stat()
         guard fstat(descriptor, &info) == 0 else { throw ReadError.system(errno) }
         guard info.st_mode & S_IFMT == S_IFREG else { throw ReadError.notRegularFile }
@@ -325,6 +505,22 @@ public enum RegularFile {
 private func systemRead(_ descriptor: Int32, _ buffer: UnsafeMutableRawPointer?, _ count: Int) -> Int {
     read(descriptor, buffer, count)
 }
+
+/// `write(2)` wrapper for checked in-place saves.
+private func systemWrite(_ descriptor: Int32, _ buffer: UnsafeRawPointer?, _ count: Int) -> Int {
+    write(descriptor, buffer, count)
+}
+
+#if canImport(Glibc)
+@_silgen_name("flistxattr")
+private func linux_flistxattr(_ fd: Int32, _ list: UnsafeMutablePointer<CChar>?, _ size: Int) -> Int
+
+@_silgen_name("fgetxattr")
+private func linux_fgetxattr(_ fd: Int32, _ name: UnsafePointer<CChar>, _ value: UnsafeMutableRawPointer?, _ size: Int) -> Int
+
+@_silgen_name("fsetxattr")
+private func linux_fsetxattr(_ fd: Int32, _ name: UnsafePointer<CChar>, _ value: UnsafeRawPointer?, _ size: Int, _ flags: Int32) -> Int32
+#endif
 
 private struct POSIXPersistenceError: Error, Sendable {
     let code: Int32

@@ -300,6 +300,7 @@ with tempfile.TemporaryDirectory(prefix="pitex-synctex-", dir="/tmp") as directo
 @MainActor
 final class GhostCompletionCoordinator {
     weak var overlay: GhostCompletionOverlayView?
+    var isAllowed: (@MainActor () -> Bool)?
     private(set) var suggestion: String?
     func accept() -> Bool { false }
     func dismiss() {}

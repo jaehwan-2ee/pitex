@@ -113,7 +113,7 @@ public struct ExactEquationProfile: Hashable, Codable, Sendable {
     static let jobName = "pitex-equation"
 
     /// Fixed argv — nothing in it comes from the document text.
-    public func arguments(outputDirectory: String) -> [String] {
+    public func arguments(outputDirectory: String, sourceFile: String? = nil) -> [String] {
         let dash = engine == .luaLaTeX ? "--" : "-"
         var arguments = [
             dash + "interaction=batchmode",
@@ -127,7 +127,7 @@ public struct ExactEquationProfile: Hashable, Codable, Sendable {
         case .restricted: arguments.append(dash + "shell-restricted")
         case .disabled: arguments.append(dash + "no-shell-escape")
         }
-        arguments.append(Self.jobName + ".tex")
+        arguments.append(sourceFile ?? (Self.jobName + ".tex"))
         return arguments
     }
 }
@@ -228,8 +228,22 @@ public struct ExactEquationRenderer: Sendable {
 
         var overrides = environment
         let inherited = overrides["TEXINPUTS"] ?? ProcessInfo.processInfo.environment["TEXINPUTS"]
-        // Trailing separator keeps the distribution's default search path.
-        overrides["TEXINPUTS"] = mainDirectory.path + ":" + (inherited ?? "")
+        var mainIsDirectory: ObjCBool = false
+        let useMainWorkingDirectory = files.fileExists(atPath: mainDirectory.path, isDirectory: &mainIsDirectory)
+            && mainIsDirectory.boolValue
+        // Run from the main document's directory with -output-directory in the
+        // private request folder so explicitly relative preamble inputs
+        // (\input{./macros}, \input{../shared/macros}) and directories
+        // containing colons resolve like a real project build while all outputs
+        // stay in `directory`.
+        let workingDirectory = useMainWorkingDirectory ? mainDirectory.path : directory.path
+        let sourceArgument = useMainWorkingDirectory ? source.path : (ExactEquationProfile.jobName + ".tex")
+        if useMainWorkingDirectory {
+            overrides["TEXINPUTS"] = ".:" + (inherited ?? "")
+        } else {
+            // Trailing separator keeps the distribution's default search path.
+            overrides["TEXINPUTS"] = mainDirectory.path + ":" + (inherited ?? "")
+        }
         // Paranoid writes: \openout stays inside the request directory even
         // if a user texmf.cnf relaxed it.
         overrides["openout_any"] = "p"
@@ -239,11 +253,11 @@ public struct ExactEquationRenderer: Sendable {
         // needs a discard/cap option; the job .log is tailed on failure.
         let plan = try DirectCommandPlan(
             executable: profile.engine.rawValue,
-            arguments: profile.arguments(outputDirectory: directory.path),
-            workingDirectory: .explicit(directory.path),
+            arguments: profile.arguments(outputDirectory: directory.path, sourceFile: sourceArgument),
+            workingDirectory: .explicit(workingDirectory),
             environment: .inherit(overrides: overrides)
         )
-        let result = try await ProcessRunner().run(plan, projectRoot: directory, timeout: timeout)
+        let result = try await ProcessRunner().run(plan, projectRoot: useMainWorkingDirectory ? mainDirectory : directory, timeout: timeout)
         switch result.stopReason {
         case .timedOut: throw ExactEquationRenderError.timedOut
         case .cancelled: throw ExactEquationRenderError.cancelled

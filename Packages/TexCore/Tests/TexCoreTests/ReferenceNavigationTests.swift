@@ -392,4 +392,32 @@ final class ReferenceNavigationTests: XCTestCase {
             XCTAssertFalse(ProjectLanguageIndex.isValidLabel(invalid), invalid)
         }
     }
+
+    func testRenameLabelHandlesMixedUnicodeNormalizationsWithoutCorruption() {
+        let nfc = "sec:\u{C11C}\u{B860}"
+        let nfd = nfc.decomposedStringWithCanonicalMapping
+        XCTAssertNotEqual(nfc.utf8.count, nfd.utf8.count)
+        let source = "\\section{Intro}\\label{\(nfc)}\nSee \\ref{\(nfd)}."
+        let fromNFC = ProjectLanguageIndex.renameLabel(in: source, from: nfc, to: "sec:intro")
+        XCTAssertEqual(fromNFC.count, 2)
+        XCTAssertEqual(fromNFC.text, "\\section{Intro}\\label{sec:intro}\nSee \\ref{sec:intro}.")
+        let fromNFD = ProjectLanguageIndex.renameLabel(in: source, from: nfd, to: "sec:intro")
+        XCTAssertEqual(fromNFD.count, 2)
+        XCTAssertEqual(fromNFD.text, "\\section{Intro}\\label{sec:intro}\nSee \\ref{sec:intro}.")
+        let atEOF = ProjectLanguageIndex.renameLabel(in: "\\label{\(nfc)}\\ref{\(nfd)}", from: nfd, to: "x")
+        XCTAssertEqual(atEOF.count, 2)
+        XCTAssertEqual(atEOF.text, "\\label{x}\\ref{x}")
+    }
+
+    func testRenameLabelIncludesExtendedReferenceCommandsAndRefsAfterURLPercent() {
+        let source = """
+        \\label{fig:left}
+        See \\url{https://example.org/a%20b} and \\ref{fig:left}.
+        See \\href{https://example.org/a%20b}{\\autoref{fig:left}}.
+        \\subref{fig:left} \\subref*{fig:left} \\vpageref{fig:left} \\autopageref{fig:left} \\namecref{fig:left} \\cpagerefrange{fig:left}{fig:left}
+        """
+        let renamed = ProjectLanguageIndex.renameLabel(in: source, from: "fig:left", to: "fig:baseline")
+        XCTAssertEqual(renamed.count, 10)
+        XCTAssertFalse(renamed.text.contains("fig:left"))
+    }
 }

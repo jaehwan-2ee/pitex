@@ -135,11 +135,12 @@ final class AgentCoordinator: ObservableObject {
             // the transcript grows past it. Mutating inside didSet does not
             // re-trigger this observer.
             if transcript.count > historyLimit {
-                droppedPrompts += transcript.prefix(transcript.count - historyLimit).filter { $0.role == .user }.count
-                transcript.removeFirst(transcript.count - historyLimit)
-                assistantEntryIndex = nil
-                thinkingEntryIndex = nil
-                toolIndexByCallID = [:]
+                let overflow = transcript.count - historyLimit
+                droppedPrompts += transcript.prefix(overflow).filter { $0.role == .user }.count
+                transcript.removeFirst(overflow)
+                assistantEntryIndex = assistantEntryIndex.flatMap { $0 >= overflow ? $0 - overflow : nil }
+                thinkingEntryIndex = thinkingEntryIndex.flatMap { $0 >= overflow ? $0 - overflow : nil }
+                toolIndexByCallID = toolIndexByCallID.compactMapValues { $0 >= overflow ? $0 - overflow : nil }
             }
         }
     }
@@ -311,6 +312,13 @@ final class AgentCoordinator: ObservableObject {
     private var pendingDeltas: [UUID: String] = [:]
     private var deltaFlushTask: Task<Void, Never>?
     private var prepareTask: Task<Void, Never>?
+    private var prepareGeneration: UInt64 = 0
+    private var installTask: Task<Void, Never>?
+    private var retired = false
+    /// Number of non-steer prompts currently in flight before `agent_start` (e.g. awaiting
+    /// `persistDirtySessions` or `envelope`), so a second message queues instead of colliding.
+    private var pendingPromptDispatches = 0
+    private var pendingDeferredConfigRestart = false
     private var modelSettingsRequestID: String?
     private var messagesRequestID: String?
     /// The `refresh_sessions` reply the history list waits for.
@@ -330,6 +338,9 @@ final class AgentCoordinator: ObservableObject {
         var exists = false
         var mtime: Date?
         var size: UInt64 = 0
+        /// When set (for `auth.json`), compares login/logout identity rather than mtime/size
+        /// so background OAuth token refreshes do not restart the agent.
+        var fingerprint: String?
     }
     private var configWatcher: DispatchSourceFileSystemObject?
     private var configSnapshot: [String: ConfigFileState] = [:]
@@ -357,6 +368,7 @@ final class AgentCoordinator: ObservableObject {
     /// first prompt is sent. Safe to call again after installing pi or a
     /// spawn failure.
     func prepare() {
+        guard !retired else { return }
         wantsConnection = true
         startConfigWatcher()
         installCatalogSlots()
@@ -373,7 +385,9 @@ final class AgentCoordinator: ObservableObject {
             return
         }
         guard prepareTask == nil else { return }
-        prepareTask = Task { await prepareAgent() }
+        prepareGeneration &+= 1
+        let generation = prepareGeneration
+        prepareTask = Task { await prepareAgent(generation: generation) }
     }
 
     func shutdown() {
@@ -381,6 +395,8 @@ final class AgentCoordinator: ObservableObject {
         intentionalStop = true
         processEpoch.retire()
         isRunning = false
+        pendingPromptDispatches = 0
+        pendingDeferredConfigRestart = false
         stopCatalogProbes()
         flushDeltas()
         approvalQueue.clear()
@@ -393,7 +409,11 @@ final class AgentCoordinator: ObservableObject {
         rewindOffer = nil
         reopening = false
         retryRewind = nil
+        prepareGeneration &+= 1
         prepareTask?.cancel()
+        prepareTask = nil
+        installTask?.cancel()
+        installTask = nil
         eventTask?.cancel()
         process?.terminate()
         process = nil
@@ -408,6 +428,7 @@ final class AgentCoordinator: ObservableObject {
     /// wanted a connection resets the same way but stays idle — config and
     /// install hooks must not spawn pi for an unopened Assistant.
     func restart() {
+        guard !retired else { return }
         // The old chat stays on screen; the same backend reopens it so the next message keeps its context.
         if !transcript.isEmpty, pendingResume == nil,
            let path = AgentSessionHistory.reopenable(sessionFile: sessionFile, backend: Self.selectedAgentProvider()) {
@@ -439,17 +460,18 @@ final class AgentCoordinator: ObservableObject {
         ) else { return }
         switch plan {
         case .setModel(let model):
+            let preference = AssistantCatalog.modelPreference(provider: model.provider, id: model.id)
             if var ticket = switchTicket, ticket.backend == sessionBackend {
                 ticket.model = model
                 switchTicket = ticket
-                settings.aiDefaultModel = model.id
+                settings.aiDefaultModel = preference
                 preferredModelID = nil
                 currentModel = Self.descriptor(from: model)
                 publishCatalog()
                 return
             }
-            settings.aiDefaultModel = model.id
-            preferredModelID = model.id
+            settings.aiDefaultModel = preference
+            preferredModelID = preference
             if let descriptor = Self.descriptor(from: model) {
                 currentModel = descriptor
                 publishCatalog()
@@ -465,7 +487,7 @@ final class AgentCoordinator: ObservableObject {
         pendingResume = nil
         switchTicket = AssistantCatalog.SwitchTicket(backend: backend, model: model)
         preferredModelID = nil
-        settings.aiDefaultModel = model?.id ?? ""
+        settings.aiDefaultModel = model.map { AssistantCatalog.modelPreference(provider: $0.provider, id: $0.id) } ?? ""
         models = []
         currentModel = model.flatMap(Self.descriptor(from:))
         catalogGeneration &+= 1
@@ -555,14 +577,23 @@ final class AgentCoordinator: ObservableObject {
     /// The panel's Install button: install (or join the launch-time
     /// install), then connect; a failure stays on screen with the button.
     func installRuntime() {
+        guard !retired else { return }
         connection = .connecting
-        Task { @MainActor in
+        installTask?.cancel()
+        installTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, !Task.isCancelled {
+                    self.installTask = nil
+                }
+            }
             do {
                 try await PiRuntimeInstaller.install()
-                connection = .idle
-                prepare()
+                guard let self, !self.retired, !Task.isCancelled else { return }
+                self.connection = .idle
+                self.prepare()
             } catch {
-                connection = .failed(error.localizedDescription)
+                guard let self, !self.retired, !Task.isCancelled else { return }
+                self.connection = .failed(error.localizedDescription)
             }
         }
     }
@@ -574,7 +605,7 @@ final class AgentCoordinator: ObservableObject {
     /// create/replace inside it, and a snapshot of the three config files
     /// filters out unrelated writes (sessions, skills, logs).
     private func startConfigWatcher() {
-        guard configWatcher == nil else { return }
+        guard !retired, configWatcher == nil else { return }
         let directory = PiPaths.agentDirectory
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let descriptor = Darwin.open(directory.path, O_EVTONLY)
@@ -593,17 +624,27 @@ final class AgentCoordinator: ObservableObject {
         configWatcher = source
     }
 
-    /// Workspace teardown — cancelling the source closes its O_EVTONLY fd
-    /// in the cancel handler. Kept out of shutdown()/restart(): the watcher
-    /// is what triggers config-change restarts, so it survives those.
+    /// Workspace teardown — retires the coordinator, clears any queued work
+    /// and cancels the config watcher (closing its O_EVTONLY fd). Kept out of
+    /// shutdown()/restart(): the watcher is what triggers config-change
+    /// restarts, so it survives those.
     func stopConfigWatcher() {
+        retired = true
+        wantsConnection = false
+        pendingResume = nil
+        pendingRetry = false
+        queue.clear()
+        installTask?.cancel()
+        installTask = nil
         pendingConfigRestart?.cancel()
         pendingConfigRestart = nil
+        pendingDeferredConfigRestart = false
         configWatcher?.cancel()
         configWatcher = nil
     }
 
     private func agentConfigChangedOnDisk() {
+        guard !retired else { return }
         let snapshot = Self.agentConfigSnapshot()
         guard snapshot != configSnapshot else { return }
         configSnapshot = snapshot
@@ -611,7 +652,14 @@ final class AgentCoordinator: ObservableObject {
         // one restart once the directory settles.
         pendingConfigRestart?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor in self?.restart() }
+            Task { @MainActor in
+                guard let self, !self.retired else { return }
+                if self.isRunning || self.pendingPromptDispatches > 0 || self.pendingApproval != nil {
+                    self.pendingDeferredConfigRestart = true
+                    return
+                }
+                self.restart()
+            }
         }
         pendingConfigRestart = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
@@ -620,6 +668,12 @@ final class AgentCoordinator: ObservableObject {
     private static func agentConfigSnapshot() -> [String: ConfigFileState] {
         var snapshot: [String: ConfigFileState] = [:]
         for url in [PiPaths.authFileURL, PiPaths.modelsFileURL, PiPaths.settingsFileURL] {
+            if url == PiPaths.authFileURL,
+               let data = try? Data(contentsOf: url),
+               let fingerprint = AgentSessionHistory.authConfigFingerprint(data) {
+                snapshot[url.lastPathComponent] = ConfigFileState(exists: true, fingerprint: fingerprint)
+                continue
+            }
             let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
             snapshot[url.lastPathComponent] = ConfigFileState(
                 exists: attributes != nil,
@@ -630,18 +684,23 @@ final class AgentCoordinator: ObservableObject {
         return snapshot
     }
 
-    private func prepareAgent() async {
-        defer { prepareTask = nil }
+    private func prepareAgent(generation: UInt64) async {
+        defer {
+            if prepareGeneration == generation {
+                prepareTask = nil
+            }
+        }
+        guard !retired, !Task.isCancelled, prepareGeneration == generation else { return }
         guard let root = contextProvider().projectRoot else { return }
         let provider = Self.selectedAgentProvider()
         sessionBackend = provider
         let launching = process == nil
         if launching, provider == AppleFMCatalog.providerID {
-            guard !Task.isCancelled else { return }
+            guard !retired, !Task.isCancelled, prepareGeneration == generation else { return }
             spawnAppleFM(root: root)
         }
         let tools = await PiToolchain.discover()
-        guard !Task.isCancelled else { return }
+        guard !retired, !Task.isCancelled, prepareGeneration == generation else { return }
         catalogTools = tools
         catalogRoot = root
         refreshCatalogProbes()
@@ -673,7 +732,12 @@ final class AgentCoordinator: ObservableObject {
         // Every launch starts a new saved session in this project's folder,
         // so past conversations can be resumed after a restart.
         let sessions = Self.sessionDirectory(for: root)
-        try? FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        } catch {
+            connection = .failed("Could not create session history folder: \(error.localizedDescription)")
+            return
+        }
         sessionDirectory = sessions
         let arguments = [
             "--mode", "rpc",
@@ -698,7 +762,12 @@ final class AgentCoordinator: ObservableObject {
         intentionalStop = false
         connection = .connecting
         let sessions = Self.sessionDirectory(for: root)
-        try? FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        } catch {
+            connection = .failed("Could not create session history folder: \(error.localizedDescription)")
+            return
+        }
         sessionDirectory = sessions
         guard let script = AgentBridge.scriptURL() else {
             connection = .failed(Self.bridgeMissingMessage(adapter))
@@ -853,9 +922,11 @@ final class AgentCoordinator: ObservableObject {
         flushDeltas()
         abandonDrain()
         // Retry only resends a message the exit cut off (a turn running or not yet started).
-        let unanswered = isRunning || transcript.last?.role == .user
+        let unanswered = isRunning || pendingPromptDispatches > 0 || transcript.last?.role == .user
         process = nil
         isRunning = false
+        pendingPromptDispatches = 0
+        pendingDeferredConfigRestart = false
         modelSettingsRequestID = nil
         thinkingLevels = []
         isUpdatingModelSettings = false
@@ -947,8 +1018,8 @@ final class AgentCoordinator: ObservableObject {
         let images = draftImages
         draftImages = []
         queue.paused = false
-        // A drained message not yet accepted counts as running: a second plain prompt would be refused.
-        let busy = isRunning || drainRequest != nil
+        // A drained or in-flight prompt not yet accepted counts as running: a second plain prompt would be refused.
+        let busy = isRunning || drainRequest != nil || pendingPromptDispatches > 0
         switch AgentComposer.route(running: busy, approvalPending: pendingApproval != nil, now: now, canSteer: capabilities.steer && isRunning) {
         case .send: dispatch(trimmed, images: images, steer: false)
         case .steer: dispatch(trimmed, images: images, steer: true)
@@ -960,7 +1031,7 @@ final class AgentCoordinator: ObservableObject {
     /// when idle (resumes a queue paused by Stop or a refused send).
     var canSendQueuedNow: Bool {
         // With no agent process yet, Send now would only move the row to the back of the queue.
-        pendingApproval == nil && process != nil && (isRunning ? capabilities.steer : drainRequest == nil)
+        pendingApproval == nil && process != nil && (isRunning ? capabilities.steer : (drainRequest == nil && pendingPromptDispatches == 0))
     }
 
     func sendQueuedNow(_ id: Int) {
@@ -969,10 +1040,17 @@ final class AgentCoordinator: ObservableObject {
         dispatch(item.text, images: item.images, steer: isRunning)
     }
 
-    /// Edit pulls the row out; the panel puts its text back in the composer.
+    /// Edit pulls the row out only when its images fit within the composer cap;
+    /// otherwise the queued row stays intact and a notice explains why.
     func takeQueued(_ id: Int) -> AgentMessageQueue.Item? {
-        guard let item = queue.remove(id) else { return nil }
-        draftImages += item.images.prefix(max(0, AgentComposer.maxImages - draftImages.count))
+        guard let item = queue.takeForEdit(id, draftImageCount: draftImages.count) else {
+            if queue.items.contains(where: { $0.id == id }) {
+                statusMessage = String(localized: String.LocalizationValue(AgentImage.Problem.tooMany.key))
+            }
+            return nil
+        }
+        draftImages += item.images
+        statusMessage = nil
         return item
     }
 
@@ -1042,6 +1120,7 @@ final class AgentCoordinator: ObservableObject {
 
     /// Persist dirty sessions first, then envelope + prompt (or steer).
     private func dispatch(_ trimmed: String, images: [AgentImage], steer: Bool, id: String? = nil) {
+        guard !retired else { return }
         // No agent yet (starting, failed, not installed or every backend off): the message waits in
         // the queue, where it can be edited or deleted, and resendRetry() sends it once the agent runs.
         if id == nil, !steer, process == nil {
@@ -1086,14 +1165,23 @@ final class AgentCoordinator: ObservableObject {
             clearRetryOffers()
         }
         statusMessage = nil
+        if !steer { pendingPromptDispatches += 1 }
         Task {
+            let releasePending: () -> Void = {
+                if !steer { self.pendingPromptDispatches = max(0, self.pendingPromptDispatches - 1) }
+            }
             if let problem = await persistDirtySessions() {
                 flushDeltas()
                 transcript.append(AgentTranscriptEntry(
                     role: .notice, title: "Assistant",
                     text: problem, status: .failed
                 ))
+                releasePending()
                 refuseDrain(id)
+                return
+            }
+            guard !retired else {
+                releasePending()
                 return
             }
             if process == nil {
@@ -1103,23 +1191,28 @@ final class AgentCoordinator: ObservableObject {
                 prepare()
                 if let prepareTask {
                     await prepareTask.value
-                } else {
-                    await prepareAgent()
                 }
             }
-            guard let process, process.isRunning else {
-                if connection == .idle { connection = .connecting }
-                if case .failed(let message) = connection, !message.isEmpty {
-                    statusMessage = message
-                } else {
-                    statusMessage = "The agent is not running."
+            guard !retired, let process, process.isRunning else {
+                if !retired {
+                    if connection == .idle { connection = .connecting }
+                    if case .failed(let message) = connection, !message.isEmpty {
+                        statusMessage = message
+                    } else {
+                        statusMessage = "The agent is not running."
+                    }
                 }
+                releasePending()
                 refuseDrain(id)
                 return
             }
             // Slash commands go raw so pi expands /skill:name and extension
             // commands itself; the editor-context envelope is for prose.
             let message = trimmed.hasPrefix("/") ? trimmed : await envelope(for: trimmed)
+            guard !retired else {
+                releasePending()
+                return
+            }
             do {
                 if steer {
                     try process.send(.steer(message: message, images: images))
@@ -1133,6 +1226,7 @@ final class AgentCoordinator: ObservableObject {
                 statusMessage = "The prompt could not be sent: \(error.localizedDescription)"
                 // The envelope never reached the session.
                 contextSent = [:]
+                releasePending()
                 refuseDrain(id)
             }
         }
@@ -1449,10 +1543,11 @@ final class AgentCoordinator: ObservableObject {
 
     // MARK: - Conversation history
 
-    /// Each project's conversations live in their own folder, so the history
-    /// list only shows this project's chats.
+    /// Each project's conversations live in their own bounded, collision-free
+    /// folder, so distinct projects never share history and long paths stay
+    /// within `NAME_MAX`.
     static func sessionDirectory(for root: URL) -> URL {
-        let name = String(root.standardizedFileURL.path.map { $0.isLetter || $0.isNumber ? $0 : "-" })
+        let name = AgentSessionHistory.sessionDirectoryName(for: root.standardizedFileURL.path)
         return PiPaths.agentDirectory
             .appendingPathComponent("pitex-sessions", isDirectory: true)
             .appendingPathComponent(name, isDirectory: true)
@@ -1472,6 +1567,7 @@ final class AgentCoordinator: ObservableObject {
 
     private func listPastSessions() {
         refreshRequestID = nil
+        let expectedRoot = contextProvider().projectRoot?.standardizedFileURL.path
         let files = sessionDirectory.flatMap {
             try? FileManager.default.contentsOfDirectory(
                 at: $0, includingPropertiesForKeys: [.contentModificationDateKey]
@@ -1479,7 +1575,7 @@ final class AgentCoordinator: ObservableObject {
         } ?? []
         pastSessions = files
             .filter { $0.pathExtension == "jsonl" }
-            .compactMap(Self.sessionSummary)
+            .compactMap { Self.sessionSummary($0, expectedProjectPath: expectedRoot) }
             // Mirrors of retired backends (direct Codex and Grok) cannot be opened from any setting.
             .filter { ShippedAgentProvider(rawValue: $0.source) != nil }
             .sorted { $0.date > $1.date }
@@ -1516,38 +1612,25 @@ final class AgentCoordinator: ObservableObject {
         try? process.send(.switchSession(path: session.url.path))
     }
 
-    /// Title = the first prompt as typed; sessions without one are skipped.
+    /// Title = the first non-empty prompt (or `"Image message"` for image-only chats);
+    /// sessions from another project `cwd` are skipped.
     /// Only the head of the file is read — later tool output can be large.
-    nonisolated static func sessionSummary(_ url: URL) -> AgentSessionSummary? {
+    nonisolated static func sessionSummary(_ url: URL, expectedProjectPath: String? = nil) -> AgentSessionSummary? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         let head = String(decoding: (try? handle.read(upToCount: 512 * 1024)) ?? Data(), as: UTF8.self)
-        for line in head.split(separator: "\n") {
-            guard let entry = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  entry["type"] as? String == "message",
-                  let message = entry["message"] as? [String: Any],
-                  message["role"] as? String == "user" else { continue }
-            let title = userPromptText(message)
-            guard !title.isEmpty else { return nil }
-            let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
-                .contentModificationDate ?? .distantPast
-            return AgentSessionSummary(url: url, date: date, title: String(title.prefix(120)))
+        guard let title = AgentSessionHistory.sessionTitle(fromJSONLHead: head, expectedProjectPath: expectedProjectPath) else {
+            return nil
         }
-        return nil
+        let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate ?? .distantPast
+        return AgentSessionSummary(url: url, date: date, title: title)
     }
 
     /// A user message as typed: prose prompts carry the `<editor-context>`
     /// envelope in front (see `envelope(for:)`).
     nonisolated static func userPromptText(_ message: [String: Any]) -> String {
-        let raw = message["content"] as? String
-            ?? (message["content"] as? [[String: Any]] ?? [])
-                .compactMap { $0["text"] as? String }
-                .joined(separator: "\n")
-        guard raw.hasPrefix("<editor-context>"),
-              let end = raw.range(of: "\n</editor-context>\n") else {
-            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return raw[end.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        AgentSessionHistory.userPromptText(message)
     }
 
     /// The same row shapes the live event stream produces.
@@ -1926,7 +2009,8 @@ final class AgentCoordinator: ObservableObject {
 
     private func applyPreferredModelIfReady() {
         guard !isUpdatingModelSettings, let preferred = preferredModelID,
-              let model = models.first(where: { $0.id == preferred }) else { return }
+              let matched = AssistantCatalog.matchPreferredModel(preferred, in: models.map(Self.catalogModel(from:))),
+              let model = models.first(where: { $0.provider == matched.provider && $0.id == matched.id }) else { return }
         preferredModelID = nil
         if currentModel != model { selectModel(model) }
     }
@@ -1941,17 +2025,24 @@ final class AgentCoordinator: ObservableObject {
             handleResponse(event)
         case "agent_start":
             isRunning = true
+            pendingPromptDispatches = 0
             if turnStarted == nil { turnStarted = Date() }
         case "agent_end":
             if let file = event.string("sessionFile") { sessionFile = file }
             noteTurnDuration()
             isRunning = false
+            pendingPromptDispatches = 0
             finalizeEntries()
             noteTurnEnd(event)
             sendSilently(.getSessionStats)
             SubscriptionUsageStore.shared.refresh(provider: currentModel?.provider)
             let written = takeWrittenPaths()
             Task { await agentActivityDidFinish(written) }
+            if pendingDeferredConfigRestart {
+                pendingDeferredConfigRestart = false
+                restart()
+                return
+            }
             drainQueue()
         case "message_start":
             handleMessageStart(event)
@@ -2097,6 +2188,9 @@ final class AgentCoordinator: ObservableObject {
             if event.responseCommand == "prompt" || event.responseCommand == "steer" {
                 // A refused message never reached the session.
                 contextSent = [:]
+                if event.responseCommand == "prompt" {
+                    pendingPromptDispatches = max(0, pendingPromptDispatches - 1)
+                }
             }
             if let command = event.responseCommand, command == "prompt" {
                 transcript.append(AgentTranscriptEntry(
@@ -2162,6 +2256,9 @@ final class AgentCoordinator: ObservableObject {
         case "set_model", "set_thinking_level":
             sendModelSettings(.getState, id: modelSettingsRequestID)
         case "new_session":
+            isRunning = false
+            pendingPromptDispatches = 0
+            turnStarted = nil
             sendModelSettings(.getState)
         case "prompt":
             // A bridge creates the file with the first prompt; pi named it in get_state.

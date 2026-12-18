@@ -242,39 +242,58 @@ public struct TeXReferenceFileUpdate: Equatable, Sendable {
 }
 
 public enum TeXReferenceUpdater {
-    private enum CommandKind {
+    private enum CommandKind: Equatable {
         case texInclude
+        case texIncludeList
         case graphics
+        case graphicsPath
         case bibliographyList
         case bibResource
+        case directFile
+        case pdfInclude
+        case importPair(isRelative: Bool)
     }
 
     private static let commands: [String: CommandKind] = [
         "input": .texInclude,
         "include": .texInclude,
+        "includeonly": .texIncludeList,
         "subfile": .texInclude,
         "includegraphics": .graphics,
+        "graphicspath": .graphicsPath,
         "bibliography": .bibliographyList,
         "addbibresource": .bibResource,
+        "lstinputlisting": .directFile,
+        "verbatiminput": .directFile,
+        "VerbatimInput": .directFile,
+        "includepdf": .pdfInclude,
+        "import": .importPair(isRelative: false),
+        "includefrom": .importPair(isRelative: false),
+        "inputfrom": .importPair(isRelative: false),
+        "subimport": .importPair(isRelative: true),
+        "subincludefrom": .importPair(isRelative: true),
+        "subinputfrom": .importPair(isRelative: true),
     ]
 
-    private static let verbatimEnvironments: Set<String> = [
-        "verbatim", "verbatim*", "Verbatim", "Verbatim*", "BVerbatim", "LVerbatim",
-        "lstlisting", "lstlisting*", "minted", "comment",
-    ]
+    private static let verbatimEnvironments: Set<String> = SubmissionBundle.verbatimEnvs
+
+    private static let documentClassRegex = try? NSRegularExpression(
+        pattern: #"\\documentclass(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#
+    )
 
     /// The reference edits for `moves`, applied in order: each file is
     /// scanned once and each reference followed through every move.
     /// `existingPaths` lists the project's files before the first move. A
     /// reference is changed only when every file a build could read for it,
-    /// in the compiler's lookup order from the main document's folder
-    /// `buildRootDirectory`, is one being moved, and the new text reads the
-    /// same moved files afterwards.
+    /// in the compiler's lookup order from the owning document's folder,
+    /// is one being moved (or the build root itself moved), and the new text
+    /// reads the same moved files afterwards.
     public static func planUpdates(
         files: [String: String],
         moves: [(oldPath: String, newPath: String, isDirectory: Bool)],
         existingPaths: Set<String>,
-        buildRootDirectory: String
+        buildRootDirectory: String,
+        buildSourcePath: String? = nil
     ) -> [TeXReferenceFileUpdate] {
         let moves = moves.filter { $0.oldPath != $0.newPath }
         guard !moves.isEmpty else { return [] }
@@ -284,45 +303,94 @@ public enum TeXReferenceUpdater {
         }
         let graphicsPaths: [[String]] = [[]] + files.values.filter { $0.contains("\\graphicspath") }
             .flatMap { SubmissionBundle.graphics(in: $0).graphicsPaths }
+        let ownerMap = computeOwningRoots(
+            files: files,
+            existing: existing,
+            defaultBuildRoot: buildRootDirectory,
+            buildSourcePath: buildSourcePath
+        )
+
         func exists(_ path: String, before step: Int) -> Bool {
             originalPath(of: path, before: step, moves: moves).map(existing.contains) ?? false
         }
-        func lookup(_ target: String, _ kind: CommandKind, before step: Int) -> [String] {
+        func baseDirsThroughMoves(rootFile: String?, rootDir: String) -> [String] {
+            var dirs: [String] = []
+            dirs.reserveCapacity(moves.count + 1)
+            if var file = rootFile, !file.isEmpty {
+                dirs.append(WorkspacePathRules.parentDirectory(of: file))
+                for move in moves {
+                    file = moved(file, by: move) ?? file
+                    dirs.append(WorkspacePathRules.parentDirectory(of: file))
+                }
+            } else {
+                var dir = rootDir
+                dirs.append(dir)
+                for move in moves {
+                    if !dir.isEmpty {
+                        dir = moved(dir, by: move) ?? dir
+                    }
+                    dirs.append(dir)
+                }
+            }
+            return dirs
+        }
+        func lookup(_ target: String, _ kind: CommandKind, before step: Int, baseDir: String) -> [String] {
             let exists = { exists($0, before: step) }
             switch kind {
-            case .texInclude:
-                return TeXLookupOrder.inputCandidates(target, mainDirectory: buildRootDirectory).first(where: exists).map { [$0] } ?? []
+            case .texInclude, .texIncludeList:
+                return TeXLookupOrder.inputCandidates(target, mainDirectory: baseDir).first(where: exists).map { [$0] } ?? []
             case .bibliographyList, .bibResource:
                 let names = kind == .bibResource || target.hasSuffix(".bib") ? [target] : [target + ".bib", target]
-                return names.compactMap { resolve($0, relativeTo: buildRootDirectory) }.first(where: exists).map { [$0] } ?? []
+                return names.compactMap { resolve($0, relativeTo: baseDir) }.first(where: exists).map { [$0] } ?? []
             case .graphics:
                 return SubmissionBundle.graphicFiles(
-                    target, mainDirectory: buildRootDirectory, graphicsPaths: graphicsPaths, exists: exists
+                    target, mainDirectory: baseDir, graphicsPaths: graphicsPaths, exists: exists
                 )
+            case .directFile:
+                return resolve(target, relativeTo: baseDir).flatMap { exists($0) ? [$0] : nil } ?? []
+            case .pdfInclude:
+                let names = target.lowercased().hasSuffix(".pdf") ? [target] : [target + ".pdf", target]
+                return names.compactMap { resolve($0, relativeTo: baseDir) }.first(where: exists).map { [$0] } ?? []
+            case .graphicsPath, .importPair:
+                return []
             }
         }
-        func reads(_ target: String, _ kind: CommandKind, before step: Int) -> [String] {
-            let found = lookup(target, kind, before: step)
+        func reads(_ target: String, _ kind: CommandKind, before step: Int, baseDir: String) -> [String] {
+            let found = lookup(target, kind, before: step, baseDir: baseDir)
             guard found.isEmpty else { return found }
             // The inventory leaves out files the sidebar does not list (.pgf, .pdf_tex,
             // hidden, past the scan caps). Inside a moved folder such a file is read
             // by the name as written, as a moved file is.
-            guard let direct = resolve(target, relativeTo: buildRootDirectory),
+            guard let direct = resolve(target, relativeTo: baseDir),
                   let original = originalPath(of: direct, before: step, moves: moves),
                   moves.contains(where: { $0.isDirectory && original.hasPrefix($0.oldPath + "/") }) else { return [] }
             return [direct]
         }
-        func rewrite(_ target: String, _ kind: CommandKind) -> String? {
+        func rewrite(_ target: String, _ kind: CommandKind, baseDirs: [String]) -> String? {
             guard !target.isEmpty, !target.hasPrefix("/") else { return nil }
             var current = target
-            guard var direct = resolve(current, relativeTo: buildRootDirectory) else { return nil }
+            guard var direct = resolve(current, relativeTo: baseDirs[0]) else { return nil }
+            var finalAfter: [String]?
             for (step, move) in moves.enumerated() {
-                // Only the name as written, or it plus the extension TeX adds, can be rewritten.
-                guard move.isDirectory ? direct.hasPrefix(move.oldPath + "/")
-                          : move.oldPath == direct || move.oldPath.hasPrefix(direct + ".") else { continue }
-                let before = reads(current, kind, before: step)
-                let after = before.compactMap { moved($0, by: move) }
-                guard let file = before.first, after.count == before.count else { continue }
+                let baseBefore = baseDirs[step]
+                let baseAfter = baseDirs[step + 1]
+                let baseChanged = baseBefore != baseAfter
+                if !baseChanged {
+                    // Only the name as written, or it plus the extension TeX adds, can be rewritten.
+                    guard move.isDirectory ? direct.hasPrefix(move.oldPath + "/")
+                              : move.oldPath == direct || move.oldPath.hasPrefix(direct + ".") else { continue }
+                }
+                let before = reads(current, kind, before: step, baseDir: baseBefore)
+                guard !before.isEmpty else { continue }
+                let after: [String]
+                if baseChanged {
+                    after = before.map { moved($0, by: move) ?? $0 }
+                } else {
+                    let mapped = before.compactMap { moved($0, by: move) }
+                    guard mapped.count == before.count else { continue }
+                    after = mapped
+                }
+                guard let file = before.first else { continue }
                 var choices: [String] = []
                 if file == direct {
                     choices = [after[0]]
@@ -330,22 +398,113 @@ public enum TeXReferenceUpdater {
                     // TeX added `added` to the name as written; keep it implied when the new name has it too.
                     if after[0].lowercased().hasSuffix(added.lowercased()) { choices.append(String(after[0].dropLast(added.count))) }
                     choices.append(after[0])
+                } else if baseChanged {
+                    continue
                 }
                 let dotSlash = current.hasPrefix("./")
-                if let next = choices.map({ formatReplacement($0, relativeTo: buildRootDirectory, dotSlash: dotSlash) })
-                    .first(where: { reads($0, kind, before: step + 1) == after }),
-                   let resolved = resolve(next, relativeTo: buildRootDirectory) {
+                if let next = choices.map({ formatReplacement($0, relativeTo: baseAfter, dotSlash: dotSlash) })
+                    .first(where: { reads($0, kind, before: step + 1, baseDir: baseAfter) == after }),
+                   let resolved = resolve(next, relativeTo: baseAfter) {
                     current = next
                     direct = resolved
+                    finalAfter = after
                 }
             }
-            return current == target ? nil : current
+            guard current != target else { return nil }
+            guard isSafeTeXArgument(current, kind: kind) else { return nil }
+            if let finalAfter, reads(target, kind, before: moves.count, baseDir: baseDirs[moves.count]) == finalAfter {
+                return nil
+            }
+            return current
+        }
+        func rewriteDirectory(_ entry: String, baseDirs: [String]) -> String? {
+            guard !entry.isEmpty, !entry.hasPrefix("/") else { return nil }
+            let hadSlash = entry.hasSuffix("/")
+            let dotSlash = entry.hasPrefix("./")
+            let trimmed = hadSlash ? String(entry.dropLast()) : entry
+            guard var dir = resolve(trimmed, relativeTo: baseDirs[0]) else { return nil }
+            var changed = false
+            for (step, move) in moves.enumerated() {
+                if let nextDir = moved(dir, by: move) {
+                    dir = nextDir
+                    changed = true
+                } else if baseDirs[step] != baseDirs[step + 1] {
+                    changed = true
+                }
+            }
+            guard changed else { return nil }
+            var formatted = formatReplacement(dir, relativeTo: baseDirs[moves.count], dotSlash: dotSlash)
+            if formatted == "." {
+                formatted = dotSlash ? "./" : ""
+            } else if hadSlash && !formatted.hasSuffix("/") {
+                formatted += "/"
+            }
+            guard formatted != entry, isSafeTeXArgument(formatted, kind: .graphicsPath) else { return nil }
+            return formatted
+        }
+        func rewriteImport(dirEntry: String, fileEntry: String, baseDirs: [String]) -> (dir: String?, file: String?) {
+            guard !fileEntry.isEmpty, !dirEntry.hasPrefix("/"), !fileEntry.hasPrefix("/") else { return (nil, nil) }
+            let newDir = rewriteDirectory(dirEntry, baseDirs: baseDirs)
+            let dirPrefix = dirEntry.isEmpty || dirEntry.hasSuffix("/") ? dirEntry : dirEntry + "/"
+            let combined = dirPrefix + fileEntry
+            // Also check if the file itself was renamed inside the same (or moved) directory.
+            if let newCombined = rewrite(combined, .texInclude, baseDirs: baseDirs) {
+                let effectiveDir = newDir ?? dirEntry
+                let effectivePrefix = effectiveDir.isEmpty || effectiveDir.hasSuffix("/") ? effectiveDir : effectiveDir + "/"
+                if effectivePrefix.isEmpty {
+                    let f = newCombined == fileEntry ? nil : newCombined
+                    return (newDir, f)
+                } else if newCombined.hasPrefix(effectivePrefix) {
+                    let tail = String(newCombined.dropFirst(effectivePrefix.count))
+                    if !tail.isEmpty, isSafeTeXArgument(tail, kind: .texInclude) {
+                        return (newDir, tail == fileEntry ? nil : tail)
+                    }
+                }
+            }
+            return (newDir, nil)
+        }
+        func rewriteMagicRoot(_ target: String, filePath: String) -> String? {
+            guard !target.isEmpty, !target.hasPrefix("/") else { return nil }
+            let fileDirs = baseDirsThroughMoves(rootFile: filePath, rootDir: WorkspacePathRules.parentDirectory(of: filePath))
+            let candidates = TeXLookupOrder.inputCandidates(target, mainDirectory: fileDirs[0])
+            guard var resolved = candidates.first(where: { existing.contains($0) })
+                ?? resolve(target, relativeTo: fileDirs[0]) else { return nil }
+            let hadTexSuffix = target.lowercased().hasSuffix(".tex")
+            let dotSlash = target.hasPrefix("./")
+            var touched = false
+            for (step, move) in moves.enumerated() {
+                if let next = moved(resolved, by: move) {
+                    resolved = next
+                    touched = true
+                } else if fileDirs[step] != fileDirs[step + 1] {
+                    touched = true
+                }
+            }
+            guard touched else { return nil }
+            var rel = formatReplacement(resolved, relativeTo: fileDirs[moves.count], dotSlash: dotSlash)
+            if !hadTexSuffix, rel.lowercased().hasSuffix(".tex") {
+                rel = String(rel.dropLast(4))
+            }
+            guard rel != target, !rel.contains("\n"), !rel.contains("\r") else { return nil }
+            return rel
         }
 
         var updates: [TeXReferenceFileUpdate] = []
         for filePath in files.keys.sorted() {
+            guard !isDisplaced(filePath, by: moves) else { continue }
             guard let text = files[filePath] else { continue }
-            let edits = findEdits(in: text, rewrite: rewrite)
+            let owner = ownerMap[filePath] ?? (rootFile: buildSourcePath, rootDir: buildRootDirectory)
+            let baseDirs = baseDirsThroughMoves(rootFile: owner.rootFile, rootDir: owner.rootDir)
+            let fileDirs = baseDirsThroughMoves(rootFile: filePath, rootDir: WorkspacePathRules.parentDirectory(of: filePath))
+            let edits = findEdits(
+                in: text,
+                rewrite: { target, kind in rewrite(target, kind, baseDirs: baseDirs) },
+                rewriteDirectory: { entry in rewriteDirectory(entry, baseDirs: baseDirs) },
+                rewriteImport: { dirEntry, fileEntry, isRelative in
+                    rewriteImport(dirEntry: dirEntry, fileEntry: fileEntry, baseDirs: isRelative ? fileDirs : baseDirs)
+                },
+                rewriteMagicRoot: { target in rewriteMagicRoot(target, filePath: filePath) }
+            )
             guard !edits.isEmpty else { continue }
             let ns = NSMutableString(string: text)
             for edit in edits.sorted(by: { $0.utf16Location > $1.utf16Location }) {
@@ -358,6 +517,168 @@ public enum TeXReferenceUpdater {
             ))
         }
         return updates
+    }
+
+    private static func isSafeTeXArgument(_ value: String, kind: CommandKind) -> Bool {
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "%", "#", "{", "}", "\\", "\n", "\r":
+                return false
+            case "," where kind == .bibliographyList || kind == .texIncludeList:
+                return false
+            default:
+                continue
+            }
+        }
+        return true
+    }
+
+    /// True when `filePath` is overwritten by one of `moves` without moving away first.
+    private static func isDisplaced(
+        _ filePath: String,
+        by moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
+    ) -> Bool {
+        var current = filePath
+        for move in moves {
+            if let next = moved(current, by: move) {
+                current = next
+            } else if current == move.newPath || (move.isDirectory && current.hasPrefix(move.newPath + "/")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Determines the owning build root `(rootFile, rootDir)` for each `.tex` file in `files`,
+    /// so independent documents in separate folders (e.g. `paper/` and `slides/`) resolve their
+    /// own relative references instead of sharing a single active build root.
+    private static func computeOwningRoots(
+        files: [String: String],
+        existing: Set<String>,
+        defaultBuildRoot: String,
+        buildSourcePath: String?
+    ) -> [String: (rootFile: String?, rootDir: String)] {
+        var standaloneRoots: Set<String> = []
+        var explicitRoot: [String: String] = [:]
+        for (path, text) in files {
+            if let magicTarget = parseMagicRoot(in: text) {
+                let dir = WorkspacePathRules.parentDirectory(of: path)
+                let candidates = TeXLookupOrder.inputCandidates(magicTarget, mainDirectory: dir)
+                if let resolved = candidates.first(where: { existing.contains($0) || files[$0] != nil })
+                    ?? resolve(magicTarget, relativeTo: dir) {
+                    explicitRoot[path] = resolved
+                }
+            }
+            let stripped = SubmissionBundle.blankingLiterals(SubmissionBundle.stripComments(text))
+            if let match = documentClassRegex?.firstMatch(in: stripped, range: NSRange(location: 0, length: (stripped as NSString).length)) {
+                let cls = (stripped as NSString).substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if cls != "subfiles" {
+                    standaloneRoots.insert(path)
+                }
+            }
+        }
+
+        // BFS from each standalone root (and buildSourcePath) to map included chapters to their root.
+        var reachableFrom: [String: String] = [:]
+        var rootsToTrace: [String] = []
+        if let buildSourcePath, !buildSourcePath.isEmpty, files[buildSourcePath] != nil {
+            rootsToTrace.append(buildSourcePath)
+        }
+        for root in standaloneRoots.sorted() where !rootsToTrace.contains(root) {
+            rootsToTrace.append(root)
+        }
+        let includeRegex = try? NSRegularExpression(
+            pattern: #"\\(?:input|include|subfile)\*?\s*\{([^}]+)\}"#
+        )
+        for root in rootsToTrace {
+            let rootDir = WorkspacePathRules.parentDirectory(of: root)
+            var queue = [root]
+            var visited: Set<String> = [root]
+            while let current = queue.popLast() {
+                if reachableFrom[current] == nil {
+                    reachableFrom[current] = root
+                }
+                guard let text = files[current] else { continue }
+                let stripped = SubmissionBundle.blankingLiterals(SubmissionBundle.stripComments(text))
+                let ns = stripped as NSString
+                for match in includeRegex?.matches(in: stripped, range: NSRange(location: 0, length: ns.length)) ?? [] {
+                    let target = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    for candidate in TeXLookupOrder.inputCandidates(target, mainDirectory: rootDir) where files[candidate] != nil {
+                        if visited.insert(candidate).inserted {
+                            queue.append(candidate)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        var result: [String: (rootFile: String?, rootDir: String)] = [:]
+        for path in files.keys {
+            if let root = explicitRoot[path] {
+                result[path] = (root, WorkspacePathRules.parentDirectory(of: root))
+            } else if standaloneRoots.contains(path) {
+                result[path] = (path, WorkspacePathRules.parentDirectory(of: path))
+            } else if let root = reachableFrom[path] {
+                result[path] = (root, WorkspacePathRules.parentDirectory(of: root))
+            } else if !defaultBuildRoot.isEmpty,
+                      path != defaultBuildRoot,
+                      !path.hasPrefix(defaultBuildRoot + "/") {
+                let ownDir = WorkspacePathRules.parentDirectory(of: path)
+                result[path] = (path, ownDir)
+            } else {
+                result[path] = (buildSourcePath, defaultBuildRoot)
+            }
+        }
+        return result
+    }
+
+    private static func parseMagicRoot(in source: String) -> String? {
+        let bytes = Array(source.utf8)
+        var i = 0
+        var linesChecked = 0
+        while i < bytes.count && linesChecked < 20 {
+            let contentEnd = TeXSourceScan.contentEnd(bytes, from: i)
+            let lineEnd = contentEnd + TeXSourceScan.lineBreakLength(bytes, at: contentEnd)
+            if let parsed = parseMagicRootLine(bytes, start: i, end: contentEnd) {
+                return String(decoding: bytes[parsed.start..<parsed.end], as: UTF8.self)
+            }
+            linesChecked += 1
+            i = lineEnd
+        }
+        return nil
+    }
+
+    private static func parseMagicRootLine(_ bytes: [UInt8], start: Int, end: Int) -> (start: Int, end: Int)? {
+        var p = start
+        while p < end, bytes[p] == 32 || bytes[p] == 9 { p += 1 }
+        guard p < end, bytes[p] == 37 else { return nil } // '%'
+        p += 1
+        while p < end, bytes[p] == 32 || bytes[p] == 9 { p += 1 }
+        func matchCI(_ word: String) -> Bool {
+            let utf8 = Array(word.utf8)
+            guard p + utf8.count <= end else { return false }
+            for k in 0..<utf8.count {
+                let b = bytes[p + k]
+                let lower = (65...90).contains(b) ? b + 32 : b
+                if lower != utf8[k] { return false }
+            }
+            p += utf8.count
+            return true
+        }
+        guard matchCI("!tex") else { return nil }
+        let afterTex = p
+        while p < end, bytes[p] == 32 || bytes[p] == 9 { p += 1 }
+        guard p > afterTex, matchCI("root") else { return nil }
+        while p < end, bytes[p] == 32 || bytes[p] == 9 { p += 1 }
+        guard p < end, bytes[p] == 61 else { return nil } // '='
+        p += 1
+        while p < end, bytes[p] == 32 || bytes[p] == 9 { p += 1 }
+        let valStart = p
+        var valEnd = end
+        while valEnd > valStart, bytes[valEnd - 1] == 32 || bytes[valEnd - 1] == 9 { valEnd -= 1 }
+        guard valStart < valEnd else { return nil }
+        return (valStart, valEnd)
     }
 
     /// Where `path` is moved to by `move`, or nil when the move leaves it alone.
@@ -387,7 +708,10 @@ public enum TeXReferenceUpdater {
 
     private static func findEdits(
         in source: String,
-        rewrite: (String, CommandKind) -> String?
+        rewrite: (String, CommandKind) -> String?,
+        rewriteDirectory: (String) -> String?,
+        rewriteImport: (String, String, Bool) -> (dir: String?, file: String?),
+        rewriteMagicRoot: (String) -> String?
     ) -> [TeXReferenceEdit] {
         let bytes = Array(source.utf8)
         var edits: [TeXReferenceEdit] = []
@@ -401,6 +725,18 @@ public enum TeXReferenceUpdater {
             }
         }
 
+        func appendEdit(start: Int, end: Int, oldTarget: String, newTarget: String, at lineNumber: Int) {
+            let utf16Start = utf16Offset(in: source, utf8Offset: start)
+            let utf16End = utf16Offset(in: source, utf8Offset: end)
+            edits.append(TeXReferenceEdit(
+                utf16Location: utf16Start,
+                utf16Length: utf16End - utf16Start,
+                oldTarget: oldTarget,
+                newTarget: newTarget,
+                line: lineNumber
+            ))
+        }
+
         while index < bytes.count {
             let byte = bytes[index]
             if byte == 10 || byte == 13 {
@@ -409,7 +745,14 @@ public enum TeXReferenceUpdater {
                 continue
             }
             if byte == 37 { // %
-                index = TeXSourceScan.contentEnd(bytes, from: index)
+                let commentEnd = TeXSourceScan.contentEnd(bytes, from: index)
+                if let rootRange = parseMagicRootLine(bytes, start: index, end: commentEnd) {
+                    let target = String(decoding: bytes[rootRange.start..<rootRange.end], as: UTF8.self)
+                    if let replacement = rewriteMagicRoot(target), replacement != target {
+                        appendEdit(start: rootRange.start, end: rootRange.end, oldTarget: target, newTarget: replacement, at: line)
+                    }
+                }
+                index = commentEnd
                 continue
             }
             guard byte == 92 else { // \
@@ -426,7 +769,8 @@ public enum TeXReferenceUpdater {
                 if TeXSourceScan.lineBreakLength(bytes, at: index) == 0 { index += 1 }
                 continue
             }
-            if let end = TeXSourceScan.literalEnd(bytes, name: nameStart..<index) {
+            let lineContentEnd = TeXSourceScan.contentEnd(bytes, from: index)
+            if let end = SubmissionBundle.literalSpanEnd(bytes, name: nameStart..<index, lineEnd: lineContentEnd) {
                 index = end
                 continue
             }
@@ -458,7 +802,8 @@ public enum TeXReferenceUpdater {
             let contentEnd = group.contentEnd
             let rawContent = String(decoding: bytes[contentStart..<contentEnd], as: UTF8.self)
 
-            if kind == .bibliographyList {
+            switch kind {
+            case .bibliographyList, .texIncludeList:
                 var tokenStart = contentStart
                 var cursor = contentStart
                 while cursor <= contentEnd {
@@ -469,23 +814,62 @@ public enum TeXReferenceUpdater {
                         while trimEnd > trimStart, isWhitespace(bytes[trimEnd - 1]) { trimEnd -= 1 }
                         if trimStart < trimEnd {
                             let target = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
-                            if let replacement = rewrite(target, kind), replacement != target {
-                                let utf16Start = utf16Offset(in: source, utf8Offset: trimStart)
-                                let utf16End = utf16Offset(in: source, utf8Offset: trimEnd)
-                                edits.append(TeXReferenceEdit(
-                                    utf16Location: utf16Start,
-                                    utf16Length: utf16End - utf16Start,
-                                    oldTarget: target,
-                                    newTarget: replacement,
-                                    line: commandLine
-                                ))
+                            if !target.contains("\\"), let replacement = rewrite(target, kind), replacement != target {
+                                appendEdit(start: trimStart, end: trimEnd, oldTarget: target, newTarget: replacement, at: commandLine)
                             }
                         }
                         tokenStart = cursor + 1
                     }
                     cursor += 1
                 }
-            } else {
+                advance(to: group.end)
+
+            case .graphicsPath:
+                var cursor = contentStart
+                while cursor < contentEnd {
+                    while cursor < contentEnd, isWhitespace(bytes[cursor]) { cursor += 1 }
+                    guard cursor < contentEnd, bytes[cursor] == 123,
+                          let inner = parseGroup(after: cursor, bytes: bytes),
+                          inner.end <= contentEnd else { break }
+                    var trimStart = inner.contentStart
+                    var trimEnd = inner.contentEnd
+                    while trimStart < trimEnd, isWhitespace(bytes[trimStart]) { trimStart += 1 }
+                    while trimEnd > trimStart, isWhitespace(bytes[trimEnd - 1]) { trimEnd -= 1 }
+                    if trimStart < trimEnd {
+                        let entry = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
+                        if !entry.contains("\\"), let replacement = rewriteDirectory(entry), replacement != entry {
+                            appendEdit(start: trimStart, end: trimEnd, oldTarget: entry, newTarget: replacement, at: commandLine)
+                        }
+                    }
+                    cursor = inner.end
+                }
+                advance(to: group.end)
+
+            case let .importPair(isRelative):
+                advance(to: group.end)
+                guard let secondGroup = parseGroup(after: index, bytes: bytes) else { continue }
+                var dirStart = contentStart
+                var dirEnd = contentEnd
+                while dirStart < dirEnd, isWhitespace(bytes[dirStart]) { dirStart += 1 }
+                while dirEnd > dirStart, isWhitespace(bytes[dirEnd - 1]) { dirEnd -= 1 }
+                var fileStart = secondGroup.contentStart
+                var fileEnd = secondGroup.contentEnd
+                while fileStart < fileEnd, isWhitespace(bytes[fileStart]) { fileStart += 1 }
+                while fileEnd > fileStart, isWhitespace(bytes[fileEnd - 1]) { fileEnd -= 1 }
+                let dirEntry = String(decoding: bytes[dirStart..<dirEnd], as: UTF8.self)
+                let fileEntry = String(decoding: bytes[fileStart..<fileEnd], as: UTF8.self)
+                if !dirEntry.contains("\\"), !fileEntry.contains("\\") {
+                    let rewritten = rewriteImport(dirEntry, fileEntry, isRelative)
+                    if let newDir = rewritten.dir, newDir != dirEntry {
+                        appendEdit(start: dirStart, end: dirEnd, oldTarget: dirEntry, newTarget: newDir, at: commandLine)
+                    }
+                    if let newFile = rewritten.file, newFile != fileEntry {
+                        appendEdit(start: fileStart, end: fileEnd, oldTarget: fileEntry, newTarget: newFile, at: commandLine)
+                    }
+                }
+                advance(to: secondGroup.end)
+
+            case .texInclude, .graphics, .bibResource, .directFile, .pdfInclude:
                 var trimStart = contentStart
                 var trimEnd = contentEnd
                 while trimStart < trimEnd, isWhitespace(bytes[trimStart]) { trimStart += 1 }
@@ -493,19 +877,11 @@ public enum TeXReferenceUpdater {
                 if trimStart < trimEnd, !rawContent.contains("\\") {
                     let target = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
                     if let replacement = rewrite(target, kind), replacement != target {
-                        let utf16Start = utf16Offset(in: source, utf8Offset: trimStart)
-                        let utf16End = utf16Offset(in: source, utf8Offset: trimEnd)
-                        edits.append(TeXReferenceEdit(
-                            utf16Location: utf16Start,
-                            utf16Length: utf16End - utf16Start,
-                            oldTarget: target,
-                            newTarget: replacement,
-                            line: commandLine
-                        ))
+                        appendEdit(start: trimStart, end: trimEnd, oldTarget: target, newTarget: replacement, at: commandLine)
                     }
                 }
+                advance(to: group.end)
             }
-            advance(to: group.end)
         }
         return edits
     }
@@ -651,21 +1027,25 @@ public enum WorkspaceTransferPlanner {
         let protected = protectedPaths ?? sources.map(\.sourcePath)
         var taken = existingDestinationNames
         var takenNormalized = Set(caseInsensitive ? taken.map { $0.lowercased() } : Array(taken))
+        var reservedByTransfer = Set<String>()
         var planned: [WorkspaceTransferPlan.Item] = []
 
-        for source in sources {
+        for (index, source) in sources.enumerated() {
             let key = caseInsensitive ? source.name.lowercased() : source.name
             if takenNormalized.contains(key) {
                 switch resolveConflict(source.name) {
                 case .keepBoth:
+                    let remainingNames = Set(sources[(index + 1)...].map(\.name))
                     let unique = WorkspacePathRules.uniqueConflictName(
                         for: source.name,
                         isDirectory: source.isDirectory,
-                        existingNames: taken,
+                        existingNames: taken.union(remainingNames),
                         caseInsensitive: caseInsensitive
                     )
+                    let uniqueKey = caseInsensitive ? unique.lowercased() : unique
                     taken.insert(unique)
-                    takenNormalized.insert(caseInsensitive ? unique.lowercased() : unique)
+                    takenNormalized.insert(uniqueKey)
+                    reservedByTransfer.insert(uniqueKey)
                     planned.append(.init(
                         sourcePath: source.sourcePath,
                         destinationPath: WorkspacePathRules.join(directory: destinationDirectory, name: unique),
@@ -674,9 +1054,10 @@ public enum WorkspaceTransferPlanner {
                     ))
                 case .replace:
                     let destination = WorkspacePathRules.join(directory: destinationDirectory, name: source.name)
-                    if WorkspacePathRules.replacingEndangersSource(
+                    if reservedByTransfer.contains(key) || WorkspacePathRules.replacingEndangersSource(
                         destination, sourcePaths: protected, caseInsensitive: caseInsensitive
                     ) { continue }
+                    reservedByTransfer.insert(key)
                     planned.append(.init(
                         sourcePath: source.sourcePath,
                         destinationPath: destination,
@@ -691,6 +1072,7 @@ public enum WorkspaceTransferPlanner {
             } else {
                 taken.insert(source.name)
                 takenNormalized.insert(key)
+                reservedByTransfer.insert(key)
                 planned.append(.init(
                     sourcePath: source.sourcePath,
                     destinationPath: WorkspacePathRules.join(directory: destinationDirectory, name: source.name),

@@ -4,7 +4,7 @@
 // so it never shows up as its own conversation.
 
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { storedTodos, type TodoItem } from "./todos.ts";
@@ -165,7 +165,21 @@ function updateIndex(sessionDir: string, change: (index: SessionIndex, stillWork
 }
 
 export function sessionKey(sessionPath: string): string {
-  return resolve(sessionPath);
+  const name = basename(sessionPath);
+  return name || resolve(sessionPath);
+}
+
+function findSessionRecord(index: SessionIndex, sessionPath: string): SessionRecord | undefined {
+  const key = sessionKey(sessionPath);
+  const direct = index.sessions[key];
+  if (direct) return direct;
+  const resolved = resolve(sessionPath);
+  const byResolved = index.sessions[resolved];
+  if (byResolved) return byResolved;
+  for (const [storedKey, record] of Object.entries(index.sessions)) {
+    if (basename(storedKey) === key) return record;
+  }
+  return undefined;
 }
 
 export function rememberSession(
@@ -193,26 +207,29 @@ export function rememberSession(
   if (unchanged(loadIndex(sessionDir))) return;
   updateIndex(sessionDir, (index) => {
     if (unchanged(index)) return false;
+    for (const storedKey of Object.keys(index.sessions)) {
+      if (storedKey !== key && basename(storedKey) === key) delete index.sessions[storedKey];
+    }
     index.sessions[key] = { ...record, updatedAt: new Date().toISOString() };
     return true;
   });
 }
 
 export function threadIdFor(sessionDir: string, sessionPath: string): string | null {
-  const record = loadIndex(sessionDir).sessions[sessionKey(sessionPath)];
+  const record = findSessionRecord(loadIndex(sessionDir), sessionPath);
   return record?.threadId || null;
 }
 
 export function sessionModeFor(sessionDir: string, sessionPath: string): string | null {
-  return loadIndex(sessionDir).sessions[sessionKey(sessionPath)]?.mode || null;
+  return findSessionRecord(loadIndex(sessionDir), sessionPath)?.mode || null;
 }
 
 export function sessionResumeAtFor(sessionDir: string, sessionPath: string): string | null {
-  return loadIndex(sessionDir).sessions[sessionKey(sessionPath)]?.resumeAt || null;
+  return findSessionRecord(loadIndex(sessionDir), sessionPath)?.resumeAt || null;
 }
 
 export function sessionTodosFor(sessionDir: string, sessionPath: string): TodoItem[] | null {
-  return storedTodos(loadIndex(sessionDir).sessions[sessionKey(sessionPath)]?.todos);
+  return storedTodos(findSessionRecord(loadIndex(sessionDir), sessionPath)?.todos);
 }
 
 /** A pi-shaped session head so the existing history list can title the chat. */
@@ -300,7 +317,8 @@ export function importListedSessions(sessionDir: string, prefix: string, rows: u
       const known = pathById.get(id);
       if (known) {
         // Continued in a terminal since the last scan: the row moves up the list.
-        touchForward(known, updated);
+        const knownPath = isAbsolute(known) ? known : join(sessionDir, known);
+        touchForward(knownPath, updated);
         continue;
       }
       const path = join(sessionDir, `${prefix}-${id}.jsonl`);

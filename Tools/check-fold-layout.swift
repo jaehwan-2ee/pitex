@@ -327,15 +327,20 @@ func check(_ ok: Bool, _ message: String, line: Int = #line) {
         check(old.regions.map(\.headerLine) == new.regions.map(\.headerLine),
               "regions differ before folding")
         check(!old.regions.isEmpty, "fixture has no foldable regions")
+        // Pick regions with unique signatures so the v1.8.1 baseline's R6M-45
+        // duplicate-signature bug does not fold unrelated regions on recompute.
+        let sigCounts = Dictionary(grouping: old.regions, by: \.signature).mapValues(\.count)
+        let uniqueRegions = old.regions.filter { sigCounts[$0.signature] == 1 }
+        let pool = uniqueRegions.isEmpty ? old.regions : uniqueRegions
         var headers: [Int] = []
-        if let region = old.regions.first(where: { $0.signature.hasPrefix("begin:") }) {
+        if let region = pool.first(where: { $0.signature.hasPrefix("begin:") }) {
             headers.append(region.headerLine)
         }
-        if let region = old.regions.first(where: { $0.signature.hasPrefix("section:") }) {
+        if let region = pool.first(where: { $0.signature.hasPrefix("section:") }) {
             headers.append(region.headerLine)
         }
-        headers.append(old.regions[old.regions.count / 2].headerLine)
-        headers.append(old.regions[old.regions.count - 1].headerLine)
+        headers.append(pool[pool.count / 2].headerLine)
+        headers.append(pool[pool.count - 1].headerLine)
         for line in Set(headers).sorted() {
             old.toggle(atLine: line)
             new.toggle(atLine: line)

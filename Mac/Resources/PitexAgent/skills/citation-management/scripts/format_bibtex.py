@@ -20,8 +20,10 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
 from _common import (  # noqa: E402
     FIELD_ORDER,
+    BibTeXParseError,
     citation_key,
     format_pages,
+    parse_bibtex_document,
     parse_bibtex_file,
     render_entry,
 )
@@ -56,7 +58,12 @@ class BibTeXFormatter:
         Returns:
             Formatted BibTeX string
         """
-        return render_entry(entry['type'], entry['key'], entry['fields'])
+        return render_entry(
+            entry['type'],
+            entry['key'],
+            entry['fields'],
+            expr_fields=entry.get('expr_fields'),
+        )
 
     def fix_common_issues(self, entry: Dict) -> Dict:
         """
@@ -70,14 +77,15 @@ class BibTeXFormatter:
         """
         fixed = dict(entry)
         fields = OrderedDict(entry['fields'])
+        expr_fields = set(entry.get('expr_fields') or ())
 
         # Normalise page ranges: strip `pp.`, use an en-dash range, and expand
         # abbreviated end pages. Idempotent, unlike a blanket hyphen replace.
-        if 'pages' in fields:
+        if 'pages' in fields and 'pages' not in expr_fields:
             fields['pages'] = format_pages(fields['pages'])
 
         # Fix DOI (remove URL prefix if present)
-        if 'doi' in fields:
+        if 'doi' in fields and 'doi' not in expr_fields:
             doi = fields['doi']
             doi = doi.replace('https://doi.org/', '')
             doi = doi.replace('http://doi.org/', '')
@@ -87,7 +95,7 @@ class BibTeXFormatter:
             fields['doi'] = doi.strip()
 
         # Fix author separators (semicolon or ampersand to 'and')
-        if 'author' in fields:
+        if 'author' in fields and 'author' not in expr_fields:
             author = fields['author']
             author = author.replace(';', ' and')
             author = author.replace(' & ', ' and ')
@@ -97,6 +105,7 @@ class BibTeXFormatter:
             fields['author'] = author
 
         fixed['fields'] = fields
+        fixed['expr_fields'] = expr_fields
         return fixed
 
     def deduplicate_entries(self, entries: List[Dict]) -> List[Dict]:
@@ -219,9 +228,18 @@ class BibTeXFormatter:
             The formatted BibTeX text, or None when nothing was parsed.
         """
         print(f'Parsing {filepath}...', file=sys.stderr)
-        entries = self.parse_bibtex_file(filepath)
+        try:
+            with open(filepath, 'r', encoding='utf-8') as handle:
+                raw_content = handle.read()
+            non_entries, entries = parse_bibtex_document(raw_content, strict=True)
+        except OSError as error:
+            print(f'Error reading file: {error}', file=sys.stderr)
+            return None
+        except BibTeXParseError as error:
+            print(f'Parse error in {filepath}: {error}', file=sys.stderr)
+            return None
 
-        if not entries:
+        if not entries and not non_entries:
             print('No entries found', file=sys.stderr)
             return None
 
@@ -251,10 +269,10 @@ class BibTeXFormatter:
             print(f'Sorting by {sort_by}...', file=sys.stderr)
             entries = self.sort_entries(entries, sort_by, descending)
 
-        # Format entries
+        # Format entries, preserving @preamble/@string/@comment blocks verbatim
         print('Formatting entries...', file=sys.stderr)
-        formatted_entries = [self.format_entry(e) for e in entries]
-        output_content = '\n\n'.join(formatted_entries) + '\n'
+        formatted_blocks = list(non_entries) + [self.format_entry(e) for e in entries]
+        output_content = '\n\n'.join(formatted_blocks) + '\n'
 
         if output is None:
             return output_content

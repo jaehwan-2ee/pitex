@@ -279,6 +279,17 @@ final class AssistantCatalogTests: XCTestCase {
         XCTAssertEqual(decided.session, .keep)
     }
 
+    func testModelPreferencePreservesProviderForSharedModelIDs() {
+        let openAI = AssistantCatalog.Model(id: "gpt-4o", provider: "openai", name: "GPT-4o", contextWindow: nil)
+        let copilot = AssistantCatalog.Model(id: "gpt-4o", provider: "github-copilot", name: "GPT-4o", contextWindow: nil)
+        let models = [openAI, copilot]
+
+        let pref = AssistantCatalog.modelPreference(provider: copilot.provider, id: copilot.id)
+        XCTAssertEqual(AssistantCatalog.matchPreferredModel(pref, in: models), copilot)
+        // Legacy bare IDs still resolve.
+        XCTAssertEqual(AssistantCatalog.matchPreferredModel("gpt-4o", in: models), openAI)
+    }
+
     private func plan(
         stored: [String]?,
         provider: String,

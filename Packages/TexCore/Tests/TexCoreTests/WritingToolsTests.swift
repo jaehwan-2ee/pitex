@@ -137,6 +137,17 @@ final class WritingToolsTests: XCTestCase {
         XCTAssertEqual(WritingTools.caretLocation(3, in: "a\rbc\rd", formatted: "a\r\nbc\nd"), 4)
         XCTAssertEqual(WritingTools.caretLocation(6, in: "a\rbc\rde", formatted: "a\nb\rd"), 5)
     }
+
+    func testNormalizeLineEndingsPreservesSourceTerminator() {
+        let crlfSource = "\\begin{itemize}\r\n\\item a\r\n\\end{itemize}\r\n"
+        let mixedOutput = "\\begin{itemize}\r\n\t\\item a\n\\end{itemize}\n"
+        XCTAssertEqual(
+            WritingTools.normalizeLineEndings(mixedOutput, matching: crlfSource),
+            "\\begin{itemize}\r\n\t\\item a\r\n\\end{itemize}\r\n"
+        )
+        XCTAssertEqual(WritingTools.normalizeLineEndings("a\nb\n", matching: "x\ry\r"), "a\rb\r")
+        XCTAssertEqual(WritingTools.normalizeLineEndings("a\r\nb\r\n", matching: "x\ny\n"), "a\nb\n")
+    }
 }
 
 private func tool(_ bin: URL, _ name: String, _ body: String) throws {

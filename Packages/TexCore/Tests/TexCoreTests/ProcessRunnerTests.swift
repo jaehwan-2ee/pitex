@@ -222,15 +222,14 @@ final class ProcessRunnerTests: XCTestCase {
 
                 XCTAssertEqual(result.termination, .exited(code: 0), "\(stop)")
                 XCTAssertTrue(output.hasSuffix("done"), "\(stop): \(output)")
+                // R6M-67: the command already exited 0 before timeout/cancel
+                // arrived during the drain window, so stopReason stays .completed
+                // while the drain still stops promptly.
+                XCTAssertEqual(result.stopReason, .completed, "\(stop)")
                 switch stop {
                 case .none:
-                    XCTAssertEqual(result.stopReason, .completed)
                     XCTAssertLessThan(elapsed, .seconds(3))
-                case .timeout:
-                    XCTAssertEqual(result.stopReason, .timedOut)
-                    XCTAssertLessThan(elapsed, .milliseconds(1_200))
-                case .cancel:
-                    XCTAssertEqual(result.stopReason, .cancelled)
+                case .timeout, .cancel:
                     XCTAssertLessThan(elapsed, .milliseconds(1_200))
                 }
             }
@@ -276,6 +275,30 @@ final class ProcessRunnerTests: XCTestCase {
             let result = try await ProcessRunner().run(plan, projectRoot: directory)
             XCTAssertEqual(result.stopReason, .completed)
             XCTAssertEqual(result.termination, .signaled(signal: SIGTERM))
+        }
+    }
+
+    /// R6BM-10: a slow log consumer stalling past the post-exit drain limit
+    /// must still receive all bytes already queued in the pipe before EOF.
+    func testSlowOutputConsumerStillReceivesFinalDiagnosticAfterExit() async throws {
+        try await withTemporaryDirectory { directory in
+            let runner = ProcessRunner(terminationGracePeriod: .milliseconds(100))
+            let recorder = ChunkRecorder()
+            let plan = try DirectCommandPlan(executable: "/bin/sh", arguments: [
+                "-c", "perl -e '$|=1; print \"x\" x 16384; select(undef,undef,undef,0.05); print \"y\" x 24576 . \"\\nUndefined control sequence.\\nFINAL-LINE\\n\"; exit 12'",
+            ])
+            let result = try await runner.run(plan, projectRoot: directory) { chunk in
+                let isFirst = await recorder.chunks.isEmpty
+                await recorder.record(chunk)
+                if isFirst {
+                    try? await Task.sleep(for: .milliseconds(1_400))
+                }
+            }
+            let text = String(decoding: joined(await recorder.chunks, channel: .standardOutput), as: UTF8.self)
+            XCTAssertEqual(result.termination, .exited(code: 12))
+            XCTAssertEqual(result.stopReason, .completed)
+            XCTAssertTrue(text.contains("Undefined control sequence."), "missing error in tail: \(text.suffix(80))")
+            XCTAssertTrue(text.hasSuffix("FINAL-LINE\n"), "missing final line: \(text.suffix(80))")
         }
     }
 }

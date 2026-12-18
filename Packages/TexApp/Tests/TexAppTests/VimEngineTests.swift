@@ -393,4 +393,16 @@ final class VimEngineTests: XCTestCase {
             }
         }
     }
+
+    func testLoneCarriageReturnActsAsLineEnd() {
+        XCTAssertEqual(vim("|one\rtwo\rthree\r", "dd"), "|two\rthree\r")
+        XCTAssertEqual(vim("one\r\n|two\rthree\r\nfour\r\n", "dd"), "one\r\n|three\r\nfour\r\n")
+        XCTAssertEqual(vim("|one\rtwo\rthree\r", ":3<CR>"), "one\rtwo\r|three\r")
+        XCTAssertEqual(vim("|one\rtwo\r", "j"), "one\r|two\r")
+    }
+
+    func testVerticalMotionAlignsByDisplayColumnAcrossWideGlyphsAndTabs() {
+        XCTAssertEqual(vim("한|x\nabc", "jx"), "한x\na|b")
+        XCTAssertEqual(vim("\t|x\n0123456789", "j"), "\tx\n01234567|89")
+    }
 }

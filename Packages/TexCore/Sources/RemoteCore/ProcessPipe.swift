@@ -26,6 +26,7 @@ enum ProcessPipe {
         var error = Data()
         var process: Process?
         var cancelled = false
+        var timedOut = false
         let readers = ReaderStop()
 
         func withLock<T>(_ body: (Box) -> T) -> T {
@@ -38,9 +39,11 @@ enum ProcessPipe {
         executable: URL,
         arguments: [String],
         input: Data?,
+        inputFile: URL? = nil,
         outputFile: URL?,
         currentDirectory: URL? = nil,
-        environment: [String: String] = [:]
+        environment: [String: String] = [:],
+        timeout: TimeInterval? = nil
     ) async throws -> SSHCommandResult {
         _ = ignoreSigpipe
         let box = Box()
@@ -68,8 +71,21 @@ enum ProcessPipe {
                         process.standardOutput = stdout
                     }
                     process.standardError = stderr
-                    let stdin = input == nil ? nil : Pipe()
-                    process.standardInput = stdin ?? FileHandle.nullDevice
+                    var inputHandle: FileHandle?
+                    let stdin: Pipe?
+                    if let inputFile {
+                        guard let handle = try? FileHandle(forReadingFrom: inputFile) else {
+                            try? outputHandle?.close()
+                            continuation.resume(throwing: SSHError.remote(status: -1, message: "Cannot read \(inputFile.path)."))
+                            return
+                        }
+                        inputHandle = handle
+                        stdin = nil
+                        process.standardInput = handle
+                    } else {
+                        stdin = input == nil ? nil : Pipe()
+                        process.standardInput = stdin ?? FileHandle.nullDevice
+                    }
                     // Install exit observation before launch. Foundation's
                     // waitUntilExit can miss a fast child's exit when called
                     // later from another thread after its pipes drained.
@@ -88,9 +104,37 @@ enum ProcessPipe {
                         process.terminationHandler = nil
                         group.leave()
                         try? outputHandle?.close()
+                        try? inputHandle?.close()
                         continuation.resume(throwing: box.withLock { $0.cancelled } ? SSHError.cancelled
                                             : SSHError.connection("\(executable.path) could not be started."))
                         return
+                    }
+                    let timeoutItem: DispatchWorkItem?
+                    if let timeout, timeout > 0 {
+                        let item = DispatchWorkItem {
+                            box.withLock { box in
+                                guard !box.cancelled else { return }
+                                box.timedOut = true
+                                if let process = box.process, process.isRunning {
+                                    process.terminate()
+                                    let pid = process.processIdentifier
+                                    if pid > 0 {
+                                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(250)) {
+                                            box.withLock { box in
+                                                if box.process?.isRunning == true {
+                                                    _ = kill(pid, SIGKILL)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            box.readers.stop()
+                        }
+                        timeoutItem = item
+                        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: item)
+                    } else {
+                        timeoutItem = nil
                     }
                     // Not waited for: once the child is gone the write ends
                     // with EPIPE, unless another process holds the pipe
@@ -116,10 +160,14 @@ enum ProcessPipe {
                         group.leave()
                     }
                     group.wait()
+                    timeoutItem?.cancel()
                     try? outputHandle?.close()
-                    let (output, error, cancelled) = box.withLock { ($0.output, $0.error, $0.cancelled) }
+                    try? inputHandle?.close()
+                    let (output, error, cancelled, timedOut) = box.withLock { ($0.output, $0.error, $0.cancelled, $0.timedOut) }
                     if cancelled {
                         continuation.resume(throwing: SSHError.cancelled)
+                    } else if timedOut {
+                        continuation.resume(throwing: SSHError.remote(status: -1, message: "The remote command timed out."))
                     } else {
                         continuation.resume(returning: SSHCommandResult(
                             status: process.terminationStatus, standardOutput: output, standardError: error))

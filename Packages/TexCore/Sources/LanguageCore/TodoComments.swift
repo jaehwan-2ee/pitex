@@ -53,7 +53,14 @@ public enum TodoComments {
         switch edit {
         case .delete:
             var code = string(start..<marker.percent)
-            if code.allSatisfy({ $0 == " " || $0 == "\t" }) { return (start..<end, "") }
+            if code.allSatisfy({ $0 == " " || $0 == "\t" }) {
+                // Deleting a whole line between a lone CR and a following LF would merge
+                // them into one CRLF break and swallow the empty line after the TODO.
+                if start > 0, bytes[start - 1] == 13, end < bytes.count, bytes[end] == 10 {
+                    return ((start - 1)..<end, "\r\n")
+                }
+                return (start..<end, "")
+            }
             if code.last == " " || code.last == "\t" {
                 while code.last == " " || code.last == "\t" { code.removeLast() }
             } else {
@@ -68,6 +75,16 @@ public enum TodoComments {
             content = string(start..<marker.tail.lowerBound) + (text.isEmpty ? "" : " " + text)
         }
         return (start..<end, content + terminator)
+    }
+
+    /// Appends `% TODO: ` at the end of `source`, keeping its line ending
+    /// (CRLF, lone CR, or LF) and not adding an extra blank line when `source`
+    /// already ends with a line break.
+    public static func appendingTodo(to source: String) -> String {
+        let lineEnding = TeXSourceScan.lineBreak(in: source)
+        let lastByte = source.utf8.last
+        let needsSeparator = lastByte != nil && lastByte != 10 && lastByte != 13
+        return source + (needsSeparator ? lineEnding : "") + "% TODO: " + lineEnding
     }
 
     private static func scan(_ b: UnsafeBufferPointer<UInt8>) -> [TodoComment] {
@@ -132,7 +149,7 @@ public enum TodoComments {
                     var close = open + 1
                     while close < count, b[close] != 125, TeXSourceScan.lineBreakLength(b, at: close) == 0 { close += 1 }
                     guard close < count, b[close] == 125,
-                          MathSourceScanner.verbatimEnvironments.contains(string(open + 1, close)) else { continue }
+                          TeXSourceScan.verbatimEnvironments.contains(string(open + 1, close)) else { continue }
                     let marker = Array(("\\end{" + string(open + 1, close) + "}").utf8)
                     var j = close + 1
                     while j < count {
