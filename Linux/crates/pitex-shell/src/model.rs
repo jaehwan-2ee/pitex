@@ -2789,6 +2789,7 @@ pub struct WorkspaceModel {
     pub active_line_blame: Option<String>,
     pub git_blame_request: std::cell::Cell<u64>,
     pub git_commit_message: String,
+    pub git_commit_message_rev: u64,
     pub git_busy: bool,
     /// `gitSuggestBusy` — a pi subprocess, not a git op, so pull/push stay
     /// enabled while a suggestion runs.
@@ -2995,6 +2996,7 @@ impl WorkspaceModel {
             active_line_blame: None,
             git_blame_request: std::cell::Cell::new(0),
             git_commit_message: String::new(),
+            git_commit_message_rev: 0,
             git_busy: false,
             git_suggest_busy: false,
             git_error: None,
@@ -3711,6 +3713,11 @@ impl WorkspaceModel {
         self.workspace_executor.use_remote(None);
     }
 
+    /// Whether `url` has an un-uploaded local disk rewrite pending for SSH push.
+    pub fn has_pending_disk_upload(&self, url: &Path) -> bool {
+        self.pending_disk_uploads.contains(&standardize(url.to_path_buf()))
+    }
+
     /// True when a remote workspace has unsaved buffers, pending disk-only
     /// writes, or mirror files that differ from the last synced manifest.
     /// Closing a clean, already-synced remote project needs no SSH push.
@@ -4268,6 +4275,7 @@ impl WorkspaceModel {
         self.git_commits.clear();
         self.git_branches.clear();
         self.git_commit_message.clear();
+        self.git_commit_message_rev = self.git_commit_message_rev.wrapping_add(1);
         self.git_busy = false;
         self.git_suggest_busy = false;
         self.git_error = None;
@@ -5941,6 +5949,30 @@ impl WorkspaceModel {
             None => (positive(input)?, 1),
         };
         Some((line.min(line_count.max(1)), column - 1))
+    }
+
+    /// Updates the Git commit message draft and advances its revision so
+    /// in-flight commit or suggestion replies never overwrite newer typing.
+    pub fn set_git_commit_message(&mut self, message: String) {
+        if self.git_commit_message != message {
+            self.git_commit_message = message;
+            self.git_commit_message_rev = self.git_commit_message_rev.wrapping_add(1);
+        }
+    }
+
+    /// Snapshot of `(main, linked_bibs, declared_bib)` collected on the main
+    /// thread so `bib_import::resolve_import_target(..., kpsewhich)` can run
+    /// on a worker thread without blocking GTK.
+    pub fn bibliography_import_inputs(&mut self) -> Option<(PathBuf, Vec<PathBuf>, Option<PathBuf>)> {
+        let main = self.build_source_url().or_else(|| self.active_document_url.clone()).map(standardize)?;
+        let linked: Vec<_> = self
+            .project_resolver
+            .dependencies(&main)
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib")))
+            .collect();
+        let declared = self.project_resolver.first_declared_bibliography(&main);
+        Some((main, linked, declared))
     }
 
     /// Where imported references go and whether the build root declares

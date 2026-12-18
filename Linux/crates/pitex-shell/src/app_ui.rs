@@ -581,6 +581,16 @@ pub struct AppState {
     /// re-splices the model — otherwise the programmatic selection would
     /// read as a user branch switch.
     pub git_branch_updating: Cell<bool>,
+    /// Commit message snapshot when an in-flight commit or AI suggestion
+    /// started, so late replies never overwrite newer user typing (R6B-07).
+    git_commit_started_message: RefCell<Option<(String, u64)>>,
+    git_suggest_started_message: RefCell<Option<(String, u64)>>,
+    /// True while a local unsaved-changes close dialog is open so autosave
+    /// cannot write edits before the user chooses Don't Save (R6B-13).
+    autosave_suspended: bool,
+    /// Additional CLI/IPC file opens that arrived while a project was loading,
+    /// routed once `OpenFinished` lands (R6-39).
+    pending_routed_opens: Vec<PathBuf>,
     pending_remote_save: Option<RemoteSaveAction>,
     queued_remote_save: Option<RemoteSaveAction>,
     allow_window_close: bool,
@@ -772,6 +782,10 @@ impl AppState {
             git_pending_discard_snapshot: None,
             git_pending_stash_drop: None,
             git_branch_updating: Cell::new(false),
+            git_commit_started_message: RefCell::new(None),
+            git_suggest_started_message: RefCell::new(None),
+            autosave_suspended: false,
+            pending_routed_opens: Vec::new(),
             pending_remote_save: None,
             queued_remote_save: None,
             allow_window_close: false,
@@ -1160,11 +1174,7 @@ impl AppState {
             });
             let bg = self.appearance.stored_hex(prefs, AppearanceColorRole::EditorBackground);
             let fg = self.appearance.stored_hex(prefs, AppearanceColorRole::BodyText);
-            let family = if self.appearance.font_family.is_empty() {
-                "Monospace".to_string()
-            } else {
-                self.appearance.font_family.clone()
-            };
+            let family = css_font_family(&self.appearance.font_family);
             let size = self.appearance.font_size.max(1.0);
             // Diff cell tints — `NSColor.systemRed`/`systemGreen` at the
             // macOS `.opacity(0.16)` row alpha, light then dark.
@@ -1701,10 +1711,11 @@ impl AppState {
         // Math reads best a little larger than body text.
         let appearance = EquationPreviewAppearance { scheme, font_size: self.appearance.font_size.max(1.0) + 3.0 };
         self.equation_preview.set_language(self.language);
+        let exact_command = effective_exact_equation_command(self.model.exact_equation_profile(&self.store));
         self.equation_preview.sync(
             settings,
             appearance,
-            &self.model.build_command_text,
+            &exact_command,
             self.model.build_source_url(),
         );
     }
@@ -1907,6 +1918,9 @@ impl AppState {
     /// read-write access, and it saves the document that armed it even
     /// after another tab became active.
     fn schedule_autosave(&self) {
+        if self.autosave_suspended {
+            return;
+        }
         let Some(session) = self.active_session.clone() else {
             return;
         };
@@ -1916,8 +1930,15 @@ impl AppState {
         if !(self.store.auto_save() && self.model.remote.is_none() && self.model.can_save()) {
             return;
         }
+        self.arm_autosave_for_session(session);
+    }
+
+    fn arm_autosave_for_session(&self, session: DocumentSession) {
         let delay = self.store.auto_save_delay().max(1) as u64;
-        let origin = self.callback_origin();
+        let origin = CallbackOrigin {
+            epoch: self.workspace_epoch,
+            session: Some(session.clone()),
+        };
         let armed = session.clone();
         let id = glib::timeout_add_local_once(Duration::from_secs(delay), move || {
             AUTOSAVE_SOURCES.with(|s| {
@@ -1929,13 +1950,26 @@ impl AppState {
         AUTOSAVE_SOURCES.with(|s| s.borrow_mut().push((session, id)));
     }
 
+    fn rearm_autosaves(&self) {
+        if self.autosave_suspended || !self.store.auto_save() || self.model.remote.is_some() || !self.model.read_write {
+            return;
+        }
+        for session in &self.model.registered_sessions {
+            if session.snapshot().save_state == DocumentSaveState::Dirty {
+                cancel_autosaves(|armed| armed.same_session(session));
+                self.arm_autosave_for_session(session.clone());
+            }
+        }
+    }
+
     /// The save an autosave timer armed for `origin`'s document. The active
     /// document saves as usual (`save()` re-checks `canSave`); a background
     /// one only while its workspace and session are still open and it is
     /// still dirty, so a discarded, closed or conflicted draft is never
     /// written back.
     fn autosave(&mut self, origin: &CallbackOrigin) {
-        if !self.origin_workspace_is_open(origin)
+        if self.autosave_suspended
+            || !self.origin_workspace_is_open(origin)
             || self.model.remote.is_some()
             || !self.store.auto_save()
         {
@@ -2764,6 +2798,11 @@ impl AppState {
 
     pub fn open_selected(&mut self, path: PathBuf) {
         if self.model.remote.is_some() {
+            self.stop_and_join_disk_rewrites();
+            if !self.model.has_pending_remote_uploads() {
+                self.open_selected_after_save(path);
+                return;
+            }
             self.begin_remote_save(RemoteSaveAction::Open(path));
             return;
         }
@@ -2783,6 +2822,7 @@ impl AppState {
         self.pending_split_focus = None;
         self.sync_split_pane();
         self.reset_project_search();
+        self.clear_git_commit_view();
         if let Some(tx) = &self.tx {
             self.model.open(path, tx.clone());
         }
@@ -2793,27 +2833,56 @@ impl AppState {
     /// takes `path` when it is empty or `path` lies inside its project;
     /// anything else opens in a new window.
     pub fn open_routed(&mut self, path: PathBuf) {
-        if self.show_if_owned(&path) {
+        self.open_routed_batch(vec![path]);
+    }
+
+    /// Routes a batch of CLI/OS open paths together so multi-file opens
+    /// (`pitex main.tex chapter.tex`) never spawn duplicate or stray windows.
+    pub fn open_routed_batch(&mut self, paths: Vec<PathBuf>) {
+        let mut remaining = Vec::new();
+        for path in paths {
+            if !self.show_if_owned(&path) {
+                remaining.push(path);
+            }
+        }
+        if remaining.is_empty() {
             return;
         }
+        if matches!(self.model.phase, WorkspacePhase::Loading(_)) {
+            self.pending_routed_opens.extend(remaining);
+            return;
+        }
+        let first = remaining.remove(0);
         // Another Pitex window (a separate process) may own the project;
         // ask off the GTK thread and come back only when none took it.
-        crate::window_ipc::offer_to_other_windows(path, |path| {
-            with_app_state_mut(move |st| st.open_unclaimed(path))
+        crate::window_ipc::offer_to_other_windows(first, move |path| {
+            with_app_state_mut(move |st| st.open_unclaimed_batch(path, remaining))
         });
     }
 
-    /// `open_routed` after no other window took `path`; this window may
+    /// `open_routed_batch` after no other window took `path`; this window may
     /// have opened its project while the lookup ran, so ask it again.
-    fn open_unclaimed(&mut self, path: PathBuf) {
+    fn open_unclaimed_batch(&mut self, path: PathBuf, rest: Vec<PathBuf>) {
         if self.show_if_owned(&path) {
+            if !rest.is_empty() {
+                self.open_routed_batch(rest);
+            }
             return;
         }
         let loading = matches!(self.model.phase, WorkspacePhase::Loading(_));
-        if self.model.project_url.is_none() && !loading {
+        if loading {
+            self.pending_routed_opens.push(path);
+            self.pending_routed_opens.extend(rest);
+        } else if self.model.project_url.is_none() {
+            self.pending_routed_opens.extend(rest);
             self.open_selected(path);
-        } else if let Err(e) = open_in_new_window(&path) {
-            self.toast(&e.to_string());
+        } else {
+            let mut all = Vec::with_capacity(1 + rest.len());
+            all.push(path);
+            all.extend(rest);
+            if let Err(e) = open_in_new_window(&all) {
+                self.toast(&e.to_string());
+            }
         }
     }
 
@@ -2848,7 +2917,22 @@ impl AppState {
         if let Some(url) = listed {
             self.activate_document(url);
         } else if file.is_file() {
-            self.open_selected(path.to_path_buf());
+            // The file lives inside the open project root but was missing from
+            // the stale listing: rescan and activate without replacing the workspace.
+            self.model.rescan_project();
+            let listed = self.model.project_files.iter().find(|f| canonical(f) == file).cloned();
+            if let Some(url) = listed {
+                self.install_watchers();
+                self.activate_document(url);
+            } else {
+                let url = crate::model::standardize(file);
+                if !self.model.project_files.contains(&url) {
+                    self.model.project_files.push(url.clone());
+                }
+                self.install_watchers();
+                self.activate_document(url);
+            }
+            self.refresh_sidebar();
         }
         true
     }
@@ -2864,6 +2948,7 @@ impl AppState {
             (Some(line), Some(tx)) => {
                 self.swap_split_if_passive(&url);
                 self.model.activate_document_at_line(url, line, 0, tx);
+                self.drain_side_effects();
                 self.refresh_git_diff();
             }
             _ => self.activate_document(url),
@@ -3007,9 +3092,12 @@ impl AppState {
                 if let Some(tx) = st.tx.clone() {
                     if let Some(error) = st.model.save_as(path, tx) {
                         st.toast(&error);
-                    } else if save_remote {
-                        let action = st.remote_save_action();
-                        st.begin_remote_save(action);
+                    } else {
+                        st.install_watchers();
+                        if save_remote {
+                            let action = st.remote_save_action();
+                            st.begin_remote_save(action);
+                        }
                     }
                 }
                 st.refresh_after_document_change();
@@ -3023,6 +3111,8 @@ impl AppState {
         if let Some(tx) = self.tx.clone() {
             if let Some(error) = self.model.create_document(format, tx) {
                 self.toast(&error);
+            } else {
+                self.install_watchers();
             }
         }
         self.refresh_after_document_change();
@@ -3033,6 +3123,8 @@ impl AppState {
         if let (Some(template), Some(tx)) = (crate::templates::ProjectTemplate::named(id), self.tx.clone()) {
             if let Some(error) = self.model.create_document_from_template(template, tx) {
                 self.toast(&error);
+            } else {
+                self.install_watchers();
             }
         }
         self.refresh_after_document_change();
@@ -3050,7 +3142,7 @@ impl AppState {
                 Ok(_) => {
                     if st.model.project_url.is_none() {
                         st.open_selected(folder);
-                    } else if let Err(e) = open_in_new_window(&folder) {
+                    } else if let Err(e) = open_in_new_window(&[folder]) {
                         st.toast(&e.to_string());
                     }
                 }
@@ -3083,6 +3175,12 @@ impl AppState {
 
     pub fn close_document(&mut self, url: PathBuf) {
         if self.model.remote.is_some() {
+            let needs_upload = !self.local_unsaved(Some(&url)).is_empty()
+                || self.model.has_pending_disk_upload(&url);
+            if !needs_upload {
+                self.close_document_after_save(url);
+                return;
+            }
             self.begin_remote_save(RemoteSaveAction::CloseDocument(url));
             return;
         }
@@ -3134,6 +3232,9 @@ impl AppState {
                 .model
                 .persist_dirty_sessions_matching(|url| only.as_ref().is_none_or(|only| only == url))
             {
+                if matches!(target, LocalCloseTarget::Exit) {
+                    crate::update::cancel_armed_update();
+                }
                 self.toast(&error);
                 return;
             }
@@ -3156,13 +3257,27 @@ impl AppState {
             LocalCloseTarget::Project => self.close_after_save(),
             LocalCloseTarget::Document(url) => self.close_document_after_save(url),
             LocalCloseTarget::Open(path) => self.open_selected_after_save(path),
-            LocalCloseTarget::Exit => crate::update::exit_for_update(),
+            LocalCloseTarget::Exit => self.try_exit_for_update(),
         }
         self.record_recovery();
     }
 
     #[allow(deprecated)]
-    fn present_unsaved_dialog(&self, target: LocalCloseTarget, unsaved: Vec<PathBuf>) {
+    fn present_unsaved_dialog(&mut self, target: LocalCloseTarget, unsaved: Vec<PathBuf>) {
+        // Suspend and cancel relevant autosave timers before presenting the
+        // prompt so waiting at the dialog cannot save edits before "Don't Save".
+        self.autosave_suspended = true;
+        match &target {
+            LocalCloseTarget::Document(url) => {
+                if let Some(root) = self.model.project_url.clone() {
+                    let target_url = crate::model::standardize(url.clone());
+                    cancel_autosaves(|armed| {
+                        crate::model::standardize(root.join(armed.path().raw_value())) == target_url
+                    });
+                }
+            }
+            _ => cancel_autosaves(|_| true),
+        }
         let lang = self.language;
         let window = UI.with(|ui| ui.window.borrow().clone());
         let message = if unsaved.len() == 1 {
@@ -3194,18 +3309,38 @@ impl AppState {
             let states = vec![DocumentSaveState::Dirty; unsaved.len().max(1)];
             let step = close_step(&states, choice);
             let target = target.clone();
-            with_app_state_mut(move |st| match step {
-                CloseStep::SaveThenClose => st.finish_local_close(target, true),
-                CloseStep::Close => st.finish_local_close(target, false),
-                CloseStep::Stay | CloseStep::Ask => {}
+            with_app_state_mut(move |st| {
+                st.autosave_suspended = false;
+                match step {
+                    CloseStep::SaveThenClose => st.finish_local_close(target, true),
+                    CloseStep::Close => st.finish_local_close(target, false),
+                    CloseStep::Stay | CloseStep::Ask => {
+                        if matches!(target, LocalCloseTarget::Exit) {
+                            crate::update::cancel_armed_update();
+                        }
+                        st.rearm_autosaves();
+                    }
+                }
             });
             dialog.close();
         });
         dialog.present();
     }
 
+    fn try_exit_for_update(&mut self) {
+        if let Err(error) = crate::update::try_exit_for_update() {
+            self.toast(&error);
+        }
+    }
+
     fn leave_for_update(&mut self) {
         if self.model.remote.is_some() {
+            self.stop_and_join_disk_rewrites();
+            if !self.model.has_pending_remote_uploads() {
+                self.finish_recovery();
+                self.try_exit_for_update();
+                return;
+            }
             self.begin_remote_save(RemoteSaveAction::ExitForUpdate);
             return;
         }
@@ -3669,6 +3804,7 @@ impl AppState {
         self.model.run_custom_command(acknowledged, &shell);
         self.model.console_section = ConsoleSection::Terminal;
         self.refresh_console_visibility();
+        self.drain_side_effects();
     }
 
     pub fn clean_artifacts_action(&mut self) {
@@ -3676,6 +3812,7 @@ impl AppState {
             Ok(()) => self.toast(&tr(self.language, "command.clean")),
             Err(problem) => self.toast(problem),
         }
+        self.drain_side_effects();
     }
 
     /// `openTodo(_:)` — the model parks cross-file jumps in `pending_jump`
@@ -3879,18 +4016,41 @@ impl AppState {
         if !self.begin_reference_import() {
             return;
         }
-        let Some(target) = self.model.bibliography_import_target(crate::bib_import::kpsewhich) else { return };
-        let bib = self.import_target_text(&target.0);
-        if let Some(key) = id.doi().and_then(|doi| BibliographyImport::key_for_doi(&bib, &doi)) {
-            self.cite_imported(&[key], None, None);
-            return;
+        let Some((main, linked, declared)) = self.model.bibliography_import_inputs() else { return };
+        let needs_kpsewhich = linked.is_empty() && declared.as_ref().is_some_and(|p| !p.exists());
+        if !needs_kpsewhich {
+            let target = crate::bib_import::resolve_import_target(
+                &main,
+                &linked,
+                declared.clone(),
+                |_, _| crate::model::TexLibrary::Missing,
+            );
+            let bib = self.import_target_text(&target.0);
+            if let Some(key) = id.doi().and_then(|doi| BibliographyImport::key_for_doi(&bib, &doi)) {
+                self.cite_imported(&[key], None, None);
+                return;
+            }
         }
         self.set_bibliography_note(Some(&tr(self.language, "bibimport.fetching")));
         let version = self.app_version.clone();
         let origin = self.callback_origin();
         std::thread::spawn(move || {
-            let (url, accept) = id.request();
-            let response = crate::bib_import::fetch(&url, Some(accept), 20, &version);
+            let target = crate::bib_import::resolve_import_target(
+                &main,
+                &linked,
+                declared,
+                crate::bib_import::kpsewhich,
+            );
+            let existing_disk = std::fs::read_to_string(&target.0).unwrap_or_default();
+            let already_on_disk = id
+                .doi()
+                .and_then(|doi| BibliographyImport::key_for_doi(&existing_disk, &doi));
+            let response = if already_on_disk.is_some() {
+                Ok(String::new())
+            } else {
+                let (url, accept) = id.request();
+                crate::bib_import::fetch(&url, Some(accept), 20, &version)
+            };
             // `invoke` needs `Send`: only plain data crosses back.
             glib::MainContext::default().invoke(move || {
                 with_app_state_mut(move |st| st.finish_reference_import(&origin, &id, &target, response));
@@ -3926,6 +4086,9 @@ impl AppState {
         });
         match imported {
             Ok((key, created)) => {
+                if created {
+                    self.install_watchers();
+                }
                 let note = trn(lang, "bibimport.added", &[&key, &file_name(target)]);
                 self.cite_imported(&[key], Some(note), created.then_some((target.as_path(), *declared)));
             }
@@ -3945,17 +4108,37 @@ impl AppState {
         if std::mem::replace(&mut self.zotero_pick_pending, true) {
             return;
         }
+        let inputs = self.model.bibliography_import_inputs();
         let version = self.app_version.clone();
         let origin = self.callback_origin();
         std::thread::spawn(move || {
             let pick = crate::bib_import::zotero_pick(|url, timeout| crate::bib_import::fetch(url, None, timeout, &version));
-            glib::MainContext::default().invoke(move || with_app_state_mut(move |st| st.finish_zotero_pick(&origin, pick)));
+            let resolved_target = if matches!(pick, ZoteroPick::Picked(_)) {
+                inputs.map(|(main, linked, declared)| {
+                    crate::bib_import::resolve_import_target(
+                        &main,
+                        &linked,
+                        declared,
+                        crate::bib_import::kpsewhich,
+                    )
+                })
+            } else {
+                None
+            };
+            glib::MainContext::default().invoke(move || {
+                with_app_state_mut(move |st| st.finish_zotero_pick(&origin, pick, resolved_target));
+            });
         });
     }
 
     /// A pick made for `origin`'s document is dropped once that document
     /// is no longer active.
-    fn finish_zotero_pick(&mut self, origin: &CallbackOrigin, pick: ZoteroPick) {
+    fn finish_zotero_pick(
+        &mut self,
+        origin: &CallbackOrigin,
+        pick: ZoteroPick,
+        resolved_target: Option<(PathBuf, bool)>,
+    ) {
         self.zotero_pick_pending = false;
         let lang = self.language;
         if !self.origin_is_active(origin) {
@@ -3972,8 +4155,8 @@ impl AppState {
         if let Some(window) = UI.with(|ui| ui.window.borrow().clone()) {
             window.present();
         }
-        let Some((target, declared)) = self.model.bibliography_import_target(crate::bib_import::kpsewhich) else { return };
-        let (keys, new_entries) = BibliographyImport::zotero_entries(&picked, &self.import_existing_keys(&target));
+        let Some((target, declared)) = resolved_target else { return };
+        let (keys, new_entries) = crate::bib_import::zotero_entries(&picked, &self.import_existing_keys(&target));
         // An empty pick is Zotero's cancel.
         if keys.is_empty() {
             return;
@@ -3981,6 +4164,9 @@ impl AppState {
         let created = if new_entries.is_empty() { Ok(false) } else { self.append_imported(&target, &new_entries) };
         match created {
             Ok(created) => {
+                if created {
+                    self.install_watchers();
+                }
                 let note = trn(lang, "bibimport.zotero_added", &[&keys.len().to_string(), &file_name(&target)]);
                 self.cite_imported(&keys, Some(note), created.then_some((target.as_path(), declared)));
             }
@@ -4675,16 +4861,35 @@ impl AppState {
     /// watchers, lease) and return to the status page.
     pub fn close_action(&mut self) {
         if self.model.remote.is_some() {
+            self.stop_and_join_disk_rewrites();
+            if !self.model.has_pending_remote_uploads() {
+                self.close_after_save();
+                return;
+            }
             self.begin_remote_save(RemoteSaveAction::CloseProject);
             return;
         }
         self.confirm_local_close(LocalCloseTarget::Project);
     }
 
+    fn clear_git_commit_view(&self) {
+        *self.git_commit_started_message.borrow_mut() = None;
+        *self.git_suggest_started_message.borrow_mut() = None;
+        UI.with(|ui| {
+            if let Some(view) = ui.git_commit_view.borrow().as_ref() {
+                let buf = view.buffer();
+                if buf.char_count() > 0 {
+                    buf.set_text("");
+                }
+            }
+        });
+    }
+
     fn close_after_save(&mut self) {
         crate::panes::attach_preview();
         self.watchers.clear();
         cancel_autosaves(|_| true);
+        self.autosave_suspended = false;
         self.closed_documents.clear();
         self.editor = None;
         self.active_session = None;
@@ -4709,6 +4914,7 @@ impl AppState {
         self.recovery_signature = None;
         self.workspace_tree_cache.borrow_mut().clear();
         self.reset_project_search();
+        self.clear_git_commit_view();
         self.model.close();
         self.refresh_phase();
     }
@@ -5831,6 +6037,7 @@ impl AppState {
         }
         if self.agent.is_none() {
             let mut coordinator = AgentCoordinator::new(&self.store);
+            coordinator.defer_drain_to_host = true;
             let cell = self.context_cell.clone();
             coordinator.context_provider = Some(Box::new(move || cell.borrow().clone()));
             let persist = self.persist_result.clone();
@@ -5917,6 +6124,7 @@ impl AppState {
             return;
         }
         self.ensure_agent();
+        self.publish_session_snapshot();
         *self.context_cell.borrow_mut() = self.model.agent_context();
         *self.persist_result.borrow_mut() = Some(self.model.persist_dirty_sessions());
         if let Some(agent) = self.agent.as_mut() {
@@ -5936,6 +6144,7 @@ impl AppState {
     /// Retry on a failed turn: the last message again, with fresh editor context.
     pub fn retry_agent(&mut self) {
         self.ensure_agent();
+        self.publish_session_snapshot();
         *self.context_cell.borrow_mut() = self.model.agent_context();
         *self.persist_result.borrow_mut() = Some(self.model.persist_dirty_sessions());
         if let Some(agent) = self.agent.as_mut() {
@@ -5947,6 +6156,17 @@ impl AppState {
             ui.transcript_pin.set(pin);
         });
         self.refresh_assistant();
+    }
+
+    /// "Send now" on a queued prompt: refreshes editor context and persists
+    /// dirty buffers at dispatch time before sending (R6-42).
+    pub fn send_queued_now(&mut self, id: u64) {
+        self.publish_session_snapshot();
+        *self.context_cell.borrow_mut() = self.model.agent_context();
+        *self.persist_result.borrow_mut() = Some(self.model.persist_dirty_sessions());
+        if let Some(agent) = self.agent.as_mut() {
+            agent.send_queued_now(id);
+        }
     }
 
     /// Edit on a queued row: its text back in the composer (ahead of any draft), its images back as chips.
@@ -6074,7 +6294,16 @@ impl AppState {
                             // Shell-quote the path — `{:?}` debug
                             // format is NOT quoting: `$`, backticks
                             // and `\` stay live inside bash quotes.
-                            #[cfg(unix)]
+                            // On VTE builds, do NOT append `&& exit` — that
+                            // would kill the embedded console's only shell (R6-41).
+                            #[cfg(all(unix, feature = "vte"))]
+                            let command = format!(
+                                "bash {}",
+                                crate::agent::pi_installer::shell_quote(
+                                    &script.display().to_string()
+                                )
+                            );
+                            #[cfg(all(unix, not(feature = "vte")))]
                             let command = format!(
                                 "bash {} && exit",
                                 crate::agent::pi_installer::shell_quote(
@@ -6780,6 +7009,7 @@ impl AppState {
             self.pending_remote_save = Some(action.clone());
         }
         if action.closes_workspace() {
+            self.stop_and_join_disk_rewrites();
             UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.set_sensitive(false)));
             self.shutdown_agent();
             self.model.invalidate_live();
@@ -6793,13 +7023,66 @@ impl AppState {
         let requests = self.model.note_source_edit(&self.store);
         self.model.dispatch_live_requests(requests, &self.store, self.language);
         if let Err(error) = self.model.save_remote_sources() {
-            self.pending_remote_save = None;
+            let failed_action = self.pending_remote_save.take();
             UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.set_sensitive(true)));
             self.toast(&error);
             self.apply_live_settings();
+            if let Some(failed) = failed_action.filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build)) {
+                self.present_remote_close_without_uploading_dialog(failed, &error);
+            }
         }
         self.refresh_after_document_change();
         self.refresh_remote_status();
+    }
+
+    fn complete_remote_close_action(&mut self, action: RemoteSaveAction) {
+        match action {
+            RemoteSaveAction::Build | RemoteSaveAction::Save => {}
+            RemoteSaveAction::CloseProject => self.close_after_save(),
+            RemoteSaveAction::CloseDocument(url) => self.close_document_after_save(url),
+            RemoteSaveAction::Open(path) => self.open_selected_after_save(path),
+            RemoteSaveAction::CloseWindow => {
+                self.allow_window_close = true;
+                self.close_after_save();
+                glib::idle_add_local_once(|| {
+                    UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.close()));
+                });
+            }
+            RemoteSaveAction::ExitForUpdate => {
+                self.finish_recovery();
+                self.try_exit_for_update();
+            }
+        }
+    }
+
+    #[allow(deprecated)]
+    fn present_remote_close_without_uploading_dialog(&self, action: RemoteSaveAction, detail: &str) {
+        let Some(window) = UI.with(|ui| ui.window.borrow().clone()) else {
+            return;
+        };
+        let lang = self.language;
+        let dialog = gtk4::MessageDialog::new(
+            Some(window.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Warning,
+            gtk4::ButtonsType::None,
+            &tr(lang, "remote.close_upload_failed_title"),
+        );
+        dialog.set_secondary_text(Some(detail));
+        dialog.add_button(&tr(lang, "close.cancel"), gtk4::ResponseType::Cancel);
+        dialog
+            .add_button("Close without uploading", gtk4::ResponseType::Reject)
+            .add_css_class("destructive-action");
+        dialog.connect_response(move |dialog, response| {
+            if response == gtk4::ResponseType::Reject {
+                let action = action.clone();
+                with_app_state_mut(move |st| st.complete_remote_close_action(action));
+            } else if matches!(action, RemoteSaveAction::ExitForUpdate) {
+                crate::update::cancel_armed_update();
+            }
+            dialog.close();
+        });
+        dialog.present();
     }
 
     fn finish_remote_save(&mut self, root: PathBuf, result: Result<Vec<String>, String>) {
@@ -6814,10 +7097,16 @@ impl AppState {
             Err(error) => Some(crate::l10n::trn(self.language, "remote.build.upload_failed", &[&error])),
         };
         if let Some(problem) = problem {
-            self.queued_remote_save = None;
+            let queued = self.queued_remote_save.take();
             UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.set_sensitive(true)));
             self.toast(&problem);
             self.apply_live_settings();
+            let close_action = queued
+                .filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build))
+                .or_else(|| action.filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build)));
+            if let Some(failed) = close_action {
+                self.present_remote_close_without_uploading_dialog(failed, &problem);
+            }
         } else if let Some(queued) = self.queued_remote_save.take() {
             // A close arriving during Save takes a fresh snapshot after that
             // transfer, so intervening edits cannot be lost on termination.
@@ -6840,20 +7129,7 @@ impl AppState {
                     self.refresh_build_ui();
                 }
                 RemoteSaveAction::Save => {}
-                RemoteSaveAction::CloseProject => self.close_after_save(),
-                RemoteSaveAction::CloseDocument(url) => self.close_document_after_save(url),
-                RemoteSaveAction::Open(path) => self.open_selected_after_save(path),
-                RemoteSaveAction::CloseWindow => {
-                    self.allow_window_close = true;
-                    self.close_after_save();
-                    glib::idle_add_local_once(|| {
-                        UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.close()));
-                    });
-                }
-                RemoteSaveAction::ExitForUpdate => {
-                    self.finish_recovery();
-                    crate::update::exit_for_update()
-                }
+                other => self.complete_remote_close_action(other),
             }
         }
         self.refresh_save_sensitivity();
@@ -7139,19 +7415,27 @@ impl AppState {
                 }
             }
             // Branch dropdown — re-splice under the guard so the selected
-            // notify does not read as a user branch switch.
+            // notify does not read as a user branch switch. When HEAD is
+            // detached (not in `git_branches`), prepend it so the selector
+            // visibly shows detached state and selecting any real branch fires
+            // a change notification (R6B-09).
             if let (Some(dd), Some(model)) = (
                 ui.git_branch_dropdown.borrow().as_ref().cloned(),
                 ui.git_branch_model.borrow().as_ref().cloned(),
             ) {
                 self.git_branch_updating.set(true);
-                let items = &self.model.git_branches;
-                let strings: Vec<&str> = items.iter().map(String::as_str).collect();
-                if model.n_items() as usize != items.len() || items.iter().enumerate().any(|(i, branch)| model.string(i as u32).as_deref() != Some(branch.as_str())) {
+                let (strings, selected_idx) = branch_dropdown_items(&self.model.git_branches, &status.branch);
+                if model.n_items() as usize != strings.len()
+                    || strings
+                        .iter()
+                        .enumerate()
+                        .any(|(i, branch)| model.string(i as u32).as_deref() != Some(*branch))
+                {
                     model.splice(0, model.n_items(), &strings);
                 }
-                if let Some(idx) = items.iter().position(|b| *b == status.branch) {
-                    dd.set_selected(idx as u32);
+                match selected_idx {
+                    Some(idx) => dd.set_selected(idx as u32),
+                    None => dd.set_selected(gtk4::INVALID_LIST_POSITION),
                 }
                 self.git_branch_updating.set(false);
             }
@@ -7202,6 +7486,30 @@ impl AppState {
     /// Commit button sensitivity — separate so the buffer `changed` hook
     /// does not rebuild the lists on every keystroke.
     pub(crate) fn refresh_git_commit_button(&self) {
+        // Capture the draft snapshot when a commit or AI suggestion begins so
+        // late completions never overwrite newer edits (R6B-07).
+        if self.model.git_busy {
+            let mut started = self.git_commit_started_message.borrow_mut();
+            if started.is_none() {
+                *started = Some((
+                    self.model.git_commit_message.clone(),
+                    self.model.git_commit_message_rev,
+                ));
+            }
+        } else {
+            *self.git_commit_started_message.borrow_mut() = None;
+        }
+        if self.model.git_suggest_busy {
+            let mut started = self.git_suggest_started_message.borrow_mut();
+            if started.is_none() {
+                *started = Some((
+                    self.model.git_commit_message.clone(),
+                    self.model.git_commit_message_rev,
+                ));
+            }
+        } else {
+            *self.git_suggest_started_message.borrow_mut() = None;
+        }
         UI.with(|ui| {
             let committable = self
                 .model
@@ -7260,6 +7568,11 @@ impl AppState {
                         let confirmed = st.git_pending_discard_snapshot.take();
                         st.git_discard(&change, confirmed);
                     }
+                });
+            } else {
+                with_app_state_mut(|st| {
+                    st.git_pending_discard = None;
+                    st.git_pending_discard_snapshot = None;
                 });
             }
             d.close();
@@ -8058,6 +8371,14 @@ impl AppState {
             self.refresh_editor_from_session();
             self.refresh_after_document_change();
         }
+        if self.agent.as_ref().is_some_and(|a| a.drain_pending()) {
+            self.publish_session_snapshot();
+            *self.context_cell.borrow_mut() = self.model.agent_context();
+            *self.persist_result.borrow_mut() = Some(self.model.persist_dirty_sessions());
+            if let Some(agent) = self.agent.as_mut() {
+                agent.flush_pending_drain();
+            }
+        }
         self.refresh_assistant();
     }
 
@@ -8204,7 +8525,7 @@ impl AppState {
                         }
                         st.ensure_agent();
                         if let Some(agent) = st.agent.as_mut() {
-                            agent.restart();
+                            agent.restart_when_idle();
                         }
                         st.refresh_assistant();
                     });
@@ -8233,6 +8554,10 @@ impl AppState {
                     self.refresh_git();
                     self.arm_embedded_timer();
                     self.continue_restore();
+                    let pending = std::mem::take(&mut self.pending_routed_opens);
+                    if !pending.is_empty() {
+                        self.open_routed_batch(pending);
+                    }
                 }
                 Some(Err(e)) => {
                     // `open()`'s catch runs `await close()` — including the
@@ -8250,6 +8575,10 @@ impl AppState {
                     };
                     self.model.open_failed(message);
                     self.refresh_phase();
+                    let pending = std::mem::take(&mut self.pending_routed_opens);
+                    if !pending.is_empty() {
+                        self.open_routed_batch(pending);
+                    }
                 }
             },
             WorkspaceMessage::ActivateFinished { generation, root, result } => {
@@ -8504,6 +8833,7 @@ impl AppState {
             WorkspaceMessage::AgentFilesScanned { root, scan } => {
                 if scan.is_some_and(|scan| self.model.apply_agent_files_scan(&root, scan)) {
                     self.model.refresh_structure();
+                    self.install_watchers();
                     self.refresh_sidebar();
                 }
             }
@@ -8528,6 +8858,7 @@ impl AppState {
                     // change in every open session.
                     let confirm = self.store.confirm_overwrite();
                     self.model.refresh_after_agent_activity(confirm);
+                    self.install_watchers();
                     self.refresh_editor_from_session();
                     self.refresh_after_document_change();
                     self.arm_embedded_timer();
@@ -8542,6 +8873,7 @@ impl AppState {
                 if self.model.apply_remote_resolve(&root, keep_local, result) {
                     let confirm = self.store.confirm_overwrite();
                     self.model.refresh_after_agent_activity(confirm);
+                    self.install_watchers();
                     self.refresh_editor_from_session();
                     self.refresh_after_document_change();
                     self.arm_embedded_timer();
@@ -8610,15 +8942,27 @@ impl AppState {
                 clear_commit,
             } => {
                 if context != self.model.git_context() { return; }
+                let started = self.git_commit_started_message.borrow_mut().take();
                 self.model.git_busy = false;
                 self.model.git_error = error;
-                if clear_commit && self.model.git_error.is_none() {
-                    self.model.git_commit_message.clear();
+                let draft_unchanged = started.as_ref().is_none_or(|(msg, rev)| {
+                    *msg == self.model.git_commit_message && *rev == self.model.git_commit_message_rev
+                });
+                if clear_commit && self.model.git_error.is_none() && draft_unchanged {
+                    self.model.set_git_commit_message(String::new());
                     UI.with(|ui| {
                         if let Some(view) = ui.git_commit_view.borrow().as_ref() {
                             view.buffer().set_text("");
                         }
                     });
+                }
+                if self.model.git_error.is_none() && self.model.remote.is_none() {
+                    self.model.rescan_project();
+                    self.install_watchers();
+                    let confirm = self.store.confirm_overwrite();
+                    self.model.refresh_after_agent_activity(confirm);
+                    self.refresh_editor_from_session();
+                    self.refresh_after_document_change();
                 }
                 // Post-op refresh — the panel rebuilds when GitRefreshed
                 // lands; update the busy spinner immediately.
@@ -8627,15 +8971,21 @@ impl AppState {
             }
             WorkspaceMessage::GitSuggestFinished { context, result } => {
                 if context != self.model.git_context() { return; }
+                let started = self.git_suggest_started_message.borrow_mut().take();
                 self.model.git_suggest_busy = false;
+                let draft_unchanged = started.as_ref().is_none_or(|(msg, rev)| {
+                    *msg == self.model.git_commit_message && *rev == self.model.git_commit_message_rev
+                });
                 match result {
                     Ok(message) => {
-                        self.model.git_commit_message = message.clone();
-                        UI.with(|ui| {
-                            if let Some(view) = ui.git_commit_view.borrow().as_ref() {
-                                view.buffer().set_text(&message);
-                            }
-                        });
+                        if draft_unchanged {
+                            self.model.set_git_commit_message(message.clone());
+                            UI.with(|ui| {
+                                if let Some(view) = ui.git_commit_view.borrow().as_ref() {
+                                    view.buffer().set_text(&message);
+                                }
+                            });
+                        }
                     }
                     Err(error) => self.model.git_error = Some(error),
                 }
@@ -8966,7 +9316,10 @@ pub(crate) fn request_exit_for_update() {
     glib::idle_add_local_once(|| {
         let retry = STATE.with(|slot| {
             let slot = slot.borrow();
-            let Some(state) = slot.as_ref() else { crate::update::exit_for_update() };
+            let Some(state) = slot.as_ref() else {
+                let _ = crate::update::try_exit_for_update();
+                return false;
+            };
             let Ok(mut st) = state.try_borrow_mut() else { return true };
             st.leave_for_update();
             false
@@ -11442,7 +11795,7 @@ fn fill_queue(box_: &gtk4::Box, agent: &AgentCoordinator, expanded: bool, lang: 
         if can_send_now {
             let now = button("mail-send-symbolic", "assistant.queue.send_now");
             now.set_widget_name("pitex.assistant.queue.sendNow");
-            now.connect_clicked(move |_| with_app(move |s| if let Some(agent) = s.agent.as_mut() { agent.send_queued_now(id) }));
+            now.connect_clicked(move |_| with_app(move |s| s.send_queued_now(id)));
             row.append(&now);
         }
         let delete = button("user-trash-symbolic", "assistant.queue.delete");
@@ -12025,12 +12378,12 @@ const NEW_WINDOW_FLAG: &str = "--new-window";
 /// keeps both under one dock/taskbar entry.
 // Only the first instance receives OS opens; `window_ipc` lets it (and every
 // spawned window) hand a file to the window that already owns its project.
-fn open_in_new_window(path: &Path) -> std::io::Result<()> {
-    let mut child = std::process::Command::new(std::env::current_exe()?)
-        .arg(NEW_WINDOW_FLAG)
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .spawn()?;
+fn open_in_new_window(paths: &[PathBuf]) -> std::io::Result<()> {
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.arg(NEW_WINDOW_FLAG)
+        .args(paths)
+        .stdin(std::process::Stdio::null());
+    let mut child = cmd.spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -12038,13 +12391,27 @@ fn open_in_new_window(path: &Path) -> std::io::Result<()> {
 }
 
 /// `run_with_args` takes UTF-8 text. A native argument that is not (a
-/// Linux file name with byte FF) travels as its `file://` URI, which
-/// GApplication opens as the same bytes; `std::env::args` would panic.
+/// Linux file name with byte FF) — or a relative path containing `:` that
+/// GIO would misread as a URI scheme (R6-76) — travels as its `file://` URI,
+/// which GApplication opens as the same bytes; `std::env::args` would panic.
 fn startup_args(args: impl IntoIterator<Item = std::ffi::OsString>, cwd: &Path) -> Result<Vec<String>, String> {
     args.into_iter()
         .enumerate()
         .map(|(index, arg)| match arg.into_string() {
-            Ok(text) => Ok(text),
+            Ok(text) => {
+                let needs_file_uri = index > 0
+                    && !text.starts_with('-')
+                    && !text.starts_with("file://")
+                    && text.contains(':')
+                    && Path::new(&text).is_relative();
+                if needs_file_uri {
+                    glib::filename_to_uri(cwd.join(&text), None)
+                        .map(String::from)
+                        .or(Ok(text))
+                } else {
+                    Ok(text)
+                }
+            }
             Err(raw) if index == 0 => Ok(raw.to_string_lossy().into_owned()),
             Err(raw) => glib::filename_to_uri(cwd.join(&raw), None).map(String::from).map_err(|error| {
                 format!("Pitex cannot open {}: {error}", Path::new(&raw).display())
@@ -12122,10 +12489,27 @@ pub(crate) fn connect_workspace_open_events(app: &adw::Application, app_version:
         if !window_running() {
             build_window(app, &version);
         }
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let mut paths = Vec::new();
+        let mut unresolvable = Vec::new();
         for file in files {
             if let Some(path) = file.path() {
-                with_app_state_mut(move |st| st.open_routed(path));
+                paths.push(path);
+            } else {
+                let uri = file.uri();
+                let candidate = cwd.join(uri.as_str());
+                if candidate.exists() {
+                    paths.push(candidate);
+                } else {
+                    unresolvable.push(uri.to_string());
+                }
             }
+        }
+        if !paths.is_empty() {
+            with_app_state_mut(move |st| st.open_routed_batch(paths));
+        }
+        for uri in unresolvable {
+            with_app_state_mut(move |st| st.toast(&format!("Could not open {uri}")));
         }
     });
 }
@@ -12237,6 +12621,12 @@ fn build_chrome(
                 return glib::Propagation::Proceed;
             }
             if st.model.remote.is_some() {
+                st.stop_and_join_disk_rewrites();
+                if !st.model.has_pending_remote_uploads() {
+                    st.allow_window_close = true;
+                    st.close_after_save();
+                    return glib::Propagation::Proceed;
+                }
                 st.begin_remote_save(RemoteSaveAction::CloseWindow);
                 return glib::Propagation::Stop;
             }
@@ -12831,17 +13221,17 @@ fn build_chrome(
         exact_action.connect_activate(move |_, _| host.request_exact());
         window.add_action(&exact_action);
     }
-    // Open Recent — the menu item carries the recents index as an int target.
-    // `win.openrecent(5)` parses `5` via g_variant_parse → int64 ("x").
+    // Open Recent — `win.openrecent(5)` parses bare integer `5` via
+    // g_variant_parse as int32 ("i").
     let openrecent_action = gio::SimpleAction::new(
         "openrecent",
-        Some(glib::VariantTy::new("x").expect("variant ty")),
+        Some(glib::VariantTy::new("i").expect("variant ty")),
     );
     {
         let state = state.clone();
         openrecent_action.connect_activate(move |_, param| {
-            if let Some(i) = param.and_then(|p| p.get::<i64>()) {
-                state.borrow_mut().open_recent_action(i as i32);
+            if let Some(i) = param.and_then(|p| p.get::<i32>()) {
+                state.borrow_mut().open_recent_action(i);
             }
         });
     }
@@ -13978,6 +14368,8 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
                 if let Some(paned) = ui.inner_paned.borrow().as_ref() {
                     let start = paned.start_child();
                     let end = paned.end_child();
+                    paned.set_start_child(gtk4::Widget::NONE);
+                    paned.set_end_child(gtk4::Widget::NONE);
                     paned.set_start_child(end.as_ref());
                     paned.set_end_child(start.as_ref());
                 }
@@ -14113,7 +14505,78 @@ fn search_replace(state: &Rc<RefCell<AppState>>, query: &str, replacement: &str)
 }
 
 fn search_replace_all(state: &Rc<RefCell<AppState>>, query: &str, replacement: &str) {
+    if query.is_empty() {
+        return;
+    }
     if let Some(search) = &state.borrow().search { search.replace_all(query, replacement); }
+}
+
+/// Formats a user-selected font family for GTK4 CSS `font-family:` so family
+/// names containing spaces or digits (e.g. "Courier 10 Pitch") are quoted (R6-78).
+fn css_font_family(family: &str) -> String {
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        return "monospace".to_string();
+    }
+    trimmed
+        .split(',')
+        .filter_map(|part| {
+            let p = part.trim().trim_matches('"').trim_matches('\'').trim();
+            if p.is_empty() {
+                return None;
+            }
+            if matches!(
+                p.to_ascii_lowercase().as_str(),
+                "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui"
+            ) {
+                Some(p.to_string())
+            } else {
+                let escaped = p.replace('\\', "\\\\").replace('"', "\\\"");
+                Some(format!("\"{escaped}\""))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Converts an effective `ExactEquationProfile` (already incorporating the
+/// document's `% !TeX program` override) into a canonical command string for
+/// `EquationPreviewHost::sync` (R6B-59).
+#[cfg(feature = "equation-preview")]
+fn effective_exact_equation_command(
+    profile: Option<build_core::equation_exact::ExactEquationProfile>,
+) -> String {
+    let Some(profile) = profile else {
+        return String::new();
+    };
+    let exe = match profile.engine {
+        build_core::equation_exact::ExactEquationEngine::PdfLaTeX => "pdflatex",
+        build_core::equation_exact::ExactEquationEngine::XeLaTeX => "xelatex",
+        build_core::equation_exact::ExactEquationEngine::LuaLaTeX => "lualatex",
+    };
+    match profile.shell_escape {
+        build_core::equation_exact::ExactEquationShellEscape::Enabled => {
+            format!("{exe} -shell-escape")
+        }
+        build_core::equation_exact::ExactEquationShellEscape::Disabled => exe.to_string(),
+    }
+}
+
+/// Builds the Git branch dropdown items and selected index. When HEAD is
+/// detached (`current` is non-empty and not in `branches`), prepends `current`
+/// and selects index 0 so the selector shows detached state and selecting any
+/// real branch still triggers a change notification (R6B-09).
+fn branch_dropdown_items<'a>(branches: &'a [String], current: &'a str) -> (Vec<&'a str>, Option<usize>) {
+    if let Some(idx) = branches.iter().position(|b| b == current) {
+        return (branches.iter().map(String::as_str).collect(), Some(idx));
+    }
+    if current.is_empty() {
+        return (branches.iter().map(String::as_str).collect(), None);
+    }
+    let mut items = Vec::with_capacity(branches.len() + 1);
+    items.push(current);
+    items.extend(branches.iter().map(String::as_str));
+    (items, Some(0))
 }
 
 /// Case / whole-word / regex toggles shared by the find bar and the
@@ -14162,6 +14625,9 @@ struct ProjectSearchState {
     /// One stop flag per Replace all or Rename Label still writing closed
     /// files on its worker; closing the project sets every one.
     replacing: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Join handles for active disk-rewrite workers so closing an SSH project
+    /// waits for any in-flight write and records it for upload (R6B-40).
+    replacing_handles: Vec<std::thread::JoinHandle<Vec<PathBuf>>>,
 }
 
 fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
@@ -14455,12 +14921,28 @@ impl AppState {
         self.drain_side_effects();
     }
 
-    /// Results, a pending preview and a scan still running all belong to
-    /// the project being closed or replaced.
-    fn reset_project_search(&mut self) {
+    /// Signals every running disk-rewrite worker to stop, joins it, and
+    /// records any files it committed before stopping so an SSH close upload
+    /// never misses the last disk rewrite (R6B-40).
+    fn stop_and_join_disk_rewrites(&mut self) {
         for replacing in self.project_search.replacing.drain(..) {
             replacing.store(true, std::sync::atomic::Ordering::Release);
         }
+        let mut written = Vec::new();
+        for handle in self.project_search.replacing_handles.drain(..) {
+            if let Ok(files) = handle.join() {
+                written.extend(files);
+            }
+        }
+        if !written.is_empty() {
+            self.model.record_disk_writes(&written);
+        }
+    }
+
+    /// Results, a pending preview and a scan still running all belong to
+    /// the project being closed or replaced.
+    fn reset_project_search(&mut self) {
+        self.stop_and_join_disk_rewrites();
         let generation = self.project_search.generation + 1;
         self.project_search = ProjectSearchState { generation, ..Default::default() };
         self.render_project_search();
@@ -14581,14 +15063,20 @@ impl AppState {
         let registry = self.model.registry.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.project_search.replacing.push(stop.clone());
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let mut written = Vec::new();
             for url in &files {
                 // The project closed: nothing more of it is written.
                 if stop.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
-                let one = WorkspaceModel::rewrite_closed_file(&root, url, &registry, |disk| rewrite(url, disk));
+                let one = WorkspaceModel::rewrite_closed_file_cancellable(
+                    &root,
+                    url,
+                    &registry,
+                    Some(&stop),
+                    |disk| rewrite(url, disk),
+                );
                 if one.files > 0 {
                     written.push(url.clone());
                 }
@@ -14598,11 +15086,14 @@ impl AppState {
                 done.failed.extend(one.failed);
                 done.changed.extend(one.changed);
             }
+            let returned = written.clone();
             // `invoke` needs `Send`: only plain data crosses back.
             glib::MainContext::default().invoke(move || {
                 with_app_state_mut(move |st| st.finish_disk_rewrites(&origin, Some(stop), done, written, report));
             });
+            returned
         });
+        self.project_search.replacing_handles.push(handle);
     }
 
     fn finish_disk_rewrites(
@@ -14619,6 +15110,7 @@ impl AppState {
         if let Some(worker) = worker {
             self.project_search.replacing.retain(|replacing| !std::sync::Arc::ptr_eq(replacing, &worker));
         }
+        self.project_search.replacing_handles.retain(|h| !h.is_finished());
         self.model.record_disk_writes(&written);
         // Only open files have a session to update: no disk access for the rest.
         let root = self.model.project_url.clone().unwrap_or_default();
@@ -16099,7 +16591,17 @@ mod reference_import_tests {
         /// A Zotero pick answering a request made now.
         fn pick(&self, pick: ZoteroPick) {
             let origin = self.state.borrow().callback_origin();
-            self.state.borrow_mut().finish_zotero_pick(&origin, pick);
+            let resolved = self.state.borrow_mut().model.bibliography_import_inputs().map(
+                |(main, linked, declared)| {
+                    crate::bib_import::resolve_import_target(
+                        &main,
+                        &linked,
+                        declared,
+                        |_, _| crate::model::TexLibrary::Missing,
+                    )
+                },
+            );
+            self.state.borrow_mut().finish_zotero_pick(&origin, pick, resolved);
         }
 
         /// A reference lookup answering a request made now.
@@ -16187,7 +16689,7 @@ mod reference_import_tests {
                 .finish_reference_import(&in_a, &id, &target, Ok(DATACITE.into()));
             st.borrow_mut().zotero_pick_pending = true;
             st.borrow_mut()
-                .finish_zotero_pick(&in_a, ZoteroPick::Picked(picked.into()));
+                .finish_zotero_pick(&in_a, ZoteroPick::Picked(picked.into()), Some(target.clone()));
             assert!(
                 !st.borrow().zotero_pick_pending,
                 "a dropped pick still lets the next one start"
@@ -19691,5 +20193,181 @@ mod startup_args_tests {
         // No folder to resolve a relative name against: refused, not guessed.
         let relative = std::ffi::OsString::from_vec(b"c\xFF.tex".to_vec());
         assert!(startup_args(["pitex".into(), relative], Path::new("")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod r6_wave3a_tests {
+    use super::*;
+
+    #[test]
+    fn r6_76_relative_cli_path_with_colon_resolves_as_file_path() {
+        let cwd = Path::new("/work");
+        let args = startup_args(
+            ["pitex".into(), "ch:1.tex".into(), "--new-window".into(), "plain.tex".into()],
+            cwd,
+        )
+        .unwrap();
+        let file = gio::File::for_commandline_arg(&args[1]);
+        assert_eq!(file.path().as_deref(), Some(Path::new("/work/ch:1.tex")));
+        assert_eq!(args[2], "--new-window");
+        assert_eq!(args[3], "plain.tex");
+    }
+
+    #[test]
+    fn r6_78_css_font_family_quotes_non_identifier_families_and_keeps_generics() {
+        assert_eq!(css_font_family(""), "monospace");
+        assert_eq!(css_font_family("monospace"), "monospace");
+        assert_eq!(css_font_family("Courier 10 Pitch"), "\"Courier 10 Pitch\"");
+        assert_eq!(
+            css_font_family("JetBrains Mono, monospace"),
+            "\"JetBrains Mono\", monospace"
+        );
+        assert_eq!(css_font_family("My \"Quote\" Font"), "\"My \\\"Quote\\\" Font\"");
+    }
+
+    #[test]
+    fn r6b_09_branch_dropdown_items_shows_detached_head_and_allows_switching_back() {
+        let branches = vec!["main".to_string(), "feature".to_string()];
+        assert_eq!(
+            branch_dropdown_items(&branches, "main"),
+            (vec!["main", "feature"], Some(0))
+        );
+        assert_eq!(
+            branch_dropdown_items(&branches, "HEAD"),
+            (vec!["HEAD", "main", "feature"], Some(0))
+        );
+        assert_eq!(
+            branch_dropdown_items(&branches, ""),
+            (vec!["main", "feature"], None)
+        );
+    }
+
+    #[cfg(feature = "equation-preview")]
+    #[test]
+    fn r6b_59_effective_exact_equation_command_roundtrips_profile() {
+        use build_core::equation_exact::{
+            ExactEquationEngine, ExactEquationProfile, ExactEquationShellEscape,
+        };
+        for engine in [
+            ExactEquationEngine::PdfLaTeX,
+            ExactEquationEngine::XeLaTeX,
+            ExactEquationEngine::LuaLaTeX,
+        ] {
+            for shell_escape in [
+                ExactEquationShellEscape::Disabled,
+                ExactEquationShellEscape::Enabled,
+            ] {
+                let profile = ExactEquationProfile { engine, shell_escape };
+                let cmd = effective_exact_equation_command(Some(profile));
+                assert_eq!(ExactEquationProfile::resolve(&cmd), Some(profile));
+            }
+        }
+        assert_eq!(
+            ExactEquationProfile::resolve(&effective_exact_equation_command(None)),
+            None
+        );
+    }
+
+    #[test]
+    fn r6_38_openrecent_detailed_name_target_matches_int32_action_type() {
+        let (name, target) = gio::Action::parse_detailed_name("win.openrecent(5)").unwrap();
+        assert_eq!(name, "win.openrecent");
+        let target = target.expect("target variant");
+        assert_eq!(target.type_().as_str(), "i");
+        assert_eq!(target.get::<i32>(), Some(5));
+    }
+
+    /// Runs all GTK-dependent Wave 3A behavior checks on one GTK main thread
+    /// (GTK4 forbids initializing from multiple test threads in one process).
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn r6_wave3a_gtk_behaviors() {
+        gtk4::init().unwrap();
+
+        // R6-75: Flip Panels must unparent both children before swapping.
+        let paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+        let left = gtk4::Label::new(Some("left"));
+        let right = gtk4::Label::new(Some("right"));
+        paned.set_start_child(Some(&left));
+        paned.set_end_child(Some(&right));
+        let start = paned.start_child();
+        let end = paned.end_child();
+        paned.set_start_child(gtk4::Widget::NONE);
+        paned.set_end_child(gtk4::Widget::NONE);
+        paned.set_start_child(end.as_ref());
+        paned.set_end_child(start.as_ref());
+        assert_eq!(paned.start_child().as_ref(), Some(right.upcast_ref()));
+        assert_eq!(paned.end_child().as_ref(), Some(left.upcast_ref()));
+
+        // R6-78: Quoted CSS font family with spaces/digits parses with 0 errors.
+        let provider = gtk4::CssProvider::new();
+        let errors = Rc::new(RefCell::new(Vec::<String>::new()));
+        let err_sink = errors.clone();
+        provider.connect_parsing_error(move |_, _, err| {
+            err_sink.borrow_mut().push(err.message().to_string());
+        });
+        let family = css_font_family("Courier 10 Pitch");
+        provider.load_from_data(&format!(
+            ".pitex-editor, .pitex-editor text {{ font-family: {family}; font-size: 12pt; }}"
+        ));
+        assert!(errors.borrow().is_empty(), "unexpected CSS errors: {:?}", errors.borrow());
+
+        // R6-38: openrecent action with int32 ("i") activates from win.openrecent(3).
+        let action = gio::SimpleAction::new("openrecent", Some(glib::VariantTy::new("i").unwrap()));
+        let received = Rc::new(Cell::new(None::<i32>));
+        let slot = received.clone();
+        action.connect_activate(move |_, param| {
+            slot.set(param.and_then(|p| p.get::<i32>()));
+        });
+        let (_, target) = gio::Action::parse_detailed_name("win.openrecent(3)").unwrap();
+        action.activate(target.as_ref());
+        assert_eq!(received.get(), Some(3));
+
+        // R6B-07: Late commit / AI suggestion must not overwrite newer draft edits.
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut state = AppState::new(SettingsStore::new(Preferences::default()), tx, "0.0.0".into());
+
+        state.model.set_git_commit_message("initial commit".into());
+        state.model.git_busy = true;
+        state.refresh_git_commit_button();
+        state.model.set_git_commit_message("next commit draft".into());
+        state.dispatch(WorkspaceMessage::GitOpFinished {
+            context: state.model.git_context(),
+            error: None,
+            clear_commit: true,
+        });
+        assert_eq!(state.model.git_commit_message, "next commit draft");
+
+        state.model.git_busy = true;
+        state.refresh_git_commit_button();
+        state.dispatch(WorkspaceMessage::GitOpFinished {
+            context: state.model.git_context(),
+            error: None,
+            clear_commit: true,
+        });
+        assert_eq!(state.model.git_commit_message, "");
+
+        state.model.git_suggest_busy = true;
+        state.refresh_git_commit_button();
+        state.model.set_git_commit_message("manual message".into());
+        state.dispatch(WorkspaceMessage::GitSuggestFinished {
+            context: state.model.git_context(),
+            result: Ok("ai suggested message".into()),
+        });
+        assert_eq!(state.model.git_commit_message, "manual message");
+
+        state.model.git_suggest_busy = true;
+        state.refresh_git_commit_button();
+        state.dispatch(WorkspaceMessage::GitSuggestFinished {
+            context: state.model.git_context(),
+            result: Ok("ai suggested message".into()),
+        });
+        assert_eq!(state.model.git_commit_message, "ai suggested message");
+
+        // R6-42: ensure_agent sets defer_drain_to_host so queued prompts refresh context at dispatch.
+        state.ensure_agent();
+        assert!(state.agent.as_ref().unwrap().defer_drain_to_host);
+        state.shutdown_agent();
     }
 }
