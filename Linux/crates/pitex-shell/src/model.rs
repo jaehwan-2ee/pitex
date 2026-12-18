@@ -8704,10 +8704,54 @@ impl WorkspaceModel {
 
     /// Magic comments (`% !TeX program`, etc.) of the current build target
     /// (or active document if no build target is resolved yet).
+    fn live_header_text(&self, url: &Path) -> Option<String> {
+        const CAP: usize = 4096;
+        let take_prefix = |text: &document_session_core::DocumentText| {
+            let mut out = String::with_capacity(text.len().min(CAP));
+            for chunk in text.chunks() {
+                if out.len() >= CAP {
+                    break;
+                }
+                let remaining = CAP - out.len();
+                if chunk.len() <= remaining {
+                    out.push_str(chunk);
+                } else {
+                    let mut end = remaining;
+                    while end > 0 && !chunk.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    out.push_str(&chunk[..end]);
+                    break;
+                }
+            }
+            out
+        };
+        let active = self.is_active_document(url);
+        self.open_session_snapshot(url)
+            .filter(|s| active || s.save_state != DocumentSaveState::Clean)
+            .map(|s| take_prefix(&s.text))
+            .or_else(|| {
+                active
+                    .then(|| self.document_snapshot.as_ref().map(|s| take_prefix(&s.text)))
+                    .flatten()
+            })
+    }
+
     pub fn main_magic_comments(&self) -> build_core::TeXMagicComments {
-        self.build_source_url()
+        let Some(url) = self
+            .build_source_url()
             .or_else(|| self.active_document_url.clone())
-            .and_then(|url| self.live_text(&url).or_else(|| read_text_capped(&url)))
+        else {
+            return build_core::TeXMagicComments::default();
+        };
+        let header = self.live_header_text(&url).or_else(|| {
+            use std::io::Read;
+            let file = document_session_core::open_regular_file(&url).ok()?;
+            let mut buf = Vec::new();
+            file.take(4096).read_to_end(&mut buf).ok()?;
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        });
+        header
             .map(|text| build_core::TeXMagicComments::parse_header(&text))
             .unwrap_or_default()
     }
