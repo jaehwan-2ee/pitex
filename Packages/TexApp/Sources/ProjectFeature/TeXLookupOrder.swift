@@ -39,9 +39,10 @@ public enum TeXLookupOrder {
         _ name: String,
         mainDirectory: String,
         graphicsPaths: [String],
-        extensions: [String]
+        extensions: [String],
+        searchPrefixes: [String] = []
     ) -> [String] {
-        let prefixes = [""] + graphicsPaths
+        let prefixes = searchPrefixes + [""] + graphicsPaths
         var names: [String] = []
         if !(name as NSString).pathExtension.isEmpty { names.append(name) }
         names += extensions.map { "\(name).\($0)" }

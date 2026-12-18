@@ -60,4 +60,11 @@ final class TeXLookupOrderTests: XCTestCase {
         XCTAssertEqual(TeXLookupOrder.inputCandidates("../x", mainDirectory: ""), [])
         XCTAssertEqual(TeXLookupOrder.inputCandidates("/etc/x", mainDirectory: ""), [])
     }
+
+    func testGraphicCandidatesTrySearchPrefixesBeforeMainDirectory() {
+        let candidates = TeXLookupOrder.graphicCandidates(
+            "plot", mainDirectory: "", graphicsPaths: ["figs/"], extensions: ["pdf"], searchPrefixes: ["ch1/"]
+        )
+        XCTAssertEqual(candidates, ["ch1/plot.pdf", "plot.pdf", "figs/plot.pdf"])
+    }
 }

@@ -13,16 +13,28 @@ public struct TeXReferencePlan: Sendable {
     public let originals: [String: String]
     private let existingPaths: Set<String>
     private let buildRootDirectory: String
+    private let buildSourcePath: String?
 
     public static let empty = TeXReferencePlan(files: [:], moves: [], existingPaths: [], buildRootDirectory: "")
 
-    public init(files: [String: String], moves: [Move], existingPaths: Set<String>, buildRootDirectory: String) {
+    public init(
+        files: [String: String],
+        moves: [Move],
+        existingPaths: Set<String>,
+        buildRootDirectory: String,
+        buildSourcePath: String? = nil
+    ) {
         self.moves = moves
         self.originals = files
         self.existingPaths = existingPaths
         self.buildRootDirectory = buildRootDirectory
+        self.buildSourcePath = buildSourcePath
         updates = moves.isEmpty ? [] : TeXReferenceUpdater.planUpdates(
-            files: files, moves: moves, existingPaths: existingPaths, buildRootDirectory: buildRootDirectory
+            files: files,
+            moves: moves,
+            existingPaths: existingPaths,
+            buildRootDirectory: buildRootDirectory,
+            buildSourcePath: buildSourcePath
         )
     }
 
@@ -33,7 +45,11 @@ public struct TeXReferencePlan: Sendable {
         }
         if same { return self }
         return TeXReferencePlan(
-            files: originals, moves: done, existingPaths: existingPaths, buildRootDirectory: buildRootDirectory
+            files: originals,
+            moves: done,
+            existingPaths: existingPaths,
+            buildRootDirectory: buildRootDirectory,
+            buildSourcePath: buildSourcePath
         )
     }
 }
