@@ -1764,7 +1764,7 @@ pub mod remote_scripts {
     /// empty folders on the device are also mirrored locally.
     pub(super) fn stat_tree_with_dirs() -> String {
         format!(
-            "{}; find . {} -o -path \"*$n*\" -o -type d ! -path . -exec printf 'D/%s\\n' {{}} +",
+            "{} && (find . {} -o -path \"*$n*\" -o -type d ! -path . -exec printf 'D/%s\\n' {{}} + 2>/dev/null || true)",
             stat_tree(),
             prune(),
         )

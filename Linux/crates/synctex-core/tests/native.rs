@@ -136,7 +136,8 @@ fn empty_plain_synctex_does_not_mask_valid_compressed_companion() {
     let gz = temp.join("main.synctex.gz");
     let empty_plain = temp.join("main.synctex");
     std::fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
-    std::fs::copy(source_doc.join("main.synctex.gz"), &gz).unwrap();
+    let gz_bytes = std::fs::read(source_doc.join("main.synctex.gz")).unwrap();
+    std::fs::write(&gz, gz_bytes).unwrap();
     std::fs::write(&empty_plain, b"").unwrap();
 
     assert_eq!(synctex_core::cli_workspace::metadata_path(&pdf), gz);

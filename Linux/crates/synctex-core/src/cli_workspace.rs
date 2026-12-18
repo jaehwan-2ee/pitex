@@ -34,11 +34,11 @@ fn companion_has_input(path: &Path) -> bool {
         return false;
     };
     let mut raw = Vec::new();
-    let _ = file.take(262_144).read_to_end(&mut raw);
+    let _ = file.take(8_192).read_to_end(&mut raw);
     let text = if path.extension().and_then(|ext| ext.to_str()) == Some("gz") {
         let mut decoded = Vec::new();
         let decoder = flate2::read::MultiGzDecoder::new(raw.as_slice());
-        let _ = decoder.take(262_144).read_to_end(&mut decoded);
+        let _ = decoder.take(8_192).read_to_end(&mut decoded);
         if decoded.is_empty() {
             return false;
         }
@@ -96,15 +96,19 @@ pub fn usable_companion_path(pdf: &Path) -> Option<PathBuf> {
 /// order when neither validates so callers see the same path for fingerprint,
 /// parsed index, and CLI queries.
 pub fn metadata_path(pdf: &Path) -> PathBuf {
-    if let Some(usable) = usable_companion_path(pdf) {
-        return usable;
-    }
     let plain = pdf.with_extension("synctex");
-    if plain.is_file() {
-        plain
-    } else {
-        pdf.with_extension("synctex.gz")
+    let gz = pdf.with_extension("synctex.gz");
+    if !plain.is_file() {
+        return gz;
     }
+    let pdf_mtime = std::fs::metadata(pdf).and_then(|meta| meta.modified()).ok();
+    if companion_file_usable(&plain, pdf_mtime) {
+        return plain;
+    }
+    if gz.is_file() {
+        return gz;
+    }
+    plain
 }
 
 /// That file's bytes, decompressed.
