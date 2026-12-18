@@ -181,18 +181,24 @@ public struct SSHClient: Sendable {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// Runs `script` to completion; `input` is written to its stdin, and
-    /// stdout goes to `outputFile` instead of memory when given (tar
-    /// streams can be large).
+    /// Default operation deadline for non-streaming remote commands.
+    public static let defaultCommandTimeout: TimeInterval = 120
+
+    /// Runs `script` to completion; `input` or `inputFile` is sent to its
+    /// stdin, and stdout goes to `outputFile` instead of memory when given
+    /// (tar streams can be large).
     public func run(
         _ script: String,
         arguments: [String] = [],
         input: Data? = nil,
-        outputFile: URL? = nil
+        inputFile: URL? = nil,
+        outputFile: URL? = nil,
+        timeout: TimeInterval? = defaultCommandTimeout
     ) async throws -> SSHCommandResult {
         let argv = try self.arguments(script: script, arguments: arguments, tty: false)
         let result = try await ProcessPipe.run(executable: sshExecutable, arguments: argv,
-                                               input: input, outputFile: outputFile)
+                                               input: input, inputFile: inputFile, outputFile: outputFile,
+                                               timeout: timeout)
         if result.status == 255 {
             throw SSHError.connection(Self.firstLine(result.stderrText) ?? "ssh exited with status 255")
         }
@@ -205,9 +211,12 @@ public struct SSHClient: Sendable {
         _ script: String,
         arguments: [String] = [],
         input: Data? = nil,
-        outputFile: URL? = nil
+        inputFile: URL? = nil,
+        outputFile: URL? = nil,
+        timeout: TimeInterval? = defaultCommandTimeout
     ) async throws -> SSHCommandResult {
-        let result = try await run(script, arguments: arguments, input: input, outputFile: outputFile)
+        let result = try await run(script, arguments: arguments, input: input, inputFile: inputFile,
+                                   outputFile: outputFile, timeout: timeout)
         guard result.status == 0 else {
             throw SSHError.remote(status: result.status, message: Self.firstLine(result.stderrText) ?? "")
         }

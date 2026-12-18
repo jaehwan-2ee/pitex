@@ -102,6 +102,7 @@ struct RemoteWorkspace {
         case offline(String)
     }
 
+    let instanceID = UUID()
     let project: RemoteProject
     let sync: RemoteSync
     let executor: RemoteBuildExecutor
@@ -154,31 +155,42 @@ extension WorkspaceModel {
     /// failed pull still opens the cached copy (offline) when there is one;
     /// with nothing cached it fails the open.
     func beginRemoteSession(for url: URL) async -> Bool {
+        let generation = projectGeneration
         guard let mirror = RemoteMirror.containing(url) else {
+            guard projectGeneration == generation else { return false }
             remote = nil
             await buildExecutor.use(nil)
-            return true
+            return projectGeneration == generation
         }
-        let workspace = RemoteWorkspace(mirror: mirror)
-        remote = workspace
-        await buildExecutor.use(workspace.executor)
+        var workspace = RemoteWorkspace(mirror: mirror)
         let cached = ((try? FileManager.default.contentsOfDirectory(atPath: mirror.root.path)) ?? []).isEmpty == false
+        var openError: String?
         do {
             let pulled = try await workspace.sync.pull()
-            remote?.conflicts = pulled.conflicts
-            remote?.lastPull = Date()
-            remote?.status = .synced
+            workspace.conflicts = pulled.conflicts
+            workspace.lastPull = Date()
+            workspace.status = .synced
         } catch {
-            guard cached else {
-                remote = nil
-                await buildExecutor.use(nil)
-                phase = .failed(String(format: String(localized: "remote.error.open"),
-                                       workspace.deviceName, error.localizedDescription))
-                return false
+            if cached {
+                workspace.status = .offline(error.localizedDescription)
+            } else {
+                openError = error.localizedDescription
             }
-            remote?.status = .offline(error.localizedDescription)
         }
-        return true
+        // R6BM-52: commit remote state and build executor only for the winning
+        // open; a superseded pull must never overwrite or detach the next project.
+        guard projectGeneration == generation else { return false }
+        if let openError {
+            remote = nil
+            await buildExecutor.use(nil)
+            guard projectGeneration == generation else { return false }
+            phase = .failed(String(format: String(localized: "remote.error.open"),
+                                   workspace.deviceName, openError))
+            return false
+        }
+        remote = workspace
+        await buildExecutor.use(workspace.executor)
+        return projectGeneration == generation
     }
 
     /// Uploads the mirror from an explicit manual save or forced close;
@@ -186,19 +198,26 @@ extension WorkspaceModel {
     /// upload failed, if it did.
     @discardableResult
     func pushRemote(only paths: Set<String>? = nil) async -> String? {
-        guard let current = remote else { return nil }
+        switch await pushRemoteReport(only: paths) {
+        case .success: return nil
+        case let .failure(error): return error.localizedDescription
+        }
+    }
+
+    private func pushRemoteReport(only paths: Set<String>? = nil) async -> Result<SyncReport, Error> {
+        guard let current = remote else { return .success(SyncReport()) }
         if remote?.status != .syncing { remote?.status = .syncing }
         do {
             let report = try await current.sync.push(only: paths)
-            guard remote?.project == current.project else { return nil }
+            guard remote?.instanceID == current.instanceID else { return .success(report) }
             remote?.conflicts = report.conflicts
             remote?.status = .synced
-            return nil
+            return .success(report)
         } catch {
-            if remote?.project == current.project {
+            if remote?.instanceID == current.instanceID {
                 remote?.status = .offline(error.localizedDescription)
             }
-            return error.localizedDescription
+            return .failure(error)
         }
     }
 
@@ -220,7 +239,7 @@ extension WorkspaceModel {
         let task = Task { @MainActor in
             _ = await previous?.value
             guard self.projectGeneration == context, self.projectURL == root,
-                  self.remote?.project == current.project else {
+                  self.remote?.instanceID == current.instanceID else {
                 return "The workspace changed before the remote save completed." as String?
             }
             // Never replace source files while the remote compiler reads them.
@@ -231,6 +250,11 @@ extension WorkspaceModel {
             let savedRevision = self.embeddedPreview.ledger.editRevision
             self.refreshBuildTarget()
             let savedTarget = self.buildSourceURL()
+            var dirtyPaths: Set<String> = []
+            for session in self.registeredSessions {
+                let snapshot = await session.snapshot()
+                if snapshot.saveState != .clean { dirtyPaths.insert(snapshot.path.rawValue) }
+            }
             if let problem = await self.persistDirtySessions() { return problem }
             await self.waitForPendingWrites()
             if self.isClosing {
@@ -238,6 +262,10 @@ extension WorkspaceModel {
                 // write. Preserve it before releasing the closing session.
                 for _ in 0..<4 {
                     await self.flushEditors()
+                    for session in self.registeredSessions {
+                        let snapshot = await session.snapshot()
+                        if snapshot.saveState != .clean { dirtyPaths.insert(snapshot.path.rawValue) }
+                    }
                     if let problem = await self.persistDirtySessions() { return problem }
                     await self.waitForPendingWrites()
                     var dirty = false
@@ -255,16 +283,30 @@ extension WorkspaceModel {
             let expected: [String: String]
             do { expected = try await self.remoteSavedSourceHashes(root: root) }
             catch { return error.localizedDescription }
-            guard self.projectGeneration == context, self.projectURL == root else {
+            guard self.projectGeneration == context, self.projectURL == root,
+                  self.remote?.instanceID == current.instanceID else {
                 return "The workspace changed before the remote save completed." as String?
             }
-            if let failure = await self.pushRemote() {
-                return String(format: String(localized: "remote.build.upload_failed"), failure)
+            let pushReport: SyncReport
+            switch await self.pushRemoteReport() {
+            case let .success(report):
+                pushReport = report
+            case let .failure(error):
+                return String(format: String(localized: "remote.build.upload_failed"), error.localizedDescription)
+            }
+            guard self.projectGeneration == context, self.projectURL == root,
+                  self.remote?.instanceID == current.instanceID else {
+                return "The workspace changed before the remote save completed." as String?
             }
             if let conflicts = self.remote?.conflicts, !conflicts.isEmpty {
                 return String(format: String(localized: "remote.build.conflicts"), conflicts.joined(separator: ", "))
             }
-            do { try await current.sync.verifyUploaded(expected) }
+            // R6M-27 / R6M-103: verify only files this save uploaded or had dirty;
+            // clean open files untouched locally must not fail Save (or block
+            // offline close when nothing needed uploading).
+            let verifyPaths = dirtyPaths.union(pushReport.uploaded)
+            let toVerify = expected.filter { verifyPaths.contains($0.key) }
+            do { try await current.sync.verifyUploaded(toVerify) }
             catch { return error.localizedDescription }
             self.refreshGit()
             self.remoteSavedEditRevision = savedRevision
@@ -300,13 +342,13 @@ extension WorkspaceModel {
         remote?.status = .syncing
         do {
             let report = try await current.sync.pull()
-            guard remote?.project == current.project else { return }
+            guard remote?.instanceID == current.instanceID else { return }
             remote?.conflicts = report.conflicts
             remote?.lastPull = Date()
             remote?.status = .synced
             if report.changedLocally { await refreshAfterAgentActivity(changed: report.downloaded + report.deleted) }
         } catch {
-            guard remote?.project == current.project else { return }
+            guard remote?.instanceID == current.instanceID else { return }
             remote?.status = .offline(error.localizedDescription)
         }
     }
@@ -326,12 +368,12 @@ extension WorkspaceModel {
             let remaining: [String]
             if keepLocal { remaining = try await current.sync.acceptLocalConflict(path) }
             else { remaining = try await current.sync.resolve(path, keepLocal: false) }
-            guard remote?.project == current.project else { return }
+            guard remote?.instanceID == current.instanceID else { return }
             remote?.conflicts = remaining
             remote?.status = .synced
             if !keepLocal { await refreshAfterAgentActivity(changed: [path]) }
         } catch {
-            guard remote?.project == current.project else { return }
+            guard remote?.instanceID == current.instanceID else { return }
             remote?.status = .offline(error.localizedDescription)
         }
     }
