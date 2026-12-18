@@ -370,6 +370,7 @@ import SwiftUI
             try "\\input{chapters/intro}\n".write(to: citing, atomically: true, encoding: .utf8)
             try fm.createDirectory(at: lockedDir, withIntermediateDirectories: true)
             try "\\input{chapters/intro}\n".write(to: locked, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: locked.path)
             try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: lockedDir.path)
             await workspace.rescanProjectNow()
             workspace.fileOperationProbe = { phase in
@@ -383,6 +384,7 @@ import SwiftUI
             )
             workspace.fileOperationProbe = nil
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+            try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked.path)
             require(renamedWithFailures, "Renaming intro.tex with a changed and a locked citing file failed")
             let citingAfter = try String(contentsOf: citing, encoding: .utf8)
             require(citingAfter == edited, "The reference update overwrote a change made after its check: \(citingAfter)")
