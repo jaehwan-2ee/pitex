@@ -1,4 +1,6 @@
-public enum TexDomainValidationError: Error, Equatable, Sendable {
+import Foundation
+
+public enum TexDomainValidationError: Error, LocalizedError, Equatable, Sendable {
     case emptyIdentifier
     case identifierTooLong(maximum: Int)
     case invalidIdentifierCharacter
@@ -7,6 +9,27 @@ public enum TexDomainValidationError: Error, Equatable, Sendable {
     case pathEscapesRoot
     case invalidPathCharacter
     case pathComponentTooLong(maximum: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyIdentifier:
+            return "The identifier must not be empty."
+        case let .identifierTooLong(maximum):
+            return "The identifier exceeds the maximum length of \(maximum) bytes."
+        case .invalidIdentifierCharacter:
+            return "The identifier contains an invalid character."
+        case .emptyPath:
+            return "The path must not be empty."
+        case .absolutePath:
+            return "The path must be relative to the project folder."
+        case .pathEscapesRoot:
+            return "The path escapes the project folder."
+        case .invalidPathCharacter:
+            return "The path contains an invalid character."
+        case let .pathComponentTooLong(maximum):
+            return "A path component exceeds the maximum length of \(maximum) bytes."
+        }
+    }
 }
 
 private func validateStableIdentifier(_ value: String) throws {
@@ -80,7 +103,7 @@ public struct NormalizedRelativePath: Hashable, Codable, Sendable, Comparable {
         guard !rawValue.isEmpty else {
             throw TexDomainValidationError.emptyPath
         }
-        guard !rawValue.hasPrefix("/"), !rawValue.hasPrefix("\\") else {
+        guard !rawValue.hasPrefix("/") else {
             throw TexDomainValidationError.absolutePath
         }
 
@@ -88,11 +111,6 @@ public struct NormalizedRelativePath: Hashable, Codable, Sendable, Comparable {
             separator: "/",
             omittingEmptySubsequences: false
         )
-        if let first = originalComponents.first,
-           first.count >= 2,
-           first[first.index(after: first.startIndex)] == ":" {
-            throw TexDomainValidationError.absolutePath
-        }
 
         var normalizedComponents: [Substring] = []
         for component in originalComponents {
@@ -109,7 +127,7 @@ public struct NormalizedRelativePath: Hashable, Codable, Sendable, Comparable {
             guard component.utf8.count <= 255 else {
                 throw TexDomainValidationError.pathComponentTooLong(maximum: 255)
             }
-            guard !component.contains("\\"), !component.contains("\0") else {
+            guard !component.contains("\0") else {
                 throw TexDomainValidationError.invalidPathCharacter
             }
             normalizedComponents.append(component)
@@ -131,8 +149,19 @@ public struct NormalizedRelativePath: Hashable, Codable, Sendable, Comparable {
         try container.encode(rawValue)
     }
 
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.rawValue.utf8.elementsEqual(rhs.rawValue.utf8)
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        var copy = rawValue
+        copy.withUTF8 { buffer in
+            hasher.combine(bytes: UnsafeRawBufferPointer(buffer))
+        }
+    }
+
     public static func < (lhs: Self, rhs: Self) -> Bool {
-        lhs.rawValue < rhs.rawValue
+        lhs.rawValue.utf8.lexicographicallyPrecedes(rhs.rawValue.utf8)
     }
 }
 

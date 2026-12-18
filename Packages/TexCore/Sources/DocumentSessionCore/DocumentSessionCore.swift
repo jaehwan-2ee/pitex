@@ -9,6 +9,17 @@ public struct DiskContentHash: RawRepresentable, Hashable, Codable, Sendable {
         self.rawValue = rawValue
     }
 
+    public static func hashing(_ data: Data) -> Self {
+        data.withUnsafeBytes { raw in
+            var hash: UInt64 = 14_695_981_039_346_656_037
+            for byte in raw {
+                hash ^= UInt64(byte)
+                hash &*= 1_099_511_628_211
+            }
+            return Self(rawValue: hash)
+        }
+    }
+
     public static func hashing(_ text: String) -> Self {
         func hash(_ bytes: UnsafeBufferPointer<UInt8>) -> UInt64 {
             var hash: UInt64 = 14_695_981_039_346_656_037
@@ -126,6 +137,18 @@ public actor DocumentSession {
     /// This session object, apart from any other session of the same file
     /// (two windows can each open one); names its crash-recovery copy.
     public nonisolated let instanceID = UUID()
+    private nonisolated let retiredFlag = RetirementFlag()
+
+    /// Marks this session as permanently closed or discarded so queued or
+    /// in-flight writes (e.g. Save All racing Don't Save) never write it.
+    public nonisolated func retire() {
+        retiredFlag.retire()
+    }
+
+    /// True once `retire()` has been called (including via `DocumentSessionRegistry.close`).
+    public nonisolated var isRetired: Bool {
+        retiredFlag.isRetired
+    }
 
     private var revision: UInt64
     private var text: String
@@ -174,7 +197,10 @@ public actor DocumentSession {
             contentHash = .hashing(replacement)
 
         case let .recordExternalChange(observedDiskHash):
-            if observedDiskHash != diskBaselineHash && conflict == nil {
+            if let observedDiskHash, observedDiskHash == contentHash {
+                diskBaselineHash = observedDiskHash
+                conflict = nil
+            } else if observedDiskHash != diskBaselineHash && conflict == nil {
                 conflict = .externalModification(
                     baseline: diskBaselineHash,
                     observedDisk: observedDiskHash
@@ -295,5 +321,22 @@ public actor DocumentSession {
             saveState: saveState,
             conflict: conflict
         )
+    }
+}
+
+private final class RetirementFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var retired = false
+
+    func retire() {
+        lock.lock()
+        retired = true
+        lock.unlock()
+    }
+
+    var isRetired: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return retired
     }
 }
