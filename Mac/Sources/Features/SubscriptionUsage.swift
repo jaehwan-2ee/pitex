@@ -17,32 +17,34 @@ struct UsageWindow: Hashable {
 final class SubscriptionUsageStore: ObservableObject {
     static let shared = SubscriptionUsageStore()
 
-    /// Windows for the currently selected provider; nil when the provider is
-    /// not OAuth-backed or the last fetch failed (panel falls back to
-    /// token/cost display).
-    @Published private(set) var windows: [UsageWindow]?
-    @Published private(set) var providerID: String?
+    /// Windows keyed by provider ID so multiple project windows on different
+    /// providers never overwrite or clear each other's usage line.
+    @Published private(set) var windowsByProvider: [String: [UsageWindow]] = [:]
 
-    private var task: Task<Void, Never>?
-    private var lastFetch = Date.distantPast
+    private var tasks: [String: Task<Void, Never>] = [:]
+    private var lastFetch: [String: Date] = [:]
     private let minimumInterval: TimeInterval = 60
 
-    /// Refreshes usage for `provider`, at most once a minute. Called when the
-    /// model changes and after each agent run.
+    func windows(for provider: String?) -> [UsageWindow]? {
+        guard let provider else { return nil }
+        return windowsByProvider[provider]
+    }
+
+    /// Refreshes usage for `provider`, at most once a minute per provider.
+    /// Called when the model changes and after each agent run.
     func refresh(provider: String?) {
-        if provider != providerID {
-            providerID = provider
-            windows = nil
-            lastFetch = .distantPast
-        }
         guard let provider else { return }
-        guard Date().timeIntervalSince(lastFetch) >= minimumInterval else { return }
-        lastFetch = Date()
-        task?.cancel()
-        task = Task { [weak self] in
+        guard Date().timeIntervalSince(lastFetch[provider] ?? .distantPast) >= minimumInterval else { return }
+        lastFetch[provider] = Date()
+        tasks[provider]?.cancel()
+        tasks[provider] = Task { [weak self] in
             let result = await Self.fetch(provider: provider)
             guard !Task.isCancelled else { return }
-            self?.windows = result
+            if let result, !result.isEmpty {
+                self?.windowsByProvider[provider] = result
+            } else {
+                self?.windowsByProvider.removeValue(forKey: provider)
+            }
         }
     }
 

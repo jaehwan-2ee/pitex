@@ -5,7 +5,9 @@
   "skills": {
     "citation-management": {
       "adaptedFiles": [
-        "SKILL.md"
+        "SKILL.md",
+        "scripts/_common.py",
+        "scripts/format_bibtex.py"
       ],
       "upstreamFiles": {
         "SKILL.md": "dc79fe1e8438dcf598040615d5323360c6a7ed0b868fc3ffc82512c871a1e3ff",

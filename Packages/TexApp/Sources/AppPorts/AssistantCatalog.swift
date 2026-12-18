@@ -384,6 +384,25 @@ public enum AssistantCatalog {
         return .clear
     }
 
+    /// Encodes `(provider, id)` as a single persisted preference string so models
+    /// offered under the same ID by multiple providers (e.g. `gpt-4o` on OpenAI vs
+    /// GitHub Copilot) restore the exact provider that was picked.
+    public static func modelPreference(provider: String, id: String) -> String {
+        provider.isEmpty ? id : "\(provider)::\(id)"
+    }
+
+    /// Resolves a stored preference string against `models`, matching `(provider, id)`
+    /// when encoded and falling back to bare `id` for legacy preferences.
+    public static func matchPreferredModel(_ preferred: String, in models: [Model]) -> Model? {
+        guard !preferred.isEmpty else { return nil }
+        if let separator = preferred.range(of: "::") {
+            let provider = String(preferred[..<separator.lowerBound])
+            let id = String(preferred[separator.upperBound...])
+            return models.first(where: { $0.provider == provider && $0.id == id })
+        }
+        return models.first(where: { $0.id == preferred })
+    }
+
     private static func model(in slots: [Slot], id: RowID) -> Model? {
         guard let slot = slots.first(where: { $0.backend == id.backend }),
               case .ready(let models) = slot.state else { return nil }

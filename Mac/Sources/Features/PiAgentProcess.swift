@@ -565,10 +565,10 @@ final class PiAgentProcess: AgentSession, @unchecked Sendable {
             self?.handleExit()
         }
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            self?.consumeStdout(handle.availableData)
+            self?.readStdout(from: handle)
         }
         stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            self?.consumeStderr(handle.availableData)
+            self?.readStderr(from: handle)
         }
         // A child that closed stdin cannot take commands: end it so pending sends settle on exit.
         stdinWriter = AgentStdinWriter(stdinPipe.fileHandleForWriting) { [weak self] _ in self?.terminate() }
@@ -593,8 +593,14 @@ final class PiAgentProcess: AgentSession, @unchecked Sendable {
         process.terminate()
     }
 
-    private func consumeStdout(_ chunk: Data) {
-        ioQueue.async { [self] in
+    private func readStdout(from handle: FileHandle) {
+        ioQueue.sync {
+            guard !didFinish else { return }
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
             emitStdoutLines(stdoutAssembler.append(chunk))
         }
     }
@@ -606,8 +612,14 @@ final class PiAgentProcess: AgentSession, @unchecked Sendable {
         }
     }
 
-    private func consumeStderr(_ chunk: Data) {
-        ioQueue.async { [self] in
+    private func readStderr(from handle: FileHandle) {
+        ioQueue.sync {
+            guard !didFinish else { return }
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
             stderrTail.append(chunk)
             if stderrTail.count > 65_536 {
                 stderrTail.removeFirst(stderrTail.count - 65_536)

@@ -872,7 +872,21 @@ export class ClaudeAdapter implements CliAdapter {
     host.respond("new_session", true, {}, undefined, id);
   }
 
+  private endOpenTurnAsCanceled(): void {
+    if (!this.running && !this.stream.turnOpen) return;
+    this.running = false;
+    this.stream.canceled = true;
+    const before = this.stream.transcript.length;
+    const canceled = { type: "result", subtype: "error_during_execution", is_error: true, errors: [] };
+    const events = mapClaudeMessage(canceled, this.stream);
+    this.persistFrom(before);
+    for (const event of events) {
+      this.host?.emit(event.type === "agent_end" ? { ...event, ...this.resumableFile() } : event);
+    }
+  }
+
   private async startFresh(): Promise<void> {
+    this.endOpenTurnAsCanceled();
     this.sessionPath = null;
     this.sessionId = null;
     this.resumeAt = null;
@@ -909,6 +923,7 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   private async openSession(sessionPath: string, threadId: string): Promise<void> {
+    this.endOpenTurnAsCanceled();
     this.allowKeys.clear();
     this.sessionPath = sessionPath;
     this.sessionId = threadId;

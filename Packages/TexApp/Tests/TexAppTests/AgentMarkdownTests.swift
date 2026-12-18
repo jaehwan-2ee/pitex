@@ -185,4 +185,13 @@ final class AgentMarkdownTests: XCTestCase {
         XCTAssertEqual(document.blocks, [.paragraph([.text(String(repeating: "é", count: M.renderLimit))])])
         XCTAssertFalse(M.parse(String(repeating: "a", count: M.renderLimit), streaming: false).truncated)
     }
+
+    func testUnclosedDisplayMathLinesStayLinear() {
+        let lines = Array(repeating: "$$x", count: 4_000).joined(separator: "\n")
+        let started = Date()
+        let document = M.parse(lines, streaming: false)
+        XCTAssertFalse(document.blocks.isEmpty)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2.0)
+        XCTAssertEqual(M.parse("$$\na + b\n$$", streaming: false).blocks, [.math("a + b")])
+    }
 }

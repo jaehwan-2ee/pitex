@@ -251,16 +251,42 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
         lock.unlock()
     }
 
-    fileprivate func waitForApproval(id: String) async -> AppleFMApprovalDecision {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            waiters[id] = continuation
-            lock.unlock()
+    fileprivate func requestApproval(
+        id: String,
+        kind: String,
+        title: String,
+        detail: String,
+        token: Int
+    ) async -> AppleFMApprovalDecision {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                guard alive, generation == token, !Task.isCancelled else {
+                    lock.unlock()
+                    continuation.resume(returning: .deny)
+                    return
+                }
+                waiters[id] = continuation
+                lock.unlock()
+                emitDuringTurn(
+                    AppleFMEvents.approval(id: id, kind: kind, title: title, detail: detail),
+                    token: token
+                )
+            }
+        } onCancel: {
+            self.resume(id: id, decision: .deny)
         }
     }
 
-    func track(command run: Task<BuildCore.ProcessResult, Error>?) {
+    func track(command run: Task<BuildCore.ProcessResult, Error>?, token: Int? = nil) {
         lock.lock()
+        let cancelled = token.map { generation != $0 || !alive } ?? !alive
+        if cancelled {
+            command = nil
+            lock.unlock()
+            run?.cancel()
+            return
+        }
         command = run
         lock.unlock()
     }
@@ -307,6 +333,13 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
         lock.unlock()
     }
 
+    fileprivate func activeTurnToken() -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard alive, turn != nil, generation == turnToken else { return nil }
+        return turnToken
+    }
+
     fileprivate func ownsTurn(_ token: Int) -> Bool {
         owns(token)
     }
@@ -314,7 +347,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
     private func owns(_ token: Int) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return generation == token
+        return alive && generation == token && turnToken == token
     }
 
     private func tokenEstimate() -> Int {
@@ -381,20 +414,30 @@ enum AppleFMPayload {
 /// that never waits on a pipe, a write against what the model last read
 /// there, and a shell command whose run time and output are bounded.
 final class AppleFMProjectTools: @unchecked Sendable {
+    private enum SeenFile {
+        case complete(DiskContentHash)
+        case truncated
+    }
+
     static let outputLimit = 4_000
     let root: URL
     private let lock = NSLock()
-    /// Path → hash of the text the model last read or wrote there.
-    private var seen: [String: DiskContentHash] = [:]
+    /// Path → whether the model read/wrote the full file (with its hash) or only a truncated prefix.
+    private var seen: [String: SeenFile] = [:]
 
     init(root: URL) {
         self.root = root
     }
 
-    private func seen(_ relative: String, _ hash: DiskContentHash?) -> DiskContentHash? {
+    private func recordSeen(_ relative: String, _ state: SeenFile) {
+        lock.lock()
+        seen[relative] = state
+        lock.unlock()
+    }
+
+    private func seenState(_ relative: String) -> SeenFile? {
         lock.lock()
         defer { lock.unlock() }
-        if let hash { seen[relative] = hash }
         return seen[relative]
     }
 
@@ -407,28 +450,46 @@ final class AppleFMProjectTools: @unchecked Sendable {
               let text = String(data: data, encoding: .utf8) else {
             return ("Could not read \(relative) as UTF-8 text.", true)
         }
-        _ = seen(relative, .hashing(text))
         let limit = 8_000
-        if text.utf8.count <= limit { return (text, false) }
-        let prefix = String(decoding: text.utf8.prefix(limit), as: UTF8.self)
+        if text.utf8.count <= limit {
+            recordSeen(relative, .complete(.hashing(text)))
+            return (text, false)
+        }
+        recordSeen(relative, .truncated)
+        let prefix = AppleFMTools.utf8Prefix(text, maxBytes: limit)
         return (prefix + "\n…(truncated)", false)
     }
 
     /// Replaces the file only while it still holds what the model last read
-    /// there (or, for one it never read, while there is none), so an edit
-    /// made meanwhile in the editor or by another program is never lost.
-    func write(_ path: String, contents: String) -> (String, Bool) {
+    /// in full there (or, for one it never read, while there is none), so an
+    /// edit made meanwhile or a truncated read can never silently drop data.
+    func write(_ path: String, contents: String, isCancelled: () -> Bool = { false }) -> (String, Bool) {
         guard let relative = AppleFMPaths.relative(path) else {
             return ("The path must stay inside the project.", true)
         }
         if contents.utf8.count > 256_000 {
             return ("The file is larger than Apple Foundation Models will write in one call.", true)
         }
+        let expectedBaseline: DiskContentHash?
+        switch seenState(relative) {
+        case .truncated:
+            return ("\(relative) was truncated when read; whole-file writes are disabled to avoid losing the rest of the file.", true)
+        case .complete(let hash):
+            expectedBaseline = hash
+        case nil:
+            expectedBaseline = nil
+        }
+        if isCancelled() {
+            return ("The turn was cancelled.", true)
+        }
         let url = root.appendingPathComponent(relative)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        switch FoundationAtomicDocumentStore().save(text: contents, to: url, expectedBaselineHash: seen(relative, nil), inside: root) {
+        if isCancelled() {
+            return ("The turn was cancelled.", true)
+        }
+        switch FoundationAtomicDocumentStore().save(text: contents, to: url, expectedBaselineHash: expectedBaseline, inside: root) {
         case .saved?:
-            _ = seen(relative, .hashing(contents))
+            recordSeen(relative, .complete(.hashing(contents)))
             return ("Wrote \(relative).", false)
         case .staleBaseline?:
             return ("\(relative) changed since it was last read, or was never read. Read it again before writing.", true)
@@ -569,7 +630,9 @@ final class AppleFMWork: @unchecked Sendable {
 
     func run(name: String, arguments: [String: String]) async -> String {
         guard let host else { return "The assistant session is gone." }
-        let token = host.currentGeneration()
+        guard !Task.isCancelled, let token = host.activeTurnToken() else {
+            return "The turn was cancelled."
+        }
         let callID = UUID().uuidString
         host.emitDuringTurn(AppleFMEvents.toolStart(id: callID, name: name, arguments: arguments), token: token)
         let permission = AppleFMTools.permission(for: name, rememberedKinds: host.rememberedKinds())
@@ -582,10 +645,15 @@ final class AppleFMWork: @unchecked Sendable {
             return await perform(name: name, arguments: arguments, callID: callID, host: host, token: token)
         case .ask(let kind, let title):
             let detail = arguments["command"] ?? arguments["path"] ?? ""
-            host.emitDuringTurn(AppleFMEvents.approval(id: callID, kind: kind, title: title, detail: detail), token: token)
-            let decision = await host.waitForApproval(id: callID)
+            let decision = await host.requestApproval(
+                id: callID,
+                kind: kind,
+                title: title,
+                detail: detail,
+                token: token
+            )
             if Task.isCancelled || decision == .deny || !host.ownsTurn(token) {
-                let text = "The user denied this action."
+                let text = decision == .deny ? "The user denied this action." : "The turn was cancelled."
                 host.emitDuringTurn(AppleFMEvents.toolEnd(id: callID, text: text, isError: true), token: token)
                 return text
             }
@@ -603,14 +671,23 @@ final class AppleFMWork: @unchecked Sendable {
         host: AppleFMSession,
         token: Int
     ) async -> String {
+        guard !Task.isCancelled, host.ownsTurn(token) else {
+            let text = "The turn was cancelled."
+            host.emitDuringTurn(AppleFMEvents.toolEnd(id: callID, text: text, isError: true), token: token)
+            return text
+        }
         let outcome: (String, Bool)
         switch name {
         case AppleFMTools.read:
             outcome = tools.read(arguments["path"] ?? "")
         case AppleFMTools.write:
-            outcome = tools.write(arguments["path"] ?? "", contents: arguments["contents"] ?? "")
+            outcome = tools.write(
+                arguments["path"] ?? "",
+                contents: arguments["contents"] ?? "",
+                isCancelled: { Task.isCancelled || !host.ownsTurn(token) }
+            )
         case AppleFMTools.run:
-            outcome = await tools.command(arguments["command"] ?? "") { host.track(command: $0) }
+            outcome = await tools.command(arguments["command"] ?? "") { host.track(command: $0, token: token) }
         default:
             outcome = ("That tool is not available in Apple Foundation Models.", true)
         }
