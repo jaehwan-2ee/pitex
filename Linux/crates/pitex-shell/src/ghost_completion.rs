@@ -376,7 +376,7 @@ impl GhostCompletionCoordinator {
         *self.pending_root.borrow_mut() = Some(root.to_path_buf());
         std::thread::spawn(move || {
             let tools = PiToolchain::discover(
-                std::env::vars().collect(),
+                crate::agent::utf8_env_vars(),
                 &dirs::home_dir().unwrap_or_default(),
                 &PiToolchain::SYSTEM_DIRECTORIES,
             );

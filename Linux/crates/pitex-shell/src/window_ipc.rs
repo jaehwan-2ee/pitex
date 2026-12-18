@@ -204,22 +204,48 @@ fn offer_in_dir(dir: &Path, file: &Path, deadline: Instant) -> bool {
 /// takes it, `unclaimed` runs on the GTK thread. The whole lookup is
 /// bounded by one TIMEOUT, so the GTK thread never waits on a busy peer.
 pub fn offer_to_other_windows(file: PathBuf, unclaimed: impl FnOnce(PathBuf) + Send + 'static) {
+    offer_to_other_windows_result(file, move |file, claimed| {
+        if !claimed {
+            unclaimed(file);
+        }
+    });
+}
+
+/// Like `offer_to_other_windows`, but always notifies `done(file, claimed)` on
+/// the GTK thread so a spawned window whose file was claimed elsewhere can exit
+/// instead of staying open as an empty window.
+pub fn offer_to_other_windows_result(
+    file: PathBuf,
+    done: impl FnOnce(PathBuf, bool) + Send + 'static,
+) {
     #[cfg(unix)]
     let dir = socket_dir();
     #[cfg(windows)]
     let dir = window_dir();
-    offer_in_background(dir, file, unclaimed);
+    offer_in_background_result(dir, file, done);
 }
 
+#[cfg(test)]
 fn offer_in_background(
     dir: PathBuf,
     file: PathBuf,
     unclaimed: impl FnOnce(PathBuf) + Send + 'static,
 ) {
-    std::thread::spawn(move || {
-        if !offer_in_dir(&dir, &file, Instant::now() + TIMEOUT) {
-            gtk4::glib::MainContext::default().invoke(move || unclaimed(file));
+    offer_in_background_result(dir, file, move |file, claimed| {
+        if !claimed {
+            unclaimed(file);
         }
+    });
+}
+
+fn offer_in_background_result(
+    dir: PathBuf,
+    file: PathBuf,
+    done: impl FnOnce(PathBuf, bool) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let claimed = offer_in_dir(&dir, &file, Instant::now() + TIMEOUT);
+        gtk4::glib::MainContext::default().invoke(move || done(file, claimed));
     });
 }
 
@@ -679,6 +705,55 @@ mod tests {
         offer_in_background(dir.clone(), PathBuf::from("/tmp/doc.tex"), |_| {});
         assert!(start.elapsed() < Duration::from_millis(100));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R6-39: `offer_in_background_result` reports both claimed and unclaimed
+    /// outcomes so a spawned window can exit when another peer claimed its file.
+    #[cfg(unix)]
+    #[test]
+    fn background_offer_reports_claimed_and_unclaimed() {
+        let dir = test_dir("result-claimed");
+        let (shown, server) = peer(&dir, "1.sock", |_| true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        offer_in_background_result(dir.clone(), PathBuf::from("/tmp/doc.tex"), move |file, claimed| {
+            let _ = tx.send((file, claimed));
+        });
+        let ctx = gtk4::glib::MainContext::default();
+        let deadline = Instant::now() + TIMEOUT;
+        let outcome = loop {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            if let Ok(res) = rx.try_recv() {
+                break res;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for claimed callback");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(outcome, (PathBuf::from("/tmp/doc.tex"), true));
+        server.join().unwrap();
+        assert_eq!(shown.load(Ordering::SeqCst), 1);
+
+        // With no owning peer, reports `claimed = false`.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let empty = test_dir("result-unclaimed");
+        offer_in_background_result(empty.clone(), PathBuf::from("/tmp/other.tex"), move |file, claimed| {
+            let _ = tx2.send((file, claimed));
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        let outcome2 = loop {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            if let Ok(res) = rx2.try_recv() {
+                break res;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for unclaimed callback");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(outcome2, (PathBuf::from("/tmp/other.tex"), false));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     /// Re-offer until `path` is removed, or ~2 s pass: a sibling test's
