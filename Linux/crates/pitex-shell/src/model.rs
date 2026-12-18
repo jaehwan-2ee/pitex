@@ -4523,7 +4523,10 @@ impl WorkspaceModel {
                     }
                     own.remove(&relative);
                 }
-                if observed_hash != snapshot.disk_baseline_hash && snapshot.conflict.is_none() {
+                if (snapshot.save_state != DocumentSaveState::Clean || !bytes.contains(&0))
+                    && observed_hash != snapshot.disk_baseline_hash
+                    && snapshot.conflict.is_none()
+                {
                     if let Ok(updated) = session.apply_text_neutral(
                         DocumentMutation::RecordExternalChange {
                             observed_disk_hash: Some(observed_hash),

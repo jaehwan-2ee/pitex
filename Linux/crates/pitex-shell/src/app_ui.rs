@@ -7066,7 +7066,7 @@ impl AppState {
             gtk4::DialogFlags::MODAL,
             gtk4::MessageType::Warning,
             gtk4::ButtonsType::None,
-            &tr(lang, "remote.close_upload_failed_title"),
+            "Could not upload changes to the remote device",
         );
         dialog.set_secondary_text(Some(detail));
         dialog.add_button(&tr(lang, "close.cancel"), gtk4::ResponseType::Cancel);

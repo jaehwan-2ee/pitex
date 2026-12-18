@@ -682,7 +682,7 @@ fn download_toolbar(name: &gtk4::Label, download: &gtk4::Button, lang: &'static 
     toolbar.append(name);
     download.set_sensitive(false);
     crate::compat::initial_tooltip(download, &tr(lang, "preview.download"));
-    a11y(download, "pitex.preview.markdown.download", "preview.download");
+    a11y(&*download, "pitex.preview.markdown.download", "preview.download");
     download.connect_clicked(|button| {
         let pdf_name = crate::app_ui::STATE.with(|s| {
             let slot = s.borrow();

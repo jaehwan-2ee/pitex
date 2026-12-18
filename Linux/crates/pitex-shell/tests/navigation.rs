@@ -261,10 +261,12 @@ fn rename_label_names_a_file_it_could_not_write() {
     model.project_files = vec![main.clone(), chapter.clone()];
     activate(&mut model, &main);
     let locked = dir.0.join("chapters");
+    std::fs::set_permissions(&chapter, std::fs::Permissions::from_mode(0o444)).unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
     let root = std::fs::write(locked.join("probe"), b"").is_ok();
     let done = model.rename_label("old", "new", None).unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&chapter, std::fs::Permissions::from_mode(0o644)).unwrap();
     if root {
         return;
     }

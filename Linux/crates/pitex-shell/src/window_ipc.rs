@@ -243,9 +243,18 @@ fn offer_in_background_result(
     file: PathBuf,
     done: impl FnOnce(PathBuf, bool) + Send + 'static,
 ) {
+    offer_in_background_on(gtk4::glib::MainContext::default(), dir, file, done);
+}
+
+fn offer_in_background_on(
+    ctx: gtk4::glib::MainContext,
+    dir: PathBuf,
+    file: PathBuf,
+    done: impl FnOnce(PathBuf, bool) + Send + 'static,
+) {
     std::thread::spawn(move || {
         let claimed = offer_in_dir(&dir, &file, Instant::now() + TIMEOUT);
-        gtk4::glib::MainContext::default().invoke(move || done(file, claimed));
+        ctx.invoke(move || done(file, claimed));
     });
 }
 
@@ -715,11 +724,11 @@ mod tests {
         let dir = test_dir("result-claimed");
         let (shown, server) = peer(&dir, "1.sock", |_| true);
         let (tx, rx) = std::sync::mpsc::channel();
-        offer_in_background_result(dir.clone(), PathBuf::from("/tmp/doc.tex"), move |file, claimed| {
+        let ctx = gtk4::glib::MainContext::new();
+        offer_in_background_on(ctx.clone(), dir.clone(), PathBuf::from("/tmp/doc.tex"), move |file, claimed| {
             let _ = tx.send((file, claimed));
         });
-        let ctx = gtk4::glib::MainContext::default();
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + Duration::from_secs(5);
         let outcome = loop {
             while ctx.pending() {
                 ctx.iteration(false);
@@ -737,10 +746,10 @@ mod tests {
         // With no owning peer, reports `claimed = false`.
         let (tx2, rx2) = std::sync::mpsc::channel();
         let empty = test_dir("result-unclaimed");
-        offer_in_background_result(empty.clone(), PathBuf::from("/tmp/other.tex"), move |file, claimed| {
+        offer_in_background_on(ctx.clone(), empty.clone(), PathBuf::from("/tmp/other.tex"), move |file, claimed| {
             let _ = tx2.send((file, claimed));
         });
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + Duration::from_secs(5);
         let outcome2 = loop {
             while ctx.pending() {
                 ctx.iteration(false);
