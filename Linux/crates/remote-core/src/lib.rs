@@ -2409,7 +2409,14 @@ impl RemoteSync {
                     inner.conflicts.insert(path.clone());
                     continue;
                 }
-                if sync.place(&file.url, path).is_err() {
+                if let Err(error) = sync.place(&file.url, path) {
+                    if matches!(
+                        &error,
+                        SshError::Remote { message, .. }
+                            if message.ends_with("is not inside the project folder.")
+                    ) {
+                        return Err(error);
+                    }
                     failed.push(path.clone());
                     continue;
                 }
