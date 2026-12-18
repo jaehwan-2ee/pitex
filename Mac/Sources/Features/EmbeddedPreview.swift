@@ -197,7 +197,8 @@ final class EmbeddedPreviewSession: @unchecked Sendable {
         // /private/tmp. `root` itself stays the logical root used for
         // session identity.
         let canonicalRoot = EmbeddedPreviewPaths.canonical(root.path)
-        let arguments = [helper.path, "--root", canonicalRoot, "--main", mainRelative,
+        let mainArg = mainRelative.hasPrefix("-") ? "./" + mainRelative : mainRelative
+        let arguments = [helper.path, "--root", canonicalRoot, "--main", mainArg,
                          "--out", directory.path, "--cache", cache.path]
         var argv = arguments.map { strdup($0) } + [nil]
         var envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
@@ -413,6 +414,10 @@ final class EmbeddedPreviewState {
     var flushAgain = false
     /// The key of the last update SENT in this session; nil before the first one and after the session ends or the helper reports a failure/error.
     var lastFlushKey: EmbeddedFlushKey?
+    /// Last terminal failure message emitted by the helper for the current
+    /// unchanged input, so an `idle` with `seq == 0` never leaves `.updating`
+    /// stuck on screen.
+    var lastFailureMessage: String?
     /// A request that must send even when the key is unchanged (`requestEmbeddedPreviewFlush(force:)`); consumed by the next flush.
     var forceNextFlush = false
     static var sessionCount: UInt64 = 0
@@ -461,6 +466,7 @@ extension WorkspaceModel {
         state.displayed = nil
         state.draftGeneration = nil
         state.lastFlushKey = nil
+        state.lastFailureMessage = nil
         state.restartAfterTargetChange = false
         state.session?.shutdown()
         state.session = nil
@@ -505,6 +511,15 @@ extension WorkspaceModel {
     func noteBackgroundInputEdit(_ relativePath: String) {
         guard BuildInputs.contains(relativePath), documentSnapshot?.path.rawValue != relativePath else { return }
         noteEmbeddedPreviewEdit()
+        performLiveRequests(liveScheduler.noteEdit(nowMs: Self.nowMs()))
+    }
+
+    /// Reconciles worktree-changing Git operations (pull, switch, checkout,
+    /// merge, reset, stash pop, discard) against unopened build inputs by
+    /// advancing the edit revision and forcing a preview refresh.
+    func noteWorktreeChanged() {
+        noteEmbeddedPreviewEdit()
+        requestEmbeddedPreviewFlush(force: true)
         performLiveRequests(liveScheduler.noteEdit(nowMs: Self.nowMs()))
     }
 
@@ -700,6 +715,7 @@ extension WorkspaceModel {
         embeddedPreview.displayed = nil
         embeddedPreview.draftGeneration = nil
         embeddedPreview.lastFlushKey = nil
+        embeddedPreview.lastFailureMessage = nil
     }
 
     // MARK: Helper events
@@ -711,17 +727,19 @@ extension WorkspaceModel {
         guard let session = state.session, session.id == id else { return }
         switch event {
         case .ready:
-            break
+            state.lastFailureMessage = nil
         case let .published(publication):
+            state.lastFailureMessage = nil
             displayEmbeddedPublication(publication, session: session)
         case let .draft(generation):
+            state.lastFailureMessage = nil
             if generation >= state.ledger.generation {
                 state.draftGeneration = generation
                 invalidateSyncTeX(reason: "SyncTeX is unavailable while PDF output is disabled by \\pdfdraftmode.")
                 setEmbeddedPreviewStatus(.warnings("PDF output is disabled by \\pdfdraftmode."))
             }
         case let .failed(generation, message):
-            state.lastFlushKey = nil   // the next request retries even with an unchanged key
+            state.lastFailureMessage = message
             if generation >= state.ledger.generation { setEmbeddedPreviewStatus(.failed(message)) }
         case let .idle(generation, seq):
             guard state.draftGeneration == nil else {
@@ -733,12 +751,19 @@ extension WorkspaceModel {
             if state.ledger.noteIdle(generation: generation, seq: seq), syncTeXBinding == nil {
                 bindEmbeddedPreviewSyncTeX()
             }
-            // seq 0: nothing publishable is current for it (a failed or
-            // partial pass) — a failure message on screen stays.
             // An over-cap PDF's note stays until the next edit is sent.
             if case .unavailable = embeddedPreviewStatus { return }
-            if seq != 0, generation >= state.ledger.generation, state.ledger.displayed?.complete ?? true {
-                setEmbeddedPreviewStatus(displayedEmbeddedStatus())
+            if generation >= state.ledger.generation {
+                if seq == 0 {
+                    if let failure = state.lastFailureMessage {
+                        setEmbeddedPreviewStatus(.failed(failure))
+                    } else if embeddedPreviewStatus == .updating {
+                        setEmbeddedPreviewStatus(displayedEmbeddedStatus())
+                    }
+                } else if state.ledger.displayed?.complete ?? true {
+                    state.lastFailureMessage = nil
+                    setEmbeddedPreviewStatus(displayedEmbeddedStatus())
+                }
             }
         case let .error(code, message):
             state.lastFlushKey = nil

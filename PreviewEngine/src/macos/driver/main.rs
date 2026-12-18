@@ -654,6 +654,8 @@ pub const MAX_RERUNS: ::core::ffi::c_int = 5 as ::core::ffi::c_int;
 pub const MAX_UNRELEASED: ::core::ffi::c_int = 4 as ::core::ffi::c_int;
 pub const INTERMEDIATE_INTERVAL_MS: ::core::ffi::c_int = 350 as ::core::ffi::c_int;
 pub const WATCHDOG_MS: ::core::ffi::c_int = 20000 as ::core::ffi::c_int;
+pub const MAX_GENERATION_MS: ::core::ffi::c_longlong = 30000 as ::core::ffi::c_longlong;
+pub const MAX_GENERATION_PAGES: ::core::ffi::c_int = 2000 as ::core::ffi::c_int;
 pub const LOG_CAP: ::core::ffi::c_int = (8 as ::core::ffi::c_int) << 20 as ::core::ffi::c_int;
 static mut cfg: C2RustUnnamed_0 = C2RustUnnamed_0 {
     root: [0; 1024],
@@ -2442,6 +2444,9 @@ unsafe extern "C" fn apply_update() {
         txp_engine_step(engine, true_0 != 0);
         was_running = txp_engine_get_status(engine) as ::core::ffi::c_uint
             == DOC_RUNNING as ::core::ffi::c_int as ::core::ffi::c_uint;
+        if !was_running {
+            on_pass_end();
+        }
     } else if txp_engine_get_status(engine) as ::core::ffi::c_uint
         == DOC_TERMINATED as ::core::ffi::c_int as ::core::ffi::c_uint
     {
@@ -2727,11 +2732,19 @@ unsafe extern "C" fn run_engine_slice() {
     if txp_engine_get_status(engine) as ::core::ffi::c_uint
         == DOC_RUNNING as ::core::ffi::c_int as ::core::ffi::c_uint
     {
-        if txp_engine_idle_ms(engine) > WATCHDOG_MS {
+        let elapsed_ms = now_ms() - generation_start_ms;
+        let current_pages = xdv_index_page_count(txp_engine_xdv(engine));
+        if txp_engine_idle_ms(engine) > WATCHDOG_MS
+            || elapsed_ms > MAX_GENERATION_MS
+            || current_pages > MAX_GENERATION_PAGES
+        {
             fprintf(
                 __stderrp,
-                b"[driver] watchdog: no engine progress, killing\n\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"[driver] watchdog: engine exceeded budget (idle=%dms elapsed=%lldms pages=%d), killing\n\0"
+                    as *const u8 as *const ::core::ffi::c_char,
+                txp_engine_idle_ms(engine),
+                elapsed_ms,
+                current_pages,
             );
             watchdog_killed = true_0 != 0;
             txp_engine_kill_running(engine);

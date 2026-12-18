@@ -739,4 +739,56 @@ final class EquationPreviewEngineTests: XCTestCase {
         host.advance(200)
         XCTAssertEqual(host.renders.last?.source, "ab")
     }
+
+    func testMissingIncludeIsReResolvedAfterFileAppears() throws {
+        var host = Host()
+        host.answersIncludesAsMissing = false
+        host.open("\\input{macros}\n$x \\in \\R‸$", fileID: "/proj/main.tex")
+        host.advance(100)
+        let firstRequests = host.log.compactMap { if case let .resolveIncludes(r) = $0 { r } else { nil } }.flatMap { $0 }
+        XCTAssertEqual(firstRequests.count, 1)
+        host.record(host.engine.includesResolved([(firstRequests[0].key, nil)], scans: [:], nowMs: host.now))
+        host.advance(100)
+        XCTAssertEqual(host.renders.last?.definitions, [])
+        if let firstRender = host.renders.last {
+            host.complete(firstRender, .failed(.undefinedCommand))
+        }
+
+        // File is created externally and reported via externalFileChanged or invalidateMissingIncludes.
+        let scan = MathSourceScanner.scan("\\newcommand{\\R}{\\mathbb{R}}\n")
+        host.log.removeAll()
+        host.record(host.engine.externalFileChanged("/proj/macros.tex", scan: scan, nowMs: host.now))
+        host.advance(100)
+        let secondRequests = host.log.compactMap { if case let .resolveIncludes(r) = $0 { r } else { nil } }.flatMap { $0 }
+        XCTAssertEqual(secondRequests.count, 1)
+        host.record(host.engine.includesResolved([(secondRequests[0].key, "/proj/macros.tex")], scans: ["/proj/macros.tex": scan], nowMs: host.now))
+        host.advance(100)
+        XCTAssertEqual(host.renders.last?.definitions, ["\\newcommand{\\R}{\\mathbb{R}}"])
+    }
+
+    func testEnablingPreviewInChapterRequestsMissingRootScan() throws {
+        var host = Host(settings: EquationPreviewSettings(enabled: false))
+        host.answersIncludesAsMissing = false
+        host.open("\\documentclass{article}\n\\newcommand{\\R}{\\mathbb{R}}\n\\begin{document}\n\\input{intro}\n\\end{document}\n", fileID: "/proj/main.tex")
+        host.record(host.engine.setRootFile("/proj/main.tex", scan: nil, nowMs: host.now))
+        host.open("$x \\in \\R‸$", fileID: "/proj/intro.tex")
+        host.advance(100)
+        XCTAssertTrue(host.renders.isEmpty)
+
+        host.log.removeAll()
+        host.record(host.engine.setSettings(EquationPreviewSettings(enabled: true), nowMs: host.now))
+        host.advance(100)
+        let requests = host.log.compactMap { if case let .resolveIncludes(r) = $0 { r } else { nil } }.flatMap { $0 }
+        XCTAssertEqual(requests.map(\.candidates), [["/proj/main.tex"]])
+        let rootScan = MathSourceScanner.scan("\\documentclass{article}\n\\newcommand{\\R}{\\mathbb{R}}\n\\begin{document}\n\\input{intro}\n\\end{document}\n")
+        host.record(host.engine.includesResolved([(requests[0].key, "/proj/main.tex")], scans: ["/proj/main.tex": rootScan], nowMs: host.now))
+        host.advance(100)
+        // Resolve the \input{intro} inside main.tex as /proj/intro.tex (active file).
+        let childRequests = host.log.compactMap { if case let .resolveIncludes(r) = $0 { r } else { nil } }.flatMap { $0 }.dropFirst()
+        if let child = childRequests.first {
+            host.record(host.engine.includesResolved([(child.key, "/proj/intro.tex")], scans: [:], nowMs: host.now))
+            host.advance(100)
+        }
+        XCTAssertEqual(host.renders.last?.definitions, ["\\newcommand{\\R}{\\mathbb{R}}"])
+    }
 }
