@@ -727,7 +727,7 @@ import SyncTeXCore
                     "\(hits) carets: an immediate Save must write the edited text")
             editor.undoManager?.undo()
             try await settle()
-            require(editor.string == original, "\(hits) carets: one Undo must restore every foo")
+            require(editor.string == original, "\(hits) carets: one Undo must restore every foo (got \(editor.string.prefix(40).debugDescription), canUndo=\(editor.undoManager?.canUndo ?? false))")
         }
         report("PASS multi-cursor: outside selection moves end the carets; one change, exact Save and one Undo per key")
 

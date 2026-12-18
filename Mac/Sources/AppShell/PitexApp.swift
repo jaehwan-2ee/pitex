@@ -2242,14 +2242,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private static func readOnlyProblem(_ path: String) -> String {
-        let name = (path as NSString).lastPathComponent
-        let parent = (path as NSString).deletingLastPathComponent
-        if FileManager.default.fileExists(atPath: path),
-           FileManager.default.isWritableFile(atPath: path),
-           !FileManager.default.isWritableFile(atPath: parent) {
-            return "The folder containing \(name) is not writable, so it could not be saved in place. Choose Save As to save a copy in another folder."
-        }
-        return String(format: String(localized: "save.read_only_detail"), name)
+        String(format: String(localized: "save.read_only_detail"), (path as NSString).lastPathComponent)
     }
 
     /// Remote Save uploads, then builds only when it commits a TeX build

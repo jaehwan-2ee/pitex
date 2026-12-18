@@ -2053,10 +2053,6 @@ final class MultiCursorController {
         // every caret. AppKit takes the ranges in ascending order; `edits`
         // run from the end so earlier ranges stay valid while replacing.
         let ascending = edits.reversed()
-        let undo = textView.undoManager
-        textView.breakUndoCoalescing()
-        undo?.beginUndoGrouping()
-        defer { undo?.endUndoGrouping() }
         guard textView.shouldChangeText(inRanges: ascending.map { NSValue(range: $0.range) },
                                         replacementStrings: ascending.map(\.replacement)) else {
             clear()
@@ -2064,12 +2060,15 @@ final class MultiCursorController {
         }
         clearHighlights()
         applyingEdit = true
+        let undo = textView.undoManager
+        undo?.beginUndoGrouping()
         textView.textStorage?.beginEditing()
         for edit in edits {
             textView.textStorage?.replaceCharacters(in: edit.range, with: edit.replacement)
         }
         textView.textStorage?.endEditing()
         textView.didChangeText()
+        undo?.endUndoGrouping()
         applyingEdit = false
         apply(next)
     }

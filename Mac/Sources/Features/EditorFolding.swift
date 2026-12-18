@@ -140,7 +140,6 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         var newBySig: [String: [Int]] = [:]
         for index in next.indices where foldedCommands.contains(next[index].command) {
             let sig = signatureOf(next[index])
-            next[index].signature = sig
             if oldBySig[sig] != nil {
                 newBySig[sig, default: []].append(index)
             }
@@ -149,6 +148,7 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
             guard oldList.contains(where: \.folded), let newIndices = newBySig[sig], !newIndices.isEmpty else { continue }
             if oldList.count == newIndices.count {
                 for (oldRegion, newIndex) in zip(oldList, newIndices) where oldRegion.folded {
+                    next[newIndex].signature = sig
                     next[newIndex].folded = true
                 }
             } else {
@@ -159,6 +159,7 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
                             < abs(next[remaining[$1]].headerLine - oldRegion.headerLine)
                     }) else { break }
                     let matchedIndex = remaining.remove(at: bestPos)
+                    next[matchedIndex].signature = sig
                     next[matchedIndex].folded = true
                 }
             }
@@ -281,10 +282,9 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         guard let index = regionIndex(atLine: line) else { return }
         regions[index].folded.toggle()
         if regions[index].folded {
-            let command = regions[index].command
-            for i in regions.indices where regions[i].command == command && regions[i].signature.isEmpty {
-                regions[i].signature = signature(of: regions[i])
-            }
+            regions[index].signature = signature(of: regions[index])
+        } else {
+            regions[index].signature = ""
         }
         applyFolds()
         onChange?()
