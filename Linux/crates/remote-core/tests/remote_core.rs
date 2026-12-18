@@ -2697,6 +2697,10 @@ fn pull_skips_unreadable_remote_file_without_failing_or_deleting_cached_copy() {
         }
     }
     let _restore = RestoreMode(vec![private.clone(), cached.clone()]);
+    // Root (e.g. Ubuntu 22.04 CI container) can still read mode-000 files.
+    if std::fs::File::open(&private).is_ok() {
+        return;
+    }
 
     let client = local_shell_client(&directory);
     let mirror = RemoteMirror::prepare(

@@ -2869,26 +2869,26 @@ mod tests {
         fs::create_dir_all(dir.join("chapters")).unwrap();
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("chapters/intro.tex"), "hello").unwrap();
-        symlink(dir.join("chapters"), dir.join("Chapters")).unwrap();
+        symlink(dir.join("chapters"), dir.join("chap_alias")).unwrap();
 
         let root_real = fs::canonicalize(&dir).unwrap();
         let root_str = root_real.to_string_lossy().into_owned();
         let sub_str = root_real.join("sub").to_string_lossy().into_owned();
 
         assert_eq!(
-            canonical_vfs_key(&root_str, &root_str, "Chapters/intro.tex"),
+            canonical_vfs_key(&root_str, &root_str, "chap_alias/intro.tex"),
             "chapters/intro.tex"
         );
         assert_eq!(
-            canonical_vfs_key(&root_str, &root_str, "./Chapters/intro.tex"),
+            canonical_vfs_key(&root_str, &root_str, "./chap_alias/intro.tex"),
             "chapters/intro.tex"
         );
         assert_eq!(
-            canonical_vfs_key(&root_str, &root_str, "Chapters/unsaved.tex"),
+            canonical_vfs_key(&root_str, &root_str, "chap_alias/unsaved.tex"),
             "chapters/unsaved.tex"
         );
         assert_eq!(
-            canonical_vfs_key(&root_str, &sub_str, "../Chapters/intro.tex"),
+            canonical_vfs_key(&root_str, &sub_str, "../chap_alias/intro.tex"),
             "../chapters/intro.tex"
         );
         assert_eq!(canonical_vfs_key(&root_str, &root_str, "stdout"), "stdout");
