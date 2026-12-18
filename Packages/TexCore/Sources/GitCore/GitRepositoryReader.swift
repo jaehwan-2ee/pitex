@@ -1,22 +1,5 @@
 import Foundation
 
-/// A Git subprocess result, shared by the portable reader and native shells.
-public struct GitCommandResult: Sendable {
-    public var code: Int32
-    public var stdout: String
-    public var stderr: String
-
-    public init(code: Int32, stdout: String, stderr: String = "") {
-        self.code = code
-        self.stdout = stdout
-        self.stderr = stderr
-    }
-
-    public var errorText: String {
-        (stderr.isEmpty ? stdout : stderr).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
-
 public struct GitRepositorySnapshot: Sendable {
     public let status: GitStatus
     public let branches: [String]

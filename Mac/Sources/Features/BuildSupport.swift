@@ -1161,7 +1161,6 @@ extension WorkspaceModel {
         // assigns its own.
         activeBuildID = nil
         if liveScheduler.active == nil {
-            activeBuildTask = nil
             objectWillChange.send()
         }
         if status != .current(token), liveScheduler.active == nil, isBuilding {

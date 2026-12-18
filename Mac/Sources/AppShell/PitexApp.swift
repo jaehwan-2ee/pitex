@@ -2222,14 +2222,16 @@ final class WorkspaceModel: ObservableObject {
     func showSaveFailure(_ problem: String, document: URL? = nil) {
         if let failureAlertProbe { return failureAlertProbe(problem) }
         let failed = document ?? activeDocumentURL
-        let readOnly = failed.map {
-            $0 == activeDocumentURL
-                && FileManager.default.fileExists(atPath: $0.path) && !FileManager.default.isWritableFile(atPath: $0.path)
+        let offerSaveAs = failed.map { url in
+            url == activeDocumentURL && (
+                (FileManager.default.fileExists(atPath: url.path) && !FileManager.default.isWritableFile(atPath: url.path))
+                || !FileManager.default.isWritableFile(atPath: url.deletingLastPathComponent().path)
+            )
         } ?? false
         let alert = SaveFailureAlert.make(
             title: String(localized: "save.failed_title"),
             detail: problem,
-            saveAsTitle: readOnly ? String(localized: "command.save_as") : nil,
+            saveAsTitle: offerSaveAs ? String(localized: "command.save_as") : nil,
             dismissTitle: String(localized: "save.failed_dismiss")
         )
         let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
@@ -2240,7 +2242,14 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private static func readOnlyProblem(_ path: String) -> String {
-        String(format: String(localized: "save.read_only_detail"), (path as NSString).lastPathComponent)
+        let name = (path as NSString).lastPathComponent
+        let parent = (path as NSString).deletingLastPathComponent
+        if FileManager.default.fileExists(atPath: path),
+           FileManager.default.isWritableFile(atPath: path),
+           !FileManager.default.isWritableFile(atPath: parent) {
+            return "The folder containing \(name) is not writable, so it could not be saved in place. Choose Save As to save a copy in another folder."
+        }
+        return String(format: String(localized: "save.read_only_detail"), name)
     }
 
     /// Remote Save uploads, then builds only when it commits a TeX build
@@ -2508,8 +2517,10 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// R6M-27: when an SSH device is unreachable on close/quit, let the user
-    /// bypass the failed upload instead of trapping the window open.
+    /// bypass the failed upload instead of trapping the window open. Non-active
+    /// / headless invocations keep the workspace open without blocking on modal UI.
     private func confirmCloseWithoutUploading(problem: String) -> Bool {
+        guard NSApp.isActive else { return false }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = String(localized: "remote.save_failed_title", defaultValue: "Could Not Upload Changes")

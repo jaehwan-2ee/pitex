@@ -1,5 +1,22 @@
 import Foundation
 
+/// A Git subprocess result, shared by `GitSupport`, the portable reader, and native shells.
+public struct GitCommandResult: Sendable {
+    public var code: Int32
+    public var stdout: String
+    public var stderr: String
+
+    public init(code: Int32, stdout: String, stderr: String = "") {
+        self.code = code
+        self.stdout = stdout
+        self.stderr = stderr
+    }
+
+    public var errorText: String {
+        (stderr.isEmpty ? stdout : stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 /// One entry of `git status --porcelain=v1`: what happened to a path.
 public enum GitChangeKind: String, Codable, Sendable {
     case modified = "M"

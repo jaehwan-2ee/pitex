@@ -875,7 +875,7 @@ final class DocumentSessionPersistenceTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: shared, encoding: .utf8), "@book{a}\n@book{b}\n")
     }
 
-    func testSaveWritesWritableFileInReadOnlyFolderInPlace() throws {
+    func testSaveInReadOnlyFolderReturnsPermissionFailureWithoutModifyingDisk() throws {
         let root = try makeTemporaryDirectory()
         let folder = root.appendingPathComponent("shared", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -889,22 +889,15 @@ final class DocumentSessionPersistenceTests: XCTestCase {
         try XCTSkipIf(FileManager.default.isWritableFile(atPath: folder.path), "running as root")
 
         let store = FoundationAtomicDocumentStore()
-        guard case .staleBaseline = store.save(
-            text: "stale\n",
-            to: fileURL,
-            expectedBaselineHash: .hashing("wrong")
-        ) else {
-            return XCTFail("Expected staleBaseline in read-only folder")
-        }
-        XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "old\n")
-
-        let saved = store.save(
+        let outcome = store.save(
             text: "updated\n",
             to: fileURL,
             expectedBaselineHash: .hashing("old\n")
         )
-        XCTAssertEqual(saved, .saved(PersistedDocument(text: "updated\n")))
-        XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "updated\n")
+        guard case .permissionFailure = outcome else {
+            return XCTFail("Expected permissionFailure in read-only folder, got \(outcome)")
+        }
+        XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "old\n")
     }
 
     func testSaveRefusesOversizedDocumentPastReaderLimit() throws {
