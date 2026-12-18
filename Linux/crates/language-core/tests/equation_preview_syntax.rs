@@ -202,6 +202,34 @@ fn include_candidates_prefer_main_directory() {
     );
 }
 
+#[test]
+fn include_candidates_resolve_windows_backslash_paths() {
+    assert_eq!(
+        MathIncludePaths::candidates("preamble", r"C:\paper\chapter.tex", r"C:\paper\main.tex"),
+        vec!["C:/paper/preamble.tex"]
+    );
+    assert_eq!(
+        MathIncludePaths::candidates("defs", r"C:\paper\chapters\one.tex", r"C:\paper\main.tex"),
+        vec!["C:/paper/defs.tex", "C:/paper/chapters/defs.tex"]
+    );
+    assert_eq!(
+        MathIncludePaths::candidates(r"..\shared\m.sty", r"C:\paper\main.tex", r"C:\paper\main.tex"),
+        vec!["C:/shared/m.sty"]
+    );
+    assert_eq!(
+        MathIncludePaths::candidates("preamble", r"C:\main.tex", r"C:\main.tex"),
+        vec!["C:/preamble.tex"]
+    );
+    assert_eq!(
+        MathIncludePaths::candidates(r"D:\common\macros", r"C:\paper\main.tex", r"C:\paper\main.tex"),
+        vec!["D:/common/macros.tex"]
+    );
+    assert_eq!(
+        MathIncludePaths::candidates("defs", r"\\server\share\paper\ch1.tex", r"\\server\share\paper\main.tex"),
+        vec!["//server/share/paper/defs.tex"]
+    );
+}
+
 /// Coarse ceiling only; the benchmark harness records real timings.
 #[test]
 fn large_fixture_scan_is_linear_and_stable() {

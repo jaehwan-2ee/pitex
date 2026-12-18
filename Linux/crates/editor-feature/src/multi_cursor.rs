@@ -152,10 +152,36 @@ impl CaretSet {
         )
     }
 
+    /// Like `delete_backward`, but treats a `\r\n` line ending as one unit so
+    /// backspacing at a line start removes both `\r` and `\n`.
+    pub fn delete_backward_in(&self, text: &str) -> (Vec<CaretEdit>, Self) {
+        let chars: Vec<char> = text.chars().collect();
+        self.replace_targets(
+            self.ranges
+                .iter()
+                .map(|r| if r.is_empty() { step_backward(&chars, r.start)..r.end } else { r.clone() })
+                .collect(),
+            "",
+        )
+    }
+
     /// `len` is the buffer's character count.
     pub fn delete_forward(&self, len: usize) -> (Vec<CaretEdit>, Self) {
         self.replace_each(
             |r| if r.is_empty() { r.start..(r.end + 1).min(len) } else { r.clone() },
+            "",
+        )
+    }
+
+    /// Like `delete_forward`, but treats a `\r\n` line ending as one unit so
+    /// deleting at a line end removes both `\r` and `\n`.
+    pub fn delete_forward_in(&self, text: &str) -> (Vec<CaretEdit>, Self) {
+        let chars: Vec<char> = text.chars().collect();
+        self.replace_targets(
+            self.ranges
+                .iter()
+                .map(|r| if r.is_empty() { r.start..step_forward(&chars, r.end) } else { r.clone() })
+                .collect(),
             "",
         )
     }
@@ -178,16 +204,55 @@ impl CaretSet {
         Self::new(ranges, self.primary)
     }
 
+    /// Like `move_carets`, but treats a `\r\n` line ending as one unit so
+    /// carets never land between `\r` and `\n`.
+    pub fn move_carets_in(&self, direction: CaretMove, text: &str) -> Self {
+        let chars: Vec<char> = text.chars().collect();
+        let ranges = self
+            .ranges
+            .iter()
+            .map(|r| {
+                let at = match (direction, r.is_empty()) {
+                    (CaretMove::Left, true) => step_backward(&chars, r.start),
+                    (CaretMove::Left, false) => r.start,
+                    (CaretMove::Right, true) => step_forward(&chars, r.end),
+                    (CaretMove::Right, false) => r.end,
+                };
+                at..at
+            })
+            .collect();
+        Self::new(ranges, self.primary)
+    }
+
     /// Replaces `target(range)` with `with` for every range. Targets never
     /// overlap because touching carets were merged. Edits come back last first
     /// so each applies without shifting the ones still to come.
     fn replace_each(&self, target: impl Fn(&Range<usize>) -> Range<usize>, with: &str) -> (Vec<CaretEdit>, Self) {
+        let targets = self.ranges.iter().map(target).collect();
+        self.replace_targets(targets, with)
+    }
+
+    /// Merges any overlapping targets (e.g. if two carets straddled `\r\n`),
+    /// then emits descending edits and the updated `CaretSet`.
+    fn replace_targets(&self, targets: Vec<Range<usize>>, with: &str) -> (Vec<CaretEdit>, Self) {
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(targets.len());
+        let mut merged_primary = 0;
+        for (idx, target) in targets.into_iter().enumerate() {
+            match merged.last_mut() {
+                Some(last) if target.start < last.end => {
+                    last.end = last.end.max(target.end);
+                }
+                _ => merged.push(target),
+            }
+            if idx == self.primary {
+                merged_primary = merged.len() - 1;
+            }
+        }
         let inserted = with.chars().count();
         let (mut added, mut removed) = (0, 0);
         let mut edits = Vec::new();
-        let mut carets = Vec::with_capacity(self.ranges.len());
-        for range in &self.ranges {
-            let target = target(range);
+        let mut carets = Vec::with_capacity(merged.len());
+        for target in merged {
             let at = target.start + added - removed + inserted;
             carets.push(at..at);
             added += inserted;
@@ -197,7 +262,27 @@ impl CaretSet {
             }
         }
         edits.reverse();
-        (edits, Self::new(carets, self.primary))
+        (edits, Self::new(carets, merged_primary))
+    }
+}
+
+fn step_backward(chars: &[char], offset: usize) -> usize {
+    if offset == 0 {
+        0
+    } else if offset >= 2 && chars.get(offset - 2) == Some(&'\r') && chars.get(offset - 1) == Some(&'\n') {
+        offset - 2
+    } else {
+        offset - 1
+    }
+}
+
+fn step_forward(chars: &[char], offset: usize) -> usize {
+    if offset >= chars.len() {
+        chars.len()
+    } else if chars.get(offset) == Some(&'\r') && chars.get(offset + 1) == Some(&'\n') {
+        offset + 2
+    } else {
+        offset + 1
     }
 }
 
@@ -410,5 +495,29 @@ mod tests {
         let (edits, after) = after.delete_backward();
         assert_eq!(apply("어 😀어 어", &edits), " 😀 ");
         assert_eq!(after.ranges(), &[0..0, 2..2, 3..3]);
+    }
+
+    #[test]
+    fn crlf_is_moved_and_deleted_as_one_unit() {
+        let text = "foo\r\nfoo\r\nbar";
+        // Moving right from line ends (3 and 8) jumps over `\r\n` to line starts (5 and 10).
+        let at_ends = carets(&[3, 8]);
+        let after_right = at_ends.move_carets_in(CaretMove::Right, text);
+        assert_eq!(after_right.ranges(), &[5..5, 10..10]);
+        // Moving left from line starts jumps back over `\r\n` to line ends (3 and 8).
+        let after_left = after_right.move_carets_in(CaretMove::Left, text);
+        assert_eq!(after_left.ranges(), &[3..3, 8..8]);
+        // Backspace at line starts deletes both `\r` and `\n`, leaving no lone `\r`.
+        let (edits, next) = after_right.delete_backward_in(text);
+        assert_eq!(apply(text, &edits), "foofoobar");
+        assert_eq!(next.ranges(), &[3..3, 6..6]);
+        // Delete forward at line ends also deletes both `\r` and `\n`.
+        let (edits, next) = at_ends.delete_forward_in(text);
+        assert_eq!(apply(text, &edits), "foofoobar");
+        assert_eq!(next.ranges(), &[3..3, 6..6]);
+        // Lone CR and lone LF still delete one character.
+        let lone = "a\rb\nc";
+        let (edits, _) = carets(&[2, 4]).delete_backward_in(lone);
+        assert_eq!(apply(lone, &edits), "abc");
     }
 }

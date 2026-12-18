@@ -442,3 +442,44 @@ fn a_long_line_of_multibyte_text_navigates() {
     let text = format!("{}% \\ref{{a|}}", "\u{ac00}".repeat(400));
     assert_eq!(key(&text), None);
 }
+
+#[test]
+fn rename_label_covers_extended_reference_commands_and_option_label_keys() {
+    let source = "\
+\\begin{lstlisting}[language=Python, label=lst:code, caption={Demo}]
+x = 1
+\\end{lstlisting}
+\\begin{tcolorbox}[label={box:a}]
+Hi
+\\end{tcolorbox}
+Panel \\subref{fig:a} on \\autopageref{fig:a}, \\Cpageref{fig:a}, \\vpageref{fig:a}, \
+\\namecref{fig:a}, \\zcref{fig:a}, \\fullref{fig:a}, \\cpagerefrange{fig:a}{fig:b}.
+\\label{fig:a} \\ref{lst:code} \\ref{box:a}
+";
+    let (renamed_fig, count_fig) = ProjectLanguageIndex::rename_label(source, "fig:a", "fig:panel");
+    assert_eq!(count_fig, 9);
+    assert!(!renamed_fig.contains("fig:a"), "{renamed_fig}");
+    assert_eq!(
+        ProjectLanguageIndex::remaining_label_argument_occurrences(&renamed_fig, "fig:a"),
+        0
+    );
+
+    let (renamed_lst, count_lst) = ProjectLanguageIndex::rename_label(source, "lst:code", "lst:solver");
+    assert_eq!(count_lst, 2);
+    assert!(renamed_lst.contains("label=lst:solver"), "{renamed_lst}");
+    assert!(renamed_lst.contains("\\ref{lst:solver}"), "{renamed_lst}");
+
+    let (renamed_box, count_box) = ProjectLanguageIndex::rename_label(source, "box:a", "box:b");
+    assert_eq!(count_box, 2);
+    assert!(renamed_box.contains("label={box:b}"), "{renamed_box}");
+    assert!(renamed_box.contains("\\ref{box:b}"), "{renamed_box}");
+
+    // Option-defined labels satisfy references (no MissingLabel diagnostic).
+    let index = ProjectLanguageIndex::new(vec![snapshot("main.tex", source, TeXDialect::Latex)]).unwrap();
+    let missing: Vec<_> = index
+        .diagnostics()
+        .into_iter()
+        .filter(|d| matches!(d, language_core::LanguageDiagnostic::MissingLabel { key, .. } if key == "lst:code" || key == "box:a"))
+        .collect();
+    assert!(missing.is_empty(), "unexpected missing labels: {missing:?}");
+}

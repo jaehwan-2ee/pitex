@@ -108,3 +108,37 @@ fn a_percent_printed_by_a_literal_starts_no_preamble_comment() {
     // A command inside a literal is printed, and a lone CR ends a line.
     assert_eq!(ProseText::preamble_inputs("\\verb|\\input{printed}|\r\\input{a}\r\\begin{document}\r\\input{b}"), ["a"]);
 }
+
+#[test]
+fn dollar_inside_verbatim_listing_does_not_swallow_following_prose() {
+    let without_dollar = "\
+\\begin{document}
+Before listing words.
+\\begin{lstlisting}
+echo HOME
+\\end{lstlisting}
+After listing words with $x = 1$ and more text.
+\\end{document}
+";
+    let with_dollar = without_dollar.replace("echo HOME", "echo $HOME");
+    assert_eq!(
+        ProseText::word_count(&with_dollar),
+        ProseText::word_count(without_dollar)
+    );
+    assert!(ProseText::word_count(&with_dollar) >= 10);
+}
+
+#[test]
+fn touches_accent_macro_flags_split_word_fragments_only() {
+    let text = r#"Schr\"odinger and M\"{o}bius na\"\i ve na\"{\i}ve caf\'e G\"odel fa\c{c}ade \emph{plain}"#;
+    let touches = |needle: &str| {
+        let start = text.find(needle).expect(needle);
+        ProseText::touches_accent_macro(text, start..start + needle.len())
+    };
+    for fragment in ["Schr", "odinger", "bius", "na", "ve", "caf", "odel", "fa", "ade"] {
+        assert!(touches(fragment), "expected {fragment:?} to touch an accent macro");
+    }
+    for normal in ["and", "plain"] {
+        assert!(!touches(normal), "expected {normal:?} not to touch an accent macro");
+    }
+}

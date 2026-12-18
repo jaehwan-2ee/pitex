@@ -4,6 +4,7 @@
 //! verifiable without a display.
 
 use language_core::{marks_of, DeterministicTeXLexer, LanguageToken, Mark, TeXDialect};
+use std::collections::HashMap;
 use tex_domain::line_end::ends_line;
 
 /// One foldable region (verbatim `FoldRegion`): `hidden_line_range` is the
@@ -30,6 +31,22 @@ pub fn header_line_for_caret(line: usize, regions: &[FoldRegion]) -> Option<usiz
         .filter(|r| line >= r.hidden_line_range.0 && line <= r.hidden_line_range.1)
         .map(|r| r.header_line)
         .max()
+}
+
+/// Unfolds every region whose `hidden_line_range` contains `caret_line`.
+/// Returns `true` when at least one region was unfolded.
+pub fn unfold_containing_caret(regions: &mut [FoldRegion], caret_line: usize) -> bool {
+    let mut changed = false;
+    for region in regions.iter_mut() {
+        if region.folded
+            && caret_line >= region.hidden_line_range.0
+            && caret_line <= region.hidden_line_range.1
+        {
+            region.folded = false;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Line index → (byte offset, char offset) of the line start. Token ranges
@@ -168,6 +185,17 @@ pub fn regions_from_marks(
     }
     close_sections(&mut open_sections, &mut regions, -1, line_count);
     regions.sort_by_key(|r| r.header_line);
+    // Disambiguate identical header signatures in document order so folding
+    // one block (e.g. `\begin{itemize}`) never folds every other block with
+    // the same header line on recompute.
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for region in &mut regions {
+        let count = seen.entry(region.signature.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            region.signature = format!("{}#{}", region.signature, *count);
+        }
+    }
     regions
 }
 
@@ -282,5 +310,30 @@ mod tests {
         assert_eq!(header_line_for_caret(2, &regions), Some(1));
         assert_eq!(header_line_for_caret(4, &regions), Some(0));
         assert_eq!(header_line_for_caret(0, &[]), None);
+    }
+
+    #[test]
+    fn duplicate_headers_get_distinct_signatures() {
+        let text = "\\begin{itemize}\n\\item a\n\\item b\n\\end{itemize}\n\n\\begin{itemize}\n\\item c\n\\item d\n\\end{itemize}\n";
+        let regions = regions_of(text);
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].signature, "begin:itemize|\\begin{itemize}");
+        assert_eq!(regions[1].signature, "begin:itemize|\\begin{itemize}#2");
+        assert_ne!(regions[0].signature, regions[1].signature);
+    }
+
+    #[test]
+    fn unfold_containing_caret_unfolds_only_regions_hiding_the_caret() {
+        let text = "\\begin{itemize}\n\\item a\n\\end{itemize}\n\\begin{itemize}\n\\item b\n\\end{itemize}\n";
+        let mut regions = regions_of(text);
+        regions[0].folded = true;
+        regions[1].folded = true;
+        // Caret on line 2 (`\end{itemize}` of first block, e.g. after Backspace at start of line 3).
+        assert!(unfold_containing_caret(&mut regions, 2));
+        assert!(!regions[0].folded);
+        assert!(regions[1].folded);
+        // Caret on a header line does not unfold.
+        assert!(!unfold_containing_caret(&mut regions, 3));
+        assert!(regions[1].folded);
     }
 }

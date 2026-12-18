@@ -1396,7 +1396,7 @@ impl MathIncludePaths {
         };
         let mut result: Vec<String> = Vec::new();
         for name in names {
-            if name.starts_with('/') {
+            if Self::is_absolute(&name) {
                 let path = Self::normalize(&name);
                 if !result.contains(&path) {
                     result.push(path);
@@ -1417,28 +1417,53 @@ impl MathIncludePaths {
         result
     }
 
+    fn is_drive_prefix(path: &str) -> bool {
+        let bytes = path.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    }
+
+    fn is_absolute(path: &str) -> bool {
+        path.starts_with('/')
+            || path.starts_with('\\')
+            || (Self::is_drive_prefix(path)
+                && matches!(path.as_bytes().get(2), Some(b'/' | b'\\')))
+    }
+
     fn extension(path: &str) -> Option<&str> {
-        let last = path.rsplit('/').next().unwrap_or("");
+        let last = path.rsplit(['/', '\\']).next().unwrap_or("");
         let dot = last.rfind('.')?;
         (dot != 0).then(|| &last[dot + 1..])
     }
 
     fn directory_name(path: &str) -> String {
-        match path.rfind('/') {
+        match path.rfind(['/', '\\']) {
             None => String::new(),
-            Some(0) => "/".to_string(),
-            Some(slash) => path[..slash].to_string(),
+            Some(0) => path[..1].to_string(),
+            Some(2) if Self::is_drive_prefix(path) => path[..3].to_string(),
+            Some(sep) => path[..sep].to_string(),
         }
     }
 
     fn normalize(path: &str) -> String {
-        let absolute = path.starts_with('/');
+        let unified = path.replace('\\', "/");
+        let (prefix, rest, absolute, min_components) = if let Some(rest) = unified.strip_prefix("//") {
+            ("//", rest, true, 2usize)
+        } else if Self::is_drive_prefix(&unified) && unified.as_bytes().get(2) == Some(&b'/') {
+            (&unified[..3], &unified[3..], true, 0usize)
+        } else if let Some(rest) = unified.strip_prefix('/') {
+            ("/", rest, true, 0usize)
+        } else {
+            ("", unified.as_str(), false, 0usize)
+        };
         let mut components: Vec<&str> = Vec::new();
-        for component in path.split('/').filter(|c| !c.is_empty()) {
+        for component in rest.split('/').filter(|c| !c.is_empty()) {
             if component == "." {
                 continue;
             }
-            if component == ".." && matches!(components.last(), Some(&last) if last != "..") {
+            if component == ".."
+                && components.len() > min_components
+                && matches!(components.last(), Some(&last) if last != "..")
+            {
                 components.pop();
             } else if component == ".." && absolute {
                 continue;
@@ -1447,11 +1472,7 @@ impl MathIncludePaths {
             }
         }
         let joined = components.join("/");
-        if absolute {
-            format!("/{joined}")
-        } else {
-            joined
-        }
+        format!("{prefix}{joined}")
     }
 }
 

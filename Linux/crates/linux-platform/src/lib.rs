@@ -200,7 +200,7 @@ impl app_ports::ProcessExecuting for LinuxProcessExecutor {
         let mut command = std::process::Command::new(executable);
         command.args(&request.arguments);
         if request.environment.is_empty() {
-            command.envs(std::env::vars());
+            command.envs(std::env::vars_os());
         } else {
             command.env_clear();
             command.envs(request.environment.iter());
@@ -793,5 +793,34 @@ mod tests {
         assert!(entries.iter().any(|n| n.starts_with("folder")), "missing trashed folder: {entries:?}");
         assert!(std::fs::read_dir(&trashed_info).unwrap().count() >= 2);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_runner_handles_non_utf8_environment_variables() {
+        use app_ports::ProcessExecuting;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        let var_name = "PITEX_TEST_NONUTF8_ENV";
+        let prev = std::env::var_os(var_name);
+        std::env::set_var(var_name, OsStr::from_bytes(b"/tmp/caf\xe9"));
+        let executor = LinuxProcessExecutor::new();
+        let request = ProcessRequest {
+            id: Uuid::new_v4(),
+            executable: PathBuf::from("/bin/true"),
+            arguments: Vec::new(),
+            working_directory: None,
+            environment: std::collections::BTreeMap::new(),
+            standard_input: None,
+        };
+        let result = executor.execute(&request);
+        match prev {
+            Some(v) => std::env::set_var(var_name, v),
+            None => std::env::remove_var(var_name),
+        }
+        let outcome = result.expect("non-UTF-8 env var must not panic or fail process launch");
+        assert_eq!(outcome.termination_status, 0);
     }
 }

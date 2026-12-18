@@ -3,8 +3,8 @@
 //! line, and Rename Label. Keep both suites aligned.
 
 use crate::{
-    inline_literal_end, language_parser, CompletionContextDetector, ProjectLanguageIndex, ReferenceKind,
-    SourceLocation, SourceRange, TeXDialect, TexCommentScan,
+    blank_inert, inline_literal_end, language_parser, CompletionContextDetector, ProjectLanguageIndex,
+    ReferenceKind, SourceLocation, SourceRange, TeXDialect, TexCommentScan,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -24,8 +24,9 @@ impl ReferenceTokenKind {
     fn of(command: &str) -> Option<Self> {
         Some(match command {
             "label" => Self::Label,
-            // hyperref's label is its optional argument; cleveref's ranges take two labels.
-            "hyperref" | "crefrange" | "Crefrange" => Self::Reference,
+            // hyperref's label is its optional argument; range commands take two labels.
+            "hyperref" => Self::Reference,
+            _ if CompletionContextDetector::RANGE_REFERENCE_COMMANDS.contains(&command) => Self::Reference,
             "input" | "include" | "subfile" => Self::Include,
             "bibliography" | "addbibresource" => Self::Bibliography,
             "includegraphics" => Self::Graphic,
@@ -102,6 +103,13 @@ impl ReferenceToken {
     pub fn key_spans(source: &str, command_range: SourceRange) -> Vec<(String, SourceRange)> {
         let start = command_range.utf8_offset as usize;
         let end = (start + command_range.utf8_length as usize).min(source.len());
+        if source.as_bytes().get(start) != Some(&b'\\') {
+            return source
+                .get(start..end)
+                .filter(|k| !k.is_empty())
+                .map(|k| vec![(k.to_string(), command_range)])
+                .unwrap_or_default();
+        }
         let Some(command) = Command::parse(source.as_bytes(), start, end) else { return Vec::new() };
         command.spans.iter().filter_map(|span| command.token(source, Some(span)).map(|t| (t.key, t.range))).collect()
     }
@@ -171,10 +179,12 @@ impl Command {
         if name == "hyperref" && groups.is_empty() {
             return None;
         }
-        let required = match name {
-            "hyperref" => 0,
-            "crefrange" | "Crefrange" => 2,
-            _ => 1,
+        let required = if name == "hyperref" {
+            0
+        } else if CompletionContextDetector::RANGE_REFERENCE_COMMANDS.contains(&name) {
+            2
+        } else {
+            1
         };
         for _ in 0..required {
             while index < limit && whitespace(bytes[index]) {
@@ -284,6 +294,34 @@ impl ProjectLanguageIndex {
 
     pub fn is_valid_label(name: &str) -> bool {
         !name.is_empty() && !name.chars().any(|c| c.is_whitespace() || "{},%\\#".contains(c))
+    }
+
+    /// Counts occurrences of `key` still appearing as a command or option
+    /// argument (`{key}`, `,key,`, `=key`) outside comments and verbatim text.
+    /// Useful after `rename_label` to warn when an unrecognized macro still
+    /// references the old label.
+    pub fn remaining_label_argument_occurrences(source: &str, key: &str) -> usize {
+        if key.is_empty() {
+            return 0;
+        }
+        let code = blank_inert(source);
+        let bytes = code.as_bytes();
+        let is_boundary = |b: u8| matches!(b, b'{' | b'}' | b'[' | b']' | b',' | b'=' | b' ' | b'\t' | b'\n' | b'\r');
+        let mut count = 0;
+        let mut from = 0;
+        while let Some(rel) = code[from..].find(key) {
+            let start = from + rel;
+            let end = start + key.len();
+            let left_ok = start > 0 && is_boundary(bytes[start - 1]);
+            let right_ok = end < bytes.len() && is_boundary(bytes[end]);
+            let arg_delim = (start > 0 && matches!(bytes[start - 1], b'{' | b'[' | b',' | b'='))
+                || (end < bytes.len() && matches!(bytes[end], b'}' | b']' | b','));
+            if left_ok && right_ok && arg_delim {
+                count += 1;
+            }
+            from = end;
+        }
+        count
     }
 
     /// The first record of `kind` named `key`, by source ID then offset.
