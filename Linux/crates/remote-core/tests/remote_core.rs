@@ -5,11 +5,11 @@
 
 use remote_core::remote_scripts;
 use remote_core::{
-    RemoteDirectoryListing, RemoteFileState, RemoteMirror, RemoteProject, RemoteSyncRules,
-    SshClient, SshConfigParser, SshConnection, SshHostEntry, SyncPlanner,
+    RemoteDirectoryListing, RemoteFileState, RemoteMirror, RemoteProject, RemoteSync,
+    RemoteSyncRules, SshClient, SshConfigParser, SshConnection, SshHostEntry, SyncPlanner,
 };
 #[cfg(unix)]
-use remote_core::{MirrorWriteGate, RemoteBuildExecutor, RemoteSync};
+use remote_core::{MirrorWriteGate, RemoteBuildExecutor};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
