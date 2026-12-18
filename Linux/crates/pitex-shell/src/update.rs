@@ -940,6 +940,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn terminal_install_holds_the_claim_until_its_command_exits() {
+        let _serial = test_serial();
         // Tools/Native check-updates builds this file with a compat stub that
         // never opens a terminal; the pitex-shell suite runs the real one.
         if env!("CARGO_PKG_NAME") != "pitex-shell" {
@@ -1068,10 +1069,16 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// LW-27: a second install in the same process is refused while one
     /// runs, before it downloads anything.
     #[test]
     fn concurrent_install_is_refused() {
+        let _serial = test_serial();
         let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let info = UpdateInfo { tag: "v9.0.0".into(), asset_name: "x.deb".into(), asset_url: "file:///nonexistent".into() };
         assert!(download_and_install(&info).unwrap_err().contains("already"));
@@ -1085,6 +1092,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn only_one_window_claims_an_install() {
+        let _serial = test_serial();
         let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = scratch("claim");
         std::fs::create_dir_all(&root).unwrap();
@@ -1107,6 +1115,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn armed_helper_runs_only_when_the_exit_is_final() {
+        let _serial = test_serial();
         let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = scratch("armed");
         let touch = |marker: &Path| {
@@ -1179,6 +1188,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn cancel_armed_update_disarms_removes_request_and_releases_claim() {
+        let _serial = test_serial();
         let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = scratch("cancel-armed");
         let request = root.join("req");
@@ -1201,6 +1211,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn failed_helper_spawn_returns_error_cleans_up_and_releases_claim() {
+        let _serial = test_serial();
         let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = scratch("spawn-fail");
         let request = root.join("req");
@@ -1229,6 +1240,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn closing_first_window_keeps_terminal_install_claim() {
+        let _serial = test_serial();
         if env!("CARGO_PKG_NAME") != "pitex-shell" {
             return;
         }

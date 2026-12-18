@@ -298,7 +298,7 @@ impl FoldEngine {
     /// Unfolds any folded region whose hidden lines now hold the caret (e.g.
     /// after Backspace at the start of the line below a folded block).
     fn unfold_at_caret_if_hidden(&self) {
-        if !self.enabled.get() {
+        if !self.enabled.get() || self.hidden_lines.borrow().is_empty() {
             return;
         }
         let caret_line = self
