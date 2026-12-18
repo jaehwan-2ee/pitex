@@ -588,23 +588,39 @@ struct PendingIssue {
 
 pub struct BuildLogParser {
     project_root: PathBuf,
+    base_directory: PathBuf,
     buffers: HashMap<BuildLogChannel, Vec<u8>>,
     file_stack: Vec<String>,
     parenthesis_stack: Vec<bool>,
     pending_classic_error: Option<PendingIssue>,
+    pending_wrap: Option<String>,
     next_sequence: u64,
 }
 
 impl BuildLogParser {
     pub fn new(project_root: &Path) -> Self {
+        Self::with_base_directory(project_root, project_root)
+    }
+
+    pub fn with_base_directory(project_root: &Path, base_directory: &Path) -> Self {
         Self {
             project_root: standardized_path(project_root),
+            base_directory: standardized_path(base_directory),
             buffers: HashMap::new(),
             file_stack: Vec::new(),
             parenthesis_stack: Vec::new(),
             pending_classic_error: None,
+            pending_wrap: None,
             next_sequence: 0,
         }
+    }
+
+    pub fn set_base_directory(&mut self, base_directory: &Path) {
+        self.base_directory = standardized_path(base_directory);
+    }
+
+    pub fn base_directory(&self) -> &Path {
+        &self.base_directory
     }
 
     pub fn consume_bytes(
@@ -661,6 +677,7 @@ impl BuildLogParser {
         self.update_file_stack(&line);
 
         if let Some(pending) = self.pending_classic_error.clone() {
+            self.pending_wrap = None;
             if let Some(source_line) = classic_line_number(&line) {
                 self.pending_classic_error = None;
                 return vec![self.make_record(PendingIssue {
@@ -679,7 +696,27 @@ impl BuildLogParser {
             }
             return vec![];
         }
-        self.parse_fresh_line(&line, location_file)
+        // TeX wraps log output at 79 columns, which can split a long
+        // `file:line: message` diagnostic across two or more lines.
+        if let Some(prefix) = self.pending_wrap.take() {
+            let joined = format!("{prefix}{}", line.trim_end());
+            if let Some(parsed) = self.parse_file_line_diagnostic(joined.trim()) {
+                return vec![self.make_record(parsed)];
+            }
+            if raw_line.len() == 79 && joined.len() < 79 * 4 && !line.trim_start().starts_with('!') {
+                self.pending_wrap = Some(joined);
+                return vec![];
+            }
+        }
+        let records = self.parse_fresh_line(&line, location_file);
+        if records.is_empty()
+            && self.pending_classic_error.is_none()
+            && raw_line.len() == 79
+            && !line.trim_start().starts_with('!')
+        {
+            self.pending_wrap = Some(line);
+        }
+        records
     }
 
     fn parse_fresh_line(
@@ -800,7 +837,8 @@ impl BuildLogParser {
         };
 
         let box_line = first_positive_integer("at lines ", &lower)
-            .or_else(|| first_positive_integer("at line ", &lower));
+            .or_else(|| first_positive_integer("at line ", &lower))
+            .or_else(|| first_positive_integer("on input line ", &lower));
         Some(PendingIssue {
             severity,
             message: line.to_string(),
@@ -874,25 +912,37 @@ impl BuildLogParser {
         if path.is_empty() {
             return None;
         }
-        let candidate = if path.starts_with('/') {
-            standardized_path(Path::new(path))
+        let raw_path = Path::new(path);
+        let candidate = if raw_path.is_absolute() {
+            standardized_path(raw_path)
         } else {
-            standardized_path(&self.project_root.join(path))
+            let from_base = standardized_path(&self.base_directory.join(raw_path));
+            if self.base_directory != self.project_root && !from_base.exists() {
+                let from_root = standardized_path(&self.project_root.join(raw_path));
+                if from_root.exists() {
+                    from_root
+                } else {
+                    from_base
+                }
+            } else {
+                from_base
+            }
         };
-        let root_string = self.project_root.to_string_lossy();
-        let root_path = if root_string == "/" {
-            "/".to_string()
-        } else {
-            format!("{root_string}/")
-        };
-        let candidate_string = candidate.to_string_lossy();
-        if candidate_string != root_string && !candidate_string.starts_with(&root_path) {
-            return Some(path.to_string());
-        }
-        if candidate_string == root_string {
+        if candidate == self.project_root {
             return Some(".".to_string());
         }
-        Some(candidate_string[root_path.len()..].to_string())
+        let Ok(relative) = candidate.strip_prefix(&self.project_root) else {
+            return Some(path.to_string());
+        };
+        let parts: Vec<String> = relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if parts.is_empty() {
+            Some(".".to_string())
+        } else {
+            Some(parts.join("/"))
+        }
     }
 }
 
@@ -1351,7 +1401,9 @@ fn resolve_working_directory(
 fn resolved_environment(policy: &EnvironmentPolicy) -> HashMap<String, String> {
     match policy {
         EnvironmentPolicy::Inherit { overrides } => {
-            let mut env: HashMap<String, String> = std::env::vars().collect();
+            let mut env: HashMap<String, String> = std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect();
             for (key, value) in overrides {
                 #[cfg(windows)]
                 env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
@@ -1961,7 +2013,9 @@ impl TeXMagicComments {
     /// Magic comments in the first 20 lines, where the editor looks for
     /// `% !TEX spellcheck` on every highlight pass without reading a whole book.
     pub fn parse_header(text: &str) -> Self {
-        let end = text.match_indices('\n').nth(19).map_or(text.len(), |(i, _)| i);
+        let end = tex_domain::line_end::lines_with_breaks(text)
+            .nth(19)
+            .map_or(text.len(), |(_, _, line_end)| line_end);
         Self::parse(&text[..end])
     }
 
@@ -1969,7 +2023,8 @@ impl TeXMagicComments {
     pub fn parse(text: &str) -> Self {
         let mut result = Self::default();
         let mut seen = HashSet::new();
-        for line in text.lines() {
+        for (start, content_end, _) in tex_domain::line_end::lines_with_breaks(text) {
+            let line = &text[start..content_end];
             let Some(rest) = line.trim_start_matches([' ', '\t']).strip_prefix('%') else { continue };
             let Some(rest) = rest.trim_start_matches([' ', '\t']).strip_prefix('!') else { continue };
             let Some((key, value)) = rest.split_once('=') else { continue };
@@ -2172,13 +2227,7 @@ impl BuildTarget {
         Self::validate_relative(relative_path)?;
         let candidate =
             resolving_symlinks_in_path(&standardized_path(&self.project_root.join(relative_path)));
-        let root_string = self.project_root.to_string_lossy();
-        let prefix = if root_string == "/" {
-            "/".to_string()
-        } else {
-            format!("{root_string}/")
-        };
-        if !candidate.to_string_lossy().starts_with(&prefix) {
+        if candidate == self.project_root || candidate.strip_prefix(&self.project_root).is_err() {
             return Err(BuildOrchestratorError::PathTraversal(
                 relative_path.to_string(),
             ));
@@ -2293,11 +2342,17 @@ struct ActiveBuild {
     log_carry: HashMap<BuildLogChannel, Vec<u8>>,
     /// TeX said it wrote no pages: an unchanged PDF is then the old paper.
     no_pages: bool,
-    /// The end of the log so far, so `NO_PAGES` split across chunks is found.
+    /// Lowercased end of the log so far, so `NO_PAGES` split across chunks is found.
     log_tail: String,
+    /// Line buffer for detecting `Output written on <path>` and latexmk aux moves.
+    output_scan_line: String,
+    /// Last PDF path explicitly named by TeX (`Output written on ...`) or latexmk.
+    reported_output_pdf: Option<PathBuf>,
+    /// True when latexmk logged moving/copying a PDF from an aux directory.
+    moved_output_pdf: bool,
 }
 
-const NO_PAGES: &str = "No pages of output.";
+const NO_PAGES: &str = "no pages of output.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct IssueKey {
@@ -2455,6 +2510,9 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 log_carry: HashMap::new(),
                 no_pages: false,
                 log_tail: String::new(),
+                output_scan_line: String::new(),
+                reported_output_pdf: None,
+                moved_output_pdf: false,
             });
             state.log_sequence = 0;
             (target, pipeline)
@@ -2524,11 +2582,10 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             ));
         }
 
-        // A configured command may install its PDF by rename (MAC-04).
-        let mut ownership = match &pipeline {
-            BuildPipeline::Custom(_) => OutputOwnership::AnyFile,
-            BuildPipeline::Stages(_) => OutputOwnership::FoundFile,
-        };
+        // Ownership starts as None: until a stage process actually runs, the
+        // build could not have created, modified, or replaced any file on disk.
+        let mut ownership = OutputOwnership::None;
+        let source_directory = source_directory_for(&target).ok();
         let run_result = (|| -> Result<(), BuildOrchestratorError> {
             prepare_build_directory(&target)?;
             match &pipeline {
@@ -2541,16 +2598,50 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                         });
                         // The callback itself may cancel; never launch after it.
                         self.ensure_not_cancelled(&id)?;
+                        let stage_source_dir = source_directory_for(&target)?;
+                        // latexmk passes -cd, so TeX runs in the source directory;
+                        // direct engines run in project_root.
+                        let parser_base = match stage.tool {
+                            BuildToolStage::Latexmk
+                            | BuildToolStage::LatexmkXeLaTeX
+                            | BuildToolStage::LatexmkLuaLaTeX => stage_source_dir.as_path(),
+                            _ => target.project_root.as_path(),
+                        };
+                        if let Some(active) = self.state.lock().unwrap().active.as_mut() {
+                            if active.id == id {
+                                active.parser.set_base_directory(parser_base);
+                            }
+                        }
                         let plan = command_plan_for(stage.tool, &stage.options, &target)?;
                         let request = BuildProcessRequest {
                             build_id: id.clone(),
                             stage_index: index,
                             command: BuildProcessCommand::Direct(plan),
                             project_root: target.project_root.clone(),
-                            source_directory: source_directory_for(&target)?,
+                            source_directory: stage_source_dir.clone(),
                         };
                         let result = self.execute_with_receive(&request, &id)?;
-                        ownership.add(result.placed_outputs);
+                        let latexmk_aux = matches!(
+                            stage.tool,
+                            BuildToolStage::Latexmk
+                                | BuildToolStage::LatexmkXeLaTeX
+                                | BuildToolStage::LatexmkLuaLaTeX
+                        ) && (latexmkrc_uses_aux_dir(&target.project_root, &stage_source_dir)
+                            || self
+                                .state
+                                .lock()
+                                .unwrap()
+                                .active
+                                .as_ref()
+                                .is_some_and(|a| a.id == id && a.moved_output_pdf));
+                        ownership.record_stage_run(
+                            result.placed_outputs,
+                            if latexmk_aux {
+                                OutputOwnership::AnyFile
+                            } else {
+                                OutputOwnership::FoundFile
+                            },
+                        );
                         self.ensure_not_cancelled(&id)?;
                         if result.exit_code != 0 {
                             return Err(BuildOrchestratorError::ProcessFailed {
@@ -2576,7 +2667,8 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                         source_directory: source_directory_for(&target)?,
                     };
                     let result = self.execute_with_receive(&request, &id)?;
-                    ownership.add(result.placed_outputs);
+                    // A configured command may install its PDF by rename (MAC-04).
+                    ownership.record_stage_run(result.placed_outputs, OutputOwnership::AnyFile);
                     self.ensure_not_cancelled(&id)?;
                     if result.exit_code != 0 {
                         return Err(BuildOrchestratorError::ProcessFailed {
@@ -2588,6 +2680,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             }
             Ok(())
         })();
+        let _ = source_directory;
 
         let mut stage_failure = run_result.err();
 
@@ -2634,8 +2727,47 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         };
         // TeX's "no pages" with the old file still in place is the old
         // paper, not this run's; a no-op rerun (no TeX pass) keeps its PDF.
-        let no_pages = self.state.lock().unwrap().active.as_ref().is_some_and(|a| a.no_pages);
-        let stale = no_pages && unchanged(&preexisting, &output_url);
+        let (no_pages, reported_output_pdf) = {
+            let state = self.state.lock().unwrap();
+            let active = state.active.as_ref();
+            (
+                active.is_some_and(|a| a.no_pages),
+                active.and_then(|a| a.reported_output_pdf.clone()),
+            )
+        };
+        let is_unchanged = unchanged(&preexisting, &output_url);
+        // R6-12: if the compiler wrote its PDF elsewhere (e.g. `.latexmkrc`
+        // `$out_dir = "build"`) and `output_url` was not updated, fail clearly
+        // instead of publishing an older PDF or reporting a cryptic MissingPDF.
+        if let Some(reported) = reported_output_pdf {
+            let resolved_reported = resolving_symlinks_in_path(&standardized_path(&reported));
+            if resolved_reported != output_url
+                && resolved_reported.is_file()
+                && (!output_url.exists() || is_unchanged)
+            {
+                let disposition =
+                    self.restore_for_build(&id, &mut preexisting, &output_url, &ownership)?;
+                let lifecycle = BuildLifecycle::Failed {
+                    exit_code: None,
+                    finished_at_milliseconds: now_milliseconds(),
+                };
+                let _ = self.finish(&id, lifecycle, disposition);
+                let display_reported = resolved_reported
+                    .strip_prefix(&target.project_root)
+                    .map(|rel| {
+                        rel.components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                    .unwrap_or_else(|_| resolved_reported.display().to_string());
+                return Err(BuildOrchestratorError::ProcessError(format!(
+                    "Build succeeded, but output was written to {display_reported} instead of {}.",
+                    target.output_pdf_path
+                )));
+            }
+        }
+        let stale = no_pages && is_unchanged;
         let successful = match read {
             Ok(Some(data)) if !data.is_empty() && !stale => Some(data),
             Ok(None) if output_url.exists() && !stale => None,
@@ -2762,11 +2894,17 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             carry.drain(..complete);
             let parsed = active.parser.consume_bytes(&output.bytes, output.channel);
             if !active.no_pages {
-                active.log_tail.push_str(&text);
+                active.log_tail.push_str(&text.to_ascii_lowercase());
                 active.no_pages = active.log_tail.contains(NO_PAGES);
                 let keep = active.log_tail.len().saturating_sub(NO_PAGES.len());
                 let keep = (keep..=active.log_tail.len()).find(|&i| active.log_tail.is_char_boundary(i)).unwrap_or(0);
                 active.log_tail.drain(..keep);
+            }
+            active.output_scan_line.push_str(&text);
+            while let Some(nl) = active.output_scan_line.find('\n') {
+                let line = active.output_scan_line[..nl].trim_end_matches('\r').to_string();
+                active.output_scan_line.drain(..=nl);
+                scan_build_output_line(active, &line);
             }
             let log = (!text.is_empty()).then(|| {
                 let log = BuildLogEntry {
@@ -2793,6 +2931,10 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 _ => return,
             };
             let parsed = active.parser.finish();
+            if !active.output_scan_line.is_empty() {
+                let line = std::mem::take(&mut active.output_scan_line);
+                scan_build_output_line(active, line.trim_end_matches('\r'));
+            }
             // A sequence still incomplete when the process ended is kept in
             // the log as-is (lossily), exactly as before.
             let mut tails: Vec<(BuildLogChannel, String)> = active
@@ -2944,13 +3086,25 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         let Some((identity, regular)) = current else {
             if previous.exists() {
                 put_back(previous, output_url)?;
+            } else if !matches!(ownership, OutputOwnership::None) {
+                restore_synctex_companions(previous, output_url)?;
             }
             return Ok(disposition(previous.exists(), previous.exists()));
         };
-        if !regular || !ownership.owns(identity, previous.identity) {
+        if !regular {
+            return Err(keep_beside(previous, output_url));
+        }
+        if unchanged(previous, output_url) && Some(identity) == previous.identity {
+            if !matches!(ownership, OutputOwnership::None) {
+                restore_synctex_companions(previous, output_url)?;
+            }
+            return Ok(disposition(previous.exists(), false));
+        }
+        if !ownership.owns(identity, previous.identity) {
             return Err(keep_beside(previous, output_url));
         }
         if unchanged(previous, output_url) {
+            restore_synctex_companions(previous, output_url)?;
             return Ok(disposition(previous.exists(), false));
         }
         put_back(previous, output_url)?;
@@ -3011,7 +3165,11 @@ fn command_plan_for(
     options: &EngineOptions,
     target: &BuildTarget,
 ) -> Result<DirectCommandPlan, BuildOrchestratorError> {
-    let source = target.source_path.clone();
+    let source = if target.source_path.starts_with('-') {
+        format!("./{}", target.source_path)
+    } else {
+        target.source_path.clone()
+    };
     let mut engine_flags: Vec<String> = Vec::new();
     if options.halt_on_error {
         engine_flags.push("-halt-on-error".into());
@@ -3019,6 +3177,12 @@ fn command_plan_for(
     if options.shell_escape {
         engine_flags.push("-shell-escape".into());
     }
+    // Prevent TeX from wrapping long `file:line:` diagnostics at column 79 (R6-60).
+    let tex_env = || {
+        let mut overrides = HashMap::new();
+        overrides.insert("max_print_line".into(), "10000".into());
+        EnvironmentPolicy::Inherit { overrides }
+    };
     let plan = match tool {
         BuildToolStage::Xelatex => DirectCommandPlan::new(
             "xelatex",
@@ -3034,9 +3198,7 @@ fn command_plan_for(
             ]
             .concat(),
             WorkingDirectoryPolicy::ProjectRoot,
-            EnvironmentPolicy::Inherit {
-                overrides: HashMap::new(),
-            },
+            tex_env(),
         ),
         BuildToolStage::Pdflatex => DirectCommandPlan::new(
             "pdflatex",
@@ -3052,9 +3214,7 @@ fn command_plan_for(
             ]
             .concat(),
             WorkingDirectoryPolicy::ProjectRoot,
-            EnvironmentPolicy::Inherit {
-                overrides: HashMap::new(),
-            },
+            tex_env(),
         ),
         BuildToolStage::Lualatex => DirectCommandPlan::new(
             "lualatex",
@@ -3070,9 +3230,7 @@ fn command_plan_for(
             ]
             .concat(),
             WorkingDirectoryPolicy::ProjectRoot,
-            EnvironmentPolicy::Inherit {
-                overrides: HashMap::new(),
-            },
+            tex_env(),
         ),
         BuildToolStage::Latexmk
         | BuildToolStage::LatexmkXeLaTeX
@@ -3112,14 +3270,12 @@ fn command_plan_for(
                 ]
                 .concat(),
                 WorkingDirectoryPolicy::ProjectRoot,
-                EnvironmentPolicy::Inherit {
-                    overrides: HashMap::new(),
-                },
+                tex_env(),
             )
         }
         BuildToolStage::Bibtex => DirectCommandPlan::new(
             "bibtex",
-            vec![job_name_for(target)],
+            vec![leading_hyphen_safe(job_name_for(target))],
             WorkingDirectoryPolicy::ProjectRoot,
             EnvironmentPolicy::Inherit {
                 overrides: HashMap::new(),
@@ -3127,7 +3283,7 @@ fn command_plan_for(
         ),
         BuildToolStage::Makeindex => DirectCommandPlan::new(
             "makeindex",
-            vec![job_name_for(target)],
+            vec![leading_hyphen_safe(job_name_for(target))],
             WorkingDirectoryPolicy::ProjectRoot,
             EnvironmentPolicy::Inherit {
                 overrides: HashMap::new(),
@@ -3135,6 +3291,14 @@ fn command_plan_for(
         ),
     };
     plan.map_err(|e| BuildOrchestratorError::ProcessError(format!("{e:?}")))
+}
+
+fn leading_hyphen_safe(path: String) -> String {
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path
+    }
 }
 
 /// Engines run from the project root, where the build directory is already
@@ -3246,33 +3410,33 @@ fn require_unredirected(candidate: &Path, relative_path: &str) -> Result<(), Bui
 const PRUNED_SUBDIRECTORY_NAMES: &[&str] = &["node_modules", "__pycache__", "venv"];
 
 /// Mirrors each directory that directly contains .tex files (with its
-/// ancestors) so chapter aux paths under the output directory exist.
-/// Hidden directories, directory symlinks, pruned dependency trees, and
-/// the output subtree itself are never entered.
+/// ancestors) and linked folder names so chapter aux paths under the output
+/// directory exist. Hidden directories, unreadable child folders, pruned
+/// dependency trees, and the output subtree itself are skipped; directory
+/// symlinks are never descended into.
 fn mirror_tex_subdirectories(root: &Path, output_url: &Path) -> Result<(), BuildOrchestratorError> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir).map_err(|error| {
-            BuildOrchestratorError::ProcessError(format!(
-                "unable to scan {}: {error}",
-                dir.display()
-            ))
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                BuildOrchestratorError::ProcessError(format!(
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) if dir != root => continue,
+            Err(error) => {
+                return Err(BuildOrchestratorError::ProcessError(format!(
                     "unable to scan {}: {error}",
                     dir.display()
-                ))
-            })?;
+                )));
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
             // DirEntry::file_type does not follow symlinks — a linked
-            // directory is never entered.
-            let file_type = entry.file_type().map_err(|error| {
-                BuildOrchestratorError::ProcessError(format!(
-                    "unable to stat {}: {error}",
-                    entry.path().display()
-                ))
-            })?;
+            // directory is never descended into, though its own folder name is
+            // mirrored so `\include{linked/chapter}` can write its `.aux`.
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
             if file_type.is_dir() {
                 let name = entry.file_name();
@@ -3282,6 +3446,28 @@ fn mirror_tex_subdirectories(root: &Path, output_url: &Path) -> Result<(), Build
                     && !PRUNED_SUBDIRECTORY_NAMES.contains(&name.as_ref())
                 {
                     stack.push(path);
+                }
+                continue;
+            }
+            if file_type.is_symlink() && std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !name.starts_with('.')
+                    && !path.starts_with(output_url)
+                    && !PRUNED_SUBDIRECTORY_NAMES.contains(&name.as_ref())
+                {
+                    if let Ok(relative) = path.strip_prefix(root) {
+                        if !relative.as_os_str().is_empty() {
+                            let destination = output_url.join(relative);
+                            require_unredirected(&destination, &relative.to_string_lossy())?;
+                            std::fs::create_dir_all(&destination).map_err(|error| {
+                                BuildOrchestratorError::ProcessError(format!(
+                                    "unable to mirror {}: {error}",
+                                    relative.display()
+                                ))
+                            })?;
+                        }
+                    }
                 }
                 continue;
             }
@@ -3316,6 +3502,10 @@ struct PdfSnapshot {
     backup: Option<PathBuf>,
     /// The file the build found, which is the one it may write in place.
     identity: Option<FileIdentity>,
+    /// Pre-build snapshots of `.synctex.gz` and `.synctex` beside the PDF
+    /// so a failed build never leaves its own SyncTeX next to the restored PDF (R6-13).
+    synctex_gz: Option<Vec<u8>>,
+    synctex_plain: Option<Vec<u8>>,
 }
 
 impl PdfSnapshot {
@@ -3332,23 +3522,61 @@ impl Drop for PdfSnapshot {
     }
 }
 
+fn read_companion_snapshot(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BUILD_PDF_BYTES {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 fn read_build_pdf(path: &Path) -> std::io::Result<PdfSnapshot> {
     let identity = file_identity(path)?.map(|(identity, _)| identity);
+    let synctex_gz = read_companion_snapshot(&path.with_extension("synctex.gz"));
+    let synctex_plain = read_companion_snapshot(&path.with_extension("synctex"));
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PdfSnapshot { bytes: None, kept_on_disk: false, backup: None, identity });
+            return Ok(PdfSnapshot {
+                bytes: None,
+                kept_on_disk: false,
+                backup: None,
+                identity,
+                synctex_gz,
+                synctex_plain,
+            });
         }
         Err(error) => return Err(error),
     };
     if meta.len() > MAX_BUILD_PDF_BYTES {
-        return Ok(PdfSnapshot { bytes: None, kept_on_disk: true, backup: None, identity });
+        return Ok(PdfSnapshot {
+            bytes: None,
+            kept_on_disk: true,
+            backup: None,
+            identity,
+            synctex_gz,
+            synctex_plain,
+        });
     }
     let data = std::fs::read(path)?;
     if data.len() as u64 > MAX_BUILD_PDF_BYTES {
-        return Ok(PdfSnapshot { bytes: None, kept_on_disk: true, backup: None, identity });
+        return Ok(PdfSnapshot {
+            bytes: None,
+            kept_on_disk: true,
+            backup: None,
+            identity,
+            synctex_gz,
+            synctex_plain,
+        });
     }
-    Ok(PdfSnapshot { bytes: Some(data), kept_on_disk: false, backup: None, identity })
+    Ok(PdfSnapshot {
+        bytes: Some(data),
+        kept_on_disk: false,
+        backup: None,
+        identity,
+        synctex_gz,
+        synctex_plain,
+    })
 }
 
 /// A build that died with its process left its backup behind: remove the ones
@@ -3469,38 +3697,125 @@ fn copy_to_new_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Which file at the output after a failed build is the build's own,
 /// besides the one it found.
 enum OutputOwnership {
+    /// No stage process ran (e.g. launch failure / ToolNotFound); this build
+    /// could not have created, modified, or replaced any file.
+    None,
     /// TeX engines and latexmk rewrite the file they found in place, so
-    /// only a file where there was none is new and theirs.
+    /// only the found file (or a new file where there was none) is theirs.
     FoundFile,
-    /// A configured command may install its output by rename: any file.
+    /// A configured command (or latexmk with `$aux_dir`) may install its
+    /// output by rename: any file written while the stage ran.
     AnyFile,
     /// What the executor renamed into place, and nothing else.
     Placed(BTreeSet<FileIdentity>),
 }
 
 impl OutputOwnership {
-    fn add(&mut self, placed: Option<BTreeSet<FileIdentity>>) {
-        let Some(placed) = placed else { return };
-        match self {
-            Self::Placed(earlier) => earlier.extend(placed),
-            _ => *self = Self::Placed(placed),
+    fn record_stage_run(
+        &mut self,
+        placed: Option<BTreeSet<FileIdentity>>,
+        local_policy: OutputOwnership,
+    ) {
+        if let Some(placed) = placed {
+            match self {
+                Self::Placed(earlier) => earlier.extend(placed),
+                _ => *self = Self::Placed(placed),
+            }
+            return;
+        }
+        match (&self, local_policy) {
+            (Self::Placed(_), _) | (Self::AnyFile, _) => {}
+            (_, policy) => *self = policy,
         }
     }
 
     fn owns(&self, current: FileIdentity, found: Option<FileIdentity>) -> bool {
-        if Some(current) == found {
-            return true;
-        }
         match self {
-            Self::FoundFile => found.is_none(),
+            Self::None => false,
+            Self::FoundFile => Some(current) == found || found.is_none(),
             Self::AnyFile => true,
-            Self::Placed(placed) => placed.contains(&current),
+            Self::Placed(placed) => Some(current) == found || placed.contains(&current),
         }
     }
 }
 
+fn scan_build_output_line(active: &mut ActiveBuild, line: &str) {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("Output written on ") {
+        if let Some(end) = rest.rfind(" (") {
+            let raw = rest[..end].trim().trim_matches('"');
+            if !raw.is_empty() {
+                let path = Path::new(raw);
+                let resolved = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    active.parser.base_directory().join(path)
+                };
+                active.reported_output_pdf = Some(resolved);
+            }
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("Latexmk: All targets (") {
+        if let Some(end) = rest.find(") are up-to-date") {
+            let raw = rest[..end].trim().trim_matches('"');
+            if !raw.is_empty() && !raw.contains(' ') {
+                let path = Path::new(raw);
+                let resolved = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    active.parser.base_directory().join(path)
+                };
+                active.reported_output_pdf = Some(resolved);
+            }
+        }
+    }
+    if trimmed.contains("Moving '") || trimmed.contains("Copying '") {
+        active.moved_output_pdf = true;
+    }
+}
+
+fn latexmkrc_uses_aux_dir(project_root: &Path, source_dir: &Path) -> bool {
+    for dir in [project_root, source_dir] {
+        for name in [".latexmkrc", "latexmkrc"] {
+            let Ok(content) = std::fs::read_to_string(dir.join(name)) else {
+                continue;
+            };
+            for line in content.lines() {
+                let code = line.split('#').next().unwrap_or("");
+                if code.contains("$aux_dir") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn restore_synctex_companions(
+    previous: &PdfSnapshot,
+    output: &Path,
+) -> Result<(), BuildOrchestratorError> {
+    for (ext, snapshot) in [
+        ("synctex.gz", previous.synctex_gz.as_deref()),
+        ("synctex", previous.synctex_plain.as_deref()),
+    ] {
+        let companion = output.with_extension(ext);
+        match snapshot {
+            Some(bytes) => {
+                if std::fs::read(&companion).ok().as_deref() != Some(bytes) {
+                    let _ = atomic_write(&companion, bytes);
+                }
+            }
+            None => match std::fs::remove_file(&companion) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {}
+            },
+        }
+    }
+    Ok(())
+}
+
 /// Puts the PDF from before the build back over the build's own file, by
-/// rename, atomic write or unlink only.
+/// rename, atomic write or unlink only, and restores its SyncTeX companions.
 /// shortcut: the identity check just before is not atomic with the rename;
 /// a save that lands in between is replaced. Use renameat2(RENAME_EXCHANGE)
 /// and check what was swapped out if that ever matters.
@@ -3519,7 +3834,8 @@ fn put_back(previous: &mut PdfSnapshot, output: &Path) -> Result<(), BuildOrches
             other => other,
         }
     };
-    restored.map_err(|_| BuildOrchestratorError::ArtifactRestorationFailed)
+    restored.map_err(|_| BuildOrchestratorError::ArtifactRestorationFailed)?;
+    restore_synctex_companions(previous, output)
 }
 
 /// The conflict: the output now holds something this build did not write.

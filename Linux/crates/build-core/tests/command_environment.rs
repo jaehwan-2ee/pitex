@@ -25,3 +25,35 @@ fn windows_batch_preserves_paths_arguments_and_drive_environment() {
     assert_eq!(result.termination, ProcessTermination::Exited { code: 0 }, "{}", String::from_utf8_lossy(&result.standard_error));
     assert_eq!(String::from_utf8_lossy(&result.standard_output).trim(), "ok");
 }
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_environment_variable_does_not_panic_process_runner() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let key = "PITEX_R6_51_NON_UTF8";
+    let bad = OsString::from_vec(b"/tmp/caf\xe9".to_vec());
+    std::env::set_var(key, &bad);
+    let plan = DirectCommandPlan::new(
+        "/bin/echo",
+        vec!["ok".into()],
+        WorkingDirectoryPolicy::ProjectRoot,
+        EnvironmentPolicy::Inherit {
+            overrides: Default::default(),
+        },
+    )
+    .unwrap();
+    let result = ProcessRunner::default().run(
+        &plan,
+        &std::env::temp_dir(),
+        None,
+        Some(std::time::Duration::from_secs(5)),
+        None,
+        None,
+    );
+    std::env::remove_var(key);
+    let result = result.expect("ProcessRunner must not panic on non-UTF-8 env vars");
+    assert_eq!(result.termination, ProcessTermination::Exited { code: 0 });
+    assert_eq!(String::from_utf8_lossy(&result.standard_output).trim(), "ok");
+}

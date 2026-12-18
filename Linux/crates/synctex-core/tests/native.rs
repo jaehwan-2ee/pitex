@@ -118,3 +118,37 @@ fn corrupt_metadata_is_answered_without_crashing() {
         }
     }
 }
+
+#[test]
+fn empty_plain_synctex_does_not_mask_valid_compressed_companion() {
+    let source_doc = std::fs::read_dir(corpus())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("main.synctex.gz").is_file())
+        .expect("corpus document with main.synctex.gz");
+    let temp = std::env::temp_dir().join(format!(
+        "pitex-synctex-r6b24-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let pdf = temp.join("main.pdf");
+    let gz = temp.join("main.synctex.gz");
+    let empty_plain = temp.join("main.synctex");
+    std::fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+    std::fs::copy(source_doc.join("main.synctex.gz"), &gz).unwrap();
+    std::fs::write(&empty_plain, b"").unwrap();
+
+    assert_eq!(synctex_core::cli_workspace::metadata_path(&pdf), gz);
+    assert_eq!(
+        synctex_core::cli_workspace::usable_companion_path(&pdf),
+        Some(gz.clone())
+    );
+    let decompressed = synctex_core::cli_workspace::read_metadata(&pdf).unwrap();
+    assert!(!decompressed.is_empty());
+    let index = SyncTeXIndex::open(&pdf).expect("valid .synctex.gz must open despite empty .synctex");
+    let inputs = String::from_utf8(index.input_lines().expect("input lines")).unwrap();
+    assert!(inputs.lines().any(|line| line.starts_with("Input:")));
+
+    let _ = std::fs::remove_dir_all(&temp);
+}

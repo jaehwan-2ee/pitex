@@ -266,7 +266,7 @@ fn interrupted_write_removes_only_its_temporary_file() {
     let root = temp_root();
     let file = root.join("main.tex");
     let unrelated = root.join("keep.tmp");
-    std::fs::write(&file, [0xFF]).unwrap();
+    std::fs::create_dir(&file).unwrap();
     std::fs::write(&unrelated, "unrelated").unwrap();
 
     let outcome = AtomicDocumentStore::new().save(
@@ -279,7 +279,7 @@ fn interrupted_write_removes_only_its_temporary_file() {
         "expected interrupted write, got {outcome:?}"
     );
 
-    assert_eq!(std::fs::read(&file).unwrap(), vec![0xFF]);
+    assert!(file.is_dir());
     assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "unrelated");
     let names: std::collections::HashSet<String> = std::fs::read_dir(&root)
         .unwrap()
@@ -508,7 +508,7 @@ fn replace_bytes_replaces_a_longer_file_and_leaves_its_neighbor() {
 
 #[cfg(unix)]
 #[test]
-fn replace_bytes_renames_over_the_destination_and_leaves_a_symlink_target() {
+fn replace_bytes_resolves_a_final_symlink_and_keeps_the_link() {
     let root = temp_root();
     let target = root.join("target.txt");
     let link = root.join("link.txt");
@@ -517,8 +517,9 @@ fn replace_bytes_renames_over_the_destination_and_leaves_a_symlink_target() {
 
     AtomicDocumentStore::replace_bytes(b"new", &link).unwrap();
 
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     assert_eq!(std::fs::read(&link).unwrap(), b"new");
-    assert_eq!(std::fs::read(&target).unwrap(), b"original-and-longer");
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
     assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
         !entry.unwrap().file_name().to_string_lossy().contains(".tmp")
     }));
@@ -962,4 +963,120 @@ fn the_store_writes_only_what_it_can_read_back() {
     assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
     assert!(matches!(store.load(&url, None), DocumentLoadOutcome::Loaded(disk) if disk.text.len() == limit));
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// R6-18: a file rewritten on disk in another encoding (e.g. Latin-1) reports
+/// a stale baseline with the raw-byte hash so Keep Mine can replace it.
+#[test]
+fn non_utf8_disk_rewrite_reports_stale_baseline_and_keep_mine_saves() {
+    let root = temp_root();
+    let url = root.join("main.tex");
+    std::fs::write(&url, "café\n").unwrap();
+    let baseline = DiskContentHash::hashing("café\n");
+    let store = AtomicDocumentStore::new();
+
+    // External tool rewrites the file as Latin-1.
+    let latin1 = b"caf\xe9\n";
+    std::fs::write(&url, latin1).unwrap();
+
+    let first = store.save("café and my new paragraph\n", &url, Some(baseline));
+    let observed_hash = match first {
+        DocumentSaveOutcome::StaleBaseline(conflict) => {
+            let observed = conflict
+                .observed_disk
+                .expect("non-UTF-8 rewrite must still provide an observed disk hash");
+            assert_eq!(observed.hash, DiskContentHash::hashing_bytes(latin1));
+            observed.hash
+        }
+        other => panic!("expected StaleBaseline for Latin-1 rewrite, got {other:?}"),
+    };
+
+    // Keep Mine retries against the observed raw-byte hash and succeeds.
+    let kept = store.save("café and my new paragraph\n", &url, Some(observed_hash));
+    assert!(matches!(kept, DocumentSaveOutcome::Saved(_)), "{kept:?}");
+    assert_eq!(
+        std::fs::read_to_string(&url).unwrap(),
+        "café and my new paragraph\n"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// R6-57: a writable file inside a read-only directory falls back to an
+/// in-place write instead of failing with PermissionFailure.
+#[cfg(unix)]
+#[test]
+fn writable_file_in_readonly_directory_saves_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let root = temp_root();
+    let dir = root.join("locked");
+    std::fs::create_dir(&dir).unwrap();
+    let url = dir.join("main.tex");
+    std::fs::write(&url, "before\n").unwrap();
+    let baseline = DiskContentHash::hashing("before\n");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let store = AtomicDocumentStore::new();
+    let outcome = store.save("after\n", &url, Some(baseline));
+    assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(&url).unwrap(), "after\n");
+
+    // Stale baseline check still protects against clobbering.
+    let stale = store.save("newer\n", &url, Some(baseline));
+    assert!(matches!(stale, DocumentSaveOutcome::StaleBaseline(_)), "{stale:?}");
+    assert_eq!(std::fs::read_to_string(&url).unwrap(), "after\n");
+
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// R6-58: saving a hard-linked file preserves the link so sibling names see
+/// the updated bytes.
+#[cfg(unix)]
+#[test]
+fn saving_preserves_hard_links() {
+    let root = temp_root();
+    let main = root.join("main.tex");
+    let alias = root.join("alias.tex");
+    std::fs::write(&main, "one").unwrap();
+    std::fs::hard_link(&main, &alias).unwrap();
+
+    let store = AtomicDocumentStore::new();
+    let outcome = store.save("two", &main, Some(DiskContentHash::hashing("one")));
+    assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(&main).unwrap(), "two");
+    assert_eq!(std::fs::read_to_string(&alias).unwrap(), "two");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// R6-59: crash recovery records and reloads buffers whose project root
+/// contains non-UTF-8 bytes.
+#[cfg(unix)]
+#[test]
+fn recovery_store_round_trips_non_utf8_project_root() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let base = temp_root();
+    let non_utf8_root = PathBuf::from(OsString::from_vec(b"/tmp/pitex-caf\xe9".to_vec()));
+    let session = make_session("saved\n");
+    let dirty = session
+        .apply(DocumentMutation::ReplaceText("unsaved draft\n".into()), 0)
+        .unwrap();
+    let buffer = RecoveredBuffer::of(&non_utf8_root, &dirty).expect("dirty snapshot produces copy");
+
+    let mut store = RecoveryStore::open(&base).unwrap();
+    store.record(&[buffer.clone()]).expect("non-UTF-8 root must record without error");
+    // Drop without close() to simulate a crash.
+    drop(store);
+
+    let orphans = Orphans::find(&base, None);
+    assert_eq!(orphans.buffers.len(), 1);
+    assert_eq!(orphans.buffers[0].root, non_utf8_root);
+    assert_eq!(orphans.buffers[0].path, "main.tex");
+    assert_eq!(orphans.buffers[0].text, "unsaved draft\n");
+    drop(orphans);
+    let _ = std::fs::remove_dir_all(&base);
 }

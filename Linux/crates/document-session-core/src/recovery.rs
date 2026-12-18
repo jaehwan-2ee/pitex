@@ -19,6 +19,7 @@ const PENDING_STALE: std::time::Duration = std::time::Duration::from_secs(60);
 #[serde(rename_all = "camelCase")]
 pub struct RecoveredBuffer {
     /// The project root the buffer belongs to.
+    #[serde(with = "path_serde")]
     pub root: PathBuf,
     /// Relative to `root`.
     pub path: String,
@@ -29,6 +30,75 @@ pub struct RecoveredBuffer {
     /// When the copy was written; the newest copy of a file comes first.
     #[serde(skip)]
     pub modified: Option<std::time::SystemTime>,
+}
+
+mod path_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::path::{Path, PathBuf};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum WirePath {
+        Utf8(String),
+        Bytes { bytes: Vec<u8> },
+        Wide { wide: Vec<u16> },
+    }
+
+    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(text) = path.to_str() {
+            return serializer.serialize_str(text);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            WirePath::Bytes {
+                bytes: path.as_os_str().as_bytes().to_vec(),
+            }
+            .serialize(serializer)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            WirePath::Wide {
+                wide: path.as_os_str().encode_wide().collect(),
+            }
+            .serialize(serializer)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            serializer.serialize_str(&path.to_string_lossy())
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+        match WirePath::deserialize(deserializer)? {
+            WirePath::Utf8(text) => Ok(PathBuf::from(text)),
+            WirePath::Bytes { bytes } => {
+                #[cfg(unix)]
+                {
+                    use std::ffi::OsString;
+                    use std::os::unix::ffi::OsStringExt;
+                    Ok(PathBuf::from(OsString::from_vec(bytes)))
+                }
+                #[cfg(not(unix))]
+                {
+                    Ok(PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()))
+                }
+            }
+            WirePath::Wide { wide } => {
+                #[cfg(windows)]
+                {
+                    use std::ffi::OsString;
+                    use std::os::windows::ffi::OsStringExt;
+                    Ok(PathBuf::from(OsString::from_wide(&wide)))
+                }
+                #[cfg(not(windows))]
+                {
+                    Ok(PathBuf::from(String::from_utf16_lossy(&wide)))
+                }
+            }
+        }
+    }
 }
 
 impl RecoveredBuffer {
@@ -49,8 +119,26 @@ impl RecoveredBuffer {
     }
 
     fn file_name(&self) -> String {
-        let key = format!("{}\0{}", self.root.display(), self.path);
-        format!("{:016x}.json", DiskContentHash::hashing(&key).raw_value)
+        let mut key = Vec::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            key.extend_from_slice(self.root.as_os_str().as_bytes());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            for unit in self.root.as_os_str().encode_wide() {
+                key.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            key.extend_from_slice(self.root.to_string_lossy().as_bytes());
+        }
+        key.push(0);
+        key.extend_from_slice(self.path.as_bytes());
+        format!("{:016x}.json", DiskContentHash::hashing_bytes(&key).raw_value)
     }
 
     /// Deletes this copy, after it was restored or the user discarded it.

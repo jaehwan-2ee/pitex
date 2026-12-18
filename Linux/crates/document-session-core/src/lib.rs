@@ -1019,15 +1019,25 @@ impl AtomicDocumentStore {
     /// Replaces whatever is at `url`, the name the user chose (Save As,
     /// exports). A failed write leaves the destination as it was.
     pub fn replace_bytes(bytes: &[u8], url: &Path) -> Result<(), String> {
+        let shown = url;
+        let resolved = resolve_final_symlink(url);
+        let url = resolved.as_deref().unwrap_or(url);
         match replace(bytes, url, Destination::Chosen) {
             Ok(_) => Ok(()),
             Err(StoreError::Permission) => Err(format!(
                 "The file {} could not be saved because access was denied.",
-                url.display()
+                shown.display()
             )),
-            Err(_) => Err(format!("The file {} could not be saved.", url.display())),
+            Err(_) => Err(format!("The file {} could not be saved.", shown.display())),
         }
     }
+}
+
+fn resolve_final_symlink(url: &Path) -> Option<PathBuf> {
+    std::fs::symlink_metadata(url)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+        .then(|| std::fs::canonicalize(url).ok())
+        .flatten()
 }
 
 /// What a write may replace at its destination.
@@ -1045,12 +1055,20 @@ enum Replaced {
 }
 
 /// Every store write: the bytes go to an exclusive temporary file beside
-/// `url`, take the destination's mode and reach the disk, then take the
-/// destination's name. The rename needs only the folder's write permission,
+/// `url`, take the destination's mode and group and reach the disk, then take
+/// the destination's name. The rename needs only the folder's write permission,
 /// so a file the user cannot write is refused first.
+///
+/// When `url` has additional hard links (`nlink > 1`) or sits in a folder where
+/// creating a temporary file is denied while `url` itself is writable, writes
+/// in place so hard links survive and writable files in read-only folders stay
+/// saveable.
 fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replaced, StoreError> {
     if url.exists() && !is_writable(url) {
         return Err(StoreError::Permission);
+    }
+    if has_multiple_hard_links(url) {
+        return write_in_place(bytes, url, destination);
     }
     let parent = url
         .parent()
@@ -1059,14 +1077,24 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
     // Not derived from the destination's name, which may already fill the
     // filesystem's 255-byte limit for one name.
     let temporary = parent.join(format!(".pitex-{}.tmp", uuid_v4()));
+    let temp_file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            let classified = classify_io(error);
+            if matches!(classified, StoreError::Permission) && url.exists() && is_writable(url) {
+                return write_in_place(bytes, url, destination);
+            }
+            return Err(classified);
+        }
+    };
     let result = (|| {
         {
             use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-                .map_err(classify_io)?;
+            let mut file = temp_file;
             adopt_permissions(&file, url)?;
             file.write_all(bytes).map_err(classify_io)?;
             file.sync_all().map_err(classify_io)?;
@@ -1093,13 +1121,58 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
     result
 }
 
+fn has_multiple_hard_links(url: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(url).is_ok_and(|meta| meta.is_file() && meta.nlink() > 1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = url;
+        false
+    }
+}
+
+fn write_in_place(
+    bytes: &[u8],
+    url: &Path,
+    destination: Destination,
+) -> Result<Replaced, StoreError> {
+    use std::io::Write;
+    if let Destination::Baseline(expected) = destination {
+        let observed = observe(url)?;
+        if observed.as_ref().map(|disk| disk.hash) != expected {
+            return Ok(Replaced::Stale(observed));
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(url)
+        .map_err(classify_io)?;
+    file.set_len(0).map_err(classify_io)?;
+    file.write_all(bytes).map_err(classify_io)?;
+    file.sync_all().map_err(classify_io)?;
+    Ok(Replaced::Done)
+}
+
 /// What is at `url`. Absence is proven without following a final link: a
 /// link that points nowhere is an entry nothing can read, not a free name.
+/// Non-UTF-8 bytes are hashed raw so baseline comparison detects external
+/// encoding rewrites as a stale baseline rather than an interrupted write.
 fn observe(url: &Path) -> Result<Option<PersistedDocument>, StoreError> {
     match std::fs::symlink_metadata(url) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(classify_io(error)),
-        Ok(_) => read_document(url).map(Some),
+        Ok(_) => {
+            let data = read_regular_file(url, MAX_DOCUMENT_BYTES).map_err(classify_io)?;
+            let hash = DiskContentHash::hashing_bytes(&data);
+            let text = match String::from_utf8(data) {
+                Ok(text) => text,
+                Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            };
+            Ok(Some(PersistedDocument::new(text, Some(hash))))
+        }
     }
 }
 
@@ -1122,17 +1195,34 @@ fn publish(temporary: &Path, url: &Path, absent: bool) -> Result<bool, StoreErro
     }
 }
 
-/// Gives the still-empty temporary file the destination's mode, so the rename
-/// does not widen a private file's access or drop its executable bits.
+/// Gives the still-empty temporary file the destination's mode and group, so
+/// the rename does not widen a private file's access, drop its executable
+/// bits, or reset its group ownership.
 /// Windows has only a read-only flag, which would block removing a failed temp.
 fn adopt_permissions(temporary: &std::fs::File, destination: &Path) -> Result<(), StoreError> {
-    if cfg!(not(unix)) {
-        return Ok(());
+    #[cfg(not(unix))]
+    {
+        let _ = (temporary, destination);
+        Ok(())
     }
-    match std::fs::metadata(destination) {
-        Ok(metadata) => temporary.set_permissions(metadata.permissions()).map_err(classify_io),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(classify_io(error)),
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        match std::fs::metadata(destination) {
+            Ok(metadata) => {
+                // Best-effort group preservation: succeeds when the process
+                // belongs to the destination's group; ignored on EPERM.
+                let _ = unsafe {
+                    libc::fchown(temporary.as_raw_fd(), libc::uid_t::MAX, metadata.gid())
+                };
+                temporary
+                    .set_permissions(metadata.permissions())
+                    .map_err(classify_io)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(classify_io(error)),
+        }
     }
 }
 
