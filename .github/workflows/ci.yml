@@ -552,6 +552,12 @@ jobs:
       - name: Git Commit untracks previously committed .pitex-live output
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib git_commit_ui_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Round-6 GTK behaviors (app UI, panes, find bar)
+        run: |
+          GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::r6_wave3a_tests::r6_wave3a_gtk_behaviors -- --ignored --exact --nocapture --test-threads=1
+          GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib panes::wave3b_pane_tests::git_change_row_omits_open_button_when_not_openable -- --ignored --exact --nocapture --test-threads=1
+          GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib search::tests::replace_all_with_no_matches_does_not_abort_and_regex_preserves_latex -- --ignored --exact --nocapture --test-threads=1
+        working-directory: Linux
       - name: Replaced editors release their buffer and state
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib editor_release_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux

@@ -14558,7 +14558,13 @@ fn effective_exact_equation_command(
         build_core::equation_exact::ExactEquationShellEscape::Enabled => {
             format!("{exe} -shell-escape")
         }
-        build_core::equation_exact::ExactEquationShellEscape::Disabled => exe.to_string(),
+        build_core::equation_exact::ExactEquationShellEscape::Restricted => {
+            format!("{exe} -shell-restricted")
+        }
+        build_core::equation_exact::ExactEquationShellEscape::Disabled => {
+            format!("{exe} -no-shell-escape")
+        }
+        build_core::equation_exact::ExactEquationShellEscape::ProjectDefault => exe.to_string(),
     }
 }
 
@@ -20255,11 +20261,13 @@ mod r6_wave3a_tests {
             ExactEquationEngine::LuaLaTeX,
         ] {
             for shell_escape in [
+                ExactEquationShellEscape::ProjectDefault,
                 ExactEquationShellEscape::Disabled,
                 ExactEquationShellEscape::Enabled,
+                ExactEquationShellEscape::Restricted,
             ] {
                 let profile = ExactEquationProfile { engine, shell_escape };
-                let cmd = effective_exact_equation_command(Some(profile));
+                let cmd = effective_exact_equation_command(Some(profile.clone()));
                 assert_eq!(ExactEquationProfile::resolve(&cmd), Some(profile));
             }
         }

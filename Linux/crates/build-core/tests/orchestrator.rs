@@ -2221,7 +2221,10 @@ impl BuildProcessExecuting for LaunchFailExecutor {
 fn build_target_url_and_log_parser_accept_native_paths() {
     let fixture = Fixture::new(&[]);
     let resolved_pdf = fixture.target.url(&fixture.target.output_pdf_path).unwrap();
-    assert_eq!(resolved_pdf, fixture.output_url);
+    let expected_pdf = std::fs::canonicalize(&fixture.target.project_root)
+        .unwrap()
+        .join(&fixture.target.output_pdf_path);
+    assert_eq!(resolved_pdf, expected_pdf);
     assert!(fixture.target.url("../escape.pdf").is_err());
 
     let mut parser = BuildLogParser::new(&fixture.target.project_root);
