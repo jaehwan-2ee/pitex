@@ -4393,7 +4393,9 @@ impl WorkspaceModel {
         }
         {
             let _write_gate = remote_core::MirrorWrites::shared().ticket();
-            if let Err(error) = AtomicDocumentStore::replace_bytes(snapshot.text.as_bytes(), &url) {
+            if let Err(error) =
+                AtomicDocumentStore::replace_bytes_following_symlink(snapshot.text.as_bytes(), &url)
+            {
                 return Some(error);
             }
         }

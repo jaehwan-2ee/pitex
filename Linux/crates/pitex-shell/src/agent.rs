@@ -9716,9 +9716,20 @@ mod wave2d_tests {
         assert_eq!(agent.transcript[0].status, TranscriptStatus::Failed);
     }
 
+    #[cfg(unix)]
+    fn wave2d_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        pi_installer::tests::env_lock()
+    }
+
+    #[cfg(not(unix))]
+    fn wave2d_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn session_directory_distinguishes_punctuation_and_bounds_long_cjk_paths() {
-        let _env = pi_installer::tests::env_lock();
+        let _env = wave2d_env_lock();
         let root = temp_dir("session-dir");
         std::env::set_var("PI_CODING_AGENT_DIR", root.join("pi"));
         let variants = [
@@ -9743,7 +9754,7 @@ mod wave2d_tests {
 
     #[test]
     fn pinned_node_directory_does_not_escape_overridden_agent_dir_and_requires_marker() {
-        let _env = pi_installer::tests::env_lock();
+        let _env = wave2d_env_lock();
         let root = temp_dir("node-guard");
         let user_node = root.join("node");
         std::fs::create_dir_all(&user_node).unwrap();

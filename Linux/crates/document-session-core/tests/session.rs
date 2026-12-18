@@ -515,7 +515,7 @@ fn replace_bytes_resolves_a_final_symlink_and_keeps_the_link() {
     std::fs::write(&target, b"original-and-longer").unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
-    AtomicDocumentStore::replace_bytes(b"new", &link).unwrap();
+    AtomicDocumentStore::replace_bytes_following_symlink(b"new", &link).unwrap();
 
     assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     assert_eq!(std::fs::read(&link).unwrap(), b"new");

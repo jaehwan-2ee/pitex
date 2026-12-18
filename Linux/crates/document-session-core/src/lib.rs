@@ -1016,13 +1016,23 @@ impl AtomicDocumentStore {
         }
     }
 
-    /// Replaces whatever is at `url`, the name the user chose (Save As,
-    /// exports). A failed write leaves the destination as it was.
+    /// Replaces whatever is at `url`, the name the user chose (exports, prints,
+    /// recovery). Does not write through a symlink at `url`. A failed write
+    /// leaves the destination as it was.
     pub fn replace_bytes(bytes: &[u8], url: &Path) -> Result<(), String> {
-        let shown = url;
+        Self::replace_bytes_at(bytes, url, url)
+    }
+
+    /// Replaces `url` for Save As, resolving a final symlink so the link itself
+    /// stays intact and its target receives the saved bytes (R6-58).
+    pub fn replace_bytes_following_symlink(bytes: &[u8], url: &Path) -> Result<(), String> {
         let resolved = resolve_final_symlink(url);
-        let url = resolved.as_deref().unwrap_or(url);
-        match replace(bytes, url, Destination::Chosen) {
+        let target = resolved.as_deref().unwrap_or(url);
+        Self::replace_bytes_at(bytes, target, url)
+    }
+
+    fn replace_bytes_at(bytes: &[u8], target: &Path, shown: &Path) -> Result<(), String> {
+        match replace(bytes, target, Destination::Chosen) {
             Ok(_) => Ok(()),
             Err(StoreError::Permission) => Err(format!(
                 "The file {} could not be saved because access was denied.",
