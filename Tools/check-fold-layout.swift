@@ -344,12 +344,10 @@ func check(_ ok: Bool, _ message: String, line: Int = #line) {
         let uniqueRegions = old.regions.filter { keyCounts[headerKey($0)] == 1 }
         let pool = uniqueRegions.isEmpty ? old.regions : uniqueRegions
         var headers: [Int] = []
-        if let region = pool.first(where: { $0.command.hasPrefix("begin:") })
-            ?? old.regions.first(where: { $0.command.hasPrefix("begin:") }) {
+        if let region = pool.first(where: { $0.command.hasPrefix("begin:") }) {
             headers.append(region.headerLine)
         }
-        if let region = pool.first(where: { $0.command.hasPrefix("section:") })
-            ?? old.regions.first(where: { $0.command.hasPrefix("section:") }) {
+        if let region = pool.first(where: { $0.command.hasPrefix("section:") }) {
             headers.append(region.headerLine)
         }
         headers.append(pool[pool.count / 2].headerLine)
