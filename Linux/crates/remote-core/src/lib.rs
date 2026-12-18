@@ -1777,6 +1777,12 @@ pub mod remote_scripts {
         format!("cd -- \"$1\" || exit 3; {HASH_COMMAND}; while IFS= read -r p; do [ -f \"$p\" ] && printf '%s\\n' \"$p\"; done | tr '\\n' '\\0' | xargs -0 $h")
     }
 
+    /// Like `hash_paths()`, but skips regular files the SSH user cannot read
+    /// so a single unreadable file does not fail `sha256sum` for the whole pull.
+    pub(super) fn hash_readable_paths() -> String {
+        format!("cd -- \"$1\" || exit 3; {HASH_COMMAND}; while IFS= read -r p; do [ -f \"$p\" ] && [ -r \"$p\" ] && printf '%s\\n' \"$p\"; done | tr '\\n' '\\0' | xargs -0 $h")
+    }
+
     /// `D` when $2 is a real directory below real directories, then
     /// `./path` for every entry under it that is not a directory (files of
     /// any size, links, pipes), excluded names left out.
@@ -1824,6 +1830,17 @@ pub mod remote_scripts {
     /// the `-ef` check and our rename (microseconds) is still replaced —
     /// closing that needs renameat2/renamex_np, which sh cannot reach.
     pub fn commit_upload() -> String {
+        commit_upload_script(false)
+    }
+
+    /// Like `commit_upload()`, but preserves the replaced regular file's
+    /// permission bits onto the staged temp file before renaming it over the
+    /// target so uploads do not reset remote modes (e.g. `0664`, `0755`).
+    pub(super) fn commit_upload_preserving_mode() -> String {
+        commit_upload_script(true)
+    }
+
+    fn commit_upload_script(preserve_mode: bool) -> String {
         let setup = [
             r#"cd -- "$1" || exit 3"#.to_string(),
             HASH_COMMAND.to_string(),
@@ -1837,6 +1854,11 @@ pub mod remote_scripts {
             r#"k=0; until mkdir ./.pitex-upload.lock 2>/dev/null; do x=$(cat ./.pitex-upload.lock/pid 2>/dev/null); if [ -n "$x" ]; then ps -p "$x" >/dev/null 2>&1 || { rm -rf ./.pitex-upload.lock; continue; }; fi; k=$((k+1)); [ $k -lt 60 ] || exit 6; sleep 1; done"#.to_string(),
             r#"echo $$ > ./.pitex-upload.lock/pid"#.to_string(),
         ];
+        let replace_existing = if preserve_mode {
+            r#"if [ -e "$p" ]; then ln -f -- "$p" "$o" 2>/dev/null || { f; o=; rm -f -- "$w"; w=; continue; }; c=$($h < "$o") || c=x; c=${c%% *}; if [ "$c" = "$n" ]; then printf 'S/%s\n' "$p"; elif [ "$c" != "$b" ]; then printf 'C/%s\n' "$p"; elif [ ! "$p" -ef "$o" ]; then printf 'C/%s\n' "$p"; elif { chmod --reference="$o" -- "$w" 2>/dev/null || { m=$(stat -c %a -- "$o" 2>/dev/null || stat -f %OLp -- "$o" 2>/dev/null); [ -n "$m" ] && chmod "$m" -- "$w" 2>/dev/null; } || true; } && mv -f -- "$w" "$p"; then e=$($h < "$o") || e=x; if [ "${e%% *}" != "$c" ]; then mv -f -- "$o" "$p.pitex-conflict-$$"; o=; printf 'C/%s\n' "$p"; else printf 'U/%s\n' "$p"; fi; else printf 'E/%s\n' "$p"; fi"#
+        } else {
+            r#"if [ -e "$p" ]; then ln -f -- "$p" "$o" 2>/dev/null || { f; o=; rm -f -- "$w"; w=; continue; }; c=$($h < "$o") || c=x; c=${c%% *}; if [ "$c" = "$n" ]; then printf 'S/%s\n' "$p"; elif [ "$c" != "$b" ]; then printf 'C/%s\n' "$p"; elif [ ! "$p" -ef "$o" ]; then printf 'C/%s\n' "$p"; elif mv -f -- "$w" "$p"; then e=$($h < "$o") || e=x; if [ "${e%% *}" != "$c" ]; then mv -f -- "$o" "$p.pitex-conflict-$$"; o=; printf 'C/%s\n' "$p"; else printf 'U/%s\n' "$p"; fi; else printf 'E/%s\n' "$p"; fi"#
+        };
         let per_file = [
             r#"b=${l%% *}; r=${l#* }; n=${r%% *}; p=${r#* }"#.to_string(),
             r#"a "$p"; v=$?"#.to_string(),
@@ -1850,7 +1872,7 @@ pub mod remote_scripts {
             // `f`: why a link could not be made — no write access (E), or
             // refused in a writable folder (L: no hard links, space, quota).
             r#"f() { if [ -w "$d" ]; then printf 'L/%s\n' "$p"; else printf 'E/%s\n' "$p"; fi; }"#.to_string(),
-            r#"if [ -e "$p" ]; then ln -f -- "$p" "$o" 2>/dev/null || { f; o=; rm -f -- "$w"; w=; continue; }; c=$($h < "$o") || c=x; c=${c%% *}; if [ "$c" = "$n" ]; then printf 'S/%s\n' "$p"; elif [ "$c" != "$b" ]; then printf 'C/%s\n' "$p"; elif [ ! "$p" -ef "$o" ]; then printf 'C/%s\n' "$p"; elif mv -f -- "$w" "$p"; then e=$($h < "$o") || e=x; if [ "${e%% *}" != "$c" ]; then mv -f -- "$o" "$p.pitex-conflict-$$"; o=; printf 'C/%s\n' "$p"; else printf 'U/%s\n' "$p"; fi; else printf 'E/%s\n' "$p"; fi"#.to_string(),
+            replace_existing.to_string(),
             r#"elif [ "$b" != - ]; then printf 'C/%s\n' "$p"; elif ln -- "$w" "$p" 2>/dev/null; then if [ "$p" -ef "$w" ]; then printf 'U/%s\n' "$p"; else rm -f -- "$p/${w##*/}"; printf 'C/%s\n' "$p"; fi; elif [ -e "$p" ] || [ -L "$p" ]; then printf 'C/%s\n' "$p"; else f; fi"#.to_string(),
             r#"rm -f -- ${w:+"$w"} ${o:+"$o"}; w=; o="#.to_string(),
         ];
@@ -3782,7 +3804,7 @@ impl RemoteSync {
         }
         let archive_bytes = std::fs::read(&archive).map_err(remote_io)?;
         let result = self.client.run_checked(
-            &remote_scripts::commit_upload(),
+            &remote_scripts::commit_upload_preserving_mode(),
             &[self.remote_root().to_string()],
             Some(&archive_bytes),
             None,
@@ -3845,7 +3867,7 @@ impl RemoteSync {
             }
         }
         if !stale.is_empty() {
-            let hashed = self.client.run_checked(&remote_scripts::hash_paths(), &root, Some(stale.as_bytes()), None)?;
+            let hashed = self.client.run_checked(&remote_scripts::hash_readable_paths(), &root, Some(stale.as_bytes()), None)?;
             remote.extend(remote_scripts::parse_hashes(&hashed.stdout_text()));
         }
         inner.remote_stats = stats

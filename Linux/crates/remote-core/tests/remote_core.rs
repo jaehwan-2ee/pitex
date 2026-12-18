@@ -2669,3 +2669,115 @@ fn parse_hashes_and_pull_handle_backslash_in_linux_filename() {
     assert!(report.downloaded.contains(&r"a\b.tex".to_string()), "{:?}", report.downloaded);
     assert_eq!(read(&mirror.root().join(r"a\b.tex")).as_deref(), Some("backslash content"));
 }
+
+/// R6M-42: One unreadable file on the device must not fail the whole pull or
+/// falsely delete an already-cached local copy of a file that later becomes
+/// unreadable.
+#[cfg(unix)]
+#[test]
+fn pull_skips_unreadable_remote_file_without_failing_or_deleting_cached_copy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new("r6m-42-unreadable");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    write(&remote.join("notes/private.txt"), "secret");
+    write(&remote.join("notes/cached.txt"), "cached");
+    let private = remote.join("notes/private.txt");
+    let cached = remote.join("notes/cached.txt");
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Ensure TempDir cleanup can remove chmod-000 files even if an assert fails.
+    struct RestoreMode(Vec<PathBuf>);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+    }
+    let _restore = RestoreMode(vec![private.clone(), cached.clone()]);
+
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+
+    // Initial pull succeeds and downloads readable files while skipping private.txt.
+    let report = sync.pull().unwrap();
+    assert!(report.downloaded.contains(&"main.tex".to_string()), "{:?}", report.downloaded);
+    assert!(report.downloaded.contains(&"notes/cached.txt".to_string()), "{:?}", report.downloaded);
+    assert!(!report.downloaded.contains(&"notes/private.txt".to_string()), "{:?}", report.downloaded);
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("doc"));
+    assert_eq!(read(&mirror.root().join("notes/cached.txt")).as_deref(), Some("cached"));
+    assert!(!mirror.root().join("notes/private.txt").exists());
+
+    // Making a previously-synced file unreadable must not fail the pull or
+    // delete the cached local copy.
+    std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o000)).unwrap();
+    write(&remote.join("main.tex"), "doc v2");
+    let report2 = sync.pull().unwrap();
+    assert_eq!(report2.downloaded, ["main.tex"]);
+    assert!(report2.deleted.is_empty(), "{:?}", report2.deleted);
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("doc v2"));
+    assert_eq!(read(&mirror.root().join("notes/cached.txt")).as_deref(), Some("cached"));
+
+    // Once permissions are restored, private.txt syncs normally.
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let report3 = sync.pull().unwrap();
+    assert_eq!(report3.downloaded, ["notes/private.txt"]);
+    assert_eq!(read(&mirror.root().join("notes/private.txt")).as_deref(), Some("secret"));
+}
+
+/// R6M-102: Uploading edits over an existing remote file preserves the
+/// remote file's permission bits (e.g. 0664 and 0755) instead of resetting
+/// them to 0644.
+#[cfg(unix)]
+#[test]
+fn push_preserves_existing_remote_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new("r6m-102-preserve-mode");
+    let remote = directory.join("remote");
+    let shared = remote.join("shared.tex");
+    let script = remote.join("build.sh");
+    write(&shared, "v1");
+    write(&script, "#!/bin/sh\necho v1\n");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o664)).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+
+    // Edit in mirror and force mirror modes to 0644 (simulating umask / atomic
+    // editor save / Windows client without POSIX modes).
+    write(&mirror.root().join("shared.tex"), "v2");
+    write(&mirror.root().join("build.sh"), "#!/bin/sh\necho v2\n");
+    std::fs::set_permissions(mirror.root().join("shared.tex"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(mirror.root().join("build.sh"), std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let report = sync.push().unwrap();
+    assert_eq!(report.uploaded, ["build.sh", "shared.tex"]);
+    assert_eq!(read(&shared).as_deref(), Some("v2"));
+    assert_eq!(read(&script).as_deref(), Some("#!/bin/sh\necho v2\n"));
+    assert_eq!(
+        std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+        0o664,
+        "shared.tex should retain 0664"
+    );
+    assert_eq!(
+        std::fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "build.sh should retain 0755"
+    );
+}
