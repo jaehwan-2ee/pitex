@@ -77,14 +77,22 @@ public struct BuildLogParser: Sendable {
     }
 
     private let projectRoot: URL
+    private var workingDirectory: URL
     private var buffers: [BuildLogChannel: Data] = [:]
     private var fileStack: [String] = []
     private var parenthesisStack: [Bool] = []
     private var pendingClassicError: PendingIssue?
     private var nextSequence: UInt64 = 0
 
-    public init(projectRoot: URL) {
+    public init(projectRoot: URL, workingDirectory: URL? = nil) {
         self.projectRoot = projectRoot.standardizedFileURL
+        self.workingDirectory = (workingDirectory ?? projectRoot).standardizedFileURL
+    }
+
+    /// Updates the directory against which relative log paths are resolved
+    /// (for example the main source's folder when `latexmk -cd` runs).
+    public mutating func setWorkingDirectory(_ directory: URL) {
+        self.workingDirectory = directory.standardizedFileURL
     }
 
     public mutating func consume(
@@ -175,7 +183,7 @@ public struct BuildLogParser: Sendable {
             pendingClassicError = PendingIssue(
                 severity: .error,
                 message: message,
-                file: normalizedDisplayPath(locationFile),
+                file: locationFile,
                 line: nil,
                 column: nil
             )
@@ -250,7 +258,7 @@ public struct BuildLogParser: Sendable {
         return PendingIssue(
             severity: severity,
             message: line,
-            file: normalizedDisplayPath(locationFile),
+            file: locationFile,
             line: boxLine,
             column: nil
         )
@@ -336,7 +344,7 @@ public struct BuildLogParser: Sendable {
         if path.hasPrefix("/") {
             candidate = URL(fileURLWithPath: path).standardizedFileURL
         } else {
-            candidate = projectRoot.appendingPathComponent(path).standardizedFileURL
+            candidate = workingDirectory.appendingPathComponent(path).standardizedFileURL
         }
         let rootPath = projectRoot.path == "/" ? "/" : projectRoot.path + "/"
         guard candidate.path == projectRoot.path || candidate.path.hasPrefix(rootPath) else {

@@ -8,7 +8,7 @@ final class BuildOrchestratorTests: XCTestCase {
         let executor = FakeExecutor(behaviors: [
             .success(chunks: [chunk("first\n")], pdf: nil),
             .success(chunks: [chunk("second\n")], pdf: nil),
-            .success(chunks: [chunk("third\n")], pdf: Data("pdf-v1".utf8))
+            .success(chunks: [chunk("third\n")], pdf: Data("%PDF-v1".utf8))
         ])
         let orchestrator = BuildOrchestrator(executor: executor)
         try await orchestrator.select(
@@ -28,7 +28,7 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(logSequences, [0, 1, 2])
         XCTAssertEqual(outcome.lifecycle.exitCode, 0)
         XCTAssertEqual(outcome.artifactDisposition, .replacedWithSuccessfulPDF)
-        XCTAssertEqual(successfulPDF, Data("pdf-v1".utf8))
+        XCTAssertEqual(successfulPDF, Data("%PDF-v1".utf8))
     }
 
     func testToolMissingFailsClosedWithoutTryingAnotherStage() async throws {
@@ -179,7 +179,7 @@ final class BuildOrchestratorTests: XCTestCase {
         let fixture = try Fixture()
         let line = chunk("main.tex:3: warning: duplicate\n", channel: .standardError)
         let executor = FakeExecutor(behaviors: [
-            .success(chunks: [line, line], pdf: Data("pdf".utf8))
+            .success(chunks: [line, line], pdf: Data("%PDF-1".utf8))
         ])
         let orchestrator = BuildOrchestrator(executor: executor)
         try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
@@ -239,7 +239,7 @@ final class BuildOrchestratorTests: XCTestCase {
     func testPartialPDFCannotReplaceLastSuccessfulPDF() async throws {
         let fixture = try Fixture()
         let executor = FakeExecutor(behaviors: [
-            .success(chunks: [], pdf: Data("good".utf8)),
+            .success(chunks: [], pdf: Data("%PDF-good".utf8)),
             .failure(exitCode: 1, chunks: [], partialPDF: Data("bad".utf8))
         ])
         let orchestrator = BuildOrchestrator(executor: executor)
@@ -251,10 +251,10 @@ final class BuildOrchestratorTests: XCTestCase {
         ) { error in
             XCTAssertEqual(error as? BuildOrchestratorError, .processFailed(stage: 0, exitCode: 1))
         }
-        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("good".utf8))
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-good".utf8))
         let successfulPDF = await orchestrator.successfulPDF()
         let failedOutcome = await orchestrator.lastOutcome()
-        XCTAssertEqual(successfulPDF, Data("good".utf8))
+        XCTAssertEqual(successfulPDF, Data("%PDF-good".utf8))
         XCTAssertEqual(
             failedOutcome?.artifactDisposition,
             .preservedLastSuccessfulPDF(partialOutputWasDiscarded: true)
@@ -322,7 +322,7 @@ final class BuildOrchestratorTests: XCTestCase {
             authority: authority
         )
         let executor = FakeExecutor(behaviors: [
-            .success(chunks: [], pdf: Data("custom-pdf".utf8))
+            .success(chunks: [], pdf: Data("%PDF-custom".utf8))
         ])
         let orchestrator = BuildOrchestrator(executor: executor)
         try await orchestrator.select(target: fixture.target, pipeline: .custom(command))
@@ -392,7 +392,7 @@ final class BuildOrchestratorTests: XCTestCase {
             behaviors: [
                 .success(chunks: [], pdf: nil),
                 .success(chunks: [], pdf: nil),
-                .success(chunks: [], pdf: Data("pdf".utf8)),
+                .success(chunks: [], pdf: Data("%PDF-1".utf8)),
             ],
             pdfPath: ".pitex-live/manuscript/main/main.pdf"
         )
@@ -426,7 +426,7 @@ final class BuildOrchestratorTests: XCTestCase {
         let fixture = try Fixture()
         let executor = FakeExecutor(behaviors: [
             .success(chunks: [], pdf: nil),
-            .success(chunks: [], pdf: Data("pdf".utf8)),
+            .success(chunks: [], pdf: Data("%PDF-1".utf8)),
         ])
         let orchestrator = BuildOrchestrator(executor: executor)
         let options = EngineOptions(haltOnError: true)
@@ -527,7 +527,7 @@ final class BuildOrchestratorTests: XCTestCase {
         let fixture = try Fixture()
         let executor = FakeExecutor(behaviors: [
             .success(chunks: [], pdf: nil),
-            .success(chunks: [], pdf: Data("pdf".utf8)),
+            .success(chunks: [], pdf: Data("%PDF-1".utf8)),
         ])
         let orchestrator = BuildOrchestrator(executor: executor)
         let options = EngineOptions(shellEscape: true, bibProgram: "upbibtex")
@@ -553,7 +553,7 @@ final class BuildOrchestratorTests: XCTestCase {
         let executor = FakeExecutor(behaviors: [
             .success(chunks: [], pdf: nil),
             .success(chunks: [], pdf: nil),
-            .success(chunks: [], pdf: Data("pdf".utf8)),
+            .success(chunks: [], pdf: Data("%PDF-1".utf8)),
         ])
         let orchestrator = BuildOrchestrator(executor: executor)
         try await orchestrator.select(
@@ -599,7 +599,7 @@ final class BuildOrchestratorTests: XCTestCase {
         try Data("manual".utf8).write(to: manualPDF)
 
         let executor = FakeExecutor(
-            behaviors: [.success(chunks: [], pdf: Data("live-pdf".utf8))],
+            behaviors: [.success(chunks: [], pdf: Data("%PDF-live".utf8))],
             pdfPath: ".pitex-live/manuscript/main/main.pdf"
         )
         let orchestrator = BuildOrchestrator(executor: executor)
@@ -609,7 +609,7 @@ final class BuildOrchestratorTests: XCTestCase {
 
         XCTAssertEqual(outcome.artifactDisposition, .replacedWithSuccessfulPDF)
         let output = fixture.resolved(".pitex-live/manuscript/main")
-        XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent("main.pdf")), Data("live-pdf".utf8))
+        XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent("main.pdf")), Data("%PDF-live".utf8))
         // Mirrored for latexmk's -cd view and for engines at the root.
         XCTAssertTrue(fileManager.fileExists(atPath: output.appendingPathComponent("chapters").path))
         XCTAssertTrue(fileManager.fileExists(atPath: output.appendingPathComponent("manuscript/chapters").path))
@@ -656,7 +656,7 @@ final class BuildOrchestratorTests: XCTestCase {
             withDestinationPath: escape.path
         )
 
-        let executor = FakeExecutor(behaviors: [.success(chunks: [], pdf: Data("pdf".utf8))])
+        let executor = FakeExecutor(behaviors: [.success(chunks: [], pdf: Data("%PDF-1".utf8))])
         let orchestrator = BuildOrchestrator(executor: executor)
         try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
 
@@ -685,7 +685,7 @@ final class BuildOrchestratorTests: XCTestCase {
             withDestinationPath: fixture.resolved("manuscript").path
         )
 
-        let executor = FakeExecutor(behaviors: [.success(chunks: [], pdf: Data("pdf".utf8))])
+        let executor = FakeExecutor(behaviors: [.success(chunks: [], pdf: Data("%PDF-1".utf8))])
         let orchestrator = BuildOrchestrator(executor: executor)
         try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
 
@@ -708,7 +708,7 @@ final class BuildOrchestratorTests: XCTestCase {
         try Data("blocker".utf8).write(to: fixture.resolved(".pitex-live"))
 
         let executor = FakeExecutor(
-            behaviors: [.success(chunks: [], pdf: Data("pdf".utf8))],
+            behaviors: [.success(chunks: [], pdf: Data("%PDF-1".utf8))],
             pdfPath: ".pitex-live/manuscript/main/main.pdf"
         )
         let orchestrator = BuildOrchestrator(executor: executor)
@@ -960,10 +960,10 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: fixture.outputURL), saved)
     }
 
-    /// R5M-13: a configured build command may install its PDF by rename
-    /// (`mv build/main.pdf .`). When it then fails, its partial PDF is its
-    /// own: discarded, the previous PDF put back, and no copy kept beside.
-    func testACustomCommandThatRenamesItsPDFInStillHasItsPartialPDFDiscarded() async throws {
+    /// R6BM-03: when a custom command fails and an unknown new inode sits at
+    /// the output (for example another app saved atomically), rollback keeps
+    /// both versions instead of reverting the other writer's PDF.
+    func testACustomCommandPreservesAnotherWritersReplacedPDF() async throws {
         let fixture = try Fixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         try Data("%PDF-original".utf8).write(to: fixture.outputURL)
@@ -973,15 +973,21 @@ final class BuildOrchestratorTests: XCTestCase {
             authority: try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "Test-approved custom build")
         )
         let orchestrator = BuildOrchestrator(executor: FakeExecutor(
-            behaviors: [.failure(exitCode: 2, chunks: [], partialPDF: Data("%PDF-partial".utf8))], writes: .renamed
+            behaviors: [.failure(exitCode: 2, chunks: [], partialPDF: Data("%PDF-edited-by-other".utf8))], writes: .renamed
         ))
         try await orchestrator.select(target: fixture.target, pipeline: .custom(command))
 
         await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "custom-renamed"))) {
-            XCTAssertEqual($0 as? BuildOrchestratorError, .processFailed(stage: 0, exitCode: 2))
+            XCTAssertEqual(
+                $0 as? BuildOrchestratorError,
+                .outputReplacedDuringBuild(path: "main.pdf", keptAs: "main (before failed build).pdf")
+            )
         }
-        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-original".utf8))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("main (before failed build).pdf").path))
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-edited-by-other".utf8))
+        XCTAssertEqual(
+            try Data(contentsOf: fixture.root.appendingPathComponent("main (before failed build).pdf")),
+            Data("%PDF-original".utf8)
+        )
     }
 
     /// The engines' own rule is unchanged: a preset build's tools rewrite
@@ -1188,7 +1194,7 @@ final class BuildOrchestratorTests: XCTestCase {
         // The same file as the abandoned one until backups carry the machine's name.
         try Data(unnamed.utf8).write(to: directory.appendingPathComponent(unnamed))
         let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
-            .success(chunks: [], pdf: Data("pdf".utf8))
+            .success(chunks: [], pdf: Data("%PDF-1".utf8))
         ]))
         try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
 
@@ -1247,10 +1253,177 @@ final class BuildOrchestratorTests: XCTestCase {
         BuildLogCap.append(String(repeating: "z", count: 40), to: &log, limit: limit)
         XCTAssertEqual(Array(log.utf8), Array(("helloab\r" + mark).utf8))
     }
+
+    /// R6M-17: latexmk with $aux_dir moves aux/main.pdf to main.pdf (new inode)
+    /// and logs "Latexmk: Moving 'aux/main.pdf' to 'main.pdf'". A failed run
+    /// rolls back cleanly without creating "(before failed build)" copies.
+    func testLatexmkMovingPDFWithAuxDirRollsBackWithoutFalseConflict() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        try Data("%PDF-original".utf8).write(to: fixture.outputURL)
+        let moveLog = chunk("Latexmk: Moving 'aux/main.pdf' to 'main.pdf'\n")
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(
+            behaviors: [.failure(exitCode: 12, chunks: [moveLog], partialPDF: Data("%PDF-failed".utf8))],
+            writes: .renamed
+        ))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.latexmk))
+
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "auxdir"))) {
+            XCTAssertEqual($0 as? BuildOrchestratorError, .processFailed(stage: 0, exitCode: 12))
+        }
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-original".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("main (before failed build).pdf").path))
+    }
+
+    /// R6M-26: latexmk -cd runs in the main source's subfolder, so relative
+    /// paths in the log must resolve against that subfolder before becoming
+    /// project-relative.
+    func testLogParserResolvesRelativePathsAgainstWorkingDirectory() throws {
+        let root = URL(fileURLWithPath: "/repo", isDirectory: true)
+        var parser = BuildLogParser(projectRoot: root, workingDirectory: root.appendingPathComponent("paper", isDirectory: true))
+        let fileLine = parser.consume("./sections/intro.tex:3: Undefined control sequence.\n", channel: .standardOutput)
+        XCTAssertEqual(fileLine.first?.file, "paper/sections/intro.tex")
+        XCTAssertEqual(fileLine.first?.line, 3)
+
+        let stacked = parser.consume("(./sections/body.tex\n! Missing $ inserted.\nl.7 x_1\nOverfull \\hbox (2pt too wide) in paragraph at lines 9--10\n)\n", channel: .standardOutput)
+        XCTAssertEqual(stacked.count, 2)
+        XCTAssertEqual(stacked[0].file, "paper/sections/body.tex")
+        XCTAssertEqual(stacked[0].line, 7)
+        XCTAssertEqual(stacked[1].file, "paper/sections/body.tex")
+        XCTAssertEqual(stacked[1].line, 9)
+    }
+
+    /// R6M-65: a main inside a folder whose name starts with `-` reaches
+    /// latexmk with a leading `./` so latexmk never reads it as an option.
+    func testLeadingHyphenFolderReachesLatexmkAsRelativePath() async throws {
+        let fixture = try Fixture(liveSourcePath: "-notes/main.tex")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let executor = FakeExecutor(behaviors: [.success(chunks: [], pdf: Data("%PDF-ok".utf8))], pdfPath: fixture.target.outputPDFPath)
+        let orchestrator = BuildOrchestrator(executor: executor)
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.latexmk))
+        _ = try await orchestrator.build(id: try BuildID(rawValue: "hyphen-dir"))
+        let args = await executor.directArguments().first ?? []
+        XCTAssertEqual(args.last, "./-notes/main.tex")
+    }
+
+    /// R6M-66: multi-byte UTF-8 characters split across pipe read chunks must
+    /// not produce U+FFFD in the emitted Build Log entries.
+    func testMultiByteUTF8SplitAcrossLogChunksHasNoReplacementChar() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let korean = Data("가나다라마바사\n".utf8)
+        let part1 = BuildProcessOutput(channel: .standardOutput, bytes: Data(korean.prefix(4)))
+        let part2 = BuildProcessOutput(channel: .standardOutput, bytes: Data(korean.dropFirst(4)))
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(
+            behaviors: [.success(chunks: [part1, part2], pdf: Data("%PDF-ok".utf8))]
+        ))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+        let events = EventRecorder()
+        _ = try await orchestrator.build(id: try BuildID(rawValue: "utf8")) { await events.append($0) }
+        let joined = await events.joinedLog()
+        XCTAssertEqual(joined, "가나다라마바사\n")
+        XCTAssertFalse(joined.contains("\u{FFFD}"))
+    }
+
+    /// R6M-68: a failed build rolls back the SyncTeX companion alongside the PDF
+    /// so the restored PDF never binds to the failed build's .synctex.gz.
+    func testFailedBuildRestoresSyncTeXCompanionAlongsidePDF() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let synctexURL = fixture.root.appendingPathComponent("main.synctex.gz")
+        try Data("%PDF-good".utf8).write(to: fixture.outputURL)
+        try Data("synctex-v1".utf8).write(to: synctexURL)
+
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(
+            behaviors: [.failure(exitCode: 12, chunks: [], partialPDF: Data("%PDF-bad".utf8))]
+        ))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "synctex-rb")) { event in
+            guard case .stageStarted = event else { return }
+            try? Data("synctex-v2-failed".utf8).write(to: synctexURL)
+        }) {
+            XCTAssertEqual($0 as? BuildOrchestratorError, .processFailed(stage: 0, exitCode: 12))
+        }
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-good".utf8))
+        XCTAssertEqual(try Data(contentsOf: synctexURL), Data("synctex-v1".utf8))
+    }
+
+    /// R6M-84: a non-empty file without a %PDF header is rejected as missingPDF
+    /// even when the build command exited 0.
+    func testNonPDFOutputWithExitZeroIsRejectedAsMissingPDF() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        try Data("%PDF-good".utf8).write(to: fixture.outputURL)
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(
+            behaviors: [.success(chunks: [], pdf: Data("\n".utf8))]
+        ))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "one-byte"))) {
+            XCTAssertEqual($0 as? BuildOrchestratorError, .missingPDF)
+        }
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-good".utf8))
+    }
+
+    /// R6BM-04: when no PDF existed before a preset build, a valid PDF copied
+    /// into place by another program while the build fails without writing a
+    /// PDF must not be unlinked.
+    func testFailedFirstPresetBuildDoesNotDeleteConcurrentlySuppliedPDF() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let saved = Data("%PDF-saved-by-other".utf8)
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(
+            behaviors: [.failure(exitCode: 1, chunks: [], partialPDF: nil)]
+        ))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.latexmk))
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "first-race")) { event in
+            guard case .stageStarted = event else { return }
+            try? saved.write(to: fixture.outputURL, options: .atomic)
+        }) {
+            XCTAssertEqual($0 as? BuildOrchestratorError, .outputReplacedDuringBuild(path: "main.pdf", keptAs: nil))
+        }
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), saved)
+    }
+
+    /// R6BM-05: after an unfinished oversized restore (e.g. read-only folder),
+    /// if the user repairs main.pdf before the next build, finishing the
+    /// restore moves the old backup beside the repair instead of overwriting it.
+    func testUnfinishedRestoreDoesNotOverwriteLaterUserRepair() async throws {
+        try XCTSkipIf(getuid() == 0, "root ignores directory write bits")
+        let fixture = try Fixture()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fixture.root.path)
+            try? FileManager.default.removeItem(at: fixture.root)
+        }
+        let output = fixture.outputURL
+        try writeOversizedPDF(at: output, head: Data("%PDF-original".utf8))
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+            .failure(exitCode: 1, chunks: [], partialPDF: nil),
+            .failure(exitCode: 1, chunks: [], partialPDF: nil),
+        ]))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+
+        let folder = output.deletingLastPathComponent()
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "blocked")) { event in
+            guard case .stageStarted = event else { return }
+            try? Data("truncated".utf8).write(to: output)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        }) { XCTAssertEqual($0 as? BuildOrchestratorError, .artifactRestorationFailed) }
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        try Data("%PDF-repaired".utf8).write(to: output, options: .atomic)
+
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "after-repair"))) {
+            XCTAssertEqual($0 as? BuildOrchestratorError, .processFailed(stage: 0, exitCode: 1))
+        }
+        XCTAssertEqual(try Data(contentsOf: output), Data("%PDF-repaired".utf8))
+        let kept = folder.appendingPathComponent("main (before failed build).pdf")
+        XCTAssertEqual(try head(of: kept), Data("%PDF-ori".utf8))
+        XCTAssertEqual(try restoreFiles(next: output), [])
+    }
 }
 
 /// A sparse file one byte over the in-memory PDF cap.
-private func writeOversizedPDF(at url: URL, head: Data = Data()) throws {
+private func writeOversizedPDF(at url: URL, head: Data = Data("%PDF-1.7\n".utf8)) throws {
     try head.write(to: url)
     let handle = try FileHandle(forWritingTo: url)
     defer { try? handle.close() }
@@ -1466,6 +1639,12 @@ private actor EventRecorder {
             if case let .log(entry) = $0 { return entry.sequence }
             return nil
         }
+    }
+    func joinedLog() -> String {
+        events.compactMap {
+            if case let .log(entry) = $0 { return entry.text }
+            return nil
+        }.joined()
     }
 }
 

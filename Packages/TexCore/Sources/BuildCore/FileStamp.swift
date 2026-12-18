@@ -24,22 +24,45 @@ public struct FileStamp: Hashable, Sendable {
     public let identity: FileIdentity
     public let isRegularFile: Bool
     public let size: Int64
-    /// Nanoseconds since 1970.
+    /// Nanoseconds since 1970 (clamped on overflow for dates outside 1677–2262).
     public let modified: Int64
-    /// Nanoseconds since 1970.
+    /// Nanoseconds since 1970 (clamped on overflow for dates outside 1677–2262).
     public let changed: Int64
+    private let modifiedTime: TimeSpec
+    private let changedTime: TimeSpec
+
+    private struct TimeSpec: Hashable, Comparable, Sendable {
+        let seconds: Int64
+        let nanoseconds: Int64
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            lhs.seconds != rhs.seconds ? lhs.seconds < rhs.seconds : lhs.nanoseconds < rhs.nanoseconds
+        }
+
+        var clampedNanoseconds: Int64 {
+            let (scaled, mulOverflow) = seconds.multipliedReportingOverflow(by: 1_000_000_000)
+            if mulOverflow { return seconds < 0 ? .min : .max }
+            let (total, addOverflow) = scaled.addingReportingOverflow(nanoseconds)
+            if addOverflow { return nanoseconds < 0 ? .min : .max }
+            return total
+        }
+    }
 
     init(_ info: stat) {
         identity = FileIdentity(device: UInt64(truncatingIfNeeded: info.st_dev), inode: UInt64(truncatingIfNeeded: info.st_ino))
         isRegularFile = info.st_mode & S_IFMT == S_IFREG
         size = Int64(info.st_size)
         #if canImport(Darwin)
-        modified = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
-        changed = Int64(info.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(info.st_ctimespec.tv_nsec)
+        let mod = TimeSpec(seconds: Int64(info.st_mtimespec.tv_sec), nanoseconds: Int64(info.st_mtimespec.tv_nsec))
+        let chg = TimeSpec(seconds: Int64(info.st_ctimespec.tv_sec), nanoseconds: Int64(info.st_ctimespec.tv_nsec))
         #else
-        modified = Int64(info.st_mtim.tv_sec) * 1_000_000_000 + Int64(info.st_mtim.tv_nsec)
-        changed = Int64(info.st_ctim.tv_sec) * 1_000_000_000 + Int64(info.st_ctim.tv_nsec)
+        let mod = TimeSpec(seconds: Int64(info.st_mtim.tv_sec), nanoseconds: Int64(info.st_mtim.tv_nsec))
+        let chg = TimeSpec(seconds: Int64(info.st_ctim.tv_sec), nanoseconds: Int64(info.st_ctim.tv_nsec))
         #endif
+        modifiedTime = mod
+        changedTime = chg
+        modified = mod.clampedNanoseconds
+        changed = chg.clampedNanoseconds
     }
 
     /// The entry at `url` itself, a link not followed unless
@@ -65,7 +88,14 @@ public struct FileStamp: Hashable, Sendable {
     /// (a second on HFS+ or a network volume) can leave the stamp as it is,
     /// so nothing should be kept on its word yet.
     public func isRecent(_ now: Date) -> Bool {
-        max(modified, changed) > Int64((now.timeIntervalSince1970 - 2) * 1_000_000_000)
+        let cutoff = now.timeIntervalSince1970 - 2
+        guard cutoff.isFinite else { return false }
+        let whole = floor(cutoff)
+        guard whole >= Double(Int64.min), whole < Double(Int64.max) else {
+            return whole < 0
+        }
+        let threshold = TimeSpec(seconds: Int64(whole), nanoseconds: Int64((cutoff - whole) * 1_000_000_000))
+        return max(modifiedTime, changedTime) > threshold
     }
 
     /// The bytes of the regular file at `url` and the stamp of the version

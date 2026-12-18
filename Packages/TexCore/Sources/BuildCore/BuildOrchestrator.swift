@@ -416,8 +416,9 @@ public actor BuildOrchestrator {
         return safe.isEmpty ? "host" : safe
     }()
 
-    /// Outputs whose backup a failed restore left on disk.
-    private var unfinishedRestores: Set<URL> = []
+    /// Outputs whose backup a failed restore left on disk, paired with the
+    /// stamp of the broken target at the moment the restore failed (R6BM-05).
+    private var unfinishedRestores: [URL: FileStamp?] = [:]
     private var mostRecentOutcome: BuildOutcome?
     private var logSequence: UInt64 = 0
 
@@ -459,7 +460,8 @@ public actor BuildOrchestrator {
             parser: BuildLogParser(projectRoot: target.projectRoot),
             issues: [],
             issueKeys: [],
-            eventHandler: eventHandler
+            eventHandler: eventHandler,
+            outputPDFName: (target.outputPDFPath as NSString).lastPathComponent
         )
         logSequence = 0
         await eventHandler(.lifecycle(.running(startedAtMilliseconds: started)))
@@ -481,6 +483,7 @@ public actor BuildOrchestrator {
             throw error
         }
         var preexistingPDF: PDFSnapshot
+        let preexistingSyncTeX: [CompanionSnapshot]
         do {
             removeAbandonedKeptPDFBackups(outputURL)
             try finishKeptPDFRestore(outputURL)
@@ -488,6 +491,7 @@ public actor BuildOrchestrator {
             // the user may have annotated, replaced or deleted it since.
             preexistingPDF = try readBuildPDF(outputURL)
             try preserveKeptPDF(outputURL, &preexistingPDF)
+            preexistingSyncTeX = snapshotSyncTeXCompanions(for: outputURL)
         } catch {
             let lifecycle = BuildLifecycle.failed(
                 exitCode: nil,
@@ -508,11 +512,13 @@ public actor BuildOrchestrator {
             if let backup = preexistingPDF.backup { unlink(backup.path) }
         }
         var stageFailure: BuildOrchestratorError?
-        // A configured command may install its PDF by rename (MAC-04, R5M-13).
-        var ownership: OutputOwnership = if case .custom = pipeline { .anyFile } else { .foundFile }
+        // R6BM-03: custom commands no longer claim unrelated new inodes;
+        // provenance comes from same-inode, placedOutputs, or latexmk/TeX log.
+        var ownership: OutputOwnership = .foundFile
 
         do {
             try prepareBuildDirectory(for: target)
+            let stageSourceDir = try sourceDirectory(for: target)
             switch pipeline {
             case let .stages(stages):
                 for (index, stage) in stages.enumerated() {
@@ -521,12 +527,17 @@ public actor BuildOrchestrator {
                     // The callback itself may cancel; never launch after it.
                     try ensureNotCancelled(id: id)
                     let plan = try commandPlan(for: stage.tool, options: stage.options, target: target)
+                    let isLatexmk = stage.tool == .latexmk || stage.tool == .latexmkXeLaTeX || stage.tool == .latexmkLuaLaTeX
+                    active?.currentStageIsLatexmk = isLatexmk
+                    // R6M-26: latexmk runs with -cd in the main source's folder,
+                    // so TeX reports log paths relative to stageSourceDir.
+                    active?.parser.setWorkingDirectory(isLatexmk ? stageSourceDir : target.projectRoot)
                     let request = BuildProcessRequest(
                         buildID: id,
                         stageIndex: index,
                         command: .direct(plan),
                         projectRoot: target.projectRoot,
-                        sourceDirectory: try sourceDirectory(for: target)
+                        sourceDirectory: stageSourceDir
                     )
                     let result = try await executor.execute(request) { output in
                         await self.receive(output, for: id, eventHandler: eventHandler)
@@ -542,12 +553,21 @@ public actor BuildOrchestrator {
                 await eventHandler(.stageStarted(index: 0, tool: nil))
                 // The callback itself may cancel; never launch after it.
                 try ensureNotCancelled(id: id)
+                active?.currentStageIsLatexmk = false
+                let customWorkingDir: URL = switch command.workingDirectory {
+                case .projectRoot: target.projectRoot
+                case .sourceDirectory: stageSourceDir
+                case let .explicit(path):
+                    path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true)
+                        : target.projectRoot.appendingPathComponent(path, isDirectory: true)
+                }
+                active?.parser.setWorkingDirectory(customWorkingDir)
                 let request = BuildProcessRequest(
                     buildID: id,
                     stageIndex: 0,
                     command: .loginShell(command),
                     projectRoot: target.projectRoot,
-                    sourceDirectory: try sourceDirectory(for: target)
+                    sourceDirectory: stageSourceDir
                 )
                 let result = try await executor.execute(request) { output in
                     await self.receive(output, for: id, eventHandler: eventHandler)
@@ -567,12 +587,15 @@ public actor BuildOrchestrator {
         }
 
         await flushParser(for: id, eventHandler: eventHandler)
+        if active?.latexmkMovedOutput == true { ownership.noteLatexmkMovedOutput() }
+        if active?.loggedOutputWritten == true { ownership.noteLoggedOutputWritten() }
         let cancelled = active?.cancellationRequested == true
 
         if cancelled {
             let disposition = try await restoreForBuild(
                 id: id,
                 previous: &preexistingPDF,
+                syncTeX: preexistingSyncTeX,
                 outputURL: outputURL,
                 ownership: ownership,
                 eventHandler: eventHandler
@@ -584,6 +607,7 @@ public actor BuildOrchestrator {
             let disposition = try await restoreForBuild(
                 id: id,
                 previous: &preexistingPDF,
+                syncTeX: preexistingSyncTeX,
                 outputURL: outputURL,
                 ownership: ownership,
                 eventHandler: eventHandler
@@ -593,11 +617,12 @@ public actor BuildOrchestrator {
             throw stageFailure!
         }
         // Above the cap the PDF stays on disk and no bytes are kept. An
-        // empty file is no PDF (MAC-23).
-        guard let result = try? readBuildPDF(outputURL), result.keptOnDisk || result.bytes?.isEmpty == false else {
+        // empty or non-%PDF file is no PDF (MAC-23, R6M-84).
+        guard let result = try? readBuildPDF(outputURL), hasPDFHeader(result, at: outputURL) else {
             let disposition = try await restoreForBuild(
                 id: id,
                 previous: &preexistingPDF,
+                syncTeX: preexistingSyncTeX,
                 outputURL: outputURL,
                 ownership: ownership,
                 eventHandler: eventHandler
@@ -674,18 +699,120 @@ public actor BuildOrchestrator {
         eventHandler: EventHandler
     ) async {
         guard self.active?.id == id else { return }
-        let text = String(decoding: output.bytes, as: UTF8.self)
-        let log = BuildLogEntry(sequence: logSequence, channel: output.channel, text: text)
-        logSequence += 1
+        let text = decodeStreamingUTF8(output.bytes, channel: output.channel)
+        scanProvenance(output.bytes, channel: output.channel)
         let parsed = self.active?.parser.consume(output.bytes, channel: output.channel) ?? []
-        await eventHandler(.log(log))
+        if !text.isEmpty {
+            let log = BuildLogEntry(sequence: logSequence, channel: output.channel, text: text)
+            logSequence += 1
+            await eventHandler(.log(log))
+        }
         await emit(parsed, for: id, eventHandler: eventHandler)
     }
 
     private func flushParser(for id: BuildID, eventHandler: EventHandler) async {
         guard self.active?.id == id else { return }
+        for channel in [BuildLogChannel.standardOutput, .standardError, .system] {
+            if let carry = self.active?.logUTF8Carry.removeValue(forKey: channel), !carry.isEmpty {
+                let text = String(decoding: carry, as: UTF8.self)
+                let log = BuildLogEntry(sequence: logSequence, channel: channel, text: text)
+                logSequence += 1
+                await eventHandler(.log(log))
+            }
+            if let tail = self.active?.provenanceBuffers.removeValue(forKey: channel), !tail.isEmpty {
+                scanProvenanceLine(String(decoding: tail, as: UTF8.self))
+            }
+        }
         let parsed = self.active?.parser.finish() ?? []
         await emit(parsed, for: id, eventHandler: eventHandler)
+    }
+
+    /// R6M-66: carries an incomplete trailing UTF-8 sequence (1–3 bytes) into
+    /// the next chunk on the same channel so multi-byte characters split across
+    /// pipe reads never turn into U+FFFD in the Build Log.
+    private func decodeStreamingUTF8(_ bytes: Data, channel: BuildLogChannel) -> String {
+        guard var carry = active?.logUTF8Carry.removeValue(forKey: channel) else {
+            return splitAndDecodeUTF8(bytes, channel: channel)
+        }
+        carry.append(bytes)
+        return splitAndDecodeUTF8(carry, channel: channel)
+    }
+
+    private func splitAndDecodeUTF8(_ data: Data, channel: BuildLogChannel) -> String {
+        let count = data.count
+        guard count > 0 else { return "" }
+        let start = data.startIndex
+        let lastByte = data[data.index(start, offsetBy: count - 1)]
+        if lastByte < 0x80 {
+            return String(decoding: data, as: UTF8.self)
+        }
+        let minPos = max(0, count - 4)
+        var pos = count - 1
+        while pos > minPos && (data[data.index(start, offsetBy: pos)] & 0xC0) == 0x80 {
+            pos -= 1
+        }
+        let lead = data[data.index(start, offsetBy: pos)]
+        let expected: Int
+        if (lead & 0xE0) == 0xC0 {
+            expected = 2
+        } else if (lead & 0xF0) == 0xE0 {
+            expected = 3
+        } else if (lead & 0xF8) == 0xF0 {
+            expected = 4
+        } else {
+            return String(decoding: data, as: UTF8.self)
+        }
+        let available = count - pos
+        if available < expected {
+            let splitIndex = data.index(start, offsetBy: pos)
+            active?.logUTF8Carry[channel] = Data(data[splitIndex...])
+            return pos == 0 ? "" : String(decoding: data[..<splitIndex], as: UTF8.self)
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func scanProvenance(_ bytes: Data, channel: BuildLogChannel) {
+        var buffer = active?.provenanceBuffers.removeValue(forKey: channel) ?? Data()
+        buffer.append(bytes)
+        var start = buffer.startIndex
+        while let newline = buffer[start...].firstIndex(of: 0x0A) {
+            var lineData = buffer[start..<newline]
+            if lineData.last == 0x0D { lineData = lineData.dropLast() }
+            scanProvenanceLine(String(decoding: lineData, as: UTF8.self))
+            start = buffer.index(after: newline)
+        }
+        if start > buffer.startIndex { buffer.removeSubrange(..<start) }
+        if buffer.count <= 4096 {
+            active?.provenanceBuffers[channel] = buffer
+        }
+    }
+
+    private func scanProvenanceLine(_ line: String) {
+        guard let outputName = active?.outputPDFName, !outputName.isEmpty else { return }
+        func matchesOutput(_ raw: Substring) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "'\"")))
+            return trimmed == outputName || trimmed.hasSuffix("/" + outputName)
+        }
+        // R6M-17: latexmk with $aux_dir moves the PDF into place via rename
+        // and logs "Latexmk: Moving 'aux/main.pdf' to 'main.pdf'".
+        if active?.currentStageIsLatexmk == true,
+           let moveRange = line.range(of: "Latexmk: Moving "),
+           let toRange = line.range(of: " to ", range: moveRange.upperBound..<line.endIndex) {
+            let destination = line[toRange.upperBound...]
+            if matchesOutput(destination) {
+                active?.latexmkMovedOutput = true
+                active?.loggedOutputWritten = true
+            }
+        }
+        // R6BM-04: TeX engines log "Output written on <path> (...)" when they
+        // actually create/write the PDF.
+        if let writtenRange = line.range(of: "Output written on ") {
+            let rest = line[writtenRange.upperBound...]
+            let target = rest.range(of: " (").map { rest[..<$0.lowerBound] } ?? rest
+            if matchesOutput(target) {
+                active?.loggedOutputWritten = true
+            }
+        }
     }
 
     private func emit(
@@ -755,7 +882,9 @@ public actor BuildOrchestrator {
             // latexmk owns bibliography/index dependencies and reruns. -cd
             // keeps relative inputs and output files beside the main source,
             // even when the workspace contains a nested manuscript directory.
-            return try DirectCommandPlan(executable: "latexmk", arguments: [engine, "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + latexFlags + outdirArguments(for: target) + [target.sourcePath])
+            // R6M-65: pass `source` (with `./` when a leading folder starts
+            // with `-`) so latexmk never reads `-notes/main.tex` as an option.
+            return try DirectCommandPlan(executable: "latexmk", arguments: [engine, "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + latexFlags + outdirArguments(for: target) + [source])
         case .bibtex:
             return try DirectCommandPlan(executable: "bibtex", arguments: [Self.pathArgument(jobName(for: target))])
         case .makeindex:
@@ -930,15 +1059,100 @@ public actor BuildOrchestrator {
         return PDFSnapshot(bytes: data, identity: identity)
     }
 
-    /// A backup this orchestrator kept is a restore that never finished: the
-    /// next build moves it back first, and fails while it cannot.
-    private func finishKeptPDFRestore(_ url: URL) throws {
-        guard unfinishedRestores.contains(url) else { return }
-        let backup = Self.keptPDFBackup(url)
-        if rename(backup.path, url.path) != 0, fileManager.fileExists(atPath: backup.path) {
-            throw BuildOrchestratorError.artifactRestorationFailed
+    private static let pdfHeader = Data("%PDF".utf8)
+
+    private func hasPDFHeader(_ snapshot: PDFSnapshot, at url: URL) -> Bool {
+        if let bytes = snapshot.bytes {
+            return bytes.starts(with: Self.pdfHeader)
         }
-        unfinishedRestores.remove(url)
+        guard snapshot.keptOnDisk,
+              let handle = try? FileHandle(forReadingFrom: url),
+              let header = try? handle.read(upToCount: Self.pdfHeader.count) else {
+            return false
+        }
+        try? handle.close()
+        return header == Self.pdfHeader
+    }
+
+    private func fileHasPDFHeader(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url),
+              let header = try? handle.read(upToCount: Self.pdfHeader.count) else {
+            return false
+        }
+        try? handle.close()
+        return header == Self.pdfHeader
+    }
+
+    /// Snapshot of a SyncTeX companion file (`.synctex.gz` / `.synctex`) taken
+    /// before a build so a failed or cancelled build restores it alongside the
+    /// PDF (R6M-68).
+    private struct CompanionSnapshot: Sendable {
+        let url: URL
+        let bytes: Data?
+    }
+
+    private func snapshotSyncTeXCompanions(for outputURL: URL) -> [CompanionSnapshot] {
+        let base = outputURL.deletingPathExtension()
+        return ["synctex.gz", "synctex"].map { ext in
+            let url = base.appendingPathExtension(ext)
+            if let read = FileStamp.readRegularFile(url), read.data.count <= Self.maxBuildPDFBytes {
+                return CompanionSnapshot(url: url, bytes: read.data)
+            }
+            return CompanionSnapshot(url: url, bytes: nil)
+        }
+    }
+
+    private func restoreSyncTeXCompanions(_ snapshots: [CompanionSnapshot]) {
+        for snapshot in snapshots {
+            if let bytes = snapshot.bytes {
+                if let current = FileStamp.readRegularFile(snapshot.url), current.data == bytes {
+                    continue
+                }
+                if (try? bytes.write(to: snapshot.url, options: .atomic)) == nil {
+                    _ = unlink(snapshot.url.path)
+                }
+            } else if let current = try? FileStamp.of(snapshot.url), current.isRegularFile {
+                _ = unlink(snapshot.url.path)
+            }
+        }
+    }
+
+    /// A backup this orchestrator kept is a restore that never finished: the
+    /// next build moves it back first, and fails while it cannot. If the user
+    /// repaired or replaced the target since the failed restore (R6BM-05), the
+    /// backup moves beside it instead of overwriting the repair.
+    private func finishKeptPDFRestore(_ url: URL) throws {
+        guard let failedStamp = unfinishedRestores[url] else { return }
+        let backup = Self.keptPDFBackup(url)
+        guard fileManager.fileExists(atPath: backup.path) else {
+            unfinishedRestores.removeValue(forKey: url)
+            return
+        }
+        let currentStamp = try stamp(url)
+        if currentStamp == failedStamp {
+            if rename(backup.path, url.path) != 0, fileManager.fileExists(atPath: backup.path) {
+                throw BuildOrchestratorError.artifactRestorationFailed
+            }
+        } else {
+            guard let copy = nextKeptBesideURL(for: url) else {
+                throw BuildOrchestratorError.artifactRestorationFailed
+            }
+            do {
+                try fileManager.moveItem(at: backup, to: copy)
+            } catch {
+                throw BuildOrchestratorError.artifactRestorationFailed
+            }
+        }
+        unfinishedRestores.removeValue(forKey: url)
+    }
+
+    private func nextKeptBesideURL(for url: URL) -> URL? {
+        let stem = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension.isEmpty ? "" : "." + url.pathExtension
+        let directory = url.deletingLastPathComponent()
+        return (1...99).lazy
+            .map { directory.appendingPathComponent("\(stem) (before failed build\($0 == 1 ? "" : " \($0)"))\(ext)") }
+            .first { !self.fileManager.fileExists(atPath: $0.path) }
     }
 
     /// A build that died with its process left its backup behind: remove the
@@ -994,7 +1208,12 @@ public actor BuildOrchestrator {
     /// A folder, a link or a file another program saved over the output
     /// while the build ran is left as found and never deleted; the PDF from
     /// before the build is kept beside it.
-    private func rollBack(_ previous: inout PDFSnapshot, at url: URL, ownership: OutputOwnership) throws -> BuildArtifactDisposition {
+    private func rollBack(
+        _ previous: inout PDFSnapshot,
+        syncTeX: [CompanionSnapshot],
+        at url: URL,
+        ownership: OutputOwnership
+    ) throws -> BuildArtifactDisposition {
         func disposition(_ discarded: Bool) -> BuildArtifactDisposition {
             previous.exists || lastSuccessfulPDFPath == url
                 ? .preservedLastSuccessfulPDF(partialOutputWasDiscarded: discarded)
@@ -1002,13 +1221,20 @@ public actor BuildOrchestrator {
         }
         guard let current = try stamp(url) else {
             if previous.exists { try putBack(&previous, at: url) }
+            restoreSyncTeXCompanions(syncTeX)
             return disposition(previous.exists)
         }
-        guard current.isRegularFile, ownership.owns(current.identity, found: previous.identity) else {
+        let currentIsPDF = current.isRegularFile && fileHasPDFHeader(url)
+        guard current.isRegularFile,
+              ownership.owns(current.identity, found: previous.identity, currentIsPDF: currentIsPDF) else {
             throw keepBeside(&previous, replacedAt: url)
         }
-        if unchanged(previous, at: url) { return disposition(false) }
+        if unchanged(previous, at: url) {
+            restoreSyncTeXCompanions(syncTeX)
+            return disposition(false)
+        }
         try putBack(&previous, at: url)
+        restoreSyncTeXCompanions(syncTeX)
         return disposition(true)
     }
 
@@ -1034,12 +1260,7 @@ public actor BuildOrchestrator {
     /// write. The PDF from before the build moves to a new name beside it.
     private func keepBeside(_ previous: inout PDFSnapshot, replacedAt url: URL) -> BuildOrchestratorError {
         guard previous.exists else { return .outputReplacedDuringBuild(path: url.lastPathComponent, keptAs: nil) }
-        let stem = url.deletingPathExtension().lastPathComponent
-        let ext = url.pathExtension.isEmpty ? "" : "." + url.pathExtension
-        let directory = url.deletingLastPathComponent()
-        guard let copy = (1...99).lazy
-            .map({ directory.appendingPathComponent("\(stem) (before failed build\($0 == 1 ? "" : " \($0)"))\(ext)") })
-            .first(where: { !self.fileManager.fileExists(atPath: $0.path) }) else {
+        guard let copy = nextKeptBesideURL(for: url) else {
             return .artifactRestorationFailed
         }
         do {
@@ -1080,15 +1301,16 @@ public actor BuildOrchestrator {
     private func restoreForBuild(
         id: BuildID,
         previous: inout PDFSnapshot,
+        syncTeX: [CompanionSnapshot],
         outputURL: URL,
         ownership: OutputOwnership,
         eventHandler: EventHandler
     ) async throws -> BuildArtifactDisposition {
         do {
-            return try rollBack(&previous, at: outputURL, ownership: ownership)
+            return try rollBack(&previous, syncTeX: syncTeX, at: outputURL, ownership: ownership)
         } catch {
             // The restore failed: the backup may be the only copy left, so it stays.
-            if previous.backup != nil { unfinishedRestores.insert(outputURL) }
+            if previous.backup != nil { unfinishedRestores[outputURL] = try? FileStamp.of(outputURL) }
             previous.backup = nil
             let discarded = (error as? BuildOrchestratorError) == .artifactRestorationFailed
             let lifecycle = BuildLifecycle.failed(
@@ -1125,6 +1347,12 @@ public actor BuildOrchestrator {
         var issues: [BuildIssueRecord]
         var issueKeys: Set<IssueKey>
         let eventHandler: EventHandler
+        let outputPDFName: String
+        var logUTF8Carry: [BuildLogChannel: Data] = [:]
+        var provenanceBuffers: [BuildLogChannel: Data] = [:]
+        var currentStageIsLatexmk = false
+        var latexmkMovedOutput = false
+        var loggedOutputWritten = false
     }
 
     private struct IssueKey: Hashable, Sendable {
@@ -1146,26 +1374,50 @@ public actor BuildOrchestrator {
 
 /// Which file at the output after a failed build is the build's own,
 /// besides the one it found.
-private enum OutputOwnership {
-    /// TeX engines and latexmk rewrite the file they found in place, so
-    /// only a file where there was none is new and theirs.
-    case foundFile
-    /// A configured command may install its output by rename: any file.
-    case anyFile
-    /// What the executor renamed into place, and nothing else.
-    case placed(Set<FileIdentity>)
+private struct OutputOwnership {
+    enum Mode {
+        /// Local builds own the inode they found, a new inode proven moved by
+        /// latexmk (R6M-17), or (when no PDF existed before) proven run output
+        /// or non-PDF partial bytes — never an unclaimed valid PDF (R6BM-03,
+        /// R6BM-04).
+        case foundFile
+        /// What the executor renamed into place (remote fetch), and nothing else.
+        case placed(Set<FileIdentity>)
+    }
+
+    var mode: Mode
+    var latexmkMovedOutput = false
+    var loggedOutputWritten = false
+
+    static var foundFile: Self { Self(mode: .foundFile) }
 
     mutating func add(_ placed: Set<FileIdentity>?) {
         guard let placed else { return }
-        if case let .placed(earlier) = self { self = .placed(earlier.union(placed)) } else { self = .placed(placed) }
+        if case let .placed(earlier) = mode {
+            mode = .placed(earlier.union(placed))
+        } else {
+            mode = .placed(placed)
+        }
     }
 
-    func owns(_ current: FileIdentity, found: FileIdentity?) -> Bool {
+    mutating func noteLatexmkMovedOutput() {
+        latexmkMovedOutput = true
+        loggedOutputWritten = true
+    }
+
+    mutating func noteLoggedOutputWritten() {
+        loggedOutputWritten = true
+    }
+
+    func owns(_ current: FileIdentity, found: FileIdentity?, currentIsPDF: Bool) -> Bool {
         if current == found { return true }
-        switch self {
-        case .foundFile: return found == nil
-        case .anyFile: return true
-        case let .placed(placed): return placed.contains(current)
+        switch mode {
+        case .foundFile:
+            if latexmkMovedOutput { return true }
+            if found == nil { return loggedOutputWritten || !currentIsPDF }
+            return false
+        case let .placed(placed):
+            return placed.contains(current)
         }
     }
 }

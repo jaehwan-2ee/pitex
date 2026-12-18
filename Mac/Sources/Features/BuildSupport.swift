@@ -350,6 +350,14 @@ struct TeXProjectResolver {
         var hasHint = false
         while let next = rootHint(file) {
             hasHint = true
+            // R6BM-08: a verified main naming itself in `% !TeX root` is a
+            // terminal root directive, not a cycle.
+            if next == file {
+                guard isMain(file), Self.isReadableFile(file) else {
+                    throw ResolutionError.invalidRoot
+                }
+                return file
+            }
             guard seen.insert(next).inserted, Self.isReadableFile(next) else {
                 throw ResolutionError.invalidRoot
             }
@@ -925,13 +933,19 @@ extension WorkspaceModel {
     /// Schedules a final build after explicit remote save already uploaded.
     /// The main is taken now: the run builds it even if another main is
     /// activated while it waits or saves.
-    func requestFinalBuild() async {
+    func requestFinalBuild(target requestedTarget: URL? = nil) async {
         let context = projectGeneration
         let editor = environment?.editor
-        let target = buildSourceURL()
+        let target = requestedTarget ?? buildSourceURL()
         await editor?.flushPendingChanges()
         guard projectGeneration == context, environment?.editor === editor else { return }
-        performLiveRequests(liveScheduler.requestManual(target: target))
+        let requests = liveScheduler.requestManual(target: target)
+        // R6M-34: if a prior manual run still holds the slot across a project
+        // switch, surface the busy state so Cancel is reachable.
+        if liveScheduler.active != nil {
+            if case .building = buildState {} else { buildState = .building }
+        }
+        performLiveRequests(requests)
     }
 
     func cancelBuild() async {
@@ -943,7 +957,7 @@ extension WorkspaceModel {
 
     var isBuilding: Bool {
         if case .building = buildState { return true }
-        return false
+        return liveScheduler.active != nil
     }
 
     // MARK: - Live-compile scheduling
@@ -1089,6 +1103,10 @@ extension WorkspaceModel {
         // The slot is free now — nil the id before any dispatched start
         // assigns its own.
         activeBuildID = nil
+        if liveScheduler.active == nil {
+            activeBuildTask = nil
+            objectWillChange.send()
+        }
         if status != .current(token), liveScheduler.active == nil, isBuilding {
             // Superseded with no follow-up dispatched — drop the busy
             // state this run set without publishing its artifacts.
@@ -1178,7 +1196,7 @@ extension WorkspaceModel {
         // A manual run builds the main it was asked for; activating another
         // main during the save does not redirect it.
         guard case .ready = phase,
-              let sourceURL = remoteBuild ? remoteSavedBuildTarget : (token.target ?? buildSourceURL()) else {
+              let sourceURL = remoteBuild ? (token.target ?? remoteSavedBuildTarget) : (token.target ?? buildSourceURL()) else {
             let reason = buildTargetMessage ?? WorkspaceBuildError.noActiveDocument.localizedDescription
             // Every UI side effect sits inside the context check: a manual
             // run retired by a workspace close must not open panels in the
@@ -1324,25 +1342,16 @@ extension WorkspaceModel {
             }
             // {outdir} maps the run's own output folder — the source
             // directory for a manual build, .pitex-live/… for a live one.
+            // R6M-49: the stock tectonic preset always quotes `{file}` so
+            // spaces and shell metacharacters survive the login shell.
             let outdir = buildDirectory ?? (stem as NSString).deletingLastPathComponent
-            let command: String
-            if live {
-                // Live placeholders are always quoted POSIX words — a
-                // spaced or apostrophed source name must survive the
-                // login shell, and "{outdir}" collapses instead of
-                // nesting inside the user's own quotes.
-                command = BuildCommandPlaceholders.expand(
-                    template,
-                    file: relativeSource,
-                    filename: stem,
-                    outdir: outdir.isEmpty ? "." : outdir
-                )
-            } else {
-                command = BuildCommandPlaceholders.expand(
-                    template, file: relativeSource, filename: stem,
-                    outdir: outdir.isEmpty ? "." : outdir, quotePaths: false
-                )
-            }
+            let command = BuildCommandPlaceholders.expand(
+                template,
+                file: relativeSource,
+                filename: stem,
+                outdir: outdir.isEmpty ? "." : outdir,
+                quotePaths: live || commandText == Self.tectonicPreset
+            )
             guard let plan = try? LoginShellCommandPlan(
                 shellExecutable: settings.customShellExecutable,
                 command: command,
@@ -1438,6 +1447,14 @@ extension WorkspaceModel {
                 // verify ownership again before publishing this run's PDF.
                 guard runStillCurrent(token, context: context, root: root) else { break }
                 latestBuiltPDF = BuiltPDF(path: outputPDF, source: relativeSource)
+                // R6M-69, R6BM-19: a newer manual build supersedes any older
+                // compiler-live PDF for this main so reopen/tab-switch never
+                // falls back to stale live output.
+                if !live {
+                    let staleLive = Self.livePDFPath(forSourcePath: relativeSource)
+                    let staleStem = (staleLive as NSString).deletingPathExtension
+                    BuildOutputCleaner.clean([staleLive, "\(staleStem).synctex.gz", "\(staleStem).synctex"], in: root)
+                }
                 // nil above the in-memory cap: the PDF stays on disk, unread.
                 guard let pdfData = kept else {
                     // An older PDF is not left on screen as this build's.
