@@ -63,6 +63,116 @@ final class SettingsValidationTests: XCTestCase {
         XCTAssertTrue(try build.with(customShellAcknowledged: true).customShellAcknowledged)
     }
 
+    func testDecodesLinuxSnakeCasePersistedSettings() throws {
+        let linuxJSON = """
+        {
+          "editor": {
+            "font_size": 18,
+            "tab_width": 2,
+            "wraps_lines": false,
+            "completes_delimiters": true,
+            "inserts_spaces": false
+          },
+          "build": {
+            "engine": "xeLaTeX",
+            "stops_after_first_error": true,
+            "shell_execution": "disabled",
+            "custom_shell_acknowledged": false
+          },
+          "pdf": {
+            "auto_reload_after_build": false,
+            "highlights_sync_location": true,
+            "page_layout": "twoUp"
+          },
+          "diagnostics_consent": {
+            "evidence_logging": "granted",
+            "debug_logging": "notGranted"
+          },
+          "project": {
+            "restores_last_project": true,
+            "autosaves_documents": false,
+            "root_file_behavior": "useLastSuccessful"
+          }
+        }
+        """
+        let decoded = try decode(PersistedSettings.self, linuxJSON)
+        XCTAssertEqual(decoded.editor.fontSize, 18)
+        XCTAssertEqual(decoded.editor.tabWidth, 2)
+        XCTAssertFalse(decoded.editor.wrapsLines)
+        XCTAssertFalse(decoded.editor.insertsSpaces)
+        XCTAssertEqual(decoded.build.engine, .xeLaTeX)
+        XCTAssertTrue(decoded.build.stopsAfterFirstError)
+        XCTAssertEqual(decoded.build.shellExecution, .disabled)
+        XCTAssertEqual(decoded.pdf.pageLayout, .twoUp)
+        XCTAssertEqual(decoded.diagnosticsConsent.evidenceLogging, .granted)
+        XCTAssertEqual(decoded.project.rootFileBehavior, .useLastSuccessful)
+
+        // Encoding back preserves macOS canonical camelCase and {"disabled":{}}.
+        let reencoded = try JSONEncoder().encode(decoded)
+        let text = String(data: reencoded, encoding: .utf8) ?? ""
+        XCTAssertTrue(text.contains("\"disabled\":{}"))
+        XCTAssertEqual(try JSONDecoder().decode(PersistedSettings.self, from: reencoded), decoded)
+    }
+
+    func testBackupExportImportRoundTripsDataValuedKeysIncludingSSHConnections() throws {
+        let settingsData = try JSONEncoder().encode(PersistedSettings(
+            editor: try EditorPreferences(fontSize: 16, tabWidth: 2)
+        ))
+        let sshJSON = #"[{"id":"11111111-1111-1111-1111-111111111111","name":"Lab server","destination":"lab.example.com","user":null}]"#
+        let domain: [String: Any] = [
+            SettingsBackupCodec.settingsKey: settingsData,
+            SettingsBackupCodec.sshConnectionsKey: Data(sshJSON.utf8),
+            "pitex.pref.editor.vimMode": true,
+            "ai.secretToken": "excluded",
+        ]
+
+        let exported = try SettingsBackupCodec.export(domain: domain)
+        let plan = try SettingsBackupCodec.prepareImport(exported)
+
+        XCTAssertTrue(plan.skippedKeys.isEmpty)
+        XCTAssertNil(plan.values["ai.secretToken"])
+        XCTAssertEqual(plan.values["pitex.pref.editor.vimMode"] as? Bool, true)
+        XCTAssertNotNil(plan.values[SettingsBackupCodec.settingsKey] as? Data)
+        let importedSSH = try XCTUnwrap(plan.values[SettingsBackupCodec.sshConnectionsKey] as? Data)
+        let decodedSSH = try JSONSerialization.jsonObject(with: importedSSH) as? [[String: Any]]
+        XCTAssertEqual(decodedSSH?.count, 1)
+        XCTAssertEqual(decodedSSH?.first?["name"] as? String, "Lab server")
+    }
+
+    func testBackupImportSkipsUnrecognizedForeignSettingsBlobWithoutRejectingPortableKeys() throws {
+        let foreignBackup = """
+        {
+          "format": "pitex-settings",
+          "version": 1,
+          "preferences": {
+            "dev.pitex.settings": {"future_schema_v99": true},
+            "pitex.pref.editor.vimMode": true,
+            "pitex.pref.editor.autoSave": true
+          }
+        }
+        """
+        let plan = try SettingsBackupCodec.prepareImport(Data(foreignBackup.utf8))
+        XCTAssertEqual(plan.skippedKeys, [SettingsBackupCodec.settingsKey])
+        XCTAssertNil(plan.values[SettingsBackupCodec.settingsKey])
+        XCTAssertEqual(plan.values["pitex.pref.editor.vimMode"] as? Bool, true)
+        XCTAssertEqual(plan.values["pitex.pref.editor.autoSave"] as? Bool, true)
+    }
+
+    func testBackupImportRejectsNestedNullsBeforeWriting() {
+        let payloads = [
+            #"{"preferences":{"pitex.pref.example":[null]}}"#,
+            #"{"preferences":{"pitex.pref.example":{"nested":[1,null]}}}"#,
+            #"{"preferences":{"pitex.pref.editor.vimMode":true,"pitex.pref.bad":[null]}}"#,
+        ]
+        for payload in payloads {
+            XCTAssertThrowsError(try SettingsBackupCodec.prepareImport(Data(payload.utf8))) { error in
+                guard case SettingsBackupError.invalidPreferenceValue = error else {
+                    return XCTFail("Expected invalidPreferenceValue, got \(error)")
+                }
+            }
+        }
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
         try JSONDecoder().decode(type, from: Data(json.utf8))
     }
