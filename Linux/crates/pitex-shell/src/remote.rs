@@ -233,4 +233,122 @@ mod tests {
         assert_eq!(std::fs::read_to_string(calls).unwrap(), "call\n");
         assert_eq!(std::fs::read_to_string(cached_file).unwrap(), "% cached edit\n");
     }
+
+    /// R6B-45: Reopening the same remote folder with a connection that differs
+    /// only in `identity_file` must rebind the shared sync client.
+    #[test]
+    fn reopening_mirror_with_different_identity_rebinds_client() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temporary = TempDir(std::env::temp_dir().join(format!(
+            "pitex-remote-id-{}-{nonce}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&temporary.0).unwrap();
+        let store = std::fs::canonicalize(&temporary.0).unwrap().join("store");
+
+        let conn_one = SshConnection::new(
+            "lab",
+            "host.example.invalid",
+            Some("alice".into()),
+            Some(2222),
+            Some("/keys/one".into()),
+        );
+        let conn_two = SshConnection::new(
+            "lab",
+            "host.example.invalid",
+            Some("alice".into()),
+            Some(2222),
+            Some("/keys/two".into()),
+        );
+
+        let mirror_one =
+            RemoteMirror::prepare(RemoteProject::new(conn_one, "/paper"), &store).unwrap();
+        let ws_one = RemoteWorkspace::new(mirror_one.clone());
+        assert_eq!(
+            ws_one.sync.client.connection.identity_file.as_deref(),
+            Some("/keys/one")
+        );
+        drop(ws_one);
+
+        let mirror_two =
+            RemoteMirror::prepare(RemoteProject::new(conn_two, "/paper"), &store).unwrap();
+        assert_eq!(mirror_one.directory, mirror_two.directory);
+        let loaded = RemoteMirror::containing(&mirror_two.root(), &store).unwrap();
+        let ws_two = RemoteWorkspace::new(loaded);
+        assert_eq!(
+            ws_two.project.connection.identity_file.as_deref(),
+            Some("/keys/two")
+        );
+        assert_eq!(
+            ws_two.sync.client.connection.identity_file.as_deref(),
+            Some("/keys/two")
+        );
+    }
+
+    /// R6B-46: Pulling an unchanged device file whose local mirror copy was
+    /// removed must re-download and restore the missing local file.
+    #[test]
+    fn opening_remote_project_restores_locally_missing_unchanged_file() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temporary = TempDir(std::env::temp_dir().join(format!(
+            "pitex-remote-restore-{}-{nonce}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&temporary.0).unwrap();
+        let root_tmp = std::fs::canonicalize(&temporary.0).unwrap();
+        let store = root_tmp.join("store");
+        let device_root = root_tmp.join("device");
+        std::fs::create_dir_all(&device_root).unwrap();
+        let content = b"% chapter restored from device\n";
+        std::fs::write(device_root.join("chapter.tex"), content).unwrap();
+
+        let connection = SshConnection::new("test", "unused.test", None, None, None);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(connection.clone(), device_root.to_str().unwrap()),
+            &store,
+        )
+        .unwrap();
+
+        // Seed manifest as if chapter.tex was previously synced, while deleting
+        // chapter.tex from the local mirror.
+        let mut manifest = std::collections::HashMap::new();
+        manifest.insert("chapter.tex".to_string(), remote_core::sha256_hex(content));
+        std::fs::write(
+            mirror.manifest_path(),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(!mirror.root().join("chapter.tex").exists());
+
+        // Fake ssh executes the remote command locally via /bin/sh -c.
+        let executable = root_tmp.join("ssh");
+        crate::write_test_executable(
+            &executable,
+            "#!/bin/sh\nwhile [ \"$#\" -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+            0o700,
+        );
+        let mut client = SshClient::new(connection);
+        client.ssh_executable = executable;
+        client.control_directory = None;
+        RemoteSync::install(mirror.clone(), client, Some(Arc::new(SharedGate)));
+
+        let RemoteOpen::Ready(workspace) = begin_remote_session_in_store(&mirror.root(), &store) else {
+            panic!("remote project should open");
+        };
+        assert!(
+            matches!(workspace.status, RemoteStatus::Synced),
+            "{:?}",
+            workspace.status
+        );
+        assert_eq!(
+            std::fs::read(mirror.root().join("chapter.tex")).unwrap(),
+            content
+        );
+    }
 }
