@@ -187,27 +187,32 @@ enum GitRunner {
         }
     }
 
+    enum SnapshotOutcome: Sendable {
+        case ok(String)
+        case failed(String)
+    }
+
     /// Captures status, index entries, and worktree blob hashes for a Changes
     /// row so Discard refuses if anything under the row changed since the
     /// confirmation opened.
-    static func rowSnapshot(_ change: GitChange, in root: URL, remote: RemoteSync?) async -> Swift.Result<String, String> {
+    static func rowSnapshot(_ change: GitChange, in root: URL, remote: RemoteSync?) async -> SnapshotOutcome {
         let status = await run(GitSupport.snapshotStatusArgs(change), in: root, remote: remote, timeout: .seconds(30))
-        guard status.code == 0 else { return .failure(status.errorText) }
+        guard status.code == 0 else { return .failed(status.errorText) }
         let index = await run(GitSupport.snapshotIndexArgs(change), in: root, remote: remote, timeout: .seconds(30))
-        guard index.code == 0 else { return .failure(index.errorText) }
+        guard index.code == 0 else { return .failed(index.errorText) }
         var snapshot = index.stdout + "\0\0" + status.stdout
         let files = GitSupport.snapshotFiles(status.stdout, indexOutput: index.stdout)
         var offset = 0
         while offset < files.count {
-            guard !Task.isCancelled else { return .failure("Git request cancelled") }
+            guard !Task.isCancelled else { return .failed("Git request cancelled") }
             let end = min(offset + 200, files.count)
             let chunk = Array(files[offset ..< end])
             let hashed = await run(GitSupport.hashObjectArgs(chunk), in: root, remote: remote, timeout: .seconds(30))
-            guard hashed.code == 0 else { return .failure(hashed.errorText) }
+            guard hashed.code == 0 else { return .failed(hashed.errorText) }
             snapshot += "\0\0" + hashed.stdout
             offset = end
         }
-        return .success(snapshot)
+        return .ok(snapshot)
     }
 }
 
@@ -730,7 +735,7 @@ extension WorkspaceModel {
     func discardGit(
         _ change: GitChange,
         expectedRoot: String? = nil,
-        snapshotTask: Task<Swift.Result<String, String>, Never>? = nil
+        snapshotTask: Task<GitRunner.SnapshotOutcome, Never>? = nil
     ) {
         let remoteSync = remote?.sync
         let steps = GitSupport.discardSteps(change)
@@ -742,8 +747,8 @@ extension WorkspaceModel {
             let expectedSnapshot: String?
             if let snapshotTask {
                 switch await snapshotTask.value {
-                case let .success(snap): expectedSnapshot = snap
-                case let .failure(err): return err
+                case let .ok(snap): expectedSnapshot = snap
+                case let .failed(err): return err
                 }
             } else {
                 expectedSnapshot = nil
@@ -755,11 +760,11 @@ extension WorkspaceModel {
             }
             if let expectedSnapshot {
                 switch await GitRunner.rowSnapshot(change, in: root, remote: remoteSync) {
-                case let .success(current) where current == expectedSnapshot:
+                case let .ok(current) where current == expectedSnapshot:
                     break
-                case .success:
+                case .ok:
                     return GitSupport.rowChangedSincePromptMessage(change.path)
-                case let .failure(err):
+                case let .failed(err):
                     return err
                 }
             }
@@ -1234,7 +1239,7 @@ struct GitIntegrationView: View {
     private struct DiscardPrompt {
         let change: GitChange
         let root: String
-        let snapshotTask: Task<Swift.Result<String, String>, Never>
+        let snapshotTask: Task<GitRunner.SnapshotOutcome, Never>
     }
 
     @State private var discardPrompt: DiscardPrompt?

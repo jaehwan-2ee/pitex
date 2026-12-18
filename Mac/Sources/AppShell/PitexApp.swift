@@ -3116,7 +3116,7 @@ final class WorkspaceModel: ObservableObject {
     private nonisolated static func isOversizedRegularPDF(_ url: URL) -> Bool {
         var info = stat()
         guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
-        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return false }
         defer { _ = close(fd) }
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
@@ -4577,6 +4577,11 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    private final class BibliographyMutationBox<Value>: @unchecked Sendable {
+        var value: Value?
+        var error: Error?
+    }
+
     /// Applies `transform` to `url`'s authoritative snapshot (active editor,
     /// dirty buffer, or disk under the `MirrorWrites` write gate) so concurrent
     /// imports deduplicate and disambiguate against the exact bytes being written.
@@ -4585,10 +4590,6 @@ final class WorkspaceModel: ObservableObject {
         origin: ReferenceImportOrigin,
         transform: @escaping @Sendable (String) throws -> (updated: String, result: T)
     ) async throws -> (result: T, created: URL?) {
-        final class Box<Value>: @unchecked Sendable {
-            var value: Value?
-            var error: Error?
-        }
         let failure = CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
         if isActiveDocument(url), let textView = environment?.editor.textView {
             let current = textView.string
@@ -4623,7 +4624,7 @@ final class WorkspaceModel: ObservableObject {
         let exists = FileManager.default.fileExists(atPath: url.path)
         let root = projectURL.flatMap { project in (try? Self.relativePath(for: url, root: project)).map { _ in project } }
         if exists, root != nil {
-            let box = Box<T>()
+            let box = BibliographyMutationBox<T>()
             let outcome = await transformFileOnDisk(url) { diskText in
                 do {
                     let (updated, result) = try transform(diskText)
@@ -4671,7 +4672,7 @@ final class WorkspaceModel: ObservableObject {
             transformed = attempt
             if case let .success(change) = attempt {
                 if change.updated == current {
-                    written = .saved(DiskContentHash.hashing(current))
+                    written = .saved(PersistedDocument(text: current, hash: DiskContentHash.hashing(current)))
                 } else {
                     let baseline = diskText.map(DiskContentHash.hashing)
                     if let root {

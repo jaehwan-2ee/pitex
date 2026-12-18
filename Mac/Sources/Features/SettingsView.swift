@@ -1374,14 +1374,9 @@ struct SettingsView: View {
                         }
                         .disabled(updates.phase == .checking || updates.phase == .downloading || updates.phase == .installing)
                         .accessibilityIdentifier("pitex.settings.updates.install")
-                        if updates.phase == .downloading || updates.phase == .installing {
-                            Button("Cancel") {
-                                updates.cancel()
-                            }
-                            .accessibilityIdentifier("pitex.settings.updates.cancel")
-                        }
                     }
-                } else if updates.phase == .downloading || updates.phase == .installing {
+                }
+                if updates.phase == .downloading || updates.phase == .installing {
                     Button("Cancel") {
                         updates.cancel()
                     }

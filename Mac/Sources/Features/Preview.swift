@@ -570,9 +570,9 @@ struct Preview: View {
     /// as newer ones arrive.
     private var pdfFileURL: URL? {
         guard let retained = workspace.retainedPDF, !retained.isEmbeddedPreview,
-              let root = workspace.projectURL,
-              let url = retained.fileURL(projectRoot: root),
-              FileManager.default.fileExists(atPath: url.path) else { return nil }
+              let root = workspace.projectURL else { return nil }
+        let url = retained.fileURL(projectRoot: root)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         return url
     }
 

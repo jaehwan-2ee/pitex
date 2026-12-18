@@ -1059,7 +1059,7 @@ extension WorkspaceModel {
               oldValue?.contentHash != snapshot.contentHash,
               BuildInputs.contains(snapshot.path.rawValue) else { return }
         noteEmbeddedPreviewEdit()
-        if !liveScheduler.enabled, let binding = syncTeXBinding, let root = projectRoot {
+        if !liveScheduler.enabled, let binding = syncTeXBinding, let root = projectURL {
             let edited = root.appendingPathComponent(snapshot.path.rawValue).standardizedFileURL
             if binding.sourcePaths.values.contains(where: { $0.standardizedFileURL == edited }) {
                 markSyncTeXStale("Source changed since the last build. Rebuild to refresh SyncTeX.")
