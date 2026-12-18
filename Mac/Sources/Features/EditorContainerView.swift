@@ -166,7 +166,15 @@ struct EditorContainerView: NSViewRepresentable {
             ghost?.reposition()
             mcOverlay?.reposition()
         }
+        let completionAllowed: @MainActor () -> Bool = { [weak coordinator = context.coordinator] in
+            guard let coordinator else { return true }
+            if coordinator.vimEnabled, coordinator.vimState.mode != .insert { return false }
+            if coordinator.multiCursor?.isMulti == true { return false }
+            return true
+        }
+        adapter.isCompletionAllowed = completionAllowed
         completion?.overlay = ghost
+        completion?.isAllowed = completionAllowed
         context.coordinator.completion = completion
         context.coordinator.ghostMonitor = NSEvent.addLocalMonitorForEvents(
             matching: .keyDown
@@ -629,6 +637,20 @@ struct EditorContainerView: NSViewRepresentable {
             return multiCursor.handleKey(event)
         }
 
+        /// Returns `event`'s point in `textView` coordinates only when the
+        /// click lands inside the visible editor viewport and hits `textView`
+        /// itself (not chrome above/below it or an overlapping overlay).
+        private func visibleEditorPoint(for event: NSEvent, in textView: NSTextView) -> NSPoint? {
+            guard event.window === textView.window else { return nil }
+            let point = textView.convert(event.locationInWindow, from: nil)
+            guard textView.visibleRect.contains(point) else { return nil }
+            if let contentView = textView.window?.contentView {
+                let hit = contentView.hitTest(event.locationInWindow)
+                guard hit === textView || (hit?.isDescendant(of: textView) ?? false) else { return nil }
+            }
+            return point
+        }
+
         /// Cmd+click inside this editor fires forward SyncTeX and reports the
         /// event as consumed so the caret and selection are left alone; Option+click
         /// toggles a secondary caret; every other click clears multi-cursor and
@@ -637,29 +659,20 @@ struct EditorContainerView: NSViewRepresentable {
             let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
             if flags == .option,
                let textView, !textView.hasMarkedText(),
-               event.window === textView.window {
-                let point = textView.convert(event.locationInWindow, from: nil)
-                if textView.bounds.contains(point) {
-                    let index = textView.characterIndexForInsertion(at: point)
-                    multiCursor?.toggleCaret(at: index)
-                    return true
-                }
+               let point = visibleEditorPoint(for: event, in: textView) {
+                let index = textView.characterIndexForInsertion(at: point)
+                multiCursor?.toggleCaret(at: index)
+                return true
             }
             if !flags.contains(.command) {
-                if let textView, event.window === textView.window {
-                    let point = textView.convert(event.locationInWindow, from: nil)
-                    if textView.bounds.contains(point) {
-                        multiCursor?.clear()
-                    }
+                if let textView, visibleEditorPoint(for: event, in: textView) != nil {
+                    multiCursor?.clear()
                 }
                 return false
             }
             guard let textView, !textView.hasMarkedText(),
-                  event.window === textView.window,
-                  let onSyncRequest
-            else { return false }
-            let point = textView.convert(event.locationInWindow, from: nil)
-            guard textView.bounds.contains(point),
+                  let onSyncRequest,
+                  let point = visibleEditorPoint(for: event, in: textView),
                   let layoutManager = textView.layoutManager,
                   let textContainer = textView.textContainer
             else { return false }
@@ -1496,6 +1509,9 @@ final class GhostCompletionCoordinator {
     private var piUnavailable: Bool { unavailableReason != nil }
     /// Receives why inline completion stopped (nil once it may run again).
     var onUnavailable: ((String?) -> Void)?
+    /// Optional gate consulted before firing a ghost request (e.g. false in
+    /// Vim normal/visual mode or multi-cursor).
+    var isAllowed: (@MainActor () -> Bool)?
     /// The prompt staged while the subprocess is still starting.
     private var stagedPrompt: String?
     /// The prompt id whose reply may produce a suggestion; a new request
@@ -1573,6 +1589,7 @@ final class GhostCompletionCoordinator {
         guard context.enabled,
               context.isTeX,
               !piUnavailable,
+              isAllowed?() ?? true,
               let textView,
               textView.isEditable,
               !textView.hasMarkedText(),
@@ -1997,7 +2014,7 @@ final class MultiCursorController {
             apply(current.moving(.right, in: textView.string as NSString))
             return true
         case 36, 76: // Return / Enter
-            let (edits, next) = current.inserting("\n")
+            let (edits, next) = current.inserting(TeXSourceScan.lineBreak(in: textView.string))
             applyEdits(edits, next: next, in: textView)
             return true
         case 48: // Tab

@@ -7,13 +7,13 @@ public enum ReferenceTokenKind: String, Hashable, Codable, Sendable {
     init?(command: String) {
         switch command {
         case "label": self = .label
-        // hyperref's label is its optional argument; cleveref's ranges take two labels.
-        case "hyperref", "crefrange", "Crefrange": self = .reference
+        case "hyperref": self = .reference
         case "input", "include", "subfile": self = .include
         case "bibliography", "addbibresource": self = .bibliography
         case "includegraphics": self = .graphic
         default:
-            if CompletionContextDetector.referenceCommands.contains(command) {
+            if CompletionContextDetector.referenceCommands.contains(command)
+                || CompletionContextDetector.referenceRangeCommands.contains(command) {
                 self = .reference
             } else if CompletionContextDetector.citationCommands.contains(command) {
                 self = .citation
@@ -184,8 +184,20 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
                 index = cursor + 1
             }
             if name == "hyperref", groups.isEmpty { return nil }
-            for _ in 0..<(name == "hyperref" ? 0 : name == "crefrange" || name == "Crefrange" ? 2 : 1) {
+            let groupCount = name == "hyperref" ? 0
+                : CompletionContextDetector.referenceRangeCommands.contains(name) ? 2 : 1
+            for _ in 0..<groupCount {
                 while index < limit, ReferenceToken.isWhitespace(bytes[index]) { index += 1 }
+                if index < limit, bytes[index] != 123, name == "input", groups.isEmpty {
+                    let argStart = index
+                    while index < limit, !ReferenceToken.isWhitespace(bytes[index]),
+                          bytes[index] != 37, bytes[index] != 92, bytes[index] != 123, bytes[index] != 125 {
+                        index += 1
+                    }
+                    guard index > argStart else { return nil }
+                    groups.append((argStart - 1, index))
+                    continue
+                }
                 guard index < limit, bytes[index] == 123 else { return nil }
                 let open = index
                 var depth = 0
@@ -339,13 +351,13 @@ extension ProjectLanguageIndex {
         guard let snapshot = try? LanguageFileSnapshot(sourceID: "rename", revision: 0, source: source, includeTokens: false) else {
             return []
         }
-        var starts = Set<Int>()
+        var rangesByStart: [Int: SourceRange] = [:]
         for record in snapshot.references where (record.kind == .label || record.kind == .reference) && record.key == key {
             for span in ReferenceToken.keySpans(source: source, commandRange: record.range) where span.key == key {
-                starts.insert(span.range.utf8Offset)
+                rangesByStart[span.range.utf8Offset] = span.range
             }
         }
-        return starts.sorted().map { .lexerRange(offset: $0, length: key.utf8.count) }
+        return rangesByStart.keys.sorted().map { rangesByStart[$0]! }
     }
 
     /// Renames every `\label{old}` and reference to it in one LaTeX file;

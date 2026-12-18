@@ -86,4 +86,18 @@ final class LanguageToolTests: XCTestCase {
         XCTAssertThrowsError(try LanguageTool.endpointURL(from: "ftp://example.com"))
         XCTAssertThrowsError(try LanguageTool.endpointURL(from: ""))
     }
+
+    func testAnnotationPreservesWordSpacingAndMarkupSpacingForLanguageTool() throws {
+        let source = "\\documentclass{article}\n\\begin{document}\nThis are a simple test sentence. \\emph{Good} work.\n\\end{document}\n"
+        let tokens = DeterministicTeXLexer.tokenize(source)
+        let ranges = ProseText.ranges(tokens: tokens, source: source).map { $0.utf8Offset..<$0.endUTF8Offset }
+        let json = try LanguageTool.annotationJSON(source: source, proseRanges: ranges)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let items = try XCTUnwrap(object["annotation"] as? [[String: String]])
+        let reconstructed = items.compactMap { $0["text"] ?? $0["markup"] }.joined()
+        XCTAssertEqual(reconstructed, source)
+        let checked = items.compactMap { $0["text"] ?? $0["interpretAs"] }.joined()
+        XCTAssertTrue(checked.contains("This are a simple test sentence."), checked)
+        XCTAssertTrue(checked.contains("sentence. Good work."), checked)
+    }
 }

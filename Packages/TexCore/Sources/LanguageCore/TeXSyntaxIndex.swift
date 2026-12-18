@@ -445,9 +445,7 @@ struct ProseState: Equatable, Sendable {
 
 /// `ProseText.ranges` over lexemes as the lexer emits them, in UTF-16.
 fileprivate struct ProseScanner {
-    private static let verbatimEnvironments: Set<String> = [
-        "verbatim", "verbatim*", "Verbatim", "Verbatim*", "lstlisting", "minted", "comment",
-    ]
+    private static var verbatimEnvironments: Set<String> { TeXSourceScan.verbatimEnvironments }
 
     private static func skipsArgument(_ name: String) -> Bool {
         ["label", "ref", "eqref", "autoref", "cref", "Cref", "pageref", "input", "include",

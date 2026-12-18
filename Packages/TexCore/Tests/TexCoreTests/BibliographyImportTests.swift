@@ -586,4 +586,32 @@ extension BibliographyImportTests {
         let keys = LanguageIndex.bibliographyEntries(in: try String(contentsOf: shared, encoding: .utf8)).map(\.key)
         XCTAssertEqual(keys, ["old", "first", "second"])
     }
+
+    func testImportedKeyAvoidsCaseInsensitiveCollisions() {
+        let response = "@article{x, author = {Smith, Alice}, year = {2020}, title = {Deep Learning}}"
+        let entry = BibliographyImport.importedEntry(response: response, for: .doi("10.1000/x"), existingKeys: ["Smith2020Deep"])
+        XCTAssertEqual(entry?.key, "smith2020deepa")
+    }
+
+    func testZoteroSelectionDisambiguatesCollidingKeysAndDeduplicatesIdenticalEntries() {
+        let colliding = "@book{key, title={A}}\n@book{key, title={B}}\n"
+        let result = BibliographyImport.zoteroEntries(bibtex: colliding, existingKeys: [])
+        XCTAssertEqual(result.keys, ["key", "keya"])
+        XCTAssertEqual(result.newEntries.count, 2)
+        XCTAssertTrue(result.newEntries[1].hasPrefix("@book{keya,"))
+
+        let identical = "@book{key, title={A}}\n@book{key, title={A}}\n"
+        let deduped = BibliographyImport.zoteroEntries(bibtex: identical, existingKeys: [])
+        XCTAssertEqual(deduped.keys, ["key"])
+        XCTAssertEqual(deduped.newEntries.count, 1)
+    }
+
+    func testAtomicSnapshotImportingReusesExistingDOIAndAssignsUniqueKey() {
+        let response = "@article{x, author = {Smith, Alice}, year = {2020}, title = {Deep Learning}, doi = {10.1000/xyz}}"
+        let existing = "@article{Smith2020Deep, author = {Smith, Alice}, year = {2020}, title = {Deep Learning}, doi = {10.1000/xyz}}\n"
+        let reused = BibliographyImport.importing(response: response, for: .doi("10.1000/xyz"), into: existing)
+        XCTAssertEqual(reused?.key, "Smith2020Deep")
+        XCTAssertEqual(reused?.added, false)
+        XCTAssertEqual(reused?.bib, existing)
+    }
 }

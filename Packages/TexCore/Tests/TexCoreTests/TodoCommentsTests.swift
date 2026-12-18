@@ -92,4 +92,30 @@ final class TodoCommentsTests: XCTestCase {
         XCTAssertEqual(applying(.delete, line: 2, in: source)?.split(separator: "\n", omittingEmptySubsequences: false)[1],
                        "\\lstinline[language=TeX, style={a]b}]!%TODO: opt!")
     }
+
+    func testExtendedLiteralsAndVerbatimEnvironmentsHideMarkers() {
+        let source = "\\mintinline{latex}|% TODO: PRINT| and KEEP\n"
+            + "\\Verb|% TODO: PRINT| and KEEP\n"
+            + "\\verb |% TODO: PRINT| and KEEP\n"
+            + "\\begin{alltt}\n100% TODO: literal\n\\end{alltt}\n"
+            + "\\begin{tcblisting}{}\n% TODO: literal\n\\end{tcblisting}\n"
+            + "% TODO: real\n"
+        XCTAssertEqual(listed(source), ["10:TODO:real"])
+    }
+
+    func testDeletingWholeLineTodoBetweenLoneCRAndEmptyLFKeepsParagraphBreak() {
+        let source = "First paragraph.\r% TODO: check this\n\nSecond paragraph.\n"
+        let after = applying(.delete, line: 2, in: source)
+        XCTAssertNotNil(after)
+        if let after {
+            XCTAssertEqual(after, "First paragraph.\r\n\nSecond paragraph.\n")
+        }
+    }
+
+    func testAppendingTodoPreservesLineEndingsWithoutExtraBlankLine() {
+        XCTAssertEqual(TodoComments.appendingTodo(to: "\\end{document}\r\n"), "\\end{document}\r\n% TODO: \r\n")
+        XCTAssertEqual(TodoComments.appendingTodo(to: "a\r\nb"), "a\r\nb\r\n% TODO: \r\n")
+        XCTAssertEqual(TodoComments.appendingTodo(to: "a\rb\r"), "a\rb\r% TODO: \r")
+        XCTAssertEqual(TodoComments.appendingTodo(to: ""), "% TODO: \n")
+    }
 }

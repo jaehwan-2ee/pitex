@@ -32,7 +32,7 @@ public struct CompletionVocabulary: Hashable, Codable, Sendable {
         "RenewDocumentEnvironment", "newtheorem", "begin",
     ]
     private static let packageLoaders: Set<String> = ["usepackage", "RequirePackage", "documentclass"]
-    private static let verbatimNames: Set<String> = ["verbatim", "verbatim*", "Verbatim", "lstlisting", "minted", "comment"]
+    private static var verbatimNames: Set<String> { TeXSourceScan.verbatimEnvironments }
 
     /// Scans one LaTeX source for definitions, environments and packages,
     /// skipping comments, `\verb`, `\lstinline` and verbatim-like environments.

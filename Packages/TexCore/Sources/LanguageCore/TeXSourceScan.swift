@@ -7,6 +7,59 @@
 /// starts, on UTF-8 bytes or UTF-16 units: every delimiter TeX looks for
 /// is ASCII except a literal's own, which is compared as a whole scalar.
 public enum TeXSourceScan {
+    /// Environments whose body TeX (or a listing/code package) reads as
+    /// literal text rather than normal LaTeX. Shared across every scanner
+    /// (TODOs, language index, equation preview, prose, syntax, export, and
+    /// reference updates).
+    public static let verbatimEnvironments: Set<String> = [
+        "verbatim", "verbatim*",
+        "Verbatim", "Verbatim*", "BVerbatim", "BVerbatim*", "LVerbatim", "LVerbatim*", "SaveVerbatim",
+        "lstlisting", "lstlisting*",
+        "minted", "minted*",
+        "comment",
+        "filecontents", "filecontents*",
+        "alltt",
+        "tcblisting", "tcblisting*",
+        "luacode", "luacode*",
+    ]
+
+    /// True when the ASCII environment name at `range` is in `verbatimEnvironments`.
+    @inlinable
+    public static func isVerbatimEnvironment<C: RandomAccessCollection>(_ b: C, range: Range<Int>) -> Bool
+    where C.Index == Int, C.Element: UnsignedInteger {
+        switch range.count {
+        case 5: return matches(b, range, "alltt")
+        case 6: return matches(b, range, "minted")
+        case 7: return matches(b, range, "comment") || matches(b, range, "minted*") || matches(b, range, "luacode")
+        case 8: return matches(b, range, "verbatim") || matches(b, range, "Verbatim") || matches(b, range, "luacode*")
+        case 9: return matches(b, range, "verbatim*") || matches(b, range, "Verbatim*")
+            || matches(b, range, "BVerbatim") || matches(b, range, "LVerbatim")
+        case 10: return matches(b, range, "lstlisting") || matches(b, range, "tcblisting")
+            || matches(b, range, "BVerbatim*") || matches(b, range, "LVerbatim*")
+        case 11: return matches(b, range, "lstlisting*") || matches(b, range, "tcblisting*")
+        case 12: return matches(b, range, "filecontents") || matches(b, range, "SaveVerbatim")
+        case 13: return matches(b, range, "filecontents*")
+        default: return false
+        }
+    }
+
+    /// The document's first line break (`"\r\n"`, `"\r"`, or `"\n"`),
+    /// defaulting to `"\n"` when the text has none.
+    public static func lineBreak(in source: String) -> String {
+        let bytes = source.utf8
+        var i = bytes.startIndex
+        while i < bytes.endIndex {
+            let b = bytes[i]
+            if b == 10 { return "\n" }
+            if b == 13 {
+                let next = bytes.index(after: i)
+                return next < bytes.endIndex && bytes[next] == 10 ? "\r\n" : "\r"
+            }
+            i = bytes.index(after: i)
+        }
+        return "\n"
+    }
+
     /// The length of the line break at `i`: 2 for CRLF, 1 for a lone LF or
     /// a lone CR, 0 when `i` holds no line break.
     @inlinable
@@ -54,51 +107,100 @@ public enum TeXSourceScan {
     }
 
     /// For the control word whose letters are `name` (just after its
-    /// backslash), the end of the literal text TeX reads after it: `\verb`
-    /// and `\verb*` with a repeated delimiter, `\lstinline` with an optional
-    /// `[...]` argument and a repeated delimiter or `{...}`. An unclosed
-    /// literal runs to its line's end, as TeX stops it there. Nil for any
-    /// other word, or when no delimiter follows on the line.
+    /// backslash), the end of the literal text TeX reads after it:
+    /// `\verb`/`\verb*` (with optional blanks before the delimiter),
+    /// `\Verb`/`\Verb*` (fancyvrb, optional `[...]`), `\lstinline` (optional
+    /// `[...]`), `\mintinline` (optional `*`, optional `[...]`, `{lang}`),
+    /// `\url`, `\path`, `\nolinkurl`, `\doi`, and `\href`'s first (URL)
+    /// argument (optional `[...]`). An unclosed literal runs to its line's
+    /// end, as TeX stops it there. Nil for any other word, or when no
+    /// delimiter follows on the line.
     @inlinable
     public static func literalEnd<C: RandomAccessCollection>(_ b: C, name: Range<Int>) -> Int?
     where C.Index == Int, C.Element: UnsignedInteger {
         var i = name.upperBound
-        let close: C.Element
+        func skipBlanks() { while i < b.endIndex, b[i] == 32 || b[i] == 9 { i += 1 } }
+        func skipBracketGroup() -> Bool {
+            guard i < b.endIndex, b[i] == 91 else { return true }
+            var depth = 0
+            i += 1
+            while i < b.endIndex, depth > 0 || b[i] != 93 {
+                guard lineBreakLength(b, at: i) == 0 else { return false }
+                if b[i] == 123 { depth += 1 } else if b[i] == 125, depth > 0 { depth -= 1 }
+                i += 1
+            }
+            guard i < b.endIndex else { return false }
+            i += 1
+            return true
+        }
+        func scanBracedGroup() -> Int {
+            var depth = 1
+            i += 1
+            while i < b.endIndex, depth > 0, lineBreakLength(b, at: i) == 0 {
+                if b[i] == 123 { depth += 1 } else if b[i] == 125 { depth -= 1 }
+                i += 1
+            }
+            return i
+        }
+        func scanDelimited() -> Int {
+            // A non-ASCII delimiter is one scalar of several units; its first
+            // unit (a UTF-8 lead byte or a high surrogate) never occurs inside
+            // another scalar, so a match from there is a whole-scalar match.
+            let open = i
+            let close = b[open]
+            let width = scalarWidth(b, at: open)
+            func closes(_ j: Int) -> Bool {
+                b[j] == close && j + width <= b.endIndex && (1..<width).allSatisfy { b[j + $0] == b[open + $0] }
+            }
+            i += width
+            while i < b.endIndex, !closes(i), lineBreakLength(b, at: i) == 0 { i += 1 }
+            return i < b.endIndex && closes(i) ? i + width : i
+        }
+        func scanBracedOrDelimited(allowLetterDelimiter: Bool) -> Int? {
+            guard i < b.endIndex, lineBreakLength(b, at: i) == 0 else { return nil }
+            if b[i] == 123 { return scanBracedGroup() }
+            if !allowLetterDelimiter, isLetter(b[i]) { return nil }
+            return scanDelimited()
+        }
+
         if matches(b, name, "verb") {
+            skipBlanks()
             if i < b.endIndex, b[i] == 42 { i += 1 } // *
             guard i < b.endIndex, lineBreakLength(b, at: i) == 0 else { return nil }
-            close = b[i]
-        } else if matches(b, name, "lstinline") {
-            func skipBlanks() { while i < b.endIndex, b[i] == 32 || b[i] == 9 { i += 1 } }
+            return scanDelimited()
+        } else if matches(b, name, "Verb") {
             skipBlanks()
-            if i < b.endIndex, b[i] == 91 { // [
-                var depth = 0
-                i += 1
-                while i < b.endIndex, depth > 0 || b[i] != 93 {
-                    guard lineBreakLength(b, at: i) == 0 else { return nil }
-                    if b[i] == 123 { depth += 1 } else if b[i] == 125, depth > 0 { depth -= 1 }
-                    i += 1
-                }
-                guard i < b.endIndex else { return nil }
-                i += 1
-                skipBlanks()
-            }
-            guard i < b.endIndex, lineBreakLength(b, at: i) == 0 else { return nil }
-            close = b[i] == 123 ? 125 : b[i]
+            if i < b.endIndex, b[i] == 42 { i += 1; skipBlanks() }
+            guard skipBracketGroup() else { return nil }
+            skipBlanks()
+            return scanBracedOrDelimited(allowLetterDelimiter: true)
+        } else if matches(b, name, "lstinline") {
+            skipBlanks()
+            guard skipBracketGroup() else { return nil }
+            skipBlanks()
+            return scanBracedOrDelimited(allowLetterDelimiter: true)
+        } else if matches(b, name, "mintinline") {
+            skipBlanks()
+            if i < b.endIndex, b[i] == 42 { i += 1; skipBlanks() }
+            guard skipBracketGroup() else { return nil }
+            skipBlanks()
+            guard i < b.endIndex, b[i] == 123 else { return nil }
+            i = scanBracedGroup()
+            skipBlanks()
+            return scanBracedOrDelimited(allowLetterDelimiter: true)
+        } else if matches(b, name, "url") || matches(b, name, "path")
+                    || matches(b, name, "nolinkurl") || matches(b, name, "doi") {
+            skipBlanks()
+            return scanBracedOrDelimited(allowLetterDelimiter: false)
+        } else if matches(b, name, "href") {
+            skipBlanks()
+            guard skipBracketGroup() else { return nil }
+            skipBlanks()
+            guard i < b.endIndex, b[i] == 123 else { return nil }
+            return scanBracedGroup()
         } else {
             return nil
         }
-        // A non-ASCII delimiter is one scalar of several units; its first
-        // unit (a UTF-8 lead byte or a high surrogate) never occurs inside
-        // another scalar, so a match from there is a whole-scalar match.
-        let open = i
-        let width = scalarWidth(b, at: open)
-        func closes(_ j: Int) -> Bool {
-            b[j] == close && j + width <= b.endIndex && (1..<width).allSatisfy { b[j + $0] == b[open + $0] }
-        }
-        i += width
-        while i < b.endIndex, !closes(i), lineBreakLength(b, at: i) == 0 { i += 1 }
-        return i < b.endIndex && closes(i) ? i + width : i
     }
 
     /// The number of units of the scalar starting at `i`: UTF-8 when the

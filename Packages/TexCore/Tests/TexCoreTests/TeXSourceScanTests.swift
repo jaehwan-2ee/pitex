@@ -73,4 +73,20 @@ final class TeXSourceScanTests: XCTestCase {
         XCTAssertEqual(literal("\\verb*한x"), "\\verb*한x")
         XCTAssertEqual(literal("\\verb§a°\nb§"), "\\verb§a°")
     }
+
+    func testExtendedLiteralCommandsAndSpacedVerb() {
+        XCTAssertEqual(commentStart("\\verb |%| % c"), 10)
+        XCTAssertEqual(commentStart("\\Verb|%| % c"), 9)
+        XCTAssertEqual(commentStart("\\Verb*+%+% % c"), 11)
+        XCTAssertEqual(commentStart("\\mintinline{latex}|%| % c"), 22)
+        XCTAssertEqual(commentStart("\\mintinline[fontsize=\\small]{latex}|%| % c"), 39)
+        XCTAssertEqual(commentStart("\\url{https://example.org/a%20b} % c"), 32)
+        XCTAssertEqual(commentStart("\\href{https://example.org/a%20b}{text} % c"), 39)
+        XCTAssertEqual(commentStart("\\path{a%b} % c"), 11)
+        XCTAssertEqual(commentStart("\\nolinkurl{a%b} % c"), 16)
+        XCTAssertEqual(commentStart("\\doi{10.1000/a%20b} % c"), 20)
+        XCTAssertTrue(TeXSourceScan.verbatimEnvironments.contains("alltt"))
+        XCTAssertTrue(TeXSourceScan.verbatimEnvironments.contains("tcblisting"))
+        XCTAssertTrue(TeXSourceScan.verbatimEnvironments.contains("luacode"))
+    }
 }
