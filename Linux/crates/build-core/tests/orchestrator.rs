@@ -16,15 +16,22 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(extra_generated: &[&str]) -> Self {
+    fn unique_root() -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "BuildOrchestratorTests-{}-{nanos}",
+        std::env::temp_dir().join(format!(
+            "BuildOrchestratorTests-{}-{nanos}-{id}",
             std::process::id()
-        ));
+        ))
+    }
+
+    fn new(extra_generated: &[&str]) -> Self {
+        let root = Self::unique_root();
         std::fs::create_dir_all(&root).unwrap();
         let source_url = root.join("main.tex");
         let output_url = root.join("main.pdf");
@@ -54,14 +61,7 @@ impl Fixture {
 
     /// A nested-source project built into `.pitex-live/`.
     fn live(source_path: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "BuildOrchestratorTests-{}-{nanos}",
-            std::process::id()
-        ));
+        let root = Self::unique_root();
         let source_url = root.join(source_path);
         std::fs::create_dir_all(source_url.parent().unwrap()).unwrap();
         std::fs::write(&source_url, "source").unwrap();
