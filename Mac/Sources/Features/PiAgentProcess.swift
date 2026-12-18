@@ -421,9 +421,14 @@ enum PiRuntimeInstaller {
         try installBundledSkills()
     }
 
+    /// Marker file written inside Pitex-managed bundled skill directories so
+    /// startup refreshes never clobber a user-owned skill of the same name
+    /// (e.g. when `PI_CODING_AGENT_DIR` points at a shared pi home).
+    private static let bundledSkillMarker = ".pitex-bundled-skill"
+
     /// Copies the skills bundled inside Pitex.app into the agent's
-    /// skills directory, replacing stale copies so upgrades and reinstalls
-    /// always ship the current files.
+    /// skills directory, replacing only copies previously installed by Pitex
+    /// so user-owned directories are never deleted.
     static func installBundledSkills() throws {
         guard let bundled = PiPaths.bundledSkillsDirectory else { return }
         let fileManager = FileManager.default
@@ -433,10 +438,20 @@ enum PiRuntimeInstaller {
         for name in names where !name.hasPrefix(".") {
             let source = bundled.appendingPathComponent(name, isDirectory: true)
             let target = destination.appendingPathComponent(name, isDirectory: true)
+            let marker = target.appendingPathComponent(bundledSkillMarker)
             if fileManager.fileExists(atPath: target.path) {
-                try fileManager.removeItem(at: target)
+                guard fileManager.fileExists(atPath: marker.path) else { continue }
             }
-            try fileManager.copyItem(at: source, to: target)
+            let staged = destination.appendingPathComponent(".\(name).pitex-stage-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fileManager.removeItem(at: staged) }
+            try fileManager.copyItem(at: source, to: staged)
+            let stagedMarker = staged.appendingPathComponent(bundledSkillMarker)
+            try Data("pitex-bundled-skill\n".utf8).write(to: stagedMarker, options: .atomic)
+            if fileManager.fileExists(atPath: target.path) {
+                _ = try fileManager.replaceItemAt(target, withItemAt: staged)
+            } else {
+                try fileManager.moveItem(at: staged, to: target)
+            }
         }
     }
 

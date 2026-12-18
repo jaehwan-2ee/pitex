@@ -514,12 +514,23 @@ struct TeXProjectResolver {
         tested.forEach(push)
         // What a build read fails the export when it is gone; a name only the
         // text holds may sit in a branch TeX skips, so it is only reported.
-        let read = recordedInputs([main.deletingPathExtension().appendingPathExtension("fls")] + recorders)
+        let allRecorders = [main.deletingPathExtension().appendingPathExtension("fls")] + recorders
+        let read = recordedInputs(allRecorders)
+        for recorder in allRecorders {
+            guard let data = try? RegularFile.read(recorder, maxBytes: WorkspaceModel.maxTextBytes) else { continue }
+            let recorded = SubmissionBundle.recordedProjectInputs(String(decoding: data, as: UTF8.self), root: base)
+            recorded.inputs.forEach(push)
+            for file in recorded.missing {
+                let rel = file.path.hasPrefix(base.path + "/") ? String(file.path.dropFirst(base.path.count + 1)) : file.lastPathComponent
+                if !missing.contains(rel) { missing.append(rel) }
+            }
+        }
         for file in absent {
             if read.contains(file.path) {
                 push(file)
             } else {
-                missing.append(file.path.hasPrefix(base.path + "/") ? String(file.path.dropFirst(base.path.count + 1)) : file.lastPathComponent)
+                let rel = file.path.hasPrefix(base.path + "/") ? String(file.path.dropFirst(base.path.count + 1)) : file.lastPathComponent
+                if !missing.contains(rel) { missing.append(rel) }
             }
         }
 
@@ -594,7 +605,8 @@ struct TeXProjectResolver {
     /// document in `base`, in TeX's order (`TeXLookupOrder`), under the name it
     /// reads them by: a link keeps its own name, which a flattened paper
     /// still uses. `directories` (import paths, the including file's folder)
-    /// are searched after the `\graphicspath` entries.
+    /// are passed via `searchPrefixes` so they are searched before `base` and
+    /// `\graphicspath` entries.
     private func graphicFiles(_ name: String, base: URL, graphicsPaths: [[String]], directories: [URL]) -> [URL] {
         let prefixes = directories.filter { $0.standardizedFileURL != base.standardizedFileURL }.map { directory in
             let from = base.standardizedFileURL.pathComponents
@@ -608,7 +620,8 @@ struct TeXProjectResolver {
         return SubmissionBundle.graphicFiles(
             name,
             mainDirectory: String(base.standardizedFileURL.path.dropFirst()),
-            graphicsPaths: graphicsPaths.map { $0 + unique },
+            graphicsPaths: graphicsPaths,
+            searchPrefixes: unique,
             exists: { Self.isReadableFile(URL(fileURLWithPath: "/" + $0)) }
         ).map { URL(fileURLWithPath: "/" + $0) }
     }
@@ -864,27 +877,67 @@ struct TeXProjectResolver {
             }
     }
 
+    /// Dependencies of `main` kept at their lexical paths (without following
+    /// symlink targets outside the tree) so root widening never escapes through
+    /// a symlinked input or folder.
+    private mutating func lexicalDependencies(of main: URL) -> Set<URL> {
+        let base = main.deletingLastPathComponent().standardizedFileURL
+        var visited = Set<URL>()
+        var visitedCanonical = Set<URL>()
+        var pending = [main.standardizedFileURL]
+        while let file = pending.popLast() {
+            let canon = canonical(file)
+            guard visitedCanonical.insert(canon).inserted,
+                  file.pathExtension.lowercased() == "tex",
+                  let info = fileInfo(file) else { continue }
+            visited.insert(file)
+            for link in info.rawLinks {
+                guard let target = namedTarget(link.name, ext: link.ext, in: [base, file.deletingLastPathComponent()]) else { continue }
+                if (try? target.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true { continue }
+                visited.insert(target)
+                if target.pathExtension.lowercased() == "tex" {
+                    pending.append(target)
+                }
+            }
+        }
+        return visited
+    }
+
     /// Opening a chapter directly still opens its owning project. Parent
     /// directories are inspected shallowly and only a proven include edge or
     /// explicit root directive can expand the workspace beyond that directory.
     mutating func projectRoot(for selected: URL) -> URL {
+        let selectedDir = selected.deletingLastPathComponent().standardizedFileURL
+        let home = canonical(FileManager.default.homeDirectoryForCurrentUser)
         var main = (try? declaredRoot(selected)) ?? (isMain(selected) ? canonical(selected) : nil)
-        var directory = selected.deletingLastPathComponent().standardizedFileURL
+        var directory = selectedDir
         if main == nil {
             while directory.path != "/" {
+                let canonicalDir = canonical(directory)
+                if canonicalDir == home && directory != selectedDir { break }
                 let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
                     options: [.skipsHiddenFiles, .skipsPackageDescendants])) ?? []
                 let owners = files.filter { isMain($0) && dependencies(of: $0).contains(canonical(selected)) }
                 if let owner = owners.first { main = owner; break }
-                if directory == FileManager.default.homeDirectoryForCurrentUser
+                if canonicalDir == home
                     || FileManager.default.fileExists(atPath: directory.appendingPathComponent(".git").path) { break }
                 directory.deleteLastPathComponent()
             }
         }
-        guard let main else { return selected.deletingLastPathComponent().standardizedFileURL }
-        var root = canonical(main).deletingLastPathComponent()
-        for file in dependencies(of: main).union([canonical(selected)]) {
-            while !file.path.hasPrefix(root.path + "/"), root.path != "/" { root.deleteLastPathComponent() }
+        guard let main else { return selectedDir }
+        let canonicalMain = canonical(main)
+        var root = canonicalMain.deletingLastPathComponent()
+        let homePrefix = home.path == "/" ? "/" : home.path + "/"
+        let insideHome = root.path.hasPrefix(homePrefix) || root.path == home.path
+        let selectedLexical = canonical(selectedDir).appendingPathComponent(selected.lastPathComponent).standardizedFileURL
+        for file in lexicalDependencies(of: canonicalMain).union([selectedLexical]) {
+            var candidate = root
+            while !file.path.hasPrefix(candidate.path == "/" ? "/" : candidate.path + "/"), candidate.path != "/" {
+                candidate.deleteLastPathComponent()
+            }
+            if candidate.path == "/" { continue }
+            if insideHome, !candidate.path.hasPrefix(homePrefix) { continue }
+            root = candidate
         }
         return root
     }
@@ -923,11 +976,12 @@ extension WorkspaceModel {
     /// overlaps a live run, it queues behind its cancellation instead.
     func startBuild() async {
         guard !isClosing else { return }
+        let target = buildSourceURL()
         if remote != nil {
             if let problem = await saveRemoteSources(build: true) { showRemoteSaveFailure(problem) }
             return
         }
-        await requestFinalBuild()
+        await requestFinalBuild(target: target)
     }
 
     /// Schedules a final build after explicit remote save already uploaded.
@@ -1005,6 +1059,12 @@ extension WorkspaceModel {
               oldValue?.contentHash != snapshot.contentHash,
               BuildInputs.contains(snapshot.path.rawValue) else { return }
         noteEmbeddedPreviewEdit()
+        if !liveScheduler.enabled, let binding = syncTeXBinding, let root = projectRoot {
+            let edited = root.appendingPathComponent(snapshot.path.rawValue).standardizedFileURL
+            if binding.sourcePaths.values.contains(where: { $0.standardizedFileURL == edited }) {
+                markSyncTeXStale("Source changed since the last build. Rebuild to refresh SyncTeX.")
+            }
+        }
         // Power state can change between edits; the next deadline uses it.
         liveScheduler.setDelay(liveCompileDelayMs)
         performLiveRequests(liveScheduler.noteEdit(nowMs: Self.nowMs()))
@@ -1231,6 +1291,7 @@ extension WorkspaceModel {
                let session = try? await registry.open(projectRoot: root, file: file, diskText: text),
                runStillCurrent(token, context: context, root: root) {
                 registeredSessions.append(session)
+                startWatcher(for: sourceURL)
             }
         }
         guard runStillCurrent(token, context: context, root: root) else {

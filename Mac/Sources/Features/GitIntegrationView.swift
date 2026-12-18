@@ -647,6 +647,7 @@ extension WorkspaceModel {
             if error == nil { onSuccess?() }
             if remoteSync != nil, pullRemoteChanges { await pullRemote() }
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.operationID == request else { return }
+            if pullRemoteChanges { noteWorktreeChanged() }
             gitRuntime.operationTask = nil
             gitBusy = false
             refreshGit()

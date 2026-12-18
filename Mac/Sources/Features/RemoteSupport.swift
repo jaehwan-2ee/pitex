@@ -226,8 +226,9 @@ extension WorkspaceModel {
     /// latest revisions after that wait, including edits made during upload.
     /// An explicit Save schedules its build only after verification succeeds;
     /// a forced close commits the same sources without starting a build.
-    func saveRemoteSources(build: Bool = false) async -> String? {
+    func saveRemoteSources(build: Bool = false, target requestedTarget: URL? = nil) async -> String? {
         guard let current = remote, let root = projectURL else { return nil }
+        let capturedTarget = requestedTarget ?? buildSourceURL()
         let previous = manualRemoteSaveTask
         let context = projectGeneration
         remoteSavesInFlight += 1
@@ -249,7 +250,7 @@ extension WorkspaceModel {
             await self.flushEditors()
             let savedRevision = self.embeddedPreview.ledger.editRevision
             self.refreshBuildTarget()
-            let savedTarget = self.buildSourceURL()
+            let savedTarget = capturedTarget ?? self.buildSourceURL()
             var dirtyPaths: Set<String> = []
             for session in self.registeredSessions {
                 let snapshot = await session.snapshot()
@@ -311,7 +312,7 @@ extension WorkspaceModel {
             self.refreshGit()
             self.remoteSavedEditRevision = savedRevision
             self.remoteSavedBuildTarget = savedTarget
-            if build { await self.requestFinalBuild() }
+            if build { await self.requestFinalBuild(target: savedTarget) }
             return nil as String?
         }
         manualRemoteSaveTask = task

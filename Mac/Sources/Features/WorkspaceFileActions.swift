@@ -949,6 +949,10 @@ extension WorkspaceModel {
                 }
             }
             let srcURL = URL(fileURLWithPath: item.sourcePath)
+            if remote != nil, Self.containsSymbolicLink(at: srcURL) {
+                workspaceOperationNotice = "Symbolic links cannot be copied into an SSH project (\(srcURL.lastPathComponent))."
+                continue
+            }
             let dstURL = root.appendingPathComponent(item.destinationPath).standardizedFileURL
             await MirrorWrites.shared.enter()
             var result: Result<Void, any Error> = .success(())
@@ -975,6 +979,9 @@ extension WorkspaceModel {
                 copiedURLs.append(dstURL)
                 if remote != nil {
                     let collected = Self.collectRelativeEntries(under: dstURL, root: root)
+                    if !collected.skippedSymlinks.isEmpty {
+                        workspaceOperationNotice = "Skipped symbolic links that cannot be synced to the SSH host: \(collected.skippedSymlinks.joined(separator: ", "))."
+                    }
                     remoteUploadFiles.append(contentsOf: collected.files)
                     if item.replacesExisting {
                         remoteOverwriteFiles.formUnion(collected.files)
@@ -1145,6 +1152,11 @@ extension WorkspaceModel {
     }
 
     private func restorePreparedOpenDocuments(_ migration: OpenDocumentMigration, moved: Bool) async {
+        func isAffected(_ url: URL) -> Bool {
+            guard let rel = try? Self.relativePath(for: url, root: migration.root).rawValue else { return false }
+            return rel == migration.oldPrefix || (migration.isDirectory && rel.hasPrefix(migration.oldPrefix + "/"))
+        }
+
         func mapURL(_ url: URL) -> URL {
             guard moved, let rel = try? Self.relativePath(for: url, root: migration.root).rawValue else { return url }
             let mappedRel: String
@@ -1158,17 +1170,41 @@ extension WorkspaceModel {
             return migration.root.appendingPathComponent(mappedRel).standardizedFileURL
         }
 
+        // Reconcile any documents/sessions opened under `migration.oldPrefix`
+        // while a slow (SSH) folder move was in flight.
+        var affectedOldURLs = migration.affectedOldURLs
+        var affectedSet = Set(affectedOldURLs.map(\.standardizedFileURL))
+        func includeAffected(_ url: URL) {
+            let std = url.standardizedFileURL
+            if isAffected(std), affectedSet.insert(std).inserted {
+                affectedOldURLs.append(std)
+            }
+        }
+        for url in openDocuments { includeAffected(url) }
+        for session in registeredSessions {
+            includeAffected(migration.root.appendingPathComponent(session.path.rawValue).standardizedFileURL)
+        }
+        if let activeURL = activeDocumentURL { includeAffected(activeURL) }
+
         if moved {
+            if let activeURL = activeDocumentURL, isAffected(activeURL), let editor = environment?.editor {
+                editorViewStates[activeURL.standardizedFileURL] = editor.viewState
+            }
+            if let other = splitPane?.split.other, isAffected(other) {
+                dropSplitPane()
+            }
             var seen: Set<URL> = []
             openDocuments = openDocuments.map(mapURL).filter { seen.insert($0.standardizedFileURL).inserted }
-            for oldURL in migration.affectedOldURLs {
+            for oldURL in affectedOldURLs {
+                stopWatcher(for: oldURL)
+                lastOwnWrite[oldURL.standardizedFileURL] = nil
                 let newURL = mapURL(oldURL)
                 if let state = editorViewStates.removeValue(forKey: oldURL.standardizedFileURL) {
                     editorViewStates[newURL.standardizedFileURL] = state
                 }
                 paneLayout.remove(oldURL)
             }
-            if let pinnedOld = migration.savedPinnedOldURL {
+            if let pinnedOld = migration.savedPinnedOldURL ?? pinnedBuildTarget.flatMap({ isAffected($0) ? $0 : nil }) {
                 let mappedPin = mapURL(pinnedOld)
                 pinnedBuildTarget = mappedPin.pathExtension.lowercased() == "tex" ? mappedPin : nil
             }
@@ -1182,7 +1218,7 @@ extension WorkspaceModel {
         if moved { await fileOperationProbe?("moved") }
         await environment?.editor.flushPendingChanges()
         var carried: [(url: URL, path: String)] = []
-        for oldURL in migration.affectedOldURLs {
+        for oldURL in affectedOldURLs {
             guard let oldPath = try? Self.relativePath(for: oldURL, root: migration.root),
                   let old = registeredSessions.first(where: { $0.path == oldPath }) else { continue }
             guard moved else {
@@ -1205,6 +1241,7 @@ extension WorkspaceModel {
                     startWatcher(for: url)
                     carried.append((url, path.rawValue))
                     noteSaveState(await session.snapshot())
+                    rescheduleAutosave(for: session, replacing: old)
                 } else {
                     await MirrorWrites.shared.enter()
                     let written = FoundationAtomicDocumentStore().save(
@@ -1218,6 +1255,7 @@ extension WorkspaceModel {
                     }
                 }
             }
+            cancelAutosave(for: old)
             registeredSessions.removeAll { $0 === old }
             _ = try? await registry.close(projectRoot: migration.root, session: old)
         }
@@ -1234,16 +1272,14 @@ extension WorkspaceModel {
         }
         // After the saves above: saving republishes the active snapshot, which is still the old path's.
         if moved {
-            for oldURL in migration.affectedOldURLs {
+            for oldURL in affectedOldURLs {
                 guard let oldPath = try? Self.relativePath(for: oldURL, root: migration.root),
                       !registeredSessions.contains(where: { $0.path == oldPath }) else { continue }
                 forgetSaveState(ofPath: oldPath.rawValue)
             }
         }
         // A tab of a moving file that was opened during the move is rebound too.
-        let active = migration.wasActiveOldURL ?? activeDocumentURL.flatMap { active in
-            migration.affectedOldURLs.contains { $0.standardizedFileURL == active.standardizedFileURL } ? active : nil
-        }
+        let active = activeDocumentURL.flatMap { isAffected($0) ? $0 : nil } ?? migration.wasActiveOldURL
         if let oldActive = active {
             let target = mapURL(oldActive)
             await fileOperationProbe?("rebinding")
@@ -1313,8 +1349,13 @@ extension WorkspaceModel {
             if url.standardizedFileURL == activeDocumentURL?.standardizedFileURL,
                let live = environment?.editor.text {
                 openTexts[rel] = live
-            } else if let openText = await openDocumentText(url) {
-                openTexts[rel] = openText
+            } else if let session = registeredSessions.first(where: { $0.path.rawValue == rel }) {
+                let snapshot = await session.snapshot()
+                if snapshot.saveState != .clean {
+                    openTexts[rel] = snapshot.text
+                } else {
+                    closedFiles.append((rel, url))
+                }
             } else {
                 closedFiles.append((rel, url))
             }
@@ -2131,19 +2172,43 @@ extension WorkspaceModel {
         }
     }
 
-    private static func collectRelativeEntries(under url: URL, root: URL) -> (files: [String], emptyDirectories: [String]) {
+    private static func containsSymbolicLink(at url: URL) -> Bool {
+        let top = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+        if top?.isSymbolicLink == true { return true }
+        guard top?.isDirectory == true,
+              let enumerator = FileManager.default.enumerator(
+                  at: url,
+                  includingPropertiesForKeys: [.isSymbolicLinkKey],
+                  options: []
+              ) else { return false }
+        while let child = enumerator.nextObject() as? URL {
+            if RemoteSyncRules.isExcluded(name: child.lastPathComponent) {
+                enumerator.skipDescendants()
+                continue
+            }
+            if (try? child.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func collectRelativeEntries(
+        under url: URL, root: URL
+    ) -> (files: [String], emptyDirectories: [String], skippedSymlinks: [String]) {
         let topValues = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey])
-        guard topValues?.isSymbolicLink != true else { return ([], []) }
+        guard topValues?.isSymbolicLink != true else { return ([], [], [url.lastPathComponent]) }
         if topValues?.isDirectory != true {
             if topValues?.isRegularFile == true,
                let rel = try? Self.relativePath(for: url, root: root).rawValue,
                !RemoteSyncRules.isExcludedPath(rel) {
-                return ([rel], [])
+                return ([rel], [], [])
             }
-            return ([], [])
+            return ([], [], [])
         }
         var files: [String] = []
         var dirs: [String] = []
+        var skippedSymlinks: [String] = []
         if let rel = try? Self.relativePath(for: url, root: root).rawValue, !RemoteSyncRules.isExcludedPath(rel) {
             dirs.append(rel)
         }
@@ -2159,6 +2224,7 @@ extension WorkspaceModel {
                 }
                 let vals = try? child.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey])
                 if vals?.isSymbolicLink == true {
+                    skippedSymlinks.append(child.lastPathComponent)
                     enumerator.skipDescendants()
                     continue
                 }
@@ -2181,6 +2247,6 @@ extension WorkspaceModel {
             return parents
         })
         let emptyDirs = dirs.filter { !nonEmpty.contains($0) }
-        return (files, emptyDirs)
+        return (files, emptyDirs, skippedSymlinks)
     }
 }
