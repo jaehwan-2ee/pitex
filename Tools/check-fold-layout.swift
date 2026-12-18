@@ -327,27 +327,16 @@ func check(_ ok: Bool, _ message: String, line: Int = #line) {
         check(old.regions.map(\.headerLine) == new.regions.map(\.headerLine),
               "regions differ before folding")
         check(!old.regions.isEmpty, "fixture has no foldable regions")
-        // Pick regions with unique header lines so the v1.8.1 baseline's R6M-45
+        // Pick regions with unique signatures so the v1.8.1 baseline's R6M-45
         // duplicate-signature bug does not fold unrelated regions on recompute.
-        // (`region.signature` is empty until folded, so key on command + header text.)
-        let initialText = before.string as NSString
-        let initialStarts = FoldEngine.computeLineStarts(initialText)
-        func headerKey(_ region: BaselineFoldRegion) -> String {
-            guard region.headerLine >= 0, region.headerLine < initialStarts.count else { return region.command }
-            let start = initialStarts[region.headerLine]
-            let end = region.headerLine + 1 < initialStarts.count ? initialStarts[region.headerLine + 1] : initialText.length
-            let line = initialText.substring(with: NSRange(location: start, length: max(0, end - start)))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return region.command + "|" + line
-        }
-        let keyCounts = Dictionary(grouping: old.regions, by: headerKey).mapValues(\.count)
-        let uniqueRegions = old.regions.filter { keyCounts[headerKey($0)] == 1 }
+        let sigCounts = Dictionary(grouping: old.regions, by: \.signature).mapValues(\.count)
+        let uniqueRegions = old.regions.filter { sigCounts[$0.signature] == 1 }
         let pool = uniqueRegions.isEmpty ? old.regions : uniqueRegions
         var headers: [Int] = []
-        if let region = pool.first(where: { $0.command.hasPrefix("begin:") }) {
+        if let region = pool.first(where: { $0.signature.hasPrefix("begin:") }) {
             headers.append(region.headerLine)
         }
-        if let region = pool.first(where: { $0.command.hasPrefix("section:") }) {
+        if let region = pool.first(where: { $0.signature.hasPrefix("section:") }) {
             headers.append(region.headerLine)
         }
         headers.append(pool[pool.count / 2].headerLine)
