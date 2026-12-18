@@ -2195,3 +2195,477 @@ fn live_run_git_status() {
         .unwrap();
     assert_ne!(miss.status, 0);
 }
+
+// ─── Wave 1C regression tests ────────────────────────────────────────────────
+
+#[cfg(unix)]
+fn local_shell_client_with_trash(directory: &TempDir, trash_dir: &Path) -> SshClient {
+    let executable = directory.join("fake-ssh-trash");
+    write_test_executable(
+        &executable,
+        &format!(
+            "#!/bin/sh\nexport HOME={home}\nexport XDG_DATA_HOME={xdg}\nfor argument do command=$argument; done\nexec /bin/sh -c \"exec $command\"\n",
+            home = SshClient::quote(directory.path().to_str().unwrap()),
+            xdg = SshClient::quote(trash_dir.to_str().unwrap()),
+        ),
+        0o700,
+    );
+    let mut client = SshClient::new(SshConnection::new("lab", "fixture", None, None, None));
+    client.ssh_executable = executable;
+    client.control_directory = None;
+    transport(client)
+}
+
+/// R6-06: Move to Trash, Rename, Duplicate, and New File must never destroy
+/// text that exists only in the local mirror.
+#[cfg(unix)]
+#[test]
+fn workspace_ops_refuse_to_destroy_mirror_only_text() {
+    let directory = TempDir::new("r6-06-mirror-only");
+    let remote = directory.join("remote");
+    let trash_dir = directory.join("xdg-data");
+    std::fs::create_dir_all(&trash_dir).unwrap();
+    write(&remote.join("drafts/old.tex"), "V1 on device\n");
+    write(&remote.join("a.tex"), "A on device\n");
+    let client = local_shell_client_with_trash(&directory, &trash_dir);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+
+    // (1) Unuploaded edit in drafts/old.tex: trash_entry(drafts) must refuse.
+    write(&mirror.root().join("drafts/old.tex"), "V2 mirror only\n");
+    let err = sync.trash_entry("drafts").unwrap_err();
+    assert!(err.to_string().contains("unuploaded"), "{err}");
+    assert_eq!(read(&mirror.root().join("drafts/old.tex")).as_deref(), Some("V2 mirror only\n"));
+    assert_eq!(read(&remote.join("drafts/old.tex")).as_deref(), Some("V1 on device\n"));
+    assert!(!trash_dir.join("Trash/files").exists());
+
+    // (2) Mirror-only untitled.tex: rename (replace=false), replace (replace=true),
+    // duplicate, and create_file must all refuse and keep the mirror-only text.
+    write(&mirror.root().join("untitled.tex"), "Draft only in mirror\n");
+    assert!(sync.move_entry("a.tex", "untitled.tex", false).is_err());
+    assert_eq!(read(&mirror.root().join("untitled.tex")).as_deref(), Some("Draft only in mirror\n"));
+    assert!(sync.move_entry("a.tex", "untitled.tex", true).is_err());
+    assert_eq!(read(&mirror.root().join("untitled.tex")).as_deref(), Some("Draft only in mirror\n"));
+    assert!(sync.duplicate_entry("a.tex", "untitled.tex").is_err());
+    assert_eq!(read(&mirror.root().join("untitled.tex")).as_deref(), Some("Draft only in mirror\n"));
+    assert!(sync.create_file("untitled.tex").is_err());
+    assert_eq!(read(&mirror.root().join("untitled.tex")).as_deref(), Some("Draft only in mirror\n"));
+}
+
+/// R6B-50: Device Replace stages the displaced destination and verifies its
+/// exact hash against the manifest before trashing, restoring on mismatch.
+#[cfg(unix)]
+#[test]
+fn device_replace_stages_and_restores_on_concurrent_remote_edit() {
+    let directory = TempDir::new("r6b-50-replace");
+    let remote = directory.join("remote");
+    let trash_dir = directory.join("xdg-data");
+    std::fs::create_dir_all(&trash_dir).unwrap();
+    write(&remote.join("src.tex"), "source\n");
+    write(&remote.join("target.tex"), "v1\n");
+    write(&remote.join("folder/a.tex"), "fa\n");
+    let client = local_shell_client_with_trash(&directory, &trash_dir);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+
+    // Collaborator saves newer target.tex on device after pull.
+    write(&remote.join("target.tex"), "v2 collaborator\n");
+    let err = sync.move_entry("src.tex", "target.tex", true).unwrap_err();
+    assert!(err.to_string().contains("changed on"), "{err}");
+    assert_eq!(read(&remote.join("target.tex")).as_deref(), Some("v2 collaborator\n"));
+    assert_eq!(read(&remote.join("src.tex")).as_deref(), Some("source\n"));
+    assert!(!trash_dir.join("Trash/files").exists(), "newer target must not go to Trash");
+
+    // trash_replaced_entry also refuses and restores when device changed.
+    let err = sync.trash_replaced_entry("target.tex").unwrap_err();
+    assert!(err.to_string().contains("changed on"), "{err}");
+    assert_eq!(read(&remote.join("target.tex")).as_deref(), Some("v2 collaborator\n"));
+    assert!(!trash_dir.join("Trash/files").exists());
+
+    // Collaborator adds an unrecorded file inside folder/: replacing folder/ refuses.
+    write(&remote.join("folder/new_collab.tex"), "secret\n");
+    let err = sync.move_entry("src.tex", "folder", true).unwrap_err();
+    assert!(err.to_string().contains("changed on"), "{err}");
+    assert_eq!(read(&remote.join("folder/new_collab.tex")).as_deref(), Some("secret\n"));
+    assert_eq!(read(&remote.join("src.tex")).as_deref(), Some("source\n"));
+    assert!(!trash_dir.join("Trash/files").exists());
+
+    // After syncing, replacing the unchanged target.tex succeeds and trashes
+    // the old copy under its original basename.
+    sync.pull().unwrap();
+    sync.move_entry("src.tex", "target.tex", true).unwrap();
+    assert_eq!(read(&remote.join("target.tex")).as_deref(), Some("source\n"));
+    assert!(!remote.join("src.tex").exists());
+    assert_eq!(read(&trash_dir.join("Trash/files/target.tex")).as_deref(), Some("v2 collaborator\n"));
+}
+
+/// R6B-51: Remote build output placement verifies the pre-build mirror baseline
+/// and preserves both the external mirror edit and the remote output on conflict.
+#[cfg(unix)]
+#[test]
+fn remote_build_preserves_external_mirror_edit_on_output_conflict() {
+    let directory = TempDir::new("r6b-51-build-conflict");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    write(&remote.join("main.pdf"), "%PDF-prebuild");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = Arc::new(RemoteSync::new(mirror.clone(), client, None));
+    sync.pull().unwrap();
+
+    let local_pdf = mirror.root().join("main.pdf");
+    assert_eq!(read(&local_pdf).as_deref(), Some("%PDF-prebuild"));
+
+    let executor = RemoteBuildExecutor::new(sync.clone());
+    executor.set_outputs(vec!["main.pdf".to_string()], Some("main.pdf".to_string()));
+    // Simulate a failing remote build that writes a partial PDF on the device
+    // while an independent external edit replaces main.pdf in the local mirror.
+    let script = format!(
+        "printf '%%PDF-partial' > main.pdf; printf '%%PDF-external' > {}.new; mv {}.new {}; exit 1",
+        SshClient::quote(local_pdf.to_str().unwrap()),
+        SshClient::quote(local_pdf.to_str().unwrap()),
+        SshClient::quote(local_pdf.to_str().unwrap()),
+    );
+    let plan = build_core::DirectCommandPlan::new(
+        "/bin/sh",
+        vec!["-c".to_string(), script],
+        build_core::WorkingDirectoryPolicy::ProjectRoot,
+        build_core::EnvironmentPolicy::Inherit { overrides: HashMap::new() },
+    )
+    .unwrap();
+    let request = build_core::BuildProcessRequest {
+        build_id: build_core::BuildID::new("r6b51").unwrap(),
+        stage_index: 0,
+        command: build_core::BuildProcessCommand::Direct(plan),
+        project_root: mirror.root(),
+        source_directory: mirror.root(),
+    };
+    let result = build_core::BuildProcessExecuting::execute(&executor, &request, &mut |_| {}).unwrap();
+    assert_eq!(result.exit_code, 1);
+
+    // External mirror edit must survive intact at main.pdf.
+    assert_eq!(read(&local_pdf).as_deref(), Some("%PDF-external"));
+    // Remote partial PDF must be preserved beside it.
+    assert_eq!(
+        read(&mirror.root().join("main (from remote build).pdf")).as_deref(),
+        Some("%PDF-partial")
+    );
+    // main.pdf's identity must NOT be in placed_outputs so rollback leaves it alone.
+    let ext_id = build_core::file_identity(&local_pdf).unwrap().unwrap().0;
+    assert!(
+        !result.placed_outputs.as_ref().unwrap().contains(&ext_id),
+        "externally edited main.pdf must not be claimed in placed_outputs"
+    );
+}
+
+/// R6-19: Missing source in move_entry / duplicate_entry reports the source
+/// name, not the destination name.
+#[cfg(unix)]
+#[test]
+fn move_and_duplicate_report_missing_source_name_not_destination() {
+    let directory = TempDir::new("r6-19-source-name");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+
+    let err = sync.move_entry("untitled.tex", "paper.tex", false).unwrap_err();
+    assert!(err.to_string().contains("untitled.tex"), "{err}");
+    assert!(!err.to_string().contains("paper.tex"), "{err}");
+
+    let err = sync.duplicate_entry("untitled.tex", "paper.tex").unwrap_err();
+    assert!(err.to_string().contains("untitled.tex"), "{err}");
+    assert!(!err.to_string().contains("paper.tex"), "{err}");
+}
+
+/// R6-20: Pull mirrors empty folders on the device, and create_directory adopts
+/// an existing real remote folder that is not yet in the local mirror.
+#[cfg(unix)]
+#[test]
+fn pull_mirrors_empty_remote_folder_and_create_directory_adopts_existing_remote_dir() {
+    let directory = TempDir::new("r6-20-empty-dir");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    std::fs::create_dir_all(remote.join("figures")).unwrap();
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    assert!(mirror.root().join("figures").is_dir(), "empty remote folder must appear in mirror");
+
+    // A folder created on the device after the last pull can be adopted by create_directory.
+    std::fs::create_dir_all(remote.join("tables")).unwrap();
+    assert!(!mirror.root().join("tables").exists());
+    sync.create_directory("tables").unwrap();
+    assert!(mirror.root().join("tables").is_dir());
+    // Creating it again when already present in the mirror still refuses.
+    assert!(sync.create_directory("tables").is_err());
+}
+
+/// R6-22: Pull resolves file<->folder type changes when the local entry is
+/// untouched, and returns partial per-file failures in SyncReport::failed
+/// without failing the whole pull for other files.
+#[cfg(unix)]
+#[test]
+fn pull_resolves_file_folder_type_changes_and_reports_per_file_failures() {
+    let directory = TempDir::new("r6-22-type-change");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    write(&remote.join("notes/a.tex"), "note a");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    assert!(mirror.root().join("notes/a.tex").is_file());
+
+    // Case A: Folder notes/ replaced by regular file notes on device.
+    std::fs::remove_dir_all(remote.join("notes")).unwrap();
+    write(&remote.join("notes"), "plain file now");
+    let report = sync.pull().unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(mirror.root().join("notes").is_file());
+    assert_eq!(read(&mirror.root().join("notes")).as_deref(), Some("plain file now"));
+
+    // Case B: Regular file notes replaced by folder notes/b.tex on device.
+    std::fs::remove_file(remote.join("notes")).unwrap();
+    write(&remote.join("notes/b.tex"), "note b");
+    let report = sync.pull().unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(mirror.root().join("notes/b.tex").is_file());
+    assert_eq!(read(&mirror.root().join("notes/b.tex")).as_deref(), Some("note b"));
+
+    // Case C: Mirror has an unuploaded local file under notes/, while device
+    // replaces notes/ with file notes AND adds new.tex. Pull must succeed with
+    // new.tex downloaded, keep notes/local.tex intact, and list notes in failed.
+    write(&mirror.root().join("notes/local.tex"), "keep me");
+    std::fs::remove_dir_all(remote.join("notes")).unwrap();
+    write(&remote.join("notes"), "remote file");
+    write(&remote.join("new.tex"), "brand new");
+    let report = sync.pull().unwrap();
+    assert!(report.downloaded.contains(&"new.tex".to_string()), "{:?}", report.downloaded);
+    assert_eq!(read(&mirror.root().join("new.tex")).as_deref(), Some("brand new"));
+    assert_eq!(read(&mirror.root().join("notes/local.tex")).as_deref(), Some("keep me"));
+    assert!(report.failed.contains(&"notes".to_string()), "{:?}", report.failed);
+    assert!(report.is_partial());
+}
+
+/// R6B-45: Reopening the same remote folder with a different SSH identity
+/// rebinds the shared client instead of sticking to the previous identity.
+#[test]
+fn shared_rebinds_client_when_ssh_identity_changes_while_sharing_state() {
+    let directory = TempDir::new("r6b-45-identity");
+    let store = directory.join("store");
+    let conn1 = SshConnection::new(
+        "lab",
+        "lab.example",
+        Some("alice".into()),
+        Some(22),
+        Some("~/.ssh/id_one".into()),
+    );
+    let conn2 = SshConnection::new(
+        "lab",
+        "lab.example",
+        Some("alice".into()),
+        Some(22),
+        Some("~/.ssh/id_two".into()),
+    );
+    let m1 = RemoteMirror::prepare(RemoteProject::new(conn1, "/srv/paper"), &store).unwrap();
+    let s1 = RemoteSync::shared(m1.clone(), None);
+    assert_eq!(s1.client.connection.identity_file.as_deref(), Some("~/.ssh/id_one"));
+
+    let m2 = RemoteMirror::prepare(RemoteProject::new(conn2, "/srv/paper"), &store).unwrap();
+    assert_eq!(m1.directory, m2.directory);
+    let s2 = RemoteSync::shared(m2, None);
+    assert_eq!(s2.client.connection.identity_file.as_deref(), Some("~/.ssh/id_two"));
+}
+
+/// R6B-46: Pull restores a locally missing copy of an unchanged device file.
+#[cfg(unix)]
+#[test]
+fn pull_restores_locally_deleted_unchanged_device_file() {
+    let remote: HashMap<String, String> = [("main.tex".into(), "h1".into())].into_iter().collect();
+    let manifest: HashMap<String, String> = [("main.tex".into(), "h1".into())].into_iter().collect();
+    let local: HashMap<String, String> = HashMap::new();
+    let plan = SyncPlanner::pull(&remote, &manifest, &local);
+    assert_eq!(plan.download, ["main.tex"]);
+
+    let directory = TempDir::new("r6b-46-restore");
+    let remote_dir = directory.join("remote");
+    write(&remote_dir.join("main.tex"), "doc");
+    write(&remote_dir.join("chapter.tex"), "chapter text");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote_dir.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    std::fs::remove_file(mirror.root().join("chapter.tex")).unwrap();
+    assert!(!mirror.root().join("chapter.tex").exists());
+
+    let report = sync.pull().unwrap();
+    assert_eq!(report.downloaded, ["chapter.tex"]);
+    assert_eq!(read(&mirror.root().join("chapter.tex")).as_deref(), Some("chapter text"));
+}
+
+/// R6B-56: Upload bounds its snapshot read and refuses a file that reached or
+/// exceeded the 50 MiB SSH sync size limit.
+#[cfg(unix)]
+#[test]
+fn upload_rejects_file_that_exceeds_size_limit() {
+    let directory = TempDir::new("r6b-56-oversized");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+
+    // Create a sparse 50 MiB file in the mirror (fast, zero disk blocks).
+    let big = mirror.root().join("big.bin");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(RemoteSyncRules::MAXIMUM_FILE_SIZE).unwrap();
+    drop(f);
+
+    // push_paths must refuse it and never place big.bin on the device.
+    let err = sync.push_paths(&["big.bin".to_string()]).unwrap_err();
+    assert!(err.to_string().contains("50 MB"), "{err}");
+    assert!(!remote.join("big.bin").exists());
+
+    // Even resolve(..., true) — which bypasses local_hashes() preflight — must
+    // reject the oversized snapshot before packing/sending.
+    let err = sync.resolve("big.bin", true).unwrap_err();
+    assert!(err.to_string().contains("50 MB"), "{err}");
+    assert!(!remote.join("big.bin").exists());
+}
+
+/// R6B-57: A mid-pull device edit that causes a hash mismatch is reported in
+/// SyncReport::failed instead of returning a clean Synced report.
+#[cfg(unix)]
+#[test]
+fn pull_reports_partial_failure_on_mid_pull_device_edit() {
+    let directory = TempDir::new("r6b-57-torn-partial");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base");
+    let arm = directory.join("arm");
+    let client = tearing_client(&directory, &remote, &arm);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+
+    write(&remote.join("main.tex"), "device");
+    write(&arm, "");
+    let report = sync.pull().unwrap();
+    assert!(report.downloaded.is_empty());
+    assert_eq!(report.failed, ["main.tex"]);
+    assert!(report.is_partial());
+
+    let report2 = sync.pull().unwrap();
+    assert_eq!(report2.downloaded, ["main.tex"]);
+    assert!(report2.failed.is_empty());
+    assert!(!report2.is_partial());
+}
+
+/// R6-65: A named pipe (FIFO) at a synced path on the device must not block
+/// probe() or pull().
+#[cfg(unix)]
+#[test]
+fn probe_and_pull_do_not_block_on_remote_named_pipe() {
+    let directory = TempDir::new("r6-65-fifo");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = Arc::new(RemoteSync::new(mirror.clone(), client, None));
+    sync.pull().unwrap();
+
+    // Replace main.tex on the device with a named pipe (FIFO).
+    std::fs::remove_file(remote.join("main.tex")).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(remote.join("main.tex"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sync_clone = sync.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(sync_clone.pull());
+    });
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("pull() blocked on remote named pipe");
+    let report = result.unwrap();
+    // main.tex is Unavailable (not Absent), so mirror copy is kept and pull returns promptly.
+    assert!(report.deleted.is_empty());
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("doc"));
+}
+
+/// R6B-47: Backslash in a GNU/Linux device filename is decoded from sha256sum's
+/// escaped format and synced instead of silently hidden.
+#[cfg(unix)]
+#[test]
+fn parse_hashes_and_pull_handle_backslash_in_linux_filename() {
+    let hash = "b".repeat(64);
+    let parsed = remote_scripts::parse_hashes(&format!(
+        "\\{hash}  ./a\\\\b.tex\n\\{hash}  ./bad\\nname.tex\n"
+    ));
+    assert_eq!(parsed.get("a\\b.tex"), Some(&hash));
+    assert!(!parsed.contains_key("bad\nname.tex"));
+
+    let directory = TempDir::new("r6b-47-backslash");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    write(&remote.join(r"a\b.tex"), "backslash content");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    let report = sync.pull().unwrap();
+    assert!(report.downloaded.contains(&r"a\b.tex".to_string()), "{:?}", report.downloaded);
+    assert_eq!(read(&mirror.root().join(r"a\b.tex")).as_deref(), Some("backslash content"));
+}
