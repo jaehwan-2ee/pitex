@@ -1226,11 +1226,26 @@ mod tests {
         assert!(err.contains("Could not start the update installer"), "{err}");
         assert!(!request.exists(), "failed spawn must clean up request directory");
         assert!(
-            document_session_core::try_lock_file(&root.join("install.lock"), true)
-                .unwrap()
-                .is_some(),
-            "failed spawn must release install claim"
+            CLAIM
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "failed spawn must drop CLAIM immediately"
         );
+        // On Unix, a failed `Command::spawn` returns `ENOENT` while the child
+        // is still inside `_exit(127)` closing inherited fds; wait briefly for
+        // the kernel to release the flock.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while document_session_core::try_lock_file(&root.join("install.lock"), true)
+            .unwrap()
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "failed spawn must release install claim"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
