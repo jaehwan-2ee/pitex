@@ -433,6 +433,14 @@ private final class SessionTextView: NSTextView {
 
     override var undoManager: UndoManager? { sessionUndoManager }
 
+    override func breakUndoCoalescing() {
+        super.breakUndoCoalescing()
+        if sessionUndoManager.groupsByEvent, sessionUndoManager.groupingLevel == 1 {
+            sessionUndoManager.endUndoGrouping()
+            sessionUndoManager.beginUndoGrouping()
+        }
+    }
+
     var fileDropHandler: (@MainActor (_ urls: [URL], _ optionPressed: Bool) -> String?)?
 
     private func droppedFileURLs(from sender: any NSDraggingInfo) -> [URL] {
