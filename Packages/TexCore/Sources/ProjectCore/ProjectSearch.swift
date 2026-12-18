@@ -715,7 +715,12 @@ public enum ProjectSearch {
     ) {
         // Foundation on Linux declares the block escaping; it is not kept.
         withoutActuallyEscaping(body) { body in
-            regex.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { result, _, stop in
+            regex.enumerateMatches(in: text, options: .reportProgress, range: NSRange(location: 0, length: ns.length)) { result, flags, stop in
+                if flags.contains(.progress) {
+                    if Task.isCancelled { stop.pointee = true }
+                    return
+                }
+                if Task.isCancelled { stop.pointee = true; return }
                 guard let result, result.range.length > 0 else { return }
                 if wholeWord {
                     let range = result.range

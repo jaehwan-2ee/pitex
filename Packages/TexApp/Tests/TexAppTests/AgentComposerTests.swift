@@ -124,4 +124,19 @@ final class AgentComposerTests: XCTestCase {
         XCTAssertFalse(AgentComposer.panelOffersCompact(listed: ["compact"], isPi: false))
         XCTAssertFalse(AgentComposer.panelOffersCompact(listed: [], isPi: false))
     }
+
+    func testTakeForEditPreservesQueuedItemWhenAttachmentsWouldOverflow() throws {
+        var queue = AgentMessageQueue()
+        let img = try AgentImage(name: "shot.png", mimeType: "image/png", data: Data([1, 2, 3]), attached: 0)
+        let id = queue.enqueue("explain this", images: [img, img])
+
+        XCTAssertNil(queue.takeForEdit(id, draftImageCount: AgentComposer.maxImages - 1))
+        XCTAssertEqual(queue.items.count, 1)
+        XCTAssertEqual(queue.items[0].images.count, 2)
+
+        let taken = try XCTUnwrap(queue.takeForEdit(id, draftImageCount: AgentComposer.maxImages - 2))
+        XCTAssertEqual(taken.text, "explain this")
+        XCTAssertEqual(taken.images.count, 2)
+        XCTAssertTrue(queue.items.isEmpty)
+    }
 }

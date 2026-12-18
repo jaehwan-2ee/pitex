@@ -40,4 +40,38 @@ final class BuiltPDFTests: XCTestCase {
         XCTAssertEqual(BuiltPDF.previewCandidates(for: "paper/main.tex", latest: nil, livePath: live("paper/main.tex")),
                        [live("paper/main.tex"), "paper/main.pdf"])
     }
+
+    /// R6M-69: on reopen (latest == nil), a newer manual main.pdf ranks ahead
+    /// of an older compiler-live PDF, while a newer live PDF still wins.
+    func testFreshnessOrdersNewerManualPDFAheadOfOlderLivePDF() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("builtpdf-\(UUID().uuidString)")
+        try fm.createDirectory(at: root.appendingPathComponent(".pitex-live/main"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let liveRel = ".pitex-live/main/main.pdf"
+        let manualRel = "main.pdf"
+        let liveURL = root.appendingPathComponent(liveRel)
+        let manualURL = root.appendingPathComponent(manualRel)
+        try Data("%PDF-live".utf8).write(to: liveURL)
+        try Data("%PDF-manual".utf8).write(to: manualURL)
+
+        let older = Date(timeIntervalSince1970: 1_700_000_000)
+        let newer = Date(timeIntervalSince1970: 1_700_000_100)
+        try fm.setAttributes([.modificationDate: older], ofItemAtPath: liveURL.path)
+        try fm.setAttributes([.modificationDate: newer], ofItemAtPath: manualURL.path)
+
+        XCTAssertEqual(
+            BuiltPDF.previewCandidates(for: "main.tex", latest: nil, livePath: liveRel, in: root),
+            [manualRel, liveRel]
+        )
+
+        // When the live PDF is newer, it still comes first.
+        try fm.setAttributes([.modificationDate: newer], ofItemAtPath: liveURL.path)
+        try fm.setAttributes([.modificationDate: older], ofItemAtPath: manualURL.path)
+        XCTAssertEqual(
+            BuiltPDF.previewCandidates(for: "main.tex", latest: nil, livePath: liveRel, in: root),
+            [liveRel, manualRel]
+        )
+    }
 }

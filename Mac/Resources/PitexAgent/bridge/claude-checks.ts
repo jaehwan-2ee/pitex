@@ -1847,3 +1847,30 @@ test("claude rejects failed model and thinking changes and keeps the last accept
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("new_session during a running Claude turn emits canceled agent_end", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-newsession-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery(opened, "record"),
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const collected = collect();
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "Start a long answer" }, collected.host);
+    await waitUntil(() => opened[0]?.query.received.length === 1, "first prompt received");
+    assert.equal(collected.events.some((event) => event.type === "agent_end"), false);
+
+    await adapter.handleCommand({ type: "new_session", id: "n1" }, collected.host);
+    assert.equal(response(collected.responses, "new_session").success, true);
+    const ends = collected.events.filter((event) => event.type === "agent_end");
+    assert.equal(ends.length, 1, "new_session must close the in-flight turn");
+    assert.equal(ends[0]?.outcome, "canceled");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,9 +1,9 @@
 import Foundation
 
 // The Mac editor's Vim mode: a pure key → edit state machine. Positions are
-// UTF-16 offsets; lines end at "\n" or "\r\n", and a line's end is the
-// offset before its terminator. Word, line and operator rules follow
-// Vim's own (fwd_word, bck_word, end_word, the exclusive-motion exceptions).
+// UTF-16 offsets; lines end at "\n", "\r\n", or a lone "\r", and a line's
+// end is the offset before its terminator. Word, line and operator rules
+// follow Vim's own (fwd_word, bck_word, end_word, the exclusive-motion exceptions).
 
 public enum VimMode: Sendable, Equatable {
     case normal, insert, visual, visualLine
@@ -64,6 +64,8 @@ public struct VimState: Sendable, Equatable {
     /// the 32 MiB a project source may hold and still open. Checked before
     /// the replacement is built, so a huge count never allocates it.
     public var maxTextBytes = 32 * 1024 * 1024
+    /// Tab stop width used to align vertical (`j`/`k`) motion columns.
+    public var tabWidth = 8
     private var count: Int?
     private var operatorCount: Int?
     private var pendingOperator: Character?
@@ -292,11 +294,10 @@ public struct VimState: Sendable, Equatable {
             return Motion(target: t.forward(p, n, limit: limit))
         case "j", "k":
             guard let start = c == "j" ? t.lineDown(from: p, n) : t.lineUp(from: p, n) else { return nil }
-            let column = preferredColumn ?? (p - t.lineStart(p))
+            let width = max(tabWidth, 1)
+            let column = preferredColumn ?? t.displayColumn(of: p, tabWidth: width)
             preferredColumn = column
-            let end = t.lineEnd(start)
-            let wanted = column == .max ? end : min(start + column, end)
-            let landing = wanted < end ? t.s.rangeOfComposedCharacterSequence(at: wanted).location : wanted
+            let landing = t.offset(forDisplayColumn: column, onLineStartingAt: start, tabWidth: width)
             return Motion(target: mode == .normal || column != .max ? t.normal(landing) : landing, linewise: true)
         case "w", "e":
             var target: Int
@@ -416,7 +417,7 @@ public struct VimState: Sendable, Equatable {
         let edit = VimEdit(range: NSRange(location: at, length: 0), replacement: text)
         let applied = t.applying(edit)
         // By code unit: "\r\n" is one Character, so a Character search misses it on Darwin.
-        let caret = text.utf16.contains(10) ? at : applied.prev(at + text.utf16.count)
+        let caret = text.utf16.contains(where: { $0 == 10 || $0 == 13 }) ? at : applied.prev(at + text.utf16.count)
         return finish(t, caret: applied.normal(caret), edit: edit)
     }
 
@@ -540,26 +541,47 @@ struct VimText {
     }
 
     /// The line terminator or the end of text: Vim's NUL position.
-    func atLineEnd(_ i: Int) -> Bool { i >= length || s.character(at: i) == 0x0A || isCRLF(i) }
+    func atLineEnd(_ i: Int) -> Bool {
+        i >= length || s.character(at: i) == 0x0A || s.character(at: i) == 0x0D
+    }
 
     private func isCRLF(_ i: Int) -> Bool {
         i + 1 < length && s.character(at: i) == 0x0D && s.character(at: i + 1) == 0x0A
     }
 
     /// The text's line break, taken from its first line; "\n" when it has none.
-    var lineBreak: String { isCRLF(lineEnd(0)) ? "\r\n" : "\n" }
+    var lineBreak: String {
+        let end = lineEnd(0)
+        guard end < length else { return "\n" }
+        if isCRLF(end) { return "\r\n" }
+        return s.character(at: end) == 0x0D ? "\r" : "\n"
+    }
 
     func lineStart(_ i: Int) -> Int {
         var j = min(max(i, 0), length)
-        while j > 0, s.character(at: j - 1) != 0x0A { j -= 1 }
+        if j > 0, j < length, s.character(at: j - 1) == 0x0D, s.character(at: j) == 0x0A {
+            j -= 1
+        }
+        while j > 0 {
+            let prev = s.character(at: j - 1)
+            if prev == 0x0A || prev == 0x0D { break }
+            j -= 1
+        }
         return j
     }
 
-    /// End of the line's content: its "\n", the "\r" of its "\r\n", or the end of text.
+    /// End of the line's content: its "\n", its "\r" (lone or CRLF), or the end of text.
     func lineEnd(_ i: Int) -> Int {
         var j = min(max(i, 0), length)
-        while j < length, s.character(at: j) != 0x0A { j += 1 }
-        return j > 0 && isCRLF(j - 1) ? j - 1 : j
+        if j > 0, j < length, s.character(at: j - 1) == 0x0D, s.character(at: j) == 0x0A {
+            return j - 1
+        }
+        while j < length {
+            let c = s.character(at: j)
+            if c == 0x0A || c == 0x0D { break }
+            j += 1
+        }
+        return j
     }
 
     /// Start of the following line, past the whole terminator; the end of text on the last line.
@@ -596,12 +618,89 @@ struct VimText {
         return atLineEnd(j) && j > lineStart(j) ? prev(j) : j
     }
 
-    func lineEmpty(_ i: Int) -> Bool { atLineEnd(i) && (i == 0 || s.character(at: i - 1) == 0x0A) }
+    func lineEmpty(_ i: Int) -> Bool { atLineEnd(i) && i == lineStart(i) }
 
     func newlines(_ from: Int, _ to: Int) -> Int {
+        let stop = max(from, min(to, length))
         var count = 0
-        for j in from..<max(from, min(to, length)) where s.character(at: j) == 0x0A { count += 1 }
+        var j = from
+        while j < stop {
+            let c = s.character(at: j)
+            if c == 0x0A {
+                count += 1
+                j += 1
+            } else if c == 0x0D {
+                count += 1
+                j += (j + 1 < stop && s.character(at: j + 1) == 0x0A) ? 2 : 1
+            } else {
+                j += 1
+            }
+        }
         return count
+    }
+
+    /// Screen column of `offset` on its line, accounting for tabs and wide glyphs.
+    func displayColumn(of offset: Int, tabWidth: Int) -> Int {
+        let start = lineStart(offset)
+        let target = min(max(offset, start), lineEnd(start))
+        var col = 0
+        var pos = start
+        while pos < target {
+            let nextPos = next(pos)
+            if s.character(at: pos) == 0x09 {
+                col += tabWidth - (col % tabWidth)
+            } else {
+                col += Self.cellWidth(of: string(pos, nextPos))
+            }
+            pos = nextPos
+        }
+        return col
+    }
+
+    /// UTF-16 offset on the line starting at `start` for screen column `targetCol`.
+    func offset(forDisplayColumn targetCol: Int, onLineStartingAt start: Int, tabWidth: Int) -> Int {
+        let end = lineEnd(start)
+        if targetCol == .max { return end }
+        var col = 0
+        var pos = start
+        while pos < end {
+            let nextPos = next(pos)
+            let width = s.character(at: pos) == 0x09
+                ? tabWidth - (col % tabWidth)
+                : Self.cellWidth(of: string(pos, nextPos))
+            if col + width > targetCol { return pos }
+            col += width
+            pos = nextPos
+        }
+        return end
+    }
+
+    private static func cellWidth(of cluster: String) -> Int {
+        guard let first = cluster.unicodeScalars.first else { return 0 }
+        let v = first.value
+        if v < 0x80 { return v >= 0x20 && v != 0x7F ? 1 : 0 }
+        if cluster.unicodeScalars.contains("\u{FE0F}") || first.properties.isEmojiPresentation {
+            return 2
+        }
+        return isWideScalar(v) ? 2 : 1
+    }
+
+    private static func isWideScalar(_ v: UInt32) -> Bool {
+        (0x1100...0x115F).contains(v)
+            || v == 0x2329 || v == 0x232A
+            || (0x2E80...0x303E).contains(v)
+            || (0x3041...0x33FF).contains(v)
+            || (0x3400...0x4DBF).contains(v)
+            || (0x4E00...0xA4CF).contains(v)
+            || (0xA960...0xA97C).contains(v)
+            || (0xAC00...0xD7A3).contains(v)
+            || (0xF900...0xFAFF).contains(v)
+            || (0xFE10...0xFE19).contains(v)
+            || (0xFE30...0xFE6F).contains(v)
+            || (0xFF00...0xFF60).contains(v)
+            || (0xFFE0...0xFFE6).contains(v)
+            || (0x20000...0x2FFFD).contains(v)
+            || (0x30000...0x3FFFD).contains(v)
     }
 
     /// Start of 0-based `line`, clamped to the last line.
@@ -661,7 +760,7 @@ struct VimText {
 
     /// Vim's dec(): -1 at the start, 1 onto the previous line's end, else 0.
     func dec(_ p: inout Int) -> Int {
-        if p > 0, s.character(at: p - 1) != 0x0A {
+        if p > 0, s.character(at: p - 1) != 0x0A, s.character(at: p - 1) != 0x0D {
             p = prev(p)
             return 0
         }

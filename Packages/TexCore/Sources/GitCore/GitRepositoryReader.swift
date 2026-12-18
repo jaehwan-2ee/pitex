@@ -1,22 +1,5 @@
 import Foundation
 
-/// A Git subprocess result, shared by the portable reader and native shells.
-public struct GitCommandResult: Sendable {
-    public var code: Int32
-    public var stdout: String
-    public var stderr: String
-
-    public init(code: Int32, stdout: String, stderr: String = "") {
-        self.code = code
-        self.stdout = stdout
-        self.stderr = stderr
-    }
-
-    public var errorText: String {
-        (stderr.isEmpty ? stdout : stderr).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
-
 public struct GitRepositorySnapshot: Sendable {
     public let status: GitStatus
     public let branches: [String]
@@ -59,8 +42,7 @@ public actor GitRepositoryReader {
             results = await readRepository(directory)
         } else {
             let top = await runner(GitSupport.topLevelArgs, directory)
-            if top.code == 0 {
-                let root = top.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if top.code == 0, let root = GitSupport.parseTopLevel(top.stdout) {
                 async let statusResult = runner(GitSupport.statusArgs, root)
                 async let refsResult = runner(GitSupport.referencesArgs, root)
                 results = await [top, statusResult, refsResult]
@@ -72,11 +54,14 @@ public actor GitRepositoryReader {
         guard let top = results.first, top.code == 0 else {
             return .failure(results.first ?? GitCommandResult(code: -1, stdout: ""), detectingRepository: true)
         }
+        guard let detectedRoot = GitSupport.parseTopLevel(top.stdout) else {
+            return .failure(GitCommandResult(code: -1, stdout: "", stderr: "Git did not report a repository folder."),
+                            detectingRepository: false)
+        }
         guard results.count == 3 else {
             return .failure(GitCommandResult(code: -1, stdout: "", stderr: "The Git read ended early."),
                             detectingRepository: false)
         }
-        let detectedRoot = top.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let (statusOutput, refsOutput) = (results[1], results[2])
         if statusOutput.stdout.utf8.count > GitSupport.maxStatusBytes {
             return .failure(

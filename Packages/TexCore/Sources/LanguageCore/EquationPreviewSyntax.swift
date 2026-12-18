@@ -138,10 +138,7 @@ public enum MathSourceScanner {
         "aligned", "alignedat", "gathered", "split", "cases", "array",
         "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "smallmatrix",
     ]
-    static let verbatimEnvironments: Set<String> = [
-        "verbatim", "verbatim*", "Verbatim", "Verbatim*", "BVerbatim", "LVerbatim",
-        "lstlisting", "minted", "comment", "filecontents", "filecontents*",
-    ]
+    static var verbatimEnvironments: Set<String> { TeXSourceScan.verbatimEnvironments }
 
     public static func scan(_ source: String) -> MathSourceScan {
         var text = source

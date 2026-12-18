@@ -1,9 +1,7 @@
 /// The text a reader sees — shared by the word count and the spell checker
 /// so both skip the same markup. Rust twin: `language-core/src/prose.rs`.
 public enum ProseText {
-    private static let verbatimEnvironments: Set<String> = [
-        "verbatim", "verbatim*", "Verbatim", "Verbatim*", "lstlisting", "minted", "comment",
-    ]
+    private static var verbatimEnvironments: Set<String> { TeXSourceScan.verbatimEnvironments }
 
     /// Commands whose first brace argument is a key, path or URL, not prose.
     private static func skipsArgument(_ name: String) -> Bool {
@@ -84,11 +82,13 @@ public enum ProseText {
                 continue
             }
             switch token.kind {
-            case .controlSequence("verb"), .controlSequence("lstinline"):
-                pending = .none
-                skipUntil = TeXSourceScan.literalEnd(bytes, name: (start + 1)..<end) ?? skipUntil
             case .controlSequence(let name):
-                pending = skipsArgument(name) ? .key : name == "\\" ? .options : .none
+                if let end = TeXSourceScan.literalEnd(bytes, name: (start + 1)..<end) {
+                    pending = .none
+                    skipUntil = end
+                } else {
+                    pending = skipsArgument(name) ? .key : name == "\\" ? .options : .none
+                }
             case .leftBrace where bytes[start] == 91 && pending != .none
                 || bytes[start] == 123 && (pending == .key || pending == .arguments):
                 let open = bytes[start]
@@ -158,10 +158,7 @@ public enum ProseText {
                 return true
             }
             func isVerbatimEnv(_ start: Int, _ end: Int) -> Bool {
-                equals(start, end, "verbatim") || equals(start, end, "verbatim*")
-                    || equals(start, end, "Verbatim") || equals(start, end, "Verbatim*")
-                    || equals(start, end, "lstlisting") || equals(start, end, "minted")
-                    || equals(start, end, "comment")
+                TeXSourceScan.isVerbatimEnvironment(bytes, range: start..<end)
             }
             func skipsArg(_ start: Int, _ end: Int) -> Bool {
                 if hasPrefix(start, end, "cite") || hasSuffix(start, end, "cite")
@@ -282,12 +279,12 @@ public enum ProseText {
                     return
                 }
                 switch lexeme {
-                case .controlSequence where equals(start + 1, end, "verb") || equals(start + 1, end, "lstinline"):
-                    pending = .none
-                    skipUntil = TeXSourceScan.literalEnd(bytes, name: (start + 1)..<end) ?? skipUntil
                 case .controlSequence:
                     let nameStart = start + 1
-                    if skipsArg(nameStart, end) {
+                    if let literalEnd = TeXSourceScan.literalEnd(bytes, name: nameStart..<end) {
+                        pending = .none
+                        skipUntil = literalEnd
+                    } else if skipsArg(nameStart, end) {
                         pending = .key
                     } else if end - nameStart == 1, bytes[nameStart] == 92 {
                         pending = .options

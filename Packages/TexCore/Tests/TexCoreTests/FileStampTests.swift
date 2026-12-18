@@ -91,4 +91,34 @@ final class FileStampTests: XCTestCase {
         try Data("next".utf8).write(to: file, options: .atomic)
         XCTAssertNotEqual(try FileStamp.of(file)?.identity, before.identity)
     }
+
+    /// R6M-64: a file dated past year 2262 (Int64 nanoseconds overflow) must
+    /// stamp cleanly without trapping, and distinct post-2262 dates stay distinct.
+    func testDatesPastYear2262DoNotOverflow() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-stamp-2263-\(UUID().uuidString)")
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("future.pdf")
+        try Data("%PDF-future".utf8).write(to: file)
+
+        // 2263-01-01T00:00:00Z = 9_246_182_400 seconds > Int64.max / 1e9 (9_223_372_036)
+        var t1 = [
+            timespec(tv_sec: 9_246_182_400, tv_nsec: 123),
+            timespec(tv_sec: 9_246_182_400, tv_nsec: 123),
+        ]
+        XCTAssertEqual(utimensat(AT_FDCWD, file.path, &t1, 0), 0)
+        let first = try XCTUnwrap(FileStamp.regularFile(file))
+        XCTAssertEqual(first.modified, .max)
+        XCTAssertTrue(first.isRecent(Date()))
+
+        var t2 = [
+            timespec(tv_sec: 9_246_182_500, tv_nsec: 456),
+            timespec(tv_sec: 9_246_182_500, tv_nsec: 456),
+        ]
+        XCTAssertEqual(utimensat(AT_FDCWD, file.path, &t2, 0), 0)
+        let second = try XCTUnwrap(FileStamp.regularFile(file))
+        XCTAssertEqual(second.modified, .max)
+        XCTAssertNotEqual(first, second)
+    }
 }

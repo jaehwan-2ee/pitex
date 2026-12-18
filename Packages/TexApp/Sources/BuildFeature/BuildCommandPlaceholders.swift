@@ -51,7 +51,7 @@ public enum BuildCommandPlaceholders {
             let quoted = quotePaths || found.token == "{outdir}"
             var lower = found.range.lowerBound
             var upper = found.range.upperBound
-            if quoted, lower > template.startIndex, upper < template.endIndex {
+            if quoted, lower > index, upper < template.endIndex {
                 let quoteIndex = template.index(before: lower)
                 let quote = template[quoteIndex]
                 if (quote == "'" || quote == "\""), template[upper] == quote {

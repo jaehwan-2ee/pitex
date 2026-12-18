@@ -172,6 +172,32 @@ final class AppleFMContractTests: XCTestCase {
         XCTAssertTrue(rust.contains(AppleFMHost.unavailableMessage))
     }
 
+    func testStreamCursorPreservesGraphemeClustersSplitAcrossSnapshots() {
+        let cases = [
+            ("Note \u{26A0}", "Note \u{26A0}\u{FE0F} keep \\cite{knuth84} here."),
+            ("ก", "กินข้าว \\alpha"),
+            ("क", "किताब ok"),
+        ]
+        for (first, second) in cases {
+            var cursor = AppleFMStreamCursor()
+            var shown = ""
+            for snap in [first, second] {
+                if let delta = deltaText(in: cursor.consume(snapshot: snap)) {
+                    shown += delta
+                }
+            }
+            XCTAssertEqual(shown, second)
+        }
+    }
+
+    func testUTF8PrefixNeverSplitsMultibyteScalar() {
+        let text = String(repeating: "a", count: 7_999) + "é" + "rest"
+        let prefix = AppleFMTools.utf8Prefix(text, maxBytes: 8_000)
+        XCTAssertEqual(prefix.utf8.count, 7_999)
+        XCTAssertFalse(prefix.contains("\u{FFFD}"))
+        XCTAssertEqual(AppleFMTools.utf8Prefix("abc", maxBytes: 10), "abc")
+    }
+
     private func events(
         _ events: [AppleFMJSON],
         acceptedBy epoch: AgentProcessEpoch,

@@ -113,4 +113,49 @@ final class BuildCommandPlaceholdersTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0)
         XCTAssertEqual(output, "o dir/{file}\nit's {outdir} draft.tex\n")
     }
+
+    /// R6M-85: a stray quote immediately between two placeholders must never
+    /// trap with an inverted range when collapsing surrounding quotes.
+    func testStrayQuoteAdjacentToPlaceholdersDoesNotTrap() {
+        XCTAssertEqual(
+            BuildCommandPlaceholders.expand(
+                "cp \"{outdir}\"{filename}\" out",
+                file: "a.tex", filename: "a", outdir: "out dir"
+            ),
+            "cp 'out dir''a'\" out"
+        )
+        XCTAssertEqual(
+            BuildCommandPlaceholders.expand(
+                "\"{outdir}\"{outdir}\"",
+                file: "a.tex", filename: "a", outdir: "out dir"
+            ),
+            "'out dir''out dir'\""
+        )
+    }
+
+    /// R6M-49: quoting the stock tectonic preset preserves spaces, `&`, `;`
+    /// and parentheses as a single shell argument.
+    func testTectonicPresetQuotedPreservesShellMetacharacters() throws {
+        guard FileManager.default.isExecutableFile(atPath: "/bin/sh") else {
+            throw XCTSkip("no /bin/sh on this host")
+        }
+        for name in ["My Thesis/main.tex", "R&D report.tex", "paper (draft).tex"] {
+            let expanded = BuildCommandPlaceholders.expand(
+                "tectonic --synctex {file}",
+                file: name, filename: (name as NSString).deletingPathExtension, outdir: ".",
+                quotePaths: true
+            )
+            let suffix = String(expanded.dropFirst("tectonic ".count))
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", "set -- \(suffix); printf '%s\\n' \"$#\" \"$1\" \"$2\""]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            try process.run()
+            process.waitUntilExit()
+            let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            XCTAssertEqual(process.terminationStatus, 0, name)
+            XCTAssertEqual(output, "2\n--synctex\n\(name)\n", name)
+        }
+    }
 }

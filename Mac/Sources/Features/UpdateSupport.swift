@@ -16,6 +16,8 @@ import TexDomain
 ///   drag install.
 @MainActor
 final class UpdateChecker: ObservableObject {
+    static let shared = UpdateChecker()
+
     enum Phase {
         case idle, checking, upToDate, available, downloading, installing
         case installed, manual, failed
@@ -25,6 +27,10 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var detail = ""
     @Published private(set) var availableTag: String?
     private var pendingAsset: ReleaseAsset?
+    private var activeTask: Task<Void, Never>?
+    private var activeMountPoint: URL?
+    private var activeStagedBundle: URL?
+    private let processTracker = ProcessTracker()
 
     struct ReleaseAsset {
         let name: String
@@ -44,6 +50,10 @@ final class UpdateChecker: ObservableObject {
 
     func check() async {
         guard phase != .checking && phase != .downloading && phase != .installing else { return }
+        // Invalidate any previously cached offer before starting a new check so
+        // a failed recheck never leaves a stale release installable.
+        availableTag = nil
+        pendingAsset = nil
         phase = .checking
         detail = ""
         do {
@@ -59,7 +69,12 @@ final class UpdateChecker: ObservableObject {
                 phase = .upToDate
                 detail = String(localized: "settings.updates.up_to_date")
             }
+        } catch is CancellationError {
+            phase = .idle
+            detail = ""
         } catch {
+            availableTag = nil
+            pendingAsset = nil
             phase = .failed
             detail = String(format: String(localized: "settings.updates.failed"), error.localizedDescription)
         }
@@ -70,11 +85,83 @@ final class UpdateChecker: ObservableObject {
     func downloadAndInstall() async {
         guard phase != .checking && phase != .downloading && phase != .installing,
               let asset = pendingAsset, let tag = availableTag else { return }
-        do {
-            try await install(tag: tag, asset: asset)
-        } catch {
-            phase = .failed
-            detail = String(format: String(localized: "settings.updates.failed"), error.localizedDescription)
+        let task = Task { @MainActor in
+            do {
+                try await self.install(tag: tag, asset: asset)
+            } catch is CancellationError {
+                self.phase = self.availableTag != nil ? .available : .idle
+                self.detail = "Update cancelled."
+            } catch {
+                self.phase = .failed
+                self.detail = String(format: String(localized: "settings.updates.failed"), error.localizedDescription)
+            }
+        }
+        activeTask = task
+        await task.value
+        if activeTask == task { activeTask = nil }
+    }
+
+    /// Cancels an in-flight download or install and terminates its subprocesses.
+    func cancel() {
+        activeTask?.cancel()
+        processTracker.terminateAll()
+    }
+
+    /// Synchronous, non-blocking cleanup for `applicationWillTerminate`: cancels
+    /// any in-flight verification/install, deletes the hidden staged bundle, and
+    /// spawns a detached force-detach for any mounted update DMG.
+    func cleanupForQuit() {
+        activeTask?.cancel()
+        activeTask = nil
+        processTracker.terminateAll()
+        if let staged = activeStagedBundle {
+            activeStagedBundle = nil
+            try? FileManager.default.removeItem(at: staged)
+        }
+        if let mount = activeMountPoint {
+            activeMountPoint = nil
+            let detach = Process()
+            detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            detach.arguments = ["detach", "-force", "-quiet", mount.path]
+            detach.standardInput = FileHandle.nullDevice
+            try? detach.run()
+        }
+    }
+
+    /// Sweeps abandoned hidden staged bundles and mounted update directories
+    /// left behind if a previous run terminated mid-install.
+    func sweepAbandonedStages(
+        appDirectory: URL = Bundle.main.bundleURL.deletingLastPathComponent(),
+        tempDirectory: URL = FileManager.default.temporaryDirectory
+    ) {
+        let stagePrefix = ".\(AppIdentity.current.tempPrefix)-update-"
+        let mountPrefix = "\(AppIdentity.current.tempPrefix)-update-"
+        let activeStagePath = activeStagedBundle?.path
+        let activeMountPath = activeMountPoint?.path
+        Task.detached(priority: .utility) {
+            let files = FileManager.default
+            if let entries = try? files.contentsOfDirectory(
+                at: appDirectory, includingPropertiesForKeys: nil
+            ) {
+                for entry in entries where entry.lastPathComponent.hasPrefix(stagePrefix)
+                    && entry.pathExtension == "app"
+                    && entry.path != activeStagePath {
+                    try? files.removeItem(at: entry)
+                }
+            }
+            if let entries = try? files.contentsOfDirectory(
+                at: tempDirectory, includingPropertiesForKeys: nil
+            ) {
+                for entry in entries where entry.lastPathComponent.hasPrefix(mountPrefix)
+                    && entry.path != activeMountPath {
+                    _ = try? await Self.run(
+                        "/usr/bin/hdiutil",
+                        ["detach", "-force", "-quiet", entry.path],
+                        timeout: .seconds(10)
+                    )
+                    try? files.removeItem(at: entry)
+                }
+            }
         }
     }
 
@@ -82,14 +169,27 @@ final class UpdateChecker: ObservableObject {
     /// `pitex.pref.update.autoInstall` is on — silent unless something needs
     /// the user (manual drag install, failure is left quiet vs nagging).
     func autoUpdate() async {
-        do {
-            let (tag, asset) = try await latestRelease()
-            guard UpdateBundle.isNewer(tag: tag, than: currentVersion) else { return }
-            try await install(tag: tag, asset: asset)
-        } catch {
-            // Auto-update failures stay silent; the manual check in Settings
-            // surfaces the same error on demand.
+        guard phase != .checking && phase != .downloading && phase != .installing
+            && phase != .installed else { return }
+        let task = Task { @MainActor in
+            do {
+                let (tag, asset) = try await self.latestRelease()
+                guard UpdateBundle.isNewer(tag: tag, than: self.currentVersion) else { return }
+                self.availableTag = tag
+                self.pendingAsset = asset
+                try await self.install(tag: tag, asset: asset)
+            } catch {
+                // Auto-update failures stay silent; the manual check in Settings
+                // surfaces the same error on demand.
+                if self.phase == .downloading || self.phase == .installing {
+                    self.phase = .idle
+                    self.detail = ""
+                }
+            }
         }
+        activeTask = task
+        await task.value
+        if activeTask == task { activeTask = nil }
     }
 
     // MARK: - release lookup
@@ -187,7 +287,7 @@ final class UpdateChecker: ObservableObject {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("\(Self.bundleIdentifier)/updates", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dest = dir.appendingPathComponent(asset.name)
+        let dest = dir.appendingPathComponent("\(UUID().uuidString)-\(asset.name)")
         try? FileManager.default.removeItem(at: dest)
         try FileManager.default.moveItem(at: tmp, to: dest)
         return dest
@@ -214,7 +314,9 @@ final class UpdateChecker: ObservableObject {
             try? FileManager.default.removeItem(at: log)
         }
         for arguments in [["update"], ["upgrade", "--cask", AppIdentity.current.brewCaskName]] {
-            let status = try await Self.run(brew, arguments, output: output)
+            let status = try await Self.run(
+                brew, arguments, output: output, timeout: .seconds(300), tracker: processTracker
+            )
             guard status == 0 else {
                 let message = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
                 throw NSError(domain: "PitexUpdate", code: Int(status), userInfo: [
@@ -230,7 +332,12 @@ final class UpdateChecker: ObservableObject {
     /// its code signature seals every file, so a relaunch can run it.
     func verifyInstalledBundle(_ bundle: URL, tag: String) async throws {
         try UpdateBundle.verify(bundle, identifier: Self.bundleIdentifier, tag: tag)
-        guard try await Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle.path]) == 0 else {
+        guard try await Self.run(
+            "/usr/bin/codesign",
+            ["--verify", "--deep", "--strict", bundle.path],
+            timeout: .seconds(60),
+            tracker: processTracker
+        ) == 0 else {
             throw UpdateBundle.Failure.incomplete("its code signature is missing or does not match its files")
         }
     }
@@ -243,28 +350,58 @@ final class UpdateChecker: ObservableObject {
         let mount = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("\(AppIdentity.current.tempPrefix)-update-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: true)
-        defer { _ = try? Self.runSync("/usr/bin/hdiutil", ["detach", "-quiet", mount.path]) }
-        let attach = try await Self.run(
-            "/usr/bin/hdiutil",
-            ["attach", "-nobrowse", "-readonly", "-mountpoint", mount.path, dmg.path])
-        guard attach == 0 else {
-            throw NSError(domain: "PitexUpdate", code: 6,
-                          userInfo: [NSLocalizedDescriptionKey: "Could not mount the downloaded image"])
+        activeMountPoint = mount
+        var keepDMGForManual = false
+
+        func detachMount() async {
+            if activeMountPoint == mount { activeMountPoint = nil }
+            let status = (try? await Self.run(
+                "/usr/bin/hdiutil", ["detach", "-quiet", mount.path], timeout: .seconds(15)
+            )) ?? -1
+            if status != 0 {
+                _ = try? await Self.run(
+                    "/usr/bin/hdiutil", ["detach", "-force", "-quiet", mount.path], timeout: .seconds(10)
+                )
+            }
+            try? FileManager.default.removeItem(at: mount)
+            if !keepDMGForManual {
+                try? FileManager.default.removeItem(at: dmg)
+            }
         }
-        let source = mount.appendingPathComponent("\(AppIdentity.current.appName).app", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: source.path) else {
-            throw NSError(domain: "PitexUpdate", code: 5,
-                          userInfo: [NSLocalizedDescriptionKey: "The downloaded image has no \(AppIdentity.current.appName).app"])
-        }
+
         do {
-            try await replaceBundle(at: Bundle.main.bundleURL, with: source, tag: tag)
-        } catch let failure as UpdateBundle.Failure {
-            throw failure
+            let attach = try await Self.run(
+                "/usr/bin/hdiutil",
+                ["attach", "-nobrowse", "-readonly", "-mountpoint", mount.path, dmg.path],
+                timeout: .seconds(60),
+                tracker: processTracker
+            )
+            guard attach == 0 else {
+                throw NSError(domain: "PitexUpdate", code: 6,
+                              userInfo: [NSLocalizedDescriptionKey: "Could not mount the downloaded image"])
+            }
+            let source = mount.appendingPathComponent("\(AppIdentity.current.appName).app", isDirectory: true)
+            guard FileManager.default.fileExists(atPath: source.path) else {
+                throw NSError(domain: "PitexUpdate", code: 5,
+                              userInfo: [NSLocalizedDescriptionKey: "The downloaded image has no \(AppIdentity.current.appName).app"])
+            }
+            do {
+                try await replaceBundle(at: Bundle.main.bundleURL, with: source, tag: tag)
+            } catch let failure as UpdateBundle.Failure {
+                throw failure
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // /Applications needs admin — hand the mounted image to the user.
+                keepDMGForManual = true
+                NSWorkspace.shared.open(dmg)
+                phase = .manual
+                detail = String(localized: "settings.updates.manual")
+            }
+            await detachMount()
         } catch {
-            // /Applications needs admin — hand the mounted image to the user.
-            NSWorkspace.shared.open(dmg)
-            phase = .manual
-            detail = String(localized: "settings.updates.manual")
+            await detachMount()
+            throw error
         }
     }
 
@@ -275,9 +412,19 @@ final class UpdateChecker: ObservableObject {
         let files = FileManager.default
         let staged = destination.deletingLastPathComponent()
             .appendingPathComponent(".\(AppIdentity.current.tempPrefix)-update-\(UUID().uuidString).app")
-        defer { try? files.removeItem(at: staged) }
+        activeStagedBundle = staged
+        defer {
+            if activeStagedBundle == staged { activeStagedBundle = nil }
+            try? files.removeItem(at: staged)
+        }
         try files.copyItem(at: source, to: staged)
         try await verifyInstalledBundle(staged, tag: tag)
+        // Recheck the on-disk destination version immediately before replacing
+        // so a slower installer can never downgrade a newer version installed meanwhile.
+        if let installedVersion = UpdateBundle.installedVersion(at: destination),
+           !UpdateBundle.isNewer(tag: tag, than: installedVersion) {
+            throw UpdateBundle.Failure.alreadyInstalled(installed: installedVersion, attempted: tag)
+        }
         _ = try files.replaceItemAt(destination, withItemAt: staged, options: .usingNewMetadataOnly)
     }
 
@@ -290,34 +437,146 @@ final class UpdateChecker: ObservableObject {
 
     // MARK: - process helpers
 
-    private static func run(_ launchPath: String, _ arguments: [String], output: FileHandle? = nil) async throws -> Int32 {
-        try await withCheckedThrowingContinuation { continuation in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: launchPath)
-            process.arguments = arguments
-            process.standardInput = FileHandle.nullDevice
-            if let output {
-                process.standardOutput = output
-                process.standardError = output
-            }
-            process.terminationHandler = { p in
-                continuation.resume(returning: p.terminationStatus)
-            }
-            do {
-                try process.run()
-            } catch {
-                continuation.resume(throwing: error)
+    private final class ProcessTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var running: [ObjectIdentifier: Process] = [:]
+
+        func add(_ process: Process) {
+            lock.lock()
+            running[ObjectIdentifier(process)] = process
+            lock.unlock()
+        }
+
+        func remove(_ process: Process) {
+            lock.lock()
+            running.removeValue(forKey: ObjectIdentifier(process))
+            lock.unlock()
+        }
+
+        func terminateAll() {
+            lock.lock()
+            let processes = Array(running.values)
+            lock.unlock()
+            for process in processes where process.isRunning {
+                process.terminate()
             }
         }
     }
 
-    private static func runSync(_ launchPath: String, _ arguments: [String]) throws -> Int32 {
+    private struct UncheckedProcessBox: @unchecked Sendable {
+        let process: Process
+    }
+
+    private static func run(
+        _ launchPath: String,
+        _ arguments: [String],
+        output: FileHandle? = nil,
+        timeout: Duration = .seconds(120),
+        tracker: ProcessTracker? = nil
+    ) async throws -> Int32 {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = arguments
-        try process.run()
-        process.waitUntilExit()
-        return process.terminationStatus
+        process.standardInput = FileHandle.nullDevice
+        if let output {
+            process.standardOutput = output
+            process.standardError = output
+        }
+        let box = UncheckedProcessBox(process: process)
+
+        final class ResumeGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            private var cancelled = false
+
+            func tryAcquire() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !resumed else { return false }
+                resumed = true
+                return true
+            }
+
+            func markCancelled() {
+                lock.lock()
+                cancelled = true
+                lock.unlock()
+            }
+
+            var isCancelled: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return cancelled
+            }
+        }
+        let gate = ResumeGate()
+
+        @Sendable func killProcess() {
+            let p = box.process
+            guard p.isRunning else { return }
+            p.terminate()
+            let pid = p.processIdentifier
+            if pid > 0 {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                    if box.process.isRunning {
+                        _ = kill(pid, SIGKILL)
+                    }
+                }
+            }
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let timeoutTask = Task.detached(priority: .utility) {
+                    do {
+                        try await Task.sleep(for: timeout)
+                    } catch {
+                        return
+                    }
+                    guard gate.tryAcquire() else { return }
+                    killProcess()
+                    tracker?.remove(box.process)
+                    let name = URL(fileURLWithPath: launchPath).lastPathComponent
+                    continuation.resume(throwing: NSError(
+                        domain: "PitexUpdate",
+                        code: 8,
+                        userInfo: [NSLocalizedDescriptionKey: "Update timed out while running \(name)."]
+                    ))
+                }
+
+                process.terminationHandler = { p in
+                    timeoutTask.cancel()
+                    tracker?.remove(p)
+                    guard gate.tryAcquire() else { return }
+                    if gate.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else {
+                        continuation.resume(returning: p.terminationStatus)
+                    }
+                }
+                do {
+                    tracker?.add(process)
+                    try process.run()
+                    if Task.isCancelled || gate.isCancelled {
+                        timeoutTask.cancel()
+                        killProcess()
+                        tracker?.remove(process)
+                        if gate.tryAcquire() {
+                            continuation.resume(throwing: CancellationError())
+                        }
+                    }
+                } catch {
+                    timeoutTask.cancel()
+                    tracker?.remove(process)
+                    if gate.tryAcquire() {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            gate.markCancelled()
+            killProcess()
+        }
     }
 }
 
@@ -367,6 +626,7 @@ enum UpdateBundle {
     enum Failure: LocalizedError {
         case notInstalled(tag: String)
         case incomplete(String)
+        case alreadyInstalled(installed: String, attempted: String)
 
         var errorDescription: String? {
             switch self {
@@ -374,8 +634,20 @@ enum UpdateBundle {
                 "\(tag) was not installed. The Homebrew cask or downloaded app may not be updated yet. Try again later."
             case .incomplete(let reason):
                 "The downloaded app is incomplete: \(reason). Try again later."
+            case let .alreadyInstalled(installed, attempted):
+                "Installed version \(installed) is already up to date with \(attempted)."
             }
         }
+    }
+
+    /// Reads `CFBundleShortVersionString` directly from disk (bypassing Foundation's
+    /// cached `Bundle.infoDictionary`).
+    static func installedVersion(at bundle: URL) -> String? {
+        guard let data = try? Data(contentsOf: bundle.appendingPathComponent("Contents/Info.plist")),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            return nil
+        }
+        return info["CFBundleShortVersionString"] as? String
     }
 
     /// `v1.0.3` vs `1.0.2` — numeric component compare, same rule as the

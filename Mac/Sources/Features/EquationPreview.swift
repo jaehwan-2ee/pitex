@@ -643,7 +643,7 @@ final class EquationPreviewController {
 
     /// The active document changed (open or tab switch).
     func setDocument(_ url: URL?) {
-        documentURL = url?.standardizedFileURL
+        documentURL = url.map(Self.canonicalURL)
         revision += 1
         apply(engine.openDocument(fileID: documentURL?.path, revision: revision, nowMs: nowMs))
         refreshSettings()
@@ -651,7 +651,7 @@ final class EquationPreviewController {
 
     /// The build target (pinned or resolved main document).
     func setRootFile(_ url: URL?) {
-        let root = url?.standardizedFileURL
+        let root = url.map(Self.canonicalURL)
         guard root != rootURL else { return }
         rootURL = root
         guard let root, root != documentURL else {
@@ -680,6 +680,7 @@ final class EquationPreviewController {
 
     /// A save or app activation: re-read the other files the context uses.
     func refreshExternalFiles() {
+        apply(engine.invalidateMissingIncludes(nowMs: nowMs))
         let ids = engine.externalFileIDs
         guard !ids.isEmpty else { return }
         let stamps = externalStamps
@@ -970,15 +971,25 @@ final class EquationPreviewController {
             guard let self else { return }
             var results: [(key: MathIncludeKey, fileID: String?)] = []
             var scans: [String: MathSourceScan] = [:]
+            let activePath = documentURL?.path
+            let rootPath = rootURL?.path
             for request in requests {
                 let candidates = request.candidates
                 let found: String? = await Task.detached(priority: .utility) {
-                    candidates.first { path in
+                    guard let matched = candidates.first(where: { path in
                         var isDirectory: ObjCBool = false
                         return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
                             && !isDirectory.boolValue
                             && FileManager.default.isReadableFile(atPath: path)
+                    }) else { return nil }
+                    let canonical = EquationPreviewController.canonicalPath(for: matched)
+                    if let activePath, EquationPreviewController.isSameFile(canonical, activePath) {
+                        return activePath
                     }
+                    if let rootPath, EquationPreviewController.isSameFile(canonical, rootPath) {
+                        return rootPath
+                    }
+                    return canonical
                 }.value
                 results.append((request.key, found))
                 if let found, scans[found] == nil, found != documentURL?.path,
@@ -988,6 +999,28 @@ final class EquationPreviewController {
             }
             apply(engine.includesResolved(results, scans: scans, nowMs: nowMs))
         }
+    }
+
+    nonisolated private static func canonicalURL(_ url: URL) -> URL {
+        URL(fileURLWithPath: canonicalPath(for: url.path))
+    }
+
+    nonisolated private static func canonicalPath(for path: String) -> String {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        #if os(macOS)
+        if let canonical = try? url.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath {
+            return canonical
+        }
+        #endif
+        return url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    nonisolated private static func isSameFile(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        var a = stat()
+        var b = stat()
+        guard stat(lhs, &a) == 0, stat(rhs, &b) == 0 else { return false }
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino
     }
 
     /// Open-buffer text first, else disk (off the main actor, bounded).

@@ -458,4 +458,18 @@ final class ProjectSearchTests: XCTestCase {
             XCTAssertEqual(ProjectSearch.search(text, query: compiled, limit: 10).count, options.regex ? 400_000 : 200_000)
         }
     }
+
+    func testCancelledBacktrackingRegexStopsBeforeMatching() async throws {
+        let evilLine = String(repeating: "a ", count: 28) + "!"
+        let text = Array(repeating: evilLine, count: 60).joined(separator: "\n")
+        let compiled = try XCTUnwrap(try ProjectSearch.compile(opts("^(\\w+\\s?)+$", regex: true)))
+        let start = Date()
+        let task = Task.detached {
+            ProjectSearch.search(text, query: compiled, limit: 10)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        _ = await task.value
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0)
+    }
 }

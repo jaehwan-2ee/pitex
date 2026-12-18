@@ -63,7 +63,9 @@ final class ProseTextTests: XCTestCase {
     /// A skipped argument whose `}` never arrives (eaten by a `%` comment, or
     /// still being typed) ends at that comment or at the next blank line.
     func testUnclosedSkippedArgumentDoesNotHideTheRest() {
-        XCTAssertEqual(prose("\\url{http://x/a%20b} rest\nNext line words"), ["Next", "line", "words"])
+        XCTAssertEqual(prose("\\cite{a%20b} rest\nNext line words"), ["Next", "line", "words"])
+        // A `%` inside `\url{...}` is literal (R6M-38), so trailing prose stays visible.
+        XCTAssertEqual(prose("\\url{http://x/a%20b} rest\nNext line words"), ["rest", "Next", "line", "words"])
         XCTAssertEqual(prose("Typing \\cite{knu\n\nNew paragraph"), ["Typing", "New", "paragraph"])
         // A line-end `%` that leaves the closing bracket in place keeps the group.
         XCTAssertEqual(prose("\\includegraphics[%\n  width=\\linewidth]{fig} Caption"), ["Caption"])

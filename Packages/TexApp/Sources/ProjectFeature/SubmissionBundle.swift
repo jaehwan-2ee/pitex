@@ -33,6 +33,60 @@ public enum SubmissionBundle {
         public var errorDescription: String? { "\(path) could not be read." }
     }
 
+    /// A file the paper reads lies outside the opened project folder and cannot be bundled.
+    public struct OutsideRootInputError: LocalizedError, Equatable {
+        public let paths: [String]
+        public var errorDescription: String? {
+            "Cannot export because the paper reads file(s) outside the project folder: \(paths.joined(separator: ", "))."
+        }
+    }
+
+    private static let generatedRecorderExtensions: Set<String> = [
+        "aux", "log", "fls", "fdb_latexmk", "toc", "lof", "lot", "out", "nav", "snm", "vrb",
+        "bbl", "bcf", "blg", "idx", "ilg", "ind", "glo", "gls", "glg", "acn", "acr", "alg",
+        "synctex", "xdv", "dvi",
+    ]
+
+    /// The project files under `root` that a TeX recorder (`.fls`) lists as `INPUT`,
+    /// excluding files written as `OUTPUT` and standard generated auxiliary files.
+    public static func recordedProjectInputs(_ fls: String, root: URL) -> (inputs: [URL], missing: [URL]) {
+        var directory = URL(fileURLWithPath: "/", isDirectory: true)
+        var rawInputs: [String] = []
+        var outputs = Set<String>()
+        for line in fls.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("PWD ") {
+                directory = URL(fileURLWithPath: String(line.dropFirst(4)), isDirectory: true)
+            } else if line.hasPrefix("INPUT ") {
+                rawInputs.append(URL(fileURLWithPath: String(line.dropFirst(6)), relativeTo: directory).standardizedFileURL.path)
+            } else if line.hasPrefix("OUTPUT ") {
+                outputs.insert(URL(fileURLWithPath: String(line.dropFirst(7)), relativeTo: directory).standardizedFileURL.path)
+            }
+        }
+        let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
+        var seen = Set<String>()
+        var existing: [URL] = []
+        var missing: [URL] = []
+        for path in rawInputs where !outputs.contains(path) {
+            let url = URL(fileURLWithPath: path)
+            let resolvedParent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            let canonicalURL = resolvedParent.appendingPathComponent(url.lastPathComponent).standardizedFileURL
+            guard canonicalURL.path.hasPrefix(rootPrefix) else { continue }
+            let lower = canonicalURL.lastPathComponent.lowercased()
+            let ext = canonicalURL.pathExtension.lowercased()
+            if generatedRecorderExtensions.contains(ext) || lower.hasSuffix(".run.xml") || lower.hasSuffix(".synctex.gz") {
+                continue
+            }
+            guard seen.insert(canonicalURL.path).inserted else { continue }
+            if FileManager.default.isReadableFile(atPath: canonicalURL.path) {
+                existing.append(canonicalURL)
+            } else {
+                missing.append(canonicalURL)
+            }
+        }
+        return (existing, missing)
+    }
+
     /// The files a TeX run read, as absolute standardized paths, from its
     /// recorder file (`.fls`, which latexmk writes by default): each
     /// `INPUT` line, relative ones resolved against the `PWD` line before it.
@@ -143,7 +197,7 @@ public enum SubmissionBundle {
         return (references, lists.map(\.paths), bodyEnd ?? (outer.isEmpty ? inForce : .unknown))
     }
 
-    /// `text` with the printed text of `\verb` and `\lstinline` blanked, so
+    /// `text` with the printed text of inline literal commands blanked, so
     /// a command shown there names no file. Lengths and line breaks stay.
     static func blankingLiterals(_ text: String) -> String {
         var bytes = Array(text.utf8)
@@ -152,7 +206,8 @@ public enum SubmissionBundle {
             guard bytes[i] == 0x5C else { i += 1; continue } // '\'
             var end = i + 1
             while end < bytes.count, (0x41...0x5A).contains(bytes[end]) || (0x61...0x7A).contains(bytes[end]) { end += 1 }
-            guard let literalEnd = TeXSourceScan.literalEnd(bytes, name: (i + 1)..<end) else {
+            let lineEnd = TeXSourceScan.contentEnd(bytes, from: i)
+            guard let literalEnd = literalSpanEnd(bytes, name: (i + 1)..<end, lineEnd: lineEnd) else {
                 i = max(end, i + 2)
                 continue
             }
@@ -161,6 +216,95 @@ public enum SubmissionBundle {
             i = literalEnd
         }
         return String(decoding: bytes, as: UTF8.self)
+    }
+
+    /// The end of an inline literal command's argument on the current line,
+    /// combining `TeXSourceScan.literalEnd` with `\Verb`, `\mintinline`, `\path`,
+    /// `\nolinkurl`, `\doi`, `\url`, and the URL argument of `\href`.
+    static func literalSpanEnd(_ bytes: [UInt8], name: Range<Int>, lineEnd: Int) -> Int? {
+        if let end = TeXSourceScan.literalEnd(bytes, name: name) {
+            return end
+        }
+        guard !name.isEmpty else { return nil }
+        let cmd = String(decoding: bytes[name], as: UTF8.self)
+        var i = name.upperBound
+
+        func skipBlanks() {
+            while i < lineEnd, bytes[i] == 0x20 || bytes[i] == 0x09 { i += 1 }
+        }
+        func skipBracketGroup() -> Bool {
+            guard i < lineEnd, bytes[i] == 0x5B else { return true } // '['
+            var depth = 0
+            i += 1
+            while i < lineEnd, depth > 0 || bytes[i] != 0x5D {
+                if bytes[i] == 0x7B { depth += 1 }
+                else if bytes[i] == 0x7D, depth > 0 { depth -= 1 }
+                i += 1
+            }
+            guard i < lineEnd else { return false }
+            i += 1
+            return true
+        }
+        func scanBracedGroup() -> Int? {
+            guard i < lineEnd, bytes[i] == 0x7B else { return nil } // '{'
+            var depth = 0
+            while i < lineEnd {
+                if bytes[i] == 0x5C, i + 1 < lineEnd {
+                    i += 2
+                    continue
+                }
+                if bytes[i] == 0x7B { depth += 1 }
+                else if bytes[i] == 0x7D {
+                    depth -= 1
+                    if depth == 0 { return i + 1 }
+                }
+                i += 1
+            }
+            return lineEnd
+        }
+        func scanDelimited(allowBraces: Bool) -> Int? {
+            guard i < lineEnd else { return nil }
+            if allowBraces, bytes[i] == 0x7B {
+                return scanBracedGroup()
+            }
+            let open = i
+            var width = 1
+            if bytes[open] >= 0xC0 {
+                while open + width < lineEnd, width < 4, bytes[open + width] & 0xC0 == 0x80 { width += 1 }
+            }
+            i += width
+            while i < lineEnd {
+                if i + width <= lineEnd, bytes[i..<(i + width)].elementsEqual(bytes[open..<(open + width)]) {
+                    return i + width
+                }
+                i += 1
+            }
+            return lineEnd
+        }
+
+        switch cmd {
+        case "Verb":
+            if i < lineEnd, bytes[i] == 0x2A { i += 1 } // '*'
+            skipBlanks()
+            guard skipBracketGroup() else { return nil }
+            skipBlanks()
+            return scanDelimited(allowBraces: false)
+        case "mintinline":
+            if i < lineEnd, bytes[i] == 0x2A { i += 1 } // '*'
+            skipBlanks()
+            guard skipBracketGroup() else { return nil }
+            skipBlanks()
+            guard let afterLang = scanBracedGroup() else { return nil }
+            i = afterLang
+            skipBlanks()
+            return scanDelimited(allowBraces: true)
+        case "url", "path", "nolinkurl":
+            return scanDelimited(allowBraces: true)
+        case "doi", "href":
+            return scanBracedGroup()
+        default:
+            return nil
+        }
     }
 
     /// The files `\includegraphics{name}` can read, relative to the same root
@@ -172,13 +316,14 @@ public enum SubmissionBundle {
         _ name: String,
         mainDirectory: String,
         graphicsPaths: [[String]],
+        searchPrefixes: [String] = [],
         exists: (String) -> Bool
     ) -> [String] {
         var found: [String] = []
         for list in graphicsPaths {
             for extensions in [TeXLookupOrder.pdfTeXGraphicExtensions, TeXLookupOrder.xeTeXGraphicExtensions] {
                 let candidates = TeXLookupOrder.graphicCandidates(
-                    name, mainDirectory: mainDirectory, graphicsPaths: list, extensions: extensions
+                    name, mainDirectory: mainDirectory, graphicsPaths: list, extensions: extensions, searchPrefixes: searchPrefixes
                 )
                 if let file = candidates.first(where: exists), !found.contains(file) { found.append(file) }
             }
@@ -240,8 +385,10 @@ public enum SubmissionBundle {
         return (imports, styles, conditionals)
     }
 
-    private static let verbatimEnvs: Set<String> = [
-        "verbatim", "verbatim*", "Verbatim", "Verbatim*", "lstlisting", "minted", "comment",
+    static let verbatimEnvs: Set<String> = [
+        "verbatim", "verbatim*", "Verbatim", "Verbatim*", "BVerbatim", "BVerbatim*", "LVerbatim", "LVerbatim*",
+        "SaveVerbatim", "lstlisting", "lstlisting*", "minted", "comment",
+        "luacode", "luacode*", "filecontents", "filecontents*", "tcblisting", "tcblisting*", "alltt",
     ]
 
     /// TeX-aware, idempotent comment stripper:
@@ -298,8 +445,6 @@ public enum SubmissionBundle {
 
         let beginBytes = Array("begin".utf8)
         let endBytes = Array("end".utf8)
-        let urlBytes = Array("url".utf8)
-        let hrefBytes = Array("href".utf8)
 
         while i < n {
             // Find current line bounds [lineStart, contentEnd) and line ending [contentEnd, lineEnd).
@@ -347,48 +492,18 @@ public enum SubmissionBundle {
                         atTop = false
                         continue
                     }
-                    // Check \verb, \verb* and \lstinline: their text is printed as is.
+                    // Check inline literal commands (\verb, \Verb, \lstinline, \mintinline, \url, \href, \path, \nolinkurl, \doi).
                     var nameEnd = p + 1
                     while nameEnd < contentEnd, (0x41...0x5A).contains(bytes[nameEnd]) || (0x61...0x7A).contains(bytes[nameEnd]) {
                         nameEnd += 1
                     }
-                    if let q = TeXSourceScan.literalEnd(bytes, name: (p + 1)..<nameEnd) {
+                    if let q = literalSpanEnd(bytes, name: (p + 1)..<nameEnd, lineEnd: contentEnd) {
                         lineOut.append(contentsOf: bytes[p..<q])
                         p = q
                         onlyWhitespaceBeforeComment = false
                         atTop = false
                         continue
                     }
-                    // Check \url{...} or \href{...}
-                    var matchedUrl = false
-                    for cmd in [urlBytes, hrefBytes] {
-                        if p + 1 + cmd.count < contentEnd,
-                           bytes[(p + 1)..<(p + 1 + cmd.count)].elementsEqual(cmd) {
-                            var q = p + 1 + cmd.count
-                            if q < contentEnd, bytes[q] == 0x7B { // '{'
-                                var depth = 0
-                                while q < contentEnd {
-                                    if bytes[q] == 0x5C, q + 1 < contentEnd {
-                                        q += 2
-                                        continue
-                                    }
-                                    if bytes[q] == 0x7B { depth += 1 }
-                                    else if bytes[q] == 0x7D {
-                                        depth -= 1
-                                        if depth == 0 { q += 1; break }
-                                    }
-                                    q += 1
-                                }
-                                lineOut.append(contentsOf: bytes[p..<q])
-                                p = q
-                                onlyWhitespaceBeforeComment = false
-                                atTop = false
-                                matchedUrl = true
-                                break
-                            }
-                        }
-                    }
-                    if matchedUrl { continue }
                     // Count consecutive backslashes.
                     var runEnd = p
                     while runEnd < contentEnd, bytes[runEnd] == 0x5C { runEnd += 1 }
@@ -465,13 +580,62 @@ public enum SubmissionBundle {
             .sorted { (modified($0) ?? .distantPast) > (modified($1) ?? .distantPast) }
         let inputs = [main] + files.filter { !citationFreeExtensions.contains($0.pathExtension.lowercased()) }
         let sources = inputs.filter { !["bib", "bst"].contains($0.pathExtension.lowercased()) }
+        let bibInputs = inputs.filter { ["bib", "bst"].contains($0.pathExtension.lowercased()) }
         guard let newestInput = inputs.compactMap(modified).max() else { return candidates.first }
         if let fresh = candidates.first(where: { modified($0).map { $0 >= newestInput } ?? false }) { return fresh }
         guard let newest = candidates.first else { return nil }
-        guard rebuildBBL(newest, mainDirectory: mainStd.deletingLastPathComponent(), newestTeX: sources.compactMap(modified).max(), path: path) else {
+        let newestTeX = sources.compactMap(modified).max()
+        let newestBib = bibInputs.compactMap(modified).max()
+        if isHandEditedAndCurrent(newest, newestTeX: newestTeX, newestBib: newestBib) {
+            return newest
+        }
+        guard let staged = rebuildBBL(newest, mainDirectory: mainStd.deletingLastPathComponent(), newestTeX: newestTeX, path: path) else {
             throw StaleBibliographyError(bbl: beside.lastPathComponent)
         }
-        return newest
+        return staged
+    }
+
+    /// True when `bbl` was hand-edited after the `.blg` that produced it, no
+    /// `.bib`/`.bst` changed since, the last LaTeX run finished after `newestTeX`,
+    /// and every `\citation` in its `.aux` is already defined in `bbl`.
+    private static func isHandEditedAndCurrent(_ bbl: URL, newestTeX: Date?, newestBib: Date?) -> Bool {
+        let stem = bbl.deletingPathExtension()
+        guard let bblMod = modified(bbl),
+              let blgMod = modified(stem.appendingPathExtension("blg")),
+              bblMod > blgMod else { return false }
+        if let newestBib, newestBib > bblMod { return false }
+        guard let auxURL = Optional(stem.appendingPathExtension("aux")),
+              let aux = try? String(contentsOf: auxURL, encoding: .utf8),
+              aux.contains("\\@abspage@last") else { return false }
+        if let newestTeX, (modified(auxURL) ?? .distantPast) < newestTeX { return false }
+        guard let bblText = try? String(contentsOf: bbl, encoding: .utf8) else { return false }
+        var auxTexts = [aux]
+        for line in aux.components(separatedBy: .newlines) where line.hasPrefix("\\@input{") && line.hasSuffix("}") {
+            let chapter = String(line.dropFirst("\\@input{".count).dropLast())
+            guard let chapAux = try? String(contentsOf: bbl.deletingLastPathComponent().appendingPathComponent(chapter), encoding: .utf8) else {
+                return false
+            }
+            auxTexts.append(chapAux)
+        }
+        let combinedAux = auxTexts.joined(separator: "\n")
+        guard let citeRegex = try? NSRegularExpression(pattern: #"\\citation\{([^}]+)\}"#) else { return false }
+        let nsAux = combinedAux as NSString
+        for match in citeRegex.matches(in: combinedAux, range: NSRange(location: 0, length: nsAux.length)) {
+            let keys = nsAux.substring(with: match.range(at: 1)).split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            for key in keys where !key.isEmpty && key != "*" {
+                if !bblText.contains("{\(key)}") { return false }
+            }
+        }
+        return true
+    }
+
+    private static func isStagedBBL(_ url: URL) -> Bool {
+        let tempRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = tempRoot.hasSuffix("/") ? tempRoot : tempRoot + "/"
+        let std = url.resolvingSymlinksInPath().standardizedFileURL
+        guard std.path.hasPrefix(prefix) else { return false }
+        return std.deletingLastPathComponent().lastPathComponent.hasPrefix("pitex-bbl-")
     }
 
     /// What the paper reads that holds no citation: every other input in
@@ -479,15 +643,15 @@ public enum SubmissionBundle {
     private static let citationFreeExtensions = figureExtensions.union(["pdf_tex", "pgf"])
 
     /// Reruns the program that wrote `bbl` (its `.blg` names it) on the last
-    /// build's output beside it. Works in a private directory and replaces
-    /// `bbl` only on success, since a failing BibTeX leaves a partial file.
-    /// False when the program is neither plain BibTeX nor Biber, whose options
+    /// build's output beside it. Works in a private staging directory and returns
+    /// the staged `.bbl` URL without modifying the project's `.bbl` on disk.
+    /// Nil when the program is neither plain BibTeX nor Biber, whose options
     /// are unknown, when the last build did not finish or predates `newestTeX`,
     /// the newest source, whose citations it then may lack, or when the run fails.
-    private static func rebuildBBL(_ bbl: URL, mainDirectory: URL, newestTeX: Date?, path: String) -> Bool {
+    private static func rebuildBBL(_ bbl: URL, mainDirectory: URL, newestTeX: Date?, path: String) -> URL? {
         let fm = FileManager.default
         let stem = bbl.deletingPathExtension()
-        guard let log = try? Data(contentsOf: stem.appendingPathExtension("blg")) else { return false }
+        guard let log = try? Data(contentsOf: stem.appendingPathExtension("blg")) else { return nil }
         let firstLine = String(decoding: log.prefix { $0 != 0x0A && $0 != 0x0D }, as: UTF8.self)
         let tool: String, input: String
         if firstLine.hasPrefix("This is BibTeX,") {
@@ -495,18 +659,19 @@ public enum SubmissionBundle {
         } else if firstLine.contains("This is Biber") {
             (tool, input) = ("biber", "bcf")
         } else {
-            return false
+            return nil
         }
         // Without the end marker the run stopped early, so citations may be missing.
         guard let exe = executable(tool, path: path),
               let aux = try? String(contentsOf: stem.appendingPathExtension("aux"), encoding: .utf8),
-              aux.contains("\\@abspage@last") else { return false }
-        if let newestTeX, (modified(stem.appendingPathExtension(input)) ?? .distantPast) < newestTeX { return false }
+              aux.contains("\\@abspage@last") else { return nil }
+        if let newestTeX, (modified(stem.appendingPathExtension(input)) ?? .distantPast) < newestTeX { return nil }
         let stage = fm.temporaryDirectory.appendingPathComponent("pitex-bbl-\(UUID().uuidString)", isDirectory: true)
         let job = stage.appendingPathComponent("main")
+        var keepStage = false
         do {
             try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            defer { try? fm.removeItem(at: stage) }
+            defer { if !keepStage { try? fm.removeItem(at: stage) } }
             if tool == "bibtex" {
                 // The chapters' .aux names are relative to the output directory,
                 // the .bib names to the main file's, where BibTeX runs.
@@ -532,11 +697,13 @@ public enum SubmissionBundle {
             process.standardError = FileHandle.nullDevice
             try process.run()
             process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return false }
-            try Data(contentsOf: job.appendingPathExtension("bbl")).write(to: bbl, options: .atomic)
-            return true
+            guard process.terminationStatus == 0 else { return nil }
+            let rebuiltBBL = job.appendingPathExtension("bbl")
+            guard fm.isReadableFile(atPath: rebuiltBBL.path) else { return nil }
+            keepStage = true
+            return rebuiltBBL
         } catch {
-            return false
+            return nil
         }
     }
 
@@ -579,12 +746,133 @@ public enum SubmissionBundle {
         }
     }
 
+    private static let literalDirectiveRegex = try? NSRegularExpression(
+        pattern: #"\\(?:input|include|subfile|bibliography|(?:sub)?(?:import|includefrom|inputfrom))(?![a-zA-Z])"#
+    )
+    private static let biblatexPackageRegex = try? NSRegularExpression(
+        pattern: #"\\(?:usepackage|RequirePackage)(?:\s*\[[^\]]*\])?\s*\{[^}]*\bbiblatex\b[^}]*\}|\\(?:addbibresource|printbibliography)(?![a-zA-Z])"#
+    )
+
+    /// True when `text` contains an inclusion or bibliography directive inside a
+    /// verbatim environment or inline literal span, where `latexpand` would
+    /// erroneously expand it.
+    private static func hasDirectiveInLiteralSpan(_ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        let n = bytes.count
+        var i = 0
+        var verbatimEnd: [UInt8]? = nil
+        let beginBytes = Array("begin".utf8)
+        let endBytes = Array("end".utf8)
+
+        func containsDirective(_ slice: ArraySlice<UInt8>) -> Bool {
+            let s = String(decoding: slice, as: UTF8.self)
+            return literalDirectiveRegex?.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)) != nil
+        }
+
+        func matchEnv(at pos: Int, keyword: [UInt8]) -> (name: String, end: Int)? {
+            var p = pos
+            guard p < n, bytes[p] == 0x5C else { return nil }
+            p += 1
+            guard p + keyword.count <= n else { return nil }
+            for k in 0..<keyword.count where bytes[p + k] != keyword[k] { return nil }
+            p += keyword.count
+            while p < n, bytes[p] == 0x20 || bytes[p] == 0x09 { p += 1 }
+            guard p < n, bytes[p] == 0x7B else { return nil }
+            p += 1
+            let start = p
+            while p < n, bytes[p] != 0x7D, bytes[p] != 0x0A, bytes[p] != 0x0D { p += 1 }
+            guard p < n, bytes[p] == 0x7D else { return nil }
+            return (String(decoding: bytes[start..<p], as: UTF8.self), p + 1)
+        }
+
+        while i < n {
+            let contentEnd = TeXSourceScan.contentEnd(bytes, from: i)
+            let lineEnd = contentEnd + TeXSourceScan.lineBreakLength(bytes, at: contentEnd)
+            var p = i
+            while p < contentEnd {
+                if let targetEnd = verbatimEnd {
+                    if let (name, nextPos) = matchEnv(at: p, keyword: endBytes), Array(name.utf8) == targetEnd {
+                        p = nextPos
+                        verbatimEnd = nil
+                        continue
+                    }
+                    let spanStart = p
+                    while p < contentEnd {
+                        if bytes[p] == 0x5C, let (name, _) = matchEnv(at: p, keyword: endBytes), Array(name.utf8) == targetEnd {
+                            break
+                        }
+                        p += 1
+                    }
+                    if containsDirective(bytes[spanStart..<p]) { return true }
+                    continue
+                }
+                if bytes[p] == 0x25 { break } // comment
+                if bytes[p] == 0x5C {
+                    if let (name, nextPos) = matchEnv(at: p, keyword: beginBytes), verbatimEnvs.contains(name) {
+                        verbatimEnd = Array(name.utf8)
+                        p = nextPos
+                        continue
+                    }
+                    var nameEnd = p + 1
+                    while nameEnd < contentEnd, (0x41...0x5A).contains(bytes[nameEnd]) || (0x61...0x7A).contains(bytes[nameEnd]) {
+                        nameEnd += 1
+                    }
+                    if let q = literalSpanEnd(bytes, name: (p + 1)..<nameEnd, lineEnd: contentEnd) {
+                        if containsDirective(bytes[nameEnd..<q]) { return true }
+                        p = q
+                        continue
+                    }
+                    p = max(nameEnd, p + 2)
+                    continue
+                }
+                p += 1
+            }
+            i = lineEnd
+        }
+        return false
+    }
+
+    /// True when `text` has a `\bibliography` command inside a TeX comment, which
+    /// `latexpand --keep-comments --expand-bbl` would expand into active TeX.
+    private static func hasCommentedBibliography(_ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        let n = bytes.count
+        var i = 0
+        while i < n {
+            let contentEnd = TeXSourceScan.contentEnd(bytes, from: i)
+            let lineEnd = contentEnd + TeXSourceScan.lineBreakLength(bytes, at: contentEnd)
+            let commentPos = TeXSourceScan.commentStart(bytes, from: i)
+            if commentPos < contentEnd {
+                let comment = String(decoding: bytes[commentPos..<contentEnd], as: UTF8.self)
+                if comment.contains("\\bibliography") { return true }
+            }
+            i = lineEnd
+        }
+        return false
+    }
+
+    /// True when the `.bbl` or any source uses biblatex (whose `.bbl` is auxiliary
+    /// control data, not a `thebibliography` environment that `--expand-bbl` can inline).
+    private static func isBibLaTeX(bblData: Data, sources: [(rel: String, text: String)]) -> Bool {
+        let bblText = String(decoding: bblData, as: UTF8.self)
+        if bblText.contains("biblatex auxiliary file") || bblText.contains("\\refsection") || bblText.contains("\\datalist") {
+            return true
+        }
+        for (_, text) in sources {
+            let clean = blankingLiterals(stripComments(text))
+            if biblatexPackageRegex?.firstMatch(in: clean, range: NSRange(location: 0, length: (clean as NSString).length)) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Returns true when every TeX file-inclusion directive in `text` (ignoring
     /// comments) resolves statically within the archive base from `mainRelativeDir`
     /// (the `latexpand` working directory) and `fileRelativeDir`, and is one
     /// `latexpand` expands like TeX.
     private static func includesStayWithinBase(_ text: String, mainRelativeDir: String, fileRelativeDir: String) -> Bool {
-        let stripped = stripComments(text)
+        let stripped = blankingLiterals(stripComments(text))
         let bytes = Array(stripped.utf8)
         let len = bytes.count
         var i = 0
@@ -691,9 +979,9 @@ public enum SubmissionBundle {
                 } else {
                     i = end
                 }
-            // latexpand searches only the import path, not the directories
-            // the import package falls back to.
-            case "import", "includefrom", "inputfrom", "subimport", "subincludefrom", "subinputfrom":
+            // latexpand expands every \include, ignoring \includeonly, and
+            // searches only the import path rather than the import package's fallbacks.
+            case "includeonly", "import", "includefrom", "inputfrom", "subimport", "subincludefrom", "subinputfrom":
                 return false
             default:
                 i = end
@@ -743,7 +1031,7 @@ public enum SubmissionBundle {
         let mainRelDir = (mainRel as NSString).deletingLastPathComponent
         let mainName = mainStd.lastPathComponent
 
-        var stagedTex: [(rel: String, data: Data)] = []
+        var stagedTex: [(rel: String, text: String, data: Data)] = []
         for url in inRoot where url.pathExtension.lowercased() == "tex" {
             guard url.path.hasPrefix(basePrefix) else { return nil }
             let rel = String(url.path.dropFirst(basePrefix.count))
@@ -752,7 +1040,8 @@ public enum SubmissionBundle {
             guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) else { return nil }
             let relDir = (rel as NSString).deletingLastPathComponent
             guard includesStayWithinBase(text, mainRelativeDir: mainRelDir, fileRelativeDir: relDir) else { return nil }
-            stagedTex.append((rel, data))
+            guard !hasDirectiveInLiteralSpan(text) else { return nil }
+            stagedTex.append((rel, text, data))
         }
 
         let stage = fm.temporaryDirectory.appendingPathComponent("pitex-flatten-\(UUID().uuidString)", isDirectory: true)
@@ -767,26 +1056,35 @@ public enum SubmissionBundle {
         }
         defer { try? fm.removeItem(at: stage) }
 
-        for (rel, data) in stagedTex {
-            let target = stage.appendingPathComponent(rel)
-            do {
-                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try data.write(to: target)
-            } catch {
-                return nil
-            }
-        }
-
         var stagedBBL: URL?
         if let bbl {
             let bblStd = bbl.resolvingSymlinksInPath().standardizedFileURL
-            guard bblStd.path.hasPrefix(rootPrefix), let bblData = try? Data(contentsOf: bblStd) else {
+            guard (bblStd.path.hasPrefix(rootPrefix) || isStagedBBL(bblStd)),
+                  let bblData = try? Data(contentsOf: bblStd) else {
                 return nil
             }
-            let target = stage.appendingPathComponent("__pitex_staged.bbl")
+            if !isBibLaTeX(bblData: bblData, sources: stagedTex.map { ($0.rel, $0.text) }) {
+                let target = stage.appendingPathComponent("__pitex_staged.bbl")
+                do {
+                    try bblData.write(to: target)
+                    stagedBBL = target
+                } catch {
+                    return nil
+                }
+            }
+        }
+
+        for (rel, text, rawData) in stagedTex {
+            let target = stage.appendingPathComponent(rel)
+            var stagedData = (stagedBBL != nil && hasCommentedBibliography(text))
+                ? Data(stripComments(text).utf8)
+                : rawData
+            if rel != mainRel, !stagedData.isEmpty, stagedData.last != 0x0A, stagedData.last != 0x0D {
+                stagedData.append(0x0A)
+            }
             do {
-                try bblData.write(to: target)
-                stagedBBL = target
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try stagedData.write(to: target)
             } catch {
                 return nil
             }
@@ -901,7 +1199,7 @@ public enum SubmissionBundle {
 
         if let bbl {
             let bblStd = bbl.resolvingSymlinksInPath().standardizedFileURL
-            if bblStd.path.hasPrefix(rootPrefix) {
+            if bblStd.path.hasPrefix(rootPrefix) || isStagedBBL(bblStd) {
                 let bblTarget = mainStd
                     .deletingLastPathComponent()
                     .appendingPathComponent(mainStd.deletingPathExtension().lastPathComponent + ".bbl")
@@ -933,12 +1231,27 @@ public enum SubmissionBundle {
         destination: URL,
         path: String
     ) throws -> Report {
+        let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
+        let outside = files.map(\.standardizedFileURL).filter { !$0.path.hasPrefix(rootPrefix) }
+        if !outside.isEmpty {
+            let names = outside.map { url -> String in
+                let from = rootStd.pathComponents
+                let to = url.pathComponents
+                let common = zip(from, to).prefix { $0 == $1 }.count
+                return (Array(repeating: "..", count: from.count - common) + to.dropFirst(common)).joined(separator: "/")
+            }
+            throw OutsideRootInputError(paths: names)
+        }
         let bbl = try bblURL(main: main, root: root, files: files, path: path)
+        defer {
+            if let bbl, isStagedBBL(bbl) {
+                try? FileManager.default.removeItem(at: bbl.deletingLastPathComponent())
+            }
+        }
         let flattened = flatten(root: root, main: main, files: files, bbl: bbl, path: path)
         let entries = try bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl)
         // A link inside the root to a file outside it is left out of the bundle.
-        let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
-        let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
         let leaving = files.map(\.standardizedFileURL).filter { $0.path.hasPrefix(rootPrefix) && leavesRoot($0, root) }
 
         let fm = FileManager.default

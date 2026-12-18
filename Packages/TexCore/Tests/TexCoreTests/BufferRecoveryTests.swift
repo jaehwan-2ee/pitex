@@ -241,4 +241,51 @@ extension BufferRecoveryTests {
         XCTAssertFalse(reopenedText.sameUTF8(recovered.text))
         _ = store
     }
+
+    /// R6M-94: when a save commits while newer typing is already in the buffer,
+    /// the recovery copy must be rewritten with the new diskBaselineHash even
+    /// though the buffer's text hash did not change.
+    func testRecoveryStoreRewritesCopyWhenDiskBaselineMovesWithoutTextChanging() async throws {
+        let base = try temporaryDirectory("baseline-move")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let main = try session("main.tex", "A")
+        let revAB = try await main.apply(.replaceText("AB"), expectedRevision: 0)
+        _ = try await main.apply(.replaceText("ABC"), expectedRevision: revAB.revision)
+
+        var store: RecoveryStore? = try RecoveryStore(base: base)
+        try await store?.record(await unsaved([main], in: root))
+        _ = try await main.commitSave(writtenDiskHash: .hashing("AB"), writtenRevision: revAB.revision)
+        try await store?.record(await unsaved([main], in: root))
+        store = nil
+
+        let recovered = try XCTUnwrap(RecoveryOrphans(base: base).buffers.first)
+        XCTAssertEqual(recovered.text, "ABC")
+        XCTAssertEqual(recovered.diskBaselineHash, .hashing("AB"))
+        _ = store
+    }
+
+    /// R6M-37: orphaned buffers from multiple crashed projects are grouped by
+    /// root in deterministic order so callers can offer every project.
+    func testRecoveryOrphansGroupsBuffersByProjectRoot() async throws {
+        let base = try temporaryDirectory("multi-root")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let alphaRoot = URL(fileURLWithPath: "/projects/alpha-paper")
+        let betaRoot = URL(fileURLWithPath: "/projects/beta-thesis")
+        let alpha = try session("main.tex", "saved")
+        let beta = try session("main.tex", "saved")
+        try await edit(alpha, "alpha draft")
+        try await edit(beta, "beta draft")
+
+        var store: RecoveryStore? = try RecoveryStore(base: base)
+        var buffers: [RecoveredBuffer] = []
+        if let a = await RecoveredBuffer(root: alphaRoot, session: alpha) { buffers.append(a) }
+        if let b = await RecoveredBuffer(root: betaRoot, session: beta) { buffers.append(b) }
+        try await store?.record(buffers)
+        store = nil
+
+        let orphans = RecoveryOrphans(base: base)
+        XCTAssertEqual(orphans.buffersByRoot.map(\.root), [alphaRoot.path, betaRoot.path])
+        XCTAssertEqual(orphans.buffersByRoot.map { $0.buffers.map(\.text) }, [["alpha draft"], ["beta draft"]])
+        _ = store
+    }
 }

@@ -486,4 +486,24 @@ final class GitRepositoryReaderTests: XCTestCase {
         XCTAssertEqual(showMain.stdout, "v4\n")
         XCTAssertEqual(try Data(contentsOf: livePDF), Data("after-hook-pdf".utf8))
     }
+
+    func testTrailingSpaceRepositoryRootDoesNotHitSiblingFolder() async throws {
+        let parent = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let sibling = parent.appendingPathComponent("paper", isDirectory: true)
+        let spaced = parent.appendingPathComponent("paper ", isDirectory: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: spaced, withIntermediateDirectories: false)
+
+        let commands = GitTestCommands()
+        try await initialize(commands, root: sibling)
+        try await initialize(commands, root: spaced)
+        try "sibling-edit\n".write(to: sibling.appendingPathComponent("sib.tex"), atomically: true, encoding: .utf8)
+        try "spaced-edit\n".write(to: spaced.appendingPathComponent("own.tex"), atomically: true, encoding: .utf8)
+
+        let reader = GitRepositoryReader()
+        let snapshot = try await read(reader, commands: commands, root: spaced, scope: "spaced")
+        XCTAssertEqual(try physicalPath(snapshot.status.root), try physicalPath(spaced.path))
+        XCTAssertEqual(snapshot.status.unstaged.map(\.path), ["own.tex"])
+    }
 }

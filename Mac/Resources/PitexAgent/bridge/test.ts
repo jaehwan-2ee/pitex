@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -25,6 +25,7 @@ import {
   loadIndex,
   rememberSession,
   saveIndex,
+  sessionKey,
   threadIdFor,
   writeSessionPrelude,
 } from "./session-index.ts";
@@ -156,9 +157,31 @@ test("remembering a session that has not changed writes nothing", () => {
     rememberSession(dir, session, "thread-1", "model-a", "plan");
     assert.equal(statSync(join(dir, "codex-session-index.json")).ino, written);
     rememberSession(dir, session, "thread-1", "model-b", "plan");
-    assert.equal(loadIndex(dir).sessions[session]?.model, "model-b");
+    assert.equal(loadIndex(dir).sessions[sessionKey(session)]?.model, "model-b");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("session index resolves sessions across alternate directory spellings and legacy full-path keys", () => {
+  const base = mkdtempSync(join(tmpdir(), "pitex-bridge-alias-"));
+  try {
+    const realDir = join(base, "Paper");
+    const aliasDir = join(base, "paper-alias");
+    rememberSession(realDir, join(realDir, "claude-abc.jsonl"), "thread-alias", "sonnet");
+    symlinkSync(realDir, aliasDir);
+    assert.equal(threadIdFor(aliasDir, join(aliasDir, "claude-abc.jsonl")), "thread-alias");
+
+    const legacyIndex = {
+      version: 1,
+      sessions: {
+        "/old/case/Paper/claude-legacy.jsonl": { threadId: "thread-legacy", updatedAt: new Date().toISOString() },
+      },
+    };
+    writeFileSync(join(realDir, "codex-session-index.json"), JSON.stringify(legacyIndex), "utf8");
+    assert.equal(threadIdFor(aliasDir, join(aliasDir, "claude-legacy.jsonl")), "thread-legacy");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 });
 

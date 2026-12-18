@@ -350,6 +350,14 @@ struct TeXProjectResolver {
         var hasHint = false
         while let next = rootHint(file) {
             hasHint = true
+            // R6BM-08: a verified main naming itself in `% !TeX root` is a
+            // terminal root directive, not a cycle.
+            if next == file {
+                guard isMain(file), Self.isReadableFile(file) else {
+                    throw ResolutionError.invalidRoot
+                }
+                return file
+            }
             guard seen.insert(next).inserted, Self.isReadableFile(next) else {
                 throw ResolutionError.invalidRoot
             }
@@ -506,12 +514,20 @@ struct TeXProjectResolver {
         tested.forEach(push)
         // What a build read fails the export when it is gone; a name only the
         // text holds may sit in a branch TeX skips, so it is only reported.
-        let read = recordedInputs([main.deletingPathExtension().appendingPathExtension("fls")] + recorders)
+        let allRecorders = [main.deletingPathExtension().appendingPathExtension("fls")] + recorders
+        let read = recordedInputs(allRecorders)
+        for recorder in allRecorders {
+            guard let data = try? RegularFile.read(recorder, maxBytes: WorkspaceModel.maxTextBytes) else { continue }
+            let recorded = SubmissionBundle.recordedProjectInputs(String(decoding: data, as: UTF8.self), root: base)
+            recorded.inputs.forEach(push)
+            recorded.missing.forEach(push)
+        }
         for file in absent {
             if read.contains(file.path) {
                 push(file)
             } else {
-                missing.append(file.path.hasPrefix(base.path + "/") ? String(file.path.dropFirst(base.path.count + 1)) : file.lastPathComponent)
+                let rel = file.path.hasPrefix(base.path + "/") ? String(file.path.dropFirst(base.path.count + 1)) : file.lastPathComponent
+                if !missing.contains(rel) { missing.append(rel) }
             }
         }
 
@@ -586,7 +602,8 @@ struct TeXProjectResolver {
     /// document in `base`, in TeX's order (`TeXLookupOrder`), under the name it
     /// reads them by: a link keeps its own name, which a flattened paper
     /// still uses. `directories` (import paths, the including file's folder)
-    /// are searched after the `\graphicspath` entries.
+    /// are passed via `searchPrefixes` so they are searched before `base` and
+    /// `\graphicspath` entries.
     private func graphicFiles(_ name: String, base: URL, graphicsPaths: [[String]], directories: [URL]) -> [URL] {
         let prefixes = directories.filter { $0.standardizedFileURL != base.standardizedFileURL }.map { directory in
             let from = base.standardizedFileURL.pathComponents
@@ -600,7 +617,8 @@ struct TeXProjectResolver {
         return SubmissionBundle.graphicFiles(
             name,
             mainDirectory: String(base.standardizedFileURL.path.dropFirst()),
-            graphicsPaths: graphicsPaths.map { $0 + unique },
+            graphicsPaths: graphicsPaths,
+            searchPrefixes: unique,
             exists: { Self.isReadableFile(URL(fileURLWithPath: "/" + $0)) }
         ).map { URL(fileURLWithPath: "/" + $0) }
     }
@@ -856,27 +874,67 @@ struct TeXProjectResolver {
             }
     }
 
+    /// Dependencies of `main` kept at their lexical paths (without following
+    /// symlink targets outside the tree) so root widening never escapes through
+    /// a symlinked input or folder.
+    private mutating func lexicalDependencies(of main: URL) -> Set<URL> {
+        let base = main.deletingLastPathComponent().standardizedFileURL
+        var visited = Set<URL>()
+        var visitedCanonical = Set<URL>()
+        var pending = [main.standardizedFileURL]
+        while let file = pending.popLast() {
+            let canon = canonical(file)
+            guard visitedCanonical.insert(canon).inserted,
+                  file.pathExtension.lowercased() == "tex",
+                  let info = fileInfo(file) else { continue }
+            visited.insert(file)
+            for link in info.rawLinks {
+                guard let target = namedTarget(link.name, ext: link.ext, in: [base, file.deletingLastPathComponent()]) else { continue }
+                if (try? target.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true { continue }
+                visited.insert(target)
+                if target.pathExtension.lowercased() == "tex" {
+                    pending.append(target)
+                }
+            }
+        }
+        return visited
+    }
+
     /// Opening a chapter directly still opens its owning project. Parent
     /// directories are inspected shallowly and only a proven include edge or
     /// explicit root directive can expand the workspace beyond that directory.
     mutating func projectRoot(for selected: URL) -> URL {
+        let selectedDir = selected.deletingLastPathComponent().standardizedFileURL
+        let home = canonical(FileManager.default.homeDirectoryForCurrentUser)
         var main = (try? declaredRoot(selected)) ?? (isMain(selected) ? canonical(selected) : nil)
-        var directory = selected.deletingLastPathComponent().standardizedFileURL
+        var directory = selectedDir
         if main == nil {
             while directory.path != "/" {
+                let canonicalDir = canonical(directory)
+                if canonicalDir == home && directory != selectedDir { break }
                 let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
                     options: [.skipsHiddenFiles, .skipsPackageDescendants])) ?? []
                 let owners = files.filter { isMain($0) && dependencies(of: $0).contains(canonical(selected)) }
                 if let owner = owners.first { main = owner; break }
-                if directory == FileManager.default.homeDirectoryForCurrentUser
+                if canonicalDir == home
                     || FileManager.default.fileExists(atPath: directory.appendingPathComponent(".git").path) { break }
                 directory.deleteLastPathComponent()
             }
         }
-        guard let main else { return selected.deletingLastPathComponent().standardizedFileURL }
-        var root = canonical(main).deletingLastPathComponent()
-        for file in dependencies(of: main).union([canonical(selected)]) {
-            while !file.path.hasPrefix(root.path + "/"), root.path != "/" { root.deleteLastPathComponent() }
+        guard let main else { return selectedDir }
+        let canonicalMain = canonical(main)
+        var root = canonicalMain.deletingLastPathComponent()
+        let homePrefix = home.path == "/" ? "/" : home.path + "/"
+        let insideHome = root.path.hasPrefix(homePrefix) || root.path == home.path
+        let selectedLexical = canonical(selectedDir).appendingPathComponent(selected.lastPathComponent).standardizedFileURL
+        for file in lexicalDependencies(of: canonicalMain).union([selectedLexical]) {
+            var candidate = root
+            while !file.path.hasPrefix(candidate.path == "/" ? "/" : candidate.path + "/"), candidate.path != "/" {
+                candidate.deleteLastPathComponent()
+            }
+            if candidate.path == "/" { continue }
+            if insideHome, !candidate.path.hasPrefix(homePrefix) { continue }
+            root = candidate
         }
         return root
     }
@@ -915,23 +973,30 @@ extension WorkspaceModel {
     /// overlaps a live run, it queues behind its cancellation instead.
     func startBuild() async {
         guard !isClosing else { return }
+        let target = buildSourceURL()
         if remote != nil {
             if let problem = await saveRemoteSources(build: true) { showRemoteSaveFailure(problem) }
             return
         }
-        await requestFinalBuild()
+        await requestFinalBuild(target: target)
     }
 
     /// Schedules a final build after explicit remote save already uploaded.
     /// The main is taken now: the run builds it even if another main is
     /// activated while it waits or saves.
-    func requestFinalBuild() async {
+    func requestFinalBuild(target requestedTarget: URL? = nil) async {
         let context = projectGeneration
         let editor = environment?.editor
-        let target = buildSourceURL()
+        let target = requestedTarget ?? buildSourceURL()
         await editor?.flushPendingChanges()
         guard projectGeneration == context, environment?.editor === editor else { return }
-        performLiveRequests(liveScheduler.requestManual(target: target))
+        let requests = liveScheduler.requestManual(target: target)
+        // R6M-34: if a prior manual run still holds the slot across a project
+        // switch, surface the busy state so Cancel is reachable.
+        if liveScheduler.active != nil {
+            if case .building = buildState {} else { buildState = .building }
+        }
+        performLiveRequests(requests)
     }
 
     func cancelBuild() async {
@@ -943,7 +1008,7 @@ extension WorkspaceModel {
 
     var isBuilding: Bool {
         if case .building = buildState { return true }
-        return false
+        return liveScheduler.active != nil
     }
 
     // MARK: - Live-compile scheduling
@@ -991,6 +1056,12 @@ extension WorkspaceModel {
               oldValue?.contentHash != snapshot.contentHash,
               BuildInputs.contains(snapshot.path.rawValue) else { return }
         noteEmbeddedPreviewEdit()
+        if !liveScheduler.enabled, let binding = syncTeXBinding, let root = projectURL {
+            let edited = root.appendingPathComponent(snapshot.path.rawValue).standardizedFileURL
+            if binding.sourcePaths.values.contains(where: { $0.standardizedFileURL == edited }) {
+                markSyncTeXStale("Source changed since the last build. Rebuild to refresh SyncTeX.")
+            }
+        }
         // Power state can change between edits; the next deadline uses it.
         liveScheduler.setDelay(liveCompileDelayMs)
         performLiveRequests(liveScheduler.noteEdit(nowMs: Self.nowMs()))
@@ -1089,6 +1160,9 @@ extension WorkspaceModel {
         // The slot is free now — nil the id before any dispatched start
         // assigns its own.
         activeBuildID = nil
+        if liveScheduler.active == nil {
+            objectWillChange.send()
+        }
         if status != .current(token), liveScheduler.active == nil, isBuilding {
             // Superseded with no follow-up dispatched — drop the busy
             // state this run set without publishing its artifacts.
@@ -1178,7 +1252,7 @@ extension WorkspaceModel {
         // A manual run builds the main it was asked for; activating another
         // main during the save does not redirect it.
         guard case .ready = phase,
-              let sourceURL = remoteBuild ? remoteSavedBuildTarget : (token.target ?? buildSourceURL()) else {
+              let sourceURL = remoteBuild ? (token.target ?? remoteSavedBuildTarget) : (token.target ?? buildSourceURL()) else {
             let reason = buildTargetMessage ?? WorkspaceBuildError.noActiveDocument.localizedDescription
             // Every UI side effect sits inside the context check: a manual
             // run retired by a workspace close must not open panels in the
@@ -1213,6 +1287,7 @@ extension WorkspaceModel {
                let session = try? await registry.open(projectRoot: root, file: file, diskText: text),
                runStillCurrent(token, context: context, root: root) {
                 registeredSessions.append(session)
+                startWatcher(for: sourceURL)
             }
         }
         guard runStillCurrent(token, context: context, root: root) else {
@@ -1324,25 +1399,16 @@ extension WorkspaceModel {
             }
             // {outdir} maps the run's own output folder — the source
             // directory for a manual build, .pitex-live/… for a live one.
+            // R6M-49: the stock tectonic preset always quotes `{file}` so
+            // spaces and shell metacharacters survive the login shell.
             let outdir = buildDirectory ?? (stem as NSString).deletingLastPathComponent
-            let command: String
-            if live {
-                // Live placeholders are always quoted POSIX words — a
-                // spaced or apostrophed source name must survive the
-                // login shell, and "{outdir}" collapses instead of
-                // nesting inside the user's own quotes.
-                command = BuildCommandPlaceholders.expand(
-                    template,
-                    file: relativeSource,
-                    filename: stem,
-                    outdir: outdir.isEmpty ? "." : outdir
-                )
-            } else {
-                command = BuildCommandPlaceholders.expand(
-                    template, file: relativeSource, filename: stem,
-                    outdir: outdir.isEmpty ? "." : outdir, quotePaths: false
-                )
-            }
+            let command = BuildCommandPlaceholders.expand(
+                template,
+                file: relativeSource,
+                filename: stem,
+                outdir: outdir.isEmpty ? "." : outdir,
+                quotePaths: live || commandText == Self.tectonicPreset
+            )
             guard let plan = try? LoginShellCommandPlan(
                 shellExecutable: settings.customShellExecutable,
                 command: command,
@@ -1438,6 +1504,14 @@ extension WorkspaceModel {
                 // verify ownership again before publishing this run's PDF.
                 guard runStillCurrent(token, context: context, root: root) else { break }
                 latestBuiltPDF = BuiltPDF(path: outputPDF, source: relativeSource)
+                // R6M-69, R6BM-19: a newer manual build supersedes any older
+                // compiler-live PDF for this main so reopen/tab-switch never
+                // falls back to stale live output.
+                if !live {
+                    let staleLive = Self.livePDFPath(forSourcePath: relativeSource)
+                    let staleStem = (staleLive as NSString).deletingPathExtension
+                    BuildOutputCleaner.clean([staleLive, "\(staleStem).synctex.gz", "\(staleStem).synctex"], in: root)
+                }
                 // nil above the in-memory cap: the PDF stays on disk, unread.
                 guard let pdfData = kept else {
                     // An older PDF is not left on screen as this build's.

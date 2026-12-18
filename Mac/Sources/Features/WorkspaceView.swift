@@ -257,6 +257,7 @@ struct WorkspaceView: View {
                     Menu("command.open_recent") {
                         ForEach(workspace.recentDocuments, id: \.self) { url in
                             Button(WorkspaceModel.recentTitle(for: url)) { Task { await workspace.open(url) } }
+                                .disabled(workspace.isClosing)
                         }
                         Divider()
                         Button("command.clear_recents") { workspace.clearRecents() }

@@ -1,4 +1,4 @@
-import DocumentSessionCore
+@testable import DocumentSessionCore
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -251,27 +251,37 @@ final class DocumentSessionPersistenceTests: XCTestCase {
         }
     }
 
-    func testInterruptedWriteRemovesOnlyItsTemporaryFile() throws {
+    func testStaleNonUTF8DiskFileRemovesOnlyItsTemporaryFileAndCanBeReplaced() throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let fileURL = root.appendingPathComponent("main.tex")
         let unrelated = root.appendingPathComponent("keep.tmp")
-        try Data([0xFF]).write(to: fileURL)
+        let latin1 = Data([99, 97, 102, 233, 10])
+        try latin1.write(to: fileURL)
         try "unrelated".write(to: unrelated, atomically: true, encoding: .utf8)
 
-        let outcome = FoundationAtomicDocumentStore().save(
+        let store = FoundationAtomicDocumentStore()
+        let outcome = store.save(
             text: "local",
             to: fileURL,
             expectedBaselineHash: DiskContentHash(rawValue: 1)
         )
-        guard case .interruptedWrite = outcome else {
-            return XCTFail("Expected interrupted write, got \(outcome)")
+        guard case let .staleBaseline(conflict) = outcome else {
+            return XCTFail("Expected stale baseline for non-UTF-8 disk file, got \(outcome)")
         }
-
-        XCTAssertEqual(try Data(contentsOf: fileURL), Data([0xFF]))
+        XCTAssertEqual(conflict.observedDisk?.hash, DiskContentHash.hashing(latin1))
+        XCTAssertEqual(try Data(contentsOf: fileURL), latin1)
         XCTAssertEqual(try String(contentsOf: unrelated, encoding: .utf8), "unrelated")
         let names = try FileManager.default.contentsOfDirectory(atPath: root.path)
         XCTAssertEqual(Set(names), Set(["main.tex", "keep.tmp"]))
+
+        let replaced = store.save(
+            text: "local",
+            to: fileURL,
+            expectedBaselineHash: conflict.observedDisk?.hash
+        )
+        XCTAssertEqual(replaced, .saved(PersistedDocument(text: "local")))
+        XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "local")
     }
 
     func testWrongBaselineNeverOverwritesOrLosesEitherVersion() throws {
@@ -807,6 +817,194 @@ final class DocumentSessionPersistenceTests: XCTestCase {
             done.wait()
         }
         return box.value
+    }
+
+    func testKeepMineRecreatesMissingParentFolder() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let nested = root.appendingPathComponent("chapters/intro.tex")
+        let store = FoundationAtomicDocumentStore()
+
+        guard case let .staleBaseline(conflict) = store.save(
+            text: "mine",
+            to: nested,
+            expectedBaselineHash: .hashing("previous")
+        ) else {
+            return XCTFail("Expected staleBaseline when parent folder disappeared")
+        }
+        XCTAssertNil(conflict.observedDisk)
+
+        let outcome = store.save(text: "mine", to: nested, expectedBaselineHash: nil)
+        XCTAssertEqual(outcome, .saved(PersistedDocument(text: "mine")))
+        XCTAssertEqual(try String(contentsOf: nested, encoding: .utf8), "mine")
+    }
+
+    func testSavePreservesHardLinkedSiblingAndInode() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let shared = root.appendingPathComponent("library.bib")
+        let linked = root.appendingPathComponent("refs.bib")
+        try "@book{a}\n".write(to: shared, atomically: true, encoding: .utf8)
+        XCTAssertEqual(link(shared.path, linked.path), 0)
+
+        var before = stat()
+        XCTAssertEqual(stat(linked.path, &before), 0)
+        XCTAssertEqual(before.st_nlink, 2)
+
+        let store = FoundationAtomicDocumentStore()
+        guard case .staleBaseline = store.save(
+            text: "wrong",
+            to: linked,
+            expectedBaselineHash: .hashing("stale")
+        ) else {
+            return XCTFail("Hard-linked save must still check baseline")
+        }
+        XCTAssertEqual(try String(contentsOf: shared, encoding: .utf8), "@book{a}\n")
+
+        let outcome = store.save(
+            text: "@book{a}\n@book{b}\n",
+            to: linked,
+            expectedBaselineHash: .hashing("@book{a}\n")
+        )
+        XCTAssertEqual(outcome, .saved(PersistedDocument(text: "@book{a}\n@book{b}\n")))
+
+        var after = stat()
+        XCTAssertEqual(stat(linked.path, &after), 0)
+        XCTAssertEqual(after.st_ino, before.st_ino)
+        XCTAssertEqual(after.st_nlink, 2)
+        XCTAssertEqual(try String(contentsOf: shared, encoding: .utf8), "@book{a}\n@book{b}\n")
+    }
+
+    func testSaveInReadOnlyFolderReturnsPermissionFailureWithoutModifyingDisk() throws {
+        let root = try makeTemporaryDirectory()
+        let folder = root.appendingPathComponent("shared", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            _ = chmod(folder.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let fileURL = folder.appendingPathComponent("main.tex")
+        try "old\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        XCTAssertEqual(chmod(folder.path, 0o555), 0)
+        try XCTSkipIf(FileManager.default.isWritableFile(atPath: folder.path), "running as root")
+
+        let store = FoundationAtomicDocumentStore()
+        let outcome = store.save(
+            text: "updated\n",
+            to: fileURL,
+            expectedBaselineHash: .hashing("old\n")
+        )
+        guard case .permissionFailure = outcome else {
+            return XCTFail("Expected permissionFailure in read-only folder, got \(outcome)")
+        }
+        XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "old\n")
+    }
+
+    func testSaveRefusesOversizedDocumentPastReaderLimit() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fileURL = root.appendingPathComponent("big.tex")
+        try "small".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let store = FoundationAtomicDocumentStore(maxTextBytes: 10)
+        XCTAssertEqual(
+            store.save(text: "12345678901", to: fileURL, expectedBaselineHash: .hashing("small")),
+            .interruptedWrite(path: fileURL.path)
+        )
+        XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "small")
+        XCTAssertEqual(
+            store.save(text: "1234567890", to: fileURL, expectedBaselineHash: .hashing("small")),
+            .saved(PersistedDocument(text: "1234567890"))
+        )
+        XCTAssertEqual(FoundationAtomicDocumentStore().maxTextBytes, ProjectSearch.maxTextBytes)
+    }
+
+    func testRecordExternalChangeMatchingContentHashLeavesSessionClean() async throws {
+        let session = try makeSession(initialText: "A")
+        let dirty = try await session.apply(.replaceText("B"), expectedRevision: 0)
+        XCTAssertEqual(dirty.saveState, .dirty)
+
+        let reconciled = try await session.applyTextNeutral(
+            .recordExternalChange(observedDiskHash: .hashing("B"))
+        )
+        XCTAssertEqual(reconciled.saveState, .clean)
+        XCTAssertNil(reconciled.conflict)
+        XCTAssertEqual(reconciled.diskBaselineHash, .hashing("B"))
+
+        _ = try await session.apply(.replaceText("C"), expectedRevision: reconciled.revision)
+        let conflicted = try await session.applyTextNeutral(
+            .recordExternalChange(observedDiskHash: .hashing("D"))
+        )
+        XCTAssertEqual(conflicted.saveState, .conflicted)
+        let cleared = try await session.applyTextNeutral(
+            .recordExternalChange(observedDiskHash: .hashing("C"))
+        )
+        XCTAssertEqual(cleared.saveState, .clean)
+        XCTAssertNil(cleared.conflict)
+    }
+
+    func testDistinctUnicodeNormalizationPathsKeepSeparateSessions() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = DocumentSessionRegistry()
+        let nfc = ProjectFile(
+            documentID: try StableDocumentID(rawValue: "nfc"),
+            path: try NormalizedRelativePath(rawValue: "\u{00E9}.tex")
+        )
+        let nfd = ProjectFile(
+            documentID: try StableDocumentID(rawValue: "nfd"),
+            path: try NormalizedRelativePath(rawValue: "e\u{0301}.tex")
+        )
+
+        let first = try await registry.open(projectRoot: root, file: nfc, initialText: "NFC")
+        let second = try await registry.open(projectRoot: root, file: nfd, initialText: "NFD")
+        XCTAssertFalse(first === second)
+        let firstText = await first.snapshot().text
+        let secondText = await second.snapshot().text
+        XCTAssertEqual(firstText, "NFC")
+        XCTAssertEqual(secondText, "NFD")
+    }
+
+    func testRegistryCloseRetiresSessionAndDropsMembership() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = DocumentSessionRegistry()
+        let file = ProjectFile(
+            documentID: try StableDocumentID(rawValue: "main"),
+            path: try NormalizedRelativePath(rawValue: "main.tex")
+        )
+
+        let session = try await registry.open(projectRoot: root, file: file, initialText: "draft")
+        XCTAssertFalse(session.isRetired)
+        let containedBefore = try await registry.contains(projectRoot: root, session: session)
+        XCTAssertTrue(containedBefore)
+
+        let closed = try await registry.close(projectRoot: root, session: session)
+        XCTAssertTrue(closed)
+        XCTAssertTrue(session.isRetired)
+        let containedAfter = try await registry.contains(projectRoot: root, session: session)
+        XCTAssertFalse(containedAfter)
+    }
+
+    func testDirectorySyncFailureAfterRenameStillCommitsBaseline() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fileURL = root.appendingPathComponent("main.tex")
+        try "v0".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let store = FoundationAtomicDocumentStore(directorySync: { _ in EIO })
+        let outcome = store.save(text: "v1", to: fileURL, expectedBaselineHash: .hashing("v0"))
+        XCTAssertEqual(
+            outcome,
+            .saved(PersistedDocument(text: "v1", directorySynchronized: false))
+        )
+        XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "v1")
+
+        let retry = store.save(text: "v2", to: fileURL, expectedBaselineHash: .hashing("v1"))
+        XCTAssertEqual(
+            retry,
+            .saved(PersistedDocument(text: "v2", directorySynchronized: false))
+        )
     }
 
     private func makeTemporaryDirectory() throws -> URL {

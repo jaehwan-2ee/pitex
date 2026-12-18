@@ -433,6 +433,14 @@ private final class SessionTextView: NSTextView {
 
     override var undoManager: UndoManager? { sessionUndoManager }
 
+    override func breakUndoCoalescing() {
+        super.breakUndoCoalescing()
+        if sessionUndoManager.groupsByEvent, sessionUndoManager.groupingLevel == 1 {
+            sessionUndoManager.endUndoGrouping()
+            sessionUndoManager.beginUndoGrouping()
+        }
+    }
+
     var fileDropHandler: (@MainActor (_ urls: [URL], _ optionPressed: Bool) -> String?)?
 
     private func droppedFileURLs(from sender: any NSDraggingInfo) -> [URL] {
@@ -819,6 +827,9 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// display order. A nil result (or empty list) keeps the popup closed —
     /// the data source stays outside this adapter.
     public var completionSource: (@MainActor (_ text: String, _ caretUTF16Offset: Int) -> (range: NSRange, candidates: [CompletionCandidate])?)?
+    /// Optional gate consulted before scheduling or presenting the native
+    /// completion popup (e.g. false in Vim normal/visual mode or multi-cursor).
+    public var isCompletionAllowed: (@MainActor () -> Bool)?
 
     /// Whether a misspelling mark may cover this UTF-16 range. Nil allows
     /// every mark; the app limits marks to TeX prose through it.
@@ -934,9 +945,16 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         return EditorMacAdapter(session: session, snapshot: snapshot)
     }
 
+    /// True while native editor input has not yet been acknowledged by the
+    /// document session.
+    public var hasPendingChanges: Bool {
+        isSubmitting || acknowledgedInputVersion < inputVersion || !Self.sameText(desiredText, committed.text)
+    }
+
     /// Joins only the native input pending at entry, including its coalesced
     /// successor. Later typing cannot extend the captured watermark.
     public func flushPendingChanges() async {
+        submitPendingChangeIfNeeded()
         let requestedVersion = inputVersion
         while acknowledgedInputVersion < requestedVersion, let pending = submissionTask {
             await pending.value
@@ -1283,7 +1301,7 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     private func scheduleCompletionTrigger() {
         completionTriggerTimer?.invalidate()
         completionTriggerTimer = nil
-        guard completionSource != nil, !sessionTextView.isCompleting else { return }
+        guard completionSource != nil, !sessionTextView.isCompleting, isCompletionAllowed?() ?? true else { return }
         // complete: enters a native tracking loop. Calling it from a
         // MainActor Task keeps that executor job on the stack while the
         // popup is open, starving fresh tasks (including session acks).
@@ -1300,7 +1318,7 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     }
 
     private func presentCompletionIfContextual() {
-        guard let completionSource, !textView.hasMarkedText() else { return }
+        guard let completionSource, isCompletionAllowed?() ?? true, !textView.hasMarkedText() else { return }
         let selection = textView.selectedRange()
         guard selection.length == 0,
               let result = completionSource(textView.string, selection.location),

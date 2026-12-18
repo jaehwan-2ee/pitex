@@ -28,13 +28,30 @@ enum WorkspaceReferenceUpdateDecision: Equatable {
     case cancel
 }
 
+private struct FileIdentity: Equatable, Sendable {
+    let dev: dev_t
+    let ino: ino_t
+
+    static func of(_ url: URL) -> FileIdentity? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        return FileIdentity(dev: st.st_dev, ino: st.st_ino)
+    }
+}
+
+private struct TrashedItemRecord: Sendable {
+    let original: URL
+    let trashed: URL
+    let identity: FileIdentity?
+}
+
 @MainActor
 private final class UndoCreatedItemsBox {
     var createdURLs: [URL]
-    var replacedPairs: [(original: URL, trashed: URL)]
-    var trashedCreatedPairs: [(original: URL, trashed: URL)] = []
+    var replacedPairs: [TrashedItemRecord]
+    var trashedCreatedPairs: [TrashedItemRecord] = []
 
-    init(createdURLs: [URL], replacedPairs: [(original: URL, trashed: URL)]) {
+    init(createdURLs: [URL], replacedPairs: [TrashedItemRecord]) {
         self.createdURLs = createdURLs
         self.replacedPairs = replacedPairs
     }
@@ -42,9 +59,9 @@ private final class UndoCreatedItemsBox {
 
 @MainActor
 private final class UndoTrashedItemsBox {
-    var pairs: [(original: URL, trashed: URL)]
+    var pairs: [TrashedItemRecord]
 
-    init(pairs: [(original: URL, trashed: URL)]) {
+    init(pairs: [TrashedItemRecord]) {
         self.pairs = pairs
     }
 }
@@ -52,17 +69,22 @@ private final class UndoTrashedItemsBox {
 @MainActor
 private final class UndoMovedItemsBox {
     var moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
-    var replacedPairs: [(original: URL, trashed: URL)]
+    var replacedPairs: [TrashedItemRecord]
     let updateReferences: Bool
+    /// Post-move relative path → (pre-move text, post-move updated text) for files
+    /// actually modified by the forward Update References pass.
+    var forwardAppliedUpdates: [String: (original: String, updated: String)]
 
     init(
         moves: [(oldPath: String, newPath: String, isDirectory: Bool)],
-        replacedPairs: [(original: URL, trashed: URL)],
-        updateReferences: Bool
+        replacedPairs: [TrashedItemRecord],
+        updateReferences: Bool,
+        forwardAppliedUpdates: [String: (original: String, updated: String)] = [:]
     ) {
         self.moves = moves
         self.replacedPairs = replacedPairs
         self.updateReferences = updateReferences
+        self.forwardAppliedUpdates = forwardAppliedUpdates
     }
 }
 
@@ -500,8 +522,9 @@ extension WorkspaceModel {
         await restorePreparedOpenDocuments(migration, moved: true)
         await rescanProjectNow()
 
+        var appliedRefUpdates: [String: (original: String, updated: String)] = [:]
         if shouldUpdateReferences {
-            await applyTeXReferenceUpdates(
+            appliedRefUpdates = await applyTeXReferenceUpdates(
                 plannedReferences,
                 moves: [(oldPath: relativePath, newPath: newRelativePath, isDirectory: isDirectory)]
             )
@@ -511,7 +534,8 @@ extension WorkspaceModel {
             let box = UndoMovedItemsBox(
                 moves: [(oldPath: relativePath, newPath: newRelativePath, isDirectory: isDirectory)],
                 replacedPairs: [],
-                updateReferences: shouldUpdateReferences
+                updateReferences: shouldUpdateReferences,
+                forwardAppliedUpdates: appliedRefUpdates
             )
             registerUndoForMovedItems(box, actionName: String(localized: "workspace.undo_rename"))
         }
@@ -612,14 +636,14 @@ extension WorkspaceModel {
             setPinnedBuildTarget(nil)
         }
 
-        var trashedPairs: [(original: URL, trashed: URL)] = []
+        var trashedPairs: [TrashedItemRecord] = []
         await MirrorWrites.shared.enter()
         for rel in targets {
             let url = root.appendingPathComponent(rel).standardizedFileURL
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
             do {
-                if let trashedURL = try Self.trashContained(url, in: root) {
-                    trashedPairs.append((url, trashedURL))
+                if let record = try Self.trashContainedRecord(url, in: root) {
+                    trashedPairs.append(record)
                 }
             } catch {
                 workspaceOperationNotice = error.localizedDescription
@@ -692,6 +716,7 @@ extension WorkspaceModel {
 
         // Two sources may share a name (a/x.tex and b/x.tex): the first one answers for it, and
         // Replace is not offered, since it would replace one dragged item with the other.
+        let existingNamesLower = Set(existingNames.map { $0.lowercased() })
         let sourceByName = Dictionary(sources.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
         let repeatedNames = Set(Dictionary(grouping: sources, by: { $0.name.lowercased() }).filter { $0.value.count > 1 }.keys)
         var rememberedChoice: WorkspaceConflictChoice?
@@ -702,14 +727,17 @@ extension WorkspaceModel {
             destinationDirectory: targetDirectory,
             existingDestinationNames: existingNames
         ) { name in
-            // Replace is not offered for a folder that holds a dragged item (`docs/docs` onto `docs`).
-            let allowReplace = !repeatedNames.contains(name.lowercased()) && self.allowsReplaceForConflict(
-                name: name,
-                destDirURL: destDirURL,
-                sourceIsDirectory: sourceByName[name.lowercased()]?.isDirectory ?? false
-            ) && !WorkspacePathRules.replacingEndangersSource(
-                WorkspacePathRules.join(directory: targetDirectory, name: name), sourcePaths: sourcePaths
-            )
+            // Replace is not offered for a folder that holds a dragged item (`docs/docs` onto `docs`)
+            // or for a name reserved by an earlier item in this transfer.
+            let allowReplace = existingNamesLower.contains(name.lowercased())
+                && !repeatedNames.contains(name.lowercased())
+                && self.allowsReplaceForConflict(
+                    name: name,
+                    destDirURL: destDirURL,
+                    sourceIsDirectory: sourceByName[name.lowercased()]?.isDirectory ?? false
+                ) && !WorkspacePathRules.replacingEndangersSource(
+                    WorkspacePathRules.join(directory: targetDirectory, name: name), sourcePaths: sourcePaths
+                )
             if let rememberedChoice, (rememberedChoice != .replace || allowReplace) {
                 return rememberedChoice
             }
@@ -740,7 +768,7 @@ extension WorkspaceModel {
         }
 
         var completedMoves: [(oldPath: String, newPath: String, isDirectory: Bool)] = []
-        var replacedTrashPairs: [(original: URL, trashed: URL)] = []
+        var replacedTrashPairs: [TrashedItemRecord] = []
 
         for item in plan.items {
             if item.replacesExisting {
@@ -797,15 +825,17 @@ extension WorkspaceModel {
 
         await rescanProjectNow()
 
+        var appliedRefUpdates: [String: (original: String, updated: String)] = [:]
         if shouldUpdateReferences && !completedMoves.isEmpty {
-            await applyTeXReferenceUpdates(mergedReferences, moves: completedMoves)
+            appliedRefUpdates = await applyTeXReferenceUpdates(mergedReferences, moves: completedMoves)
         }
 
         if remote == nil && registerUndo && !completedMoves.isEmpty {
             let box = UndoMovedItemsBox(
                 moves: completedMoves,
                 replacedPairs: replacedTrashPairs,
-                updateReferences: shouldUpdateReferences
+                updateReferences: shouldUpdateReferences,
+                forwardAppliedUpdates: appliedRefUpdates
             )
             registerUndoForMovedItems(box, actionName: String(localized: "workspace.undo_move"))
         }
@@ -866,6 +896,7 @@ extension WorkspaceModel {
 
         // Two sources may share a name (a/x.tex and b/x.tex): the first one answers for it, and
         // Replace is not offered, since it would replace one dragged item with the other.
+        let existingNamesLower = Set(existingNames.map { $0.lowercased() })
         let sourceByName = Dictionary(sources.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
         let repeatedNames = Set(Dictionary(grouping: sources, by: { $0.name.lowercased() }).filter { $0.value.count > 1 }.keys)
         var rememberedChoice: WorkspaceConflictChoice?
@@ -882,13 +913,15 @@ extension WorkspaceModel {
             existingDestinationNames: existingNames,
             protectedPaths: projectSourcePaths
         ) { name in
-            let allowReplace = !repeatedNames.contains(name.lowercased()) && self.allowsReplaceForConflict(
-                name: name,
-                destDirURL: destDirURL,
-                sourceIsDirectory: sourceByName[name.lowercased()]?.isDirectory ?? false
-            ) && !WorkspacePathRules.replacingEndangersSource(
-                WorkspacePathRules.join(directory: targetDirectory, name: name), sourcePaths: projectSourcePaths
-            )
+            let allowReplace = existingNamesLower.contains(name.lowercased())
+                && !repeatedNames.contains(name.lowercased())
+                && self.allowsReplaceForConflict(
+                    name: name,
+                    destDirURL: destDirURL,
+                    sourceIsDirectory: sourceByName[name.lowercased()]?.isDirectory ?? false
+                ) && !WorkspacePathRules.replacingEndangersSource(
+                    WorkspacePathRules.join(directory: targetDirectory, name: name), sourcePaths: projectSourcePaths
+                )
             if let rememberedChoice, (rememberedChoice != .replace || allowReplace) {
                 return rememberedChoice
             }
@@ -902,7 +935,7 @@ extension WorkspaceModel {
 
         var copiedPaths: [String] = []
         var copiedURLs: [URL] = []
-        var replacedTrashPairs: [(original: URL, trashed: URL)] = []
+        var replacedTrashPairs: [TrashedItemRecord] = []
         var remoteUploadFiles: [String] = []
         var remoteOverwriteFiles: Set<String> = []
         var remoteEmptyDirs: [String] = []
@@ -916,6 +949,10 @@ extension WorkspaceModel {
                 }
             }
             let srcURL = URL(fileURLWithPath: item.sourcePath)
+            if remote != nil, Self.containsSymbolicLink(at: srcURL) {
+                workspaceOperationNotice = "Symbolic links cannot be copied into an SSH project (\(srcURL.lastPathComponent))."
+                continue
+            }
             let dstURL = root.appendingPathComponent(item.destinationPath).standardizedFileURL
             await MirrorWrites.shared.enter()
             var result: Result<Void, any Error> = .success(())
@@ -942,6 +979,9 @@ extension WorkspaceModel {
                 copiedURLs.append(dstURL)
                 if remote != nil {
                     let collected = Self.collectRelativeEntries(under: dstURL, root: root)
+                    if !collected.skippedSymlinks.isEmpty {
+                        workspaceOperationNotice = "Skipped symbolic links that cannot be synced to the SSH host: \(collected.skippedSymlinks.joined(separator: ", "))."
+                    }
                     remoteUploadFiles.append(contentsOf: collected.files)
                     if item.replacesExisting {
                         remoteOverwriteFiles.formUnion(collected.files)
@@ -976,7 +1016,7 @@ extension WorkspaceModel {
                 }
                 for pair in replacedTrashPairs where FileManager.default.fileExists(atPath: pair.trashed.path)
                     && !FileManager.default.fileExists(atPath: pair.original.path) {
-                    if (try? Self.restoreContained(pair.trashed, to: pair.original, in: root)) == nil {
+                    if (try? Self.restoreContained(pair, in: root)) != true {
                         unrestored.append(pair.original.lastPathComponent)
                     }
                 }
@@ -1112,6 +1152,11 @@ extension WorkspaceModel {
     }
 
     private func restorePreparedOpenDocuments(_ migration: OpenDocumentMigration, moved: Bool) async {
+        func isAffected(_ url: URL) -> Bool {
+            guard let rel = try? Self.relativePath(for: url, root: migration.root).rawValue else { return false }
+            return rel == migration.oldPrefix || (migration.isDirectory && rel.hasPrefix(migration.oldPrefix + "/"))
+        }
+
         func mapURL(_ url: URL) -> URL {
             guard moved, let rel = try? Self.relativePath(for: url, root: migration.root).rawValue else { return url }
             let mappedRel: String
@@ -1125,17 +1170,41 @@ extension WorkspaceModel {
             return migration.root.appendingPathComponent(mappedRel).standardizedFileURL
         }
 
+        // Reconcile any documents/sessions opened under `migration.oldPrefix`
+        // while a slow (SSH) folder move was in flight.
+        var affectedOldURLs = migration.affectedOldURLs
+        var affectedSet = Set(affectedOldURLs.map(\.standardizedFileURL))
+        func includeAffected(_ url: URL) {
+            let std = url.standardizedFileURL
+            if isAffected(std), affectedSet.insert(std).inserted {
+                affectedOldURLs.append(std)
+            }
+        }
+        for url in openDocuments { includeAffected(url) }
+        for session in registeredSessions {
+            includeAffected(migration.root.appendingPathComponent(session.path.rawValue).standardizedFileURL)
+        }
+        if let activeURL = activeDocumentURL { includeAffected(activeURL) }
+
         if moved {
+            if let activeURL = activeDocumentURL, isAffected(activeURL), let editor = environment?.editor {
+                editorViewStates[activeURL.standardizedFileURL] = editor.viewState
+            }
+            if let other = splitPane?.split.other, isAffected(other) {
+                dropSplitPane()
+            }
             var seen: Set<URL> = []
             openDocuments = openDocuments.map(mapURL).filter { seen.insert($0.standardizedFileURL).inserted }
-            for oldURL in migration.affectedOldURLs {
+            for oldURL in affectedOldURLs {
+                stopWatcher(for: oldURL)
+                lastOwnWrite[oldURL.standardizedFileURL] = nil
                 let newURL = mapURL(oldURL)
                 if let state = editorViewStates.removeValue(forKey: oldURL.standardizedFileURL) {
                     editorViewStates[newURL.standardizedFileURL] = state
                 }
                 paneLayout.remove(oldURL)
             }
-            if let pinnedOld = migration.savedPinnedOldURL {
+            if let pinnedOld = migration.savedPinnedOldURL ?? pinnedBuildTarget.flatMap({ isAffected($0) ? $0 : nil }) {
                 let mappedPin = mapURL(pinnedOld)
                 pinnedBuildTarget = mappedPin.pathExtension.lowercased() == "tex" ? mappedPin : nil
             }
@@ -1149,7 +1218,7 @@ extension WorkspaceModel {
         if moved { await fileOperationProbe?("moved") }
         await environment?.editor.flushPendingChanges()
         var carried: [(url: URL, path: String)] = []
-        for oldURL in migration.affectedOldURLs {
+        for oldURL in affectedOldURLs {
             guard let oldPath = try? Self.relativePath(for: oldURL, root: migration.root),
                   let old = registeredSessions.first(where: { $0.path == oldPath }) else { continue }
             guard moved else {
@@ -1172,6 +1241,7 @@ extension WorkspaceModel {
                     startWatcher(for: url)
                     carried.append((url, path.rawValue))
                     noteSaveState(await session.snapshot())
+                    rescheduleAutosave(for: session, replacing: old)
                 } else {
                     await MirrorWrites.shared.enter()
                     let written = FoundationAtomicDocumentStore().save(
@@ -1185,6 +1255,7 @@ extension WorkspaceModel {
                     }
                 }
             }
+            cancelAutosave(for: old)
             registeredSessions.removeAll { $0 === old }
             _ = try? await registry.close(projectRoot: migration.root, session: old)
         }
@@ -1201,16 +1272,14 @@ extension WorkspaceModel {
         }
         // After the saves above: saving republishes the active snapshot, which is still the old path's.
         if moved {
-            for oldURL in migration.affectedOldURLs {
+            for oldURL in affectedOldURLs {
                 guard let oldPath = try? Self.relativePath(for: oldURL, root: migration.root),
                       !registeredSessions.contains(where: { $0.path == oldPath }) else { continue }
                 forgetSaveState(ofPath: oldPath.rawValue)
             }
         }
         // A tab of a moving file that was opened during the move is rebound too.
-        let active = migration.wasActiveOldURL ?? activeDocumentURL.flatMap { active in
-            migration.affectedOldURLs.contains { $0.standardizedFileURL == active.standardizedFileURL } ? active : nil
-        }
+        let active = activeDocumentURL.flatMap { isAffected($0) ? $0 : nil } ?? migration.wasActiveOldURL
         if let oldActive = active {
             let target = mapURL(oldActive)
             await fileOperationProbe?("rebinding")
@@ -1280,35 +1349,50 @@ extension WorkspaceModel {
             if url.standardizedFileURL == activeDocumentURL?.standardizedFileURL,
                let live = environment?.editor.text {
                 openTexts[rel] = live
-            } else if let openText = await openDocumentText(url) {
-                openTexts[rel] = openText
+            } else if let session = registeredSessions.first(where: { $0.path.rawValue == rel }) {
+                let snapshot = await session.snapshot()
+                if snapshot.saveState != .clean {
+                    openTexts[rel] = snapshot.text
+                } else {
+                    closedFiles.append((rel, url))
+                }
             } else {
                 closedFiles.append((rel, url))
             }
         }
-        let buildRootDir = WorkspacePathRules.parentDirectory(of: buildSourceRelativePath() ?? "")
+        let buildSourceRel = buildSourceRelativePath()
+        let buildRootDir = WorkspacePathRules.parentDirectory(of: buildSourceRel ?? "")
         // Closed files are read, and every source is scanned once for all the moves, off the main actor.
         return await Task.detached(priority: .userInitiated) { [openTexts, closedFiles] in
             var texts = openTexts
             for file in closedFiles {
                 if let text = try? Self.readExactUTF8(file.url) { texts[file.path] = text }
             }
-            return TeXReferencePlan(files: texts, moves: moves, existingPaths: inventory, buildRootDirectory: buildRootDir)
+            return TeXReferencePlan(
+                files: texts,
+                moves: moves,
+                existingPaths: inventory,
+                buildRootDirectory: buildRootDir,
+                buildSourcePath: buildSourceRel
+            )
         }.value
     }
 
     /// Applies the approved plan for `moves`, the ones that actually happened: when some
     /// were skipped, their edits are planned again from the same baselines without them.
+    /// Returns the post-move relative paths actually modified with their `(original, updated)` texts.
+    @discardableResult
     private func applyTeXReferenceUpdates(
         _ approved: TeXReferencePlan,
         moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
-    ) async {
+    ) async -> [String: (original: String, updated: String)] {
         let planned = approved.restricted(to: moves)
         let updates = planned.updates
-        guard let root = projectURL, !updates.isEmpty else { return }
+        guard let root = projectURL, !updates.isEmpty else { return [:] }
         var modifiedPaths: Set<String> = []
         /// Path → the text the update gave it, to tell which saves reached the disk.
         var updatedTexts: [String: String] = [:]
+        var appliedSnapshots: [String: (original: String, updated: String)] = [:]
         var skippedConflicted: [String] = []
         var skippedChanged: [String] = []
         var skippedOutside: [String] = []
@@ -1335,7 +1419,6 @@ extension WorkspaceModel {
 
         for update in updates {
             let currentRel = currentPath(for: update.fileRelativePath)
-            updatedTexts[currentRel] = update.updatedText
             let url = root.appendingPathComponent(currentRel).standardizedFileURL
             // The update replaces the whole text: a file an agent or another program changed since
             // the plan (the prompt and an SSH move take time) keeps that change instead.
@@ -1367,6 +1450,8 @@ extension WorkspaceModel {
                 if textView.shouldChangeText(in: fullRange, replacementString: update.updatedText) {
                     textView.replaceCharacters(in: fullRange, with: update.updatedText)
                     textView.didChangeText()
+                    updatedTexts[currentRel] = update.updatedText
+                    appliedSnapshots[currentRel] = (original, update.updatedText)
                     modifiedPaths.insert(currentRel)
                 } else {
                     failed.append(currentRel)
@@ -1385,6 +1470,8 @@ extension WorkspaceModel {
                     noteSaveState(updated)
                     // Its later save is an own write, which counts no edit (MAC-27).
                     noteBackgroundInputEdit(currentRel)
+                    updatedTexts[currentRel] = update.updatedText
+                    appliedSnapshots[currentRel] = (original, update.updatedText)
                     modifiedPaths.insert(currentRel)
                     await refreshEditors(showing: url)
                 } else {
@@ -1400,6 +1487,8 @@ extension WorkspaceModel {
                 switch written {
                 case .saved?:
                     noteBackgroundInputEdit(currentRel)
+                    updatedTexts[currentRel] = update.updatedText
+                    appliedSnapshots[currentRel] = (original, update.updatedText)
                     modifiedPaths.insert(currentRel)
                 case .staleBaseline?: skippedChanged.append(currentRel)
                 case .permissionFailure?, .interruptedWrite?: failed.append(currentRel)
@@ -1457,6 +1546,86 @@ extension WorkspaceModel {
         }
         if !problems.isEmpty {
             workspaceOperationNotice = problems.joined(separator: " ")
+        }
+        return appliedSnapshots
+    }
+
+    /// Reverts the exact reference updates recorded during a forward move that replaced files,
+    /// so files pointing to the restored (previously replaced) file are never retargeted.
+    private func revertRecordedReferenceUpdates(
+        _ recorded: [String: (original: String, updated: String)],
+        moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
+    ) async {
+        guard let root = projectURL, !recorded.isEmpty else { return }
+        func mappedPath(_ path: String) -> String {
+            var rel = path
+            for move in moves {
+                if rel == move.oldPath {
+                    rel = move.newPath
+                } else if move.isDirectory && rel.hasPrefix(move.oldPath + "/") {
+                    rel = move.newPath + "/" + String(rel.dropFirst(move.oldPath.count + 1))
+                }
+            }
+            return rel
+        }
+        var modifiedPaths: Set<String> = []
+        await environment?.editor.flushPendingChanges()
+        var dirtyBefore: Set<String> = []
+        for session in registeredSessions {
+            let snapshot = await session.snapshot()
+            if snapshot.saveState != .clean { dirtyBefore.insert(snapshot.path.rawValue) }
+        }
+        for (preUndoRel, pair) in recorded.sorted(by: { $0.key < $1.key }) {
+            let currentRel = mappedPath(preUndoRel)
+            let url = root.appendingPathComponent(currentRel).standardizedFileURL
+            let current: String?
+            if url == activeDocumentURL?.standardizedFileURL, let live = environment?.editor.text {
+                current = live
+            } else if let openText = await openDocumentText(url) {
+                current = openText
+            } else {
+                current = try? Self.readExactUTF8(url)
+            }
+            guard current?.sameUTF8(pair.updated) == true else { continue }
+            guard ProjectContainment.resolvedRelativePath(of: url, in: root) != nil else { continue }
+            if url == activeDocumentURL?.standardizedFileURL, let textView = environment?.editor.textView {
+                let fullRange = NSRange(location: 0, length: (textView.string as NSString).length)
+                let editable = textView.isEditable
+                textView.isEditable = true
+                defer { textView.isEditable = editable }
+                if textView.shouldChangeText(in: fullRange, replacementString: pair.original) {
+                    textView.replaceCharacters(in: fullRange, with: pair.original)
+                    textView.didChangeText()
+                    modifiedPaths.insert(currentRel)
+                }
+            } else if let session = registeredSessions.first(where: { $0.path.rawValue == currentRel }) {
+                let snap = await session.snapshot()
+                guard snap.saveState != .conflicted, snap.text.sameUTF8(pair.updated) else { continue }
+                if let updated = try? await session.apply(.replaceText(pair.original), expectedRevision: snap.revision) {
+                    noteSaveState(updated)
+                    noteBackgroundInputEdit(currentRel)
+                    modifiedPaths.insert(currentRel)
+                    await refreshEditors(showing: url)
+                }
+            } else {
+                await MirrorWrites.shared.enter()
+                let written = FoundationAtomicDocumentStore().save(
+                    text: pair.original, to: url, expectedBaselineHash: .hashing(pair.updated), inside: root
+                )
+                MirrorWrites.shared.leave()
+                if case .saved? = written {
+                    noteBackgroundInputEdit(currentRel)
+                    modifiedPaths.insert(currentRel)
+                }
+            }
+        }
+        if !modifiedPaths.isEmpty {
+            await flushEditors()
+            let saved = modifiedPaths.subtracting(dirtyBefore)
+            _ = await persistDirtySessions(onlyPaths: saved, insideFileOperation: true)
+            await waitForPendingWrites()
+            scheduleStructureRefresh()
+            requestEmbeddedPreviewFlush(force: true)
         }
     }
 
@@ -1520,15 +1689,15 @@ extension WorkspaceModel {
         var unrestored: [String] = []
         await MirrorWrites.shared.enter()
         for url in box.createdURLs where FileManager.default.fileExists(atPath: url.path) {
-            if let trashedURL = try? Self.trashContained(url, in: root) {
-                box.trashedCreatedPairs.append((url, trashedURL))
+            if let record = try? Self.trashContainedRecord(url, in: root) {
+                box.trashedCreatedPairs.append(record)
             } else {
                 unrestored.append(url.lastPathComponent)
             }
         }
         for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.trashed.path)
             && !FileManager.default.fileExists(atPath: pair.original.path) {
-            if (try? Self.restoreContained(pair.trashed, to: pair.original, in: root)) == nil {
+            if (try? Self.restoreContained(pair, in: root)) != true {
                 unrestored.append(pair.original.lastPathComponent)
             }
         }
@@ -1543,13 +1712,17 @@ extension WorkspaceModel {
         guard let root = projectURL, remote == nil, ensureWritableProject() else { return false }
         let replaced = box.replacedPairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
         guard await confirmAndCloseAffectedOpenDocuments(for: replaced, root: root) else { return false }
-        var retrashedReplaced: [(original: URL, trashed: URL)] = []
+        var retrashedReplaced: [TrashedItemRecord] = []
         var unrestored: [String] = []
         await MirrorWrites.shared.enter()
         // Each replaced item goes back to the Trash only as its copy returns in its place.
         for pair in box.trashedCreatedPairs where FileManager.default.fileExists(atPath: pair.trashed.path) {
             let replaces = box.replacedPairs.contains { $0.original == pair.original }
             guard replaces || !Self.itemExists(pair.original) else { continue }
+            guard pair.identity == nil || FileIdentity.of(pair.trashed) == pair.identity else {
+                unrestored.append(pair.original.lastPathComponent)
+                continue
+            }
             do {
                 if let replaced = try await installReplacing(
                     pair.original, from: pair.trashed, replaces: replaces, in: root,
@@ -1593,10 +1766,15 @@ extension WorkspaceModel {
     private func performRestoreFromTrash(_ box: UndoTrashedItemsBox) async -> Bool {
         guard let root = projectURL, remote == nil, ensureWritableProject() else { return false }
         var restored: [String] = []
+        var restoredPairs: [TrashedItemRecord] = []
         var unrestored: [String] = []
         await MirrorWrites.shared.enter()
         for pair in box.pairs {
             guard FileManager.default.fileExists(atPath: pair.trashed.path) else { continue }
+            if let expected = pair.identity, FileIdentity.of(pair.trashed) != expected {
+                unrestored.append(pair.original.lastPathComponent)
+                continue
+            }
             guard !FileManager.default.fileExists(atPath: pair.original.path) else {
                 workspaceOperationNotice = String(
                     format: String(localized: "workspace.conflict_title"),
@@ -1604,9 +1782,10 @@ extension WorkspaceModel {
                 )
                 continue
             }
-            if (try? Self.restoreContained(pair.trashed, to: pair.original, in: root)) != nil,
+            if (try? Self.restoreContained(pair, in: root)) == true,
                let rel = try? Self.relativePath(for: pair.original, root: root).rawValue {
                 restored.append(rel)
+                restoredPairs.append(pair)
             } else {
                 unrestored.append(pair.original.lastPathComponent)
             }
@@ -1614,21 +1793,24 @@ extension WorkspaceModel {
         MirrorWrites.shared.leave()
         noteUnrestored(unrestored)
         await rescanProjectNow()
-        if !restored.isEmpty { workspaceSelectRequest = restored }
+        if !restoredPairs.isEmpty {
+            box.pairs = restoredPairs
+            workspaceSelectRequest = restored
+        }
         refreshGit()
-        return true
+        return !restoredPairs.isEmpty
     }
 
     private func performReTrash(_ box: UndoTrashedItemsBox) async -> Bool {
         guard let root = projectURL, remote == nil, ensureWritableProject() else { return false }
         let rels = box.pairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
         guard await confirmAndCloseAffectedOpenDocuments(for: rels, root: root) else { return false }
-        var updatedPairs: [(original: URL, trashed: URL)] = []
+        var updatedPairs: [TrashedItemRecord] = []
         var unrestored: [String] = []
         await MirrorWrites.shared.enter()
         for pair in box.pairs where FileManager.default.fileExists(atPath: pair.original.path) {
-            if let trashedURL = try? Self.trashContained(pair.original, in: root) {
-                updatedPairs.append((pair.original, trashedURL))
+            if let record = try? Self.trashContainedRecord(pair.original, in: root) {
+                updatedPairs.append(record)
             } else {
                 unrestored.append(pair.original.lastPathComponent)
             }
@@ -1638,7 +1820,7 @@ extension WorkspaceModel {
         if !updatedPairs.isEmpty { box.pairs = updatedPairs }
         await rescanProjectNow()
         refreshGit()
-        return true
+        return !updatedPairs.isEmpty
     }
 
     @discardableResult
@@ -1672,16 +1854,23 @@ extension WorkspaceModel {
             : box.moves.reversed().map { ($0.newPath, $0.oldPath, $0.isDirectory) }
 
         var executed: [(oldPath: String, newPath: String, isDirectory: Bool)] = []
-        var newlyTrashedReplaced: [(original: URL, trashed: URL)] = []
+        var newlyTrashedReplaced: [TrashedItemRecord] = []
         var unrestored: [String] = []
 
+        let stepDestURLs = Set(steps.map { root.appendingPathComponent($0.to).standardizedFileURL })
+        let activeReplacedPairs = forward
+            ? box.replacedPairs.filter { stepDestURLs.contains($0.original.standardizedFileURL) }
+            : box.replacedPairs
+
         if forward {
-            let replaced = box.replacedPairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
+            let replaced = activeReplacedPairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
             guard await confirmAndCloseAffectedOpenDocuments(for: replaced, root: root, insideFileOperation: true) else { return false }
         }
 
-        // Plan reverse TeX reference updates against current live buffers before moving so later edits survive.
-        let plannedRefUpdates = box.updateReferences
+        // When undoing a move that replaced files, revert only the forward-applied edits so
+        // unrelated files pointing at the restored file are never retargeted.
+        let useRecordedRevert = !forward && box.updateReferences && !box.replacedPairs.isEmpty
+        let plannedRefUpdates = (box.updateReferences && !useRecordedRevert)
             ? await planSequentialTeXReferenceUpdates(
                 moves: steps.map { (oldPath: $0.from, newPath: $0.to, isDirectory: $0.isDirectory) }
             )
@@ -1697,7 +1886,7 @@ extension WorkspaceModel {
             let dstURL = root.appendingPathComponent(step.to).standardizedFileURL
             let caseOnly = Self.isSameFileInode(srcURL, dstURL)
             // Redo replaces again what the move replaced, staged with this step alone.
-            let replaces = forward && !caseOnly && box.replacedPairs.contains { $0.original == dstURL }
+            let replaces = forward && !caseOnly && activeReplacedPairs.contains { $0.original.standardizedFileURL == dstURL }
                 && Self.itemExists(dstURL)
             guard caseOnly || replaces || !FileManager.default.fileExists(atPath: dstURL.path) else {
                 await restorePreparedOpenDocuments(migration, moved: false)
@@ -1733,21 +1922,33 @@ extension WorkspaceModel {
         if forward {
             box.replacedPairs = newlyTrashedReplaced
         } else {
+            let executedFromURLs = Set(executed.map { root.appendingPathComponent($0.oldPath).standardizedFileURL })
+            var remainingReplacedPairs: [TrashedItemRecord] = []
             await MirrorWrites.shared.enter()
-            for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.trashed.path)
-                && !FileManager.default.fileExists(atPath: pair.original.path) {
-                if (try? Self.restoreContained(pair.trashed, to: pair.original, in: root)) == nil {
+            for pair in box.replacedPairs where executedFromURLs.contains(pair.original.standardizedFileURL) {
+                remainingReplacedPairs.append(pair)
+                guard FileManager.default.fileExists(atPath: pair.trashed.path),
+                      !FileManager.default.fileExists(atPath: pair.original.path) else { continue }
+                if (try? Self.restoreContained(pair, in: root)) != true {
                     unrestored.append(pair.original.lastPathComponent)
                 }
             }
             MirrorWrites.shared.leave()
+            if !executed.isEmpty {
+                box.replacedPairs = remainingReplacedPairs
+            }
         }
         noteUnrestored(unrestored)
 
         await rescanProjectNow()
 
-        if box.updateReferences && !executed.isEmpty && !plannedRefUpdates.updates.isEmpty {
-            await applyTeXReferenceUpdates(plannedRefUpdates, moves: executed)
+        if box.updateReferences && !executed.isEmpty {
+            if useRecordedRevert {
+                await revertRecordedReferenceUpdates(box.forwardAppliedUpdates, moves: executed)
+            } else if !plannedRefUpdates.updates.isEmpty {
+                let applied = await applyTeXReferenceUpdates(plannedRefUpdates, moves: executed)
+                if forward { box.forwardAppliedUpdates = applied }
+            }
         }
         if !executed.isEmpty {
             workspaceSelectRequest = executed.map(\.newPath)
@@ -1868,13 +2069,13 @@ extension WorkspaceModel {
     private func installReplacing(
         _ destination: URL, from source: URL, replaces: Bool, in root: URL,
         install: () async throws -> Void
-    ) async throws -> (original: URL, trashed: URL)? {
+    ) async throws -> TrashedItemRecord? {
         guard Self.itemExists(source) else {
             throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: source.path])
         }
-        var replaced: (original: URL, trashed: URL)?
-        if replaces, Self.itemExists(destination), let trashed = try Self.trashContained(destination, in: root) {
-            replaced = (destination, trashed)
+        var replaced: TrashedItemRecord?
+        if replaces, Self.itemExists(destination), let record = try Self.trashContainedRecord(destination, in: root) {
+            replaced = record
         }
         do {
             try await install()
@@ -1882,7 +2083,7 @@ extension WorkspaceModel {
             guard let replaced else { throw error }
             // A partial copy left at `destination` is not removed: the replaced item stays in the Trash.
             if Self.itemExists(destination)
-                || (try? Self.restoreContained(replaced.trashed, to: destination, in: root)) == nil {
+                || (try? Self.restoreContained(replaced, in: root)) != true {
                 throw WorkspaceStrandedReplacementError(underlying: error, name: destination.lastPathComponent)
             }
             throw error
@@ -1944,6 +2145,22 @@ extension WorkspaceModel {
         return resulting as URL?
     }
 
+    /// Moves a project item to the Trash after checking that its folders are still inside the project,
+    /// recording its file identity so Undo only restores the exact trashed item.
+    private nonisolated static func trashContainedRecord(_ url: URL, in root: URL) throws -> TrashedItemRecord? {
+        guard let trashed = try trashContained(url, in: root) else { return nil }
+        return TrashedItemRecord(original: url, trashed: trashed, identity: FileIdentity.of(trashed))
+    }
+
+    /// Moves `record.trashed` back to `record.original` only if its file identity still matches.
+    private nonisolated static func restoreContained(_ record: TrashedItemRecord, in root: URL) throws -> Bool {
+        if let expected = record.identity, FileIdentity.of(record.trashed) != expected {
+            return false
+        }
+        try restoreContained(record.trashed, to: record.original, in: root)
+        return true
+    }
+
     /// Moves `trashed` back to `original`, recreating its folders inside the project.
     private nonisolated static func restoreContained(_ trashed: URL, to original: URL, in root: URL) throws {
         let rel = try relativePath(for: original, root: root).rawValue
@@ -1955,19 +2172,43 @@ extension WorkspaceModel {
         }
     }
 
-    private static func collectRelativeEntries(under url: URL, root: URL) -> (files: [String], emptyDirectories: [String]) {
+    private static func containsSymbolicLink(at url: URL) -> Bool {
+        let top = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+        if top?.isSymbolicLink == true { return true }
+        guard top?.isDirectory == true,
+              let enumerator = FileManager.default.enumerator(
+                  at: url,
+                  includingPropertiesForKeys: [.isSymbolicLinkKey],
+                  options: []
+              ) else { return false }
+        while let child = enumerator.nextObject() as? URL {
+            if RemoteSyncRules.isExcluded(name: child.lastPathComponent) {
+                enumerator.skipDescendants()
+                continue
+            }
+            if (try? child.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func collectRelativeEntries(
+        under url: URL, root: URL
+    ) -> (files: [String], emptyDirectories: [String], skippedSymlinks: [String]) {
         let topValues = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey])
-        guard topValues?.isSymbolicLink != true else { return ([], []) }
+        guard topValues?.isSymbolicLink != true else { return ([], [], [url.lastPathComponent]) }
         if topValues?.isDirectory != true {
             if topValues?.isRegularFile == true,
                let rel = try? Self.relativePath(for: url, root: root).rawValue,
                !RemoteSyncRules.isExcludedPath(rel) {
-                return ([rel], [])
+                return ([rel], [], [])
             }
-            return ([], [])
+            return ([], [], [])
         }
         var files: [String] = []
         var dirs: [String] = []
+        var skippedSymlinks: [String] = []
         if let rel = try? Self.relativePath(for: url, root: root).rawValue, !RemoteSyncRules.isExcludedPath(rel) {
             dirs.append(rel)
         }
@@ -1983,6 +2224,7 @@ extension WorkspaceModel {
                 }
                 let vals = try? child.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey])
                 if vals?.isSymbolicLink == true {
+                    skippedSymlinks.append(child.lastPathComponent)
                     enumerator.skipDescendants()
                     continue
                 }
@@ -2005,6 +2247,6 @@ extension WorkspaceModel {
             return parents
         })
         let emptyDirs = dirs.filter { !nonEmpty.contains($0) }
-        return (files, emptyDirs)
+        return (files, emptyDirs, skippedSymlinks)
     }
 }

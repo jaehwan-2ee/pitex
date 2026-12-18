@@ -95,6 +95,9 @@ def _self_check() -> None:
         assert patched["CFBundleShortVersionString"] == version, patched["CFBundleShortVersionString"]
         assert patched["CFBundleVersion"] == "202610061800", patched["CFBundleVersion"]
         assert patched["PITEXChannel"] == "nightly", patched["PITEXChannel"]
+        assert patched.get("NSAppTransportSecurity", {}).get("NSAllowsArbitraryLoads") is True, (
+            "NSAppTransportSecurity.NSAllowsArbitraryLoads should be preserved for self-hosted LanguageTool servers"
+        )
 
         strings = set(_all_strings(patched))
         assert "app.pitex.nightly.tex" in strings, "app.pitex.tex should rewrite to app.pitex.nightly.tex"

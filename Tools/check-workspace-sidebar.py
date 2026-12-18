@@ -866,8 +866,9 @@ import SwiftUI
                 "No hidden session may keep the renamed draft")
         print("PASS dirty rename to a non-source name saves the draft instead of hiding it")
 
-        // 9c. The same for a name the sidebar does not list (hidden) and one no session can take (a backslash).
-        for unlisted in [".scratch.tex", "a\\b.tex"] {
+        // 9c. A hidden name the sidebar does not list still saves the draft; a legal macOS
+        // name with a backslash (R6M-91) carries the draft into its live session instead.
+        for unlisted in [".scratch.tex"] {
             try "\\section{Scratch}\n".write(to: projectDir.appendingPathComponent("scratch.tex"), atomically: true, encoding: .utf8)
             await workspace.rescanProjectNow()
             await workspace.activateDocument(projectDir.appendingPathComponent("scratch.tex"))

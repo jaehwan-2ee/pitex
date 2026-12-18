@@ -443,7 +443,15 @@ final class SettingsStore: ObservableObject {
         equationPreviewRenderer = Self.equationPreviewRendererValue(defaults.string(forKey: "pitex.pref.equationPreview.renderer"))
         equationPreviewDelayMilliseconds = Self.equationPreviewDelayValue(defaults.object(forKey: "pitex.pref.equationPreview.delay") as? Int)
         referenceHoverEnabled = defaults.object(forKey: "pitex.pref.referenceHover.enabled") as? Bool ?? true
-        sshConnections = defaults.data(forKey: "pitex.pref.ssh.connections")
+        let sshData: Data? = if let data = defaults.data(forKey: SettingsBackupCodec.sshConnectionsKey) {
+            data
+        } else if let array = defaults.array(forKey: SettingsBackupCodec.sshConnectionsKey),
+                  JSONSerialization.isValidJSONObject(array) {
+            try? JSONSerialization.data(withJSONObject: array)
+        } else {
+            nil
+        }
+        sshConnections = sshData
             .flatMap { try? JSONDecoder().decode([SSHConnection].self, from: $0) } ?? []
         lastSSHConnectionID = defaults.string(forKey: "pitex.pref.ssh.lastConnection").flatMap(UUID.init(uuidString:))
         keymap = Keymap(overrides: defaults.dictionary(forKey: Keymap.preferenceKey)?.compactMapValues { $0 as? String } ?? [:])
@@ -587,7 +595,7 @@ struct SettingsView: View {
     @ObservedObject var workspace: WorkspaceModel
     @Environment(\.dismiss) private var dismiss
     @StateObject private var appearance = AppearanceSettings.shared
-    @StateObject private var updates = UpdateChecker()
+    @ObservedObject private var updates = UpdateChecker.shared
     @State private var selectedTab: SettingsTab = .compile
     @State private var piInstallInFlight = false
     @State private var piInstallMessage: String?
@@ -1358,13 +1366,21 @@ struct SettingsView: View {
                     }
                 }
                 if let tag = updates.availableTag {
-                    Button {
-                        Task { await updates.downloadAndInstall() }
-                    } label: {
-                        Text(String(format: String(localized: "settings.updates.install_version"), tag))
+                    HStack {
+                        Button {
+                            Task { await updates.downloadAndInstall() }
+                        } label: {
+                            Text(String(format: String(localized: "settings.updates.install_version"), tag))
+                        }
+                        .disabled(updates.phase == .checking || updates.phase == .downloading || updates.phase == .installing)
+                        .accessibilityIdentifier("pitex.settings.updates.install")
                     }
-                    .disabled(updates.phase == .checking || updates.phase == .downloading || updates.phase == .installing)
-                    .accessibilityIdentifier("pitex.settings.updates.install")
+                }
+                if updates.phase == .downloading || updates.phase == .installing {
+                    Button("Cancel") {
+                        updates.cancel()
+                    }
+                    .accessibilityIdentifier("pitex.settings.updates.cancel")
                 }
                 if !updates.detail.isEmpty {
                     Text(updates.detail)
@@ -1403,11 +1419,15 @@ struct SettingsView: View {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let applied = try SettingsBackup.importData(Data(contentsOf: url))
+            let result = try SettingsBackup.importData(Data(contentsOf: url))
             store.reload()
             AppearanceSettings.shared.reload()
-            settingsTransferMessage = String(
-                format: String(localized: "settings.general.imported"), "\(applied)")
+            var message = String(
+                format: String(localized: "settings.general.imported"), "\(result.applied)")
+            if !result.skippedKeys.isEmpty {
+                message += " (skipped incompatible: \(result.skippedKeys.joined(separator: ", ")))"
+            }
+            settingsTransferMessage = message
             settingsTransferIsError = false
         } catch {
             settingsTransferMessage = error.localizedDescription
@@ -1754,76 +1774,41 @@ private struct ColorWellButton: NSViewRepresentable {
 /// per-project command paths, internal bookkeeping) stay out: auth and
 /// the agent runtime are per-machine, not user preferences.
 enum SettingsBackup {
-    private static let includedPrefixes = [
-        "dev.pitex.", "pitex.pref.", "appearance.", "project.", "customShellExecutable",
-    ]
-    private static let excludedPrefixes = ["ai.", "pitex.pref.workspace."]
-
-    static func includes(_ key: String) -> Bool {
-        includedPrefixes.contains { key.hasPrefix($0) }
-            && !excludedPrefixes.contains { key.hasPrefix($0) }
+    struct ImportResult: Equatable {
+        let applied: Int
+        let skippedKeys: [String]
     }
 
-    /// `{format, version, preferences:{key: value}}` — Data values (the
-    /// `dev.pitex.settings` blob) become embedded JSON objects so the file
-    /// is portable.
+    static func includes(_ key: String) -> Bool {
+        SettingsBackupCodec.includes(key)
+    }
+
+    /// `{format, version, preferences:{key: value}}` — Data values (such as
+    /// `dev.pitex.settings` and `pitex.pref.ssh.connections`) become embedded
+    /// JSON values so the file is portable.
     static func export() throws -> Data {
         let identifier = Bundle.main.bundleIdentifier ?? "dev.pitex"
         let domain = UserDefaults.standard.persistentDomain(forName: identifier) ?? [:]
-        var preferences: [String: Any] = [:]
-        for (key, value) in domain where includes(key) {
-            if let data = value as? Data,
-               let object = try? JSONSerialization.jsonObject(with: data) {
-                preferences[key] = object
-            } else {
-                preferences[key] = value
-            }
-        }
-        return try JSONSerialization.data(
-            withJSONObject: [
-                "format": "pitex-settings",
-                "version": 1,
-                "preferences": preferences,
-            ],
-            options: [.prettyPrinted, .sortedKeys])
+        return try SettingsBackupCodec.export(domain: domain)
     }
 
     /// Merge a backup file (the envelope above, or a bare key→value map
-    /// like Linux's `preferences.json`) into UserDefaults. Returns the
-    /// number of applied keys; unknown/non-backup keys are ignored.
+    /// like Linux's `preferences.json`) into UserDefaults. Validates every
+    /// key before writing any key so invalid nested nulls or corrupt data
+    /// never partially mutate UserDefaults or raise an ObjC exception.
     @discardableResult
-    static func importData(_ data: Data) throws -> Int {
-        let object = try JSONSerialization.jsonObject(with: data)
-        guard let root = object as? [String: Any] else {
-            throw NSError(domain: "SettingsBackup", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Not a settings file"])
-        }
-        let preferences = (root["preferences"] as? [String: Any]) ?? root
-        // Check the settings blob before any key is written, so a bad backup
-        // neither replaces the stored settings nor reports success.
-        if let blob = preferences["dev.pitex.settings"], !(blob is NSNull) {
-            guard JSONSerialization.isValidJSONObject(blob),
-                  let data = try? JSONSerialization.data(withJSONObject: blob),
-                  (try? JSONDecoder().decode(PersistedSettings.self, from: data)) != nil else {
-                throw NSError(domain: "SettingsBackup", code: 2,
-                              userInfo: [NSLocalizedDescriptionKey: "Invalid settings in backup"])
+    static func importData(_ data: Data) throws -> ImportResult {
+        let plan = try SettingsBackupCodec.prepareImport(data) { key, encoded in
+            if key == SettingsBackupCodec.sshConnectionsKey {
+                return (try? JSONDecoder().decode([SSHConnection].self, from: encoded)) != nil
             }
+            return true
         }
-        var applied = 0
         let defaults = UserDefaults.standard
-        for (key, value) in preferences where includes(key) {
-            // JSON null is NSNull — not plist-valid, would raise in set().
-            if value is NSNull { continue }
-            if key == "dev.pitex.settings", value is [String: Any] {
-                // The blob is stored as Data — re-encode the JSON object.
-                guard let encoded = try? JSONSerialization.data(withJSONObject: value) else { continue }
-                defaults.set(encoded, forKey: key)
-            } else {
-                defaults.set(value, forKey: key)
-            }
-            applied += 1
+        for (key, value) in plan.values {
+            defaults.set(value, forKey: key)
         }
-        return applied
+        return ImportResult(applied: plan.values.count, skippedKeys: plan.skippedKeys)
     }
 }
 

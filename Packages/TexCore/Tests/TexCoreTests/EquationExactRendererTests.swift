@@ -137,4 +137,31 @@ final class EquationExactRendererTests: XCTestCase {
         }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: ExactEquationRenderer.workspaceRoot(token: token).path), [])
     }
+
+    func testRendersWithDotSlashAndParentRelativePreambleInputs() async throws {
+        try requireEngine("pdflatex")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-exact-rel-\(UUID().uuidString)")
+        let project = root.appendingPathComponent("paper")
+        let shared = root.appendingPathComponent("shared")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "\\newcommand{\\A}{\\mathbb{A}}\n".write(to: project.appendingPathComponent("macros.tex"), atomically: true, encoding: .utf8)
+        try "\\newcommand{\\B}{\\mathbb{B}}\n".write(to: shared.appendingPathComponent("common.tex"), atomically: true, encoding: .utf8)
+        let main = "\\documentclass{article}\n\\usepackage{amssymb}\n\\input{./macros}\n\\input{../shared/common}\n\\begin{document}\n$\\A + \\B$\n\\end{document}\n"
+        let scan = MathSourceScanner.scan(main)
+        let document = ExactEquationDocument.make(
+            preamble: scan.preamble, preambleDefinitions: [], bodyDefinitions: [],
+            region: scan.regions[0].sourceText(in: main)
+        )
+        let token = "test-rel-\(UUID().uuidString)"
+        defer { ExactEquationRenderer.removeWorkspaceArtifacts(token: token) }
+        let renderer = ExactEquationRenderer(
+            profile: ExactEquationProfile(engine: .pdfLaTeX, shellEscape: .disabled),
+            mainDirectory: project, workspaceToken: token
+        )
+        let pdf = try await renderer.render(document: document)
+        XCTAssertEqual(Array(pdf.prefix(5)), Array("%PDF-".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: project.path), ["macros.tex"])
+    }
 }

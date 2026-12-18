@@ -149,6 +149,19 @@ public enum AppleFMTools {
             return .refuse
         }
     }
+
+    /// Returns the longest prefix of `text` whose UTF-8 encoding is at most `maxBytes`
+    /// without splitting a multi-byte Unicode scalar.
+    public static func utf8Prefix(_ text: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        guard text.utf8.count > maxBytes else { return text }
+        let utf8 = text.utf8
+        var index = utf8.index(utf8.startIndex, offsetBy: maxBytes)
+        while index > utf8.startIndex, index.samePosition(in: text.unicodeScalars) == nil {
+            index = utf8.index(before: index)
+        }
+        return String(text[..<index])
+    }
 }
 
 public enum AppleFMApprovalDecision: Equatable, Sendable {
@@ -351,8 +364,10 @@ public struct AppleFMStreamCursor: Equatable, Sendable {
     public mutating func consume(snapshot: String) -> [AppleFMJSON] {
         var events = openIfNeeded()
         let delta: String
-        if snapshot.hasPrefix(text) {
-            delta = String(snapshot.dropFirst(text.count))
+        let oldScalars = text.unicodeScalars
+        let newScalars = snapshot.unicodeScalars
+        if newScalars.starts(with: oldScalars) {
+            delta = String(newScalars.dropFirst(oldScalars.count))
             text = snapshot
         } else {
             delta = ""

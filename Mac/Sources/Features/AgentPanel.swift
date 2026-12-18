@@ -762,7 +762,10 @@ struct AgentPanel: View {
     /// `5h 12% · 7d 34%` for OAuth subscription providers (Claude, Codex). The context
     /// meter in the composer row shows the window, the tokens and the cost.
     private var usageText: String? {
-        guard let windows = subscriptionUsage.windows, !windows.isEmpty else { return nil }
+        guard let provider = coordinator.currentModel?.provider,
+              let windows = subscriptionUsage.windows(for: provider),
+              !windows.isEmpty
+        else { return nil }
         return windows.map { "\($0.label) \(Int($0.percent.rounded()))%" }.joined(separator: " · ")
     }
 
@@ -2298,7 +2301,8 @@ final class AgentMathRenderer: ObservableObject {
     // shortcut: one cached picture per distinct formula for the session; add
     // an LRU cap if math-heavy chats show memory growth.
     @Published private var images: [Key: Rendered] = [:]
-    private var started: Set<Key> = []
+    private var inFlight: Set<Key> = []
+    private var retryAfter: [Key: (attempts: Int, date: Date)] = [:]
     /// Two pdflatex jobs at once; the rest wait here, so a formula-heavy
     /// reply does not start one job per formula at the same moment.
     private var queue: [Key] = []
@@ -2307,7 +2311,8 @@ final class AgentMathRenderer: ObservableObject {
     func image(_ tex: String, display: Bool, fontSize: Double) -> Rendered? {
         let key = Key(tex: tex, display: display, points: fontSize)
         if let rendered = images[key] { return rendered }
-        if started.insert(key).inserted {
+        if let backoff = retryAfter[key], Date() < backoff.date { return nil }
+        if inFlight.insert(key).inserted {
             queue.append(key)
             startQueued()
         }
@@ -2320,10 +2325,17 @@ final class AgentMathRenderer: ObservableObject {
             running += 1
             Task {
                 await render(key)
+                inFlight.remove(key)
                 running -= 1
                 startQueued()
             }
         }
+    }
+
+    private func recordFailure(for key: Key) {
+        let attempts = (retryAfter[key]?.attempts ?? 0) + 1
+        let delay = min(60.0, 5.0 * pow(3.0, Double(min(attempts - 1, 3))))
+        retryAfter[key] = (attempts: attempts, date: Date().addingTimeInterval(delay))
     }
 
     private func render(_ key: Key) async {
@@ -2341,7 +2353,10 @@ final class AgentMathRenderer: ObservableObject {
         )
         let region = key.display ? "\\[\(key.tex)\\]" : "$\(key.tex)$"
         let document = ExactEquationDocument.make(preamble: nil, preambleDefinitions: [], bodyDefinitions: [], region: region)
-        guard let pdf = try? await renderer.render(document: document) else { return }
+        guard let pdf = try? await renderer.render(document: document) else {
+            recordFailure(for: key)
+            return
+        }
         let backing = NSScreen.main?.backingScaleFactor ?? 2
         // TeX sets 10pt text: magnify to the transcript's point size.
         let scale = backing * key.points / 10
@@ -2349,7 +2364,12 @@ final class AgentMathRenderer: ObservableObject {
         let cropped = await Task.detached(priority: .userInitiated) {
             ExactEquationImage.cropped(pdf: pdf, scale: scale, padding: padding).flatMap(inkMask).map(CroppedImage.init)
         }.value
-        if let cropped { images[key] = Rendered(cgImage: cropped.image, scale: backing) }
+        if let cropped {
+            retryAfter.removeValue(forKey: key)
+            images[key] = Rendered(cgImage: cropped.image, scale: backing)
+        } else {
+            recordFailure(for: key)
+        }
     }
 }
 

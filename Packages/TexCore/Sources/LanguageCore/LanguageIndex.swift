@@ -513,10 +513,7 @@ private enum LanguageParser {
         let bytes = Array(source.utf8)
         var result = Parsed()
         var index = 0
-        let verbatimNames: Set<String> = [
-            "verbatim", "verbatim*", "Verbatim", "Verbatim*", "BVerbatim", "LVerbatim",
-            "lstlisting", "lstlisting*", "minted", "comment",
-        ]
+        let verbatimNames = TeXSourceScan.verbatimEnvironments
         // Macro definitions: their bodies are not document content.
         let definitionCommands: Set<String> = [
             "newcommand", "renewcommand", "providecommand", "DeclareRobustCommand",
@@ -568,7 +565,7 @@ private enum LanguageParser {
                 index = end
                 continue
             }
-            let rangeCommand = command == "crefrange" || command == "Crefrange"
+            let rangeCommand = CompletionContextDetector.referenceRangeCommands.contains(command)
             let referenceCommand = rangeCommand || CompletionContextDetector.referenceCommands.contains(command)
             let citationCommand = CompletionContextDetector.citationCommands.contains(command)
             guard sectioning[command] != nil || referenceCommand || citationCommand
@@ -577,6 +574,25 @@ private enum LanguageParser {
             if index < bytes.count, bytes[index] == 42 { index += 1 }
             index = skipOptionalArguments(after: index, bytes: bytes)
             guard let group = group(after: index, bytes: bytes) else {
+                // Plain TeX brace-less `\input chapters/intro` (terminated by whitespace, `%`, `\`, `{`, `}`).
+                if command == "input" {
+                    var argStart = index
+                    while argStart < bytes.count, bytes[argStart] == 32 || bytes[argStart] == 9 { argStart += 1 }
+                    var argEnd = argStart
+                    while argEnd < bytes.count,
+                          !isWhitespace(bytes[argEnd]),
+                          bytes[argEnd] != 37, bytes[argEnd] != 92, bytes[argEnd] != 123, bytes[argEnd] != 125 {
+                        argEnd += 1
+                    }
+                    if argEnd > argStart {
+                        let target = text(bytes, argStart, argEnd)
+                        let commandRange = try SourceRange(utf8Offset: commandStart, utf8Length: argEnd - commandStart)
+                        result.includes.append(try IncludeRecord(target: target, range: commandRange))
+                        result.minimap.append(MinimapRange(kind: .include, range: commandRange))
+                        index = argEnd
+                        continue
+                    }
+                }
                 let range = try SourceRange(utf8Offset: commandStart, utf8Length: index - commandStart)
                 result.diagnostics.append(.malformedGroup(sourceID: sourceID, command: command, range: range))
                 continue
@@ -855,20 +871,36 @@ private enum LanguageParser {
     }
 
     private static func balancedEnd(_ bytes: [UInt8], from start: Int, opening: UInt8, closing: UInt8) -> Int? {
-        var depth = 1
+        let braceDelimited = opening == 123
+        let baseBraceDepth = braceDelimited ? 1 : 0
+        var braceDepth = baseBraceDepth
+        var parenDepth = braceDelimited ? 0 : 1
         var quoted = false
         var index = start
         while index < bytes.count {
-            if bytes[index] == 92 { index += min(2, bytes.count - index); continue }
-            if bytes[index] == 34 { quoted.toggle(); index += 1; continue }
-            if !quoted, bytes[index] == 37 {
+            let byte = bytes[index]
+            if byte == 92 { index += min(2, bytes.count - index); continue }
+            if byte == 34, braceDepth == baseBraceDepth {
+                quoted.toggle()
+                index += 1
+                continue
+            }
+            if !quoted, braceDepth == baseBraceDepth, byte == 37 {
                 while index < bytes.count, bytes[index] != 10, bytes[index] != 13 { index += 1 }
                 continue
             }
-            if !quoted, bytes[index] == opening { depth += 1 }
-            if !quoted, bytes[index] == closing {
-                depth -= 1
-                if depth == 0 { return index + 1 }
+            if byte == 123 {
+                braceDepth += 1
+            } else if byte == 125 {
+                if braceDepth > 0 { braceDepth -= 1 }
+                if braceDelimited, braceDepth == 0, !quoted { return index + 1 }
+            } else if !braceDelimited, !quoted, braceDepth == 0 {
+                if byte == opening {
+                    parenDepth += 1
+                } else if byte == closing {
+                    parenDepth -= 1
+                    if parenDepth == 0 { return index + 1 }
+                }
             }
             index += 1
         }

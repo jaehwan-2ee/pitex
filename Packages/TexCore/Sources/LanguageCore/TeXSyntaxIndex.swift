@@ -445,9 +445,7 @@ struct ProseState: Equatable, Sendable {
 
 /// `ProseText.ranges` over lexemes as the lexer emits them, in UTF-16.
 fileprivate struct ProseScanner {
-    private static let verbatimEnvironments: Set<String> = [
-        "verbatim", "verbatim*", "Verbatim", "Verbatim*", "lstlisting", "minted", "comment",
-    ]
+    private static var verbatimEnvironments: Set<String> { TeXSourceScan.verbatimEnvironments }
 
     private static func skipsArgument(_ name: String) -> Bool {
         ["label", "ref", "eqref", "autoref", "cref", "Cref", "pageref", "input", "include",
@@ -517,7 +515,7 @@ fileprivate struct ProseScanner {
             return
         }
         switch lexeme {
-        case .controlSequence where name == "verb" || name == "lstinline":
+        case .controlSequence where TeXSourceScan.literalCommands.contains(name):
             state.pending = .none
             if base + units.count < total, TeXSourceScan.contentEnd(units, from: end) == units.count {
                 // The units held end before the literal's line does: the window was short.

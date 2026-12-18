@@ -63,10 +63,15 @@ public struct RecoveredBuffer: Codable, Equatable, Sendable {
 /// This process's recovery folder. An actor so the copies are encoded and
 /// written off the main actor, one record at a time.
 public actor RecoveryStore {
+    private struct WrittenCopy: Equatable {
+        let contentHash: DiskContentHash
+        let diskBaselineHash: DiskContentHash
+    }
+
     public nonisolated let directory: URL
     private var lock: Int32
-    /// File name → hash of the text last written there.
-    private var written: [String: DiskContentHash] = [:]
+    /// File name → content and baseline hashes last written there.
+    private var written: [String: WrittenCopy] = [:]
 
     /// Creates and locks a new folder under `base`.
     public init(base: URL) throws {
@@ -92,11 +97,14 @@ public actor RecoveryStore {
     /// and deletes the ones no longer unsaved (saved, discarded or closed).
     public func record(_ buffers: [RecoveredBuffer]) throws {
         var failure: Error?
-        var keep: [String: DiskContentHash] = [:]
+        var keep: [String: WrittenCopy] = [:]
         for buffer in buffers {
             let name = buffer.fileName
-            let hash = buffer.contentHash
-            if written[name] != hash {
+            let stamp = WrittenCopy(
+                contentHash: buffer.contentHash,
+                diskBaselineHash: buffer.diskBaselineHash
+            )
+            if written[name] != stamp {
                 do {
                     try JSONEncoder().encode(buffer).write(to: directory.appendingPathComponent(name), options: .atomic)
                 } catch {
@@ -106,7 +114,7 @@ public actor RecoveryStore {
                     continue
                 }
             }
-            keep[name] = hash
+            keep[name] = stamp
         }
         for name in written.keys where keep[name] == nil {
             do {
@@ -114,7 +122,10 @@ public actor RecoveryStore {
             } catch CocoaError.fileNoSuchFile {
             } catch {
                 failure = error
-                keep[name] = DiskContentHash(rawValue: 0) // retried next time
+                keep[name] = WrittenCopy(
+                    contentHash: DiskContentHash(rawValue: 0),
+                    diskBaselineHash: DiskContentHash(rawValue: 0)
+                ) // retried next time
             }
         }
         written = keep
@@ -174,6 +185,20 @@ public final class RecoveryOrphans {
                 ? ($0.root, $0.path) < ($1.root, $1.path)
                 : ($0.modified ?? .distantPast) > ($1.modified ?? .distantPast)
         }
+    }
+
+    /// The orphaned buffers grouped by project root, preserving each root's
+    /// sorted buffer order so callers can offer every project instead of only the first.
+    public var buffersByRoot: [(root: String, buffers: [RecoveredBuffer])] {
+        var grouped: [(root: String, buffers: [RecoveredBuffer])] = []
+        for buffer in buffers {
+            if let lastIndex = grouped.indices.last, grouped[lastIndex].root == buffer.root {
+                grouped[lastIndex].buffers.append(buffer)
+            } else {
+                grouped.append((root: buffer.root, buffers: [buffer]))
+            }
+        }
+        return grouped
     }
 
     deinit {

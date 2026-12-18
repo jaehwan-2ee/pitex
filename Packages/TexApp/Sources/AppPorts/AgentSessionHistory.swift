@@ -60,4 +60,154 @@ public enum AgentSessionHistory {
             title.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil
         }
     }
+
+    /// Bounded, collision-free folder name for a project's saved sessions.
+    /// Uses an ASCII prefix from the project folder name plus a 96-bit SHA-256
+    /// digest of the standardized path so distinct projects never collide and
+    /// long paths never exceed `NAME_MAX` (255 bytes).
+    public static func sessionDirectoryName(for standardizedPath: String) -> String {
+        let lastComponent = URL(fileURLWithPath: standardizedPath).lastPathComponent
+        let sanitized = String(lastComponent.unicodeScalars.compactMap { scalar -> Character? in
+            let v = scalar.value
+            if (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) {
+                return Character(scalar)
+            }
+            return "-"
+        })
+        let trimmed = sanitized.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let prefix = String((trimmed.isEmpty ? "project" : trimmed).prefix(48))
+        let digest = sha256Hex(Data(standardizedPath.utf8)).prefix(24)
+        return "\(prefix)-\(digest)"
+    }
+
+    /// Extracts a session's display title from the head of a `.jsonl` transcript.
+    /// - Rejects sessions whose header `cwd` belongs to another project when `expectedProjectPath` is provided.
+    /// - Continues scanning past image-only / empty user prompts for the first non-empty text,
+    ///   and falls back to `"Image message"` if all user turns were image-only.
+    public static func sessionTitle(
+        fromJSONLHead head: String,
+        expectedProjectPath: String? = nil
+    ) -> String? {
+        let expectedCanonical = expectedProjectPath.map(canonicalPath)
+        var sawUserMessage = false
+        for line in head.split(separator: "\n") {
+            guard let entry = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let type = entry["type"] as? String else { continue }
+            if type == "session",
+               let expectedCanonical,
+               let cwd = entry["cwd"] as? String, !cwd.isEmpty {
+                if canonicalPath(cwd) != expectedCanonical {
+                    return nil
+                }
+                continue
+            }
+            guard type == "message",
+                  let message = entry["message"] as? [String: Any],
+                  message["role"] as? String == "user" else { continue }
+            sawUserMessage = true
+            let title = userPromptText(message)
+            if !title.isEmpty {
+                return String(title.prefix(120))
+            }
+        }
+        return sawUserMessage ? "Image message" : nil
+    }
+
+    /// A user message as typed: prose prompts carry the `<editor-context>` envelope in front.
+    public static func userPromptText(_ message: [String: Any]) -> String {
+        let raw = message["content"] as? String
+            ?? (message["content"] as? [[String: Any]] ?? [])
+                .compactMap { $0["text"] as? String }
+                .joined(separator: "\n")
+        guard raw.hasPrefix("<editor-context>"),
+              let end = raw.range(of: "\n</editor-context>\n") else {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return raw[end.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Structural fingerprint of `auth.json` for config-change watching:
+    /// captures logged-in provider keys and non-OAuth credentials while ignoring
+    /// OAuth access/refresh/expires token rotation so background token refreshes
+    /// do not restart running agent turns. Returns nil if unparseable.
+    public static func authConfigFingerprint(_ data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        var parts: [String] = []
+        for provider in object.keys.sorted() {
+            if let cred = object[provider] as? [String: Any],
+               (cred["type"] as? String) == "oauth" {
+                parts.append("\(provider)=oauth")
+            } else if let encoded = try? JSONSerialization.data(
+                withJSONObject: [provider: object[provider] ?? NSNull()],
+                options: [.sortedKeys]
+            ) {
+                parts.append(sha256Hex(encoded))
+            } else {
+                parts.append("\(provider)=other")
+            }
+        }
+        return parts.joined(separator: "|")
+    }
+
+    private static func canonicalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// Pure-Swift SHA-256 (FIPS 180-4) so `AppPorts` stays Foundation-only across macOS and Linux.
+    private static func sha256Hex(_ input: Data) -> String {
+        let k: [UInt32] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ]
+        var h: [UInt32] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ]
+        var bytes = [UInt8](input)
+        let bitLen = UInt64(bytes.count) &* 8
+        bytes.append(0x80)
+        while bytes.count % 64 != 56 { bytes.append(0) }
+        for shift in stride(from: 56, through: 0, by: -8) {
+            bytes.append(UInt8((bitLen >> shift) & 0xff))
+        }
+        var w = [UInt32](repeating: 0, count: 64)
+        for chunkStart in stride(from: 0, to: bytes.count, by: 64) {
+            for i in 0..<16 {
+                let b = chunkStart + i * 4
+                w[i] = (UInt32(bytes[b]) << 24) | (UInt32(bytes[b + 1]) << 16)
+                    | (UInt32(bytes[b + 2]) << 8) | UInt32(bytes[b + 3])
+            }
+            for i in 16..<64 {
+                let s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3)
+                let s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >> 10)
+                w[i] = w[i - 16] &+ s0 &+ w[i - 7] &+ s1
+            }
+            var a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7]
+            for i in 0..<64 {
+                let s1 = ror(e, 6) ^ ror(e, 11) ^ ror(e, 25)
+                let ch = (e & f) ^ ((~e) & g)
+                let t1 = hh &+ s1 &+ ch &+ k[i] &+ w[i]
+                let s0 = ror(a, 2) ^ ror(a, 13) ^ ror(a, 22)
+                let maj = (a & b) ^ (a & c) ^ (b & c)
+                let t2 = s0 &+ maj
+                hh = g; g = f; f = e; e = d &+ t1
+                d = c; c = b; b = a; a = t1 &+ t2
+            }
+            h[0] &+= a; h[1] &+= b; h[2] &+= c; h[3] &+= d
+            h[4] &+= e; h[5] &+= f; h[6] &+= g; h[7] &+= hh
+        }
+        return h.map { String(format: "%08x", $0) }.joined()
+    }
+
+    private static func ror(_ value: UInt32, _ bits: UInt32) -> UInt32 {
+        (value >> bits) | (value << (32 - bits))
+    }
 }

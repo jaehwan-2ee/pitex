@@ -137,13 +137,17 @@ public struct LiveCompileScheduler: Equatable, Sendable {
     }
 
     /// Workspace switch/close or target/command change: retire all live
-    /// work. Pending edits and a queued manual are dropped (they belonged
-    /// to the old context); an active manual run keeps ownership.
+    /// work. Pending edits are dropped; an active manual run keeps ownership.
+    /// Pass `clearQueuedManual: false` for in-project tab/target switches so
+    /// an explicit manual request (which already captured its target) is not
+    /// silently dropped.
     @discardableResult
-    public mutating func invalidate() -> [LiveRequest] {
+    public mutating func invalidate(clearQueuedManual: Bool = true) -> [LiveRequest] {
         let requests = retireLiveWork()
-        queuedManual = false
-        queuedManualTarget = nil
+        if clearQueuedManual {
+            queuedManual = false
+            queuedManualTarget = nil
+        }
         return requests
     }
 
