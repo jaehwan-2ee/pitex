@@ -30,7 +30,28 @@ pub enum ExportError {
 /// the line still joins the next. Magic `% !TeX` lines at the top stay.
 /// Printed text (`language_core::TexCommentScan`) is never cut.
 pub fn strip_comments(source: &str) -> String {
+    strip_comments_with_declarations(source, &[])
+}
+
+/// Whether `source` redefines `%`'s catcode or activates short-verb delimiters
+/// outside inert spans so `%` cannot be safely classified as a comment.
+fn has_unclassifiable_comment_syntax(source: &str) -> bool {
+    let active = language_core::blank_inert(source);
+    if active.contains("\\MakeShortVerb") {
+        return true;
+    }
+    let re_catcode = regex::Regex::new(r"\\catcode\s*(?:`\\?%|37\b)").unwrap();
+    re_catcode.is_match(&active)
+}
+
+fn strip_comments_with_declarations(source: &str, decl_lines: &[String]) -> String {
+    if has_unclassifiable_comment_syntax(source) {
+        return source.to_string();
+    }
     let mut scan = language_core::TexCommentScan::default();
+    for decl in decl_lines {
+        let _ = scan.comment_start(decl);
+    }
     let mut out = String::with_capacity(source.len());
     let mut at_top = true;
     for (start, content_end, end) in tex_domain::line_end::lines_with_breaks(source) {
@@ -56,6 +77,81 @@ pub fn strip_comments(source: &str) -> String {
         }
     }
     out
+}
+
+/// Collects lines declaring custom verbatim environments across `.tex`, `.sty`,
+/// and `.cls` members of `layout` so comment stripping and inert-span checks in
+/// included files recognize environments declared in the preamble or local styles.
+fn collect_verbatim_declarations(layout: &Layout) -> Vec<String> {
+    const DECL_CMDS: &[&str] = &[
+        "\\lstnewenvironment",
+        "\\DefineVerbatimEnvironment",
+        "\\RecustomVerbatimEnvironment",
+        "\\newtcblisting",
+        "\\DeclareTCBListing",
+        "\\newminted",
+    ];
+    let mut decls = Vec::new();
+    for (name, target) in &layout.members {
+        if !has_extension(Path::new(name), &["tex", "sty", "cls"]) {
+            continue;
+        }
+        let Ok(bytes) = read_file(target) else { continue };
+        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+        for line in text.lines() {
+            if DECL_CMDS.iter().any(|cmd| line.contains(cmd)) {
+                decls.push(line.to_string());
+            }
+        }
+    }
+    decls
+}
+
+/// Whether `text` contains a TeX inclusion directive inside a printed (verbatim
+/// or inline-literal) span, where `latexpand` would wrongly expand it.
+fn has_inclusion_in_printed_span(text: &str, decl_lines: &[String]) -> bool {
+    let directive = regex::Regex::new(
+        r"\\(?:input|include|subfile|InputIfFileExists|IfFileExists|(?:sub)?(?:import|includefrom|inputfrom))\b",
+    )
+    .unwrap();
+    let (combined, offset) = if decl_lines.is_empty() {
+        (std::borrow::Cow::Borrowed(text), 0usize)
+    } else {
+        let mut prefix = decl_lines.join("\n");
+        prefix.push('\n');
+        let len = prefix.len();
+        prefix.push_str(text);
+        (std::borrow::Cow::Owned(prefix), len)
+    };
+    language_core::inert_ranges(&combined).into_iter().any(|range| {
+        if range.end <= offset {
+            return false;
+        }
+        let start = range.start.max(offset);
+        let span = &combined[start..range.end];
+        !span.starts_with('%') && directive.is_match(span)
+    })
+}
+
+/// Whether `bytes` is a traditional BibTeX `.bbl` (`\begin{thebibliography}`)
+/// safe for `latexpand --expand-bbl`, as opposed to a Biber/biblatex `.bbl`.
+fn is_bibtex_bbl(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    !text.contains("ver@biblatex.sty")
+        && !text.contains("\\refsection")
+        && text.contains("\\begin{thebibliography}")
+}
+
+/// Whether `text` loads the `biblatex` package (outside comments/verbatim).
+fn loads_biblatex(text: &str) -> bool {
+    let active = language_core::blank_inert(text);
+    let re = regex::Regex::new(
+        r"\\(?:usepackage|RequirePackage)(?:\s*\[[^\]]*\])?\s*\{[^}]*\bbiblatex\b[^}]*\}",
+    )
+    .unwrap();
+    re.is_match(&active)
 }
 
 /// `% !TeX …`, spaces allowed around the `%`.
@@ -503,7 +599,9 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
 pub fn flatten(layout: &Layout, bbl: Option<&Path>, path_env: &str) -> Option<String> {
     let main_rel = Path::new(&layout.main_name);
     let main_rel_dir = main_rel.parent().unwrap_or(Path::new(""));
+    let decl_lines = collect_verbatim_declarations(layout);
     let mut staged_tex: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut uses_biblatex = false;
     for (name, target) in &layout.members {
         let rel = Path::new(name);
         if !has_extension(rel, &["tex"]) {
@@ -518,6 +616,13 @@ pub fn flatten(layout: &Layout, bbl: Option<&Path>, path_env: &str) -> Option<St
         // longer choose which ones run.
         if language_core::blank_inert(text).contains("\\includeonly") {
             return None;
+        }
+        // latexpand expands `\input`/`\include` even inside verbatim blocks.
+        if has_inclusion_in_printed_span(text, &decl_lines) {
+            return None;
+        }
+        if loads_biblatex(text) {
+            uses_biblatex = true;
         }
         staged_tex.push((name, bytes));
     }
@@ -538,9 +643,13 @@ pub fn flatten(layout: &Layout, bbl: Option<&Path>, path_env: &str) -> Option<St
                 return None;
             }
             let bytes = read_file(&bbl_canon).ok()?;
-            let bbl_path = stage.join("__pitex_staged.bbl");
-            std::fs::write(&bbl_path, bytes).ok()?;
-            Some(bbl_path)
+            if !uses_biblatex && is_bibtex_bbl(&bytes) {
+                let bbl_path = stage.join("__pitex_staged.bbl");
+                std::fs::write(&bbl_path, bytes).ok()?;
+                Some(bbl_path)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -630,11 +739,12 @@ pub fn bundle_entries(
     flattened: Option<&str>,
     bbl: Option<&Path>,
 ) -> Result<Vec<(String, Member)>, ExportError> {
+    let decl_lines = collect_verbatim_declarations(layout);
     let mut map: BTreeMap<String, Member> = BTreeMap::new();
     if let Some(flat) = flattened {
         map.insert(
             layout.main_name.clone(),
-            Member::Bytes(strip_comments(flat).into_bytes()),
+            Member::Bytes(strip_comments_with_declarations(flat, &decl_lines).into_bytes()),
         );
     }
     for (name, target) in &layout.members {
@@ -642,14 +752,18 @@ pub fn bundle_entries(
         if flattened.is_some() && is_tex {
             continue;
         }
-        map.insert(
-            name.clone(),
-            if is_tex {
-                Member::Tex(target.clone())
-            } else {
-                Member::File(target.clone())
-            },
-        );
+        let member = if is_tex && !decl_lines.is_empty() {
+            let bytes = read_file(target)
+                .map_err(|e| ExportError::Failed(format!("{name}: {e}")))?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| ExportError::Failed(format!("{name}: not UTF-8 text")))?;
+            Member::Bytes(strip_comments_with_declarations(&text, &decl_lines).into_bytes())
+        } else if is_tex {
+            Member::Tex(target.clone())
+        } else {
+            Member::File(target.clone())
+        };
+        map.insert(name.clone(), member);
     }
     if let Some(bbl) = bbl {
         let bbl_canon = standardize(bbl.to_path_buf());
@@ -839,11 +953,126 @@ fn supplied_by_tex(directory: &Path, name: &str, path_env: &str) -> bool {
     }
 }
 
+/// Reads the newest fresh `<stem>.fls` recorder file from the last build
+/// (next to `main` or under `.pitex-live/`) and returns project input files it
+/// read that `existing_files` does not yet include, excluding build outputs and
+/// auxiliary artifacts.
+fn fls_extra_inputs(
+    main: &Path,
+    root: &Path,
+    sources: &[PathBuf],
+    existing_files: &[PathBuf],
+) -> Vec<PathBuf> {
+    const BUILD_ARTIFACT_EXTS: &[&str] = &[
+        "aux", "log", "out", "toc", "lof", "lot", "fls", "fdb_latexmk", "bbl", "bcf", "blg",
+        "synctex", "gz", "nav", "snm", "vrb", "idx", "ilg", "ind", "glo", "gls", "glg", "acn",
+        "acr", "alg", "ist", "xdv", "dvi", "xml",
+    ];
+    let root_canon = std::fs::canonicalize(root)
+        .map(standardize)
+        .unwrap_or_else(|_| standardize(root.to_path_buf()));
+    let main_canon = std::fs::canonicalize(main)
+        .map(standardize)
+        .unwrap_or_else(|_| standardize(main.to_path_buf()));
+    let (Some(stem), Some(main_dir)) = (main_canon.file_stem(), main_canon.parent()) else {
+        return Vec::new();
+    };
+    let name = format!("{}.fls", stem.to_string_lossy());
+    let mut live = root_canon.join(".pitex-live");
+    if let Ok(rel_dir) = main_dir.strip_prefix(&root_canon) {
+        if !rel_dir.as_os_str().is_empty() {
+            live = live.join(rel_dir);
+        }
+    }
+    let mut candidates = vec![main_dir.join(&name), live.join(stem).join(&name)];
+    candidates.retain(|p| {
+        p.is_file()
+            && std::fs::canonicalize(p)
+                .map(standardize)
+                .is_ok_and(|c| c.starts_with(&root_canon))
+    });
+    let modified = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    candidates.sort_by_key(|p| std::cmp::Reverse(modified(p)));
+    let newest_tex = sources.iter().filter_map(modified).max();
+    let Some(fls_path) = candidates
+        .into_iter()
+        .find(|p| newest_tex.is_none_or(|t| modified(p).is_some_and(|m| m >= t)))
+    else {
+        return Vec::new();
+    };
+    let Ok(bytes) = read_file(&fls_path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut pwd = main_dir.to_path_buf();
+    let mut raw_inputs = Vec::new();
+    let mut outputs = HashSet::new();
+    for line in text.lines() {
+        if let Some(dir) = line.strip_prefix("PWD ") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                pwd = PathBuf::from(trimmed);
+            }
+        } else if let Some(path) = line.strip_prefix("OUTPUT ") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                let p = Path::new(trimmed);
+                let joined = if p.is_absolute() { p.to_path_buf() } else { pwd.join(p) };
+                if let Ok(canon) = std::fs::canonicalize(&joined).map(standardize) {
+                    outputs.insert(canon);
+                }
+            }
+        } else if let Some(path) = line.strip_prefix("INPUT ") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                raw_inputs.push(trimmed.to_string());
+            }
+        }
+    }
+    let existing: HashSet<PathBuf> = existing_files
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).map(standardize).ok())
+        .collect();
+    let live_root = root_canon.join(".pitex-live");
+    let git_root = root_canon.join(".git");
+    let mut seen = HashSet::new();
+    let mut extras = Vec::new();
+    for raw in raw_inputs {
+        let p = Path::new(&raw);
+        let joined = if p.is_absolute() { p.to_path_buf() } else { pwd.join(p) };
+        let Ok(canon) = std::fs::canonicalize(&joined).map(standardize) else {
+            continue;
+        };
+        if !canon.is_file()
+            || !canon.starts_with(&root_canon)
+            || canon.starts_with(&live_root)
+            || canon.starts_with(&git_root)
+            || outputs.contains(&canon)
+            || existing.contains(&canon)
+            || has_extension(&canon, BUILD_ARTIFACT_EXTS)
+            || !seen.insert(canon.clone())
+        {
+            continue;
+        }
+        extras.push(canon);
+    }
+    extras
+}
+
 /// Full submission bundle export for `main` in `root` to `destination`.
 /// Fails before writing when an input the sources read cannot ship.
 pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportReport, ExportError> {
     let mut resolver = TeXProjectResolver::new();
-    let inputs = resolver.submission_inputs(main);
+    let mut inputs = resolver.submission_inputs(main);
+    let extra = fls_extra_inputs(main, root, &inputs.sources, &inputs.files);
+    for path in extra {
+        if has_extension(&path, &["tex"]) {
+            // Discovered via `.fls` from a reader `latexpand` does not expand:
+            // keep it as a shipped member even when `main.tex` is flattened.
+            inputs.listings.push(path.clone());
+        }
+        inputs.files.push(path);
+    }
     let env = build_core::augmented_environment(&std::collections::HashMap::new());
     let path_env = env
         .get("PATH")
@@ -883,4 +1112,227 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         latexpand: flattened.is_some(),
         missing_figures,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "pitex-sub-unit-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// R6-25: custom and built-in verbatim environments, inline literals
+    /// (`\doi`, `\mint`), cross-file custom verbatim declarations, and
+    /// unclassifiable catcode changes never lose printed `%` text.
+    #[test]
+    fn r6_25_strip_comments_preserves_custom_and_builtin_verbatim_and_inline_literals() {
+        let src = concat!(
+            "\\lstnewenvironment{matlab}{}{}\n",
+            "\\begin{matlab}\n",
+            "% normalise the rows\n",
+            "r = mod(k, 3); % remainder\n",
+            "\\end{matlab}\n",
+            "\\begin{alltt}\n",
+            "rate = 50% of total\n",
+            "\\end{alltt}\n",
+            "\\begin{filecontents*}{gen.txt}\n",
+            "url = {http://x.org/a%20b}\n",
+            "\\end{filecontents*}\n",
+            "\\newminted{python}{}\n",
+            "\\begin{pythoncode}\n",
+            "x = 10 % 3\n",
+            "\\end{pythoncode}\n",
+            "\\begin{tcblisting}{}\n",
+            "y = 100% done\n",
+            "\\end{tcblisting}\n",
+            "\\doi{10.1002/x%3Cy} tail % note\n",
+            "\\mint{py}|a % b| tail % note\n",
+        );
+        let stripped = strip_comments(src);
+        assert!(stripped.contains("% normalise the rows\n"), "{stripped}");
+        assert!(stripped.contains("r = mod(k, 3); % remainder\n"), "{stripped}");
+        assert!(stripped.contains("rate = 50% of total\n"), "{stripped}");
+        assert!(stripped.contains("url = {http://x.org/a%20b}\n"), "{stripped}");
+        assert!(stripped.contains("x = 10 % 3\n"), "{stripped}");
+        assert!(stripped.contains("y = 100% done\n"), "{stripped}");
+        assert!(stripped.contains("\\doi{10.1002/x%3Cy} tail %\n"), "{stripped}");
+        assert!(stripped.contains("\\mint{py}|a % b| tail %\n"), "{stripped}");
+
+        // Cross-file declaration in a local `.sty` protects an included `.tex`.
+        let dir = TempDir::new("r6-25-crossfile");
+        let main = dir.0.join("main.tex");
+        let chap = dir.0.join("chap.tex");
+        let sty = dir.0.join("local.sty");
+        std::fs::write(&sty, "\\lstnewenvironment{mycode}{}{}\n").unwrap();
+        std::fs::write(&main, "\\documentclass{article}\n\\usepackage{local}\n\\input{chap}\n").unwrap();
+        std::fs::write(&chap, "\\begin{mycode}\n% keep me\n\\end{mycode}\n% drop me\n").unwrap();
+        let inputs = SubmissionInputs {
+            sources: vec![main.clone(), chap.clone()],
+            files: vec![main.clone(), chap.clone(), sty.clone()],
+            listings: Vec::new(),
+            missing_inputs: Vec::new(),
+            missing_figures: Vec::new(),
+            unreadable_sources: Vec::new(),
+        };
+        let lay = layout(&dir.0, &main, &inputs).unwrap();
+        let entries = bundle_entries(&lay, None, None).unwrap();
+        let chap_entry = entries.iter().find(|(n, _)| n == "chap.tex").unwrap();
+        let chap_text = String::from_utf8(chap_entry.1.read().unwrap()).unwrap();
+        assert!(chap_text.contains("% keep me\n"), "{chap_text}");
+        assert!(!chap_text.contains("% drop me"), "{chap_text}");
+
+        // Unclassifiable catcode change ships unstripped.
+        let catcode_src = "\\catcode`\\%=12\n50% literal\n";
+        assert_eq!(strip_comments(catcode_src), catcode_src);
+    }
+
+    /// R6B-10, R6B-11, R6B-12: bracket inside listing options, multiline URL,
+    /// and `\path%abc%` with `%` delimiter are preserved intact.
+    #[test]
+    fn r6b_10_11_12_strip_comments_handles_bracket_options_multiline_url_and_path_percent() {
+        assert_eq!(
+            strip_comments("\\lstinline[morekeywords={a]b}]|b% TODO: stuff| % real\n"),
+            "\\lstinline[morekeywords={a]b}]|b% TODO: stuff| %\n"
+        );
+        assert_eq!(
+            strip_comments("\\url{https://example.org/\nabc%20def} % real\n"),
+            "\\url{https://example.org/\nabc%20def} %\n"
+        );
+        assert_eq!(
+            strip_comments("\\path%abc% % real\n"),
+            "\\path%abc% %\n"
+        );
+    }
+
+    /// R6-26: flattening is skipped when an inclusion directive appears inside
+    /// a verbatim block or inline literal, so `latexpand` cannot expand it.
+    #[test]
+    fn r6_26_flatten_skips_when_verbatim_contains_input() {
+        let dir = TempDir::new("r6-26");
+        let main = dir.0.join("main.tex");
+        let chap = dir.0.join("chapter.tex");
+        std::fs::write(&chap, "CHAPTERBODY\n").unwrap();
+        std::fs::write(
+            &main,
+            "\\documentclass{article}\n\\begin{document}\n\\begin{verbatim}\nTo add a chapter write \\input{chapter}\n\\end{verbatim}\nReal: \\input{chapter}\n\\end{document}\n",
+        )
+        .unwrap();
+        let inputs = SubmissionInputs {
+            sources: vec![main.clone(), chap.clone()],
+            files: vec![main.clone(), chap.clone()],
+            listings: Vec::new(),
+            missing_inputs: Vec::new(),
+            missing_figures: Vec::new(),
+            unreadable_sources: Vec::new(),
+        };
+        let lay = layout(&dir.0, &main, &inputs).unwrap();
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        assert!(
+            flatten(&lay, None, &path_env).is_none(),
+            "flatten must return None when \\input lies inside verbatim"
+        );
+
+        // An inline literal with \input also blocks flattening.
+        assert!(has_inclusion_in_printed_span("See \\verb|\\input{chapter}|.\n", &[]));
+        // A plain comment with \input does not block flattening.
+        assert!(!has_inclusion_in_printed_span("% \\input{chapter}\nReal: \\input{chapter}\n", &[]));
+    }
+
+    /// R6-27: Biber/biblatex `.bbl` files are never passed to
+    /// `latexpand --expand-bbl`; traditional BibTeX `.bbl` files still are.
+    #[test]
+    fn r6_27_biblatex_bbl_is_not_expanded_into_preamble() {
+        let biber_bbl = b"% $ biblatex auxiliary file $\n\\begingroup\n\\makeatletter\n\\@ifundefined{ver@biblatex.sty}{}{}\n\\refsection{0}\n\\endgroup\n";
+        let bibtex_bbl = b"\\begin{thebibliography}{1}\n\\bibitem{a} A.\n\\end{thebibliography}\n";
+        assert!(!is_bibtex_bbl(biber_bbl));
+        assert!(is_bibtex_bbl(bibtex_bbl));
+        assert!(loads_biblatex("\\usepackage[backend=biber]{biblatex}\n"));
+        assert!(!loads_biblatex("% \\usepackage{biblatex}\n\\usepackage{natbib}\n"));
+
+        let dir = TempDir::new("r6-27");
+        let main = dir.0.join("main.tex");
+        let bbl = dir.0.join("main.bbl");
+        let bib = dir.0.join("refs.bib");
+        std::fs::write(
+            &main,
+            "\\documentclass{article}\n\\usepackage[backend=biber]{biblatex}\n\\bibliography{refs}\n\\begin{document}\nHi \\cite{a}.\n\\printbibliography\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(&bib, "@article{a, title={A}}\n").unwrap();
+        std::fs::write(&bbl, biber_bbl).unwrap();
+        let inputs = SubmissionInputs {
+            sources: vec![main.clone()],
+            files: vec![main.clone(), bib.clone()],
+            listings: Vec::new(),
+            missing_inputs: Vec::new(),
+            missing_figures: Vec::new(),
+            unreadable_sources: Vec::new(),
+        };
+        let lay = layout(&dir.0, &main, &inputs).unwrap();
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        if let Some(flat) = flatten(&lay, Some(&bbl), &path_env) {
+            assert!(
+                !flat.contains("\\refsection{0}"),
+                "Biber .bbl must not be pasted into main.tex:\n{flat}"
+            );
+            assert!(flat.contains("\\bibliography{refs}"), "{flat}");
+        }
+    }
+
+    /// R6-29: fresh `.fls` recorder files supply project inputs read by
+    /// commands the static resolver does not know, while excluding build
+    /// outputs and auxiliary artifacts.
+    #[test]
+    fn r6_29_fls_extra_inputs_collects_unknown_readers_and_excludes_outputs() {
+        let dir = TempDir::new("r6-29");
+        let main = dir.0.join("main.tex");
+        let terms = dir.0.join("terms.tex");
+        let data = dir.0.join("data.csv");
+        let aux = dir.0.join("main.aux");
+        let pdf = dir.0.join("main.pdf");
+        let fls = dir.0.join("main.fls");
+        std::fs::write(&main, "\\documentclass{article}\n\\begin{document}Hi\\end{document}\n").unwrap();
+        std::fs::write(&terms, "\\newglossaryentry{x}{name=x,description=x}\n").unwrap();
+        std::fs::write(&data, "a,b\n1,2\n").unwrap();
+        std::fs::write(&aux, "\\relax\n").unwrap();
+        std::fs::write(&pdf, "%PDF-1.4\n").unwrap();
+        std::fs::write(
+            &fls,
+            format!(
+                "PWD {}\nINPUT ./main.tex\nINPUT ./terms.tex\nINPUT ./data.csv\nINPUT ./main.aux\nINPUT ./main.pdf\nOUTPUT main.aux\nOUTPUT main.pdf\n",
+                dir.0.display()
+            ),
+        )
+        .unwrap();
+
+        let extras = fls_extra_inputs(&main, &dir.0, &[main.clone()], &[main.clone()]);
+        let names: Vec<String> = extras
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert!(names.contains(&"terms.tex".to_string()), "{names:?}");
+        assert!(names.contains(&"data.csv".to_string()), "{names:?}");
+        assert!(!names.contains(&"main.aux".to_string()), "{names:?}");
+        assert!(!names.contains(&"main.pdf".to_string()), "{names:?}");
+    }
 }
