@@ -1072,7 +1072,7 @@ mod tests {
     /// runs, before it downloads anything.
     #[test]
     fn concurrent_install_is_refused() {
-        let _running = INSTALLING.lock().unwrap();
+        let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let info = UpdateInfo { tag: "v9.0.0".into(), asset_name: "x.deb".into(), asset_url: "file:///nonexistent".into() };
         assert!(download_and_install(&info).unwrap_err().contains("already"));
     }
@@ -1107,6 +1107,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn armed_helper_runs_only_when_the_exit_is_final() {
+        let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = scratch("armed");
         let touch = |marker: &Path| {
             let mut helper = Command::new("sh");
