@@ -515,7 +515,7 @@ fileprivate struct ProseScanner {
             return
         }
         switch lexeme {
-        case .controlSequence where name == "verb" || name == "lstinline":
+        case .controlSequence where TeXSourceScan.literalCommands.contains(name):
             state.pending = .none
             if base + units.count < total, TeXSourceScan.contentEnd(units, from: end) == units.count {
                 // The units held end before the literal's line does: the window was short.

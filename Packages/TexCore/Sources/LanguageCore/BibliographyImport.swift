@@ -295,13 +295,10 @@ public enum BibliographyImport {
             switch scalars[index] {
             case "\\": index += 1
             case "\"" where depth == 0: quoted.toggle()
-            case "{": depth += 1
-            case "}":
-                if depth == 0 {
-                    if !quoted { break scan }
-                } else {
-                    depth -= 1
-                }
+            case "{" where !quoted: depth += 1
+            case "}" where !quoted:
+                if depth == 0 { break scan }
+                depth -= 1
             case "," where depth == 0 && !quoted:
                 segments.append(scalars[start..<index])
                 start = index + 1

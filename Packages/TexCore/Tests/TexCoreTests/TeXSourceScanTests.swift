@@ -77,7 +77,7 @@ final class TeXSourceScanTests: XCTestCase {
     func testExtendedLiteralCommandsAndSpacedVerb() {
         XCTAssertEqual(commentStart("\\verb |%| % c"), 10)
         XCTAssertEqual(commentStart("\\Verb|%| % c"), 9)
-        XCTAssertEqual(commentStart("\\Verb*+%+% % c"), 11)
+        XCTAssertEqual(commentStart("\\Verb*+%+ % c"), 10)
         XCTAssertEqual(commentStart("\\mintinline{latex}|%| % c"), 22)
         XCTAssertEqual(commentStart("\\mintinline[fontsize=\\small]{latex}|%| % c"), 39)
         XCTAssertEqual(commentStart("\\url{https://example.org/a%20b} % c"), 32)

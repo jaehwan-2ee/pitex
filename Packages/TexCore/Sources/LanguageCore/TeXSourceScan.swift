@@ -23,6 +23,11 @@ public enum TeXSourceScan {
         "luacode", "luacode*",
     ]
 
+    /// Command names whose inline argument(s) `literalEnd` scans as literal text.
+    public static let literalCommands: Set<String> = [
+        "verb", "Verb", "lstinline", "mintinline", "url", "href", "path", "nolinkurl", "doi",
+    ]
+
     /// True when the ASCII environment name at `range` is in `verbatimEnvironments`.
     @inlinable
     public static func isVerbatimEnvironment<C: RandomAccessCollection>(_ b: C, range: Range<Int>) -> Bool

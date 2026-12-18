@@ -1074,13 +1074,22 @@ public actor BuildOrchestrator {
         return header == Self.pdfHeader
     }
 
-    private func fileHasPDFHeader(_ url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url),
-              let header = try? handle.read(upToCount: Self.pdfHeader.count) else {
+    private static let pdfEOF = Data("%%EOF".utf8)
+
+    private func fileIsCompletePDF(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: Self.pdfHeader.count),
+              header == Self.pdfHeader else {
             return false
         }
-        try? handle.close()
-        return header == Self.pdfHeader
+        guard let endOffset = try? handle.seekToEnd(), endOffset > UInt64(Self.pdfHeader.count) else {
+            return false
+        }
+        let tailStart = endOffset > 1024 ? endOffset - 1024 : 0
+        try? handle.seek(toOffset: tailStart)
+        guard let tail = try? handle.readToEnd() else { return false }
+        return tail.range(of: Self.pdfEOF) != nil
     }
 
     /// Snapshot of a SyncTeX companion file (`.synctex.gz` / `.synctex`) taken
@@ -1224,7 +1233,7 @@ public actor BuildOrchestrator {
             restoreSyncTeXCompanions(syncTeX)
             return disposition(previous.exists)
         }
-        let currentIsPDF = current.isRegularFile && fileHasPDFHeader(url)
+        let currentIsPDF = current.isRegularFile && fileIsCompletePDF(url)
         guard current.isRegularFile,
               ownership.owns(current.identity, found: previous.identity, currentIsPDF: currentIsPDF) else {
             throw keepBeside(&previous, replacedAt: url)

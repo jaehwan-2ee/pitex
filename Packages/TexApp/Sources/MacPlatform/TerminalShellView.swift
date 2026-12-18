@@ -231,6 +231,7 @@ public final class TerminalSession: ObservableObject {
         startShell(in: view, directory: currentDirectory ?? projectDirectory)
     }
 
+    @MainActor
     private final class ProcessDelegate: NSObject, LocalProcessTerminalViewDelegate {
         private weak var session: TerminalSession?
 

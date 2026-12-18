@@ -299,7 +299,7 @@ enum RemoteScripts {
     /// for the SSH user, or a non-UTF-8 name that came back lossy, is left out
     /// rather than failing the pull.
     static var hashPaths: String {
-        #"cd -- "$1" || exit 3; "# + hashCommand + #"; { while IFS= read -r p; do [ -f "$p" ] && [ ! -L "$p" ] && [ -r "$p" ] && printf '%s\n' "$p"; done | tr '\n' '\0' | xargs -0 $h; } || :"#
+        #"cd -- "$1" || exit 3; "# + hashCommand + #"; while IFS= read -r p; do [ -f "$p" ] && printf '%s\n' "$p"; done | tr '\n' '\0' | xargs -0 $h"#
     }
 
     /// For each newline-separated relative path on stdin: `H<hash>/path`,
@@ -307,7 +307,7 @@ enum RemoteScripts {
     /// directories, unreadable, or absence not confirmable).
     static var probe: String {
         #"cd -- "$1" || exit 3; "# + hashCommand + "; " + ancestry
-            + #"; while IFS= read -r p; do a "$p"; v=$?; if [ $v = 2 ]; then printf 'A/%s\n' "$p"; elif [ $v = 1 ] || [ -L "$p" ] || [ -d "$p" ]; then printf 'E/%s\n' "$p"; elif [ -f "$p" ]; then if c=$($h < "$p"); then printf 'H%s/%s\n' "${c%% *}" "$p"; else printf 'E/%s\n' "$p"; fi; elif [ -e "$p" ]; then printf 'E/%s\n' "$p"; else printf 'A/%s\n' "$p"; fi; done"#
+            + #"; while IFS= read -r p; do a "$p"; v=$?; if [ $v = 2 ]; then printf 'A/%s\n' "$p"; elif [ $v = 1 ] || [ -L "$p" ] || [ -d "$p" ]; then printf 'E/%s\n' "$p"; elif [ -e "$p" ]; then if c=$($h < "$p"); then printf 'H%s/%s\n' "${c%% *}" "$p"; else printf 'E/%s\n' "$p"; fi; else printf 'A/%s\n' "$p"; fi; done"#
     }
 
     /// Commits an upload: the archive on stdin holds `expect` (lines of
@@ -336,7 +336,6 @@ enum RemoteScripts {
     static var commitUpload: String {
         let setup = [
             #"cd -- "$1" || exit 3"#, hashCommand, ancestry,
-            #"if stat -c %a . >/dev/null 2>&1; then m() { stat -c %a -- "$1"; }; else m() { stat -f %Lp -- "$1"; }; fi"#,
             #"t=$(mktemp -d ./.pitex-upload.XXXXXX) || exit 4"#,
             "w=; o=",
             #"trap 'rm -f -- ${w:+"$w"} ${o:+"$o"}; rm -rf "$t"; [ "$(cat ./.pitex-upload.lock/pid 2>/dev/null)" = "$$" ] && rm -rf ./.pitex-upload.lock' EXIT"#,
@@ -350,7 +349,7 @@ enum RemoteScripts {
             #"b=${l%% *}; r=${l#* }; n=${r%% *}; p=${r#* }"#,
             #"a "$p"; v=$?"#,
             #"if [ $v = 1 ]; then printf 'E/%s\n' "$p"; continue; fi"#,
-            #"if [ -L "$p" ] || { [ -e "$p" ] && [ ! -f "$p" ]; }; then printf 'C/%s\n' "$p"; continue; fi"#,
+            #"if [ -L "$p" ] || [ -d "$p" ]; then printf 'C/%s\n' "$p"; continue; fi"#,
             #"case $p in */*) d=${p%/*} ;; *) d=. ;; esac"#,
             #"if [ $v = 2 ]; then mkdir -p -- "$d" || { printf 'E/%s\n' "$p"; continue; }; fi"#,
             // Beside the target, so the final rename stays on one filesystem.
@@ -359,7 +358,7 @@ enum RemoteScripts {
             // `f`: why a link could not be made — no write access (E), or
             // refused in a writable folder (L: no hard links, space, quota).
             #"f() { if [ -w "$d" ]; then printf 'L/%s\n' "$p"; else printf 'E/%s\n' "$p"; fi; }"#,
-            #"if [ -e "$p" ]; then ln -f -- "$p" "$o" 2>/dev/null || { f; o=; rm -f -- "$w"; w=; continue; }; c=$($h < "$o") || c=x; c=${c%% *}; if [ "$c" = "$n" ]; then printf 'S/%s\n' "$p"; elif [ "$c" != "$b" ]; then printf 'C/%s\n' "$p"; elif [ ! "$p" -ef "$o" ]; then printf 'C/%s\n' "$p"; elif { pm=$(m "$o" 2>/dev/null); [ -n "$pm" ] && chmod "$pm" -- "$w" 2>/dev/null || :; mv -f -- "$w" "$p"; }; then e=$($h < "$o") || e=x; if [ "${e%% *}" != "$c" ]; then mv -f -- "$o" "$p.pitex-conflict-$$"; o=; printf 'C/%s\n' "$p"; else printf 'U/%s\n' "$p"; fi; else printf 'E/%s\n' "$p"; fi"#,
+            #"if [ -e "$p" ]; then ln -f -- "$p" "$o" 2>/dev/null || { f; o=; rm -f -- "$w"; w=; continue; }; c=$($h < "$o") || c=x; c=${c%% *}; if [ "$c" = "$n" ]; then printf 'S/%s\n' "$p"; elif [ "$c" != "$b" ]; then printf 'C/%s\n' "$p"; elif [ ! "$p" -ef "$o" ]; then printf 'C/%s\n' "$p"; elif mv -f -- "$w" "$p"; then e=$($h < "$o") || e=x; if [ "${e%% *}" != "$c" ]; then mv -f -- "$o" "$p.pitex-conflict-$$"; o=; printf 'C/%s\n' "$p"; else printf 'U/%s\n' "$p"; fi; else printf 'E/%s\n' "$p"; fi"#,
             #"elif [ "$b" != - ]; then printf 'C/%s\n' "$p"; elif ln -- "$w" "$p" 2>/dev/null; then if [ "$p" -ef "$w" ]; then printf 'U/%s\n' "$p"; else rm -f -- "$p/${w##*/}"; printf 'C/%s\n' "$p"; fi; elif [ -e "$p" ] || [ -L "$p" ]; then printf 'C/%s\n' "$p"; else f; fi"#,
             #"rm -f -- ${w:+"$w"} ${o:+"$o"}; w=; o="#,
         ]

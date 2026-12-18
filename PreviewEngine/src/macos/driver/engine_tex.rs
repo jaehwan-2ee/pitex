@@ -714,10 +714,9 @@ unsafe extern "C" fn exec_xelatex(
     mut filename: *const ::core::ffi::c_char,
     mut fd: *mut ::core::ffi::c_int,
 ) -> pid_t {
-    let mut args: [*mut ::core::ffi::c_char; 5] = [
+    let mut args: [*mut ::core::ffi::c_char; 4] = [
         engine_path,
         b"-texpresso\0" as *const u8 as *const ::core::ffi::c_char as *mut ::core::ffi::c_char,
-        b"--\0" as *const u8 as *const ::core::ffi::c_char as *mut ::core::ffi::c_char,
         filename as *mut ::core::ffi::c_char,
         ::core::ptr::null_mut::<::core::ffi::c_char>(),
     ];
@@ -771,13 +770,11 @@ unsafe extern "C" fn prepare_process(mut self_0: *mut tex_engine) {
         if !channel_handshake((*self_0).c, (*p).fd) {
             fprintf(
                 __stderrp,
-                b"[driver] engine startup handshake failed\n\0" as *const u8
+                b"Aborting from driver/engine_tex.c:251\n\0" as *const u8
                     as *const ::core::ffi::c_char,
             );
-            close_process(p);
-            reap_root(self_0, true_0 != 0);
-            (*self_0).process_count = 0 as ::core::ffi::c_int;
-            return;
+            print_backtrace();
+            abort();
         }
         // The handshake waits out format generation; the watchdog's idle
         // interval starts once the engine is ready to query.
@@ -1186,61 +1183,6 @@ unsafe fn is_external_font_path(
     };
     !p.starts_with(&cwd) && !std::fs::canonicalize(p).is_ok_and(|c| c.starts_with(&cwd))
 }
-unsafe fn resolve_open_read_vfs_path(
-    self_0: *mut tex_engine,
-    raw_path: *const ::core::ffi::c_char,
-    kind: txp_file_kind,
-) -> Option<std::ffi::CString> {
-    if raw_path.is_null() {
-        return None;
-    }
-    let raw = std::ffi::CStr::from_ptr(raw_path).to_str().ok()?;
-    let is_tex_kind = kind == TXP_KIND_TEX || kind == TXP_KIND_PRIMARY;
-    let mut candidates = Vec::with_capacity(2);
-    candidates.push(raw.to_string());
-    if is_tex_kind && !raw.ends_with(".tex") {
-        candidates.push(format!("{raw}.tex"));
-    }
-    let cwd = std::env::current_dir()
-        .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok());
-    for cand in candidates {
-        if let Ok(c_cand) = std::ffi::CString::new(cand.as_str()) {
-            let existing = filesystem_lookup((*self_0).fs, c_cand.as_ptr());
-            if !existing.is_null() && !entry_data(existing).is_null() {
-                return Some(c_cand);
-            }
-        }
-        let path = std::path::Path::new(&cand);
-        let canon = std::fs::canonicalize(path).ok().or_else(|| {
-            let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
-            let name = path.file_name()?;
-            std::fs::canonicalize(parent).ok().map(|p| p.join(name))
-        });
-        if let Some(canon_path) = canon {
-            let key_str = if let Some(ref cwd) = cwd {
-                if let Ok(rel) = canon_path.strip_prefix(cwd) {
-                    rel.to_string_lossy().into_owned()
-                } else {
-                    canon_path.to_string_lossy().into_owned()
-                }
-            } else {
-                canon_path.to_string_lossy().into_owned()
-            };
-            if let Ok(c_key) = std::ffi::CString::new(key_str.as_str()) {
-                let existing = filesystem_lookup((*self_0).fs, c_key.as_ptr());
-                if !existing.is_null() && !entry_data(existing).is_null() {
-                    return Some(c_key);
-                }
-                if std::fs::metadata(&canon_path).map(|m| m.is_file()).unwrap_or(false) {
-                    return Some(c_key);
-                }
-            }
-        }
-    }
-    None
-}
-
 unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query_t) {
     let mut p: *mut process_t = get_process(self_0);
     let mut a: answer_t = answer_t {
@@ -1269,39 +1211,20 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             let mut fs_path_buffer: [::core::ffi::c_char; 1024] = [0; 1024];
             let mut fs_path: *const ::core::ffi::c_char =
                 ::core::ptr::null::<::core::ffi::c_char>();
-            let resolved_open_path = if (*q).tag as ::core::ffi::c_uint
-                == Q_OPRD as ::core::ffi::c_int as ::core::ffi::c_uint
-                && !is_external_font_path(
-                    (*q).c2rust_unnamed.open.path,
-                    (*q).c2rust_unnamed.open.kind,
-                )
-            {
-                resolve_open_read_vfs_path(
-                    self_0,
-                    (*q).c2rust_unnamed.open.path,
-                    (*q).c2rust_unnamed.open.kind,
-                )
-            } else {
-                None
-            };
-            let open_path: *const ::core::ffi::c_char = resolved_open_path
-                .as_ref()
-                .map(|c| c.as_ptr())
-                .unwrap_or((*q).c2rust_unnamed.open.path);
             if (*q).tag as ::core::ffi::c_uint
                 == Q_OPRD as ::core::ffi::c_int as ::core::ffi::c_uint
             {
-                e = filesystem_lookup((*self_0).fs, open_path);
+                e = filesystem_lookup((*self_0).fs, (*q).c2rust_unnamed.open.path);
                 if e.is_null() || entry_data(e).is_null() {
                     fs_path = if is_external_font_path(
-                        open_path,
+                        (*q).c2rust_unnamed.open.path,
                         (*q).c2rust_unnamed.open.kind,
                     ) {
                         ::core::ptr::null::<::core::ffi::c_char>()
                     } else {
                         lookup_path(
                             self_0,
-                            open_path,
+                            (*q).c2rust_unnamed.open.path,
                             &raw mut fs_path_buffer as *mut ::core::ffi::c_char,
                             ::core::ptr::null_mut::<stat>(),
                         )
@@ -1309,7 +1232,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                     if fs_path.is_null() && !(!e.is_null() && !(*e).edit_data.is_null()) {
                         e = filesystem_lookup_or_create(
                             (*self_0).fs,
-                            open_path,
+                            (*q).c2rust_unnamed.open.path,
                         );
                         log_fileentry((*self_0).log, e);
                         record_seen(self_0, e, INT_MAX, (*q).time);
@@ -1331,7 +1254,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                     if e.is_null() {
                         e = filesystem_lookup_or_create(
                             (*self_0).fs,
-                            open_path,
+                            (*q).c2rust_unnamed.open.path,
                         );
                     }
                     log_filecell((*self_0).log, cell);
@@ -1356,7 +1279,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                             if fs_path.is_null() {
                                 fs_path = lookup_path(
                                     self_0,
-                                    open_path,
+                                    (*q).c2rust_unnamed.open.path,
                                     &raw mut fs_path_buffer as *mut ::core::ffi::c_char,
                                     ::core::ptr::null_mut::<stat>(),
                                 );
@@ -1387,7 +1310,9 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                                 );
                                 current_block_280 = 15004371738079956865;
                             } else {
-                                if fs_path == open_path {
+                                if fs_path
+                                    == (*q).c2rust_unnamed.open.path as *const ::core::ffi::c_char
+                                {
                                     fs_path = (*e).path;
                                 }
                                 let mut data: *mut tbuf = tbuf_read_file(fs_path);
@@ -2238,9 +2163,6 @@ unsafe extern "C" fn rollback_add_change(
     if trace_len == NOT_IN_TRANSACTION {
         return;
     }
-    if (*e).seen < 0 as ::core::ffi::c_int {
-        return;
-    }
     if (*e).seen < changed && trace_len == (*get_process(self_0)).trace_len {
         if process_pending_messages(self_0) {
             return;
@@ -2248,14 +2170,8 @@ unsafe extern "C" fn rollback_add_change(
         (*self_0).rollback.trace_len = (*get_process(self_0)).trace_len;
         trace_len = (*self_0).rollback.trace_len;
     }
-    if (*e).seen < 0 as ::core::ffi::c_int {
-        return;
-    }
     if (*e).seen < changed {
-        if (*e).seen == INT_MAX {
-            return;
-        }
-        changed = (*e).seen;
+        return;
     }
     while (*e).seen >= changed {
         if trace_len <= 0 as ::core::ffi::c_int {

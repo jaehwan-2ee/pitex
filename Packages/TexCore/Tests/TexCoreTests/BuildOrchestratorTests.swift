@@ -945,7 +945,7 @@ final class BuildOrchestratorTests: XCTestCase {
     func testAFileAnotherProgramCreatedDuringARemoteBuildSurvives() async throws {
         let fixture = try Fixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
-        let saved = Data("%PDF-saved-by-other".utf8)
+        let saved = Data("%PDF-1.4\n%saved-by-other\n%%EOF\n".utf8)
         let orchestrator = BuildOrchestrator(executor: FakeExecutor(
             behaviors: [.failure(exitCode: 1, chunks: [], partialPDF: nil)], writes: .placed
         ))
@@ -1370,7 +1370,7 @@ final class BuildOrchestratorTests: XCTestCase {
     func testFailedFirstPresetBuildDoesNotDeleteConcurrentlySuppliedPDF() async throws {
         let fixture = try Fixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
-        let saved = Data("%PDF-saved-by-other".utf8)
+        let saved = Data("%PDF-1.4\n%saved-by-other\n%%EOF\n".utf8)
         let orchestrator = BuildOrchestrator(executor: FakeExecutor(
             behaviors: [.failure(exitCode: 1, chunks: [], partialPDF: nil)]
         ))
