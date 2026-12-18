@@ -221,23 +221,27 @@ final class GitSupportTests: XCTestCase {
         // Unstaged tracked: index ↔ worktree.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "a.tex", originalPath: nil, kind: .modified, staged: false)),
-            ["diff", unified, "--", ":(literal)a.tex"])
+            ["diff", "--no-color", "--no-ext-diff", unified, "--", ":(literal)a.tex"])
         // Unstaged deleted is the same form.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "gone.tex", originalPath: nil, kind: .deleted, staged: false)),
-            ["diff", unified, "--", ":(literal)gone.tex"])
+            ["diff", "--no-color", "--no-ext-diff", unified, "--", ":(literal)gone.tex"])
         // Staged: HEAD ↔ index.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "a.tex", originalPath: nil, kind: .modified, staged: true)),
-            ["diff", "--staged", unified, "--", ":(literal)a.tex"])
+            ["diff", "--no-color", "--no-ext-diff", "--staged", unified, "--", ":(literal)a.tex"])
         // Staged renames list both paths so git pairs them.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "new.tex", originalPath: "old.tex", kind: .renamed, staged: true)),
-            ["diff", "--staged", unified, "--", ":(literal)old.tex", ":(literal)new.tex"])
+            ["diff", "--no-color", "--no-ext-diff", "--staged", unified, "--", ":(literal)old.tex", ":(literal)new.tex"])
+        // Conflicted: two-way diff against --ours instead of combined diff --cc.
+        XCTAssertEqual(
+            GitSupport.workingFileDiffArgs(GitChange(path: "main.tex", originalPath: nil, kind: .conflicted, staged: false)),
+            ["diff", "--no-color", "--no-ext-diff", "--ours", unified, "--", ":(literal)main.tex"])
         // Untracked: --no-index against /dev/null (exits 1 on differences).
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "new.tex", originalPath: nil, kind: .untracked, staged: false)),
-            ["diff", "--no-index", unified, "--", "/dev/null", "new.tex"])
+            ["diff", "--no-color", "--no-ext-diff", "--no-index", unified, "--", "/dev/null", "new.tex"])
     }
 
     /// Temporary repository driven by the argv the Changes rows run.
@@ -1055,5 +1059,154 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(GitSupport.resolveConflict(in: crlf, caretLine: 2, choice: .current), "before\r\nours line\r\nafter\r\n")
         XCTAssertEqual(GitSupport.resolveConflict(in: crlf, caretLine: 2, choice: .incoming), "before\r\ntheirs line\r\nafter\r\n")
         XCTAssertEqual(GitSupport.resolveConflict(in: crlf, caretLine: 0, choice: .both), "before\r\nours line\r\ntheirs line\r\nafter\r\n")
+    }
+
+    func testParseTopLevelPreservesTrailingWhitespace() {
+        XCTAssertEqual(GitSupport.parseTopLevel("/tmp/paper \n"), "/tmp/paper ")
+        XCTAssertEqual(GitSupport.parseTopLevel("/tmp/paper\u{3000}\r\n"), "/tmp/paper\u{3000}")
+        XCTAssertNil(GitSupport.parseTopLevel("\n"))
+        XCTAssertNil(GitSupport.parseTopLevel(""))
+    }
+
+    func testIsNotRepositoryErrorDistinguishesRealErrors() {
+        XCTAssertTrue(GitSupport.isNotRepositoryError(
+            GitCommandResult(code: 128, stdout: "", stderr: "fatal: not a git repository (or any of the parent directories): .git\n")))
+        XCTAssertFalse(GitSupport.isNotRepositoryError(
+            GitCommandResult(code: 128, stdout: "", stderr: "fatal: detected dubious ownership in repository at '/tmp/repo'\n")))
+        XCTAssertFalse(GitSupport.isNotRepositoryError(GitCommandResult(code: 127, stdout: "", stderr: "")))
+        XCTAssertFalse(GitSupport.isNotRepositoryError(GitCommandResult(code: -1, stdout: "", stderr: "ssh failed")))
+    }
+
+    func testParseStatusAndRowRefusalConsumeUnstagedRenameOrigin() {
+        let raw = "## No commits yet on main\0A  M  old.tex\0 R new.tex\0M  old.tex\0"
+        let status = GitSupport.parseStatus(raw, root: "/tmp/repo")
+        XCTAssertEqual(status.staged.map(\.path), ["M  old.tex"])
+        XCTAssertEqual(status.unstaged.count, 1)
+        XCTAssertEqual(status.unstaged[0].path, "new.tex")
+        XCTAssertEqual(status.unstaged[0].originalPath, "M  old.tex")
+        XCTAssertEqual(status.unstaged[0].kind, .renamed)
+
+        let probe = " R new.tex\0M  old.tex\0"
+        XCTAssertNil(GitSupport.rowRefusal(status.unstaged[0], probe: probe))
+        let bogusStaged = GitChange(path: "old.tex", originalPath: nil, kind: .modified, staged: true)
+        XCTAssertNotNil(GitSupport.rowRefusal(bogusStaged, probe: probe))
+    }
+
+    func testIntentToAddDiscardRemovesIndexAndFile() {
+        let intentToAdd = GitChange(path: "new.tex", originalPath: nil, kind: .added, staged: false)
+        XCTAssertTrue(GitSupport.discardDeletesFile(intentToAdd))
+        XCTAssertEqual(GitSupport.discardSteps(intentToAdd), [
+            ["rm", "--cached", "--", ":(literal)new.tex"],
+            ["clean", "-fd", "--", ":(literal)new.tex"],
+        ])
+        XCTAssertFalse(GitSupport.discardDeletesFile(GitChange(path: "new.tex", originalPath: nil, kind: .added, staged: true)))
+    }
+
+    func testUnstageAllArgsIsPathLimited() {
+        XCTAssertEqual(GitSupport.unstageAllArgs(), ["reset", "-q", "HEAD", "--", "."])
+    }
+
+    func testCRLFDiffParsingSplitsLinesAndCommitSections() {
+        let singleDiff = "diff --git a/win.tex b/win.tex\r\n--- a/win.tex\r\n+++ b/win.tex\r\n@@ -1,2 +1,2 @@\r\n keep\r\n-old\r\n+new\r\n"
+        let rows = GitSupport.parseFileDiff(singleDiff)
+        let pairs = rows.compactMap { row -> (GitDiffLine?, GitDiffLine?)? in
+            if case let .pair(l, r) = row { return (l, r) }
+            return nil
+        }
+        XCTAssertEqual(pairs.count, 2)
+        XCTAssertEqual(pairs[0].0?.text, "keep")
+        XCTAssertEqual(pairs[1].0?.text, "old")
+        XCTAssertEqual(pairs[1].1?.text, "new")
+
+        let commitDiff = "diff --git a/win.tex b/win.tex\r\n--- a/win.tex\r\n+++ b/win.tex\r\n@@ -1,1 +1,1 @@\r\n-a\r\n+b\r\n"
+            + "diff --git a/zlast.tex b/zlast.tex\n--- a/zlast.tex\n+++ b/zlast.tex\n@@ -1,1 +1,1 @@\n-x\n+y\n"
+        let sections = GitSupport.parseCommitDiffSections(commitDiff)
+        XCTAssertEqual(sections.map(\.file.path), ["win.tex", "zlast.tex"])
+        XCTAssertEqual(sections.map(\.additions), [1, 1])
+        XCTAssertEqual(sections.map(\.deletions), [1, 1])
+    }
+
+    func testInBandDiffContentDoesNotRenameSectionOrFlagBinary() {
+        let patch = """
+            diff --git a/notes.md b/notes.md
+            --- a/notes.md
+            +++ b/notes.md
+            @@ -1,1 +1,3 @@
+             intro
+            +++ b/secret.tex
+            +Binary files a/fake.bin and b/fake.bin differ
+            """
+        let sections = GitSupport.parseCommitDiffSections(patch)
+        XCTAssertEqual(sections.count, 1)
+        XCTAssertEqual(sections[0].file.path, "notes.md")
+        XCTAssertFalse(sections[0].binary)
+        XCTAssertFalse(GitSupport.isBinaryDiff(GitSupport.parseFileDiff(patch)))
+
+        let realBinary = "diff --git a/fig.png b/fig.png\nBinary files a/fig.png and b/fig.png differ\n"
+        XCTAssertTrue(GitSupport.isBinaryDiff(GitSupport.parseFileDiff(realBinary)))
+        XCTAssertTrue(GitSupport.parseCommitDiffSections(realBinary).first?.binary == true)
+    }
+
+    func testBranchStartingWithHEADIsNotMarkedAsHead() {
+        let log = "aaaa111\u{1f}Author\u{1f}1m ago\u{1f}HEAD -> main\u{1f}Tip\u{1f}aaaa1111\u{1f}Tip\u{1e}"
+            + "bbbb222\u{1f}Author\u{1f}2m ago\u{1f}HEADER-rewrite, HEAD_old\u{1f}Base\u{1f}bbbb2222\u{1f}Base\u{1e}"
+            + "cccc333\u{1f}Author\u{1f}3m ago\u{1f}HEAD\u{1f}Detached\u{1f}cccc3333\u{1f}Detached\u{1e}"
+        let commits = GitSupport.parseLog(log)
+        XCTAssertEqual(commits.count, 3)
+        XCTAssertTrue(commits[0].isHead)
+        XCTAssertEqual(commits[0].refs, ["main"])
+        XCTAssertFalse(commits[1].isHead)
+        XCTAssertEqual(commits[1].refs, ["HEADER-rewrite", "HEAD_old"])
+        XCTAssertTrue(commits[2].isHead)
+        XCTAssertEqual(commits[2].refs, [])
+    }
+
+    func testDiffArgsDisableColorAndExternalDiff() {
+        for args in [
+            GitSupport.diffArgs(staged: false),
+            GitSupport.diffArgs(staged: true),
+            GitSupport.fileDiffArgs("abc", path: "a.tex"),
+            GitSupport.commitDiffArgs("abc"),
+        ] {
+            XCTAssertTrue(args.contains("--no-color"), "Missing --no-color in \(args)")
+            XCTAssertTrue(args.contains("--no-ext-diff"), "Missing --no-ext-diff in \(args)")
+        }
+    }
+
+    func testDiffCommandSucceededRejectsExitOneErrorWithEmptyStdout() {
+        XCTAssertFalse(GitSupport.diffCommandSucceeded(
+            GitCommandResult(code: 1, stdout: "", stderr: "error: Could not access 'figs/null'\n"),
+            acceptsDifferences: true))
+        XCTAssertTrue(GitSupport.diffCommandSucceeded(
+            GitCommandResult(code: 1, stdout: "diff --git a/dev/null b/a.tex\n", stderr: ""),
+            acceptsDifferences: true))
+        XCTAssertFalse(GitSupport.diffCommandSucceeded(
+            GitCommandResult(code: 1, stdout: "diff", stderr: ""),
+            acceptsDifferences: false))
+    }
+
+    func testTruncateUTF8ToLineBoundary() {
+        let data = Data("line1\nline2\nline3\n".utf8)
+        let exact = GitSupport.truncateUTF8ToLineBoundary(data, maxBytes: 100)
+        XCTAssertFalse(exact.truncated)
+        XCTAssertEqual(exact.text, "line1\nline2\nline3\n")
+
+        let cut = GitSupport.truncateUTF8ToLineBoundary(data, maxBytes: 10)
+        XCTAssertTrue(cut.truncated)
+        XCTAssertEqual(cut.text, "line1\n")
+    }
+
+    func testSnapshotFilesSkipsDeletedNestedAndGitlinks() {
+        let status = "M  a.tex\0?? figs/new.tex\0D  gone.tex\0?? nested/\0M  lib\0 R renamed.tex\0orig.tex\0"
+        let index = "100644 deadbeef 0\ta.tex\0160000 cafebabe 0\tlib\0"
+        XCTAssertEqual(GitSupport.snapshotFiles(status, indexOutput: index), ["a.tex", "figs/new.tex", "renamed.tex"])
+        XCTAssertEqual(GitSupport.hashObjectArgs(["-x.tex"]), ["hash-object", "--no-filters", "--", "-x.tex"])
+    }
+
+    func testStagedRowProbeIgnoresDirtySubmodules() {
+        let staged = GitChange(path: "lib", originalPath: nil, kind: .modified, staged: true)
+        let unstaged = GitChange(path: "lib", originalPath: nil, kind: .modified, staged: false)
+        XCTAssertTrue(GitSupport.rowProbeArgs(staged).contains("--ignore-submodules=dirty"))
+        XCTAssertFalse(GitSupport.rowProbeArgs(unstaged).contains("--ignore-submodules=dirty"))
     }
 }

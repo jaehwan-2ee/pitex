@@ -24,7 +24,12 @@ enum GitRunner {
     /// remote run `directory` is a mirror path on the first call
     /// (`projectURL`, mapped by `remotePath`) and a device path on
     /// follow-ups (`status.root`, passed through verbatim).
-    static func run(_ arguments: [String], in directory: URL, remote: RemoteSync? = nil) async -> Result {
+    static func run(
+        _ arguments: [String],
+        in directory: URL,
+        remote: RemoteSync? = nil,
+        timeout: Duration? = .seconds(120)
+    ) async -> Result {
         guard !Task.isCancelled else { return Result(code: -1, stdout: "", stderr: "Git request cancelled") }
         if let remote {
             do {
@@ -39,21 +44,170 @@ enum GitRunner {
             return Result(code: -1, stdout: "", stderr: "git is not installed")
         }
         do {
-                // Drain both pipes concurrently with the shared runner; a verbose
-                // Git hook must not deadlock while stdout is being read first.
-                let result = try await ProcessRunner().run(
-                    DirectCommandPlan(executable: binary.path, arguments: arguments), projectRoot: directory
-                )
-                let code: Int32
-                switch result.termination {
-                case .exited(let value): code = value
-                case .signaled(let signal): code = -signal
-                }
-                return Result(code: code, stdout: String(decoding: result.standardOutput, as: UTF8.self),
-                              stderr: String(decoding: result.standardError, as: UTF8.self))
+            let env = await StreamingBuildExecutor.buildEnvironment(.inherit(overrides: [
+                "GIT_TERMINAL_PROMPT": "0",
+                "GCM_INTERACTIVE": "never",
+            ]))
+            // Drain both pipes concurrently with the shared runner; a verbose
+            // Git hook must not deadlock while stdout is being read first.
+            let result = try await ProcessRunner().run(
+                DirectCommandPlan(executable: binary.path, arguments: arguments, environment: env),
+                projectRoot: directory,
+                timeout: timeout
+            )
+            if result.stopReason == .timedOut {
+                return Result(code: -1, stdout: "", stderr: "Git operation timed out.")
+            }
+            if result.stopReason == .cancelled {
+                return Result(code: -1, stdout: "", stderr: "Git request cancelled")
+            }
+            let code: Int32
+            switch result.termination {
+            case .exited(let value): code = value
+            case .signaled(let signal): code = -signal
+            }
+            return Result(code: code, stdout: String(decoding: result.standardOutput, as: UTF8.self),
+                          stderr: String(decoding: result.standardError, as: UTF8.self))
         } catch {
             return Result(code: -1, stdout: "", stderr: error.localizedDescription)
         }
+    }
+
+    private final class BoundedOutputCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private let maxStdoutBytes: Int
+        private let maxStderrBytes = 64 * 1024
+        private var stdoutData = Data()
+        private var stderrData = Data()
+        private var didTruncate = false
+        private var onTruncate: (@Sendable () -> Void)?
+
+        init(maxStdoutBytes: Int) {
+            self.maxStdoutBytes = maxStdoutBytes
+        }
+
+        func setOnTruncate(_ handler: @escaping @Sendable () -> Void) {
+            lock.lock()
+            onTruncate = handler
+            let already = didTruncate
+            lock.unlock()
+            if already { handler() }
+        }
+
+        func append(_ chunk: ProcessOutputChunk) {
+            var trigger: (@Sendable () -> Void)?
+            lock.lock()
+            switch chunk.channel {
+            case .standardOutput:
+                if !didTruncate {
+                    let remaining = (maxStdoutBytes + 1) - stdoutData.count
+                    if chunk.bytes.count >= remaining {
+                        stdoutData.append(chunk.bytes.prefix(remaining))
+                        didTruncate = true
+                        trigger = onTruncate
+                    } else {
+                        stdoutData.append(chunk.bytes)
+                    }
+                }
+            case .standardError:
+                let remaining = maxStderrBytes - stderrData.count
+                if remaining > 0 {
+                    stderrData.append(chunk.bytes.prefix(remaining))
+                }
+            }
+            lock.unlock()
+            trigger?()
+        }
+
+        func snapshot() -> (stdout: Data, stderr: Data, truncated: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (stdoutData, stderrData, didTruncate)
+        }
+    }
+
+    /// Streams local git output with a hard stdout byte cap so huge untracked
+    /// diffs terminate early instead of exhausting memory before decoding.
+    static func runBounded(
+        _ arguments: [String],
+        in directory: URL,
+        remote: RemoteSync? = nil,
+        maxStdoutBytes: Int = GitSupport.maxDiffBytes,
+        timeout: Duration? = .seconds(60)
+    ) async -> (result: Result, truncated: Bool) {
+        guard !Task.isCancelled else {
+            return (Result(code: -1, stdout: "", stderr: "Git request cancelled"), false)
+        }
+        if let remote {
+            let res = await run(arguments, in: directory, remote: remote, timeout: timeout)
+            let (text, truncated) = GitSupport.truncateUTF8ToLineBoundary(Data(res.stdout.utf8), maxBytes: maxStdoutBytes)
+            return (Result(code: res.code, stdout: text, stderr: res.stderr), truncated)
+        }
+        guard let binary = binaryURL() else {
+            return (Result(code: -1, stdout: "", stderr: "git is not installed"), false)
+        }
+        do {
+            let env = await StreamingBuildExecutor.buildEnvironment(.inherit(overrides: [
+                "GIT_TERMINAL_PROMPT": "0",
+                "GCM_INTERACTIVE": "never",
+            ]))
+            let plan = try DirectCommandPlan(executable: binary.path, arguments: arguments, environment: env)
+            let collector = BoundedOutputCollector(maxStdoutBytes: maxStdoutBytes)
+            let child = Task {
+                try await ProcessRunner().run(plan, projectRoot: directory, timeout: timeout) { chunk in
+                    collector.append(chunk)
+                }
+            }
+            collector.setOnTruncate { child.cancel() }
+            let result = try await withTaskCancellationHandler {
+                try await child.value
+            } onCancel: {
+                child.cancel()
+            }
+            let snap = collector.snapshot()
+            let stderrText = String(decoding: snap.stderr, as: UTF8.self)
+            if snap.truncated {
+                let (text, _) = GitSupport.truncateUTF8ToLineBoundary(snap.stdout, maxBytes: maxStdoutBytes)
+                return (Result(code: 0, stdout: text, stderr: stderrText), true)
+            }
+            if result.stopReason == .timedOut {
+                return (Result(code: -1, stdout: "", stderr: "Git operation timed out."), false)
+            }
+            if result.stopReason == .cancelled {
+                return (Result(code: -1, stdout: "", stderr: "Git request cancelled"), false)
+            }
+            let code: Int32
+            switch result.termination {
+            case .exited(let value): code = value
+            case .signaled(let signal): code = -signal
+            }
+            return (Result(code: code, stdout: String(decoding: snap.stdout, as: UTF8.self), stderr: stderrText), false)
+        } catch {
+            return (Result(code: -1, stdout: "", stderr: error.localizedDescription), false)
+        }
+    }
+
+    /// Captures status, index entries, and worktree blob hashes for a Changes
+    /// row so Discard refuses if anything under the row changed since the
+    /// confirmation opened.
+    static func rowSnapshot(_ change: GitChange, in root: URL, remote: RemoteSync?) async -> Swift.Result<String, String> {
+        let status = await run(GitSupport.snapshotStatusArgs(change), in: root, remote: remote, timeout: .seconds(30))
+        guard status.code == 0 else { return .failure(status.errorText) }
+        let index = await run(GitSupport.snapshotIndexArgs(change), in: root, remote: remote, timeout: .seconds(30))
+        guard index.code == 0 else { return .failure(index.errorText) }
+        var snapshot = index.stdout + "\0\0" + status.stdout
+        let files = GitSupport.snapshotFiles(status.stdout, indexOutput: index.stdout)
+        var offset = 0
+        while offset < files.count {
+            guard !Task.isCancelled else { return .failure("Git request cancelled") }
+            let end = min(offset + 200, files.count)
+            let chunk = Array(files[offset ..< end])
+            let hashed = await run(GitSupport.hashObjectArgs(chunk), in: root, remote: remote, timeout: .seconds(30))
+            guard hashed.code == 0 else { return .failure(hashed.errorText) }
+            snapshot += "\0\0" + hashed.stdout
+            offset = end
+        }
+        return .success(snapshot)
     }
 }
 
@@ -226,11 +380,11 @@ extension WorkspaceModel {
             switch result {
             case .cancelled: return
             case let .failure(failed, detectingRepository):
-                if !detectingRepository || failed.code == -1 || failed.code == 127 {
-                    // A transport failure is an error, not "not a
-                    // repository" — SSH down, or a 127 from loginExec:
-                    // the device shell found no `git`. The last status
-                    // stays and the pane shows the error.
+                if !detectingRepository || !GitSupport.isNotRepositoryError(failed) {
+                    // Only git's "not a git repository" answer means no repo.
+                    // Dubious ownership, corrupt .git, missing git (127), or
+                    // transport errors (-1) surface as errors instead of
+                    // offering Initialize.
                     let text = failed.errorText
                     gitError = text.isEmpty && failed.code == 127
                         ? "git was not found on \(deviceName ?? "this computer")" : text
@@ -270,6 +424,18 @@ extension WorkspaceModel {
         gitRuntime.refreshID = UUID()
         gitRuntime.refreshPending = false
         gitRefreshInFlight = false
+    }
+
+    /// Cancels an in-flight Git operation (e.g. a stalled Fetch/Pull/Push)
+    /// so the pane is no longer stuck busy.
+    func cancelGitOperation() {
+        guard gitBusy else { return }
+        gitRuntime.operationTask?.cancel()
+        gitRuntime.operationTask = nil
+        gitRuntime.operationID = UUID()
+        gitBusy = false
+        gitError = "Git operation cancelled."
+        refreshGit()
     }
 
     /// A generation change includes close/reopen of the identical path.
@@ -504,17 +670,46 @@ extension WorkspaceModel {
     }
 
     func unstageAllGit() {
-        gitOperationAny([GitSupport.unstageAllArgs(), GitSupport.unstageAllNoHeadArgs()])
+        let remoteSync = remote?.sync
+        runGit(pullRemoteChanges: false) { root in
+            for ref in GitSupport.inProgressHeadRefs {
+                let check = await GitRunner.run(GitSupport.verifyRefArgs(ref), in: root, remote: remoteSync, timeout: .seconds(15))
+                if check.code == 0 {
+                    return GitSupport.unstageAllInProgressError
+                }
+            }
+            return await Self.firstSuccess([GitSupport.unstageAllArgs(), GitSupport.unstageAllNoHeadArgs()], in: root, remote: remoteSync)
+        }
     }
 
     func commitGit() {
-        guard let status = gitStatus,
-              let steps = GitSupport.commitSteps(status: status, message: gitCommitMessage) else { return }
-        let rollback = GitSupport.commitFailureRollbackArgs(status: status)
+        guard let status = gitStatus, !gitBusy, !gitRefreshInFlight,
+              GitSupport.commitSteps(status: status, message: gitCommitMessage) != nil else { return }
+        // Cancel any in-flight suggestion so a pre-commit draft never lands
+        // in the emptied box after this commit completes.
+        gitRuntime.suggestTask?.cancel()
+        gitRuntime.suggestTask = nil
+        gitRuntime.suggestID = UUID()
+        gitSuggestBusy = false
         // Cleared only once the commit went through, as on GTK: a busy or failed commit keeps the text.
         let committed = gitCommitMessage
-        gitOperation(steps, rollback: rollback) { [weak self] in
+        let remoteSync = remote?.sync
+        runGit(pullRemoteChanges: true, onSuccess: { [weak self] in
             if self?.gitCommitMessage == committed { self?.gitCommitMessage = "" }
+        }) { root in
+            // Re-read the live index inside the serialized operation so a
+            // Stage just before Commit never falls back to `commit -am`.
+            let fresh = await GitRunner.run(GitSupport.statusArgs, in: root, remote: remoteSync, timeout: .seconds(30))
+            guard fresh.code == 0 else { return fresh.errorText }
+            let freshStatus = GitSupport.parseStatus(fresh.stdout, root: root.path)
+            guard let steps = GitSupport.commitSteps(status: freshStatus, message: committed) else {
+                if freshStatus.unstaged.contains(where: { $0.kind == .conflicted }) {
+                    return "Resolve merge conflicts before committing."
+                }
+                return "There are no committable changes."
+            }
+            let rollback = GitSupport.commitFailureRollbackArgs(status: freshStatus)
+            return await GitRunner.runSteps(steps, rollback: rollback, in: root, remote: remoteSync)
         }
     }
 
@@ -531,8 +726,44 @@ extension WorkspaceModel {
         gitOperation([GitSupport.createBranchArgs(name, at: commit?.fullHash)])
     }
 
-    func discardGit(_ change: GitChange) {
-        gitRowOperation(change, GitSupport.discardSteps(change), rollback: GitSupport.discardRollbackArgs(change))
+    func discardGit(
+        _ change: GitChange,
+        expectedRoot: String? = nil,
+        snapshotTask: Task<Swift.Result<String, String>, Never>? = nil
+    ) {
+        let remoteSync = remote?.sync
+        let steps = GitSupport.discardSteps(change)
+        let rollback = GitSupport.discardRollbackArgs(change)
+        runGit(pullRemoteChanges: true) { root in
+            if let expectedRoot, root.path != expectedRoot {
+                return GitSupport.rowChangedSincePromptMessage(change.path)
+            }
+            let expectedSnapshot: String?
+            if let snapshotTask {
+                switch await snapshotTask.value {
+                case let .success(snap): expectedSnapshot = snap
+                case let .failure(err): return err
+                }
+            } else {
+                expectedSnapshot = nil
+            }
+            let probe = await GitRunner.run(GitSupport.rowProbeArgs(change), in: root, remote: remoteSync)
+            guard probe.code == 0 else { return probe.errorText }
+            if let refusal = GitSupport.rowRefusal(change, probe: probe.stdout, rewritesWorktree: true) {
+                return refusal
+            }
+            if let expectedSnapshot {
+                switch await GitRunner.rowSnapshot(change, in: root, remote: remoteSync) {
+                case let .success(current) where current == expectedSnapshot:
+                    break
+                case .success:
+                    return GitSupport.rowChangedSincePromptMessage(change.path)
+                case let .failure(err):
+                    return err
+                }
+            }
+            return await GitRunner.runSteps(steps, rollback: rollback, in: root, remote: remoteSync)
+        }
     }
 
     /// `git init` at the project root — `remoteRoot` on the device for a
@@ -556,17 +787,24 @@ extension WorkspaceModel {
         }
     }
 
-    func openGitChange(_ change: GitChange) {
-        guard let root = gitStatus?.root else { return }
-        let url: URL
+    private func resolvedProjectURL(for change: GitChange) -> URL? {
+        guard !change.path.hasSuffix("/"), change.kind != .deleted, let root = gitStatus?.root else { return nil }
+        let candidate: URL
         if let remote {
-            // `root` is a device path — the change maps back into the
-            // mirror; a repo extending above `remoteRoot` lists changes
-            // that have no local copy and simply don't open.
-            guard let local = remote.sync.mirror.localURL(toplevel: root, path: change.path) else { return }
-            url = local
+            guard let local = remote.sync.mirror.localURL(toplevel: root, path: change.path) else { return nil }
+            candidate = local
         } else {
-            url = URL(fileURLWithPath: root).appendingPathComponent(change.path)
+            candidate = URL(fileURLWithPath: root).appendingPathComponent(change.path)
+        }
+        if projectFiles.contains(candidate) { return candidate }
+        let physical = candidate.resolvingSymlinksInPath().standardizedFileURL
+        return projectFiles.first { $0.resolvingSymlinksInPath().standardizedFileURL == physical }
+    }
+
+    func openGitChange(_ change: GitChange) {
+        guard let url = resolvedProjectURL(for: change) else {
+            gitError = "'\(change.path)' is outside the opened project folder or cannot be opened in the editor."
+            return
         }
         Task { await activateDocument(url) }
     }
@@ -616,10 +854,64 @@ extension WorkspaceModel {
     }
 
     func openGitWorkingDiff(_ change: GitChange) {
+        if change.kind == .untracked, change.path.hasSuffix("/") {
+            openGitUntrackedFolderDiff(change)
+            return
+        }
         loadGitDiff(source: .workingTree(staged: change.staged),
                     file: GitCommitFile(path: change.path, kind: change.kind),
                     arguments: GitSupport.workingFileDiffArgs(change),
                     acceptsDifferences: change.kind == .untracked)
+    }
+
+    private func openGitUntrackedFolderDiff(_ change: GitChange) {
+        guard let status = gitStatus, !gitBusy else { return }
+        let root = URL(fileURLWithPath: status.root)
+        let generation = projectGeneration
+        let remoteSync = remote?.sync
+        gitRuntime.diffTask?.cancel()
+        gitRuntime.diffTask = nil
+        let request = UUID()
+        gitRuntime.diffID = request
+        let file = GitCommitFile(path: change.path, kind: change.kind)
+        let source = GitDiffSession.Source.workingTree(staged: false)
+        gitDiff = GitDiffSession(source: source, file: file)
+        gitRuntime.diffTask = Task {
+            defer {
+                if gitRuntime.diffID == request { gitRuntime.diffTask = nil }
+            }
+            let (result, truncated) = await GitRunner.runBounded(
+                GitSupport.untrackedFolderListArgs(change.path),
+                in: root,
+                remote: remoteSync,
+                maxStdoutBytes: GitSupport.maxDiffBytes
+            )
+            guard !Task.isCancelled, projectGeneration == generation,
+                  gitRuntime.diffID == request, gitStatus?.root == root.path else { return }
+            guard result.code == 0 else {
+                gitDiff = GitDiffSession(source: source, file: file, error: result.errorText)
+                return
+            }
+            let paths = GitSupport.parseNullSeparatedPaths(result.stdout)
+            let limit = 500
+            var items: [GitDiffItem] = []
+            if paths.isEmpty {
+                items.append(.note("Untracked folder (empty)."))
+            } else {
+                let suffix = truncated ? "+" : ""
+                items.append(.note("Untracked folder (\(paths.count)\(suffix) files):"))
+                for path in paths.prefix(limit) {
+                    items.append(.note("  \(path)"))
+                }
+                if paths.count > limit {
+                    items.append(.note("  … and \(paths.count - limit)\(suffix) more files"))
+                } else if truncated {
+                    items.append(.note("  … list truncated"))
+                }
+            }
+            let section = GitDiffFileSection(file: file, binary: false, rows: [])
+            gitDiff = GitDiffSession(source: source, file: file, sections: [section], displayItems: [items])
+        }
     }
 
     /// A whole commit is one patch command; its metadata provides file kinds.
@@ -648,10 +940,15 @@ extension WorkspaceModel {
             defer {
                 if gitRuntime.diffID == request { gitRuntime.diffTask = nil }
             }
-            let result = await GitRunner.run(arguments, in: root, remote: remoteSync)
+            let (result, truncated) = await GitRunner.runBounded(
+                arguments,
+                in: root,
+                remote: remoteSync,
+                maxStdoutBytes: GitSupport.maxDiffBytes
+            )
             guard !Task.isCancelled, projectGeneration == generation,
                   gitRuntime.diffID == request, gitStatus?.root == root.path else { return }
-            let ok = result.code == 0 || (acceptsDifferences && result.code == 1)
+            let ok = GitSupport.diffCommandSucceeded(result, acceptsDifferences: acceptsDifferences)
             guard ok else {
                 gitDiff = GitDiffSession(source: source, file: file, error: result.errorText)
                 return
@@ -659,12 +956,23 @@ extension WorkspaceModel {
             let parseTask = Task.detached(priority: .utility) {
                 let sections: [GitDiffFileSection]
                 if let file {
-                    sections = [GitDiffFileSection(file: file, binary: result.stdout.contains("Binary files"),
-                                                  rows: GitSupport.parseFileDiff(result.stdout))]
+                    let rows = GitSupport.parseFileDiff(result.stdout)
+                    sections = [GitDiffFileSection(file: file, binary: GitSupport.isBinaryDiff(rows), rows: rows)]
                 } else {
                     sections = GitSupport.parseCommitDiffSections(result.stdout)
                 }
-                return (sections, sections.map { GitSupport.displayItems($0.rows) })
+                var items = sections.map { GitSupport.displayItems($0.rows) }
+                if truncated {
+                    let notice = GitDiffItem.note(
+                        "Diff truncated at \(GitSupport.maxDiffBytes / (1024 * 1024)) MB. Open the file to view full contents."
+                    )
+                    if items.isEmpty {
+                        items = [[notice]]
+                    } else {
+                        items[0].insert(notice, at: 0)
+                    }
+                }
+                return (sections, items)
             }
             let (sections, items) = await withTaskCancellationHandler {
                 await parseTask.value
@@ -673,7 +981,7 @@ extension WorkspaceModel {
             }
             guard !Task.isCancelled, projectGeneration == generation,
                   gitRuntime.diffID == request, gitStatus?.root == root.path else { return }
-            if let cacheKey {
+            if let cacheKey, !truncated {
                 gitRuntime.cacheDiff(root.path + "\0" + cacheKey, sections: sections, items: items,
                                      bytes: result.stdout.utf8.count)
             }
@@ -690,13 +998,16 @@ extension WorkspaceModel {
         guard let main = buildSourceURL() else { gitError = String(localized: "git.latexdiff_no_main"); return }
         let generation = projectGeneration
         let buildCommand = buildCommandText
+        let request = UUID()
+        gitRuntime.operationID = request
         gitBusy = true
         gitError = nil
-        Task {
+        gitRuntime.operationTask = Task {
             let result = await Self.runLatexdiff(
                 directory: main.deletingLastPathComponent(), main: main.lastPathComponent,
                 rev: commit.hash, buildCommand: buildCommand)
-            guard projectGeneration == generation else { return }
+            guard !Task.isCancelled, projectGeneration == generation, gitRuntime.operationID == request else { return }
+            gitRuntime.operationTask = nil
             gitBusy = false
             switch result {
             case let .success(pdf): NSWorkspace.shared.open(pdf)
@@ -810,6 +1121,7 @@ extension WorkspaceModel {
         let generation = projectGeneration
         let projectRoot = projectURL
         let remoteSync = remote?.sync
+        let initialMessage = gitCommitMessage
         let request = UUID()
         gitRuntime.suggestID = request
         gitSuggestBusy = true
@@ -856,7 +1168,9 @@ extension WorkspaceModel {
                 guard !Task.isCancelled, projectGeneration == generation, gitRuntime.suggestID == request else { return }
                 let text = Self.cleanedCommitMessage(String(decoding: result.standardOutput, as: UTF8.self))
                 if result.termination == .exited(code: 0), !text.isEmpty {
-                    gitCommitMessage = text
+                    if gitCommitMessage == initialMessage {
+                        gitCommitMessage = text
+                    }
                 } else {
                     let detail = String(decoding: result.standardError, as: UTF8.self)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -916,7 +1230,13 @@ struct GitIntegrationView: View {
     @ObservedObject var workspace: WorkspaceModel
     /// Observed so Appearance → Editor Font Size resizes the pane live.
     @ObservedObject private var appearance = AppearanceSettings.shared
-    @State private var discardTarget: GitChange?
+    private struct DiscardPrompt {
+        let change: GitChange
+        let root: String
+        let snapshotTask: Task<Swift.Result<String, String>, Never>
+    }
+
+    @State private var discardPrompt: DiscardPrompt?
     @State private var dropStashTarget: GitStashEntry?
     @State private var showNewBranch = false
     @State private var newBranchName = ""
@@ -972,21 +1292,32 @@ struct GitIntegrationView: View {
         .confirmationDialog(
             "git.discard",
             isPresented: Binding(
-                get: { discardTarget != nil },
-                set: { if !$0 { discardTarget = nil } }
+                get: { discardPrompt != nil },
+                set: {
+                    if !$0 {
+                        discardPrompt?.snapshotTask.cancel()
+                        discardPrompt = nil
+                    }
+                }
             )
         ) {
             Button("git.discard", role: .destructive) {
-                if let target = discardTarget { workspace.discardGit(target) }
+                if let prompt = discardPrompt {
+                    discardPrompt = nil
+                    workspace.discardGit(prompt.change, expectedRoot: prompt.root, snapshotTask: prompt.snapshotTask)
+                }
             }
-            Button("git.cancel", role: .cancel) {}
+            Button("git.cancel", role: .cancel) {
+                discardPrompt?.snapshotTask.cancel()
+                discardPrompt = nil
+            }
         } message: {
-            if let target = discardTarget {
+            if let prompt = discardPrompt {
                 Text(String(
-                    format: String(localized: target.kind == .untracked
+                    format: String(localized: GitSupport.discardDeletesFile(prompt.change)
                         ? "git.discard_confirm_untracked"
                         : "git.discard_confirm"),
-                    target.path
+                    prompt.change.path
                 ))
             }
         }
@@ -1017,15 +1348,6 @@ struct GitIntegrationView: View {
             Image(systemName: "arrow.triangle.branch")
                 .font(.largeTitle)
                 .foregroundStyle(.secondary)
-            Text("git.no_repo")
-                .foregroundStyle(.secondary)
-            if workspace.projectURL != nil {
-                Button("git.init") { workspace.initGit() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .accessibilityIdentifier("pitex.git.init")
-                    .disabled(workspace.gitBusy || workspace.gitRefreshInFlight)
-            }
             if let error = workspace.gitError {
                 Text(verbatim: error)
                     .font(gitFont())
@@ -1033,6 +1355,19 @@ struct GitIntegrationView: View {
                     .lineLimit(3)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 20)
+                Button("git.refresh") { workspace.refreshGit() }
+                    .controlSize(.small)
+                    .disabled(workspace.gitBusy || workspace.gitRefreshInFlight)
+            } else {
+                Text("git.no_repo")
+                    .foregroundStyle(.secondary)
+                if workspace.projectURL != nil {
+                    Button("git.init") { workspace.initGit() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("pitex.git.init")
+                        .disabled(workspace.gitBusy || workspace.gitRefreshInFlight)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1078,6 +1413,15 @@ struct GitIntegrationView: View {
             if workspace.gitBusy {
                 ProgressView()
                     .controlSize(.small)
+                Button {
+                    workspace.cancelGitOperation()
+                } label: {
+                    Image(systemName: "xmark.circle")
+                        .font(gitFont())
+                }
+                .buttonStyle(.borderless)
+                .help("git.cancel")
+                .accessibilityIdentifier("pitex.git.cancel")
             }
             toolbarButton("arrow.down.to.line", help: "git.pull") {
                 workspace.pullGit()
@@ -1257,6 +1601,7 @@ struct GitIntegrationView: View {
             }
             .buttonStyle(.borderless)
             .help(String(localized: "git.open_file"))
+            .disabled(change.kind == .deleted || change.path.hasSuffix("/"))
             if change.kind == .conflicted {
                 Button("git.resolve_ours") { workspace.resolveGitConflict(change, ours: true) }
                     .buttonStyle(.bordered)
@@ -1272,7 +1617,15 @@ struct GitIntegrationView: View {
             } else {
                 actionButton("plus", help: "git.stage") { workspace.stageGit(change) }
             }
-            actionButton("arrow.uturn.backward", help: "git.discard") { discardTarget = change }
+            actionButton("arrow.uturn.backward", help: "git.discard") {
+                guard let root = workspace.gitStatus?.root else { return }
+                let remoteSync = workspace.remote?.sync
+                let snapshotTask = Task {
+                    await GitRunner.rowSnapshot(change, in: URL(fileURLWithPath: root), remote: remoteSync)
+                }
+                discardPrompt?.snapshotTask.cancel()
+                discardPrompt = DiscardPrompt(change: change, root: root, snapshotTask: snapshotTask)
+            }
         }
     }
 
@@ -1309,6 +1662,7 @@ struct GitIntegrationView: View {
                     .frame(height: 42)
                     .onKeyPress(keys: [.return]) { press in
                         guard press.modifiers == .command else { return .ignored }
+                        guard !workspace.gitBusy, !workspace.gitRefreshInFlight else { return .handled }
                         workspace.commitGit()
                         return .handled
                     }
@@ -1343,6 +1697,7 @@ struct GitIntegrationView: View {
                 .disabled(
                     workspace.gitCommitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         || workspace.gitBusy
+                        || workspace.gitRefreshInFlight
                         || !status.hasCommittableChanges
                 )
                 .accessibilityIdentifier("pitex.git.commit")
