@@ -3118,7 +3118,7 @@ final class WorkspaceModel: ObservableObject {
         guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
         let fd = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return false }
-        defer { _ = close(fd) }
+        defer { _ = Darwin.close(fd) }
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
         var header = [UInt8](repeating: 0, count: 4)
         let count = Darwin.read(fd, &header, 4)

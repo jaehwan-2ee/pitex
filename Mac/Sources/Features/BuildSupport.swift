@@ -520,10 +520,7 @@ struct TeXProjectResolver {
             guard let data = try? RegularFile.read(recorder, maxBytes: WorkspaceModel.maxTextBytes) else { continue }
             let recorded = SubmissionBundle.recordedProjectInputs(String(decoding: data, as: UTF8.self), root: base)
             recorded.inputs.forEach(push)
-            for file in recorded.missing {
-                let rel = file.path.hasPrefix(base.path + "/") ? String(file.path.dropFirst(base.path.count + 1)) : file.lastPathComponent
-                if !missing.contains(rel) { missing.append(rel) }
-            }
+            recorded.missing.forEach(push)
         }
         for file in absent {
             if read.contains(file.path) {
