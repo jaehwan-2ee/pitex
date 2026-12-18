@@ -333,6 +333,14 @@ function handle(msg) {
       return;
     }
     case "session/set_config_option":
+      if (msg.params.configId === "model" && process.env.FAKE_REJECT_MODEL && msg.params.value === process.env.FAKE_REJECT_MODEL) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "model not available" } });
+        return;
+      }
+      if (msg.params.configId === "thought_level" && process.env.FAKE_REJECT_EFFORT && msg.params.value === process.env.FAKE_REJECT_EFFORT) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "effort not available" } });
+        return;
+      }
       if (msg.params.configId === "mode" && !sticky) mode = msg.params.value;
       if (msg.params.configId === "model") model = msg.params.value;
       if (msg.params.configId === "thought_level") effort = msg.params.value;
@@ -1571,5 +1579,57 @@ test("agy fails closed when permission settings cannot be isolated", { timeout: 
   } finally {
     await broken.stop();
     rmSync(prepared.dir, { recursive: true, force: true });
+  }
+});
+
+test("agy restores previous model and thinking level when config changes are rejected", { timeout: 20_000 }, async () => {
+  const booted = await boot(prepare({ FAKE_REJECT_MODEL: "bad-model", FAKE_REJECT_EFFORT: "bad-effort" }));
+  const { adapter, host, events, responses, record } = booted;
+  try {
+    await adapter.handleCommand({ type: "set_model", id: "m-bad", modelId: "bad-model" }, host);
+    assert.equal(response(responses, "m-bad").success, false);
+    assert.match(String(response(responses, "m-bad").error), /model not available/);
+
+    await adapter.handleCommand({ type: "set_thinking_level", id: "e-bad", level: "bad-effort" }, host);
+    assert.equal(response(responses, "e-bad").success, false);
+    assert.match(String(response(responses, "e-bad").error), /effort not available/);
+
+    await adapter.handleCommand({ type: "get_state", id: "st-1" }, host);
+    const st1 = response(responses, "st-1").data as { model: { id: string } | null; thinkingLevel: string | null };
+    assert.equal(st1.model?.id, "gemini-x");
+    assert.equal(st1.thinkingLevel, "high");
+
+    // Starting a new session must not retry the rejected model or thinking level.
+    const beforeNew1 = traffic(record).length;
+    await adapter.handleCommand({ type: "new_session", id: "fresh-1" }, host);
+    assert.equal(response(responses, "fresh-1").success, true);
+    await adapter.handleCommand({ type: "prompt", id: "p-1", message: "usage" }, host);
+    assert.equal(response(responses, "p-1").success, true);
+    await waitUntil("turn 1", () => count(events, "agent_end") === 1);
+    const afterNew1 = traffic(record).slice(beforeNew1).filter((line) => line.method === "session/set_config_option");
+    assert.equal(afterNew1.some((line) => line.params.value === "bad-model" || line.params.value === "bad-effort"), false);
+
+    // An accepted change followed by a rejected change keeps the accepted value and pushes it on a new session.
+    await adapter.handleCommand({ type: "set_thinking_level", id: "e-ok", level: "low" }, host);
+    assert.equal(response(responses, "e-ok").success, true);
+    await adapter.handleCommand({ type: "set_thinking_level", id: "e-bad-2", level: "bad-effort" }, host);
+    assert.equal(response(responses, "e-bad-2").success, false);
+
+    await adapter.handleCommand({ type: "get_state", id: "st-2" }, host);
+    const st2 = response(responses, "st-2").data as { model: { id: string } | null; thinkingLevel: string | null };
+    assert.equal(st2.model?.id, "gemini-x");
+    assert.equal(st2.thinkingLevel, "low");
+
+    const beforeNew2 = traffic(record).length;
+    await adapter.handleCommand({ type: "new_session", id: "fresh-2" }, host);
+    assert.equal(response(responses, "fresh-2").success, true);
+    await adapter.handleCommand({ type: "prompt", id: "p-2", message: "usage" }, host);
+    assert.equal(response(responses, "p-2").success, true);
+    await waitUntil("turn 2", () => count(events, "agent_end") === 2);
+    const afterNew2 = traffic(record).slice(beforeNew2).filter((line) => line.method === "session/set_config_option");
+    assert.equal(afterNew2.some((line) => line.params.configId === "thought_level" && line.params.value === "low"), true);
+    assert.equal(afterNew2.some((line) => line.params.value === "bad-effort"), false);
+  } finally {
+    await shutdown(booted);
   }
 });

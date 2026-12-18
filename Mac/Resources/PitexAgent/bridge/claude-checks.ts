@@ -1785,3 +1785,65 @@ test("claude reports no steer, a stray steer is pushed at once, images ride as b
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("claude rejects failed model and thinking changes and keeps the last accepted state", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-config-reject-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const baseQuery = scriptedQuery(opened, "record");
+  const adapter = new ClaudeAdapter({
+    query: (args) => {
+      const handle = baseQuery(args);
+      handle.setModel = async (model?: string) => {
+        if (model === "rejected-model") throw new Error("model not available");
+      };
+      handle.applyFlagSettings = async (settings: { effortLevel?: string }) => {
+        if (settings.effortLevel === "high") throw new Error("effort not supported");
+      };
+      return handle;
+    },
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const collected = collect();
+  const byId = (id: string) => collected.responses.find((item) => item.id === id);
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+
+    await adapter.handleCommand({ type: "set_model", id: "m-bad-1", modelId: "rejected-model" }, collected.host);
+    assert.equal(byId("m-bad-1")?.success, false);
+    assert.match(String(byId("m-bad-1")?.error), /model not available/);
+
+    await adapter.handleCommand({ type: "set_thinking_level", id: "e-bad-1", level: "high" }, collected.host);
+    assert.equal(byId("e-bad-1")?.success, false);
+    assert.match(String(byId("e-bad-1")?.error), /effort not supported/);
+
+    await adapter.handleCommand({ type: "get_state", id: "st-1" }, collected.host);
+    const st1 = byId("st-1")?.data as { model: { id: string } | null; thinkingLevel: string };
+    assert.equal(st1.model?.id, "claude-sonnet-4-5");
+    assert.equal(st1.thinkingLevel, "medium");
+
+    await adapter.handleCommand({ type: "set_model", id: "m-ok", modelId: "claude-opus-4-7" }, collected.host);
+    assert.equal(byId("m-ok")?.success, true);
+    await adapter.handleCommand({ type: "set_thinking_level", id: "e-ok", level: "low" }, collected.host);
+    assert.equal(byId("e-ok")?.success, true);
+
+    await adapter.handleCommand({ type: "set_model", id: "m-bad-2", modelId: "rejected-model" }, collected.host);
+    assert.equal(byId("m-bad-2")?.success, false);
+    await adapter.handleCommand({ type: "set_thinking_level", id: "e-bad-2", level: "high" }, collected.host);
+    assert.equal(byId("e-bad-2")?.success, false);
+
+    await adapter.handleCommand({ type: "get_state", id: "st-2" }, collected.host);
+    const st2 = byId("st-2")?.data as { model: { id: string } | null; thinkingLevel: string };
+    assert.equal(st2.model?.id, "claude-opus-4-7");
+    assert.equal(st2.thinkingLevel, "low");
+
+    await adapter.handleCommand({ type: "new_session", id: "fresh" }, collected.host);
+    assert.equal(byId("fresh")?.success, true);
+    assert.equal(opened[1].options.model, "claude-opus-4-7");
+    assert.equal(opened[1].options.effort, "low");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
