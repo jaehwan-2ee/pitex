@@ -62,6 +62,130 @@ pub fn is_contained_in_root(root_real: &str, candidate_real: &str) -> bool {
     candidate.starts_with(root) && candidate != root
 }
 
+pub fn default_extension_for_kind(kind: u32) -> Option<&'static str> {
+    match kind {
+        5784916 => Some(".tex"),    // TXP_KIND_TEX
+        4410949 => Some(".enc"),    // TXP_KIND_ENC
+        1346456902 => Some(".map"), // TXP_KIND_FONT_MAP
+        5064276 => Some(".tfm"),    // TXP_KIND_TFM
+        18006 => Some(".vf"),       // TXP_KIND_VF
+        4609108 => Some(".ttf"),    // TXP_KIND_TRUE_TYPE
+        827349332 => Some(".pfb"),  // TXP_KIND_TYPE1
+        4609103 => Some(".otf"),    // TXP_KIND_OPEN_TYPE
+        _ => None,
+    }
+}
+
+static PROJECT_PATHS: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+pub fn set_project_paths(root: &str, main_dir: &str) {
+    if let Ok(mut guard) = PROJECT_PATHS.lock() {
+        *guard = Some((root.to_string(), main_dir.to_string()));
+    }
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+        if let Ok(mut canon) = std::fs::canonicalize(cur) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return Some(canon);
+        }
+    }
+    None
+}
+
+pub fn canonical_vfs_key(root: &str, main_dir: &str, raw_path: &str) -> String {
+    let mut trimmed = raw_path;
+    if let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest.trim_start_matches('/');
+    }
+    if trimmed.is_empty() || trimmed == "stdout" {
+        return trimmed.to_string();
+    }
+    let fallback_cwd = if main_dir.is_empty() {
+        std::env::current_dir()
+            .ok()
+            .and_then(|d| std::fs::canonicalize(&d).ok().or(Some(d)))
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let eff_main_dir = if !main_dir.is_empty() {
+        main_dir
+    } else {
+        fallback_cwd.as_str()
+    };
+    let eff_root = if !root.is_empty() {
+        root
+    } else {
+        eff_main_dir
+    };
+    let candidate = if Path::new(trimmed).is_absolute() {
+        std::path::PathBuf::from(trimmed)
+    } else if !eff_main_dir.is_empty() {
+        Path::new(eff_main_dir).join(trimmed)
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+    let Some(canon) = canonicalize_existing_prefix(&candidate) else {
+        return trimmed.to_string();
+    };
+    let canon_str = canon.to_string_lossy();
+    if eff_root.is_empty() || eff_main_dir.is_empty() {
+        return canon_str.into_owned();
+    }
+    vfs_key_for_path(eff_root, eff_main_dir, canon_str.as_ref())
+}
+
+pub fn canonical_vfs_key_for_engine(raw_path: &str) -> String {
+    let (root, main_dir) = PROJECT_PATHS
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default();
+    canonical_vfs_key(&root, &main_dir, raw_path)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GenerationBudgetExceeded {
+    IdleTimeout,
+    WallTimeBudget,
+    PageBudget,
+}
+
+pub fn check_generation_budget(
+    idle_ms: i64,
+    elapsed_ms: i64,
+    pages: i32,
+    max_idle_ms: i64,
+    max_wall_ms: i64,
+    max_pages: i32,
+) -> Option<GenerationBudgetExceeded> {
+    if max_idle_ms > 0 && idle_ms > max_idle_ms {
+        return Some(GenerationBudgetExceeded::IdleTimeout);
+    }
+    if max_pages > 0 && pages > max_pages {
+        return Some(GenerationBudgetExceeded::PageBudget);
+    }
+    if max_wall_ms > 0 && elapsed_ms > max_wall_ms {
+        return Some(GenerationBudgetExceeded::WallTimeBudget);
+    }
+    None
+}
+
 pub const MAX_AUX_READ_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn read_regular_file_bounded(
@@ -2713,5 +2837,88 @@ mod tests {
             _ => None,
         });
         assert!(prepared.files.contains_key("main.tex"));
+    }
+
+    #[test]
+    fn default_extension_for_kind_matches_xetex_formats() {
+        assert_eq!(default_extension_for_kind(5784916), Some(".tex"));
+        assert_eq!(default_extension_for_kind(4410949), Some(".enc"));
+        assert_eq!(default_extension_for_kind(1346456902), Some(".map"));
+        assert_eq!(default_extension_for_kind(5064276), Some(".tfm"));
+        assert_eq!(default_extension_for_kind(18006), Some(".vf"));
+        assert_eq!(default_extension_for_kind(4609108), Some(".ttf"));
+        assert_eq!(default_extension_for_kind(827349332), Some(".pfb"));
+        assert_eq!(default_extension_for_kind(4609103), Some(".otf"));
+        assert_eq!(default_extension_for_kind(1380471887), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_vfs_key_resolves_symlink_aliases_to_override_identity() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let unique = format!(
+            "pitex-canon-vfs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(dir.join("chapters")).unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("chapters/intro.tex"), "hello").unwrap();
+        symlink(dir.join("chapters"), dir.join("Chapters")).unwrap();
+
+        let root_real = fs::canonicalize(&dir).unwrap();
+        let root_str = root_real.to_string_lossy().into_owned();
+        let sub_str = root_real.join("sub").to_string_lossy().into_owned();
+
+        assert_eq!(
+            canonical_vfs_key(&root_str, &root_str, "Chapters/intro.tex"),
+            "chapters/intro.tex"
+        );
+        assert_eq!(
+            canonical_vfs_key(&root_str, &root_str, "./Chapters/intro.tex"),
+            "chapters/intro.tex"
+        );
+        assert_eq!(
+            canonical_vfs_key(&root_str, &root_str, "Chapters/unsaved.tex"),
+            "chapters/unsaved.tex"
+        );
+        assert_eq!(
+            canonical_vfs_key(&root_str, &sub_str, "../Chapters/intro.tex"),
+            "../chapters/intro.tex"
+        );
+        assert_eq!(canonical_vfs_key(&root_str, &root_str, "stdout"), "stdout");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_generation_budget_enforces_idle_wall_and_page_limits() {
+        assert_eq!(
+            check_generation_budget(1_000, 5_000, 100, 20_000, 30_000, 5_000),
+            None
+        );
+        assert_eq!(
+            check_generation_budget(20_000, 30_000, 5_000, 20_000, 30_000, 5_000),
+            None
+        );
+        assert_eq!(
+            check_generation_budget(20_001, 5_000, 10, 20_000, 30_000, 5_000),
+            Some(GenerationBudgetExceeded::IdleTimeout)
+        );
+        // Infinite loop making forward progress (idle == 0) still trips page budget.
+        assert_eq!(
+            check_generation_budget(0, 2_500, 5_001, 20_000, 30_000, 5_000),
+            Some(GenerationBudgetExceeded::PageBudget)
+        );
+        // Infinite loop making forward progress without shipping pages still trips wall-time budget.
+        assert_eq!(
+            check_generation_budget(0, 30_001, 10, 20_000, 30_000, 5_000),
+            Some(GenerationBudgetExceeded::WallTimeBudget)
+        );
     }
 }

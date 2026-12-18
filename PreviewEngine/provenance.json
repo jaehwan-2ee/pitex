@@ -435,7 +435,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/driver/engine_tex.rs",
-   "sha256": "7ecf8203529a5e1836d371d9eb0f8d41e245525d91542c26f5ef6e73cf741a8e",
+   "sha256": "baf396fc5456d140d8315f17e45cbf00a9fd120404778a1b88ba10a22e75f4cc",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -503,7 +503,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/linux/driver/main.rs",
-   "sha256": "02d0e60e3bc2961e80c6d435df82536f333537a2dddd83dbc6e2af1fed2c48f1",
+   "sha256": "abdc50a369520809e32bd75b6333c6555972cf019b5e09cfd620525ee9e9ffb7",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/main.c",
@@ -1044,7 +1044,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/driver/engine_tex.rs",
-   "sha256": "c9f00a3b17a87d83ea6e487f061f1a210f6183cbe15acc037439341fe37c2e83",
+   "sha256": "9e13102595b263a7b43c8f8bb6ca373d695cd191fbb3485e29043a5ba9822ef0",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -1112,7 +1112,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/driver/main.rs",
-   "sha256": "26d6341cb11e22f89d78d7910517f695dd99d4c7e8d817f17134394599d92f0a",
+   "sha256": "dbca3ed0a8ade0e4bd74491e0c8594f086c2c3da58966b7e2d47de2206047c65",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/main.c",
@@ -1694,7 +1694,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/embedded_aux.rs",
-   "sha256": "6772ae4ce92aa83628054d8ac97cad8828c226eb2de9731c1e507a65403efd91"
+   "sha256": "991e0fe185dfc72a98d0ed55497baaab98f98953b15b85d02f3f12699ae86217"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",

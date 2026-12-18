@@ -700,6 +700,8 @@ pub const MAX_RERUNS: ::core::ffi::c_int = 5 as ::core::ffi::c_int;
 pub const MAX_UNRELEASED: ::core::ffi::c_int = 4 as ::core::ffi::c_int;
 pub const INTERMEDIATE_INTERVAL_MS: ::core::ffi::c_int = 350 as ::core::ffi::c_int;
 pub const WATCHDOG_MS: ::core::ffi::c_int = 20000 as ::core::ffi::c_int;
+pub const MAX_GENERATION_MS: ::core::ffi::c_longlong = 30000 as ::core::ffi::c_longlong;
+pub const MAX_GENERATION_PAGES: ::core::ffi::c_int = 5000 as ::core::ffi::c_int;
 pub const LOG_CAP: ::core::ffi::c_int = (8 as ::core::ffi::c_int)
     << 20 as ::core::ffi::c_int;
 static mut cfg: C2RustUnnamed_11 = C2RustUnnamed_11 {
@@ -1069,6 +1071,7 @@ static mut rerun_count: ::core::ffi::c_int = 0;
 static mut was_running: bool = false;
 static mut crash_retried: bool = false;
 static mut watchdog_killed: bool = false;
+static mut watchdog_reason: Option<crate::embedded_aux::GenerationBudgetExceeded> = None;
 static mut artifacts: [artifact; 4] = [artifact { seq: 0, used: false }; 4];
 unsafe extern "C" fn unreleased_count() -> ::core::ffi::c_int {
     let mut n: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
@@ -2324,6 +2327,12 @@ unsafe extern "C" fn upd_clear() {
 static mut engine_started: bool = false;
 unsafe extern "C" fn apply_update() {
     if engine.is_null() {
+        let root_s = std::ffi::CStr::from_ptr(&raw const cfg.root as *const ::core::ffi::c_char)
+            .to_string_lossy();
+        let main_dir_s =
+            std::ffi::CStr::from_ptr(&raw const cfg.main_dir as *const ::core::ffi::c_char)
+                .to_string_lossy();
+        crate::embedded_aux::set_project_paths(root_s.as_ref(), main_dir_s.as_ref());
         engine = txp_engine_new(
             &raw mut cfg.engine as *mut ::core::ffi::c_char,
             b"\0" as *const u8 as *const ::core::ffi::c_char,
@@ -2397,18 +2406,39 @@ unsafe extern "C" fn apply_update() {
             Some((ptr, len)) => interpret_open(key_cstr.as_ptr(), ptr, len),
         }
     }
+    for (key_str, text) in AUX_ORIGINAL_BUFFERS.iter() {
+        if AUX_GENERATED_FILES.contains(key_str) {
+            continue;
+        }
+        if let Ok(key_cstr) = std::ffi::CString::new(key_str.as_str()) {
+            let e = filesystem_lookup(txp_engine_fs(engine), key_cstr.as_ptr());
+            let needs_sync = e.is_null()
+                || (*e).edit_data.is_null()
+                || (*e).edit_data_from_convergence
+                || std::slice::from_raw_parts((*(*e).edit_data).data, (*(*e).edit_data).len)
+                    != text.as_bytes();
+            if needs_sync {
+                interpret_open(
+                    key_cstr.as_ptr(),
+                    text.as_ptr() as *const ::core::ffi::c_void,
+                    text.len(),
+                );
+            }
+        }
+    }
     let mut changed: bool = txp_engine_end_changes(engine);
     generation = upd.generation;
     upd_clear();
     if changed as ::core::ffi::c_int != 0 || !engine_started {
         engine_started = true_0 != 0;
         current_seq = 0 as ::core::ffi::c_int;
-        generation_start_ms = now_ms();
         rerun_count = 0 as ::core::ffi::c_int;
         crash_retried = false_0 != 0;
         watchdog_killed = false_0 != 0;
+        watchdog_reason = None;
         published_pages_this_pass = 0 as ::core::ffi::c_int;
         txp_engine_step(engine, true_0 != 0);
+        generation_start_ms = now_ms();
         was_running = txp_engine_get_status(engine) as ::core::ffi::c_uint
             == DOC_RUNNING as ::core::ffi::c_int as ::core::ffi::c_uint;
     } else if txp_engine_get_status(engine) as ::core::ffi::c_uint
@@ -2573,17 +2603,30 @@ unsafe extern "C" fn on_pass_end() {
         return;
     }
     let mut log: *mut tbuf = txp_engine_log(engine);
+    if watchdog_killed {
+        let msg: *const ::core::ffi::c_char = match watchdog_reason {
+            Some(crate::embedded_aux::GenerationBudgetExceeded::PageBudget) => {
+                b"TeX exceeded the 5000-page preview limit (possible infinite loop). Edit the document to retry.\0"
+                    as *const u8 as *const ::core::ffi::c_char
+            }
+            Some(crate::embedded_aux::GenerationBudgetExceeded::WallTimeBudget) => {
+                b"TeX exceeded the 30-second preview time budget (possible infinite loop). Edit the document to retry.\0"
+                    as *const u8 as *const ::core::ffi::c_char
+            }
+            _ => {
+                b"TeX made no progress for 20 seconds (possible infinite loop). Edit the document to retry.\0"
+                    as *const u8 as *const ::core::ffi::c_char
+            }
+        };
+        emit_failed(
+            log,
+            b"stuck\0" as *const u8 as *const ::core::ffi::c_char,
+            msg,
+        );
+        return;
+    }
     let mut finished: bool = log_finished(log);
     if !finished {
-        if watchdog_killed {
-            emit_failed(
-                log,
-                b"stuck\0" as *const u8 as *const ::core::ffi::c_char,
-                b"TeX made no progress for 20 seconds (possible infinite loop). Edit the document to retry.\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-            );
-            return;
-        }
         if !crash_retried {
             crash_retried = true_0 != 0;
             fprintf(
@@ -2696,12 +2739,34 @@ unsafe extern "C" fn run_engine_slice() {
     if txp_engine_get_status(engine) as ::core::ffi::c_uint
         == DOC_RUNNING as ::core::ffi::c_int as ::core::ffi::c_uint
     {
-        if txp_engine_idle_ms(engine) > WATCHDOG_MS {
+        let idle_ms = txp_engine_idle_ms(engine) as i64;
+        let elapsed_ms = (now_ms() - generation_start_ms) as i64;
+        let pages = xdv_index_page_count(txp_engine_xdv(engine));
+        if let Some(reason) = crate::embedded_aux::check_generation_budget(
+            idle_ms,
+            elapsed_ms,
+            pages,
+            WATCHDOG_MS as i64,
+            MAX_GENERATION_MS as i64,
+            MAX_GENERATION_PAGES,
+        ) {
+            let reason_str: *const ::core::ffi::c_char = match reason {
+                crate::embedded_aux::GenerationBudgetExceeded::IdleTimeout => {
+                    b"no engine progress\0" as *const u8 as *const ::core::ffi::c_char
+                }
+                crate::embedded_aux::GenerationBudgetExceeded::WallTimeBudget => {
+                    b"generation time budget exceeded\0" as *const u8 as *const ::core::ffi::c_char
+                }
+                crate::embedded_aux::GenerationBudgetExceeded::PageBudget => {
+                    b"generation page budget exceeded\0" as *const u8 as *const ::core::ffi::c_char
+                }
+            };
             fprintf(
                 stderr,
-                b"[driver] watchdog: no engine progress, killing\n\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"[driver] watchdog: %s, killing\n\0" as *const u8 as *const ::core::ffi::c_char,
+                reason_str,
             );
+            watchdog_reason = Some(reason);
             watchdog_killed = true_0 != 0;
             txp_engine_kill_running(engine);
         } else {
