@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[path = "anchors.rs"]
 mod anchors;
@@ -29,16 +29,86 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// The companion file synctex itself reads for `pdf`: the plain `.synctex`
-/// when present, else the `.gz` (upstream's open order), so the fingerprint,
-/// the parsed index and the CLI all describe the same file.
+fn companion_has_input(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut raw = Vec::new();
+    let _ = file.take(8_192).read_to_end(&mut raw);
+    let text = if path.extension().and_then(|ext| ext.to_str()) == Some("gz") {
+        let mut decoded = Vec::new();
+        let decoder = flate2::read::MultiGzDecoder::new(raw.as_slice());
+        let _ = decoder.take(8_192).read_to_end(&mut decoded);
+        if decoded.is_empty() {
+            return false;
+        }
+        String::from_utf8_lossy(&decoded).into_owned()
+    } else {
+        String::from_utf8_lossy(&raw).into_owned()
+    };
+    text.lines().any(|line| {
+        let Some(body) = line.strip_prefix("Input:") else {
+            return false;
+        };
+        let Some((tag, recorded)) = body.split_once(':') else {
+            return false;
+        };
+        tag.trim().parse::<i64>().is_ok() && !recorded.trim().is_empty()
+    })
+}
+
+fn companion_file_usable(path: &Path, pdf_mtime: Option<SystemTime>) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    if let (Some(pdf_mtime), Ok(sync_mtime)) = (pdf_mtime, meta.modified()) {
+        if sync_mtime
+            .checked_add(Duration::from_secs(2))
+            .is_some_and(|limit| limit < pdf_mtime)
+        {
+            return false;
+        }
+    }
+    companion_has_input(path)
+}
+
+/// Returns the validated `.synctex` or `.synctex.gz` companion for `pdf`,
+/// preferring a usable (non-empty, non-stale, input-bearing) companion so an
+/// empty or corrupt plain `.synctex` never masks a valid `.synctex.gz`.
+pub fn usable_companion_path(pdf: &Path) -> Option<PathBuf> {
+    let pdf_mtime = std::fs::metadata(pdf).and_then(|meta| meta.modified()).ok();
+    let plain = pdf.with_extension("synctex");
+    if companion_file_usable(&plain, pdf_mtime) {
+        return Some(plain);
+    }
+    let gz = pdf.with_extension("synctex.gz");
+    if companion_file_usable(&gz, pdf_mtime) {
+        return Some(gz);
+    }
+    None
+}
+
+/// The companion file to use for `pdf`: prefers a validated usable companion
+/// (plain `.synctex`, then `.synctex.gz`), falling back to upstream's open
+/// order when neither validates so callers see the same path for fingerprint,
+/// parsed index, and CLI queries.
 pub fn metadata_path(pdf: &Path) -> PathBuf {
     let plain = pdf.with_extension("synctex");
-    if plain.is_file() {
-        plain
-    } else {
-        pdf.with_extension("synctex.gz")
+    let gz = pdf.with_extension("synctex.gz");
+    if !plain.is_file() {
+        return gz;
     }
+    let pdf_mtime = std::fs::metadata(pdf).and_then(|meta| meta.modified()).ok();
+    if companion_file_usable(&plain, pdf_mtime) {
+        return plain;
+    }
+    if gz.is_file() {
+        return gz;
+    }
+    plain
 }
 
 /// That file's bytes, decompressed.
@@ -200,8 +270,7 @@ impl Drop for CliWorkspace {
     }
 }
 
-#[cfg(test)]
-fn private_directory() -> io::Result<PathBuf> {
+pub(crate) fn private_directory() -> io::Result<PathBuf> {
     private_directory_in(&std::env::temp_dir())
 }
 

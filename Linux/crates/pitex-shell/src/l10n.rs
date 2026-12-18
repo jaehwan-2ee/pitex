@@ -105,26 +105,34 @@ pub fn resolve_language(setting: AppLanguage) -> &'static str {
         AppLanguage::ZhHans => "zh-Hans",
         AppLanguage::Es => "es",
         AppLanguage::System => {
-            let raw = std::env::var("LANGUAGE")
-                .or_else(|_| std::env::var("LC_ALL"))
-                .or_else(|_| std::env::var("LANG"))
-                .unwrap_or_default();
-            let code = raw
-                .split(['.', ':', '_'])
-                .next()
-                .unwrap_or("en")
-                .to_lowercase();
-            match code.as_str() {
-                "ko" => "ko",
-                "ja" => "ja",
-                "vi" => "vi",
-                "ru" => "ru",
-                "es" => "es",
-                "zh" => "zh-Hans",
-                _ => "en",
-            }
+            let names = gtk4::glib::language_names();
+            resolve_system_language(names.iter().map(|name| name.as_str()))
         }
     }
+}
+
+/// Maps an ordered list of BCP-47 / POSIX locale names (such as
+/// `glib::language_names()`) to the first supported UI language, falling back
+/// to `"en"`.
+fn resolve_system_language<'a>(names: impl IntoIterator<Item = &'a str>) -> &'static str {
+    for raw in names {
+        let code = raw
+            .split(['.', ':', '_', '-', '@'])
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        match code.as_str() {
+            "en" | "c" | "posix" => return "en",
+            "ko" => return "ko",
+            "ja" => return "ja",
+            "vi" => return "vi",
+            "ru" => return "ru",
+            "es" => return "es",
+            "zh" => return "zh-Hans",
+            _ => continue,
+        }
+    }
+    "en"
 }
 
 /// `String(localized:)` — look up `key` in `language` with English fallback,
@@ -202,7 +210,7 @@ fn substitute_args(template: &str, args: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_strings, substitute_args};
+    use super::{parse_strings, resolve_system_language, substitute_args};
 
     #[test]
     fn parses_unicode_escapes() {
@@ -248,5 +256,16 @@ mod tests {
         assert_eq!(substitute_args("100%% done %@", &["x"]), "100% done x");
         // Unknown or out-of-range specifiers stay literal.
         assert_eq!(substitute_args("%9$@ %x %", &["a"]), "%9$@ %x %");
+    }
+
+    #[test]
+    fn resolve_system_language_uses_first_supported_locale() {
+        assert_eq!(resolve_system_language(["ko_KR.UTF-8", "ko", "C"]), "ko");
+        assert_eq!(resolve_system_language(["fr_FR", "fr", "ja_JP", "C"]), "ja");
+        assert_eq!(resolve_system_language(["en_US", "en", "ko_KR"]), "en");
+        assert_eq!(resolve_system_language(["zh-Hans", "zh", "C"]), "zh-Hans");
+        assert_eq!(resolve_system_language(["es_MX@euro", "C"]), "es");
+        assert_eq!(resolve_system_language(["", "C"]), "en");
+        assert_eq!(resolve_system_language(["de_DE", "fr_FR"]), "en");
     }
 }

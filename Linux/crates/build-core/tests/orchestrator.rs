@@ -1,5 +1,4 @@
 //! Port of `Packages/TexCore/Tests/TexCoreTests/BuildOrchestratorTests.swift`.
-#![cfg(unix)] // POSIX process semantics — the Windows runner is covered by CI builds.
 
 use build_core::*;
 use std::collections::{HashSet, VecDeque};
@@ -17,15 +16,22 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(extra_generated: &[&str]) -> Self {
+    fn unique_root() -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "BuildOrchestratorTests-{}-{nanos}",
+        std::env::temp_dir().join(format!(
+            "BuildOrchestratorTests-{}-{nanos}-{id}",
             std::process::id()
-        ));
+        ))
+    }
+
+    fn new(extra_generated: &[&str]) -> Self {
+        let root = Self::unique_root();
         std::fs::create_dir_all(&root).unwrap();
         let source_url = root.join("main.tex");
         let output_url = root.join("main.pdf");
@@ -55,14 +61,7 @@ impl Fixture {
 
     /// A nested-source project built into `.pitex-live/`.
     fn live(source_path: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "BuildOrchestratorTests-{}-{nanos}",
-            std::process::id()
-        ));
+        let root = Self::unique_root();
         let source_url = root.join(source_path);
         std::fs::create_dir_all(source_url.parent().unwrap()).unwrap();
         std::fs::write(&source_url, "source").unwrap();
@@ -168,13 +167,14 @@ impl FakeExecutor {
 
     fn wait_until_started(&self) {
         let mut state = self.state.lock().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while state.pending.is_none() {
-            let (guard, _) = self
-                .started
-                .wait_timeout(state, std::time::Duration::from_secs(5))
-                .unwrap();
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                panic!("executor never reached the pending state");
+            };
+            let (guard, result) = self.started.wait_timeout(state, remaining).unwrap();
             state = guard;
-            if state.pending.is_none() {
+            if result.timed_out() && state.pending.is_none() {
                 panic!("executor never reached the pending state");
             }
         }
@@ -1077,6 +1077,7 @@ fn live_build_isolates_outputs_and_mirrors_only_tex_subdirectories() {
     assert!(status.contains("manuscript/main.tex"), "{status}");
 }
 
+#[cfg(unix)]
 #[test]
 fn output_child_symlink_escape_is_rejected() {
     let fixture = Fixture::live("manuscript/main.tex");
@@ -1113,6 +1114,7 @@ fn output_child_symlink_escape_is_rejected() {
     let _ = std::fs::remove_dir_all(&escape);
 }
 
+#[cfg(unix)]
 #[test]
 fn output_root_symlink_redirect_is_rejected_and_manual_pdf_survives() {
     let fixture = Fixture::live("manuscript/main.tex");
@@ -1351,6 +1353,7 @@ fn head(path: &std::path::Path) -> [u8; 8] {
 
 /// A restore that fails keeps its backup, and the next build moves it back
 /// before it backs anything up.
+#[cfg(unix)]
 #[test]
 fn a_build_finishes_a_restore_that_never_finished() {
     let fixture = Fixture::new(&[]);
@@ -1914,7 +1917,12 @@ fn run_build(
 fn a_replacement_the_build_did_not_write_survives_a_failed_build() {
     let original = b"%PDF-original".to_vec();
     let edited = b"%PDF-edited-by-other".to_vec();
-    for replacement in ["folder", "link", "saved"] {
+    let replacements: &[&str] = if cfg!(unix) {
+        &["folder", "link", "saved"]
+    } else {
+        &["folder", "saved"]
+    };
+    for &replacement in replacements {
         for oversized in [false, true] {
             for cancel in [false, true] {
                 for writes in [Writes::InPlace, Writes::Placed] {
@@ -1937,6 +1945,7 @@ fn a_replacement_the_build_did_not_write_survives_a_failed_build() {
                                 std::fs::create_dir(&at).unwrap();
                                 std::fs::write(at.join("notes.txt"), "notes").unwrap();
                             }
+                            #[cfg(unix)]
                             "link" => {
                                 std::fs::rename(&at, &moved).unwrap();
                                 std::os::unix::fs::symlink(&other, &at).unwrap();
@@ -2148,6 +2157,7 @@ fn an_untouched_pdf_over_the_cap_is_left_in_place() {
 /// A backup a failed restore kept goes back only over the build's own file:
 /// a PDF another program saved at the output before the next build stays,
 /// and the old PDF moves beside it.
+#[cfg(unix)]
 #[test]
 fn a_kept_backup_never_replaces_a_pdf_saved_before_the_next_build() {
     use std::os::unix::fs::PermissionsExt;
@@ -2189,4 +2199,416 @@ fn a_kept_backup_never_replaces_a_pdf_saved_before_the_next_build() {
     assert_eq!(&head(&kept), b"ORIGINAL");
     assert_eq!(std::fs::metadata(&kept).unwrap().len(), MAX_BUILD_PDF_BYTES + 1);
     assert!(restore_files(&output).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1A behavior tests (R6-01, R6B-52/53/54, R6-11..15, R6B-60, R6-60..62, R6-92)
+
+struct LaunchFailExecutor;
+impl BuildProcessExecuting for LaunchFailExecutor {
+    fn execute(
+        &self,
+        _request: &BuildProcessRequest,
+        _output: &mut (dyn FnMut(BuildProcessOutput) + Send),
+    ) -> Result<BuildProcessResult, BuildProcessExecutorError> {
+        Err(BuildProcessExecutorError::LaunchFailed("ToolNotFound".into()))
+    }
+    fn cancel(&self, _build_id: &BuildID) {}
+}
+
+/// R6-01: BuildTarget::url and BuildLogParser normalize paths using Path
+/// components rather than `{root}/` string prefixing (runs on Windows too).
+#[test]
+fn build_target_url_and_log_parser_accept_native_paths() {
+    let fixture = Fixture::new(&[]);
+    let resolved_pdf = fixture.target.url(&fixture.target.output_pdf_path).unwrap();
+    let expected_pdf = std::fs::canonicalize(&fixture.target.project_root)
+        .unwrap()
+        .join(&fixture.target.output_pdf_path);
+    assert_eq!(resolved_pdf, expected_pdf);
+    assert!(fixture.target.url("../escape.pdf").is_err());
+
+    let mut parser = BuildLogParser::new(&fixture.target.project_root);
+    let issues = parser.consume("./main.tex:5: Undefined control sequence.\n", BuildLogChannel::StandardOutput);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].file.as_deref(), Some("main.tex"));
+    assert_eq!(issues[0].line, Some(5));
+}
+
+/// R6B-52: with no preexisting PDF, a launch failure (tool never ran) must
+/// never unlink a PDF written concurrently by another application.
+#[test]
+fn launch_failure_never_unlinks_concurrent_pdf() {
+    let fixture = Fixture::new(&[]);
+    let orchestrator = BuildOrchestrator::new(LaunchFailExecutor);
+    orchestrator.select(fixture.target.clone(), pdflatex()).unwrap();
+    let at = fixture.output_url.clone();
+    let handler: EventHandler = Arc::new(move |event| {
+        if matches!(event, BuildEvent::StageStarted { .. }) {
+            std::fs::write(&at, b"%PDF-other").unwrap();
+        }
+    });
+    let err = orchestrator.build(BuildID::new("r6b52").unwrap(), handler).unwrap_err();
+    assert_eq!(
+        err,
+        BuildOrchestratorError::OutputReplacedDuringBuild {
+            path: "main.pdf".into(),
+            kept_as: None,
+        }
+    );
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-other");
+}
+
+/// R6B-53: when a tool fails to launch, in-place annotations saved to the
+/// existing PDF by another app must not be reverted.
+#[test]
+fn launch_failure_never_overwrites_in_place_pdf_edits() {
+    let fixture = Fixture::new(&[]);
+    std::fs::write(&fixture.output_url, b"%PDF-original").unwrap();
+    let orchestrator = BuildOrchestrator::new(LaunchFailExecutor);
+    orchestrator.select(fixture.target.clone(), pdflatex()).unwrap();
+    let at = fixture.output_url.clone();
+    let handler: EventHandler = Arc::new(move |event| {
+        if matches!(event, BuildEvent::StageStarted { .. }) {
+            let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&at).unwrap();
+            std::io::Write::write_all(&mut file, b"%PDF-annotated").unwrap();
+        }
+    });
+    let err = orchestrator.build(BuildID::new("r6b53").unwrap(), handler).unwrap_err();
+    assert_eq!(
+        err,
+        BuildOrchestratorError::OutputReplacedDuringBuild {
+            path: "main.pdf".into(),
+            kept_as: Some("main (before failed build).pdf".into()),
+        }
+    );
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-annotated");
+    assert_eq!(
+        std::fs::read(fixture.root.join("main (before failed build).pdf")).unwrap(),
+        b"%PDF-original"
+    );
+}
+
+/// R6B-54: a custom command that fails to launch must not overwrite an
+/// independent atomic replacement of the output PDF.
+#[test]
+fn custom_command_launch_failure_preserves_concurrent_replacement() {
+    let fixture = Fixture::new(&[]);
+    std::fs::write(&fixture.output_url, b"%PDF-original").unwrap();
+    let command = LoginShellCommandPlan::new(
+        "/bin/sh",
+        "nonexistent-custom-tool",
+        WorkingDirectoryPolicy::ProjectRoot,
+        EnvironmentPolicy::Inherit { overrides: Default::default() },
+        ShellAuthority::new(ShellAuthoritySource::UserConfiguration, true, "Test").unwrap(),
+    )
+    .unwrap();
+    let orchestrator = BuildOrchestrator::new(LaunchFailExecutor);
+    orchestrator
+        .select(fixture.target.clone(), BuildPipeline::Custom(command))
+        .unwrap();
+    let at = fixture.output_url.clone();
+    let handler: EventHandler = Arc::new(move |event| {
+        if matches!(event, BuildEvent::StageStarted { .. }) {
+            let staged = at.with_file_name(".other.pdf");
+            std::fs::write(&staged, b"%PDF-other").unwrap();
+            std::fs::rename(&staged, &at).unwrap();
+        }
+    });
+    let err = orchestrator.build(BuildID::new("r6b54").unwrap(), handler).unwrap_err();
+    assert_eq!(
+        err,
+        BuildOrchestratorError::OutputReplacedDuringBuild {
+            path: "main.pdf".into(),
+            kept_as: Some("main (before failed build).pdf".into()),
+        }
+    );
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-other");
+    assert_eq!(
+        std::fs::read(fixture.root.join("main (before failed build).pdf")).unwrap(),
+        b"%PDF-original"
+    );
+}
+
+/// R6-11: with `manuscript/main.tex` under latexmk (`-cd`), TeX reports paths
+/// relative to `manuscript/`; issues must be relativized to the project root.
+#[test]
+fn nested_main_latexmk_issues_relativize_to_project_root() {
+    let fixture = Fixture::live("manuscript/main.tex");
+    std::fs::create_dir_all(fixture.resolved("manuscript/sections")).unwrap();
+    std::fs::write(fixture.resolved("manuscript/sections/intro.tex"), "intro\n").unwrap();
+    // Distractor at project root with the same relative spelling:
+    std::fs::create_dir_all(fixture.resolved("sections")).unwrap();
+    std::fs::write(fixture.resolved("sections/intro.tex"), "WRONG FILE\n").unwrap();
+
+    let log = "./sections/intro.tex:3: Undefined control sequence.\n./main.tex:4: Missing $ inserted.\n";
+    let fake = Arc::new(FakeExecutor::with_pdf_path(
+        vec![Behavior::Failure {
+            exit_code: 12,
+            chunks: vec![BuildProcessOutput {
+                channel: BuildLogChannel::StandardOutput,
+                bytes: log.as_bytes().to_vec(),
+            }],
+            partial_pdf: None,
+        }],
+        ".pitex-live/manuscript/main/main.pdf",
+    ));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::single_pass(BuildToolStage::Latexmk, EngineOptions::default()),
+        )
+        .unwrap();
+    let recorder = EventRecorder::new();
+    let _ = orchestrator.build(BuildID::new("r6-11").unwrap(), recorder.handler());
+    let issues = orchestrator.last_outcome().unwrap().issues;
+    assert_eq!(issues.len(), 2);
+    assert_eq!(issues[0].file.as_deref(), Some("manuscript/sections/intro.tex"));
+    assert_eq!(issues[0].line, Some(3));
+    assert_eq!(issues[1].file.as_deref(), Some("manuscript/main.tex"));
+    assert_eq!(issues[1].line, Some(4));
+}
+
+/// R6-12: when `.latexmkrc` sets `$out_dir = "build"` and the compiler writes
+/// `build/main.pdf`, Pitex must not publish an older `main.pdf` as fresh, and
+/// must fail with a clear message naming `build/main.pdf`.
+#[test]
+fn out_dir_mismatch_fails_clearly_instead_of_publishing_stale_pdf() {
+    let fixture = Fixture::new(&[]);
+    std::fs::write(&fixture.output_url, b"%PDF-old").unwrap();
+    let build_dir = fixture.root.join("build");
+    std::fs::create_dir_all(&build_dir).unwrap();
+    std::fs::write(build_dir.join("main.pdf"), b"%PDF-new-in-build").unwrap();
+
+    let log = "Output written on build/main.pdf (1 page, 10393 bytes).\n";
+    let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
+        chunks: vec![BuildProcessOutput {
+            channel: BuildLogChannel::StandardOutput,
+            bytes: log.as_bytes().to_vec(),
+        }],
+        pdf: None,
+    }]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::single_pass(BuildToolStage::Latexmk, EngineOptions::default()),
+        )
+        .unwrap();
+    let err = orchestrator
+        .build(BuildID::new("r6-12").unwrap(), EventRecorder::new().handler())
+        .unwrap_err();
+    match err {
+        BuildOrchestratorError::ProcessError(msg) => {
+            assert!(msg.contains("build/main.pdf"), "expected build/main.pdf in {msg}");
+        }
+        other => panic!("expected ProcessError naming build/main.pdf, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-old");
+}
+
+/// R6-13: a failed build restores both the previous PDF and its `.synctex.gz`
+/// companion (and removes any new SyncTeX if there was none before).
+#[test]
+fn failed_build_restores_synctex_companion_with_pdf() {
+    let fixture = Fixture::new(&[]);
+    let synctex = fixture.output_url.with_extension("synctex.gz");
+    std::fs::write(&fixture.output_url, b"%PDF-build-1").unwrap();
+    std::fs::write(&synctex, b"synctex-build-1").unwrap();
+
+    let fake = Arc::new(FakeExecutor::new(vec![Behavior::Failure {
+        exit_code: 1,
+        chunks: vec![],
+        partial_pdf: Some(b"%PDF-build-2-broken".to_vec()),
+    }]));
+    let synctex_during = synctex.clone();
+    let err = run_build(&fixture, &fake, pdflatex(), false, move || {
+        std::fs::write(&synctex_during, b"synctex-build-2-broken").unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(err, BuildOrchestratorError::ProcessFailed { stage: 0, exit_code: 1 });
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-build-1");
+    assert_eq!(std::fs::read(&synctex).unwrap(), b"synctex-build-1");
+}
+
+/// R6-14: with `.latexmkrc` setting `$aux_dir`, latexmk moves the PDF into
+/// place (new inode); a failed build must restore the previous PDF cleanly
+/// without blaming another program or creating `(before failed build)` copies.
+#[test]
+fn failed_latexmk_with_aux_dir_restores_pdf_without_blaming_other_program() {
+    let fixture = Fixture::new(&[]);
+    std::fs::write(fixture.root.join(".latexmkrc"), "$aux_dir = 'build';\n").unwrap();
+    std::fs::write(&fixture.output_url, b"%PDF-good").unwrap();
+
+    let fake = Arc::new(FakeExecutor::writing(
+        vec![Behavior::Failure {
+            exit_code: 12,
+            chunks: vec![],
+            partial_pdf: Some(b"%PDF-partial-moved-from-aux".to_vec()),
+        }],
+        Writes::Renamed,
+    ));
+    let err = run_build(
+        &fixture,
+        &fake,
+        BuildPipeline::single_pass(BuildToolStage::Latexmk, EngineOptions::default()),
+        false,
+        || {},
+    )
+    .unwrap_err();
+    assert_eq!(err, BuildOrchestratorError::ProcessFailed { stage: 0, exit_code: 12 });
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-good");
+    assert!(!fixture.root.join("main (before failed build).pdf").exists());
+}
+
+/// R6-15: LuaLaTeX prints lowercase `no pages of output.`; a zero-page build
+/// must not publish the old PDF as fresh.
+#[test]
+fn lowercase_no_pages_lualatex_log_rejects_stale_pdf() {
+    let fixture = Fixture::new(&[]);
+    std::fs::write(&fixture.output_url, b"%PDF-old-titled").unwrap();
+    let log = "warning  (pdf backend): no pages of output.\n";
+    let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
+        chunks: vec![BuildProcessOutput {
+            channel: BuildLogChannel::StandardOutput,
+            bytes: log.as_bytes().to_vec(),
+        }],
+        pdf: None,
+    }]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::single_pass(BuildToolStage::Lualatex, EngineOptions::default()),
+        )
+        .unwrap();
+    let err = orchestrator
+        .build(BuildID::new("r6-15").unwrap(), EventRecorder::new().handler())
+        .unwrap_err();
+    assert_eq!(err, BuildOrchestratorError::MissingPDF);
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-old-titled");
+}
+
+/// R6B-60: CR-only documents must still parse `% !TeX program = xelatex`.
+#[test]
+fn cr_only_document_parses_tex_program_directive() {
+    let cr_doc = "% !TeX program = xelatex\r\\documentclass{article}\r\\begin{document}hi\\end{document}\r";
+    let magic = TeXMagicComments::parse_header(cr_doc);
+    assert_eq!(magic.engine, Some(BuildToolStage::LatexmkXeLaTeX));
+}
+
+/// R6-60: TeX's 79-column line wrap splits long `file:line:` diagnostics;
+/// BuildLogParser must re-join wrapped lines, and TeX stages set max_print_line.
+#[test]
+fn wrapped_79_column_file_line_diagnostic_rejoins_long_path() {
+    let fixture = Fixture::new(&[]);
+    let long_rel = "chapters/very-long-directory-name-for-testing/operating-procedures-and-testing-procedures.tex";
+    let full_line = format!("./{long_rel}:3: Undefined control sequence.");
+    assert!(full_line.len() > 79);
+    let wrapped = format!("{}\n{}\n", &full_line[..79], &full_line[79..]);
+
+    let mut parser = BuildLogParser::new(&fixture.target.project_root);
+    let issues = parser.consume(&wrapped, BuildLogChannel::StandardOutput);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].file.as_deref(), Some(long_rel));
+    assert_eq!(issues[0].line, Some(3));
+    assert_eq!(issues[0].message, "Undefined control sequence.");
+}
+
+/// R6-61: LaTeX warnings with `on input line <n>` must extract the line number.
+#[test]
+fn latex_warning_on_input_line_extracts_line_number() {
+    let fixture = Fixture::new(&[]);
+    let mut parser = BuildLogParser::new(&fixture.target.project_root);
+    let log = "(./main.tex\nLaTeX Warning: Reference `missing' on page 1 undefined on input line 3.\n)\n";
+    let issues = parser.consume(log, BuildLogChannel::StandardOutput);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].severity, BuildIssueSeverity::Warning);
+    assert_eq!(issues[0].file.as_deref(), Some("main.tex"));
+    assert_eq!(issues[0].line, Some(3));
+}
+
+/// R6-62: live build skips unreadable subdirectories (e.g. `lost+found`) and
+/// mirrors linked folder names so `\include{chapters/x}` can write aux files.
+#[cfg(unix)]
+#[test]
+fn live_build_skips_unreadable_subdir_and_mirrors_linked_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::live("main.tex");
+    let unreadable = fixture.resolved("lost+found");
+    std::fs::create_dir_all(&unreadable).unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let external_chapters = fixture.root.join("_external_chapters");
+    std::fs::create_dir_all(&external_chapters).unwrap();
+    std::fs::write(external_chapters.join("x.tex"), "chapter x\n").unwrap();
+    std::os::unix::fs::symlink(&external_chapters, fixture.resolved("chapters")).unwrap();
+
+    let fake = Arc::new(FakeExecutor::with_pdf_path(
+        vec![Behavior::Success {
+            chunks: vec![],
+            pdf: Some(b"%PDF-live".to_vec()),
+        }],
+        ".pitex-live/main/main.pdf",
+    ));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::single_pass(BuildToolStage::Latexmk, EngineOptions::default()),
+        )
+        .unwrap();
+    let outcome = orchestrator
+        .build(BuildID::new("r6-62").unwrap(), EventRecorder::new().handler())
+        .expect("live build must succeed beside unreadable folder and linked chapter dir");
+    assert!(matches!(outcome.lifecycle, BuildLifecycle::Succeeded { .. }));
+    assert!(fixture.resolved(".pitex-live/main/chapters").is_dir());
+
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// R6-92: a main file whose name starts with `-` is passed as `./-name.tex`
+/// so pdflatex and latexmk do not parse it as an option flag.
+#[test]
+fn leading_hyphen_main_source_is_prefixed_with_dot_slash() {
+    let fixture = Fixture::new(&[]);
+    let root = fixture.root.clone();
+    let source = "-report.tex";
+    let pdf = "-report.pdf";
+    std::fs::write(root.join(source), "\\documentclass{article}\n").unwrap();
+    let target = BuildTarget::new(
+        &root,
+        source,
+        pdf,
+        [pdf.to_string()].into_iter().collect(),
+        None,
+    )
+    .unwrap();
+    let fake = Arc::new(FakeExecutor::with_pdf_path(
+        vec![
+            Behavior::Success { chunks: vec![], pdf: Some(b"%PDF-1".to_vec()) },
+            Behavior::Success { chunks: vec![], pdf: Some(b"%PDF-2".to_vec()) },
+        ],
+        pdf,
+    ));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
+    orchestrator
+        .select(
+            target,
+            BuildPipeline::Stages(vec![
+                BuildStagePlan { tool: BuildToolStage::Pdflatex, options: EngineOptions::default() },
+                BuildStagePlan { tool: BuildToolStage::Latexmk, options: EngineOptions::default() },
+            ]),
+        )
+        .unwrap();
+    orchestrator
+        .build(BuildID::new("r6-92").unwrap(), EventRecorder::new().handler())
+        .unwrap();
+    let recorded = fake.state.lock().unwrap().requests.clone();
+    assert_eq!(recorded.len(), 2);
+    for request in &recorded {
+        let BuildProcessCommand::Direct(plan) = &request.command else { panic!("expected direct plan") };
+        assert_eq!(plan.arguments.last().map(String::as_str), Some("./-report.tex"));
+    }
 }

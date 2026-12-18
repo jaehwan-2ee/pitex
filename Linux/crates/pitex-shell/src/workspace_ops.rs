@@ -512,11 +512,8 @@ pub fn ensure_project_key(rel: &str) -> Result<(), WorkspaceOpError> {
 /// match ordinary paths on Windows.
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    if let Some(rest) = raw.strip_prefix(r"\\?\unc\") {
-        return PathBuf::from(format!(r"\\{rest}"));
+    if raw.len() >= 8 && raw.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", &raw[8..]));
     }
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
@@ -1633,30 +1630,168 @@ fn is_excluded(offset: usize, ranges: &[(usize, usize)]) -> bool {
     ranges.iter().any(|&(s, e)| offset >= s && offset < e)
 }
 
-/// Each `\graphicspath` declaration in `text`, in order, with its offset.
-fn extract_graphics_paths(text: &str, excluded: &[(usize, usize)]) -> Vec<(usize, Vec<String>)> {
-    let re = Regex::new(r"\\graphicspath\s*\{((?:\s*\{[^}]*\})+)\s*\}").unwrap();
-    let inner = Regex::new(r"\{([^}]+)\}").unwrap();
-    let mut decls = Vec::new();
-    for cap in re.captures_iter(text) {
-        let m = cap.get(0).unwrap();
-        if is_excluded(m.start(), excluded) {
+/// Parses `\graphicspath` declarations in `text` while tracking TeX group
+/// scopes (`{...}`, `\begingroup...\endgroup`, `\bgroup...\egroup`,
+/// `\begin{...}...\end{...}`). Returns `(timeline, all_declared)` where
+/// `timeline` records `(byte_offset, active_dirs)` transitions starting from
+/// `inherited`.
+fn extract_scoped_graphics_paths(
+    text: &str,
+    excluded: &[(usize, usize)],
+    inherited: &[String],
+) -> (Vec<(usize, Vec<String>)>, Vec<String>) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut stack: Vec<Vec<String>> = vec![inherited.to_vec()];
+    let mut timeline: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut all_declared: Vec<String> = Vec::new();
+    let inner_re = Regex::new(r"\{([^}]+)\}").unwrap();
+
+    let mut i = 0usize;
+    let mut ex_idx = 0usize;
+    while i < len {
+        while ex_idx < excluded.len() && excluded[ex_idx].1 <= i {
+            ex_idx += 1;
+        }
+        if ex_idx < excluded.len() && i >= excluded[ex_idx].0 && i < excluded[ex_idx].1 {
+            i = excluded[ex_idx].1;
             continue;
         }
-        let mut dirs = Vec::new();
-        if let Some(body) = cap.get(1) {
-            for item in inner.captures_iter(body.as_str()) {
-                if let Some(dir) = item.get(1) {
-                    let cleaned = dir.as_str().trim().trim_end_matches('/');
-                    if !cleaned.is_empty() {
-                        dirs.push(cleaned.to_string());
+        match bytes[i] {
+            b'{' => {
+                let top = stack.last().cloned().unwrap_or_default();
+                stack.push(top);
+                i += 1;
+            }
+            b'}' => {
+                if stack.len() > 1 {
+                    let prev = stack.pop().unwrap();
+                    let cur = stack.last().unwrap();
+                    if cur != &prev {
+                        timeline.push((i + 1, cur.clone()));
                     }
                 }
+                i += 1;
             }
+            b'\\' => {
+                let start = i;
+                let mut end = i + 1;
+                while end < len && bytes[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
+                if end == i + 1 {
+                    // Control symbol (`\{`, `\}`, `\\`, etc.): skip both bytes.
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                let cmd = &text[i + 1..end];
+                match cmd {
+                    "begingroup" | "bgroup" => {
+                        let top = stack.last().cloned().unwrap_or_default();
+                        stack.push(top);
+                        i = end;
+                    }
+                    "endgroup" | "egroup" => {
+                        if stack.len() > 1 {
+                            let prev = stack.pop().unwrap();
+                            let cur = stack.last().unwrap();
+                            if cur != &prev {
+                                timeline.push((end, cur.clone()));
+                            }
+                        }
+                        i = end;
+                    }
+                    "begin" | "end" => {
+                        let mut p = end;
+                        while p < len && bytes[p].is_ascii_whitespace() {
+                            p += 1;
+                        }
+                        if p < len && bytes[p] == b'{' {
+                            if let Some(close) = text[p + 1..].find('}') {
+                                let after = p + 1 + close + 1;
+                                if cmd == "begin" {
+                                    let top = stack.last().cloned().unwrap_or_default();
+                                    stack.push(top);
+                                } else if stack.len() > 1 {
+                                    let prev = stack.pop().unwrap();
+                                    let cur = stack.last().unwrap();
+                                    if cur != &prev {
+                                        timeline.push((after, cur.clone()));
+                                    }
+                                }
+                                i = after;
+                                continue;
+                            }
+                        }
+                        i = end;
+                    }
+                    "graphicspath" => {
+                        let mut p = end;
+                        while p < len && bytes[p].is_ascii_whitespace() {
+                            p += 1;
+                        }
+                        if p < len && bytes[p] == b'{' {
+                            let mut depth = 1usize;
+                            let body_start = p + 1;
+                            p += 1;
+                            while p < len && depth > 0 {
+                                match bytes[p] {
+                                    b'\\' if p + 1 < len => p += 2,
+                                    b'{' => {
+                                        depth += 1;
+                                        p += 1;
+                                    }
+                                    b'}' => {
+                                        depth -= 1;
+                                        p += 1;
+                                    }
+                                    _ => p += 1,
+                                }
+                            }
+                            if depth == 0 {
+                                let body = &text[body_start..p - 1];
+                                let mut dirs = Vec::new();
+                                for item in inner_re.captures_iter(body) {
+                                    if let Some(dir) = item.get(1) {
+                                        let cleaned = dir.as_str().trim().trim_end_matches('/');
+                                        if !cleaned.is_empty() {
+                                            dirs.push(cleaned.to_string());
+                                            if !all_declared.iter().any(|d| d == cleaned) {
+                                                all_declared.push(cleaned.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                *stack.last_mut().unwrap() = dirs.clone();
+                                timeline.push((start, dirs));
+                                i = p;
+                                continue;
+                            }
+                        }
+                        i = end;
+                    }
+                    _ => i = end,
+                }
+            }
+            _ => i += 1,
         }
-        decls.push((m.start(), dirs));
     }
-    decls
+    (timeline, all_declared)
+}
+
+fn active_graphics_paths_at<'a>(
+    timeline: &'a [(usize, Vec<String>)],
+    inherited: &'a [String],
+    all_declared: &'a [String],
+    at: usize,
+) -> &'a [String] {
+    if let Some(pos) = timeline.iter().rposition(|(off, _)| *off <= at) {
+        &timeline[pos].1
+    } else if !inherited.is_empty() {
+        inherited
+    } else {
+        all_declared
+    }
 }
 
 /// The names TeX and graphicx try for `token`, in order, each with the
@@ -1702,9 +1837,16 @@ fn rewrite_target_for_move(
             if path == old_path {
                 Some(new_path.clone())
             } else {
-                path.strip_prefix(old_path)
-                    .ok()
-                    .map(|tail| new_path.join(tail))
+                let tail = path.strip_prefix(old_path).ok()?;
+                let candidate = new_path.join(tail);
+                // When the moved folder exists at `new_path` on disk, only
+                // match candidates that actually exist inside it so the first
+                // default extension (e.g. `.pdf` for a `.png` figure, or `.tex`
+                // for a `.tikz` input) cannot win for a non-existent file.
+                if new_path.is_dir() && !candidate.is_file() {
+                    return None;
+                }
+                Some(candidate)
             }
         })
     };
@@ -1763,7 +1905,20 @@ pub fn plan_reference_updates(
 
     let re_tex_single = Regex::new(r"\\(?:input|include|subfile)\s*\{([^}]+)\}").unwrap();
     let re_includeonly = Regex::new(r"\\includeonly\s*\{([^}]+)\}").unwrap();
-    let re_graphics = Regex::new(r"\\includegraphics\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}").unwrap();
+    let re_graphics =
+        Regex::new(r"\\includegraphics\*?(?:\s*<[^>]*>)?(?:\s*\[[^\]]*\])?(?:\s*<[^>]*>)?\s*\{([^}]+)\}")
+            .unwrap();
+    let re_includepdf = Regex::new(r"\\includepdf(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}").unwrap();
+    let re_includesvg = Regex::new(r"\\includesvg\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}").unwrap();
+    let re_lstinput = Regex::new(r"\\lstinputlisting(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}").unwrap();
+    let re_verbatiminput = Regex::new(r"\\verbatiminput\*?\s*\{([^}]+)\}").unwrap();
+    let re_inputminted =
+        Regex::new(r"\\inputminted(?:\s*\[[^\]]*\])?\s*\{[^}]*\}\s*\{([^}]+)\}").unwrap();
+    let re_import =
+        Regex::new(r"\\(?:import|includefrom|inputfrom)\*?\s*\{([^}]*)\}\s*\{([^}]+)\}").unwrap();
+    let re_subimport =
+        Regex::new(r"\\(?:subimport|subincludefrom|subinputfrom)\*?\s*\{([^}]*)\}\s*\{([^}]+)\}")
+            .unwrap();
     let re_bib = Regex::new(r"\\bibliography\s*\{([^}]+)\}").unwrap();
     let re_addbib = Regex::new(r"\\addbibresource(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}").unwrap();
     let re_root_magic = Regex::new(r"(?im)^(\s*%\s*!\s*tex\s+root\s*=\s*)([^\r\n]+)$").unwrap();
@@ -1772,16 +1927,139 @@ pub fn plan_reference_updates(
         "pdf", "png", "jpg", "jpeg", "eps", "svg", "gif", "tif", "tiff", "bmp", "webp",
     ];
 
+    let norm_file_paths: Vec<PathBuf> = tex_files
+        .iter()
+        .map(|(p, _)| lexical_normalize(p))
+        .collect();
+    let excluded_per_file: Vec<Vec<(usize, usize)>> = tex_files
+        .iter()
+        .map(|(_, text)| excluded_byte_ranges(text))
+        .collect();
+    let path_to_idx: std::collections::HashMap<PathBuf, usize> = norm_file_paths
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.clone(), idx))
+        .collect();
+
+    // Propagate `\graphicspath` in force at each include point into included
+    // `.tex` files (fixed-point with cycle bound).
+    let mut inherited_graphics: Vec<Vec<String>> = vec![Vec::new(); tex_files.len()];
+    let moved_lookup = |path: &Path| -> Option<PathBuf> {
+        norm_moves.iter().find_map(|(old_path, new_path)| {
+            if path == old_path {
+                Some(new_path.clone())
+            } else {
+                path.strip_prefix(old_path)
+                    .ok()
+                    .map(|tail| new_path.join(tail))
+            }
+        })
+    };
+    let resolve_included_idx = |token: &str, bases: &[PathBuf]| -> Option<usize> {
+        let name = crate::model::TeXProjectResolver::tex_file_name(token.trim());
+        if name.is_empty() {
+            return None;
+        }
+        for (cand, _) in reference_names(&name, &["tex"]) {
+            for base in bases {
+                let resolved = lexical_normalize(&base.join(&cand));
+                if let Some(&idx) = path_to_idx.get(&resolved) {
+                    return Some(idx);
+                }
+                if let Some(moved) = moved_lookup(&resolved) {
+                    if let Some(&idx) = path_to_idx.get(&moved) {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+        None
+    };
+    for _ in 0..tex_files.len().min(16) {
+        let mut changed = false;
+        for idx in 0..tex_files.len() {
+            let text = &tex_files[idx].1;
+            let excluded = &excluded_per_file[idx];
+            let file_dir = lexical_normalize(
+                norm_file_paths[idx]
+                    .parent()
+                    .unwrap_or(&norm_build_root),
+            );
+            let mut std_bases = vec![norm_build_root.clone()];
+            if file_dir != norm_build_root {
+                std_bases.push(file_dir.clone());
+            }
+            let (timeline, all_declared) =
+                extract_scoped_graphics_paths(text, excluded, &inherited_graphics[idx]);
+            let mut propagate = |at: usize, child_idx: usize| {
+                if child_idx == idx {
+                    return;
+                }
+                let active = active_graphics_paths_at(
+                    &timeline,
+                    &inherited_graphics[idx],
+                    &all_declared,
+                    at,
+                )
+                .to_vec();
+                for dir in active {
+                    if !inherited_graphics[child_idx].iter().any(|d| d == &dir) {
+                        inherited_graphics[child_idx].push(dir);
+                        changed = true;
+                    }
+                }
+            };
+            for cap in re_tex_single.captures_iter(text) {
+                let full = cap.get(0).unwrap();
+                if is_excluded(full.start(), excluded) {
+                    continue;
+                }
+                if let Some(child_idx) = resolve_included_idx(cap.get(1).unwrap().as_str(), &std_bases)
+                {
+                    propagate(full.start(), child_idx);
+                }
+            }
+            for (re, bases) in [
+                (&re_import, std::slice::from_ref(&norm_build_root)),
+                (&re_subimport, std::slice::from_ref(&file_dir)),
+            ] {
+                for cap in re.captures_iter(text) {
+                    let full = cap.get(0).unwrap();
+                    if is_excluded(full.start(), excluded) {
+                        continue;
+                    }
+                    let dir_arg = cap.get(1).unwrap().as_str().trim();
+                    let file_arg = cap.get(2).unwrap().as_str().trim();
+                    let combined = if dir_arg.is_empty() {
+                        file_arg.to_string()
+                    } else if dir_arg.ends_with('/') {
+                        format!("{dir_arg}{file_arg}")
+                    } else {
+                        format!("{dir_arg}/{file_arg}")
+                    };
+                    if let Some(child_idx) = resolve_included_idx(&combined, bases) {
+                        propagate(full.start(), child_idx);
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     let mut updates = Vec::new();
-    for (file_path, text) in tex_files {
-        let excluded = excluded_byte_ranges(text);
-        let file_dir = lexical_normalize(file_path.parent().unwrap_or(&norm_build_root));
+    for (idx, (file_path, text)) in tex_files.iter().enumerate() {
+        let excluded = &excluded_per_file[idx];
+        let norm_file_path = &norm_file_paths[idx];
+        let file_dir = lexical_normalize(norm_file_path.parent().unwrap_or(&norm_build_root));
         let mut standard_bases = vec![norm_build_root.clone()];
         if file_dir != norm_build_root {
             standard_bases.push(file_dir.clone());
         }
-        let graphics_paths = extract_graphics_paths(text, &excluded);
-        let with_paths = |dirs: &mut dyn Iterator<Item = &String>| {
+        let (graphics_timeline, all_declared) =
+            extract_scoped_graphics_paths(text, excluded, &inherited_graphics[idx]);
+        let with_paths = |dirs: &[String]| {
             let mut bases = standard_bases.clone();
             for gp in dirs {
                 bases.push(lexical_normalize(&norm_build_root.join(gp)));
@@ -1791,11 +2069,14 @@ pub fn plan_reference_updates(
             }
             bases
         };
-        // The `\graphicspath` in force at a figure: the last one before it
-        // here, or, with none before it, any of this file's.
-        let graphic_bases = |at: usize| match graphics_paths.iter().rposition(|(decl, _)| *decl < at) {
-            Some(own) => with_paths(&mut graphics_paths[own].1.iter()),
-            None => with_paths(&mut graphics_paths.iter().flat_map(|(_, d)| d)),
+        let graphic_bases = |at: usize| {
+            let dirs = active_graphics_paths_at(
+                &graphics_timeline,
+                &inherited_graphics[idx],
+                &all_declared,
+                at,
+            );
+            with_paths(dirs)
         };
         let standard = |_: usize| standard_bases.clone();
 
@@ -1806,7 +2087,7 @@ pub fn plan_reference_updates(
             |edits: &mut Vec<(usize, usize, String)>, re: &Regex, exts: &[&str], bases_at: &dyn Fn(usize) -> Vec<PathBuf>| {
                 for cap in re.captures_iter(text) {
                     let full = cap.get(0).unwrap();
-                    if is_excluded(full.start(), &excluded) {
+                    if is_excluded(full.start(), excluded) {
                         continue;
                     }
                     let bases = &bases_at(full.start());
@@ -1829,11 +2110,55 @@ pub fn plan_reference_updates(
                 }
             };
 
+        let scan_import_pair =
+            |edits: &mut Vec<(usize, usize, String)>, re: &Regex, bases: &[PathBuf]| {
+                for cap in re.captures_iter(text) {
+                    let full = cap.get(0).unwrap();
+                    if is_excluded(full.start(), excluded) {
+                        continue;
+                    }
+                    let dir_match = cap.get(1).unwrap();
+                    let file_match = cap.get(2).unwrap();
+                    let dir_raw = dir_match.as_str();
+                    let file_raw = file_match.as_str();
+                    let dir_core = dir_raw.trim();
+                    let file_core = file_raw.trim();
+                    if file_core.is_empty() {
+                        continue;
+                    }
+                    let combined = if dir_core.is_empty() {
+                        file_core.to_string()
+                    } else if dir_core.ends_with('/') {
+                        format!("{dir_core}{file_core}")
+                    } else {
+                        format!("{dir_core}/{file_core}")
+                    };
+                    if let Some(new_combined) =
+                        rewrite_target_for_move(&combined, &["tex"], bases, &norm_moves)
+                    {
+                        let (new_dir, new_file) = match new_combined.rsplit_once('/') {
+                            Some((d, f)) => (format!("{d}/"), f.to_string()),
+                            None => (String::new(), new_combined),
+                        };
+                        if new_dir != dir_core {
+                            let l = dir_raw.len() - dir_raw.trim_start().len();
+                            let t = dir_raw.len() - dir_raw.trim_end().len();
+                            edits.push((dir_match.start() + l, dir_match.end() - t, new_dir));
+                        }
+                        if new_file != file_core {
+                            let l = file_raw.len() - file_raw.trim_start().len();
+                            let t = file_raw.len() - file_raw.trim_end().len();
+                            edits.push((file_match.start() + l, file_match.end() - t, new_file));
+                        }
+                    }
+                }
+            };
+
         let scan_csv =
             |edits: &mut Vec<(usize, usize, String)>, re: &Regex, exts: &[&str], bases: &[PathBuf]| {
                 for cap in re.captures_iter(text) {
                     let full = cap.get(0).unwrap();
-                    if is_excluded(full.start(), &excluded) {
+                    if is_excluded(full.start(), excluded) {
                         continue;
                     }
                     let inner = cap.get(1).unwrap();
@@ -1861,11 +2186,35 @@ pub fn plan_reference_updates(
         scan_single(&mut edits, &re_tex_single, &["tex"], &standard);
         scan_csv(&mut edits, &re_includeonly, &["tex"], &standard_bases);
         scan_single(&mut edits, &re_graphics, IMG_EXTS, &graphic_bases);
+        scan_single(&mut edits, &re_includepdf, &["pdf"], &graphic_bases);
+        scan_single(&mut edits, &re_includesvg, &["svg"], &graphic_bases);
+        scan_single(&mut edits, &re_lstinput, &[], &standard);
+        scan_single(&mut edits, &re_verbatiminput, &[], &standard);
+        scan_single(&mut edits, &re_inputminted, &[], &standard);
+        scan_import_pair(&mut edits, &re_import, std::slice::from_ref(&norm_build_root));
+        scan_import_pair(&mut edits, &re_subimport, std::slice::from_ref(&file_dir));
         scan_csv(&mut edits, &re_bib, &["bib"], &standard_bases);
         scan_single(&mut edits, &re_addbib, &["bib"], &standard);
 
         // `% !TeX root = ...` resolves relative to the file's own directory.
-        let root_bases = vec![file_dir];
+        // If this file itself moved to a different directory, rebase its
+        // relative root line from its old directory to its new directory.
+        let old_file_path = norm_moves.iter().find_map(|(old_path, new_path)| {
+            if norm_file_path == new_path {
+                Some(old_path.clone())
+            } else {
+                norm_file_path
+                    .strip_prefix(new_path)
+                    .ok()
+                    .map(|tail| old_path.join(tail))
+            }
+        });
+        let old_file_dir = old_file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(lexical_normalize)
+            .unwrap_or_else(|| file_dir.clone());
+        let root_bases = vec![file_dir.clone()];
         for cap in re_root_magic.captures_iter(text) {
             let target = cap.get(2).unwrap();
             let raw = target.as_str();
@@ -1876,8 +2225,34 @@ pub fn plan_reference_updates(
             } else {
                 trimmed
             };
-            if let Some(replaced) = rewrite_target_for_move(core, &["tex"], &root_bases, &norm_moves)
-            {
+            let replaced = if old_file_dir != file_dir && !Path::new(core).is_absolute() {
+                let names = reference_names(core, &["tex"]);
+                let resolved_target = names
+                    .iter()
+                    .find_map(|(name, ext)| {
+                        let before = lexical_normalize(&old_file_dir.join(name));
+                        if let Some(after) = moved_lookup(&before) {
+                            if !norm_moves
+                                .iter()
+                                .any(|(_, np)| np.is_dir() && after.starts_with(np) && !after.is_file())
+                            {
+                                return Some((after, *ext));
+                            }
+                        }
+                        before.is_file().then_some((before, *ext))
+                    })
+                    .unwrap_or_else(|| (lexical_normalize(&old_file_dir.join(core)), None));
+                relative_path_between(&file_dir, &resolved_target.0).and_then(|rel| {
+                    let candidate = match resolved_target.1 {
+                        Some(ext) => strip_extension_ci(&rel, ext).to_string(),
+                        None => rel,
+                    };
+                    (candidate != core).then_some(candidate)
+                })
+            } else {
+                rewrite_target_for_move(core, &["tex"], &root_bases, &norm_moves)
+            };
+            if let Some(replaced) = replaced {
                 let formatted = if quoted {
                     format!("\"{replaced}\"")
                 } else {
@@ -3037,5 +3412,160 @@ mod tests {
         let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].updated_text, "\\input{\"new part.tex\"}\n\\include{\"new part\"}\n");
+    }
+
+    /// R6-05: renaming a folder holding a PNG figure and a non-`.tex` `\input`
+    /// rewrites to the actual moved files without inventing `.pdf` or `.tex`.
+    #[test]
+    fn r6_05_folder_rename_updates_png_and_non_tex_input_without_inventing_extensions() {
+        let dir = TempDir::new("r6-05");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        write(&root.join("figs/plot.png"), "png");
+        write(&root.join("figs/diagram.tikz"), "\\draw (0,0) -- (1,1);");
+        std::fs::rename(root.join("figs"), root.join("images")).unwrap();
+
+        let text = "\\includegraphics{figs/plot}\n\\input{figs/diagram.tikz}\n";
+        let moves = [(root.join("figs"), root.join("images"))];
+        let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].replacements, 2);
+        assert_eq!(
+            updates[0].updated_text,
+            "\\includegraphics{images/plot}\n\\input{images/diagram.tikz}\n"
+        );
+    }
+
+    /// R6-21: verbatim UNC (`\\?\UNC\...`, `\\?\unc\...`, `\\?\Unc\...`) and
+    /// plain UNC (`\\...`) spellings fold to the exact same normalized path.
+    #[test]
+    fn r6_21_verbatim_and_plain_unc_paths_normalize_identically() {
+        let plain = Path::new(r"\\server\share\proj\a.tex");
+        let upper = Path::new(r"\\?\UNC\server\share\proj\a.tex");
+        let lower = Path::new(r"\\?\unc\server\share\proj\a.tex");
+        let mixed = Path::new(r"\\?\Unc\server\share\proj\a.tex");
+        assert_eq!(strip_verbatim_prefix(upper), plain);
+        assert_eq!(strip_verbatim_prefix(lower), plain);
+        assert_eq!(strip_verbatim_prefix(mixed), plain);
+        assert_eq!(lexical_normalize(upper), lexical_normalize(plain));
+        assert_eq!(lexical_normalize(lower), lexical_normalize(plain));
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\proj\a.tex")),
+            Path::new(r"C:\proj\a.tex")
+        );
+    }
+
+    /// R6-55: renaming a figure found through the main file's `\graphicspath`
+    /// updates both `main.tex` and included chapters.
+    #[test]
+    fn r6_55_renaming_figure_found_via_main_graphicspath_updates_included_chapter() {
+        let dir = TempDir::new("r6-55");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        let chap = root.join("chapters/one.tex");
+        write(&root.join("figs/plot.pdf"), "pdf");
+        write(&chap, "\\includegraphics{plot}\n");
+        std::fs::rename(root.join("figs/plot.pdf"), root.join("figs/chart.pdf")).unwrap();
+
+        let main_text = "\\graphicspath{{figs/}}\n\\includegraphics{plot}\n\\input{chapters/one}\n";
+        let chap_text = "\\includegraphics{plot}\n";
+        let moves = [(root.join("figs/plot.pdf"), root.join("figs/chart.pdf"))];
+        let updates = plan_reference_updates(
+            &moves,
+            &root,
+            &[
+                (main.clone(), main_text.to_string()),
+                (chap.clone(), chap_text.to_string()),
+            ],
+        );
+        assert_eq!(updates.len(), 2);
+        let main_upd = updates.iter().find(|u| u.file == main).unwrap();
+        let chap_upd = updates.iter().find(|u| u.file == chap).unwrap();
+        assert!(main_upd.updated_text.contains("\\includegraphics{chart}"), "{}", main_upd.updated_text);
+        assert_eq!(chap_upd.updated_text, "\\includegraphics{chart}\n");
+    }
+
+    /// R6-91: a `\graphicspath` declared inside a TeX group or environment
+    /// does not stay in force after the group closes.
+    #[test]
+    fn r6_91_graphicspath_inside_group_does_not_leak_after_group() {
+        let dir = TempDir::new("r6-91");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        write(&root.join("A/plot.pdf"), "A");
+        write(&root.join("B/plot.pdf"), "B");
+        std::fs::rename(root.join("B/plot.pdf"), root.join("B/renamed.pdf")).unwrap();
+
+        let text = concat!(
+            "\\graphicspath{{A/}}\n",
+            "{\\graphicspath{{B/}}\\includegraphics{plot}}\n",
+            "\\includegraphics{plot}\n",
+        );
+        let moves = [(root.join("B/plot.pdf"), root.join("B/renamed.pdf"))];
+        let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].replacements, 1);
+        assert_eq!(
+            updates[0].updated_text,
+            concat!(
+                "\\graphicspath{{A/}}\n",
+                "{\\graphicspath{{B/}}\\includegraphics{renamed}}\n",
+                "\\includegraphics{plot}\n",
+            )
+        );
+    }
+
+    /// R6-64: reference updates cover `\includepdf`, `\includesvg`,
+    /// `\lstinputlisting`, `\verbatiminput`, `\inputminted`, `\import`,
+    /// `\subimport`, Beamer overlay `\includegraphics<2->`, and rebase a
+    /// moved chapter's own `% !TeX root`.
+    #[test]
+    fn r6_64_reference_updates_cover_extra_include_commands_and_rebase_moved_tex_root() {
+        let dir = TempDir::new("r6-64");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        write(&main, "\\documentclass{article}\n");
+        write(&root.join("old/appendix.pdf"), "pdf");
+        write(&root.join("old/diagram.svg"), "svg");
+        write(&root.join("old/code.py"), "print(1)");
+        write(&root.join("old/raw.txt"), "raw");
+        write(&root.join("old/slide.png"), "png");
+        write(&root.join("old/part.tex"), "part");
+        std::fs::rename(root.join("old"), root.join("new")).unwrap();
+
+        let main_text = concat!(
+            "\\includepdf[pages=-]{old/appendix.pdf}\n",
+            "\\includesvg[width=1cm]{old/diagram}\n",
+            "\\lstinputlisting[language=Python]{old/code.py}\n",
+            "\\verbatiminput{old/raw.txt}\n",
+            "\\inputminted[linenos]{python}{old/code.py}\n",
+            "\\includegraphics<2->[width=1cm]{old/slide}\n",
+            "\\import{old/}{part}\n",
+        );
+        let moves = [(root.join("old"), root.join("new"))];
+        let updates = plan_reference_updates(&moves, &root, &[(main.clone(), main_text.to_string())]);
+        assert_eq!(updates.len(), 1);
+        let got = &updates[0].updated_text;
+        assert!(got.contains("\\includepdf[pages=-]{new/appendix.pdf}"), "{got}");
+        assert!(got.contains("\\includesvg[width=1cm]{new/diagram}"), "{got}");
+        assert!(got.contains("\\lstinputlisting[language=Python]{new/code.py}"), "{got}");
+        assert!(got.contains("\\verbatiminput{new/raw.txt}"), "{got}");
+        assert!(got.contains("\\inputminted[linenos]{python}{new/code.py}"), "{got}");
+        assert!(got.contains("\\includegraphics<2->[width=1cm]{new/slide}"), "{got}");
+        assert!(got.contains("\\import{new/}{part}"), "{got}");
+
+        // Moving a chapter deeper rebases its relative `% !TeX root`.
+        write(&root.join("chapters/one.tex"), "% !TeX root = ../main.tex\nBody\n");
+        std::fs::create_dir_all(root.join("chapters/deep")).unwrap();
+        let moved_chap = root.join("chapters/deep/one.tex");
+        std::fs::rename(root.join("chapters/one.tex"), &moved_chap).unwrap();
+        let chap_moves = [(root.join("chapters/one.tex"), moved_chap.clone())];
+        let chap_updates = plan_reference_updates(
+            &chap_moves,
+            &root,
+            &[(moved_chap, "% !TeX root = ../main.tex\nBody\n".to_string())],
+        );
+        assert_eq!(chap_updates.len(), 1);
+        assert_eq!(chap_updates[0].updated_text, "% !TeX root = ../../main.tex\nBody\n");
     }
 }

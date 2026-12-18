@@ -654,6 +654,8 @@ pub const MAX_RERUNS: ::core::ffi::c_int = 5 as ::core::ffi::c_int;
 pub const MAX_UNRELEASED: ::core::ffi::c_int = 4 as ::core::ffi::c_int;
 pub const INTERMEDIATE_INTERVAL_MS: ::core::ffi::c_int = 350 as ::core::ffi::c_int;
 pub const WATCHDOG_MS: ::core::ffi::c_int = 20000 as ::core::ffi::c_int;
+pub const MAX_GENERATION_MS: ::core::ffi::c_longlong = 30000 as ::core::ffi::c_longlong;
+pub const MAX_GENERATION_PAGES: ::core::ffi::c_int = 5000 as ::core::ffi::c_int;
 pub const LOG_CAP: ::core::ffi::c_int = (8 as ::core::ffi::c_int) << 20 as ::core::ffi::c_int;
 static mut cfg: C2RustUnnamed_0 = C2RustUnnamed_0 {
     root: [0; 1024],
@@ -1047,6 +1049,7 @@ static mut last_publish_ms: ::core::ffi::c_longlong = 0;
 static mut published_pages_this_pass: ::core::ffi::c_int = 0;
 static mut rerun_count: ::core::ffi::c_int = 0;
 static mut watchdog_killed: bool = false;
+static mut watchdog_reason: Option<crate::embedded_aux::GenerationBudgetExceeded> = None;
 static mut crash_retried: bool = false;
 static mut was_running: bool = false;
 static mut artifacts: [artifact; 4] = [artifact {
@@ -1987,73 +1990,25 @@ unsafe extern "C" fn vfs_key(
     mut abs: *const ::core::ffi::c_char,
     mut out: *mut ::core::ffi::c_char,
 ) -> bool {
-    let mut rl: size_t = strlen(&raw mut cfg.root as *mut ::core::ffi::c_char);
-    if strncmp(abs, &raw mut cfg.root as *mut ::core::ffi::c_char, rl) != 0 as ::core::ffi::c_int
-        || *abs.offset(rl as isize) as ::core::ffi::c_int != '/' as i32
-            && *abs.offset(rl as isize) as ::core::ffi::c_int != 0 as ::core::ffi::c_int
-    {
-        snprintf(
-            out as *mut ::core::ffi::c_char,
-            PATH_MAX as size_t,
-            b"%s\0" as *const u8 as *const ::core::ffi::c_char,
-            abs,
-        );
-        return true_0 != 0;
-    }
-    let mut ml: size_t = strlen(&raw mut cfg.main_dir as *mut ::core::ffi::c_char);
-    if strncmp(abs, &raw mut cfg.main_dir as *mut ::core::ffi::c_char, ml)
-        == 0 as ::core::ffi::c_int
-        && *abs.offset(ml as isize) as ::core::ffi::c_int == '/' as i32
-    {
-        snprintf(
-            out as *mut ::core::ffi::c_char,
-            PATH_MAX as size_t,
-            b"%s\0" as *const u8 as *const ::core::ffi::c_char,
-            abs.offset(ml as isize)
-                .offset(1 as ::core::ffi::c_int as isize),
-        );
-        return true_0 != 0;
-    }
-    let mut a: *const ::core::ffi::c_char = abs;
-    let mut m: *const ::core::ffi::c_char = &raw mut cfg.main_dir as *mut ::core::ffi::c_char;
-    let mut common: size_t = 0 as size_t;
-    let mut i: size_t = 0 as size_t;
-    while *a.offset(i as isize) as ::core::ffi::c_int != 0
-        && *m.offset(i as isize) as ::core::ffi::c_int != 0
-        && *a.offset(i as isize) as ::core::ffi::c_int
-            == *m.offset(i as isize) as ::core::ffi::c_int
-    {
-        if *a.offset(i as isize) as ::core::ffi::c_int == '/' as i32 {
-            common = i;
-        }
-        i = i.wrapping_add(1);
-    }
-    if *m.offset(strlen(m) as isize) as ::core::ffi::c_int == 0 as ::core::ffi::c_int
-        && strncmp(a, m, strlen(m)) == 0 as ::core::ffi::c_int
-    {
-        common = strlen(m);
-    }
-    *out.offset(0 as ::core::ffi::c_int as isize) = 0 as ::core::ffi::c_char;
-    let mut q: *const ::core::ffi::c_char = m.offset(common as isize);
-    while *q != 0 {
-        if *q as ::core::ffi::c_int == '/' as i32 {
-            strncat(
-                out as *mut ::core::ffi::c_char,
-                b"../\0" as *const u8 as *const ::core::ffi::c_char,
-                (PATH_MAX as size_t)
-                    .wrapping_sub(strlen(out as *const ::core::ffi::c_char))
-                    .wrapping_sub(1 as size_t),
-            );
-        }
-        q = q.offset(1);
-    }
-    strncat(
+    let root = std::ffi::CStr::from_ptr(&raw const cfg.root as *const ::core::ffi::c_char)
+        .to_string_lossy();
+    let main_dir =
+        std::ffi::CStr::from_ptr(&raw const cfg.main_dir as *const ::core::ffi::c_char)
+            .to_string_lossy();
+    let abs_str = std::ffi::CStr::from_ptr(abs).to_string_lossy();
+    let key = crate::embedded_aux::vfs_key_for_path(
+        root.as_ref(),
+        main_dir.as_ref(),
+        abs_str.as_ref(),
+    );
+    let Ok(key_c) = std::ffi::CString::new(key) else {
+        return false_0 != 0;
+    };
+    snprintf(
         out as *mut ::core::ffi::c_char,
-        a.offset(common as isize)
-            .offset(1 as ::core::ffi::c_int as isize),
-        (PATH_MAX as size_t)
-            .wrapping_sub(strlen(out as *const ::core::ffi::c_char))
-            .wrapping_sub(1 as size_t),
+        PATH_MAX as size_t,
+        b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+        key_c.as_ptr(),
     );
     return true_0 != 0;
 }
@@ -2114,13 +2069,25 @@ static mut AUX_SOURCE_WARNINGS: Vec<String> = Vec::new();
 unsafe fn aux_load_original(path: &str) -> Option<String> {
     if let Some(text) = AUX_ORIGINAL_BUFFERS.get(path) { return Some(text.clone()); }
     let main_dir = std::ffi::CStr::from_ptr(cfg.main_dir.as_ptr()).to_string_lossy();
-    if let Ok(text) = std::fs::read_to_string(std::path::Path::new(main_dir.as_ref()).join(path)) { return Some(text); }
+    if let Some(text) = crate::embedded_aux::read_regular_file_bounded(
+        &std::path::Path::new(main_dir.as_ref()).join(path),
+        libc::O_NONBLOCK,
+        crate::embedded_aux::MAX_AUX_READ_BYTES,
+    ) {
+        return Some(text);
+    }
     // Read package metadata through the same in-process TeX Live provider used
     // by the engine, so BBL version tags match the installed biblatex version.
     if path == "biblatex.sty" || path.ends_with(".bbx") || path.ends_with(".bst") {
         if let Ok(name) = std::ffi::CString::new(path) {
             let found = texlive_file_path(name.as_ptr(), std::ptr::null_mut());
-            if !found.is_null() { return std::fs::read_to_string(std::ffi::CStr::from_ptr(found).to_string_lossy().as_ref()).ok(); }
+            if !found.is_null() {
+                return crate::embedded_aux::read_regular_file_bounded(
+                    std::path::Path::new(std::ffi::CStr::from_ptr(found).to_string_lossy().as_ref()),
+                    libc::O_NONBLOCK,
+                    crate::embedded_aux::MAX_AUX_READ_BYTES,
+                );
+            }
         }
     }
     None
@@ -2354,6 +2321,12 @@ unsafe extern "C" fn upd_clear() {
 static mut engine_started: bool = false;
 unsafe extern "C" fn apply_update() {
     if engine.is_null() {
+        let root_s = std::ffi::CStr::from_ptr(&raw const cfg.root as *const ::core::ffi::c_char)
+            .to_string_lossy();
+        let main_dir_s =
+            std::ffi::CStr::from_ptr(&raw const cfg.main_dir as *const ::core::ffi::c_char)
+                .to_string_lossy();
+        crate::embedded_aux::set_project_paths(root_s.as_ref(), main_dir_s.as_ref());
         engine = txp_engine_new(
             &raw mut cfg.engine as *mut ::core::ffi::c_char,
             b"\0" as *const u8 as *const ::core::ffi::c_char,
@@ -2428,18 +2401,39 @@ unsafe extern "C" fn apply_update() {
             Some((ptr, len)) => interpret_open(key_cstr.as_ptr(), ptr, len),
         }
     }
+    for (key_str, text) in AUX_ORIGINAL_BUFFERS.iter() {
+        if AUX_GENERATED_FILES.contains(key_str) {
+            continue;
+        }
+        if let Ok(key_cstr) = std::ffi::CString::new(key_str.as_str()) {
+            let e = filesystem_lookup(txp_engine_fs(engine), key_cstr.as_ptr());
+            let needs_sync = e.is_null()
+                || (*e).edit_data.is_null()
+                || (*e).edit_data_from_convergence
+                || std::slice::from_raw_parts((*(*e).edit_data).data, (*(*e).edit_data).len)
+                    != text.as_bytes();
+            if needs_sync {
+                interpret_open(
+                    key_cstr.as_ptr(),
+                    text.as_ptr() as *const ::core::ffi::c_void,
+                    text.len(),
+                );
+            }
+        }
+    }
     let mut changed: bool = txp_engine_end_changes(engine);
     generation = upd.generation;
     upd_clear();
     if changed as ::core::ffi::c_int != 0 || !engine_started {
         engine_started = true_0 != 0;
         current_seq = 0 as ::core::ffi::c_int;
-        generation_start_ms = now_ms();
         rerun_count = 0 as ::core::ffi::c_int;
         crash_retried = false_0 != 0;
         watchdog_killed = false_0 != 0;
+        watchdog_reason = None;
         published_pages_this_pass = 0 as ::core::ffi::c_int;
         txp_engine_step(engine, true_0 != 0);
+        generation_start_ms = now_ms();
         was_running = txp_engine_get_status(engine) as ::core::ffi::c_uint
             == DOC_RUNNING as ::core::ffi::c_int as ::core::ffi::c_uint;
     } else if txp_engine_get_status(engine) as ::core::ffi::c_uint
@@ -2607,17 +2601,30 @@ unsafe extern "C" fn on_pass_end() {
         return;
     }
     let mut log: *mut tbuf = txp_engine_log(engine);
+    if watchdog_killed {
+        let msg: *const ::core::ffi::c_char = match watchdog_reason {
+            Some(crate::embedded_aux::GenerationBudgetExceeded::PageBudget) => {
+                b"TeX exceeded the 5000-page preview limit (possible infinite loop). Edit the document to retry.\0"
+                    as *const u8 as *const ::core::ffi::c_char
+            }
+            Some(crate::embedded_aux::GenerationBudgetExceeded::WallTimeBudget) => {
+                b"TeX exceeded the 30-second preview time budget (possible infinite loop). Edit the document to retry.\0"
+                    as *const u8 as *const ::core::ffi::c_char
+            }
+            _ => {
+                b"TeX made no progress for 20 seconds (possible infinite loop). Edit the document to retry.\0"
+                    as *const u8 as *const ::core::ffi::c_char
+            }
+        };
+        emit_failed(
+            log,
+            b"stuck\0" as *const u8 as *const ::core::ffi::c_char,
+            msg,
+        );
+        return;
+    }
     let mut finished: bool = log_finished(log);
     if !finished {
-        if watchdog_killed {
-            emit_failed(
-                log,
-                b"stuck\0" as *const u8 as *const ::core::ffi::c_char,
-                b"TeX made no progress for 20 seconds (possible infinite loop). Edit the document to retry.\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-            );
-            return;
-        }
         if !crash_retried {
             crash_retried = true_0 != 0;
             fprintf(
@@ -2727,12 +2734,34 @@ unsafe extern "C" fn run_engine_slice() {
     if txp_engine_get_status(engine) as ::core::ffi::c_uint
         == DOC_RUNNING as ::core::ffi::c_int as ::core::ffi::c_uint
     {
-        if txp_engine_idle_ms(engine) > WATCHDOG_MS {
+        let idle_ms = txp_engine_idle_ms(engine) as i64;
+        let elapsed_ms = (now_ms() - generation_start_ms) as i64;
+        let pages = xdv_index_page_count(txp_engine_xdv(engine));
+        if let Some(reason) = crate::embedded_aux::check_generation_budget(
+            idle_ms,
+            elapsed_ms,
+            pages,
+            WATCHDOG_MS as i64,
+            MAX_GENERATION_MS as i64,
+            MAX_GENERATION_PAGES,
+        ) {
+            let reason_str: *const ::core::ffi::c_char = match reason {
+                crate::embedded_aux::GenerationBudgetExceeded::IdleTimeout => {
+                    b"no engine progress\0" as *const u8 as *const ::core::ffi::c_char
+                }
+                crate::embedded_aux::GenerationBudgetExceeded::WallTimeBudget => {
+                    b"generation time budget exceeded\0" as *const u8 as *const ::core::ffi::c_char
+                }
+                crate::embedded_aux::GenerationBudgetExceeded::PageBudget => {
+                    b"generation page budget exceeded\0" as *const u8 as *const ::core::ffi::c_char
+                }
+            };
             fprintf(
                 __stderrp,
-                b"[driver] watchdog: no engine progress, killing\n\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"[driver] watchdog: %s, killing\n\0" as *const u8 as *const ::core::ffi::c_char,
+                reason_str,
             );
+            watchdog_reason = Some(reason);
             watchdog_killed = true_0 != 0;
             txp_engine_kill_running(engine);
         } else {
@@ -3947,9 +3976,8 @@ unsafe fn main_0(
             b"output directory does not exist\0" as *const u8 as *const ::core::ffi::c_char,
         );
     }
-    if *main_rel.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_int == '/' as i32
-        || !strstr(main_rel, b"..\0" as *const u8 as *const ::core::ffi::c_char).is_null()
-    {
+    let main_rel_str = std::ffi::CStr::from_ptr(main_rel).to_string_lossy();
+    if !crate::embedded_aux::is_valid_relative_main(main_rel_str.as_ref()) {
         usage_error(
             b"--main must be relative to --root\0" as *const u8 as *const ::core::ffi::c_char,
         );
@@ -3970,6 +3998,16 @@ unsafe fn main_0(
     .is_null()
     {
         usage_error(b"main document does not exist\0" as *const u8 as *const ::core::ffi::c_char);
+    }
+    let root_real_str = std::ffi::CStr::from_ptr(&raw const cfg.root as *const ::core::ffi::c_char)
+        .to_string_lossy();
+    let main_real_str =
+        std::ffi::CStr::from_ptr(&raw const main_real as *const ::core::ffi::c_char)
+            .to_string_lossy();
+    if !crate::embedded_aux::is_contained_in_root(root_real_str.as_ref(), main_real_str.as_ref()) {
+        usage_error(
+            b"--main must be relative to --root\0" as *const u8 as *const ::core::ffi::c_char,
+        );
     }
     snprintf(
         &raw mut cfg.main_dir as *mut ::core::ffi::c_char,

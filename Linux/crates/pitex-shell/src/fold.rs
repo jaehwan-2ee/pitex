@@ -16,7 +16,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 
-use editor_feature::fold::{compute_line_starts, find_regions_with_tokens, regions_from_marks, FoldRegion};
+use editor_feature::fold::{
+    compute_line_starts, find_regions_with_tokens, regions_from_marks, unfold_containing_caret,
+    FoldRegion,
+};
 
 const FOLD_TAG: &str = "pitex.fold.hidden";
 /// A beat after the highlight pass (`ANALYSIS_DEBOUNCE`), whose
@@ -172,6 +175,7 @@ impl FoldEngine {
         let weak = Rc::downgrade(self);
         let changed_id = self.buffer.connect_changed(move |_| {
             if let Some(engine) = weak.upgrade() {
+                engine.unfold_at_caret_if_hidden();
                 engine.schedule_recompute();
             }
         });
@@ -291,6 +295,24 @@ impl FoldEngine {
         self.set_regions(regions);
     }
 
+    /// Unfolds any folded region whose hidden lines now hold the caret (e.g.
+    /// after Backspace at the start of the line below a folded block).
+    fn unfold_at_caret_if_hidden(&self) {
+        if !self.enabled.get() || self.hidden_lines.borrow().is_empty() {
+            return;
+        }
+        let caret_line = self
+            .buffer
+            .iter_at_mark(&self.buffer.get_insert())
+            .line()
+            .max(0) as usize;
+        let unfolded = unfold_containing_caret(&mut self.regions.borrow_mut(), caret_line);
+        if unfolded {
+            self.apply_folds();
+            self.on_change();
+        }
+    }
+
     /// The regions with the folded state carried over by signature.
     fn set_regions(&self, mut regions: Vec<FoldRegion>) {
         let previous: Vec<String> = self
@@ -305,6 +327,12 @@ impl FoldEngine {
                 region.folded = true;
             }
         }
+        let caret_line = self
+            .buffer
+            .iter_at_mark(&self.buffer.get_insert())
+            .line()
+            .max(0) as usize;
+        unfold_containing_caret(&mut regions, caret_line);
         *self.regions.borrow_mut() = regions;
         self.apply_folds();
         self.on_change();
@@ -636,5 +664,58 @@ mod tests {
         fold.set_enabled(false);
         fold.set_all_folded(true);
         assert_eq!(shown(), text);
+
+        folding_one_duplicate_block_leaves_sibling_unfolded();
+        backspace_below_folded_block_unfolds_instead_of_pulling_line_in();
+    }
+
+    /// R6-49: folding one `\begin{itemize}` must not fold other `\begin{itemize}`
+    /// blocks after an edit and recompute.
+    fn folding_one_duplicate_block_leaves_sibling_unfolded() {
+        let text = "\\begin{itemize}\n\\item a\n\\item b\n\\end{itemize}\n\n\\begin{itemize}\n\\item c\n\\item d\n\\end{itemize}\n";
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_text(text);
+        let view = sourceview5::View::with_buffer(&buffer);
+        let fold = FoldEngine::attach(&view, TeXDialect::Latex, true);
+        fold.toggle(0);
+        assert!(fold.is_line_hidden(1) && fold.is_line_hidden(3));
+        assert!(!fold.is_line_hidden(6));
+
+        // Edit inside the second block and recompute.
+        let mut iter = buffer.iter_at_line(6).unwrap();
+        buffer.place_cursor(&iter);
+        buffer.insert(&mut iter, "x");
+        fold.recompute();
+
+        assert!(fold.is_line_hidden(1) && fold.is_line_hidden(3));
+        assert!(!fold.is_line_hidden(6) && !fold.is_line_hidden(7) && !fold.is_line_hidden(8));
+    }
+
+    /// R6-85: Backspace at the start of the line below a folded block unfolds
+    /// the block instead of pulling that line into the hidden range.
+    fn backspace_below_folded_block_unfolds_instead_of_pulling_line_in() {
+        let text = "\\begin{itemize}\n\\item a\n\\end{itemize}\nafter\n";
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_text(text);
+        let view = sourceview5::View::with_buffer(&buffer);
+        let fold = FoldEngine::attach(&view, TeXDialect::Latex, true);
+        fold.toggle(0);
+        assert!(fold.is_line_hidden(1) && fold.is_line_hidden(2));
+        assert!(!fold.is_line_hidden(3));
+
+        // Simulate Backspace at start of line 3 ("after"): deletes the '\n' at end of line 2.
+        let mut line3 = buffer.iter_at_line(3).unwrap();
+        buffer.place_cursor(&line3);
+        let mut prev = line3;
+        prev.backward_char();
+        buffer.delete(&mut prev, &mut line3);
+
+        // Immediately unfolded on edit, and stays unfolded after recompute.
+        assert!(!fold.is_line_hidden(1) && !fold.is_line_hidden(2));
+        fold.recompute();
+        assert!(!fold.is_line_hidden(1) && !fold.is_line_hidden(2));
+        let (start, end) = buffer.bounds();
+        let visible = buffer.text(&start, &end, false).to_string();
+        assert!(visible.contains("after"), "visible text lost 'after': {visible:?}");
     }
 }

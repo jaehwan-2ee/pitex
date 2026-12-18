@@ -390,6 +390,40 @@ fn model_in_slots(slots: &[Slot], id: &CatalogRowId) -> Option<CatalogModel> {
         .cloned()
 }
 
+/// Persists a selected model with its backend and RPC provider so two providers
+/// offering the same model ID never collide on reply or restart.
+pub(crate) fn encode_model_preference(backend: &str, provider: &str, model_id: &str) -> String {
+    serde_json::json!({
+        "backend": backend,
+        "provider": provider,
+        "id": model_id,
+    })
+    .to_string()
+}
+
+/// Decodes a persisted model preference into `(backend, provider, model_id)`.
+/// Plain legacy strings (a bare model ID) decode with `None` backend/provider.
+pub(crate) fn decode_model_preference(raw: &str) -> (Option<String>, Option<String>, String) {
+    if raw.starts_with('{') {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) {
+            if let Some(id) = map.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let backend = map
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let provider = map
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                return (backend, provider, id.to_string());
+            }
+        }
+    }
+    (None, None, raw.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,5 +795,22 @@ mod tests {
         assert_eq!(once, twice);
         let restored = twice.toggled("pi", false, &offered);
         assert!(restored.ids().is_empty());
+    }
+
+    #[test]
+    fn model_preference_round_trips_backend_provider_and_id_and_reads_legacy_ids() {
+        let encoded = encode_model_preference("pi", "openrouter", "anthropic/claude-sonnet:beta");
+        assert_eq!(
+            decode_model_preference(&encoded),
+            (
+                Some("pi".into()),
+                Some("openrouter".into()),
+                "anthropic/claude-sonnet:beta".into(),
+            )
+        );
+        assert_eq!(
+            decode_model_preference("claude-sonnet-4"),
+            (None, None, "claude-sonnet-4".into())
+        );
     }
 }

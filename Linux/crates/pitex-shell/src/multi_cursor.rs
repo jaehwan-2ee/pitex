@@ -175,24 +175,25 @@ impl MultiCursorController {
                 true
             }
             gdk::Key::BackSpace => {
-                let (edits, next) = current.delete_backward();
+                let text = self.buffer_text();
+                let (edits, next) = current.delete_backward_in(&text);
                 self.apply_edits(&edits, next);
                 true
             }
             gdk::Key::Delete | gdk::Key::KP_Delete => {
-                let len = self.buffer.char_count().max(0) as usize;
-                let (edits, next) = current.delete_forward(len);
+                let text = self.buffer_text();
+                let (edits, next) = current.delete_forward_in(&text);
                 self.apply_edits(&edits, next);
                 true
             }
             gdk::Key::Left if mods.is_empty() => {
-                let len = self.buffer.char_count().max(0) as usize;
-                self.apply_carets(current.move_carets(CaretMove::Left, len));
+                let text = self.buffer_text();
+                self.apply_carets(current.move_carets_in(CaretMove::Left, &text));
                 true
             }
             gdk::Key::Right if mods.is_empty() => {
-                let len = self.buffer.char_count().max(0) as usize;
-                self.apply_carets(current.move_carets(CaretMove::Right, len));
+                let text = self.buffer_text();
+                self.apply_carets(current.move_carets_in(CaretMove::Right, &text));
                 true
             }
             gdk::Key::Return | gdk::Key::KP_Enter => {
@@ -364,6 +365,7 @@ mod tests {
         gtk4::init().unwrap();
         add_next_occurrence_and_edit_updates_all_carets_in_one_undo();
         a_caret_moved_elsewhere_drops_the_recorded_selections();
+        crlf_line_endings_are_never_split_by_moves_or_deletes();
     }
 
     fn add_next_occurrence_and_edit_updates_all_carets_in_one_undo() {
@@ -415,5 +417,40 @@ mod tests {
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
             assert_eq!(text.as_str(), source, "{name}");
         }
+    }
+
+    /// R6-50: Right, Left, Delete and Backspace treat `\r\n` as one unit.
+    fn crlf_line_endings_are_never_split_by_moves_or_deletes() {
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_text("foo\r\nfoo\r\nbar");
+        let view = sourceview5::View::with_buffer(&buffer);
+        let mc = MultiCursorController::new(view, buffer.clone());
+
+        buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(3));
+        mc.add_next_occurrence();
+        assert_eq!(mc.ranges(), vec![0..3, 5..8]);
+
+        // Right collapses to line ends (3, 8); a second Right crosses `\r\n` to (5, 10).
+        assert!(mc.handle_key(gdk::Key::Right, gdk::ModifierType::empty()));
+        assert_eq!(mc.ranges(), vec![3..3, 8..8]);
+        assert!(mc.handle_key(gdk::Key::Right, gdk::ModifierType::empty()));
+        assert_eq!(mc.ranges(), vec![5..5, 10..10]);
+
+        // Left crosses `\r\n` back to line ends (3, 8).
+        assert!(mc.handle_key(gdk::Key::Left, gdk::ModifierType::empty()));
+        assert_eq!(mc.ranges(), vec![3..3, 8..8]);
+
+        // Delete at line ends removes both `\r` and `\n`.
+        assert!(mc.handle_key(gdk::Key::Delete, gdk::ModifierType::empty()));
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        assert_eq!(text.as_str(), "foofoobar");
+
+        // Backspace at two line starts removes both `\r` and `\n`.
+        buffer.set_text("foo\r\nfoo\r\nbar");
+        buffer.place_cursor(&buffer.iter_at_offset(5));
+        mc.toggle_caret_at(10);
+        assert!(mc.handle_key(gdk::Key::BackSpace, gdk::ModifierType::empty()));
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        assert_eq!(text.as_str(), "foofoobar");
     }
 }

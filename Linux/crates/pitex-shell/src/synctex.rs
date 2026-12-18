@@ -4,10 +4,9 @@
 //! derived from the `.synctex(.gz)` bytes.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use build_core::{
     DirectCommandPlan, EnvironmentPolicy, ProcessRunner, ProcessTermination,
@@ -24,7 +23,7 @@ use synctex_core::native::SyncTeXIndex;
 use synctex_core::windows_spelling_to_parser_path;
 #[cfg(windows)]
 use synctex_core::cli_workspace::{CliWorkspace, PDF_FILE};
-use synctex_core::cli_workspace::{metadata_path, read_metadata};
+use synctex_core::cli_workspace::{metadata_path, read_metadata, usable_companion_path};
 use crate::model::standardize;
 
 /// Re-roots a Windows path spelling (`C:\…`, `\\?\…`, `\\s\s`) to the
@@ -133,56 +132,7 @@ fn file_stamp(path: &Path) -> Result<FileStamp, SyncTeXSupportError> {
 }
 
 pub fn companion_usable(pdf: &Path) -> bool {
-    let pdf_mtime = std::fs::metadata(pdf).and_then(|meta| meta.modified()).ok();
-    [pdf.with_extension("synctex.gz"), pdf.with_extension("synctex")]
-        .into_iter()
-        .any(|candidate| companion_file_usable(&candidate, pdf_mtime))
-}
-
-fn companion_file_usable(path: &Path, pdf_mtime: Option<SystemTime>) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() == 0 {
-        return false;
-    }
-    if let (Some(pdf_mtime), Ok(sync_mtime)) = (pdf_mtime, meta.modified()) {
-        if sync_mtime
-            .checked_add(Duration::from_secs(2))
-            .is_some_and(|limit| limit < pdf_mtime)
-        {
-            return false;
-        }
-    }
-    companion_has_input(path)
-}
-
-fn companion_has_input(path: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut compressed = Vec::new();
-    let _ = file.take(262_144).read_to_end(&mut compressed);
-    let text = if path.extension().and_then(|ext| ext.to_str()) == Some("gz") {
-        let mut decoded = Vec::new();
-        let decoder = flate2::read::GzDecoder::new(compressed.as_slice());
-        let _ = decoder.take(262_144).read_to_end(&mut decoded);
-        if decoded.is_empty() {
-            return false;
-        }
-        String::from_utf8_lossy(&decoded).into_owned()
-    } else {
-        String::from_utf8_lossy(&compressed).into_owned()
-    };
-    text.lines().any(|line| {
-        let Some(body) = line.strip_prefix("Input:") else {
-            return false;
-        };
-        let Some((tag, recorded)) = body.split_once(':') else {
-            return false;
-        };
-        tag.trim().parse::<i64>().is_ok() && !recorded.trim().is_empty()
-    })
+    usable_companion_path(pdf).is_some()
 }
 
 /// `SyncTeXRunner` — resolves the tool once, runs queries, normalizes output.
@@ -1201,6 +1151,39 @@ mod binding_tests {
                 )
             });
         assert_eq!(hit.pdf.page, 7);
+    }
+
+    #[test]
+    fn empty_plain_synctex_does_not_mask_valid_gz() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("pitex-r6b-24-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("main.tex");
+        let pdf = dir.join("main.pdf");
+        std::fs::write(&main, "\\documentclass{article}\\begin{document}hi\\end{document}\n").unwrap();
+        std::fs::write(&pdf, b"%PDF-1.7\n").unwrap();
+        // An empty plain .synctex sits beside a valid compressed .synctex.gz.
+        std::fs::write(dir.join("main.synctex"), b"").unwrap();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        write!(
+            gz,
+            "SyncTeX Version:1\nInput:1:{}\nOutput:main.pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\nContent:\n!0\n{{1\n[1,1:0,0:1000,1000,0\n]\n}}1\nPostamble:\nCount:1\n!0\nPost scriptum:\n",
+            main.display()
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.synctex.gz"), gz.finish().unwrap()).unwrap();
+
+        assert!(companion_usable(&pdf));
+        let binding = SyncTeXRunner::new()
+            .refresh_binding(&dir, &pdf, "build-1", "main.tex")
+            .expect("valid .synctex.gz must bind despite empty plain .synctex");
+        assert!(binding.source_paths.values().any(|p| p == &standardize(main.clone())));
+        assert!(binding.index.is_some(), "native SyncTeX index should open the valid .gz");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

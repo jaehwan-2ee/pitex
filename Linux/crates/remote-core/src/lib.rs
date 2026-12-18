@@ -1555,6 +1555,9 @@ impl SyncPlanner {
             let base = manifest.get(path);
             let mine = local.get(path);
             if Some(remote_hash) == base {
+                if mine.is_none() {
+                    plan.download.push(path.clone());
+                }
                 continue;
             }
             if mine == Some(remote_hash) {
@@ -1592,11 +1595,18 @@ pub struct SyncReport {
     /// Every path of this mirror currently changed on both sides (not just
     /// those found by this operation).
     pub conflicts: Vec<String>,
+    /// Paths that could not be updated or whose transfer did not settle in
+    /// this sync (partial-sync diagnostics).
+    pub failed: Vec<String>,
 }
 
 impl SyncReport {
     pub fn changed_locally(&self) -> bool {
         !self.downloaded.is_empty() || !self.deleted.is_empty()
+    }
+
+    pub fn is_partial(&self) -> bool {
+        !self.failed.is_empty()
     }
 }
 
@@ -1715,6 +1725,10 @@ pub mod remote_scripts {
     /// is in the way — nothing about PATH can be concluded or written.
     const ANCESTRY: &str = r#"a() { q=.; z=$1; while :; do case $z in */*) q=$q/${z%%/*}; z=${z#*/} ;; *) return 0 ;; esac; if [ -L "$q" ]; then return 1; elif [ -d "$q" ]; then [ -x "$q" ] || return 1; elif [ -e "$q" ]; then return 1; else return 2; fi; done; }"#;
     pub(super) const ANCESTRY_FN: &str = ANCESTRY;
+    pub(super) const HASH_COMMAND_FN: &str = HASH_COMMAND;
+    pub(super) fn prune_expr() -> String {
+        prune()
+    }
     pub(super) const TRASH_TARGET_FN: &str = r#"trash_one() { if command -v gio >/dev/null 2>&1; then gio trash -- "$1"; elif command -v trash-put >/dev/null 2>&1; then trash-put -- "$1"; elif [ "$(uname -s 2>/dev/null)" = "Darwin" ] && command -v osascript >/dev/null 2>&1; then osascript -e 'on run argv' -e 'tell application "Finder" to delete POSIX file (item 1 of argv)' -e 'end run' -- "$(pwd)/$1" >/dev/null; else return 127; fi; }"#;
 
     /// Creates build output directories (the live `.pitex-live` tree) on
@@ -1746,11 +1760,27 @@ pub mod remote_scripts {
         )
     }
 
+    /// `stat_tree` plus `D/./dir` lines for real directories under `$1` so
+    /// empty folders on the device are also mirrored locally.
+    pub(super) fn stat_tree_with_dirs() -> String {
+        format!(
+            "{} && (find . {} -o -path \"*$n*\" -o -type d ! -path . -exec printf 'D/%s\\n' {{}} + 2>/dev/null || true)",
+            stat_tree(),
+            prune(),
+        )
+    }
+
     /// `hash  ./path` for each newline-separated `./path` on stdin that is
     /// still a file: one deleted since `stat_tree`, or a non-UTF-8 name that
     /// came back lossy, is left out rather than failing the pull.
     pub fn hash_paths() -> String {
         format!("cd -- \"$1\" || exit 3; {HASH_COMMAND}; while IFS= read -r p; do [ -f \"$p\" ] && printf '%s\\n' \"$p\"; done | tr '\\n' '\\0' | xargs -0 $h")
+    }
+
+    /// Like `hash_paths()`, but skips regular files the SSH user cannot read
+    /// so a single unreadable file does not fail `sha256sum` for the whole pull.
+    pub(super) fn hash_readable_paths() -> String {
+        format!("cd -- \"$1\" || exit 3; {HASH_COMMAND}; while IFS= read -r p; do [ -f \"$p\" ] && [ -r \"$p\" ] && printf '%s\\n' \"$p\"; done | tr '\\n' '\\0' | xargs -0 $h")
     }
 
     /// `D` when $2 is a real directory below real directories, then
@@ -1768,6 +1798,12 @@ pub mod remote_scripts {
     /// directories, unreadable, or absence not confirmable).
     pub fn probe() -> String {
         format!("cd -- \"$1\" || exit 3; {HASH_COMMAND}; {ANCESTRY}; while IFS= read -r p; do a \"$p\"; v=$?; if [ $v = 2 ]; then printf 'A/%s\\n' \"$p\"; elif [ $v = 1 ] || [ -L \"$p\" ] || [ -d \"$p\" ]; then printf 'E/%s\\n' \"$p\"; elif [ -e \"$p\" ]; then if c=$($h < \"$p\"); then printf 'H%s/%s\\n' \"${{c%% *}}\" \"$p\"; else printf 'E/%s\\n' \"$p\"; fi; else printf 'A/%s\\n' \"$p\"; fi; done")
+    }
+
+    /// Like `probe()`, but only opens regular files (`[ -f "$p" ]`) so a
+    /// named pipe (FIFO), socket, or device node reports `E/` without blocking.
+    pub(super) fn probe_regular_files() -> String {
+        format!("cd -- \"$1\" || exit 3; {HASH_COMMAND}; {ANCESTRY}; while IFS= read -r p; do a \"$p\"; v=$?; if [ $v = 2 ]; then printf 'A/%s\\n' \"$p\"; elif [ $v = 1 ] || [ -L \"$p\" ] || [ -d \"$p\" ]; then printf 'E/%s\\n' \"$p\"; elif [ -f \"$p\" ]; then if c=$($h < \"$p\"); then printf 'H%s/%s\\n' \"${{c%% *}}\" \"$p\"; else printf 'E/%s\\n' \"$p\"; fi; elif [ -e \"$p\" ]; then printf 'E/%s\\n' \"$p\"; else printf 'A/%s\\n' \"$p\"; fi; done")
     }
 
     /// Commits an upload: the archive on stdin holds `expect` (lines of
@@ -1794,6 +1830,17 @@ pub mod remote_scripts {
     /// the `-ef` check and our rename (microseconds) is still replaced —
     /// closing that needs renameat2/renamex_np, which sh cannot reach.
     pub fn commit_upload() -> String {
+        commit_upload_script(false)
+    }
+
+    /// Like `commit_upload()`, but preserves the replaced regular file's
+    /// permission bits onto the staged temp file before renaming it over the
+    /// target so uploads do not reset remote modes (e.g. `0664`, `0755`).
+    pub(super) fn commit_upload_preserving_mode() -> String {
+        commit_upload_script(true)
+    }
+
+    fn commit_upload_script(preserve_mode: bool) -> String {
         let setup = [
             r#"cd -- "$1" || exit 3"#.to_string(),
             HASH_COMMAND.to_string(),
@@ -1807,6 +1854,11 @@ pub mod remote_scripts {
             r#"k=0; until mkdir ./.pitex-upload.lock 2>/dev/null; do x=$(cat ./.pitex-upload.lock/pid 2>/dev/null); if [ -n "$x" ]; then ps -p "$x" >/dev/null 2>&1 || { rm -rf ./.pitex-upload.lock; continue; }; fi; k=$((k+1)); [ $k -lt 60 ] || exit 6; sleep 1; done"#.to_string(),
             r#"echo $$ > ./.pitex-upload.lock/pid"#.to_string(),
         ];
+        let replace_existing = if preserve_mode {
+            r#"if [ -e "$p" ]; then ln -f -- "$p" "$o" 2>/dev/null || { f; o=; rm -f -- "$w"; w=; continue; }; c=$($h < "$o") || c=x; c=${c%% *}; if [ "$c" = "$n" ]; then printf 'S/%s\n' "$p"; elif [ "$c" != "$b" ]; then printf 'C/%s\n' "$p"; elif [ ! "$p" -ef "$o" ]; then printf 'C/%s\n' "$p"; elif { chmod --reference="$o" -- "$w" 2>/dev/null || { m=$(stat -c %a -- "$o" 2>/dev/null || stat -f %OLp -- "$o" 2>/dev/null); [ -n "$m" ] && chmod "$m" -- "$w" 2>/dev/null; } || true; } && mv -f -- "$w" "$p"; then e=$($h < "$o") || e=x; if [ "${e%% *}" != "$c" ]; then mv -f -- "$o" "$p.pitex-conflict-$$"; o=; printf 'C/%s\n' "$p"; else printf 'U/%s\n' "$p"; fi; else printf 'E/%s\n' "$p"; fi"#
+        } else {
+            r#"if [ -e "$p" ]; then ln -f -- "$p" "$o" 2>/dev/null || { f; o=; rm -f -- "$w"; w=; continue; }; c=$($h < "$o") || c=x; c=${c%% *}; if [ "$c" = "$n" ]; then printf 'S/%s\n' "$p"; elif [ "$c" != "$b" ]; then printf 'C/%s\n' "$p"; elif [ ! "$p" -ef "$o" ]; then printf 'C/%s\n' "$p"; elif mv -f -- "$w" "$p"; then e=$($h < "$o") || e=x; if [ "${e%% *}" != "$c" ]; then mv -f -- "$o" "$p.pitex-conflict-$$"; o=; printf 'C/%s\n' "$p"; else printf 'U/%s\n' "$p"; fi; else printf 'E/%s\n' "$p"; fi"#
+        };
         let per_file = [
             r#"b=${l%% *}; r=${l#* }; n=${r%% *}; p=${r#* }"#.to_string(),
             r#"a "$p"; v=$?"#.to_string(),
@@ -1820,7 +1872,7 @@ pub mod remote_scripts {
             // `f`: why a link could not be made — no write access (E), or
             // refused in a writable folder (L: no hard links, space, quota).
             r#"f() { if [ -w "$d" ]; then printf 'L/%s\n' "$p"; else printf 'E/%s\n' "$p"; fi; }"#.to_string(),
-            r#"if [ -e "$p" ]; then ln -f -- "$p" "$o" 2>/dev/null || { f; o=; rm -f -- "$w"; w=; continue; }; c=$($h < "$o") || c=x; c=${c%% *}; if [ "$c" = "$n" ]; then printf 'S/%s\n' "$p"; elif [ "$c" != "$b" ]; then printf 'C/%s\n' "$p"; elif [ ! "$p" -ef "$o" ]; then printf 'C/%s\n' "$p"; elif mv -f -- "$w" "$p"; then e=$($h < "$o") || e=x; if [ "${e%% *}" != "$c" ]; then mv -f -- "$o" "$p.pitex-conflict-$$"; o=; printf 'C/%s\n' "$p"; else printf 'U/%s\n' "$p"; fi; else printf 'E/%s\n' "$p"; fi"#.to_string(),
+            replace_existing.to_string(),
             r#"elif [ "$b" != - ]; then printf 'C/%s\n' "$p"; elif ln -- "$w" "$p" 2>/dev/null; then if [ "$p" -ef "$w" ]; then printf 'U/%s\n' "$p"; else rm -f -- "$p/${w##*/}"; printf 'C/%s\n' "$p"; fi; elif [ -e "$p" ] || [ -L "$p" ]; then printf 'C/%s\n' "$p"; else f; fi"#.to_string(),
             r#"rm -f -- ${w:+"$w"} ${o:+"$o"}; w=; o="#.to_string(),
         ];
@@ -1882,20 +1934,52 @@ pub mod remote_scripts {
         Some(frames)
     }
 
-    /// Parses `sha256sum`/`shasum` lines into relative path → hash. Lines
-    /// for escaped names (leading `\`), stdin (`-`) and unsafe paths drop.
+    /// Decodes a GNU coreutils `sha256sum` escaped filename (`\\`, `\n`, `\r`).
+    fn unescape_checksum_path(raw: &str) -> Option<String> {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next()? {
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    _ => return None,
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Some(out)
+    }
+
+    /// Parses `sha256sum`/`shasum` lines into relative path → hash. Decodes
+    /// GNU coreutils escaped lines (leading `\`, e.g. filenames containing `\`);
+    /// stdin (`-`) and unsafe paths (including escaped newlines) drop.
     pub fn parse_hashes(output: &str) -> HashMap<String, String> {
         let mut hashes = HashMap::new();
         for line in output.split('\n') {
-            if line.chars().count() <= 66 || line.starts_with('\\') {
+            let (escaped, body) = match line.strip_prefix('\\') {
+                Some(rest) => (true, rest),
+                None => (false, line),
+            };
+            if body.chars().count() <= 66 {
                 continue;
             }
-            let mut chars = line.chars();
+            let mut chars = body.chars();
             let hash: String = chars.by_ref().take(64).collect();
             if !hash.chars().all(|c| c.is_ascii_hexdigit()) {
                 continue;
             }
-            let mut path: String = chars.skip(2).collect();
+            let raw_path: String = chars.skip(2).collect();
+            let mut path = if escaped {
+                let Some(decoded) = unescape_checksum_path(&raw_path) else {
+                    continue;
+                };
+                decoded
+            } else {
+                raw_path
+            };
             if let Some(stripped) = path.strip_prefix("./") {
                 path = stripped.to_string();
             }
@@ -1906,6 +1990,25 @@ pub mod remote_scripts {
             hashes.insert(path, hash.to_lowercase());
         }
         hashes
+    }
+
+    /// Parses `stat_tree_with_dirs` output into `(clock, stats, dirs)`.
+    pub(super) fn parse_stats_and_dirs(
+        output: &str,
+    ) -> (Option<i64>, HashMap<String, (String, i64)>, Vec<String>) {
+        let (now, stats) = parse_stats(output);
+        let mut dirs = Vec::new();
+        for line in output.split('\n') {
+            let Some(rest) = line.strip_prefix("D/./") else { continue };
+            if RemoteSyncRules::is_safe_relative_path(rest)
+                && !RemoteSyncRules::is_excluded_path(rest)
+            {
+                dirs.push(rest.to_string());
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        (now, stats, dirs)
     }
 
     /// Parses `stat_tree` output into the device clock (None when `date`
@@ -1994,8 +2097,8 @@ pub struct RemoteSync {
     pub mirror: RemoteMirror,
     pub client: SshClient,
     gate: Option<Arc<dyn MirrorWriteGate>>,
-    inner: Mutex<SyncInner>,
-    local_cache: Mutex<HashMap<String, LocalCacheEntry>>,
+    inner: Arc<Mutex<SyncInner>>,
+    local_cache: Arc<Mutex<HashMap<String, LocalCacheEntry>>>,
 }
 
 struct SyncInner {
@@ -2038,6 +2141,8 @@ enum UploadOutcome {
     Stored(String, bool),
     Conflict,
     Failed,
+    /// File reached or exceeded `RemoteSyncRules::MAXIMUM_FILE_SIZE` when snapshotted.
+    Oversized,
     /// A hard link was refused (no support, space or quota): no safe replacement.
     Unsupported,
 }
@@ -2045,6 +2150,14 @@ enum UploadOutcome {
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<RemoteSync>>> {
     static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<RemoteSync>>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn same_connection_settings(a: &SshConnection, b: &SshConnection) -> bool {
+    a.name == b.name
+        && a.destination == b.destination
+        && a.user == b.user
+        && a.port == b.port
+        && a.identity_file == b.identity_file
 }
 
 impl RemoteSync {
@@ -2057,24 +2170,41 @@ impl RemoteSync {
             mirror,
             client,
             gate,
-            inner: Mutex::new(SyncInner {
+            inner: Arc::new(Mutex::new(SyncInner {
                 manifest,
                 conflicts: BTreeSet::new(),
                 #[cfg(windows)]
                 clashing: HashSet::new(),
                 remote_stats: HashMap::new(),
-            }),
-            local_cache: Mutex::new(HashMap::new()),
+            })),
+            local_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     /// The one engine for `mirror` in this process: windows showing the
     /// same remote folder share its manifest, staging area and ordering.
+    /// When connection settings (such as identity file) change, a new client
+    /// is bound while sharing the same lock and manifest state so two writers
+    /// never race on the mirror.
     pub fn shared(mirror: RemoteMirror, gate: Option<Arc<dyn MirrorWriteGate>>) -> Arc<RemoteSync> {
         let key = standardize(&mirror.directory);
         let mut engines = lock(registry());
-        if let Some(engine) = engines.get(&key) {
-            return engine.clone();
+        if let Some(existing) = engines.get(&key) {
+            if same_connection_settings(&existing.client.connection, &mirror.project.connection) {
+                return existing.clone();
+            }
+            let client = SshClient::new(mirror.project.connection.clone());
+            #[cfg(windows)]
+            let client = client.with_sessions();
+            let rebound = Arc::new(RemoteSync {
+                mirror: mirror.clone(),
+                client,
+                gate: gate.or_else(|| existing.gate.clone()),
+                inner: existing.inner.clone(),
+                local_cache: existing.local_cache.clone(),
+            });
+            engines.insert(key, rebound.clone());
+            return rebound;
         }
         let client = SshClient::new(mirror.project.connection.clone());
         // Win32-OpenSSH has no ControlMaster: keep the project's logins open.
@@ -2140,7 +2270,7 @@ impl RemoteSync {
         inner
             .conflicts
             .retain(|path| !RemoteSyncRules::is_excluded_path(path));
-        let remote = self.remote_hashes(&mut inner)?;
+        let (remote, remote_dirs) = self.remote_hashes_and_dirs(&mut inner)?;
         let mut local: HashMap<String, String> = HashMap::new();
         let candidates: BTreeSet<String> = remote
             .keys()
@@ -2218,43 +2348,29 @@ impl RemoteSync {
             self.download(&plan.download)?
         };
         // Missing from the listing is not proof of deletion (too large,
-        // unreadable directory…): only a confirmed absence deletes.
+        // unreadable directory…): only a confirmed absence — or a confirmed
+        // type change where a regular file now occupies an ancestor or
+        // descendant path in `remote` — deletes.
         let mut gone: Vec<String> = if plan.delete.is_empty() {
             Vec::new()
         } else {
             self.probe(&plan.delete)?
                 .iter()
-                .filter(|(_, state)| **state == RemoteFileState::Absent)
+                .filter(|(path, state)| {
+                    **state == RemoteFileState::Absent
+                        || remote
+                            .keys()
+                            .any(|r| is_descendant_rel(path, r) || is_descendant_rel(r, path))
+                })
                 .map(|(path, _)| path.clone())
                 .collect()
         };
         gone.sort();
         let mut failed: Vec<String> = Vec::new();
         self.commit_locally(&mut inner, |sync, inner| {
-            for path in &plan.download {
-                let Some(file) = staged.get(path) else { continue };
-                // Bytes that differ from the listing were rewritten or torn
-                // while tar read them: the next pull takes the settled file.
-                if remote.get(path) != Some(&file.hash) {
-                    inner.remote_stats.remove(path);
-                    continue;
-                }
-                // Re-check under the gate: an edit saved while the download
-                // ran makes this a conflict instead of a loss. The bytes are
-                // rehashed: an edit can keep the cached size and mtime.
-                sync.drop_local_cache(path);
-                if sync.local_hash(path).as_deref() != local.get(path).map(String::as_str) {
-                    inner.conflicts.insert(path.clone());
-                    continue;
-                }
-                if sync.place(&file.url, path).is_err() {
-                    failed.push(path.clone());
-                    continue;
-                }
-                inner.manifest.insert(path.clone(), file.hash.clone());
-                inner.conflicts.remove(path);
-                report.downloaded.push(path.clone());
-            }
+            // Apply deletions first so a file <-> folder type change on the
+            // device clears the untouched local entry before placing the new
+            // one.
             for path in &gone {
                 let mut can_delete = true;
                 if let Some(url) = sync.contained_url(path, false) {
@@ -2279,6 +2395,8 @@ impl RemoteSync {
                         } else if std::fs::remove_file(&url).is_err() {
                             failed.push(path.clone());
                             can_delete = false;
+                        } else {
+                            prune_empty_mirror_ancestors(&sync.mirror.root(), url.parent());
                         }
                     }
                 }
@@ -2289,17 +2407,66 @@ impl RemoteSync {
                     report.deleted.push(path.clone());
                 }
             }
+            for path in &plan.download {
+                let Some(file) = staged.get(path) else {
+                    // Missing from the downloaded archive (e.g. removed or
+                    // unreadable during tar): never report a clean sync.
+                    inner.remote_stats.remove(path);
+                    failed.push(path.clone());
+                    continue;
+                };
+                // Bytes that differ from the listing were rewritten or torn
+                // while tar read them: never place torn bytes and report the
+                // path as unsettled so the workspace does not claim Synced.
+                if remote.get(path) != Some(&file.hash) {
+                    inner.remote_stats.remove(path);
+                    failed.push(path.clone());
+                    continue;
+                }
+                // Re-check under the gate: an edit saved while the download
+                // ran makes this a conflict instead of a loss. The bytes are
+                // rehashed: an edit can keep the cached size and mtime.
+                sync.drop_local_cache(path);
+                if sync.local_hash(path).as_deref() != local.get(path).map(String::as_str) {
+                    inner.conflicts.insert(path.clone());
+                    continue;
+                }
+                if let Err(error) = sync.place(&file.url, path) {
+                    if matches!(
+                        &error,
+                        SshError::Remote { message, .. }
+                            if message.ends_with("is not inside the project folder.")
+                    ) {
+                        return Err(error);
+                    }
+                    failed.push(path.clone());
+                    continue;
+                }
+                inner.manifest.insert(path.clone(), file.hash.clone());
+                inner.conflicts.remove(path);
+                report.downloaded.push(path.clone());
+            }
+            // Mirror empty remote directories so they appear in the workspace
+            // tree without requiring a file inside them.
+            for dir in &remote_dirs {
+                #[cfg(windows)]
+                if !RemoteSyncRules::is_supported_local_path(dir) || inner.clashing.contains(dir) {
+                    continue;
+                }
+                if let Some(local_dir) = sync.contained_url(dir, true) {
+                    if !item_exists(&local_dir) {
+                        let _ = std::fs::create_dir_all(&local_dir);
+                    }
+                }
+            }
             sync.save_manifest(inner)
         })?;
         report.conflicts = inner.conflicts.iter().cloned().collect();
         #[cfg(windows)]
         failed.extend(blocked);
-        if !failed.is_empty() {
-            return Err(SshError::Remote {
-                status: -1,
-                message: format!("Could not update {} in the local copy.", failed.join(", ")),
-            });
-        }
+        failed.sort();
+        failed.dedup();
+        report.failed = failed;
         Ok(report)
     }
 
@@ -2370,6 +2537,7 @@ impl RemoteSync {
         }
         let outcomes = self.upload(&changed, &inner.manifest)?;
         let mut failed: Vec<String> = Vec::new();
+        let mut oversized: Vec<String> = Vec::new();
         let mut unsupported: Vec<String> = Vec::new();
         for path in &changed {
             match outcomes.get(path) {
@@ -2384,6 +2552,7 @@ impl RemoteSync {
                     inner.conflicts.insert(path.clone());
                 }
                 Some(UploadOutcome::Failed) => failed.push(path.clone()),
+                Some(UploadOutcome::Oversized) => oversized.push(path.clone()),
                 Some(UploadOutcome::Unsupported) => unsupported.push(path.clone()),
                 None => {
                     // Vanished or became unreadable since the scan.
@@ -2397,6 +2566,16 @@ impl RemoteSync {
             return Err(SshError::Remote {
                 status: -1,
                 message: format!("Could not upload {} to {}: its folder refused a hard link (a filesystem without them, or out of space or quota), and Pitex only replaces files that way.", unsupported.join(", "), self.device_name()),
+            });
+        }
+        if !oversized.is_empty() {
+            return Err(SshError::Remote {
+                status: -1,
+                message: format!(
+                    "Could not upload {} to {}: an SSH project only syncs regular files under 50 MB.",
+                    oversized.join(", "),
+                    self.device_name()
+                ),
             });
         }
         if !failed.is_empty() {
@@ -2492,6 +2671,44 @@ impl RemoteSync {
     /// Downloads `paths` into the mirror: the ones fetched, and the files
     /// placed for them, by identity.
     pub fn fetch(&self, paths: &[String]) -> Result<(Vec<String>, BTreeSet<FileIdentity>), SshError> {
+        let (fetched, placed, _) = self.fetch_checked(paths, None)?;
+        Ok((fetched, placed))
+    }
+
+    /// Snapshots the mirror's current state for `paths` so `fetch_checked`
+    /// can detect independent external edits made while a remote build runs.
+    fn snapshot_mirror_baseline(
+        &self,
+        paths: &[String],
+    ) -> HashMap<String, Option<(FileIdentity, Option<String>)>> {
+        let mut baseline = HashMap::new();
+        for path in paths {
+            if !RemoteSyncRules::is_safe_relative_path(path) {
+                continue;
+            }
+            let state = self.contained_url(path, false).and_then(|url| {
+                if !item_exists(&url) {
+                    return None;
+                }
+                let id = file_identity(&url).ok().flatten()?.0;
+                let hash = sha256_hex_file(&url);
+                Some((id, hash))
+            });
+            baseline.insert(path.clone(), state);
+        }
+        baseline
+    }
+
+    /// Downloads `paths` into the mirror. When `baseline` is provided, any
+    /// path whose local mirror file changed since `baseline` is NOT
+    /// overwritten: the external local edit stays intact and the downloaded
+    /// remote output is preserved beside it (`<stem> (from remote build)<ext>`).
+    /// Returns `(fetched, placed_identities, preserved_conflicts)`.
+    fn fetch_checked(
+        &self,
+        paths: &[String],
+        baseline: Option<&HashMap<String, Option<(FileIdentity, Option<String>)>>>,
+    ) -> Result<(Vec<String>, BTreeSet<FileIdentity>, Vec<String>), SshError> {
         let mut inner = lock(&self.inner);
         let safe: Vec<String> = paths
             .iter()
@@ -2509,15 +2726,39 @@ impl RemoteSync {
             })
             .collect();
         if safe.is_empty() {
-            return Ok((Vec::new(), BTreeSet::new()));
+            return Ok((Vec::new(), BTreeSet::new(), Vec::new()));
         }
         let _staging_cleanup = RemoveOnDrop(self.mirror.staging_dir());
         let staged = self.download(&safe)?;
         let mut fetched = Vec::new();
         let mut placed = BTreeSet::new();
+        let mut preserved = Vec::new();
         self.commit_locally(&mut inner, |sync, inner| {
             for path in &safe {
                 let Some(file) = staged.get(path) else { continue };
+                if let Some(expected_map) = baseline {
+                    if let Some(expected) = expected_map.get(path) {
+                        let current = sync.contained_url(path, false).and_then(|url| {
+                            if !item_exists(&url) {
+                                return None;
+                            }
+                            let id = file_identity(&url).ok().flatten()?.0;
+                            let hash = sha256_hex_file(&url);
+                            Some((id, hash))
+                        });
+                        if &current != expected {
+                            // External edit landed in the mirror during the
+                            // remote build: keep it untouched and preserve the
+                            // remote output beside it.
+                            if let Some(dest) = sync.contained_url(path, true) {
+                                let sibling = unique_remote_build_copy_path(&dest);
+                                let _ = std::fs::rename(&file.url, &sibling);
+                            }
+                            preserved.push(path.clone());
+                            continue;
+                        }
+                    }
+                }
                 // A rename keeps the file's identity: what the build placed.
                 if let Ok(Some((identity, _))) = file_identity(&file.url) {
                     placed.insert(identity);
@@ -2534,7 +2775,7 @@ impl RemoteSync {
             }
             sync.save_manifest(inner)
         })?;
-        Ok((fetched, placed))
+        Ok((fetched, placed, preserved))
     }
 
     /// Settles a conflict: `keep_local` uploads this computer's copy over
@@ -2585,6 +2826,15 @@ impl RemoteSync {
         }
         if keep_local {
             if mine.is_none() {
+                if self.contained_url(path, false).is_some_and(|url| item_exists(&url)) {
+                    return Err(SshError::Remote {
+                        status: -1,
+                        message: format!(
+                            "Could not upload {path} to {}: an SSH project only syncs regular files under 50 MB.",
+                            self.device_name()
+                        ),
+                    });
+                }
                 // Deleted here. Deletions are not sent to the device, so
                 // the device's copy becomes the baseline and stays put.
                 if let RemoteFileState::File(hash) = &state {
@@ -2614,6 +2864,15 @@ impl RemoteSync {
                         return Err(SshError::Remote {
                             status: -1,
                             message: format!("Could not upload {path} to {}: its folder refused a hard link (a filesystem without them, or out of space or quota), and Pitex only replaces files that way.", self.device_name()),
+                        });
+                    }
+                    Some(UploadOutcome::Oversized) => {
+                        return Err(SshError::Remote {
+                            status: -1,
+                            message: format!(
+                                "Could not upload {path} to {}: an SSH project only syncs regular files under 50 MB.",
+                                self.device_name()
+                            ),
                         });
                     }
                     Some(UploadOutcome::Failed) | None => {
@@ -2708,10 +2967,17 @@ impl RemoteSync {
     }
 
     /// Creates an empty file on the device (refusing to overwrite an existing
-    /// entry) and mirrors it locally with an updated manifest entry.
+    /// entry on either the local mirror or the device) and mirrors it locally
+    /// with an updated manifest entry.
     pub fn create_file(&self, path: &str) -> Result<(), SshError> {
         self.validate_workspace_path(path)?;
         let mut inner = lock(&self.inner);
+        if self.contained_url(path, false).is_some_and(|local| item_exists(&local)) {
+            return Err(SshError::Remote {
+                status: 17,
+                message: format!("{path} already exists in the local copy."),
+            });
+        }
         let script = format!(
             "cd -- \"$1\" || exit 3; {ancestry}; p=$2; \
              a \"$p\" || [ $? = 2 ] || exit 11; \
@@ -2745,13 +3011,21 @@ impl RemoteSync {
     }
 
     /// Creates a directory on the device (refusing to overwrite an existing
-    /// entry) and mirrors it locally.
+    /// local entry or non-directory remote entry; adopting an existing real
+    /// remote directory that is not yet in the mirror) and mirrors it locally.
     pub fn create_directory(&self, path: &str) -> Result<(), SshError> {
         self.validate_workspace_path(path)?;
         let mut inner = lock(&self.inner);
+        if self.contained_url(path, false).is_some_and(|local| item_exists(&local)) {
+            return Err(SshError::Remote {
+                status: 17,
+                message: format!("{path} already exists in the local copy."),
+            });
+        }
         let script = format!(
             "cd -- \"$1\" || exit 3; {ancestry}; p=$2; \
              a \"$p\" || [ $? = 2 ] || exit 11; \
+             if [ -d \"$p\" ] && [ ! -L \"$p\" ]; then exit 0; fi; \
              [ -e \"$p\" ] || [ -L \"$p\" ] && exit 17; \
              mkdir -p -- \"$p\" || exit 12",
             ancestry = remote_scripts::ANCESTRY_FN
@@ -2774,8 +3048,9 @@ impl RemoteSync {
 
     /// Moves or renames a file or directory on the device and updates the local
     /// mirror and manifest keys. When `replace` is true and the destination
-    /// exists, the existing remote entry is moved to remote Trash first (never
-    /// permanently deleted).
+    /// exists, the existing remote entry is staged, verified against the
+    /// manifest's recorded hashes, and moved to remote Trash (never permanently
+    /// deleted; restored if it changed on the device).
     pub fn move_entry(&self, from: &str, to: &str, replace: bool) -> Result<(), SshError> {
         self.validate_workspace_path(from)?;
         self.validate_workspace_path(to)?;
@@ -2787,26 +3062,47 @@ impl RemoteSync {
             });
         }
         let mut inner = lock(&self.inner);
-        if replace {
-            self.ensure_unchanged_on_device(&inner, to)?;
+        #[cfg(windows)]
+        let case_only = from.eq_ignore_ascii_case(to);
+        #[cfg(not(windows))]
+        let case_only = false;
+        if !case_only {
+            if !replace {
+                if self.contained_url(to, false).is_some_and(|local| item_exists(&local)) {
+                    return Err(SshError::Remote {
+                        status: 17,
+                        message: format!("{to} already exists in the local copy."),
+                    });
+                }
+            } else {
+                let dirty = self.unuploaded_mirror_files(&inner, to);
+                if !dirty.is_empty() {
+                    return Err(SshError::Remote {
+                        status: -1,
+                        message: format!(
+                            "Cannot replace {to}: the local copy has unuploaded changes ({}). Save or sync first.",
+                            dirty.join(", ")
+                        ),
+                    });
+                }
+            }
         }
-        let trash_cmd = remote_scripts::TRASH_TARGET_FN;
-        let script = if replace {
-            format!(
-                // The source is staged beside the target before the target
-                // goes to the Trash, and goes back if the Trash refuses.
-                "cd -- \"$1\" || exit 3; {ancestry}; {trash_cmd}; f=$2; t=$3; \
-                 a \"$f\" || exit 11; [ -e \"$f\" ] || [ -L \"$f\" ] || exit 14; \
-                 a \"$t\" || [ $? = 2 ] || exit 11; \
-                 case $t in */*) mkdir -p -- \"${{t%/*}}\" || exit 12; s=${{t%/*}}/.pitex-incoming-$$.tmp ;; \
-                 *) s=.pitex-incoming-$$.tmp ;; esac; \
-                 mv -- \"$f\" \"$s\" || exit 13; \
-                 if [ -e \"$t\" ] || [ -L \"$t\" ]; then trash_one \"$t\" || {{ r=$?; mv -- \"$s\" \"$f\"; exit $r; }}; fi; \
-                 mv -- \"$s\" \"$t\" || exit 13",
-                ancestry = remote_scripts::ANCESTRY_FN
-            )
+        let result = if replace {
+            let (mode, expected_stdin) = self.expected_displaced_spec(&inner, to);
+            let script = Self::verified_move_replace_script();
+            self.client.run(
+                &script,
+                &[
+                    self.remote_root().to_string(),
+                    from.to_string(),
+                    to.to_string(),
+                    mode.to_string(),
+                ],
+                Some(expected_stdin.as_bytes()),
+                None,
+            )?
         } else {
-            format!(
+            let script = format!(
                 "cd -- \"$1\" || exit 3; {ancestry}; f=$2; t=$3; \
                  a \"$f\" || exit 11; [ -e \"$f\" ] || [ -L \"$f\" ] || exit 14; \
                  a \"$t\" || [ $? = 2 ] || exit 11; \
@@ -2814,15 +3110,15 @@ impl RemoteSync {
                  case $t in */*) mkdir -p -- \"${{t%/*}}\" || exit 12 ;; esac; \
                  mv -- \"$f\" \"$t\" || exit 13",
                 ancestry = remote_scripts::ANCESTRY_FN
-            )
+            );
+            self.client.run(
+                &script,
+                &[self.remote_root().to_string(), from.to_string(), to.to_string()],
+                None,
+                None,
+            )?
         };
-        let result = self.client.run(
-            &script,
-            &[self.remote_root().to_string(), from.to_string(), to.to_string()],
-            None,
-            None,
-        )?;
-        self.check_workspace_status(&result, to, "move")?;
+        self.check_workspace_status_pair(&result, from, to, "move")?;
         self.commit_locally(&mut inner, |sync, inner| {
             let local_from = sync.contained_url(from, false);
             let local_to = sync.contained_url(to, true).ok_or_else(|| SshError::Remote {
@@ -2832,14 +3128,8 @@ impl RemoteSync {
             if let Some(parent) = local_to.parent() {
                 std::fs::create_dir_all(parent).map_err(remote_io)?;
             }
-            if replace && item_exists(&local_to) {
-                #[cfg(windows)]
-                let case_only = from.eq_ignore_ascii_case(to);
-                #[cfg(not(windows))]
-                let case_only = false;
-                if !case_only {
-                    remove_mirror_entry(&local_to)?;
-                }
+            if replace && item_exists(&local_to) && !case_only {
+                remove_mirror_entry(&local_to)?;
             }
             if let Some(local_from) = local_from {
                 if item_exists(&local_from) {
@@ -2872,6 +3162,12 @@ impl RemoteSync {
             });
         }
         let mut inner = lock(&self.inner);
+        if self.contained_url(to, false).is_some_and(|local| item_exists(&local)) {
+            return Err(SshError::Remote {
+                status: 17,
+                message: format!("{to} already exists in the local copy."),
+            });
+        }
         let script = format!(
             "cd -- \"$1\" || exit 3; {ancestry}; f=$2; t=$3; \
              a \"$f\" || exit 11; [ -e \"$f\" ] || [ -L \"$f\" ] || exit 14; \
@@ -2887,7 +3183,7 @@ impl RemoteSync {
             None,
             None,
         )?;
-        self.check_workspace_status(&result, to, "duplicate")?;
+        self.check_workspace_status_pair(&result, from, to, "duplicate")?;
         self.commit_locally(&mut inner, |sync, inner| {
             let local_from = sync.contained_url(from, false);
             let local_to = sync.contained_url(to, true).ok_or_else(|| SshError::Remote {
@@ -2924,22 +3220,40 @@ impl RemoteSync {
     fn trash(&self, path: &str, as_shown: bool) -> Result<(), SshError> {
         self.validate_workspace_path(path)?;
         let mut inner = lock(&self.inner);
-        if as_shown {
-            self.ensure_unchanged_on_device(&inner, path)?;
+        let dirty = self.unuploaded_mirror_files(&inner, path);
+        if !dirty.is_empty() {
+            return Err(SshError::Remote {
+                status: -1,
+                message: format!(
+                    "Cannot move {path} to Trash: the local copy has unuploaded changes ({}). Save or sync before moving to Trash.",
+                    dirty.join(", ")
+                ),
+            });
         }
-        let script = format!(
-            "cd -- \"$1\" || exit 3; {ancestry}; {trash_cmd}; p=$2; \
-             a \"$p\" || exit 11; [ -e \"$p\" ] || [ -L \"$p\" ] || exit 14; \
-             trash_one \"$p\"",
-            ancestry = remote_scripts::ANCESTRY_FN,
-            trash_cmd = remote_scripts::TRASH_TARGET_FN,
-        );
-        let result = self.client.run(
-            &script,
-            &[self.remote_root().to_string(), path.to_string()],
-            None,
-            None,
-        )?;
+        let result = if as_shown {
+            let (mode, expected_stdin) = self.expected_displaced_spec(&inner, path);
+            let script = Self::verified_trash_script();
+            self.client.run(
+                &script,
+                &[self.remote_root().to_string(), path.to_string(), mode.to_string()],
+                Some(expected_stdin.as_bytes()),
+                None,
+            )?
+        } else {
+            let script = format!(
+                "cd -- \"$1\" || exit 3; {ancestry}; {trash_cmd}; p=$2; \
+                 a \"$p\" || exit 11; [ -e \"$p\" ] || [ -L \"$p\" ] || exit 14; \
+                 trash_one \"$p\"",
+                ancestry = remote_scripts::ANCESTRY_FN,
+                trash_cmd = remote_scripts::TRASH_TARGET_FN,
+            );
+            self.client.run(
+                &script,
+                &[self.remote_root().to_string(), path.to_string()],
+                None,
+                None,
+            )?
+        };
         self.check_workspace_status(&result, path, "move to Trash")?;
         self.commit_locally(&mut inner, |sync, inner| {
             if let Some(local) = sync.contained_url(path, false) {
@@ -3112,59 +3426,168 @@ impl RemoteSync {
         Ok(())
     }
 
-    /// Refuses to displace `path` unless the device still holds what the
-    /// mirror last recorded at and under it (the version the user was
-    /// shown), and nothing there the mirror never recorded. A collaborator's
-    /// newer save would otherwise go to the Trash unasked.
-    fn ensure_unchanged_on_device(&self, inner: &SyncInner, path: &str) -> Result<(), SshError> {
-        let prefix = format!("{path}/");
-        let mut paths: Vec<String> = inner
+    /// Returns mirror paths at or under `path` that have unuploaded local
+    /// content (absent from `manifest` or hashed differently from `manifest`).
+    fn unuploaded_mirror_files(&self, inner: &SyncInner, path: &str) -> Vec<String> {
+        let Some(local_root) = self.contained_url(path, false) else {
+            return Vec::new();
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&local_root) else {
+            return Vec::new();
+        };
+        let mut dirty = Vec::new();
+        if meta.is_file() {
+            self.drop_local_cache(path);
+            let hash = self.local_hash(path);
+            if hash.is_none() || hash.as_deref() != inner.manifest.get(path).map(String::as_str) {
+                dirty.push(path.to_string());
+            }
+            return dirty;
+        }
+        if !meta.is_dir() || is_reparse_point(&meta) {
+            return dirty;
+        }
+        let root = self.mirror.root();
+        let mut stack = vec![local_root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let url = entry.path();
+                let name = entry.file_name();
+                if RemoteSyncRules::is_excluded(&name.to_string_lossy()) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&url) else { continue };
+                if meta.is_dir() && !is_reparse_point(&meta) {
+                    stack.push(url);
+                    continue;
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                let Ok(rel) = url.strip_prefix(&root) else { continue };
+                let Some(parts) = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_str())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                let rel_path = parts.join("/");
+                self.drop_local_cache(&rel_path);
+                let hash = self.local_hash(&rel_path);
+                if hash.is_none() || hash.as_deref() != inner.manifest.get(&rel_path).map(String::as_str) {
+                    dirty.push(rel_path);
+                }
+            }
+        }
+        dirty.sort();
+        dirty
+    }
+
+    /// Builds the `(mode, stdin)` specification for atomic verified
+    /// displacement of `target` on the device: `"F"` with `<hash>\n` for a
+    /// manifest-recorded regular file, or `"D"` with sorted `<hash> <rel>\n`
+    /// lines for a folder (or absent target).
+    fn expected_displaced_spec(&self, inner: &SyncInner, target: &str) -> (&'static str, String) {
+        if let Some(hash) = inner.manifest.get(target) {
+            return ("F", format!("{hash}\n"));
+        }
+        let prefix = format!("{target}/");
+        let mut entries: Vec<(&str, &str)> = inner
             .manifest
-            .keys()
-            .filter(|p| *p == path || p.starts_with(&prefix))
-            .cloned()
+            .iter()
+            .filter_map(|(p, h)| p.strip_prefix(&prefix).map(|rel| (rel, h.as_str())))
             .collect();
-        if !inner.manifest.contains_key(path) {
-            paths.push(path.to_string());
+        entries.sort_by_key(|(rel, _)| *rel);
+        let mut stdin = String::new();
+        for (rel, hash) in entries {
+            stdin.push_str(hash);
+            stdin.push(' ');
+            stdin.push_str(rel);
+            stdin.push('\n');
         }
-        let states = self.probe(&paths)?;
-        // A folder target: every file the device holds under it must be one
-        // the mirror recorded (a collaborator's new file is not).
-        let listing = self.client.run_checked(
-            &remote_scripts::folder_entries(),
-            &[self.remote_root().to_string(), path.to_string()],
-            None,
-            None,
-        )?;
-        let listing = listing.stdout_text();
-        let mut lines = listing.lines();
-        let is_folder = lines.next() == Some("D");
-        let unrecorded = lines.any(|line| {
-            !line
-                .strip_prefix("./")
-                .is_some_and(|p| inner.manifest.contains_key(p))
-        });
-        let changed = unrecorded
-            || paths
-                .iter()
-                .any(|p| match (inner.manifest.get(p), states.get(p)) {
-                    (Some(recorded), Some(RemoteFileState::File(hash))) => recorded != hash,
-                    (Some(_), _) => true,
-                    // Only the target itself is unrecorded: it may be gone or
-                    // a folder, never a file, link or unreadable entry.
-                    (None, Some(RemoteFileState::Absent)) => false,
-                    (None, _) => !is_folder,
-                });
-        if changed {
-            return Err(SshError::Remote {
-                status: -1,
-                message: format!(
-                    "{path} changed on {} after it was listed, so it was not replaced. Sync the project and try again.",
-                    self.device_name()
-                ),
-            });
-        }
-        Ok(())
+        ("D", stdin)
+    }
+
+    /// Atomically stages the displaced destination into a sibling temporary
+    /// directory, verifies that exact snapshot against the approved manifest
+    /// hashes, restores on mismatch (exit 18), and trashes only on match.
+    fn verified_move_replace_script() -> String {
+        format!(
+            "cd -- \"$1\" || exit 3; {ancestry}; {hash_cmd}; {trash_cmd}; f=$2; t=$3; mode=$4; \
+             a \"$f\" || exit 11; [ -e \"$f\" ] || [ -L \"$f\" ] || exit 14; \
+             a \"$t\" || [ $? = 2 ] || exit 11; \
+             case $t in */*) mkdir -p -- \"${{t%/*}}\" || exit 12; d=${{t%/*}}; b=${{t##*/}} ;; *) d=.; b=$t ;; esac; \
+             s=$d/.pitex-incoming-$$.tmp; o=$d/.pitex-displaced-$$.tmp; \
+             mv -- \"$f\" \"$s\" || exit 13; \
+             rb() {{ if [ -e \"$o/$b\" ] || [ -L \"$o/$b\" ]; then if [ ! -e \"$t\" ] && [ ! -L \"$t\" ]; then mv -- \"$o/$b\" \"$t\"; fi; rmdir \"$o\" 2>/dev/null; fi; mv -- \"$s\" \"$f\"; }}; \
+             if [ -e \"$t\" ] || [ -L \"$t\" ]; then \
+               mkdir \"$o\" || {{ mv -- \"$s\" \"$f\"; exit 13; }}; \
+               mv -- \"$t\" \"$o/$b\" || {{ rmdir \"$o\" 2>/dev/null; mv -- \"$s\" \"$f\"; exit 13; }}; \
+               if [ \"$mode\" = F ]; then \
+                 IFS= read -r eh || {{ rb; exit 18; }}; \
+                 [ -f \"$o/$b\" ] && [ ! -L \"$o/$b\" ] || {{ rb; exit 18; }}; \
+                 c=$($h < \"$o/$b\") || {{ rb; exit 18; }}; \
+                 [ \"${{c%% *}}\" = \"$eh\" ] || {{ rb; exit 18; }}; \
+               else \
+                 [ -d \"$o/$b\" ] && [ ! -L \"$o/$b\" ] || {{ rb; exit 18; }}; \
+                 ec=0; while IFS= read -r l; do [ -z \"$l\" ] && continue; eh=${{l%% *}}; rp=${{l#* }}; \
+                   [ -f \"$o/$b/$rp\" ] && [ ! -L \"$o/$b/$rp\" ] || {{ rb; exit 18; }}; \
+                   c=$($h < \"$o/$b/$rp\") || {{ rb; exit 18; }}; \
+                   [ \"${{c%% *}}\" = \"$eh\" ] || {{ rb; exit 18; }}; \
+                   ec=$((ec+1)); done; \
+                 fc=$(find \"$o/$b\" {prune} -o ! -type d -exec printf x \\; | wc -c); \
+                 [ \"$fc\" -eq \"$ec\" ] || {{ rb; exit 18; }}; \
+               fi; \
+               trash_one \"$o/$b\" || {{ r=$?; rb; exit $r; }}; \
+               rmdir \"$o\" 2>/dev/null || true; \
+             else \
+               if [ \"$mode\" = F ]; then mv -- \"$s\" \"$f\"; exit 18; fi; \
+               while IFS= read -r l; do [ -n \"$l\" ] && {{ mv -- \"$s\" \"$f\"; exit 18; }}; done; \
+             fi; \
+             mv -- \"$s\" \"$t\" || exit 13",
+            ancestry = remote_scripts::ANCESTRY_FN,
+            hash_cmd = remote_scripts::HASH_COMMAND_FN,
+            trash_cmd = remote_scripts::TRASH_TARGET_FN,
+            prune = remote_scripts::prune_expr(),
+        )
+    }
+
+    /// Atomically stages a target being replaced-via-trash, verifies that exact
+    /// snapshot against the manifest, restores on mismatch (exit 18), and
+    /// trashes only on match.
+    fn verified_trash_script() -> String {
+        format!(
+            "cd -- \"$1\" || exit 3; {ancestry}; {hash_cmd}; {trash_cmd}; p=$2; mode=$3; \
+             a \"$p\" || exit 11; [ -e \"$p\" ] || [ -L \"$p\" ] || exit 14; \
+             case $p in */*) d=${{p%/*}}; b=${{p##*/}} ;; *) d=.; b=$p ;; esac; \
+             o=$d/.pitex-displaced-$$.tmp; \
+             rb() {{ if [ -e \"$o/$b\" ] || [ -L \"$o/$b\" ]; then if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then mv -- \"$o/$b\" \"$p\"; fi; rmdir \"$o\" 2>/dev/null; fi; }}; \
+             mkdir \"$o\" || exit 13; \
+             mv -- \"$p\" \"$o/$b\" || {{ rmdir \"$o\" 2>/dev/null; exit 13; }}; \
+             if [ \"$mode\" = F ]; then \
+               IFS= read -r eh || {{ rb; exit 18; }}; \
+               [ -f \"$o/$b\" ] && [ ! -L \"$o/$b\" ] || {{ rb; exit 18; }}; \
+               c=$($h < \"$o/$b\") || {{ rb; exit 18; }}; \
+               [ \"${{c%% *}}\" = \"$eh\" ] || {{ rb; exit 18; }}; \
+             else \
+               [ -d \"$o/$b\" ] && [ ! -L \"$o/$b\" ] || {{ rb; exit 18; }}; \
+               ec=0; while IFS= read -r l; do [ -z \"$l\" ] && continue; eh=${{l%% *}}; rp=${{l#* }}; \
+                 [ -f \"$o/$b/$rp\" ] && [ ! -L \"$o/$b/$rp\" ] || {{ rb; exit 18; }}; \
+                 c=$($h < \"$o/$b/$rp\") || {{ rb; exit 18; }}; \
+                 [ \"${{c%% *}}\" = \"$eh\" ] || {{ rb; exit 18; }}; \
+                 ec=$((ec+1)); done; \
+               fc=$(find \"$o/$b\" {prune} -o ! -type d -exec printf x \\; | wc -c); \
+               [ \"$fc\" -eq \"$ec\" ] || {{ rb; exit 18; }}; \
+             fi; \
+             trash_one \"$o/$b\" || {{ r=$?; rb; exit $r; }}; \
+             rmdir \"$o\" 2>/dev/null || true",
+            ancestry = remote_scripts::ANCESTRY_FN,
+            hash_cmd = remote_scripts::HASH_COMMAND_FN,
+            trash_cmd = remote_scripts::TRASH_TARGET_FN,
+            prune = remote_scripts::prune_expr(),
+        )
     }
 
     fn check_workspace_status(
@@ -3173,15 +3596,32 @@ impl RemoteSync {
         path: &str,
         action: &str,
     ) -> Result<(), SshError> {
+        self.check_workspace_status_pair(result, path, path, action)
+    }
+
+    fn check_workspace_status_pair(
+        &self,
+        result: &SshCommandResult,
+        source: &str,
+        target: &str,
+        action: &str,
+    ) -> Result<(), SshError> {
         match result.status {
             0 => Ok(()),
             14 => Err(SshError::Remote {
                 status: 14,
-                message: format!("{path} was not found on {}.", self.device_name()),
+                message: format!("{source} was not found on {}.", self.device_name()),
             }),
             17 => Err(SshError::Remote {
                 status: 17,
-                message: format!("{path} already exists on {}.", self.device_name()),
+                message: format!("{target} already exists on {}.", self.device_name()),
+            }),
+            18 => Err(SshError::Remote {
+                status: 18,
+                message: format!(
+                    "{target} changed on {} after it was listed, so it was not replaced. Sync the project and try again.",
+                    self.device_name()
+                ),
             }),
             127 => Err(SshError::Remote {
                 status: 127,
@@ -3196,7 +3636,7 @@ impl RemoteSync {
                 Err(SshError::Remote {
                     status,
                     message: if detail.is_empty() {
-                        format!("Could not {action} {path} on {}.", self.device_name())
+                        format!("Could not {action} {target} on {}.", self.device_name())
                     } else {
                         detail.to_string()
                     },
@@ -3298,13 +3738,25 @@ impl RemoteSync {
         // Copies are what travel and what the manifest records: a save
         // landing mid-upload changes the mirror, not these bytes.
         let mut sent: HashMap<String, String> = HashMap::new();
+        let mut outcomes: HashMap<String, UploadOutcome> = HashMap::new();
         let mut expectations = String::new();
         for path in paths {
             let Some(source) = self.contained_url(path, false) else { continue };
             if !is_regular_file(&source) {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&source) else { continue };
+            let Ok(file) = std::fs::File::open(&source) else { continue };
+            let mut bytes = Vec::new();
+            if std::io::Read::take(file, RemoteSyncRules::MAXIMUM_FILE_SIZE)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                continue;
+            }
+            if bytes.len() as u64 >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
+                outcomes.insert(path.clone(), UploadOutcome::Oversized);
+                continue;
+            }
             let copy = join_relative(&data, path);
             if let Some(parent) = copy.parent() {
                 std::fs::create_dir_all(parent).map_err(remote_io)?;
@@ -3321,7 +3773,7 @@ impl RemoteSync {
             expectations += &format!("{base} {hash} {path}\n");
         }
         if sent.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(outcomes);
         }
         std::fs::write(snapshot.join("expect"), expectations.as_bytes()).map_err(remote_io)?;
         let mut members = vec!["expect".to_string()];
@@ -3352,15 +3804,14 @@ impl RemoteSync {
         }
         let archive_bytes = std::fs::read(&archive).map_err(remote_io)?;
         let result = self.client.run_checked(
-            &remote_scripts::commit_upload(),
+            &remote_scripts::commit_upload_preserving_mode(),
             &[self.remote_root().to_string()],
             Some(&archive_bytes),
             None,
         )?;
-        let mut outcomes: HashMap<String, UploadOutcome> = sent
-            .iter()
-            .map(|(path, _)| (path.clone(), UploadOutcome::Failed))
-            .collect();
+        for path in sent.keys() {
+            outcomes.insert(path.clone(), UploadOutcome::Failed);
+        }
         for line in result.stdout_text().split('\n') {
             if line.chars().count() <= 2 {
                 continue;
@@ -3393,12 +3844,18 @@ impl RemoteSync {
         Ok(outcomes)
     }
 
-    /// Path → hash of every mirrored device file. Only files whose stat
-    /// moved since the last pull are read again on the device.
-    fn remote_hashes(&self, inner: &mut SyncInner) -> Result<HashMap<String, String>, SshError> {
+    /// Path → hash of every mirrored device file plus the list of real
+    /// directories on the device. Only files whose stat moved since the last
+    /// pull are read again on the device.
+    fn remote_hashes_and_dirs(
+        &self,
+        inner: &mut SyncInner,
+    ) -> Result<(HashMap<String, String>, Vec<String>), SshError> {
         let root = [self.remote_root().to_string()];
-        let listing = self.client.run_checked(&remote_scripts::stat_tree(), &root, None, None)?;
-        let (now, stats) = remote_scripts::parse_stats(&listing.stdout_text());
+        let listing = self
+            .client
+            .run_checked(&remote_scripts::stat_tree_with_dirs(), &root, None, None)?;
+        let (now, stats, dirs) = remote_scripts::parse_stats_and_dirs(&listing.stdout_text());
         let mut remote = HashMap::new();
         let mut stale = String::new();
         for (path, (key, _)) in &stats {
@@ -3410,7 +3867,7 @@ impl RemoteSync {
             }
         }
         if !stale.is_empty() {
-            let hashed = self.client.run_checked(&remote_scripts::hash_paths(), &root, Some(stale.as_bytes()), None)?;
+            let hashed = self.client.run_checked(&remote_scripts::hash_readable_paths(), &root, Some(stale.as_bytes()), None)?;
             remote.extend(remote_scripts::parse_hashes(&hashed.stdout_text()));
         }
         inner.remote_stats = stats
@@ -3421,7 +3878,7 @@ impl RemoteSync {
                 Some((path, (key, hash)))
             })
             .collect();
-        Ok(remote)
+        Ok((remote, dirs))
     }
 
     fn probe(&self, paths: &[String]) -> Result<HashMap<String, RemoteFileState>, SshError> {
@@ -3430,7 +3887,7 @@ impl RemoteSync {
             .map(|path| format!("{path}\n"))
             .collect::<String>();
         let result = self.client.run_checked(
-            &remote_scripts::probe(),
+            &remote_scripts::probe_regular_files(),
             &[self.remote_root().to_string()],
             Some(list.as_bytes()),
             None,
@@ -3507,6 +3964,9 @@ impl RemoteSync {
         }
         let metadata = std::fs::metadata(&url).ok()?;
         let size = metadata.len();
+        if size >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
+            return None;
+        }
         let modified = metadata.modified().ok()?;
         {
             let cache = lock(&self.local_cache);
@@ -3573,6 +4033,9 @@ impl RemoteSync {
     }
 
     /// Moves a staged regular file into the mirror, replacing the old one.
+    /// If an untouched empty directory tree sits at `path` (e.g. a remote
+    /// folder replaced by a file), it is cleared first; a directory containing
+    /// any file or symlink is never removed.
     fn place(&self, staged: &Path, path: &str) -> Result<(), SshError> {
         let Some(destination) = self.contained_url(path, true) else {
             return Err(SshError::Remote {
@@ -3580,8 +4043,13 @@ impl RemoteSync {
                 message: format!("{path} is not inside the project folder."),
             });
         };
+        if let Ok(meta) = std::fs::symlink_metadata(&destination) {
+            if meta.is_dir() && !is_reparse_point(&meta) {
+                let _ = remove_if_empty_dir_tree(&destination);
+            }
+        }
         // rename(2) replaces atomically (a symlink at the final component
-        // is replaced itself, not followed; a directory there fails);
+        // is replaced itself, not followed; a non-empty directory fails);
         // staging sits beside the mirror on the same volume.
         if let Err(error) = std::fs::rename(staged, &destination) {
             return Err(SshError::Remote {
@@ -3948,6 +4416,11 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
             return Ok(cancelled_remote_build());
         }
         let client = self.sync.client.clone();
+        // Snapshot the mirror's pre-build state for expected outputs so an
+        // independent local edit made while the device compiles is never
+        // overwritten when outputs are fetched.
+        let outputs_snapshot = lock(&self.outputs).clone();
+        let output_baseline = self.sync.snapshot_mirror_baseline(&outputs_snapshot);
         // The isolated output tree (never files) is created on the device
         // under this build's cancel scope, so a cancel during setup never
         // reaches the compiler. A refused path — a symlink redirecting
@@ -4029,12 +4502,17 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
         let outputs = lock(&self.outputs).clone();
         let mut fetched: Vec<String> = Vec::new();
         let mut placed = BTreeSet::new();
+        let mut preserved: Vec<String> = Vec::new();
         let mut failure: Option<String> = None;
         // shortcut: when fetch fails after placing the PDF its identity is
         // not reported; a failed build then keeps it beside the previous one
         // as another program's file and never deletes it.
-        match self.sync.fetch(&outputs) {
-            Ok((done, files)) => (fetched, placed) = (done, files),
+        match self.sync.fetch_checked(&outputs, Some(&output_baseline)) {
+            Ok((done, files, conflicts)) => {
+                fetched = done;
+                placed = files;
+                preserved = conflicts;
+            }
             Err(error) => {
                 failure = Some(format!("Could not download the build outputs: {error}"));
             }
@@ -4042,11 +4520,25 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
         let required = lock(&self.required_output).clone();
         if failure.is_none() {
             if let Some(required) = &required {
-                if !fetched.contains(required) {
+                if preserved.contains(required) {
+                    failure = Some(format!(
+                        "{required} changed locally during the build; kept the local copy and saved the remote output beside it."
+                    ));
+                } else if !fetched.contains(required) {
                     failure =
                         Some(format!("The build on {device} did not produce {required}."));
                 }
             }
+        }
+        if failure.is_none() && !preserved.is_empty() {
+            output(BuildProcessOutput {
+                channel: BuildLogChannel::System,
+                bytes: format!(
+                    "{} changed locally during the build; kept the local copy and saved the remote output beside it.\n",
+                    preserved.join(", ")
+                )
+                .into_bytes(),
+            });
         }
         if let Some(failure) = failure {
             // A successful stage without its PDF must not pass: the PDF on
@@ -4483,6 +4975,69 @@ fn remove_mirror_entry(path: &Path) -> Result<(), SshError> {
     }
 }
 
+/// Removes empty ancestor directories inside `mirror_root` after deleting a
+/// file, stopping before `mirror_root` itself or any non-empty directory.
+fn prune_empty_mirror_ancestors(mirror_root: &Path, mut dir: Option<&Path>) {
+    while let Some(current) = dir {
+        if current == mirror_root || !current.starts_with(mirror_root) {
+            break;
+        }
+        if std::fs::remove_dir(current).is_err() {
+            break;
+        }
+        dir = current.parent();
+    }
+}
+
+/// Removes `dir` only if it and every subdirectory inside it contain no files
+/// or symlinks at all. Returns `Ok(true)` if removed, `Ok(false)` if any
+/// non-directory entry was found (leaving everything intact).
+fn remove_if_empty_dir_tree(dir: &Path) -> Result<bool, std::io::Error> {
+    let mut subdirs = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() && !is_reparse_point(&meta) {
+            subdirs.push(path);
+        } else {
+            return Ok(false);
+        }
+    }
+    for sub in subdirs {
+        if !remove_if_empty_dir_tree(&sub)? {
+            return Ok(false);
+        }
+    }
+    std::fs::remove_dir(dir)?;
+    Ok(true)
+}
+
+/// Picks a non-colliding sibling path for a remote build output that could not
+/// overwrite an externally modified local mirror file.
+fn unique_remote_build_copy_path(dest: &Path) -> PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".to_string());
+    let ext = dest
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let base = parent.join(format!("{stem} (from remote build){ext}"));
+    if !item_exists(&base) {
+        return base;
+    }
+    for n in 2..=999 {
+        let candidate = parent.join(format!("{stem} (from remote build {n}){ext}"));
+        if !item_exists(&candidate) {
+            return candidate;
+        }
+    }
+    parent.join(format!("{stem} (from remote build-{}){ext}", std::process::id()))
+}
+
 fn copy_mirror_recursive(from: &Path, to: &Path) -> Result<(), SshError> {
     let meta = std::fs::symlink_metadata(from).map_err(remote_io)?;
     if meta.file_type().is_dir() {
@@ -4839,6 +5394,7 @@ mod git_tests {
 
         std::fs::write(remote_root.join("chapters/intro.tex"), "hello").unwrap();
         std::fs::write(mirror.root().join("chapters/intro.tex"), "hello").unwrap();
+        sync.pull().unwrap();
 
         sync.duplicate_entry("chapters/intro.tex", "chapters/intro copy.tex").unwrap();
         assert_eq!(std::fs::read_to_string(remote_root.join("chapters/intro copy.tex")).unwrap(), "hello");

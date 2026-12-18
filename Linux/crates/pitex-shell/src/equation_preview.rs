@@ -50,6 +50,35 @@ const MAX_HEIGHT: i32 = 360;
 const BADGE_HEIGHT: i32 = 16;
 const PADDING: i32 = 12;
 
+/// Normalizes a native path into the forward-slash ID expected by
+/// `language_core::equation_preview::MathIncludePaths`. On Unix, backslashes
+/// are valid filename characters and are kept as-is.
+fn engine_file_id_for_os(raw: &str, windows_separators: bool) -> String {
+    if windows_separators {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn engine_file_id(path: &Path) -> String {
+    engine_file_id_for_os(&path.to_string_lossy(), cfg!(windows))
+}
+
+/// Converts an engine file ID back to a native `PathBuf` for filesystem and
+/// open-buffer lookups.
+fn native_path_from_id_for_os(id: &str, windows_separators: bool) -> PathBuf {
+    if windows_separators {
+        PathBuf::from(id.replace('/', "\\"))
+    } else {
+        PathBuf::from(id)
+    }
+}
+
+fn native_path_from_id(id: &str) -> PathBuf {
+    native_path_from_id_for_os(id, cfg!(windows))
+}
+
 /// The embedded asset for a `pitex-equation://preview/<path>` URI. Exact
 /// table lookup: traversal, queries, fragments and escapes never match.
 pub(crate) fn asset(uri: &str) -> Option<(&'static [u8], &'static str)> {
@@ -349,7 +378,7 @@ impl EquationPreviewHost {
         *self.document.borrow_mut() = url.clone();
         let revision = self.revision.get() + 1;
         self.revision.set(revision);
-        let file_id = url.map(|u| u.to_string_lossy().into_owned());
+        let file_id = url.as_deref().map(engine_file_id);
         self.run(|engine, now| engine.open_document(file_id, revision, now));
     }
 
@@ -423,7 +452,7 @@ impl EquationPreviewHost {
             return;
         }
         *self.root.borrow_mut() = root.clone();
-        let root_id = root.as_ref().map(|r| r.to_string_lossy().into_owned());
+        let root_id = root.as_deref().map(engine_file_id);
         if root.is_none() || root == *self.document.borrow() {
             self.run(|engine, now| engine.set_root_file(root_id, None, now));
             return;
@@ -468,18 +497,22 @@ impl EquationPreviewHost {
                 .upgrade()
                 .map(|host| {
                     ids.iter()
-                        .filter_map(|id| (host.open_text.borrow())(Path::new(id)).map(|t| (id.clone(), t)))
+                        .filter_map(|id| {
+                            let path = native_path_from_id(id);
+                            (host.open_text.borrow())(&path).map(|t| (id.clone(), t))
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
             let changed = gio::spawn_blocking(move || {
                 ids.into_iter()
                     .filter_map(|id| {
-                        let stamp = std::fs::metadata(&id).and_then(|m| m.modified()).ok();
+                        let path = native_path_from_id(&id);
+                        let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
                         if stamps.get(&id).copied().flatten() == stamp && stamps.contains_key(&id) {
                             return None;
                         }
-                        let scan = scan_disk(Path::new(&id), open.get(&id).cloned()).map(|(_, scan)| scan);
+                        let scan = scan_disk(&path, open.get(&id).cloned()).map(|(_, scan)| scan);
                         Some((id, stamp, scan))
                     })
                     .collect::<Vec<_>>()
@@ -701,7 +734,7 @@ impl EquationPreviewHost {
 
         let revision = self.revision.get() + 1;
         self.revision.set(revision);
-        let file_id = self.document.borrow().as_ref().map(|d| d.to_string_lossy().into_owned());
+        let file_id = self.document.borrow().as_deref().map(engine_file_id);
         let (location, length) = selection_of(buffer);
         let focused = view.has_focus();
         self.run(|engine, now| {
@@ -1024,7 +1057,10 @@ impl EquationPreviewHost {
                     requests
                         .iter()
                         .flat_map(|r| r.candidates.iter())
-                        .filter_map(|c| (host.open_text.borrow())(Path::new(c)).map(|t| (c.clone(), t)))
+                        .filter_map(|c| {
+                            let path = native_path_from_id(c);
+                            (host.open_text.borrow())(&path).map(|t| (c.clone(), t))
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1033,11 +1069,18 @@ impl EquationPreviewHost {
                 let mut scans: HashMap<String, MathSourceScan> = HashMap::new();
                 let mut stamps: Vec<(String, Option<SystemTime>)> = Vec::new();
                 for request in requests {
-                    let found = request.candidates.iter().find(|c| open.contains_key(*c) || Path::new(c).is_file()).cloned();
+                    let found = request
+                        .candidates
+                        .iter()
+                        .find(|c| open.contains_key(*c) || native_path_from_id(c).is_file())
+                        .cloned();
                     if let Some(found) = &found {
-                        let active = document.as_ref().is_some_and(|d| d.to_string_lossy() == found.as_str());
+                        let active = document
+                            .as_deref()
+                            .is_some_and(|d| engine_file_id(d) == found.as_str());
                         if !active && !scans.contains_key(found) {
-                            if let Some((stamp, scan)) = scan_disk(Path::new(found), open.get(found).cloned()) {
+                            let path = native_path_from_id(found);
+                            if let Some((stamp, scan)) = scan_disk(&path, open.get(found).cloned()) {
                                 stamps.push((found.clone(), stamp));
                                 scans.insert(found.clone(), scan);
                             }
@@ -1877,5 +1920,17 @@ mod tests {
         std::mem::forget(context);
         std::mem::forget(window);
         new_host_boundaries();
+    }
+
+    #[test]
+    fn windows_equation_file_ids_normalize_separators_and_roundtrip() {
+        let id = engine_file_id_for_os(r"C:\paper\main.tex", true);
+        assert_eq!(id, "C:/paper/main.tex");
+        let native = native_path_from_id_for_os("C:/paper/preamble.tex", true);
+        assert_eq!(native, PathBuf::from(r"C:\paper\preamble.tex"));
+
+        // Unix keeps backslashes untouched because they are legal filename chars.
+        assert_eq!(engine_file_id_for_os("/tmp/a\\b.tex", false), "/tmp/a\\b.tex");
+        assert_eq!(native_path_from_id_for_os("/tmp/a\\b.tex", false), PathBuf::from("/tmp/a\\b.tex"));
     }
 }

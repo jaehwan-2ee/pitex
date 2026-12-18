@@ -282,3 +282,22 @@ fn file_fields_keep_included_globs_and_drop_excluded_ones() {
     assert!(filter(&format!("{}.tex", "*a".repeat(20)), "").matches(&long));
     assert!(filter(&format!("{}*.tex", "**/".repeat(20)), "").matches(&format!("{}x.tex", "d/".repeat(20))));
 }
+
+#[test]
+fn path_filter_handles_long_star_patterns_without_stack_overflow() {
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let stars = "*".repeat(60_000);
+            let f = PathFilter::new(&SearchOptions { include: stars, ..opts("x") });
+            assert!(f.matches("a.tex"));
+            assert!(f.matches("dir/a.tex"));
+            let alternating = "**/".repeat(15_000) + "a.tex";
+            let f2 = PathFilter::new(&SearchOptions { include: alternating, ..opts("x") });
+            assert!(f2.matches("a.tex"));
+            assert!(f2.matches("x/y/a.tex"));
+            assert!(!f2.matches("b.tex"));
+        })
+        .unwrap();
+    handle.join().unwrap();
+}

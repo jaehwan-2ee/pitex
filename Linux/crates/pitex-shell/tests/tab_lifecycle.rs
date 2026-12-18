@@ -275,12 +275,14 @@ fn a_failed_save_keeps_the_workspace_and_its_unsaved_text() {
     let autosaves = std::rc::Rc::new(std::cell::Cell::new(0));
     let armed = autosaves.clone();
     model.on_autosave_schedule = Some(Box::new(move || armed.set(armed.get() + 1)));
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o444)).unwrap();
     std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o555)).unwrap();
     let root = std::fs::write(dir.0.join("probe"), b"").is_ok();
     model.save();
     let (tx, _rx) = channel();
     let new_file = model.create_document(pitex_shell::model::NewDocumentFormat::Latex, tx);
     std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644)).unwrap();
     if root {
         return;
     }

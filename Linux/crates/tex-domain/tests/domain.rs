@@ -91,6 +91,15 @@ fn relative_path_normalization() {
         NormalizedRelativePath::new("./"),
         Err(TexDomainValidationError::EmptyPath)
     );
+    // Double dots inside a component name are ordinary characters, not parent traversal.
+    assert_eq!(
+        NormalizedRelativePath::new("draft..v2.tex").unwrap().raw_value(),
+        "draft..v2.tex"
+    );
+    assert_eq!(
+        NormalizedRelativePath::new("dir/..hidden/a..b.tex").unwrap().raw_value(),
+        "dir/..hidden/a..b.tex"
+    );
 }
 
 #[test]

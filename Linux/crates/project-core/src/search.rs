@@ -418,8 +418,27 @@ fn glob_patterns(field: &str) -> Vec<Vec<char>> {
         .map(|p| p.trim().replace('\\', "/"))
         .map(|p| p.trim_start_matches("./").trim_matches('/').to_lowercase())
         .filter(|p| !p.is_empty())
-        .map(|p| p.chars().collect())
+        .map(|p| collapse_stars(&p))
         .collect()
+}
+
+/// Collapses runs of three or more `*` to `**`, since any extra stars match
+/// the same sequences as `**`.
+fn collapse_stars(pattern: &str) -> Vec<char> {
+    let mut out = Vec::with_capacity(pattern.len());
+    let mut stars = 0usize;
+    for c in pattern.chars() {
+        if c == '*' {
+            stars += 1;
+            if stars <= 2 {
+                out.push('*');
+            }
+        } else {
+            stars = 0;
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn path_matches(pattern: &[char], path: &[char]) -> bool {
@@ -438,31 +457,65 @@ fn path_matches(pattern: &[char], path: &[char]) -> bool {
     false
 }
 
+/// Iterative glob matcher over `p` and `s` using two rows of `s.len() + 1`
+/// booleans: O(1) stack and O(|s|) scratch space regardless of pattern length.
 fn glob(p: &[char], s: &[char]) -> bool {
-    glob_from(p, s, 0, 0, &mut vec![false; (p.len() + 1) * (s.len() + 1)])
-}
-
-/// `failed` remembers each (pattern, text) position that cannot match, so a
-/// pattern with many `*` does not retry the same position.
-fn glob_from(p: &[char], s: &[char], pi: usize, si: usize, failed: &mut [bool]) -> bool {
-    let key = pi * (s.len() + 1) + si;
-    if failed[key] {
-        return false;
-    }
-    let matched = match p.get(pi) {
-        None => si == s.len(),
-        Some('*') if p.get(pi + 1) == Some(&'*') => {
-            // `**/` may also match no folder at all.
-            let folder = p.get(pi + 2) == Some(&'/');
-            let rest = pi + 2 + usize::from(folder);
-            (si..=s.len()).any(|i| (!folder || i == si || s[i - 1] == '/') && glob_from(p, s, rest, i, failed))
+    let n = s.len();
+    let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    dp[0] = true;
+    let mut pi = 0;
+    while pi < p.len() {
+        next.fill(false);
+        match p[pi] {
+            '*' if p.get(pi + 1) == Some(&'*') => {
+                // `**/` may also match no folder at all.
+                let folder = p.get(pi + 2) == Some(&'/');
+                pi += 2 + usize::from(folder);
+                let mut seen = false;
+                for i in 0..=n {
+                    if dp[i] {
+                        next[i] = true;
+                        seen = true;
+                    } else if seen && (!folder || (i > 0 && s[i - 1] == '/')) {
+                        next[i] = true;
+                    }
+                }
+            }
+            '*' => {
+                pi += 1;
+                let mut active = false;
+                for i in 0..=n {
+                    if i > 0 && s[i - 1] == '/' {
+                        active = false;
+                    }
+                    if dp[i] {
+                        active = true;
+                    }
+                    next[i] = active;
+                }
+            }
+            '?' => {
+                pi += 1;
+                for i in 0..n {
+                    if dp[i] && s[i] != '/' {
+                        next[i + 1] = true;
+                    }
+                }
+            }
+            c => {
+                pi += 1;
+                for i in 0..n {
+                    if dp[i] && s[i] == c {
+                        next[i + 1] = true;
+                    }
+                }
+            }
         }
-        Some('*') => (si..=s.len())
-            .take_while(|&i| i == si || s[i - 1] != '/')
-            .any(|i| glob_from(p, s, pi + 1, i, failed)),
-        Some('?') => s.get(si).is_some_and(|&c| c != '/') && glob_from(p, s, pi + 1, si + 1, failed),
-        Some(c) => s.get(si) == Some(c) && glob_from(p, s, pi + 1, si + 1, failed),
-    };
-    failed[key] = !matched;
-    matched
+        std::mem::swap(&mut dp, &mut next);
+        if !dp.iter().any(|&v| v) {
+            return false;
+        }
+    }
+    dp[n]
 }

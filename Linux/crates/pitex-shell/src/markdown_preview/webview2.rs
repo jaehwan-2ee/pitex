@@ -34,7 +34,10 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-use super::{EngineHooks, NavVerdict, NavigationPolicy, PREVIEW_HTML};
+use super::{
+    handle_sync_pdf_start_error, AsyncInitGate, EngineHooks, NavVerdict, NavigationPolicy,
+    PREVIEW_HTML,
+};
 
 // Only two GDK-Win32 entries are needed — pulling `gdk4-win32` for them
 // drags in `StaticType` impls that reference symbols current GTK4 no
@@ -115,8 +118,9 @@ struct EngineInner {
     placeholder: gtk4::Box,
     /// Set once `CreateCoreWebView2Controller` completes.
     live: RefCell<Option<Live>>,
-    /// Environment→controller creation is in flight.
-    creating: Cell<bool>,
+    /// Environment→controller creation gate: resets on every failure so a
+    /// remap can retry, and short-circuits once live.
+    init: AsyncInitGate,
     /// An in-surface overlay (toast) is open — hide the HWND.
     covered: Cell<bool>,
     /// Last `(visible, bounds)` sent to WebView2, avoiding redundant COM IPC.
@@ -157,7 +161,7 @@ impl Engine {
         let inner = Rc::new(EngineInner {
             placeholder: placeholder.clone(),
             live: RefCell::new(None),
-            creating: Cell::new(false),
+            init: AsyncInitGate::default(),
             covered: Cell::new(false),
             last_sync: Cell::new(None),
             clock_handler: RefCell::new(None),
@@ -240,9 +244,11 @@ impl Engine {
             .as_ref()
             .map(|live| live.webview.clone());
         let Some(webview) = webview else {
+            self.inner.toast(failed_message.to_string());
             return;
         };
         let Ok(webview) = webview.cast::<ICoreWebView2_7>() else {
+            self.inner.toast(failed_message.to_string());
             return;
         };
         let dir = match crate::embedded_preview::create_export_dir() {
@@ -254,7 +260,8 @@ impl Engine {
         let result = HSTRING::from(printed.as_path());
         let inner = Rc::downgrade(&self.inner);
         let failed = failed_message.to_string();
-        let _ = unsafe {
+        let dir_for_callback = dir.clone();
+        let start_result = unsafe {
             webview.PrintToPdf(
                 &result,
                 None::<&ICoreWebView2PrintSettings>,
@@ -269,14 +276,18 @@ impl Engine {
                             })
                             .err(),
                     };
-                    let _ = std::fs::remove_dir_all(&dir);
+                    let _ = std::fs::remove_dir_all(&dir_for_callback);
                     if let (Some(inner), Some(message)) = (inner.upgrade(), message) {
                         inner.toast(message);
                     }
                     Ok(())
                 })),
             )
-        };
+        }
+        .map_err(|error| error.message().to_string());
+        if let Some(message) = handle_sync_pdf_start_error(start_result, &dir, failed_message) {
+            self.inner.toast(message);
+        }
     }
 
     pub(super) fn follow_parent(&self) {
@@ -321,23 +332,23 @@ impl EngineInner {
         }
     }
 
-    /// Kick the async environment→controller chain. `creating` suppresses
-    /// re-entry; `live` short-circuits after success. A failure leaves the
-    /// placeholder inert — the preview column stays empty, never crashes.
+    /// Kick the async environment→controller chain. `init` suppresses
+    /// re-entry while creating and short-circuits after success; any failure
+    /// resets the gate and exposes a retryable error so remapping the pane
+    /// recovers cleanly.
     fn ensure_controller(self: &Rc<Self>) {
-        if self.creating.replace(true) || self.live.borrow().is_some() {
+        if !self.init.begin() {
             return;
         }
         let (Some(parent), Some(loader)) = (self.parent_hwnd(), loader()) else {
             // Surface not realized yet, or the loader DLL vanished between
-            // the `new()` probe and now — the next map retries the former,
-            // the latter stays inert.
-            self.creating.set(false);
+            // the `new()` probe and now — the next map retries.
+            self.init.fail();
             return;
         };
         // The loader needs an STA thread — GTK's main loop is one already
         // (S_FALSE), and an MTA (RPC_E_CHANGED_MODE) just makes the
-        // environment call fail into the same inert path.
+        // environment call fail into the retryable path.
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         // Evergreen runtime only; per-user data under %LOCALAPPDATA%\<channel>.
         let user_data = dirs::data_local_dir().map(|dir| {
@@ -356,7 +367,7 @@ impl EngineInner {
                 Ok(())
             },
         ));
-        if unsafe {
+        if let Err(error) = unsafe {
             (loader.create_environment)(
                 PCWSTR::null(),
                 user_data,
@@ -364,10 +375,10 @@ impl EngineInner {
                 handler.as_raw(),
             )
         }
-        .is_err()
+        .ok()
         {
-            // Synchronous failure — allow a retry on the next map.
-            self.creating.set(false);
+            self.init.fail();
+            self.toast(format!("Markdown preview could not start: {}", error.message()));
         }
     }
 
@@ -377,8 +388,18 @@ impl EngineInner {
         environment: Option<ICoreWebView2Environment>,
         parent: HWND,
     ) {
-        let (Ok(()), Some(environment)) = (result, environment) else {
-            return;
+        let environment = match (result, environment) {
+            (Ok(()), Some(environment)) => environment,
+            (Err(error), _) => {
+                self.init.fail();
+                self.toast(format!("Markdown preview could not start: {}", error.message()));
+                return;
+            }
+            (Ok(()), None) => {
+                self.init.fail();
+                self.toast("Markdown preview could not start.".to_string());
+                return;
+            }
         };
         let weak = Rc::downgrade(self);
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
@@ -389,7 +410,10 @@ impl EngineInner {
                 Ok(())
             },
         ));
-        let _ = unsafe { environment.CreateCoreWebView2Controller(parent, &handler) };
+        if let Err(error) = unsafe { environment.CreateCoreWebView2Controller(parent, &handler) } {
+            self.init.fail();
+            self.toast(format!("Markdown preview could not start: {}", error.message()));
+        }
     }
 
     fn controller_ready(
@@ -397,8 +421,18 @@ impl EngineInner {
         result: windows::core::Result<()>,
         controller: Option<ICoreWebView2Controller>,
     ) {
-        let (Ok(()), Some(controller)) = (result, controller) else {
-            return;
+        let controller = match (result, controller) {
+            (Ok(()), Some(controller)) => controller,
+            (Err(error), _) => {
+                self.init.fail();
+                self.toast(format!("Markdown preview could not start: {}", error.message()));
+                return;
+            }
+            (Ok(()), None) => {
+                self.init.fail();
+                self.toast("Markdown preview could not start.".to_string());
+                return;
+            }
         };
         // The controller stays in raw-pixel bounds mode (the default for a
         // non-composition controller); monitor-scale detection lets the
@@ -408,8 +442,14 @@ impl EngineInner {
                 let _ = controller3.SetShouldDetectMonitorScaleChanges(true);
             }
         }
-        let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
-            return;
+        let webview = match unsafe { controller.CoreWebView2() } {
+            Ok(webview) => webview,
+            Err(error) => {
+                let _ = unsafe { controller.Close() };
+                self.init.fail();
+                self.toast(format!("Markdown preview could not start: {}", error.message()));
+                return;
+            }
         };
         Self::lock_down(&webview);
         self.add_bridge_shim(&webview);
@@ -418,6 +458,7 @@ impl EngineInner {
             controller,
             webview: webview.clone(),
         });
+        self.init.succeed();
         self.last_sync.set(None);
         self.sync();
         Self::navigate(&webview);

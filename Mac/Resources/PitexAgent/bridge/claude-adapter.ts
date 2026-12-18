@@ -1022,31 +1022,25 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   private async setModel(command: PiCommand, host: AdapterHost): Promise<void> {
+    const nextModel = command.modelId || this.modelId;
+    if (this.query?.setModel && nextModel) {
+      await this.query.setModel(nextModel);
+    }
     if (command.modelId) {
       this.modelId = command.modelId;
       this.modelPinned = true;
       // The next turn reports the new model's window.
       delete this.stream.usage.contextMax;
     }
-    if (this.query?.setModel && this.modelId) {
-      try {
-        await this.query.setModel(this.modelId);
-      } catch {
-        // The next query() passes options.model when this process is gone.
-      }
-    }
     host.respond("set_model", true, {}, undefined, command.id);
   }
 
   private async setEffort(command: PiCommand, host: AdapterHost): Promise<void> {
-    if (command.level) this.effort = command.level;
-    if (this.query?.applyFlagSettings && this.effort) {
-      try {
-        await this.query.applyFlagSettings({ effortLevel: this.effort });
-      } catch {
-        // options.effort is applied the next time the CLI starts.
-      }
+    const nextEffort = command.level || this.effort;
+    if (this.query?.applyFlagSettings && nextEffort) {
+      await this.query.applyFlagSettings({ effortLevel: nextEffort });
     }
+    if (command.level) this.effort = command.level;
     host.respond("set_thinking_level", true, {}, undefined, command.id);
   }
 

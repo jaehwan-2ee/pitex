@@ -47,22 +47,54 @@ pub const COMMANDS: &[(&str, &str, &[&str])] = &[
     ("settings", "command.settings", &["<Control>comma"]),
 ];
 
+/// Fixed window and editor accelerators that cannot be reassigned to a
+/// customizable command. Surround-command chords (`<Control><Shift>{key}`) are
+/// derived from `editor_feature::editor_text::SURROUND_COMMANDS`.
+pub const RESERVED_ACCELS: &[&str] = &[
+    "<Control><Shift>bracketleft",
+    "<Control><Shift>braceleft",
+    "F6",
+    "<Shift>F6",
+    "<Shift><Alt>f",
+    "<Control>g",
+    "F12",
+    "F2",
+];
+
+fn reserved_accels(canonical: &impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut reserved: Vec<String> = RESERVED_ACCELS
+        .iter()
+        .filter_map(|accel| canonical(accel))
+        .collect();
+    for command in editor_feature::editor_text::SURROUND_COMMANDS {
+        if let Some(key) = command.key {
+            if let Some(accel) = canonical(&format!("<Control><Shift>{key}")) {
+                reserved.push(accel);
+            }
+        }
+    }
+    reserved
+}
+
 /// The defaults overlaid with the user's overrides. Each accelerator is
 /// held in canonical form, so equal shortcuts compare equal as strings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Keymap {
     defaults: Vec<(&'static str, Vec<String>)>,
+    reserved: Vec<String>,
     overrides: BTreeMap<String, String>,
 }
 
 impl Keymap {
     /// `canonical` validates and normalizes one accelerator. Overrides it
-    /// rejects, and overrides for unknown ids, fall back to the defaults.
+    /// rejects, overrides colliding with fixed accelerators, and overrides
+    /// for unknown ids fall back to the defaults.
     pub fn new(overrides: BTreeMap<String, String>, canonical: impl Fn(&str) -> Option<String>) -> Self {
         let defaults: Vec<(&'static str, Vec<String>)> = COMMANDS
             .iter()
             .map(|(id, _, accels)| (*id, accels.iter().filter_map(|a| canonical(a)).collect()))
             .collect();
+        let reserved = reserved_accels(&canonical);
         let overrides = overrides
             .into_iter()
             .filter_map(|(id, accel)| {
@@ -71,11 +103,14 @@ impl Keymap {
                     (!default_accels.is_empty()).then_some((id, accel))
                 } else {
                     let accel = canonical(&accel)?;
+                    if reserved.iter().any(|r| r == &accel) {
+                        return None;
+                    }
                     (default_accels.as_slice() != [accel.as_str()]).then_some((id, accel))
                 }
             })
             .collect();
-        Self { defaults, overrides }
+        Self { defaults, reserved, overrides }
     }
 
     pub fn accels(&self, id: &str) -> Vec<String> {
@@ -95,9 +130,18 @@ impl Keymap {
         &self.overrides
     }
 
+    /// True when `accel` is owned by a fixed window or editor shortcut and
+    /// cannot be assigned to a customizable command.
+    pub fn is_reserved(&self, accel: &str) -> bool {
+        self.reserved.iter().any(|r| r == accel)
+    }
+
     /// Bind `accel` to `id` alone. Returns the commands that held it; they
-    /// become unbound.
+    /// become unbound. Fixed reserved accelerators are rejected unchanged.
     pub fn assign(&mut self, id: &str, accel: &str) -> Vec<&'static str> {
+        if self.is_reserved(accel) {
+            return Vec::new();
+        }
         let displaced = self.take(accel, id);
         self.set(id, accel);
         displaced
@@ -313,6 +357,23 @@ mod tests {
         let ids: std::collections::HashSet<&str> = COMMANDS.iter().map(|(id, _, _)| *id).collect();
         for required in ["foldall", "unfoldall", "addnextoccurrence", "selectalloccurrences", "spliteditor"] {
             assert!(ids.contains(required), "missing keybinding row for {required}");
+        }
+    }
+
+    /// R6-79: fixed window and editor accelerators cannot be assigned or loaded
+    /// as custom overrides.
+    #[test]
+    fn reserved_chords_are_rejected_on_assign_and_load() {
+        let mut keys = keymap(&[("build", "F6"), ("open", "<Control>g"), ("save", "<Control><Shift>b")]);
+        assert_eq!(keys.accels("build"), ["<Control>b"]);
+        assert_eq!(keys.accels("open"), ["<Control>o"]);
+        assert_eq!(keys.accels("save"), ["<Control>s"]);
+        assert!(keys.overrides().is_empty());
+
+        for chord in ["F6", "<Shift>F6", "F2", "F12", "<Control>g", "<Control><Shift>b", "<Shift><Alt>f"] {
+            assert!(keys.is_reserved(chord), "{chord} should be reserved");
+            assert!(keys.assign("build", chord).is_empty());
+            assert_eq!(keys.accels("build"), ["<Control>b"]);
         }
     }
 

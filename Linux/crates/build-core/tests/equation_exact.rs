@@ -266,3 +266,20 @@ fn cancellation_stops_the_engine_and_cleans_up() {
     assert_eq!(workspace_contents(&token), Vec::<String>::new());
     ExactEquationRenderer::remove_workspace_artifacts("pitex", &token);
 }
+
+#[test]
+fn resolve_with_magic_applies_document_engine_override() {
+    let xelatex = build_core::TeXMagicComments::parse_header("% !TeX program = xelatex\n\\documentclass{article}\n");
+    let lualatex = build_core::TeXMagicComments::parse_header("% !TeX program = lualatex\n\\documentclass{article}\n");
+    let none = build_core::TeXMagicComments::default();
+
+    let base = ExactEquationProfile::resolve_with_magic("latexmk -pdf", &none).unwrap();
+    assert_eq!(base.engine, ExactEquationEngine::PdfLaTeX);
+
+    let overridden = ExactEquationProfile::resolve_with_magic("latexmk -pdf", &xelatex).unwrap();
+    assert_eq!(overridden.engine, ExactEquationEngine::XeLaTeX);
+    assert_ne!(overridden.identity(), base.identity());
+
+    let lua = ExactEquationProfile::resolve_with_magic("pdflatex", &lualatex).unwrap();
+    assert_eq!(lua.engine, ExactEquationEngine::LuaLaTeX);
+}

@@ -17,6 +17,7 @@ const CURRENT_TAG: &str = "pitex-find-current";
 pub(crate) struct EditorSearch {
     context: sourceview5::SearchContext,
     view: sourceview5::View,
+    label: gtk4::Label,
     current_tag: gtk4::TextTag,
     mark_handler: Option<gtk4::glib::SignalHandlerId>,
 }
@@ -41,6 +42,7 @@ fn update_count(context: &sourceview5::SearchContext, label: &gtk4::Label, tag: 
     }
     let _clear = Clear;
     let total = context.occurrences_count();
+    label.set_tooltip_text(None);
     if total < 0 {
         label.set_text("…");
         sync_current(context, tag);
@@ -105,7 +107,7 @@ impl EditorSearch {
             }
         });
         update_count(&context, label, &current_tag);
-        Self { context, view: view.clone(), current_tag, mark_handler: Some(mark_handler) }
+        Self { context, view: view.clone(), label: label.clone(), current_tag, mark_handler: Some(mark_handler) }
     }
 
     /// Selected-occurrence wash. Called when the theme changes; equal colors
@@ -149,12 +151,33 @@ impl EditorSearch {
         }
     }
 
+    fn prepare_replacement<'a>(&self, replacement: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.context.settings().is_regex_enabled() {
+            std::borrow::Cow::Owned(escape_regex_replacement(replacement))
+        } else {
+            std::borrow::Cow::Borrowed(replacement)
+        }
+    }
+
+    fn show_error(&self, message: &str) {
+        self.label.set_text(message);
+        self.label.set_tooltip_text(Some(message));
+    }
+
     pub(crate) fn replace(&self, query: &str, replacement: &str) {
         self.set_query(query);
+        if let Some(err) = self.context.regex_error() {
+            self.show_error(&err.message());
+            return;
+        }
+        let replacement = self.prepare_replacement(replacement);
         if let Some((start, end)) = self.context.buffer().selection_bounds() {
             if let Some((mut a, mut b, _)) = self.context.forward(&start) {
                 if (a.offset(), b.offset()) == (start.offset(), end.offset()) {
-                    let _ = self.context.replace(&mut a, &mut b, replacement);
+                    if let Err(err) = self.context.replace(&mut a, &mut b, &replacement) {
+                        self.show_error(&err.message());
+                        return;
+                    }
                 }
             }
         }
@@ -163,8 +186,48 @@ impl EditorSearch {
 
     pub(crate) fn replace_all(&self, query: &str, replacement: &str) {
         self.set_query(query);
-        let _ = self.context.replace_all(replacement);
+        if let Some(err) = self.context.regex_error() {
+            self.show_error(&err.message());
+            return;
+        }
+        // sourceview5 0.8.0's safe wrapper asserts `count == 0` implies a
+        // non-null GError, aborting the process when there are no matches.
+        if query.is_empty() || self.context.forward(&self.context.buffer().start_iter()).is_none() {
+            return;
+        }
+        let replacement = self.prepare_replacement(replacement);
+        if let Err(err) = self.context.replace_all(&replacement) {
+            self.show_error(&err.message());
+        }
     }
+}
+
+/// Escapes backslashes in a regex replacement that do not start a GLib group
+/// reference (`\0`..`\9`, `\g<...>`, `\g{...}`, `\g'...'`), so LaTeX commands
+/// like `\ref`, `\textbf`, `\begin`, `\cite` and `\\` stay literal.
+fn escape_regex_replacement(replacement: &str) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let is_group_ref = match chars.peek().copied() {
+                Some(next) if next.is_ascii_digit() => true,
+                Some('g') => {
+                    let mut lookahead = chars.clone();
+                    lookahead.next();
+                    matches!(lookahead.peek(), Some('<' | '{' | '\''))
+                }
+                _ => false,
+            };
+            out.push('\\');
+            if !is_group_ref {
+                out.push('\\');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Applies ascending, non-overlapping UTF-16 `edits` back to front as one
@@ -254,5 +317,44 @@ mod tests {
         search.step("c.t", true); settle(); assert_eq!(label.text(), "1 / 4");
         search.set_options(false, false, false);
         search.step("c.t", true); settle(); assert_eq!(label.text(), "1 / 1");
+    }
+
+    #[test]
+    fn regex_replacement_keeps_latex_commands_literal_and_preserves_group_refs() {
+        assert_eq!(escape_regex_replacement(r"\ref{sec:\1}"), r"\\ref{sec:\1}");
+        assert_eq!(escape_regex_replacement(r"\label{s\1}"), r"\\label{s\1}");
+        assert_eq!(escape_regex_replacement(r"\cite{k}"), r"\\cite{k}");
+        assert_eq!(escape_regex_replacement(r"\textbf{\0} \begin{eq}"), r"\\textbf{\0} \\begin{eq}");
+        assert_eq!(escape_regex_replacement(r"\gamma \g<name> \g{1}"), r"\\gamma \g<name> \g{1}");
+        assert_eq!(escape_regex_replacement(r"a \\ b\"), r"a \\\\ b\\");
+    }
+
+    #[test]
+    #[ignore = "requires GTK display; run alone"]
+    fn replace_all_with_no_matches_does_not_abort_and_regex_preserves_latex() {
+        gtk4::init().unwrap();
+        let buffer = sourceview5::Buffer::new(None);
+        let view = sourceview5::View::with_buffer(&buffer);
+        let label = gtk4::Label::new(None);
+        let search = EditorSearch::new(&view, &buffer, &label);
+        buffer.set_text("see 3 and 4");
+
+        // R6-02: empty query, unmatched query, and repeated replace_all must not abort.
+        search.replace_all("", "x");
+        search.replace_all("Theorem", "Lemma");
+        assert_eq!(buffer.text(&buffer.start_iter(), &buffer.end_iter(), true), "see 3 and 4");
+
+        // R6-31: regex replacement keeps LaTeX commands literal while expanding \1.
+        search.set_options(false, false, true);
+        search.replace_all(r"(\d+)", r"\ref{sec:\1}");
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+            r"see \ref{sec:3} and \ref{sec:4}"
+        );
+        // Second click after everything was replaced: 0 matches, must not abort.
+        search.replace_all(r"^no-match$", r"\cite{k}");
+        // Invalid regex query surfaces error in the label rather than silently dropping it.
+        search.replace_all("(", "x");
+        assert!(!label.text().is_empty());
     }
 }

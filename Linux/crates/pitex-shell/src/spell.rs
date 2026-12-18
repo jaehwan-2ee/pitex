@@ -30,8 +30,12 @@ pub fn misspelled(source: &str, prose: &[SourceRange], mut is_correct: impl FnMu
                         continue;
                     }
                     let offset = base + start + text[start..index].find(word).unwrap_or(0);
+                    let word_range = offset..offset + word.len();
+                    if language_core::ProseText::touches_accent_macro(source, word_range.clone()) {
+                        continue;
+                    }
                     if !is_correct(word) {
-                        result.push(offset..offset + word.len());
+                        result.push(word_range);
                     }
                 }
                 _ => {}
@@ -547,5 +551,20 @@ mod tests {
         assert_eq!(locale_tag("sr_RS@latin"), "sr_RS");
         assert_eq!(locale_tag("C.UTF-8"), "en_US");
         assert_eq!(locale_tag(""), "en_US");
+    }
+
+    #[test]
+    fn words_split_by_accent_macros_are_skipped() {
+        let source = r#"Schr\"odinger and na\"ive caf\'e G\"odel sentense"#;
+        let mut asked = Vec::new();
+        let flagged = misspelled(source, &prose(source), |word| {
+            asked.push(word.to_string());
+            word == "and"
+        });
+        assert_eq!(asked, ["and", "sentense"]);
+        assert_eq!(
+            flagged.iter().map(|r| &source[r.clone()]).collect::<Vec<_>>(),
+            ["sentense"]
+        );
     }
 }

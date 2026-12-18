@@ -40,6 +40,7 @@ pub(crate) struct GitCache {
     refs: Option<String>,
     branch: String,
     history_at: Option<Instant>,
+    min_valid_request: u64,
     diffs: VecDeque<((String, Option<String>), Arc<git_core::GitDiffContent>)>,
     diff_bytes: usize,
 }
@@ -49,7 +50,12 @@ impl GitCache {
 
     fn select(&mut self, context: &GitWorkspaceContext, root: &str) {
         if self.context.as_ref() != Some(context) || self.root != root {
-            *self = Self { context: Some(context.clone()), root: root.into(), ..Self::default() };
+            *self = Self {
+                context: Some(context.clone()),
+                root: root.into(),
+                min_valid_request: self.min_valid_request,
+                ..Self::default()
+            };
         }
     }
 
@@ -359,7 +365,7 @@ impl GitRunner {
         }
     }
 
-    fn read_diff(&self, dir: &str, args: &[String], ok: &[i32], cancel: &build_core::CancellationToken) -> Result<String, String> {
+    fn read_diff_output(&self, dir: &str, args: &[String], cancel: &build_core::CancellationToken) -> Result<GitOutput, String> {
         if cancel.is_cancelled() { return Err("Git diff cancelled".into()); }
         let output = if self.is_remote() {
             // The SSH API is synchronous; discard superseded responses
@@ -382,12 +388,42 @@ impl GitRunner {
             }
         };
         if cancel.is_cancelled() { return Err("Git diff cancelled".into()); }
-        if ok.contains(&output.code) { Ok(output.text()) } else { Err(output.error_text()) }
+        Ok(output)
+    }
+
+    fn read_diff(&self, dir: &str, args: &[String], ok: &[i32], cancel: &build_core::CancellationToken) -> Result<String, String> {
+        let output = self.read_diff_output(dir, args, cancel)?;
+        if ok.contains(&output.code) {
+            if output.code != 0 && output.stdout.is_empty() && !output.stderr.trim().is_empty() {
+                return Err(output.error_text());
+            }
+            Ok(output.text())
+        } else {
+            Err(output.error_text())
+        }
     }
 }
 
 fn git_rewrites_worktree(args: &[String]) -> bool {
     git_core::changes_worktree(args)
+}
+
+/// Detects Git's binary-diff header lines outside hunk bodies so a text file
+/// containing the words "Binary files" is never mislabelled binary.
+fn is_binary_diff(raw: &str) -> bool {
+    for line in raw.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.starts_with("@@ ") {
+            return false;
+        }
+        if line.starts_with("Binary files ")
+            || line == "Binary files differ"
+            || line == "GIT binary patch"
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_commit_diff(
@@ -407,7 +443,7 @@ fn collect_commit_diff(
     let sections = if let Some(file) = file {
         let raw = runner.read_diff(root, &git_core::file_diff_args(hash, &file.path), &[0], cancel)?;
         vec![git_core::GitDiffFileSection {
-            binary: raw.contains("Binary files"), rows: git_core::parse_file_diff(&raw), file,
+            binary: is_binary_diff(&raw), rows: git_core::parse_file_diff(&raw), file,
         }]
     } else {
         let raw = runner.read_diff(root, &git_core::commit_diff_args(hash), &[0], cancel)?;
@@ -419,6 +455,76 @@ fn collect_commit_diff(
     cache.select(context, root);
     cache.remember_diff(key, content.clone());
     Ok(content)
+}
+
+/// Cap expanded untracked-directory diffs so a massive folder cannot stall the diff view.
+const MAX_UNTRACKED_DIR_DIFF_FILES: usize = 200;
+
+fn collect_working_diff(
+    runner: &GitRunner,
+    root: &str,
+    change: &GitChange,
+    cancel: &build_core::CancellationToken,
+) -> Result<Arc<git_core::GitDiffContent>, String> {
+    if cancel.is_cancelled() {
+        return Err("Git diff cancelled".into());
+    }
+    if change.kind == GitChangeKind::Untracked && change.path.ends_with('/') {
+        let mut list_args: Vec<String> = [
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+        ]
+        .map(String::from)
+        .to_vec();
+        list_args.push(format!(":(literal){}", change.path));
+        let raw_list = runner.read_diff(root, &list_args, &[0], cancel)?;
+        let files = git_core::snapshot_files(&raw_list);
+        let mut sections = Vec::new();
+        for path in files.into_iter().take(MAX_UNTRACKED_DIR_DIFF_FILES) {
+            if cancel.is_cancelled() {
+                return Err("Git diff cancelled".into());
+            }
+            let child = GitChange {
+                path: path.clone(),
+                original_path: None,
+                kind: GitChangeKind::Untracked,
+                staged: false,
+            };
+            let args = git_core::working_file_diff_args(&child);
+            let stdout = runner.read_diff(root, args.as_slice(), &[0, 1], cancel)?;
+            sections.push(git_core::GitDiffFileSection {
+                binary: is_binary_diff(&stdout),
+                rows: git_core::parse_file_diff(&stdout),
+                file: GitCommitFile {
+                    path,
+                    kind: GitChangeKind::Untracked,
+                },
+            });
+        }
+        return Ok(Arc::new(git_core::GitDiffContent::new(sections)));
+    }
+    let args = git_core::working_file_diff_args(change);
+    // `git diff --no-index` (untracked files) exits 1 on differences.
+    let ok: &[i32] = if change.kind == GitChangeKind::Untracked {
+        &[0, 1]
+    } else {
+        &[0]
+    };
+    let stdout = runner.read_diff(root, args.as_slice(), ok, cancel)?;
+    Ok(Arc::new(git_core::GitDiffContent::new(vec![
+        git_core::GitDiffFileSection {
+            binary: is_binary_diff(&stdout),
+            rows: git_core::parse_file_diff(&stdout),
+            file: GitCommitFile {
+                path: change.path.clone(),
+                kind: change.kind,
+            },
+        },
+    ])))
 }
 
 /// Pull after a remote git op so device-side file rewrites (checkout,
@@ -435,24 +541,23 @@ fn guard_refusal(
     runner.run(root, &guard.status_args()).map_or_else(Some, |raw| guard.refusal(&raw))
 }
 
-/// The row's content as its confirmation prompt opened (`git_row_snapshot`).
+/// The row's content captured synchronously before its confirmation prompt opens (`git_row_snapshot`).
 pub struct GitRowSnapshot {
     root: String,
-    read: std::thread::JoinHandle<Result<String, String>>,
+    baseline: Result<String, String>,
 }
 
 impl GitRowSnapshot {
-    /// Runs on the Git worker after `guard_refusal`: the confirmed read
-    /// must finish and match a fresh one in the same repository.
+    /// Runs on the Git worker after `guard_refusal`: the confirmed baseline
+    /// must have succeeded and match a fresh snapshot in the same repository.
     fn refusal(self, runner: &GitRunner, root: &str, guard: &git_core::RowGuard) -> Option<String> {
         let changed = || Some(guard.changed_message());
         if self.root != root {
             return changed();
         }
-        let confirmed = match self.read.join() {
-            Ok(Ok(confirmed)) => confirmed,
-            Ok(Err(error)) => return Some(error),
-            Err(_) => return changed(),
+        let confirmed = match self.baseline {
+            Ok(confirmed) => confirmed,
+            Err(error) => return Some(error),
         };
         match row_snapshot(runner, root, guard) {
             Ok(now) if now == confirmed => None,
@@ -462,18 +567,154 @@ impl GitRowSnapshot {
     }
 }
 
-/// Every index entry, listed file and file content under the row's
+/// Snapshots a single local worktree entry without following symlinks and
+/// without opening special files (FIFOs, sockets, device nodes).
+fn snapshot_local_entry(root: &Path, rel: &str) -> Result<String, String> {
+    let full = root.join(rel);
+    let meta = std::fs::symlink_metadata(&full).map_err(|e| format!("{rel}: {e}"))?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = std::fs::read_link(&full).map_err(|e| format!("{rel}: {e}"))?;
+        let hash = remote_core::sha256_hex(target.as_os_str().as_encoded_bytes());
+        return Ok(format!("L:{hash}"));
+    }
+    if ft.is_file() {
+        let mut file = std::fs::File::open(&full).map_err(|e| format!("{rel}: {e}"))?;
+        let open_meta = file.metadata().map_err(|e| format!("{rel}: {e}"))?;
+        if !open_meta.file_type().is_file() {
+            return Ok("S:changed".to_string());
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|e| format!("{rel}: {e}"))?;
+        let hash = remote_core::sha256_hex(&bytes);
+        return Ok(format!("F:{hash}"));
+    }
+    if ft.is_dir() {
+        return Ok("D".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return Ok(format!("S:{}:{}:{}", meta.mode() & 0o170000, meta.dev(), meta.ino()));
+    }
+    #[cfg(not(unix))]
+    {
+        Ok("S".to_string())
+    }
+}
+
+/// Snapshots remote worktree entries without following symlinks or opening FIFOs/special files.
+fn snapshot_remote_entries(
+    sync: &remote_core::RemoteSync,
+    root: &str,
+    files: &[String],
+) -> Result<String, String> {
+    let script = concat!(
+        "cd -- \"$1\" || exit 3; shift; ",
+        "for p in \"$@\"; do ",
+        "if [ -L \"$p\" ]; then t=$(readlink -- \"$p\" 2>/dev/null) || exit 4; printf 'L:%s\\0' \"$t\"; ",
+        "elif [ -f \"$p\" ]; then h=$(git hash-object --no-filters -- \"$p\") || exit 5; printf 'F:%s\\0' \"$h\"; ",
+        "elif [ -d \"$p\" ]; then printf 'D\\0'; ",
+        "elif [ -e \"$p\" ]; then printf 'S\\0'; ",
+        "else exit 6; fi; ",
+        "done"
+    );
+    let mut args = Vec::with_capacity(files.len() + 1);
+    args.push(root.to_string());
+    args.extend(files.iter().cloned());
+    let output = sync
+        .client
+        .run(script, &args, None, None)
+        .map_err(|e| e.to_string())?;
+    if output.status != 0 {
+        let err = output.stderr_text();
+        return Err(if err.trim().is_empty() {
+            format!("Remote snapshot failed with status {}", output.status)
+        } else {
+            err.trim().to_string()
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.standard_output).into_owned())
+}
+
+/// Every index entry, listed file and file content/link-target under the row's
 /// names, as one comparable text.
 fn row_snapshot(runner: &GitRunner, root: &str, guard: &git_core::RowGuard) -> Result<String, String> {
     let status = runner.run(root, &guard.snapshot_status_args())?;
     let mut snapshot = runner.run(root, &guard.snapshot_index_args())?;
     snapshot.push_str("\0\0");
     snapshot.push_str(&status);
-    for files in git_core::snapshot_files(&status).chunks(200) {
-        snapshot.push_str("\0\0");
-        snapshot.push_str(&runner.run(root, &git_core::hash_object_args(files))?);
+    let files = git_core::snapshot_files(&status);
+    match runner {
+        GitRunner::Remote(sync) => {
+            for chunk in files.chunks(200) {
+                snapshot.push_str("\0\0");
+                snapshot.push_str(&snapshot_remote_entries(sync, root, chunk)?);
+            }
+        }
+        GitRunner::Local => {
+            let root_path = Path::new(root);
+            for file in &files {
+                snapshot.push_str("\0\0");
+                snapshot.push_str(&snapshot_local_entry(root_path, file)?);
+            }
+        }
+        #[cfg(test)]
+        GitRunner::CountingLocal(_) => {
+            let root_path = Path::new(root);
+            for file in &files {
+                snapshot.push_str("\0\0");
+                snapshot.push_str(&snapshot_local_entry(root_path, file)?);
+            }
+        }
     }
     Ok(snapshot)
+}
+
+/// Rechecks the live index and commit scope on the worker right before
+/// committing so newly staged hidden (non-UTF-8) files or out-of-band
+/// staged/tracked edits never slip into a commit unseen.
+fn commit_guard_refusal(
+    runner: &GitRunner,
+    root: &str,
+    expected: &git_core::GitStatus,
+) -> Option<String> {
+    let args: Vec<String> = git_core::status_args().map(String::from).to_vec();
+    let output = match runner.output(root, &args) {
+        Ok(output) if output.code == 0 => output,
+        Ok(output) => return Some(output.error_text()),
+        Err(error) => return Some(error),
+    };
+    let now = git_core::parse_status(&output.stdout, root);
+    let hidden = now.hidden_in_commit();
+    if hidden > 0 {
+        return Some(format!(
+            "{hidden} changed file(s) have names Pitex cannot show, so a commit here could include them unseen. Commit from a terminal."
+        ));
+    }
+    let expected_staged = expected.has_committable_staged_changes();
+    let now_staged = now.has_committable_staged_changes();
+    let scope_changed = if expected_staged != now_staged {
+        true
+    } else if expected_staged {
+        now.staged != expected.staged
+    } else {
+        fn tracked(s: &git_core::GitStatus) -> Vec<&GitChange> {
+            s.unstaged
+                .iter()
+                .filter(|c| c.kind != GitChangeKind::Untracked)
+                .collect()
+        }
+        now.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted)
+            || tracked(&now) != tracked(expected)
+    };
+    if scope_changed {
+        return Some(
+            "Cannot commit: the pending changes changed after the list was shown. Review the list and try again."
+                .into(),
+        );
+    }
+    None
 }
 
 fn report_pull(tx: &Sender<WorkspaceMessage>, runner: &GitRunner) {
@@ -494,11 +735,22 @@ fn native_parent_and_name(path: &Path) -> Option<(&str, &str)> {
 /// branches, and the commit log. A non-zero `rev-parse` is `Ok(None)`
 /// ("not a repository"); a transport failure — SSH down for `Remote`,
 /// no git binary for `Local` — is `Err` so the pane can say which.
+#[cfg(test)]
 fn collect_git(
     project_root: &Path,
     runner: &GitRunner,
     context: &GitWorkspaceContext,
     cache: &Mutex<GitCache>,
+) -> Result<Option<GitRefresh>, String> {
+    collect_git_for_request(project_root, runner, context, cache, u64::MAX)
+}
+
+fn collect_git_for_request(
+    project_root: &Path,
+    runner: &GitRunner,
+    context: &GitWorkspaceContext,
+    cache: &Mutex<GitCache>,
+    request: u64,
 ) -> Result<Option<GitRefresh>, String> {
     // An unreachable device is `Err`, never "not a repo".
     let (top, rest) = runner.read_repository(project_root)?;
@@ -515,7 +767,14 @@ fn collect_git(
                 });
             }
         }
-        *cache.lock().unwrap() = GitCache::default();
+        let mut cache = cache.lock().unwrap();
+        let min_valid_request = cache.min_valid_request;
+        if request >= min_valid_request {
+            *cache = GitCache {
+                min_valid_request,
+                ..GitCache::default()
+            };
+        }
         return Ok(None);
     }
     let root = git_core::parse_top_level(&top.stdout)?;
@@ -540,7 +799,9 @@ fn collect_git(
         // A branch with no commits has no log; an empty refs fingerprint
         // lets us avoid that failing subprocess entirely.
         let raw = if refs.is_empty() { String::new() } else { runner.run(&root, git_core::log_args(80).as_slice())? };
-        cache.history_at = Some(Instant::now());
+        if request >= cache.min_valid_request {
+            cache.history_at = Some(Instant::now());
+        }
         Some(git_core::parse_log(&raw))
     } else { None };
     let branches = refs_changed.then(|| git_core::branches_from_refs(&refs_raw));
@@ -554,14 +815,19 @@ fn collect_git(
     } else {
         Vec::new()
     };
-    cache.refs = Some(refs);
-    cache.branch = status.branch.clone();
-    // Compare on the worker; an unchanged poll keeps the model and scroll position.
-    let status = match cache.status.take() {
-        Some(old) if *old == status => old,
-        _ => Arc::new(status),
+    let status = if request >= cache.min_valid_request {
+        cache.refs = Some(refs);
+        cache.branch = status.branch.clone();
+        // Compare on the worker; an unchanged poll keeps the model and scroll position.
+        let status = match cache.status.take() {
+            Some(old) if *old == status => old,
+            _ => Arc::new(status),
+        };
+        cache.status = Some(status.clone());
+        status
+    } else {
+        Arc::new(status)
     };
-    cache.status = Some(status.clone());
     Ok(Some(GitRefresh {
         status,
         commits,
@@ -577,6 +843,18 @@ impl WorkspaceModel {
             remote: self.remote.as_ref().map(|remote| Arc::as_ptr(&remote.sync) as usize),
             generation: self.git_context_seq.get(),
         }
+    }
+
+    /// Supersedes any in-flight refresh so a dropped reply can never leave
+    /// `GitCache.refs` ahead of what GTK actually received.
+    fn invalidate_git_refresh(&self) {
+        let next = self.git_refresh_seq.get().wrapping_add(1);
+        self.git_refresh_seq.set(next);
+        self.git_refresh_pending.set(false);
+        let mut cache = self.git_cache.lock().unwrap();
+        cache.min_valid_request = next;
+        cache.refs = None;
+        cache.history_at = None;
     }
 
     /// `refreshGit()` — repo detection, status, branches, and log on a
@@ -598,7 +876,7 @@ impl WorkspaceModel {
         let cache = self.git_cache.clone();
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
-            let result = collect_git(&root, &runner, &context, &cache);
+            let result = collect_git_for_request(&root, &runner, &context, &cache, request);
             let _ = tx.send(WorkspaceMessage::GitRefreshed { context, request, result });
         });
     }
@@ -651,7 +929,7 @@ impl WorkspaceModel {
     /// wins. Remote ops pull afterward, so device-side writes
     /// (checkout, switch, pull) reach the mirror and open editors.
     fn git_operation(&mut self, steps: Vec<Vec<String>>, clear_commit: bool) {
-        self.git_operation_with_rollback(steps, None, None, None, clear_commit);
+        self.git_operation_with_rollback(steps, None, None, None, None, clear_commit);
     }
 
     fn git_operation_with_rollback(
@@ -660,6 +938,7 @@ impl WorkspaceModel {
         rollback: Option<Vec<String>>,
         guard: Option<git_core::RowGuard>,
         confirmed: Option<GitRowSnapshot>,
+        commit_guard: Option<Arc<git_core::GitStatus>>,
         clear_commit: bool,
     ) {
         if self.git_busy { return; }
@@ -669,15 +948,15 @@ impl WorkspaceModel {
         let Some(tx) = self.sink() else { return };
         self.git_busy = true;
         self.git_error = None;
-        self.git_refresh_seq.set(self.git_refresh_seq.get().wrapping_add(1));
-        self.git_refresh_pending.set(false);
+        self.invalidate_git_refresh();
         let context = self.git_context();
         // Index/ref-only commands cannot rewrite the saved worktree.
         let needs_pull = steps.iter().any(|args| git_rewrites_worktree(args));
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
             let refusal = guard_refusal(&runner, &root, guard.as_ref())
-                .or_else(|| confirmed.and_then(|confirmed| confirmed.refusal(&runner, &root, guard.as_ref()?)));
+                .or_else(|| confirmed.and_then(|confirmed| confirmed.refusal(&runner, &root, guard.as_ref()?)))
+                .or_else(|| commit_guard.as_deref().and_then(|expected| commit_guard_refusal(&runner, &root, expected)));
             if let Some(error) = refusal {
                 let _ = tx.send(WorkspaceMessage::GitOpFinished { context, error: Some(error), clear_commit });
                 return;
@@ -713,8 +992,7 @@ impl WorkspaceModel {
         let Some(tx) = self.sink() else { return };
         self.git_busy = true;
         self.git_error = None;
-        self.git_refresh_seq.set(self.git_refresh_seq.get().wrapping_add(1));
-        self.git_refresh_pending.set(false);
+        self.invalidate_git_refresh();
         let context = self.git_context();
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
@@ -743,7 +1021,7 @@ impl WorkspaceModel {
     pub fn git_stage(&mut self, change: &GitChange) {
         let stage = vec![git_core::stage_args(&change.path).to_vec()];
         let guard = self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown));
-        self.git_operation_with_rollback(stage, None, guard, None, false);
+        self.git_operation_with_rollback(stage, None, guard, None, None, false);
     }
 
     pub fn git_unstage(&mut self, change: &GitChange) {
@@ -762,12 +1040,25 @@ impl WorkspaceModel {
     }
 
     pub fn git_unstage_all(&mut self) {
-        self.git_operation_any(vec![
-            git_core::unstage_all_args().map(String::from).to_vec(),
-            git_core::unstage_all_no_head_args()
-                .map(String::from)
-                .to_vec(),
-        ], None);
+        let Some(status) = self.git_status.as_ref() else {
+            return;
+        };
+        let Some(staged_args) = git_core::unstage_all_staged_args(status) else {
+            return;
+        };
+        let has_conflicts = status
+            .unstaged
+            .iter()
+            .any(|c| c.kind == GitChangeKind::Conflicted);
+        let mut candidates = vec![staged_args];
+        if !has_conflicts {
+            candidates.push(
+                git_core::unstage_all_no_head_args()
+                    .map(String::from)
+                    .to_vec(),
+            );
+        }
+        self.git_operation_any(candidates, None);
     }
 
     pub fn git_commit(&mut self) {
@@ -782,13 +1073,17 @@ impl WorkspaceModel {
             ));
             return;
         }
-        let Some((steps, rollback)) = self.git_status.as_ref().and_then(|status| {
+        let Some((status, steps, rollback)) = self.git_status.as_ref().and_then(|status| {
             let steps = git_core::commit_steps(status, &self.git_commit_message)?;
-            Some((steps, git_core::commit_failure_rollback_args(status)))
+            Some((
+                status.clone(),
+                steps,
+                git_core::commit_failure_rollback_args(status),
+            ))
         }) else {
             return;
         };
-        self.git_operation_with_rollback(steps, rollback, None, None, true);
+        self.git_operation_with_rollback(steps, rollback, None, None, Some(status), true);
     }
 
     pub fn git_pull(&mut self) {
@@ -834,8 +1129,7 @@ impl WorkspaceModel {
         let Some(tx) = self.sink() else { return };
         self.git_busy = true;
         self.git_error = None;
-        self.git_refresh_seq.set(self.git_refresh_seq.get().wrapping_add(1));
-        self.git_refresh_pending.set(false);
+        self.invalidate_git_refresh();
         let context = self.git_context();
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         let stale_msg = crate::l10n::tr(self.language, "git.stash_stale");
@@ -862,7 +1156,7 @@ impl WorkspaceModel {
         };
         let stage = git_core::stage_args(&change.path).map(String::from).to_vec();
         let guard = self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown));
-        self.git_operation_with_rollback(vec![checkout, stage], None, guard, None, false);
+        self.git_operation_with_rollback(vec![checkout, stage], None, guard, None, None, false);
     }
 
     pub fn blame_line(&mut self, line_1based: usize) {
@@ -945,16 +1239,195 @@ fn verify_stash_selector(
     Ok(())
 }
 
+fn parse_stash_ordinal(reference: &str) -> Option<usize> {
+    reference
+        .strip_prefix("stash@{")?
+        .strip_suffix('}')?
+        .parse::<usize>()
+        .ok()
+}
+
+struct LockFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl LockFileGuard {
+    fn acquire(path: PathBuf) -> Result<(Self, std::fs::File), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        Ok((Self { path, armed: true }, file))
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LockFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn resolve_git_path(root: &str, runner: &GitRunner, rel: &str) -> Result<PathBuf, String> {
+    let args = vec!["rev-parse".into(), "--git-path".into(), rel.into()];
+    let raw = runner.run(root, &args)?;
+    let path = PathBuf::from(raw.trim());
+    Ok(if path.is_absolute() {
+        path
+    } else {
+        Path::new(root).join(path)
+    })
+}
+
+/// Atomically compare-and-delete `entry` from `refs/stash` so a concurrent
+/// `git stash push` that shifts ordinals can never cause the wrong stash to be dropped.
+fn atomic_stash_drop(
+    root: &str,
+    runner: &GitRunner,
+    entry: &git_core::GitStashEntry,
+    stale_msg: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    if entry.oid.is_empty() {
+        return Err(stale_msg.to_string());
+    }
+    let Some(ordinal) = parse_stash_ordinal(&entry.reference) else {
+        return Err(stale_msg.to_string());
+    };
+
+    // Fast path (atomic on both local and remote, files and reftable backends):
+    // when this is the sole stash entry, `git update-ref -d refs/stash <oid>`
+    // atomically verifies `refs/stash == <oid>` and deletes both the ref and its log.
+    let list_raw = runner.run(
+        root,
+        &["stash".into(), "list".into(), "--format=%H".into()],
+    )?;
+    let oids: Vec<&str> = list_raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if oids.get(ordinal).copied() != Some(entry.oid.as_str()) {
+        return Err(stale_msg.to_string());
+    }
+    if oids.len() == 1 {
+        let args = vec![
+            "update-ref".into(),
+            "-d".into(),
+            "refs/stash".into(),
+            entry.oid.clone(),
+        ];
+        return runner
+            .run(root, &args)
+            .map(|_| ())
+            .map_err(|_| stale_msg.to_string());
+    }
+
+    // Multi-stash local files backend: acquire Git's own `refs/stash.lock`
+    // (`O_CREAT | O_EXCL`), re-verify the ordinal's OID inside the lock, and
+    // atomically rewrite `logs/refs/stash` (and `refs/stash` when dropping stash@{0}).
+    if !runner.is_remote() {
+        let refs_path = resolve_git_path(root, runner, "refs/stash")?;
+        let logs_path = resolve_git_path(root, runner, "logs/refs/stash")?;
+        if logs_path.is_file() {
+            let refs_lock_path = PathBuf::from(format!("{}.lock", refs_path.display()));
+            let (mut refs_lock, mut refs_lock_file) = LockFileGuard::acquire(refs_lock_path)
+                .map_err(|_| stale_msg.to_string())?;
+            let content = std::fs::read_to_string(&logs_path).map_err(|e| e.to_string())?;
+            let lines: Vec<&str> = content.lines().filter(|l| !l.is_empty()).collect();
+            if ordinal >= lines.len() {
+                return Err(stale_msg.to_string());
+            }
+            let target_idx = lines.len() - 1 - ordinal;
+            fn split_oids(line: &str) -> Option<(&str, &str, &str)> {
+                let (old_oid, rest) = line.split_once(' ')?;
+                let (new_oid, tail) = rest.split_once(' ')?;
+                Some((old_oid, new_oid, tail))
+            }
+            let Some((removed_old_oid, removed_new_oid, _)) = split_oids(lines[target_idx]) else {
+                return Err(stale_msg.to_string());
+            };
+            if removed_new_oid != entry.oid {
+                return Err(stale_msg.to_string());
+            }
+            if ordinal == 0 && refs_path.is_file() {
+                let current_tip = std::fs::read_to_string(&refs_path).map_err(|e| e.to_string())?;
+                if current_tip.trim() != entry.oid {
+                    return Err(stale_msg.to_string());
+                }
+            }
+            let mut updated: Vec<String> = Vec::with_capacity(lines.len().saturating_sub(1));
+            for (i, line) in lines.iter().enumerate() {
+                if i == target_idx {
+                    continue;
+                }
+                if i == target_idx + 1 {
+                    let Some((_, new_oid, tail)) = split_oids(line) else {
+                        return Err(stale_msg.to_string());
+                    };
+                    updated.push(format!("{removed_old_oid} {new_oid} {tail}"));
+                } else {
+                    updated.push((*line).to_string());
+                }
+            }
+            if updated.is_empty() {
+                drop(refs_lock_file);
+                drop(refs_lock);
+                let args = vec![
+                    "update-ref".into(),
+                    "-d".into(),
+                    "refs/stash".into(),
+                    entry.oid.clone(),
+                ];
+                return runner
+                    .run(root, &args)
+                    .map(|_| ())
+                    .map_err(|_| stale_msg.to_string());
+            }
+            let logs_lock_path = PathBuf::from(format!("{}.lock", logs_path.display()));
+            let (mut logs_lock, mut logs_lock_file) = LockFileGuard::acquire(logs_lock_path)
+                .map_err(|_| stale_msg.to_string())?;
+            for line in &updated {
+                writeln!(logs_lock_file, "{line}").map_err(|e| e.to_string())?;
+            }
+            logs_lock_file.flush().map_err(|e| e.to_string())?;
+            drop(logs_lock_file);
+            std::fs::rename(&logs_lock.path, &logs_path).map_err(|e| e.to_string())?;
+            logs_lock.disarm();
+            if ordinal == 0 {
+                let Some((_, new_tip_oid, _)) = split_oids(updated.last().unwrap()) else {
+                    return Err(stale_msg.to_string());
+                };
+                writeln!(refs_lock_file, "{new_tip_oid}").map_err(|e| e.to_string())?;
+                refs_lock_file.flush().map_err(|e| e.to_string())?;
+                drop(refs_lock_file);
+                std::fs::rename(&refs_lock.path, &refs_path).map_err(|e| e.to_string())?;
+                refs_lock.disarm();
+            }
+            return Ok(());
+        }
+    }
+
+    // Cannot guarantee atomic compare-and-delete across multiple stashes here
+    // (e.g. remote SSH or non-files ref backend): leave the stash intact rather
+    // than risking deleting a newly pushed stash by ordinal.
+    Err("Cannot safely drop this stash while multiple stashes exist on this backend; drop it from a terminal.".into())
+}
+
 fn run_verified_stash_drop(
     root: &str,
     runner: &GitRunner,
     entry: &git_core::GitStashEntry,
     stale_msg: &str,
 ) -> Result<(), String> {
-    verify_stash_selector(root, runner, entry, stale_msg)?;
-    runner
-        .run(root, &git_core::stash_drop_args(&entry.reference))
-        .map(|_| ())
+    atomic_stash_drop(root, runner, entry, stale_msg)
 }
 
 fn run_verified_stash_pop(
@@ -965,11 +1438,7 @@ fn run_verified_stash_pop(
 ) -> Result<(), String> {
     verify_stash_selector(root, runner, entry, stale_msg)?;
     runner.run(root, &git_core::stash_apply_args(&entry.oid))?;
-    // Re-verify before dropping in case another stash was pushed during apply.
-    verify_stash_selector(root, runner, entry, stale_msg)?;
-    runner
-        .run(root, &git_core::stash_drop_args(&entry.reference))
-        .map(|_| ())
+    atomic_stash_drop(root, runner, entry, stale_msg)
 }
 
 /// Convert Unix seconds to `YYYY-MM-DD` (Howard Hinnant's civil-from-days).
@@ -1005,17 +1474,16 @@ impl WorkspaceModel {
         self.git_discard_confirmed(change, None);
     }
 
-    /// Starts reading what `change` holds now, as its Discard prompt opens.
-    /// `git_discard_confirmed` then refuses unless the files and index
-    /// entries under the row are still exactly that.
+    /// Captures what `change` holds right now before its Discard confirmation
+    /// prompt opens. `git_discard_confirmed` refuses unless the files, symlinks,
+    /// and index entries under the row are still identical.
     pub fn git_row_snapshot(&self, change: &GitChange) -> Option<GitRowSnapshot> {
         let shown = self.git_status.as_deref()?;
         let guard = git_core::row_guard(change, shown);
         let root = shown.root.clone();
         let runner = GitRunner::for_workspace(self.remote.as_ref());
-        let thread_root = root.clone();
-        let read = std::thread::spawn(move || row_snapshot(&runner, &thread_root, &guard));
-        Some(GitRowSnapshot { root, read })
+        let baseline = row_snapshot(&runner, &root, &guard);
+        Some(GitRowSnapshot { root, baseline })
     }
 
     pub fn git_discard_confirmed(&mut self, change: &GitChange, confirmed: Option<GitRowSnapshot>) {
@@ -1024,6 +1492,7 @@ impl WorkspaceModel {
             git_core::discard_rollback_args(change),
             self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown)),
             confirmed,
+            None,
             false,
         );
     }
@@ -1038,8 +1507,7 @@ impl WorkspaceModel {
         };
         self.git_busy = true;
         self.git_error = None;
-        self.git_refresh_seq.set(self.git_refresh_seq.get().wrapping_add(1));
-        self.git_refresh_pending.set(false);
+        self.invalidate_git_refresh();
         let context = self.git_context();
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
@@ -1104,22 +1572,33 @@ impl WorkspaceModel {
         Ok(())
     }
 
+    /// Returns the project-openable local path for `change` if it belongs to
+    /// the currently open project/mirror, or `None` if it lies outside it
+    /// (for example a sibling folder in a parent Git repository).
+    pub fn git_change_openable_path(&self, change: &GitChange) -> Option<PathBuf> {
+        let root = &self.git_status.as_ref()?.root;
+        let path = match &self.remote {
+            Some(remote) => remote.sync.mirror.local_path(root, &change.path)?,
+            None => PathBuf::from(root).join(&change.path),
+        };
+        self.project_files.contains(&path).then_some(path)
+    }
+
     /// `openGitChange` — open the file at its repo-relative path. A remote
     /// `root` is a device path, so the change maps back into the mirror;
-    /// a repo extending above `remote_root` lists changes that have no
-    /// local copy and simply don't open.
+    /// paths outside the open subproject or mirror report why they cannot open.
     pub fn git_open_change(&mut self, change: &GitChange) {
-        let Some(root) = self.git_status.as_ref().map(|s| s.root.clone()) else {
+        if self.git_status.is_none() {
+            return;
+        }
+        let Some(path) = self.git_change_openable_path(change) else {
+            self.git_error = Some(format!(
+                "Cannot open '{}': it is outside the open project.",
+                change.path
+            ));
             return;
         };
         let Some(tx) = self.sink() else { return };
-        let path = match &self.remote {
-            Some(remote) => match remote.sync.mirror.local_path(&root, &change.path) {
-                Some(path) => path,
-                None => return,
-            },
-            None => PathBuf::from(root).join(&change.path),
-        };
         self.activate_document(path, tx);
     }
 
@@ -1217,17 +1696,19 @@ impl WorkspaceModel {
             return;
         };
         let Some(tx) = self.sink() else { return };
-        let file = GitCommitFile {
+        let is_untracked_dir =
+            change.kind == GitChangeKind::Untracked && change.path.ends_with('/');
+        let file = (!is_untracked_dir).then(|| GitCommitFile {
             path: change.path.clone(),
             kind: change.kind,
-        };
+        });
         let id = self.next_git_diff_id();
         self.git_diff = Some(GitDiff {
             id,
             source: GitDiffSource::WorkingTree {
                 staged: change.staged,
             },
-            file: Some(file),
+            file,
             sections: None,
             error: None,
         });
@@ -1236,23 +1717,7 @@ impl WorkspaceModel {
         let cancel = self.git_diff_cancel.borrow().as_ref().unwrap().clone();
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
-            let args = git_core::working_file_diff_args(&change);
-            // `git diff --no-index` (untracked files) exits 1 on differences.
-            let ok: &[i32] = if change.kind == GitChangeKind::Untracked {
-                &[0, 1]
-            } else {
-                &[0]
-            };
-            let result = runner.read_diff(&root, args.as_slice(), ok, &cancel).map(|stdout| {
-                Arc::new(git_core::GitDiffContent::new(vec![git_core::GitDiffFileSection {
-                    binary: stdout.contains("Binary files"),
-                    rows: git_core::parse_file_diff(&stdout),
-                    file: GitCommitFile {
-                        path: change.path.clone(),
-                        kind: change.kind,
-                    },
-                }]))
-            });
+            let result = collect_working_diff(&runner, &root, &change, &cancel);
             let _ = tx.send(WorkspaceMessage::GitDiffLoaded { context, id, root, result });
         });
     }
@@ -1383,6 +1848,7 @@ impl AppState {
     pub fn git_open_change(&mut self, change: &GitChange) {
         self.model.git_open_change(change);
         self.refresh_git_diff();
+        self.refresh_git_panel();
     }
 
     pub fn git_latexdiff(&mut self, commit: &git_core::GitCommit) {
@@ -1546,7 +2012,9 @@ fn suggest_commit_message(
         .run(&status.root, git_core::diff_args(staged).map(String::from).as_slice())
         .unwrap_or_default();
     let tools = PiToolchain::discover(
-        std::env::vars().collect(),
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect(),
         &dirs::home_dir().unwrap_or_default(),
         &PiToolchain::SYSTEM_DIRECTORIES,
     );
@@ -1962,9 +2430,6 @@ mod tests {
             model.project_url = Some(project.0.clone());
             model.git_status = Some(status);
             let snapshot = model.git_row_snapshot(&row).unwrap();
-            while !snapshot.read.is_finished() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
             change();
             model.git_discard_confirmed(&row, Some(snapshot));
             match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
@@ -3201,5 +3666,561 @@ mod tests {
             assert_eq!(run_git(&project.0, ["show", "HEAD:main.tex"]).unwrap(), "v3\n");
             assert_eq!(std::fs::read(project.0.join(".pitex-live/main/main.pdf")).unwrap(), b"pdf2");
         }
+    }
+
+    /// R6-03: Unstage All during a conflicted merge must unstage only staged
+    /// files while preserving MERGE_HEAD and unmerged conflict index stages.
+    #[test]
+    fn unstage_all_during_conflicted_merge_preserves_merge_head_and_conflicts() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("intro.tex"), "base\n").unwrap();
+        std::fs::write(project.0.join("methods.tex"), "base\n").unwrap();
+        project.commit("base");
+
+        run_git(&project.0, ["checkout", "-qb", "coauthor"]).unwrap();
+        std::fs::write(project.0.join("intro.tex"), "theirs\n").unwrap();
+        std::fs::write(project.0.join("methods.tex"), "coauthor\n").unwrap();
+        project.commit("coauthor");
+
+        run_git(&project.0, ["checkout", "-q", "main"]).unwrap();
+        std::fs::write(project.0.join("intro.tex"), "ours\n").unwrap();
+        project.commit("ours");
+
+        let _ = run_git(&project.0, ["merge", "coauthor"]);
+        assert!(project.0.join(".git/MERGE_HEAD").exists());
+
+        let status = listed_status(&project);
+        assert!(status.staged.iter().any(|c| c.path == "methods.tex"));
+        assert!(status
+            .unstaged
+            .iter()
+            .any(|c| c.path == "intro.tex" && c.kind == GitChangeKind::Conflicted));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.git_status = Some(status);
+        model.git_unstage_all();
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => assert_eq!(error, None),
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        }
+
+        assert!(
+            project.0.join(".git/MERGE_HEAD").exists(),
+            "MERGE_HEAD must survive Unstage All"
+        );
+        let after = listed_status(&project);
+        assert!(after.staged.is_empty(), "methods.tex should be unstaged");
+        assert!(
+            after
+                .unstaged
+                .iter()
+                .any(|c| c.path == "intro.tex" && c.kind == GitChangeKind::Conflicted),
+            "intro.tex must remain conflicted"
+        );
+        assert!(
+            !after.has_committable_changes(),
+            "Commit must remain blocked while conflict exists"
+        );
+    }
+
+    /// R6-69: Discard must handle an untracked dangling symlink, an untracked
+    /// symlink to a folder, and an untracked folder containing a dangling symlink.
+    #[cfg(unix)]
+    #[test]
+    fn discard_allows_untracked_dangling_symlink_folder_symlink_and_folder_holding_links() {
+        use std::os::unix::fs::symlink;
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
+        std::fs::create_dir(project.0.join("target_dir")).unwrap();
+        std::fs::write(project.0.join("target_dir/keep.tex"), "keep\n").unwrap();
+        project.commit("base");
+
+        symlink("nonexistent_target", project.0.join("dangling_link")).unwrap();
+        symlink("target_dir", project.0.join("dir_link")).unwrap();
+        std::fs::create_dir(project.0.join("link_dir")).unwrap();
+        symlink("nowhere", project.0.join("link_dir/broken")).unwrap();
+
+        for name in ["dangling_link", "dir_link", "link_dir/"] {
+            let (status, row) = listed_row(&project, name, false);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut model = WorkspaceModel::new();
+            model.set_event_sink(tx);
+            model.project_url = Some(project.0.clone());
+            model.git_status = Some(status);
+            let snapshot = model.git_row_snapshot(&row).unwrap();
+            model.git_discard_confirmed(&row, Some(snapshot));
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                WorkspaceMessage::GitOpFinished { error, .. } => {
+                    assert_eq!(error, None, "discarding {name} failed: {error:?}");
+                }
+                other => panic!("expected GitOpFinished, got {other:?}"),
+            }
+        }
+        assert!(std::fs::symlink_metadata(project.0.join("dangling_link")).is_err());
+        assert!(std::fs::symlink_metadata(project.0.join("dir_link")).is_err());
+        assert!(std::fs::symlink_metadata(project.0.join("link_dir")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(project.0.join("target_dir/keep.tex")).unwrap(),
+            "keep\n",
+            "discarding a symlink to a folder must not delete the target folder"
+        );
+    }
+
+    /// R6-71: A text file containing the phrase "Binary files" must not be
+    /// mislabelled as binary in commit or working-tree diffs.
+    #[test]
+    fn text_file_containing_binary_files_phrase_is_not_labelled_binary() {
+        let project = TestProject::new();
+        project.init();
+        let text = "Intro\nBinary files a/foo and b/foo differ\nEnd\n";
+        std::fs::write(project.0.join("notes.tex"), text).unwrap();
+        std::fs::write(project.0.join("img.bin"), b"\x00\x01\x02\x03\x00").unwrap();
+        let hash = project.commit("add text and binary");
+
+        let runner = GitRunner::Local;
+        let root = project.0.to_string_lossy().into_owned();
+        let ctx = context(&project.0);
+        let cache = Mutex::new(GitCache::default());
+        let cancel = build_core::CancellationToken::new();
+
+        let text_diff = collect_commit_diff(
+            &runner,
+            &root,
+            &ctx,
+            &cache,
+            &hash,
+            Some(GitCommitFile {
+                path: "notes.tex".into(),
+                kind: GitChangeKind::Added,
+            }),
+            &cancel,
+        )
+        .unwrap();
+        assert!(!text_diff.sections[0].binary);
+        assert!(!text_diff.sections[0].rows.is_empty());
+
+        let bin_diff = collect_commit_diff(
+            &runner,
+            &root,
+            &ctx,
+            &cache,
+            &hash,
+            Some(GitCommitFile {
+                path: "img.bin".into(),
+                kind: GitChangeKind::Added,
+            }),
+            &cancel,
+        )
+        .unwrap();
+        assert!(bin_diff.sections[0].binary);
+
+        // Also check working-tree diff on a modified text file mentioning "Binary files".
+        std::fs::write(
+            project.0.join("notes.tex"),
+            "Intro\nBinary files differ here too\nEnd\n",
+        )
+        .unwrap();
+        let (_, row) = listed_row(&project, "notes.tex", false);
+        let working = collect_working_diff(&runner, &root, &row, &cancel).unwrap();
+        assert!(!working.sections[0].binary);
+        assert!(!working.sections[0].rows.is_empty());
+    }
+
+    /// R6B-01: A hidden (non-UTF-8) file staged externally after the last poll,
+    /// or an out-of-band tracked edit in the automatic -a case, must be refused
+    /// by the commit worker.
+    #[cfg(unix)]
+    #[test]
+    fn commit_worker_refuses_newly_staged_hidden_file_and_scope_changes() {
+        use std::os::unix::ffi::OsStrExt;
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("paper.tex"), "base\n").unwrap();
+        std::fs::write(project.0.join("other.tex"), "base\n").unwrap();
+        let head = project.commit("base");
+
+        // Staged mode: cache shows only paper.tex staged, then external terminal stages non-UTF-8 file.
+        std::fs::write(project.0.join("paper.tex"), "staged\n").unwrap();
+        run_git(&project.0, ["add", "paper.tex"]).unwrap();
+        let cached_status = listed_status(&project);
+        assert_eq!(cached_status.hidden_in_commit(), 0);
+
+        let hidden = project.0.join(std::ffi::OsStr::from_bytes(b"hidden\xFF.tex"));
+        if std::fs::write(&hidden, "secret\n").is_err() {
+            return eprintln!("skipped: filesystem refuses non-UTF-8 names");
+        }
+        std::process::Command::new("git")
+            .args(["add", "--"])
+            .arg(&hidden)
+            .current_dir(&project.0)
+            .status()
+            .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.git_status = Some(cached_status);
+        model.git_commit_message = "should refuse".into();
+        model.git_commit();
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => {
+                assert!(
+                    error.as_ref().is_some_and(|e| e.contains("cannot show")),
+                    "expected hidden-file refusal, got {error:?}"
+                );
+            }
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        }
+        assert_eq!(run_git(&project.0, ["rev-parse", "HEAD"]).unwrap().trim(), head);
+
+        // Clean up hidden file and test automatic -a scope change.
+        std::process::Command::new("git")
+            .args(["rm", "-qf", "--cached", "--"])
+            .arg(&hidden)
+            .current_dir(&project.0)
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_file(&hidden);
+        run_git(&project.0, ["restore", "--staged", "--", "paper.tex"]).unwrap();
+
+        let cached_auto = listed_status(&project);
+        assert!(cached_auto.staged.is_empty());
+        // Externally edit another tracked file before Commit runs.
+        std::fs::write(project.0.join("other.tex"), "surprise\n").unwrap();
+        model.git_busy = false;
+        model.git_status = Some(cached_auto);
+        model.git_commit_message = "auto -a".into();
+        model.git_commit();
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => {
+                assert!(
+                    error.as_ref().is_some_and(|e| e.contains("changed after")),
+                    "expected scope-change refusal, got {error:?}"
+                );
+            }
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        }
+        assert_eq!(run_git(&project.0, ["rev-parse", "HEAD"]).unwrap().trim(), head);
+    }
+
+    /// R6B-02: `git_row_snapshot` completes the baseline synchronously before
+    /// returning so an edit made immediately afterward is always refused.
+    #[test]
+    fn discard_snapshot_completes_before_returning_so_immediate_edit_is_refused() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("a.tex"), "base\n").unwrap();
+        project.commit("base");
+        std::fs::write(project.0.join("a.tex"), "v1\n").unwrap();
+
+        let (status, row) = listed_row(&project, "a.tex", false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.git_status = Some(status);
+
+        let snapshot = model.git_row_snapshot(&row).unwrap();
+        // Immediate edit with no sleep — baseline must already have captured "v1\n".
+        std::fs::write(project.0.join("a.tex"), "v2-newer\n").unwrap();
+        model.git_discard_confirmed(&row, Some(snapshot));
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => {
+                assert!(
+                    error.as_ref().is_some_and(|e| e.contains("changed after")),
+                    "expected changed-after refusal, got {error:?}"
+                );
+            }
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(project.0.join("a.tex")).unwrap(),
+            "v2-newer\n"
+        );
+    }
+
+    /// R6B-03: Retargeting an untracked symlink between two files with identical
+    /// contents must be detected and refused on Discard.
+    #[cfg(unix)]
+    #[test]
+    fn discard_refuses_retargeted_symlink_even_when_targets_have_identical_bytes() {
+        use std::os::unix::fs::symlink;
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("first.txt"), "Foo\n").unwrap();
+        std::fs::write(project.0.join("second.txt"), "Foo\n").unwrap();
+        project.commit("base");
+        symlink("first.txt", project.0.join("mylink")).unwrap();
+
+        let (status, row) = listed_row(&project, "mylink", false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.git_status = Some(status);
+
+        let snapshot = model.git_row_snapshot(&row).unwrap();
+        std::fs::remove_file(project.0.join("mylink")).unwrap();
+        symlink("second.txt", project.0.join("mylink")).unwrap();
+
+        model.git_discard_confirmed(&row, Some(snapshot));
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => {
+                assert!(
+                    error.as_ref().is_some_and(|e| e.contains("changed after")),
+                    "expected refusal for retargeted symlink, got {error:?}"
+                );
+            }
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_link(project.0.join("mylink")).unwrap(),
+            PathBuf::from("second.txt")
+        );
+    }
+
+    /// R6B-04: A symlink pointing to a FIFO pipe without a writer must not block
+    /// Discard snapshot or confirmation.
+    #[cfg(unix)]
+    #[test]
+    fn discard_symlink_to_fifo_does_not_block() {
+        use std::os::unix::fs::symlink;
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
+        project.commit("base");
+
+        let fifo = project.0.join("mypipe");
+        let status_mkfifo = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !status_mkfifo.is_ok_and(|s| s.success()) {
+            return eprintln!("skipped: mkfifo unavailable");
+        }
+        symlink(&fifo, project.0.join("fifo_link")).unwrap();
+
+        let (status, row) = listed_row(&project, "fifo_link", false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.git_status = Some(status);
+
+        let started = Instant::now();
+        let snapshot = model.git_row_snapshot(&row).unwrap();
+        model.git_discard_confirmed(&row, Some(snapshot));
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => assert_eq!(error, None),
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(std::fs::symlink_metadata(project.0.join("fifo_link")).is_err());
+        assert!(std::fs::symlink_metadata(&fifo).is_ok());
+    }
+
+    /// R6B-06: A discarded status reply (superseded by an operation invalidating
+    /// `git_refresh_seq`) must not lose a branch or history update on the next poll.
+    #[test]
+    fn discarded_status_reply_does_not_lose_branch_or_history_updates() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
+        project.commit("base");
+
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(project.0.clone());
+        let ctx = model.git_context();
+        let runner = GitRunner::Local;
+
+        // Poll 1: baseline.
+        let r1 = collect_git_for_request(&project.0, &runner, &ctx, &model.git_cache, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.branches.as_deref(), Some(&["main".to_string()][..]));
+
+        // External tool creates a new branch.
+        run_git(&project.0, ["branch", "feature"]).unwrap();
+
+        // Poll 2 commits refs, then an op invalidates refresh_seq BEFORE GTK consumes Poll 2.
+        let r2 = collect_git_for_request(&project.0, &runner, &ctx, &model.git_cache, 2)
+            .unwrap()
+            .unwrap();
+        assert!(r2
+            .branches
+            .as_deref()
+            .is_some_and(|b| b.contains(&"feature".to_string())));
+        model.git_refresh_seq.set(2);
+        model.invalidate_git_refresh();
+
+        // Poll 3 (after op) must still deliver branches and commits including "feature".
+        let req3 = model.git_refresh_seq.get().wrapping_add(1);
+        let r3 = collect_git_for_request(&project.0, &runner, &ctx, &model.git_cache, req3)
+            .unwrap()
+            .unwrap();
+        assert!(
+            r3.branches
+                .as_deref()
+                .is_some_and(|b| b.contains(&"feature".to_string())),
+            "branches update was lost after discarded poll: {:?}",
+            r3.branches
+        );
+        assert!(r3.commits.is_some());
+
+        // Reverse order: invalidate happens BEFORE a stale in-flight poll finishes.
+        run_git(&project.0, ["branch", "feature2"]).unwrap();
+        let stale_req = model.git_refresh_seq.get();
+        model.invalidate_git_refresh();
+        let _stale = collect_git_for_request(&project.0, &runner, &ctx, &model.git_cache, stale_req)
+            .unwrap()
+            .unwrap();
+        let fresh_req = model.git_refresh_seq.get().wrapping_add(1);
+        let fresh = collect_git_for_request(&project.0, &runner, &ctx, &model.git_cache, fresh_req)
+            .unwrap()
+            .unwrap();
+        assert!(
+            fresh
+                .branches
+                .as_deref()
+                .is_some_and(|b| b.contains(&"feature2".to_string())),
+            "stale poll must not advance cache.refs: {:?}",
+            fresh.branches
+        );
+    }
+
+    /// R6B-38: `git_change_openable_path` distinguishes files inside the open
+    /// subproject from sibling paths in a parent repository, and `git_open_change`
+    /// surfaces an error for unavailable paths instead of silently doing nothing.
+    #[test]
+    fn git_open_change_rejects_paths_outside_open_subproject_with_error() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::create_dir(project.0.join("paper")).unwrap();
+        std::fs::write(project.0.join("paper/main.tex"), "base\n").unwrap();
+        std::fs::write(project.0.join("notes.tex"), "sibling\n").unwrap();
+        project.commit("base");
+        std::fs::write(project.0.join("paper/main.tex"), "edited\n").unwrap();
+        std::fs::write(project.0.join("notes.tex"), "edited sibling\n").unwrap();
+
+        let status = listed_status(&project);
+        let root_path = PathBuf::from(&status.root);
+        let in_project = root_path.join("paper/main.tex");
+
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root_path.join("paper"));
+        model.project_files = vec![in_project.clone()];
+        model.git_status = Some(status.clone());
+
+        let inside_row = status
+            .unstaged
+            .iter()
+            .find(|c| c.path == "paper/main.tex")
+            .unwrap();
+        let outside_row = status
+            .unstaged
+            .iter()
+            .find(|c| c.path == "notes.tex")
+            .unwrap();
+
+        assert_eq!(model.git_change_openable_path(inside_row), Some(in_project));
+        assert_eq!(model.git_change_openable_path(outside_row), None);
+
+        model.git_open_change(outside_row);
+        assert!(
+            model
+                .git_error
+                .as_deref()
+                .is_some_and(|e| e.contains("notes.tex") && e.contains("outside")),
+            "expected error for sibling path, got {:?}",
+            model.git_error
+        );
+    }
+
+    /// R6B-48: Opening the working-tree diff of an untracked directory row
+    /// (`sub/`) must expand its files into diff sections instead of silently
+    /// rendering an empty diff.
+    #[test]
+    fn working_diff_of_untracked_directory_expands_files_into_sections() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
+        project.commit("base");
+        std::fs::create_dir_all(project.0.join("sub")).unwrap();
+        std::fs::write(project.0.join("sub/a.tex"), "alpha\n").unwrap();
+        std::fs::write(project.0.join("sub/b.tex"), "beta\n").unwrap();
+
+        let (_, row) = listed_row(&project, "sub/", false);
+        let cancel = build_core::CancellationToken::new();
+        let content = collect_working_diff(
+            &GitRunner::Local,
+            &project.0.to_string_lossy(),
+            &row,
+            &cancel,
+        )
+        .unwrap();
+        let paths: Vec<&str> = content.sections.iter().map(|s| s.file.path.as_str()).collect();
+        assert_eq!(paths, vec!["sub/a.tex", "sub/b.tex"]);
+        assert!(content.sections.iter().all(|s| !s.rows.is_empty()));
+    }
+
+    /// R6B-55: Atomic stash drop/pop must compare-and-delete under Git's ref
+    /// lock (multi-stash) or `update-ref -d` (single-stash) and refuse without
+    /// deleting a concurrently pushed stash.
+    #[test]
+    fn atomic_stash_drop_and_pop_preserve_concurrent_stash_and_drop_exact_entry() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
+        project.commit("base");
+
+        std::fs::write(project.0.join("main.tex"), "s1\n").unwrap();
+        run_git(&project.0, git_core::stash_push_args("stash 1")).unwrap();
+        std::fs::write(project.0.join("main.tex"), "s2\n").unwrap();
+        run_git(&project.0, git_core::stash_push_args("stash 2")).unwrap();
+        std::fs::write(project.0.join("main.tex"), "s3\n").unwrap();
+        run_git(&project.0, git_core::stash_push_args("stash 3")).unwrap();
+
+        let root = project.0.to_string_lossy().into_owned();
+        let runner = GitRunner::Local;
+        let list = git_core::parse_stash_list(
+            &run_git(&project.0, git_core::stash_list_args()).unwrap(),
+        );
+        assert_eq!(list.len(), 3);
+
+        // Drop middle entry (stash@{1} = stash 2): stash 3 stays stash@{0}, stash 1 becomes stash@{1}.
+        run_verified_stash_drop(&root, &runner, &list[1], "stale").unwrap();
+        let after_mid = git_core::parse_stash_list(
+            &run_git(&project.0, git_core::stash_list_args()).unwrap(),
+        );
+        assert_eq!(after_mid.len(), 2);
+        assert!(after_mid[0].message.contains("stash 3"));
+        assert!(after_mid[1].message.contains("stash 1"));
+
+        // Holding refs/stash.lock (concurrent writer) must cause drop to refuse without modifying stashes.
+        let lock_path = project.0.join(".git/refs/stash.lock");
+        let _held = LockFileGuard::acquire(lock_path).unwrap();
+        assert_eq!(
+            run_verified_stash_drop(&root, &runner, &after_mid[0], "stale").unwrap_err(),
+            "stale"
+        );
+        drop(_held);
+
+        // Drop top entry (stash@{0} = stash 3): refs/stash must update to stash 1.
+        run_verified_stash_drop(&root, &runner, &after_mid[0], "stale").unwrap();
+        let after_top = git_core::parse_stash_list(
+            &run_git(&project.0, git_core::stash_list_args()).unwrap(),
+        );
+        assert_eq!(after_top.len(), 1);
+        assert!(after_top[0].message.contains("stash 1"));
+
+        // Drop final entry via atomic `update-ref -d`: list becomes empty.
+        run_verified_stash_drop(&root, &runner, &after_top[0], "stale").unwrap();
+        let empty = git_core::parse_stash_list(
+            &run_git(&project.0, git_core::stash_list_args()).unwrap(),
+        );
+        assert!(empty.is_empty());
     }
 }

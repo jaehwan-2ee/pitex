@@ -400,6 +400,73 @@ pub fn fit_picture(picture: &gtk4::Picture) {
 
 // ─── Embedded terminal ──────────────────────────────────────────────────
 
+#[cfg(feature = "vte")]
+#[derive(Clone)]
+pub struct VteTerminal {
+    terminal: vte4::Terminal,
+    alive: std::rc::Rc<std::cell::Cell<bool>>,
+    spawning: std::rc::Rc<std::cell::Cell<bool>>,
+    pending: std::rc::Rc<std::cell::RefCell<Vec<(String, Option<std::path::PathBuf>)>>>,
+}
+
+/// Filters `std::env::vars_os()` into UTF-8 `KEY=VALUE` pairs without panicking
+/// on non-UTF-8 environment entries (R6-51).
+#[cfg(any(feature = "vte", test))]
+fn utf8_env_entries(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<String> {
+    vars.into_iter()
+        .filter_map(|(k, v)| Some(format!("{}={}", k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+/// Prefixes a Unix shell command with `cd -- <dir> &&` when a project directory
+/// is given so commands run in the active project even if the shell started in
+/// the app's launch directory or another project (R6-45).
+#[cfg(any(unix, test))]
+pub(crate) fn unix_command_in_dir(command: &str, dir: Option<&Path>) -> String {
+    let Some(dir) = dir.and_then(|d| d.to_str()).filter(|s| !s.is_empty()) else {
+        return command.to_string();
+    };
+    let quoted = format!("'{}'", dir.replace('\'', "'\\''"));
+    if command.trim().is_empty() {
+        format!("cd -- {quoted}")
+    } else {
+        format!("cd -- {quoted} && {command}")
+    }
+}
+
+/// Windows counterpart of `unix_command_in_dir` for `cmd.exe` and PowerShell.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_command_in_dir(command: &str, dir: Option<&Path>, powershell: bool) -> String {
+    let Some(dir) = dir.and_then(|d| d.to_str()).filter(|s| !s.is_empty()) else {
+        return command.to_string();
+    };
+    if powershell {
+        let quoted = format!("'{}'", dir.replace('\'', "''"));
+        if command.trim().is_empty() {
+            format!("Set-Location -LiteralPath {quoted}")
+        } else {
+            format!("Set-Location -LiteralPath {quoted}; {command}")
+        }
+    } else {
+        let escaped = dir.replace('"', "\"\"");
+        if command.trim().is_empty() {
+            format!("cd /d \"{escaped}\"")
+        } else {
+            format!("cd /d \"{escaped}\" && {command}")
+        }
+    }
+}
+
+/// `cmd /c start "" cmd /k <command>`: `start` treats only a quoted first
+/// argument as the window title (R6-88); an empty argument is quoted as `""`
+/// by Rust's Windows command-line builder.
+#[cfg(any(windows, test))]
+fn windows_conhost_args(command: &str) -> [&str; 6] {
+    ["/c", "start", "", "cmd", "/k", command]
+}
+
 /// The bottom-console terminal. `vte` builds embed a real VTE widget
 /// running a login shell; Ubuntu 22.04 and Windows have no VTE-GTK4, so
 /// they embed the `terminal-core` + DrawingArea terminal instead — same
@@ -407,7 +474,7 @@ pub fn fit_picture(picture: &gtk4::Picture) {
 /// shell that failed to spawn or already exited.
 pub enum ShellTerminal {
     #[cfg(feature = "vte")]
-    Embedded(vte4::Terminal),
+    Embedded(VteTerminal),
     #[cfg(not(feature = "vte"))]
     Embedded(crate::terminal::EmbeddedTerminal),
 }
@@ -420,7 +487,15 @@ impl ShellTerminal {
             terminal.set_scrollback_lines(10_000);
             terminal.set_scroll_on_output(false);
             terminal.set_scroll_on_keystroke(true);
-            Self::Embedded(terminal)
+            let alive = std::rc::Rc::new(std::cell::Cell::new(false));
+            let alive_exit = alive.clone();
+            terminal.connect_child_exited(move |_, _| alive_exit.set(false));
+            Self::Embedded(VteTerminal {
+                terminal,
+                alive,
+                spawning: std::rc::Rc::new(std::cell::Cell::new(false)),
+                pending: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            })
         }
         #[cfg(not(feature = "vte"))]
         {
@@ -432,7 +507,7 @@ impl ShellTerminal {
     pub fn widget(&self) -> gtk4::Widget {
         match self {
             #[cfg(feature = "vte")]
-            Self::Embedded(t) => t.clone().upcast(),
+            Self::Embedded(t) => t.terminal.clone().upcast(),
             #[cfg(not(feature = "vte"))]
             Self::Embedded(t) => t.widget(),
         }
@@ -442,21 +517,33 @@ impl ShellTerminal {
     pub fn feed(&self, text: &str) {
         match self {
             #[cfg(feature = "vte")]
-            Self::Embedded(t) => t.feed(text.as_bytes()),
+            Self::Embedded(t) => t.terminal.feed(text.as_bytes()),
             #[cfg(not(feature = "vte"))]
             Self::Embedded(t) => t.feed(text),
         }
     }
 
     /// A command line to the shell's stdin. If the embedded shell never
-    /// spawned or already exited, `send` falls back to an external terminal
-    /// emulator so interactive flows (Pi sign-in, custom commands) still work.
+    /// spawned or already exited, respawns it in `dir` (falling back to an
+    /// external terminal emulator if respawn fails) so interactive flows
+    /// (Pi sign-in, custom commands) keep working (R6-41, R6-45).
     pub fn send(&self, command: &str, dir: Option<&Path>) {
         match self {
             #[cfg(feature = "vte")]
             Self::Embedded(t) => {
-                let _ = dir;
-                t.feed_child(format!("{command}\r").as_bytes())
+                if t.alive.get() {
+                    let line = unix_command_in_dir(command, dir);
+                    t.terminal.feed_child(format!("{line}\r").as_bytes());
+                } else if t.spawning.get() {
+                    t.pending
+                        .borrow_mut()
+                        .push((command.to_string(), dir.map(Path::to_path_buf)));
+                } else {
+                    t.pending
+                        .borrow_mut()
+                        .push((command.to_string(), dir.map(Path::to_path_buf)));
+                    self.spawn_shell(dir, |_| {});
+                }
             }
             #[cfg(not(feature = "vte"))]
             Self::Embedded(t) => t.send(command, dir),
@@ -470,16 +557,18 @@ impl ShellTerminal {
         match self {
             #[cfg(feature = "vte")]
             Self::Embedded(t) => {
+                t.spawning.set(true);
                 let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-                let mut env: Vec<String> =
-                    std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+                let mut env = utf8_env_entries(std::env::vars_os());
                 env.push("TERM=xterm-256color".into());
                 env.push("COLORTERM=truecolor".into());
                 env.push("TERM_PROGRAM=Pitex".into());
                 let argv = [shell.as_str(), "-l"];
                 let envv: Vec<&str> = env.iter().map(|s| s.as_str()).collect();
+                let spawn_dir = dir.map(Path::to_path_buf);
                 let dir_str = dir.map(|d| d.to_string_lossy().into_owned());
-                t.spawn_async(
+                let vte = t.clone();
+                t.terminal.spawn_async(
                     vte4::PtyFlags::DEFAULT,
                     dir_str.as_deref(),
                     &argv,
@@ -488,7 +577,33 @@ impl ShellTerminal {
                     || {},
                     -1,
                     gtk4::gio::Cancellable::NONE,
-                    move |result| on_result(result.is_ok()),
+                    move |result| {
+                        vte.spawning.set(false);
+                        let ok = result.is_ok();
+                        vte.alive.set(ok);
+                        let queued: Vec<_> = vte.pending.borrow_mut().drain(..).collect();
+                        for (cmd, cmd_dir) in queued {
+                            if ok {
+                                let line = if cmd_dir == spawn_dir {
+                                    cmd
+                                } else {
+                                    unix_command_in_dir(&cmd, cmd_dir.as_deref())
+                                };
+                                vte.terminal.feed_child(format!("{line}\r").as_bytes());
+                            } else if run_in_external_terminal(&cmd, cmd_dir.as_deref()) {
+                                vte.terminal.feed(
+                                    format!("\r\n\u{1b}[90m→ ran in external terminal: {cmd}\u{1b}[0m\r\n")
+                                        .as_bytes(),
+                                );
+                            } else {
+                                vte.terminal.feed(
+                                    format!("\r\nNo terminal emulator found to run: {cmd}\r\n")
+                                        .as_bytes(),
+                                );
+                            }
+                        }
+                        on_result(ok);
+                    },
                 );
             }
             #[cfg(not(feature = "vte"))]
@@ -499,7 +614,7 @@ impl ShellTerminal {
     pub fn set_font(&self, font: Option<&gtk4::pango::FontDescription>) {
         match self {
             #[cfg(feature = "vte")]
-            Self::Embedded(t) => t.set_font(font),
+            Self::Embedded(t) => t.terminal.set_font(font),
             #[cfg(not(feature = "vte"))]
             Self::Embedded(t) => t.set_font(font),
         }
@@ -511,7 +626,7 @@ impl ShellTerminal {
             #[cfg(feature = "vte")]
             Self::Embedded(t) => {
                 let this = self.clone_ref();
-                t.connect_child_exited(move |_, _| f(&this));
+                t.terminal.connect_child_exited(move |_, _| f(&this));
             }
             #[cfg(not(feature = "vte"))]
             Self::Embedded(t) => {
@@ -564,6 +679,9 @@ fn spawn_external_terminal(command: &str, dir: Option<&Path>) -> bool {
         let mut cmd = std::process::Command::new(bin);
         // Only the GNOME emulators take --working-directory; the rest
         // inherit the app's cwd.
+        if let Some(d) = dir {
+            cmd.current_dir(d);
+        }
         if let Some(d) = &dir_arg {
             if matches!(bin, "kgx" | "gnome-terminal") {
                 cmd.arg(d);
@@ -592,7 +710,7 @@ fn spawn_external_terminal(command: &str, dir: Option<&Path>) -> bool {
         return true;
     }
     let mut conhost = std::process::Command::new("cmd");
-    conhost.args(["/c", "start", "Pitex", "cmd", "/k", command]);
+    conhost.args(windows_conhost_args(command));
     if let Some(d) = dir {
         conhost.current_dir(d);
     }
@@ -757,5 +875,54 @@ impl ColorWell {
             #[allow(deprecated)]
             Self::Button(b) => Self::Button(b.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_command_in_dir_prefixes_cd_and_quotes_single_quotes() {
+        assert_eq!(unix_command_in_dir("make pdf", None), "make pdf");
+        assert_eq!(
+            unix_command_in_dir("pdflatex main.tex", Some(Path::new("/tmp/o'brien/proj"))),
+            "cd -- '/tmp/o'\\''brien/proj' && pdflatex main.tex"
+        );
+        assert_eq!(
+            unix_command_in_dir("   ", Some(Path::new("/tmp/proj"))),
+            "cd -- '/tmp/proj'"
+        );
+    }
+
+    #[test]
+    fn windows_command_in_dir_formats_cmd_and_powershell() {
+        assert_eq!(
+            windows_command_in_dir("pdflatex main.tex", Some(Path::new(r"C:\my paper")), false),
+            r#"cd /d "C:\my paper" && pdflatex main.tex"#
+        );
+        assert_eq!(
+            windows_command_in_dir("pdflatex main.tex", Some(Path::new(r"C:\o'brien")), true),
+            r"Set-Location -LiteralPath 'C:\o''brien'; pdflatex main.tex"
+        );
+    }
+
+    #[test]
+    fn windows_conhost_fallback_passes_empty_title_argument() {
+        let args = windows_conhost_args("echo hi");
+        assert_eq!(args, ["/c", "start", "", "cmd", "/k", "echo hi"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn utf8_env_entries_skips_non_utf8_without_panicking() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let entries = utf8_env_entries([
+            (OsString::from("OK"), OsString::from("value")),
+            (OsString::from("BAD_VAL"), OsString::from_vec(vec![0xff, 0xfe])),
+            (OsString::from_vec(vec![0x80]), OsString::from("ignored")),
+        ]);
+        assert_eq!(entries, vec!["OK=value".to_string()]);
     }
 }

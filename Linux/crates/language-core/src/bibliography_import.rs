@@ -170,12 +170,29 @@ impl BibliographyImport {
                 }
                 let joined = fresh.join(",");
                 let is_space = |unit: &&u16| matches!(**unit, 0x20 | 0x09 | 0x0a | 0x0d);
-                let before = units[..caret].iter().rev().find(|u| !is_space(u));
-                let after = units[caret..].iter().find(|u| !is_space(u));
+                let is_delim_or_space = |u: u16| {
+                    matches!(u, 0x20 | 0x09 | 0x0a | 0x0d)
+                        || u == u16::from(b'{')
+                        || u == u16::from(b'}')
+                        || u == u16::from(b',')
+                };
+                // Never split an existing key in half: move to the end of the current key.
+                let mut insert_at = caret;
+                if insert_at > open
+                    && insert_at < close
+                    && !is_delim_or_space(units[insert_at - 1])
+                    && !is_delim_or_space(units[insert_at])
+                {
+                    while insert_at < close && !is_delim_or_space(units[insert_at]) {
+                        insert_at += 1;
+                    }
+                }
+                let before = units[..insert_at].iter().rev().find(|u| !is_space(u));
+                let after = units[insert_at..].iter().find(|u| !is_space(u));
                 let lead = before.is_some_and(|&u| u != u16::from(b'{') && u != u16::from(b','));
                 let trail = after.is_some_and(|&u| u != u16::from(b'}') && u != u16::from(b','));
                 let comma = |needed: bool| if needed { "," } else { "" };
-                (caret..caret, format!("{}{joined}{}", comma(lead), comma(trail)))
+                (insert_at..insert_at, format!("{}{joined}{}", comma(lead), comma(trail)))
             }
             None => {
                 let caret = caret_utf16_offset;
@@ -573,4 +590,34 @@ fn unique_key(base: String, existing: &BTreeSet<String>) -> String {
 
 fn entry_text<'a>(source: &'a str, entry: &BibTeXEntry) -> &'a str {
     &source[entry.range.utf8_offset as usize..entry.range.end_utf8_offset() as usize]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply_insertion(source: &str, caret: usize, key: &str) -> String {
+        let (range, text) = BibliographyImport::citation_insertion(
+            source,
+            caret,
+            &[key.to_string()],
+            &BTreeSet::new(),
+        );
+        let mut units: Vec<u16> = source.encode_utf16().collect();
+        let repl: Vec<u16> = text.encode_utf16().collect();
+        units.splice(range, repl);
+        String::from_utf16(&units).unwrap()
+    }
+
+    #[test]
+    fn citation_insertion_inside_key_moves_to_key_end() {
+        // Caret inside `smith` (`sm|ith`) appends after `smith` instead of splitting it.
+        assert_eq!(apply_insertion("\\cite{smith}", 8, "jones"), "\\cite{smith,jones}");
+        assert_eq!(apply_insertion("\\cite{smith,doe}", 8, "jones"), "\\cite{smith,jones,doe}");
+        // At boundaries, inserts right at the boundary.
+        assert_eq!(apply_insertion("\\cite{smith}", 6, "jones"), "\\cite{jones,smith}");
+        assert_eq!(apply_insertion("\\cite{smith}", 11, "jones"), "\\cite{smith,jones}");
+        assert_eq!(apply_insertion("\\cite{smith,doe}", 11, "jones"), "\\cite{smith,jones,doe}");
+        assert_eq!(apply_insertion("\\cite{smith,doe}", 12, "jones"), "\\cite{smith,jones,doe}");
+    }
 }

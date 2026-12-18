@@ -68,6 +68,28 @@ impl SyncTeXIndex {
     /// Parses the `.synctex(.gz)` next to `output` (the PDF). `None` when
     /// it is missing or unreadable.
     pub fn open(output: &Path) -> Option<Self> {
+        let selected = crate::cli_workspace::metadata_path(output);
+        let plain = output.with_extension("synctex");
+        if selected.extension().and_then(|ext| ext.to_str()) == Some("gz") && plain.is_file() {
+            // Upstream's C parser always opens `<base>.synctex` first and never
+            // falls through to `.synctex.gz` when an empty/unusable plain file
+            // sits beside it. Stage only the validated `.synctex.gz` into a
+            // private temp directory so the parser reads the selected companion.
+            let staging = crate::cli_workspace::private_directory().ok()?;
+            let staged_gz = staging.join("document.synctex.gz");
+            let staged_pdf = staging.join("document.pdf");
+            let linked = std::fs::hard_link(&selected, &staged_gz)
+                .or_else(|_| std::fs::copy(&selected, &staged_gz).map(|_| ()));
+            let opened = linked.ok().and_then(|()| {
+                let c_staged = c_path(&staged_pdf)?;
+                let raw = unsafe { pitex_synctex_open(c_staged.as_ptr()) };
+                NonNull::new(raw).map(|raw| Self {
+                    handle: Mutex::new(Handle(raw)),
+                })
+            });
+            let _ = std::fs::remove_dir_all(&staging);
+            return opened;
+        }
         let output = c_path(output)?;
         let raw = unsafe { pitex_synctex_open(output.as_ptr()) };
         NonNull::new(raw).map(|raw| Self {

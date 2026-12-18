@@ -63,9 +63,21 @@ RequestExecutionLevel user
 !insertmacro MUI_LANGUAGE "English"
 
 Section "Install"
+  ; Refuse to overwrite this install tree while another instance of it is still
+  ; running; otherwise File /r replaces unlocked files before failing on the
+  ; locked executable, leaving a mixed-version tree.
+  StrCpy $0 "$INSTDIR\bin\${BINARY}"
+  System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_INSTALL_EXE", t r0)'
+  nsExec::ExecToStack 'powershell -NoProfile -Command "if (-not $$env:PITEX_INSTALL_EXE) { exit 2 }; if (Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $$_.ExecutablePath -eq $$env:PITEX_INSTALL_EXE }) { exit 3 }; exit 0"'
+  Pop $0
+  Pop $1
+  ${If} $0 == "3"
+    MessageBox MB_ICONSTOP "Close ${NAME} before installing it." /SD IDOK
+    SetErrorLevel 1
+    Quit
+  ${EndIf}
   SetOutPath "$INSTDIR"
-  ; The updater waits for its own process. Do not kill unrelated instances;
-  ; a locked file must fail the install instead of relaunching a partial copy.
+  ; A locked file must fail the install instead of relaunching a partial copy.
   ClearErrors
   File /r "dist\${ZIPROOT}\*.*"
   ${If} ${Errors}

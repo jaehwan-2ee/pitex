@@ -5,8 +5,9 @@
 //! preview engine decides when).
 
 use crate::{
-    CancellationToken, DirectCommandPlan, EnvironmentPolicy, ProcessRunner, ProcessRunnerError,
-    ProcessStopReason, ProcessTermination, WorkingDirectoryPolicy,
+    BuildToolStage, CancellationToken, DirectCommandPlan, EnvironmentPolicy, ProcessRunner,
+    ProcessRunnerError, ProcessStopReason, ProcessTermination, TeXMagicComments,
+    WorkingDirectoryPolicy,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -27,6 +28,15 @@ impl ExactEquationEngine {
             Self::PdfLaTeX => "pdflatex",
             Self::XeLaTeX => "xelatex",
             Self::LuaLaTeX => "lualatex",
+        }
+    }
+
+    pub fn from_stage(stage: BuildToolStage) -> Option<Self> {
+        match stage {
+            BuildToolStage::Pdflatex | BuildToolStage::Latexmk => Some(Self::PdfLaTeX),
+            BuildToolStage::Xelatex | BuildToolStage::LatexmkXeLaTeX => Some(Self::XeLaTeX),
+            BuildToolStage::Lualatex | BuildToolStage::LatexmkLuaLaTeX => Some(Self::LuaLaTeX),
+            BuildToolStage::Bibtex | BuildToolStage::Makeindex => None,
         }
     }
 }
@@ -64,6 +74,20 @@ impl ExactEquationProfile {
     /// Cache/identity string for the preview engine.
     pub fn identity(&self) -> String {
         format!("{}|{}", self.engine.raw_value(), self.shell_escape.raw_value())
+    }
+
+    /// Resolves the effective equation-preview profile for `build_command`,
+    /// applying the main document's `% !TeX program` magic-comment override
+    /// just like final builds do.
+    pub fn resolve_with_magic(
+        build_command: &str,
+        magic: &TeXMagicComments,
+    ) -> Option<ExactEquationProfile> {
+        let mut profile = Self::resolve(build_command)?;
+        if let Some(engine) = magic.engine.and_then(ExactEquationEngine::from_stage) {
+            profile.engine = engine;
+        }
+        Some(profile)
     }
 
     /// The engine and shell-escape policy the project's build command uses,

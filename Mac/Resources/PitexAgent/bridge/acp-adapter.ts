@@ -1005,9 +1005,17 @@ export class AcpAdapter implements CliAdapter {
   }
 
   private async setModel(command: PiCommand, host: AdapterHost): Promise<void> {
+    const previousModel = this.modelId;
+    const previousTouched = this.modelTouched;
     this.modelTouched = true;
     this.modelId = command.modelId || this.modelId;
-    if (this.sessionId && this.modelId) await this.pushModel(this.modelId);
+    try {
+      if (this.sessionId && this.modelId) await this.pushModel(this.modelId);
+    } catch (error) {
+      this.modelId = previousModel;
+      this.modelTouched = previousTouched;
+      throw error;
+    }
     this.remember();
     host.respond("set_model", true, {}, undefined, command.id);
   }
@@ -1017,9 +1025,17 @@ export class AcpAdapter implements CliAdapter {
       host.respond("set_thinking_level", false, undefined, "This model has no thinking level.", command.id);
       return;
     }
+    const previousEffort = this.effort;
+    const previousTouched = this.effortTouched;
     this.effortTouched = true;
     this.effort = command.level || this.effort;
-    if (this.sessionId && this.effort) await this.pushEffort(this.effort);
+    try {
+      if (this.sessionId && this.effort) await this.pushEffort(this.effort);
+    } catch (error) {
+      this.effort = previousEffort;
+      this.effortTouched = previousTouched;
+      throw error;
+    }
     host.respond("set_thinking_level", true, {}, undefined, command.id);
   }
 

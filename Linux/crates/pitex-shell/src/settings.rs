@@ -153,11 +153,31 @@ impl Preferences {
             .get("preferences")
             .and_then(|v| v.as_object())
             .unwrap_or(root);
-        let applied: Vec<(String, serde_json::Value)> = prefs
-            .iter()
-            .filter(|(key, _)| Self::backup_key(key))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+        let mut applied = Vec::new();
+        for (key, value) in prefs.iter().filter(|(key, _)| Self::backup_key(key)) {
+            if key == SettingsStore::SETTINGS_KEY {
+                let decoded: PersistedSettings = serde_json::from_value(value.clone())
+                    .map_err(|e| format!("Invalid {key}: {e}"))?;
+                settings_feature::EditorPreferences::new(
+                    decoded.editor.font_size,
+                    decoded.editor.tab_width,
+                    decoded.editor.wraps_lines,
+                    decoded.editor.completes_delimiters,
+                )
+                .map_err(|e| format!("Invalid {key}: {e}"))?;
+                settings_feature::BuildPreferences::new(
+                    decoded.build.engine,
+                    decoded.build.stops_after_first_error,
+                    decoded.build.shell_execution.clone(),
+                    decoded.build.custom_shell_acknowledged,
+                )
+                .map_err(|e| format!("Invalid {key}: {e}"))?;
+                let normalized = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
+                applied.push((key.clone(), normalized));
+            } else {
+                applied.push((key.clone(), value.clone()));
+            }
+        }
         let count = applied.len();
         self.update(|values| values.extend(applied));
         Ok(count)
@@ -1392,6 +1412,74 @@ mod tests {
         store.update_settings(next);
         let reread = SettingsStore::new(Preferences::load(path.clone()).0);
         assert_eq!(reread.settings.editor.tab_width, 8);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// R6-37: importing a macOS camelCase settings backup decodes, reloads in
+    /// the current session, and survives relaunch; invalid blobs are rejected
+    /// without clobbering existing settings.
+    #[test]
+    fn import_backup_decodes_macos_camel_case_and_rejects_invalid_settings_blob() {
+        let path = temp_preferences_path("macos-import");
+        let mut store = SettingsStore::new(Preferences::load(path.clone()).0);
+
+        let macos_backup = br#"{
+            "format": "pitex-settings",
+            "version": 1,
+            "preferences": {
+                "dev.pitex.settings": {
+                    "editor": {
+                        "fontSize": 16,
+                        "tabWidth": 2,
+                        "wrapsLines": false,
+                        "completesDelimiters": false,
+                        "insertsSpaces": false
+                    },
+                    "build": {
+                        "engine": "luaLaTeX",
+                        "stopsAfterFirstError": true,
+                        "shellExecution": { "disabled": {} },
+                        "customShellAcknowledged": false
+                    },
+                    "pdf": {
+                        "autoReloadAfterBuild": false,
+                        "highlightsSyncLocation": false,
+                        "pageLayout": "twoUp"
+                    },
+                    "diagnosticsConsent": {
+                        "evidenceLogging": "granted",
+                        "debugLogging": "notGranted"
+                    },
+                    "project": {
+                        "restoresLastProject": true,
+                        "autosavesDocuments": false,
+                        "rootFileBehavior": "discoverFromDocument"
+                    }
+                },
+                "pitex.pref.editor.spellCheck": false
+            }
+        }"#;
+        let imported = store.prefs_mut().import_backup(macos_backup).expect("macOS backup imports");
+        assert_eq!(imported, 2);
+        store.reload();
+        assert_eq!(store.settings.editor.font_size, 16);
+        assert_eq!(store.settings.editor.tab_width, 2);
+        assert!(!store.settings.editor.wraps_lines);
+        assert!(!store.settings.editor.inserts_spaces);
+        assert!(store.settings.build.stops_after_first_error);
+        assert_eq!(store.settings.pdf.page_layout, settings_feature::PDFPageLayout::TwoUp);
+
+        // Relaunch reads back the exact imported settings, not factory defaults.
+        let relaunched = SettingsStore::new(Preferences::load(path.clone()).0);
+        assert_eq!(relaunched.settings, store.settings);
+
+        // An invalid `dev.pitex.settings` blob is rejected and preserves prior settings.
+        let invalid_backup = br#"{"preferences": {"dev.pitex.settings": {"editor": {"fontSize": 14}}}}"#;
+        let err = store.prefs_mut().import_backup(invalid_backup).unwrap_err();
+        assert!(err.contains("dev.pitex.settings"), "error should name key: {err}");
+        let still_good = SettingsStore::new(Preferences::load(path.clone()).0);
+        assert_eq!(still_good.settings, store.settings);
+
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

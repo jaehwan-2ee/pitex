@@ -86,24 +86,51 @@ function nsisValue(text, variables) {
 const instdir = "C:\\Users\\O'Brien & Co\\AppData\\Local\\Programs\\Pitex Nightly";
 const executable = `${instdir}\\bin\\pitex-nightly.exe`;
 
-function runningCopyCheck() {
+function runningCopyCheck(section, envVar) {
   const lines = readFileSync(new URL("pitex.nsi", import.meta.url), "utf8").split("\n").map((line) => line.trim());
-  const at = lines.findIndex((line) => line.startsWith("nsExec::ExecToStack"));
+  const sectionStart = lines.findIndex((line) => line === `Section "${section}"`);
+  assert.ok(sectionStart >= 0, `missing Section "${section}"`);
+  const sectionEnd = lines.findIndex((line, index) => index > sectionStart && line === "SectionEnd");
+  assert.ok(sectionEnd > sectionStart, `missing SectionEnd for "${section}"`);
+  const sectionLines = lines.slice(sectionStart, sectionEnd);
+  const at = sectionLines.findIndex((line) => line.startsWith("nsExec::ExecToStack"));
+  assert.ok(at >= 2, `missing nsExec::ExecToStack in Section "${section}"`);
   const variables = { INSTDIR: instdir, BINARY: "pitex-nightly.exe" };
-  const call = nsisArguments(lines[at]);
+  const call = nsisArguments(sectionLines[at]);
   assert.equal(call.length, 2, `nsExec receives one command line: ${JSON.stringify(call)}`);
   const command = nsisValue(call[1], variables);
-  assert.deepEqual(nsisArguments(lines[at - 1]), [
+  assert.deepEqual(nsisArguments(sectionLines[at - 1]), [
     "System::Call",
-    'kernel32::SetEnvironmentVariable(t "PITEX_UNINSTALL_EXE", t r0)',
+    `kernel32::SetEnvironmentVariable(t "${envVar}", t r0)`,
   ]);
-  const [copy, register, value] = nsisArguments(lines[at - 2]);
+  const [copy, register, value] = nsisArguments(sectionLines[at - 2]);
   assert.deepEqual([copy, register, nsisValue(value, variables)], ["StrCpy", "$0", executable]);
-  return { command, lines: lines.slice(at + 1, at + 5) };
+  return { command, lines: sectionLines.slice(at + 1, at + 7), sectionLines, at };
 }
 
+test("install refuses to overwrite files when another copy of this install is running", () => {
+  const { command, lines, sectionLines, at } = runningCopyCheck("Install", "PITEX_INSTALL_EXE");
+  const fileAt = sectionLines.findIndex((line) => line.startsWith("File /r "));
+  assert.ok(fileAt > at, "running-copy check must run before File /r");
+  assert.equal(
+    command,
+    'powershell -NoProfile -Command "if (-not $env:PITEX_INSTALL_EXE) { exit 2 }; ' +
+      "if (Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.ExecutablePath -eq $env:PITEX_INSTALL_EXE }) { exit 3 }; " +
+      'exit 0"',
+  );
+  assert.equal(command.includes("O'Brien"), false);
+  assert.deepEqual(lines, [
+    "Pop $0",
+    "Pop $1",
+    '${If} $0 == "3"',
+    'MessageBox MB_ICONSTOP "Close ${NAME} before installing it." /SD IDOK',
+    "SetErrorLevel 1",
+    "Quit",
+  ]);
+});
+
 test("uninstall hands its executable to the running-copy check as data, never as script text", () => {
-  const { command, lines } = runningCopyCheck();
+  const { command, lines } = runningCopyCheck("Uninstall", "PITEX_UNINSTALL_EXE");
   assert.equal(
     command,
     'powershell -NoProfile -Command "if (-not $env:PITEX_UNINSTALL_EXE) { exit 2 }; ' +
@@ -112,14 +139,14 @@ test("uninstall hands its executable to the running-copy check as data, never as
   );
   assert.equal(command.includes("O'Brien"), false);
   // Only exit code 3 means a live copy; any other failure is a probe that could not tell.
-  assert.deepEqual(lines, ["Pop $0", "Pop $1", '${If} $0 == "3"', 'MessageBox MB_ICONSTOP "Close ${NAME} before uninstalling it."']);
+  assert.deepEqual(lines.slice(0, 4), ["Pop $0", "Pop $1", '${If} $0 == "3"', 'MessageBox MB_ICONSTOP "Close ${NAME} before uninstalling it."']);
 });
 
 const powershell = process.platform === "win32" ? "powershell.exe" : "pwsh";
 const noPowershell = spawnSync(powershell, ["-NoProfile", "-Command", "exit 0"]).status !== 0;
 
 test("the running-copy check tells this copy, another copy and a failed probe apart", { skip: noPowershell && `${powershell} is not installed` }, () => {
-  const script = runningCopyCheck().command.match(/-Command "(.*)"$/)[1];
+  const script = runningCopyCheck("Uninstall", "PITEX_UNINSTALL_EXE").command.match(/-Command "(.*)"$/)[1];
   const { PITEX_UNINSTALL_EXE, ...environment } = process.env;
   const check = (processes, exe = executable) =>
     spawnSync(powershell, ["-NoProfile", "-Command", `function Get-CimInstance { ${processes} }; ${script}`], {

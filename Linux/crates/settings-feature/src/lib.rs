@@ -29,13 +29,17 @@ pub enum SettingsKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditorPreferences {
+    #[serde(alias = "fontSize")]
     pub font_size: u8,
+    #[serde(alias = "tabWidth")]
     pub tab_width: u8,
+    #[serde(alias = "wrapsLines")]
     pub wraps_lines: bool,
+    #[serde(alias = "completesDelimiters")]
     pub completes_delimiters: bool,
     /// Tab and auto-indent insert spaces instead of a tab character; absent
     /// in settings written before it existed. Mirrors Swift `insertsSpaces`.
-    #[serde(default = "inserts_spaces_default")]
+    #[serde(default = "inserts_spaces_default", alias = "insertsSpaces")]
     pub inserts_spaces: bool,
 }
 fn inserts_spaces_default() -> bool {
@@ -69,18 +73,50 @@ pub enum TeXEnginePreference {
     LuaLaTeX,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ShellExecutionPreference {
     Disabled,
     Custom { command: String },
 }
 
+impl<'de> Deserialize<'de> for ShellExecutionPreference {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum RustWire {
+            Disabled,
+            Custom { command: String },
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum SwiftWire {
+            Disabled {},
+            Custom { command: String },
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Either {
+            Rust(RustWire),
+            Swift(SwiftWire),
+        }
+        match Either::deserialize(deserializer)? {
+            Either::Rust(RustWire::Disabled) | Either::Swift(SwiftWire::Disabled {}) => Ok(Self::Disabled),
+            Either::Rust(RustWire::Custom { command }) | Either::Swift(SwiftWire::Custom { command }) => {
+                Ok(Self::Custom { command })
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildPreferences {
     pub engine: TeXEnginePreference,
+    #[serde(alias = "stopsAfterFirstError")]
     pub stops_after_first_error: bool,
+    #[serde(alias = "shellExecution")]
     pub shell_execution: ShellExecutionPreference,
+    #[serde(alias = "customShellAcknowledged")]
     pub custom_shell_acknowledged: bool,
 }
 impl BuildPreferences {
@@ -153,8 +189,11 @@ pub enum PDFPageLayout {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PDFPreferences {
+    #[serde(alias = "autoReloadAfterBuild")]
     pub auto_reload_after_build: bool,
+    #[serde(alias = "highlightsSyncLocation")]
     pub highlights_sync_location: bool,
+    #[serde(alias = "pageLayout")]
     pub page_layout: PDFPageLayout,
 }
 impl PDFPreferences {
@@ -179,7 +218,9 @@ pub enum ConsentPreference {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsConsentPreferences {
+    #[serde(alias = "evidenceLogging")]
     pub evidence_logging: ConsentPreference,
+    #[serde(alias = "debugLogging")]
     pub debug_logging: ConsentPreference,
 }
 impl DiagnosticsConsentPreferences {
@@ -201,8 +242,11 @@ pub enum RootFileBehavior {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectPreferences {
+    #[serde(alias = "restoresLastProject")]
     pub restores_last_project: bool,
+    #[serde(alias = "autosavesDocuments")]
     pub autosaves_documents: bool,
+    #[serde(alias = "rootFileBehavior")]
     pub root_file_behavior: RootFileBehavior,
 }
 impl ProjectPreferences {
@@ -223,6 +267,7 @@ pub struct PersistedSettings {
     pub editor: EditorPreferences,
     pub build: BuildPreferences,
     pub pdf: PDFPreferences,
+    #[serde(alias = "diagnosticsConsent")]
     pub diagnostics_consent: DiagnosticsConsentPreferences,
     pub project: ProjectPreferences,
 }
@@ -276,5 +321,59 @@ mod editor_preferences_tests {
         let tabs = EditorPreferences { inserts_spaces: false, ..EditorPreferences::safe_defaults() };
         let round: EditorPreferences = serde_json::from_str(&serde_json::to_string(&tabs).unwrap()).unwrap();
         assert_eq!(round, tabs);
+    }
+
+    #[test]
+    fn macos_camel_case_settings_blobs_decode() {
+        use super::*;
+
+        let editor: EditorPreferences = serde_json::from_str(
+            r#"{"completesDelimiters":false,"fontSize":16,"insertsSpaces":false,"tabWidth":2,"wrapsLines":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            editor,
+            EditorPreferences {
+                font_size: 16,
+                tab_width: 2,
+                wraps_lines: false,
+                completes_delimiters: false,
+                inserts_spaces: false,
+            }
+        );
+
+        let build: BuildPreferences = serde_json::from_str(
+            r#"{"engine":"luaLaTeX","stopsAfterFirstError":true,"shellExecution":{"disabled":{}},"customShellAcknowledged":false}"#,
+        )
+        .unwrap();
+        assert_eq!(build.engine, TeXEnginePreference::LuaLaTeX);
+        assert!(build.stops_after_first_error);
+        assert_eq!(build.shell_execution, ShellExecutionPreference::Disabled);
+
+        let build_custom: BuildPreferences = serde_json::from_str(
+            r#"{"engine":"xeLaTeX","stopsAfterFirstError":false,"shellExecution":{"custom":{"command":"latexmk"}},"customShellAcknowledged":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            build_custom.shell_execution,
+            ShellExecutionPreference::Custom { command: "latexmk".into() }
+        );
+        assert!(build_custom.custom_shell_acknowledged);
+
+        let full: PersistedSettings = serde_json::from_str(
+            r#"{
+                "editor":{"fontSize":18,"tabWidth":2,"wrapsLines":false,"completesDelimiters":true,"insertsSpaces":false},
+                "build":{"engine":"pdfLaTeX","stopsAfterFirstError":true,"shellExecution":{"disabled":{}},"customShellAcknowledged":false},
+                "pdf":{"autoReloadAfterBuild":false,"highlightsSyncLocation":false,"pageLayout":"twoUp"},
+                "diagnosticsConsent":{"evidenceLogging":"granted","debugLogging":"notGranted"},
+                "project":{"restoresLastProject":true,"autosavesDocuments":false,"rootFileBehavior":"discoverFromDocument"}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(full.editor.font_size, 18);
+        assert_eq!(full.editor.tab_width, 2);
+        assert_eq!(full.pdf.page_layout, PDFPageLayout::TwoUp);
+        assert_eq!(full.diagnostics_consent.evidence_logging, ConsentPreference::Granted);
+        assert_eq!(full.project.root_file_behavior, RootFileBehavior::DiscoverFromDocument);
     }
 }

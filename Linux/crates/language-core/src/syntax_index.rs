@@ -307,8 +307,12 @@ impl SyntaxIndex {
             }
         }
         // An inline literal (`\verb|…|`) ends on its line, so no skip runs
-        // from a chunk before this one into the edit.
-        let first = self.chunks.partition_point(|chunk| chunk.start <= limit).saturating_sub(1);
+        // from a chunk before this one into the edit. A verbatim environment
+        // may span lines, so back up to a chunk that starts outside verbatim.
+        let mut first = self.chunks.partition_point(|chunk| chunk.start <= limit).saturating_sub(1);
+        while first > 0 && self.chunks[first].state.in_verbatim() {
+            first -= 1;
+        }
         let restart = self.chunks[first].start;
         let state = self.chunks[first].state.resumed_at(restart);
         let chunks = &self.chunks;
@@ -593,12 +597,7 @@ impl SyntaxIndex {
                 } else {
                     continue;
                 }
-            } else if is_begin
-                && matches!(
-                    name.as_str(),
-                    "verbatim" | "verbatim*" | "Verbatim" | "Verbatim*" | "lstlisting" | "minted" | "comment"
-                )
-            {
+            } else if is_begin && crate::VERBATIM_ENVIRONMENTS.contains(&name.as_str()) {
                 in_verbatim = Some(name.clone());
             }
             envs.push((span, is_begin, name));

@@ -127,6 +127,7 @@ impl DeterministicTeXLexer {
         let mut missing_math_closers = HashSet::new();
 
         let mut result: Vec<LanguageToken> = Vec::new();
+        let mut custom_verbatim: Vec<String> = Vec::new();
         let mut index = 0usize;
         while index < bytes.len() {
             let start = index;
@@ -178,6 +179,16 @@ impl DeterministicTeXLexer {
                     }
                 } else {
                     let environment = dialect == TeXDialect::Latex && (name == "begin" || name == "end");
+                    if dialect == TeXDialect::Latex {
+                        if let Some(declared) = crate::literal::verbatim_declaration(source, start) {
+                            for env_name in declared {
+                                if !custom_verbatim.iter().any(|v| v == &env_name) {
+                                    custom_verbatim.push(env_name);
+                                }
+                            }
+                        }
+                    }
+                    let is_begin = name == "begin";
                     result.push(token(LanguageTokenKind::ControlSequence(name), start, index));
                     if let Some(end) = inline_literal_end(source, start) {
                         // `\verb|…|`, `\lstinline{…}`: TeX reads the span as
@@ -211,15 +222,41 @@ impl DeterministicTeXLexer {
                             {
                                 cursor += 1;
                             }
-                            if cursor > probe + 1 {
+                            let env_name = if cursor > probe + 1 {
+                                let env = string(probe + 1, cursor);
                                 result.push(token(
-                                    LanguageTokenKind::EnvironmentName(string(probe + 1, cursor)),
+                                    LanguageTokenKind::EnvironmentName(env.clone()),
                                     probe + 1,
                                     cursor,
                                 ));
+                                Some(env)
+                            } else {
+                                None
+                            };
+                            if is_begin
+                                && cursor < bytes.len()
+                                && bytes[cursor] == b'}'
+                                && env_name.as_deref().is_some_and(|env| {
+                                    VERBATIM_ENVIRONMENTS.contains(&env)
+                                        || custom_verbatim.iter().any(|v| v == env)
+                                })
+                            {
+                                result.push(token(LanguageTokenKind::RightBrace, cursor, cursor + 1));
+                                let body_start = cursor + 1;
+                                let end_at = find_verbatim_end(bytes, body_start, env_name.as_deref().unwrap())
+                                    .unwrap_or(bytes.len());
+                                if end_at > body_start {
+                                    result.push(token(
+                                        LanguageTokenKind::Text(string(body_start, end_at)),
+                                        body_start,
+                                        end_at,
+                                    ));
+                                }
+                                index = end_at;
+                            } else {
+                                // The closing brace is emitted by the main loop.
+                                index = cursor;
                             }
-                            // The closing brace is emitted by the main loop.
-                            index = cursor;
                         }
                     }
                 }
@@ -307,6 +344,29 @@ impl DeterministicTeXLexer {
         }
         result
     }
+}
+
+/// Byte offset of `\end{<env_name>}` (allowing spaces/tabs before `{`) at or
+/// after `start`.
+fn find_verbatim_end(bytes: &[u8], start: usize, env_name: &str) -> Option<usize> {
+    let env = env_name.as_bytes();
+    let mut p = start;
+    while p + 5 + env.len() < bytes.len() {
+        if bytes[p] == b'\\' && bytes[p + 1..].starts_with(b"end") {
+            let mut q = p + 4;
+            while q < bytes.len() && matches!(bytes[q], b' ' | b'\t') {
+                q += 1;
+            }
+            if bytes.get(q) == Some(&b'{')
+                && bytes.get(q + 1..q + 1 + env.len()) == Some(env)
+                && bytes.get(q + 1 + env.len()) == Some(&b'}')
+            {
+                return Some(p);
+            }
+        }
+        p += 1;
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1356,6 +1416,7 @@ mod language_parser {
             diagnostics: Vec::new(),
             bibliography_resources: Vec::new(),
         };
+        let mut custom_verbatim: Vec<String> = Vec::new();
         let mut index = 0usize;
         while index < bytes.len() {
             if bytes[index] == b'%' {
@@ -1390,6 +1451,13 @@ mod language_parser {
                 }
             }
             let command = std::str::from_utf8(&bytes[name_start..index]).unwrap_or("");
+            if let Some(declared) = crate::literal::verbatim_declaration(source, command_start) {
+                for env_name in declared {
+                    if !custom_verbatim.iter().any(|v| v == &env_name) {
+                        custom_verbatim.push(env_name);
+                    }
+                }
+            }
             // Macro definitions: their bodies are not document content.
             if matches!(
                 command,
@@ -1422,7 +1490,7 @@ mod language_parser {
                 index = end;
                 continue;
             }
-            let range_command = matches!(command, "crefrange" | "Crefrange");
+            let range_command = CompletionContextDetector::RANGE_REFERENCE_COMMANDS.contains(&command);
             let sectioning = match command {
                 "part" => Some((OutlineKind::Part, 0)),
                 "chapter" => Some((OutlineKind::Chapter, 1)),
@@ -1444,6 +1512,11 @@ mod language_parser {
                 let reference_command = range_command || CompletionContextDetector::REFERENCE_COMMANDS.contains(&command);
                 let citation_command = !reference_command && CompletionContextDetector::CITATION_COMMANDS.contains(&command);
                 if !reference_command && !citation_command {
+                    let mut opt_at = index;
+                    if opt_at < bytes.len() && bytes[opt_at] == b'*' {
+                        opt_at += 1;
+                    }
+                    collect_option_labels(bytes, opt_at, &mut result)?;
                     continue;
                 }
                 (reference_command, citation_command)
@@ -1537,10 +1610,18 @@ mod language_parser {
                 "bibliography" | "addbibresource" => {
                     result.bibliography_resources.extend(keys);
                 }
-                "begin" if VERBATIM_ENVIRONMENTS.contains(&value.as_str()) => {
-                    let marker = format!("\\end{{{value}}}").into_bytes();
-                    if let Some(end) = find(&marker, bytes, index) {
-                        index = end + marker.len();
+                "begin" => {
+                    index = collect_option_labels(bytes, index, &mut result)?;
+                    if VERBATIM_ENVIRONMENTS.contains(&value.as_str())
+                        || custom_verbatim.iter().any(|v| v == &value)
+                    {
+                        if let Some(end) = super::find_verbatim_end(bytes, index, &value) {
+                            let mut close = end + 4;
+                            while close < bytes.len() && bytes[close] != b'}' {
+                                close += 1;
+                            }
+                            index = (close + 1).min(bytes.len());
+                        }
                     }
                 }
                 _ => {}
@@ -1620,9 +1701,20 @@ mod language_parser {
             // listed with a diagnostic, but ends at the next line starting
             // with `@` so the entries after it keep their own fields.
             let unclosed_end = || {
-                (index + 1..bytes.len())
-                    .find(|&i| bytes[i] == b'@' && (bytes[i - 1] == b'\n' || bytes[i - 1] == b'\r'))
-                    .unwrap_or(bytes.len())
+                let mut i = index + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                        let mut j = i + 1;
+                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b'@' {
+                            return j;
+                        }
+                    }
+                    i += 1;
+                }
+                bytes.len()
             };
             let stop = end.map_or_else(unclosed_end, |end| end - 1);
             let range = SourceRange::new(start as i64, (end.unwrap_or(stop) - start) as i64)?;
@@ -1915,12 +2007,6 @@ mod language_parser {
                 index += 1;
                 continue;
             }
-            if !quoted && bytes[index] == b'%' {
-                while index < bytes.len() && bytes[index] != b'\n' && bytes[index] != b'\r' {
-                    index += 1;
-                }
-                continue;
-            }
             if !quoted && bytes[index] == opening {
                 depth += 1;
             }
@@ -1933,16 +2019,6 @@ mod language_parser {
             index += 1;
         }
         None
-    }
-
-    fn find(needle: &[u8], bytes: &[u8], start: usize) -> Option<usize> {
-        if needle.is_empty() || needle.len() > bytes.len() {
-            return None;
-        }
-        if start > bytes.len() - needle.len() {
-            return None;
-        }
-        (start..=bytes.len() - needle.len()).find(|&index| &bytes[index..index + needle.len()] == needle)
     }
 
     fn text(bytes: &[u8], start: usize, end: usize) -> String {
@@ -1979,5 +2055,161 @@ mod language_parser {
 
     fn is_whitespace(byte: u8) -> bool {
         byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r'
+    }
+
+    /// Scans consecutive `[...]` optional argument lists starting at `start`
+    /// and records any `label=<key>` / `label={<key>}` entries as
+    /// `ReferenceKind::Label` definitions with the exact key span.
+    fn collect_option_labels(
+        bytes: &[u8],
+        start: usize,
+        result: &mut Parsed,
+    ) -> Result<usize, LanguageCoreError> {
+        let mut cursor = start;
+        loop {
+            let mut probe = cursor;
+            while probe < bytes.len() && is_whitespace(bytes[probe]) {
+                probe += 1;
+            }
+            if probe >= bytes.len() || bytes[probe] != b'[' {
+                break;
+            }
+            let open = probe;
+            let mut p = open + 1;
+            let mut bracket_depth = 1usize;
+            let mut brace_depth = 0usize;
+            let mut close = None;
+            while p < bytes.len() {
+                match bytes[p] {
+                    b'\\' if p + 1 < bytes.len() => p += 2,
+                    b'%' => {
+                        while p < bytes.len() && bytes[p] != b'\n' && bytes[p] != b'\r' {
+                            p += 1;
+                        }
+                    }
+                    b'{' => {
+                        brace_depth += 1;
+                        p += 1;
+                    }
+                    b'}' => {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        p += 1;
+                    }
+                    b'[' if brace_depth == 0 => {
+                        bracket_depth += 1;
+                        p += 1;
+                    }
+                    b']' if brace_depth == 0 => {
+                        bracket_depth -= 1;
+                        if bracket_depth == 0 {
+                            close = Some(p);
+                            break;
+                        }
+                        p += 1;
+                    }
+                    _ => p += 1,
+                }
+            }
+            let Some(close) = close else {
+                break;
+            };
+            // Parse top-level comma-separated `key = value` entries inside `open + 1..close`.
+            let mut entry_start = open + 1;
+            let mut q = open + 1;
+            let mut depth = 0usize;
+            while q <= close {
+                let at_end = q == close;
+                if !at_end && bytes[q] == b'\\' && q + 1 < close {
+                    q += 2;
+                    continue;
+                }
+                if !at_end && bytes[q] == b'%' {
+                    while q < close && bytes[q] != b'\n' && bytes[q] != b'\r' {
+                        q += 1;
+                    }
+                    continue;
+                }
+                if !at_end && bytes[q] == b'{' {
+                    depth += 1;
+                    q += 1;
+                    continue;
+                }
+                if !at_end && bytes[q] == b'}' {
+                    depth = depth.saturating_sub(1);
+                    q += 1;
+                    continue;
+                }
+                if at_end || (depth == 0 && bytes[q] == b',') {
+                    // Find `=` at brace depth 0 within `entry_start..q`.
+                    let mut eq = None;
+                    let mut d = 0usize;
+                    let mut k = entry_start;
+                    while k < q {
+                        match bytes[k] {
+                            b'\\' if k + 1 < q => k += 2,
+                            b'{' => {
+                                d += 1;
+                                k += 1;
+                            }
+                            b'}' => {
+                                d = d.saturating_sub(1);
+                                k += 1;
+                            }
+                            b'=' if d == 0 => {
+                                eq = Some(k);
+                                break;
+                            }
+                            _ => k += 1,
+                        }
+                    }
+                    if let Some(eq_at) = eq {
+                        let key_text = text(bytes, entry_start, eq_at);
+                        let key_name = trimmed(&key_text);
+                        if key_name == "label" {
+                            let mut vs = eq_at + 1;
+                            let mut ve = q;
+                            while vs < ve && is_whitespace(bytes[vs]) {
+                                vs += 1;
+                            }
+                            while ve > vs && is_whitespace(bytes[ve - 1]) {
+                                ve -= 1;
+                            }
+                            if ve - vs >= 2 && bytes[vs] == b'{' && bytes[ve - 1] == b'}' {
+                                vs += 1;
+                                ve -= 1;
+                                while vs < ve && is_whitespace(bytes[vs]) {
+                                    vs += 1;
+                                }
+                                while ve > vs && is_whitespace(bytes[ve - 1]) {
+                                    ve -= 1;
+                                }
+                            }
+                            let val = text(bytes, vs, ve);
+                            if !val.is_empty()
+                                && !val.contains('#')
+                                && !val.contains('\\')
+                                && !val.contains(',')
+                                && !val.chars().any(char::is_whitespace)
+                            {
+                                let range = SourceRange::new(vs as i64, (ve - vs) as i64)?;
+                                result.references.push(ReferenceRecord::new(
+                                    ReferenceKind::Label,
+                                    val,
+                                    range,
+                                )?);
+                                result.minimap.push(MinimapRange {
+                                    kind: MinimapRangeKind::Definition,
+                                    range,
+                                });
+                            }
+                        }
+                    }
+                    entry_start = q + 1;
+                }
+                q += 1;
+            }
+            cursor = close + 1;
+        }
+        Ok(cursor)
     }
 }

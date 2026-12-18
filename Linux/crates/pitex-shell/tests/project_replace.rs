@@ -142,10 +142,12 @@ fn replace_all_reports_a_file_it_could_not_write() {
     std::fs::write(&locked, "cat in a locked chapter\n").unwrap();
     model.project_files.push(locked.clone());
     let files = on_disk(&[&closed, &locked]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444)).unwrap();
     std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let root = std::fs::write(locked_dir.join("probe"), b"").is_ok();
     let done = model.replace_in_project(&files, &cat(), "dog", None).unwrap();
     std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
     if root {
         return;
     }

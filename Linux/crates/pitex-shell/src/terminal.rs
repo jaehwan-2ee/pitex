@@ -220,17 +220,43 @@ impl EmbeddedTerminal {
         self.inner.area.queue_draw();
     }
 
-    /// A command line to the shell's stdin. With no live shell (spawn
-    /// failed or exited), falls back to an external terminal — the same
-    /// contract the VTE-less transcript used to have for everything.
+    /// A command line to the shell's stdin. If the shell exited or never
+    /// spawned, tries respawning in `dir` first and falls back to an external
+    /// terminal only if spawning fails (R6-41, R6-45).
     pub fn send(&self, command: &str, dir: Option<&Path>) {
-        if self.inner.alive.get() {
-            self.inner.session.borrow().write(format!("{command}\r").into_bytes());
-            self.inner.scroll_to_bottom();
-        } else if crate::compat::run_in_external_terminal(command, dir) {
-            self.feed(&format!("\r\n\u{1b}[90m→ ran in external terminal: {command}\u{1b}[0m\r\n"));
-        } else {
-            self.feed(&format!("\r\nNo terminal emulator found to run: {command}\r\n"));
+        if !self.inner.alive.get() {
+            self.spawn_shell(dir, |_| {});
+            if self.inner.alive.get() {
+                self.inner.session.borrow().write(format!("{command}\r").into_bytes());
+                self.inner.scroll_to_bottom();
+                return;
+            }
+            if crate::compat::run_in_external_terminal(command, dir) {
+                self.feed(&format!("\r\n\u{1b}[90m→ ran in external terminal: {command}\u{1b}[0m\r\n"));
+            } else {
+                self.feed(&format!("\r\nNo terminal emulator found to run: {command}\r\n"));
+            }
+            return;
+        }
+        let line = Self::command_in_dir(command, dir);
+        self.inner.session.borrow().write(format!("{line}\r").into_bytes());
+        self.inner.scroll_to_bottom();
+    }
+
+    fn command_in_dir(command: &str, dir: Option<&Path>) -> String {
+        #[cfg(unix)]
+        {
+            crate::compat::unix_command_in_dir(command, dir)
+        }
+        #[cfg(windows)]
+        {
+            let powershell = crate::settings::Preferences::standard()
+                .string("customShellExecutable")
+                .is_some_and(|prog| {
+                    let lower = prog.to_ascii_lowercase();
+                    lower.contains("powershell") || lower.contains("pwsh")
+                });
+            crate::compat::windows_command_in_dir(command, dir, powershell)
         }
     }
 

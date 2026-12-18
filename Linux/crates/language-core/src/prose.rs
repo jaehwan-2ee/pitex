@@ -1,13 +1,14 @@
 //! Port of `ProseText.swift` — the text a reader sees, shared by the word
 //! count and the spell checker so both skip the same markup.
 
-use crate::{blank_inert, inline_literal_end, DeterministicTeXLexer, LanguageToken, LanguageTokenKind, SourceRange, TeXDialect};
+use crate::{
+    blank_inert, inline_literal_end, DeterministicTeXLexer, LanguageToken, LanguageTokenKind,
+    SourceRange, TeXDialect, VERBATIM_ENVIRONMENTS,
+};
+use std::ops::Range;
 use tex_domain::line_end::lines_with_breaks;
 
 pub struct ProseText;
-
-const VERBATIM_ENVIRONMENTS: [&str; 7] =
-    ["verbatim", "verbatim*", "Verbatim", "Verbatim*", "lstlisting", "minted", "comment"];
 
 /// Commands whose first brace argument is a key, path or URL, not prose.
 fn skips_argument(name: &str) -> bool {
@@ -63,6 +64,10 @@ impl ProseState {
         let mut live = self.clone();
         live.skip_until += position;
         live
+    }
+
+    pub(crate) fn in_verbatim(&self) -> bool {
+        self.verbatim.is_some()
     }
 }
 
@@ -221,6 +226,95 @@ impl ProseText {
 }
 
 impl ProseText {
+    /// Whether the word at `range` in `source` touches a TeX accent macro
+    /// (`\"`, `\'`, `` \` ``, `\^`, `\~`, `\=`, `\.`, `\c{…}`, `\v{…}`, etc.),
+    /// meaning the word is a fragment split by a TeX accent command (e.g.
+    /// `Schr` / `odinger` in `Schr\"odinger`, `na` / `ve` in `na\"\i ve`).
+    pub fn touches_accent_macro(source: &str, range: Range<usize>) -> bool {
+        let bytes = source.as_bytes();
+        if range.start >= range.end || range.end > bytes.len() {
+            return false;
+        }
+        let is_accent_sym = |b: u8| matches!(b, b'"' | b'\'' | b'`' | b'^' | b'~' | b'=' | b'.');
+        let is_accent_cmd = |b: u8| matches!(b, b'c' | b'v' | b'u' | b'H' | b'r' | b'k' | b'd' | b'b' | b't');
+        let odd_backslashes = |at: usize| -> bool {
+            let mut n = 0usize;
+            let mut i = at;
+            while i > 0 && bytes[i - 1] == b'\\' {
+                n += 1;
+                i -= 1;
+            }
+            n % 2 == 1
+        };
+
+        // Right side: word immediately followed by an accent macro (optionally wrapped in `{`).
+        let mut r = range.end;
+        if r < bytes.len() && bytes[r] == b'{' {
+            r += 1;
+        }
+        if r + 1 < bytes.len() && bytes[r] == b'\\' {
+            let next = bytes[r + 1];
+            if is_accent_sym(next) {
+                return true;
+            }
+            if is_accent_cmd(next) && bytes.get(r + 2).is_some_and(|&c| c == b'{' || c == b' ') {
+                return true;
+            }
+        }
+
+        // Left side: word immediately preceded by an accent macro or its `{…}` group.
+        let l = range.start;
+        if l >= 2 && is_accent_sym(bytes[l - 1]) && odd_backslashes(l - 1) {
+            return true;
+        }
+        if l >= 3 && bytes[l - 1] == b'{' {
+            let prev = bytes[l - 2];
+            if (is_accent_sym(prev) || is_accent_cmd(prev)) && odd_backslashes(l - 2) {
+                return true;
+            }
+        }
+        if l >= 2 && bytes[l - 1] == b'}' {
+            // Walk back to the matching `{` within a short accent group.
+            let limit = l.saturating_sub(16);
+            let mut open = l - 1;
+            while open > limit {
+                open -= 1;
+                if matches!(bytes[open], b'\n' | b'\r' | b' ') {
+                    break;
+                }
+                if bytes[open] == b'{' {
+                    // `{\"o}` style: accent symbol right after `{`.
+                    if open + 2 < l && bytes[open + 1] == b'\\' && is_accent_sym(bytes[open + 2]) {
+                        return true;
+                    }
+                    // `\"{o}` or `\c{c}` style: accent macro right before `{`.
+                    if open >= 2
+                        && (is_accent_sym(bytes[open - 1]) || is_accent_cmd(bytes[open - 1]))
+                        && odd_backslashes(open - 1)
+                    {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        // `na\"\i ve`: space(s) after `\i` or `\j` preceded by an accent symbol.
+        let mut s = l;
+        while s > 0 && bytes[s - 1] == b' ' {
+            s -= 1;
+        }
+        if s < l
+            && s >= 4
+            && matches!(bytes[s - 1], b'i' | b'j')
+            && bytes[s - 2] == b'\\'
+            && is_accent_sym(bytes[s - 3])
+            && odd_backslashes(s - 3)
+        {
+            return true;
+        }
+        false
+    }
+
     /// `\input`/`\include` names before `\begin{document}`. Those files hold
     /// macros, not prose, so the project word count leaves them out.
     /// Mirrors Swift `ProseText.preambleInputs`.

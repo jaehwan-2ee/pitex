@@ -147,14 +147,33 @@ fn latest_release() -> Result<UpdateInfo, String> {
 fn asset_suffixes() -> &'static [&'static str] {
     &["macos-arm64.dmg"]
 }
-/// Windows prefers the per-user NSIS installer; the portable zip remains
-/// as the fallback for releases that predate it.
+/// Windows prefers the per-user NSIS installer for installed copies (which
+/// carry `uninstall.exe`), and the portable zip for portable copies so they
+/// update in place instead of reinstalling to `%LOCALAPPDATA%\Programs` on
+/// every launch (R6-87).
+#[cfg(any(windows, test))]
+fn is_installed_windows_copy(exe: &Path) -> bool {
+    exe.parent()
+        .and_then(|bin| bin.parent())
+        .is_some_and(|root| root.join("uninstall.exe").is_file())
+}
+
+#[cfg(any(windows, test))]
+fn windows_asset_suffixes_for_exe(exe: Option<&Path>) -> &'static [&'static str] {
+    if exe.is_some_and(is_installed_windows_copy) {
+        &["windows-amd64-setup.exe", "windows-amd64.zip"]
+    } else {
+        &["windows-amd64.zip", "windows-amd64-setup.exe"]
+    }
+}
+
 #[cfg(windows)]
 fn asset_suffixes() -> &'static [&'static str] {
-    &["windows-amd64-setup.exe", "windows-amd64.zip"]
+    windows_asset_suffixes_for_exe(std::env::current_exe().ok().as_deref())
 }
 /// Linux picks the deb matching the distro: the 22.04 compat package for
-/// Ubuntu 22.04 (no VTE-GTK4 there), the full package elsewhere.
+/// Ubuntu 22.04 and its derivatives (Mint 21, Pop!_OS 22.04, etc. — no
+/// VTE-GTK4 there), the full package elsewhere (R6-89).
 #[cfg(all(unix, not(target_os = "macos")))]
 fn asset_suffixes() -> &'static [&'static str] {
     if is_ubuntu_2204() {
@@ -164,22 +183,28 @@ fn asset_suffixes() -> &'static [&'static str] {
     }
 }
 
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn is_ubuntu_2204_os_release(text: &str) -> bool {
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+            .map(|value| value.trim().trim_matches(|c| c == '"' || c == '\''))
+            .unwrap_or_default()
+    };
+    let ubuntu_codename = field("UBUNTU_CODENAME=");
+    if ubuntu_codename == "jammy" {
+        return true;
+    }
+    let id = field("ID=");
+    let version = field("VERSION_ID=");
+    let version_codename = field("VERSION_CODENAME=");
+    id == "ubuntu" && (version.starts_with("22.04") || version_codename == "jammy")
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 fn is_ubuntu_2204() -> bool {
-    let Ok(text) = std::fs::read_to_string("/etc/os-release") else {
-        return false;
-    };
-    let id = text
-        .lines()
-        .find_map(|l| l.strip_prefix("ID="))
-        .map(|v| v.trim_matches('"'))
-        .unwrap_or_default();
-    let version = text
-        .lines()
-        .find_map(|l| l.strip_prefix("VERSION_ID="))
-        .map(|v| v.trim_matches('"'))
-        .unwrap_or_default();
-    id == "ubuntu" && version.starts_with("22.04")
+    std::fs::read_to_string("/etc/os-release")
+        .is_ok_and(|text| is_ubuntu_2204_os_release(&text))
 }
 
 /// `v1.0.3` vs `1.0.2` — numeric component compare, suffix-free tags only.
@@ -246,30 +271,45 @@ fn release_install() {
 static IN_TERMINAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const IN_TERMINAL_MESSAGE: &str = "The update is already being installed in a terminal window.";
 
-/// `command` wrapped so the terminal holds `lock` while it runs; closing
-/// the window ends `flock` and frees it too.
+/// `command` wrapped so the terminal acquires `ready_lock` (signalling that
+/// it started) and then holds the shared `shared_lock` (`updates/install.lock`)
+/// for the full lifetime of `command`. Closing the originating Pitex window
+/// therefore does not release the shared claim while the terminal is still
+/// running or waiting at `sudo` (R6B-35).
 #[cfg(all(unix, not(target_os = "macos")))]
-fn terminal_command_holding(lock: &Path, command: &str) -> String {
-    format!("flock {} sh -c {}", shell_quote(&lock.to_string_lossy()), shell_quote(command))
+fn terminal_command_holding(ready_lock: &Path, shared_lock: &Path, command: &str) -> String {
+    let inner = format!(
+        "flock {} sh -c {}",
+        shell_quote(&shared_lock.to_string_lossy()),
+        shell_quote(command),
+    );
+    format!(
+        "flock {} sh -c {}",
+        shell_quote(&ready_lock.to_string_lossy()),
+        shell_quote(&inner),
+    )
 }
 
-/// After a terminal took the install: this window's claim, which other
-/// windows see, and `IN_TERMINAL`, which this window sees, stay until the
-/// terminal has held `lock` and let it go. A terminal that never takes it
-/// within `start` gives the claim back.
+/// After a terminal took the install: once the terminal acquires `ready_lock`,
+/// hand off `CLAIM` by releasing this process's fd so the terminal's inner
+/// `flock` immediately owns `updates/install.lock` independently of this
+/// window. Keep `IN_TERMINAL` set until the terminal exits and drops
+/// `ready_lock` (R6B-35).
 #[cfg(all(unix, not(target_os = "macos")))]
-fn hold_claim_for_terminal(lock: PathBuf, start: Duration, poll: Duration) {
+fn hold_claim_for_terminal(ready_lock: PathBuf, start: Duration, poll: Duration) {
     IN_TERMINAL.store(true, std::sync::atomic::Ordering::Release);
     std::thread::spawn(move || {
-        let held = || matches!(document_session_core::try_lock_file(&lock, true), Ok(None));
+        let held = || matches!(document_session_core::try_lock_file(&ready_lock, true), Ok(None));
         let deadline = std::time::Instant::now() + start;
         while !held() && std::time::Instant::now() < deadline {
             std::thread::sleep(poll);
         }
+        // Transfer the shared `install.lock` to the terminal (or release it if
+        // the terminal never started within `start`).
+        release_install();
         while held() {
             std::thread::sleep(poll);
         }
-        release_install();
         IN_TERMINAL.store(false, std::sync::atomic::Ordering::Release);
     });
 }
@@ -376,11 +416,16 @@ fn install_impl(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, 
         _ => {}
     }
     // No polkit agent (or it failed): hand the install to the user.
-    // In the staging folder: an ASCII path `flock` and this process both name exactly.
-    let lock = staging.join("terminal.lock");
+    // The terminal acquires `ready_lock` and then takes ownership of the
+    // shared `updates/install.lock` so closing this window keeps the claim
+    // alive until the terminal finishes (R6B-35).
+    let ready_lock = staging.join("terminal.lock");
+    let shared_lock = download_directory()
+        .map(|root| root.join("install.lock"))
+        .unwrap_or_else(|_| staging.join("install.lock"));
     let command = format!("sudo apt install -y {}; rm -rf -- {}", shell_quote(&deb), shell_quote(&staging.to_string_lossy()));
-    if crate::compat::run_in_external_terminal(&terminal_command_holding(&lock, &command), None) {
-        hold_claim_for_terminal(lock, Duration::from_secs(60), Duration::from_millis(250));
+    if crate::compat::run_in_external_terminal(&terminal_command_holding(&ready_lock, &shared_lock, &command), None) {
+        hold_claim_for_terminal(ready_lock, Duration::from_secs(60), Duration::from_millis(50));
         return Ok(InstallOutcome::HandedToTerminal);
     }
     reveal(&staged);
@@ -388,7 +433,78 @@ fn install_impl(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, 
 }
 
 #[cfg(windows)]
+const OTHER_WINDOWS_OPEN: &str = "Close the other Pitex windows before installing the update.";
+
+/// Parses `tasklist /FI "IMAGENAME eq <exe>" /FO CSV /NH` output and returns
+/// PIDs of other running processes with the same image name (R6-54).
+#[cfg(any(windows, test))]
+fn other_pids_from_tasklist_csv(csv: &str, exe_name: &str, self_pid: u32) -> Vec<u32> {
+    let mut others = Vec::new();
+    for line in csv.lines() {
+        let mut fields = line.trim().split("\",\"");
+        let Some(image) = fields.next().map(|s| s.trim_matches('"')) else {
+            continue;
+        };
+        let Some(pid_str) = fields.next().map(|s| s.trim_matches('"')) else {
+            continue;
+        };
+        if image.eq_ignore_ascii_case(exe_name) {
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                if pid != self_pid {
+                    others.push(pid);
+                }
+            }
+        }
+    }
+    others
+}
+
+#[cfg(windows)]
+fn ensure_no_other_windows_open() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let exe_name = crate::identity::current().windows_exe_name;
+    let output = Command::new("tasklist")
+        .args(["/FI", &format!("IMAGENAME eq {exe_name}"), "/FO", "CSV", "/NH"])
+        .stdin(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output();
+    if let Ok(output) = output {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if !other_pids_from_tasklist_csv(&text, exe_name, std::process::id()).is_empty() {
+                return Err(OTHER_WINDOWS_OPEN.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn resolve_windows_powershell() -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("powershell.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
 fn install_impl(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, String> {
+    ensure_no_other_windows_open()?;
     if downloaded
         .extension()
         .map(|e| e.eq_ignore_ascii_case("exe"))
@@ -402,15 +518,14 @@ fn install_impl(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, 
 
 /// NSIS setup.exe: the installer does all file work — a helper script
 /// waits for this process to exit, runs it silently (/S), and relaunches
-/// the installed exe. A portable-zip copy migrates to the installed
-/// location (%LOCALAPPDATA%\Programs\Pitex) the same way.
+/// the installed exe.
 #[cfg(windows)]
 fn install_setup(setup: &Path) -> Result<InstallOutcome, String> {
     let staging = setup
         .parent()
         .ok_or_else(|| "The download path is invalid.".to_string())?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let install_root = exe.parent().and_then(|bin| bin.parent())
+    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let install_root = current_exe.parent().and_then(|bin| bin.parent())
         .filter(|root| root.join("uninstall.exe").is_file())
         .map(Path::to_path_buf)
         .or_else(|| {
@@ -424,7 +539,7 @@ fn install_setup(setup: &Path) -> Result<InstallOutcome, String> {
         powershell_quote(&format!("/S /D={}", install_root.display()))
     );
     let exe = install_root.join("bin").join(crate::identity::current().windows_exe_name);
-    launch_windows_update(staging, staging, &exe, &action)
+    launch_windows_update(staging, staging, &exe, &current_exe, &action)
 }
 
 /// Portable zip: a running exe cannot overwrite itself, so a helper script
@@ -470,8 +585,8 @@ fn install_zip(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, S
     // The bundle layout is <root>/bin/pitex.exe — the install root is the
     // exe's grandparent. Anything else (a cargo target dir) is not a
     // self-installed bundle; open the download instead.
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let install_root = exe
+    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let install_root = current_exe
         .parent()
         .filter(|bin| {
             bin.file_name()
@@ -492,7 +607,7 @@ fn install_zip(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, S
     );
     let exe = install_root.join("bin").join(crate::identity::current().windows_exe_name);
     let request = downloaded.parent().unwrap_or(staging.as_path());
-    launch_windows_update(&staging, request, &exe, &action)
+    launch_windows_update(&staging, request, &exe, &current_exe, &action)
 }
 
 #[cfg(any(windows, test))]
@@ -502,9 +617,18 @@ fn powershell_quote(value: &str) -> String {
 
 /// `request` is the download's own directory; the helper removes it once
 /// the update is in place and keeps it (with the log) after a failure.
+/// On failure, relaunches `fallback_executable` (if it still exists) so the
+/// user is not left without an open app (R6-54).
 #[cfg(any(windows, test))]
-fn windows_update_script(pid: u32, executable: &Path, request: &Path, action: &str) -> String {
-    format!(r#"$ErrorActionPreference = 'Stop'
+fn windows_update_script(
+    pid: u32,
+    executable: &Path,
+    fallback_executable: &Path,
+    request: &Path,
+    action: &str,
+) -> String {
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
 try {{
     $app = Get-Process -Id {pid} -ErrorAction SilentlyContinue
     if ($app) {{ Wait-Process -InputObject $app -Timeout 120 }}
@@ -513,23 +637,39 @@ try {{
 }} catch {{
     $_ | Out-File -LiteralPath "$PSCommandPath.log"
     Invoke-Item -LiteralPath "$PSCommandPath.log"
+    if (Test-Path -LiteralPath {fallback_executable}) {{
+        Start-Process -FilePath {fallback_executable}
+    }}
     exit 1
 }}
 Remove-Item -LiteralPath $PSCommandPath
 Remove-Item -LiteralPath {request} -Recurse -Force -ErrorAction SilentlyContinue
-"#, executable = powershell_quote(&executable.to_string_lossy()), request = powershell_quote(&request.to_string_lossy()))
+"#,
+        executable = powershell_quote(&executable.to_string_lossy()),
+        fallback_executable = powershell_quote(&fallback_executable.to_string_lossy()),
+        request = powershell_quote(&request.to_string_lossy()),
+    )
 }
 
 /// Writes the helper script and arms it; `exit_for_update` starts it once
 /// the user has really agreed to leave.
 #[cfg(windows)]
-fn launch_windows_update(staging: &Path, request: &Path, executable: &Path, action: &str) -> Result<InstallOutcome, String> {
+fn launch_windows_update(
+    staging: &Path,
+    request: &Path,
+    executable: &Path,
+    fallback_executable: &Path,
+    action: &str,
+) -> Result<InstallOutcome, String> {
     use std::os::windows::process::CommandExt;
+    ensure_no_other_windows_open()?;
+    let powershell = resolve_windows_powershell()
+        .ok_or_else(|| "Windows PowerShell (powershell.exe) could not be found.".to_string())?;
     let script_path = staging.join(format!("{}-update-{}.ps1", crate::identity::current().temp_prefix, crate::model::uuid_v4()));
-    let script = windows_update_script(std::process::id(), executable, request, action);
+    let script = windows_update_script(std::process::id(), executable, fallback_executable, request, action);
     // Windows PowerShell 5.1 needs the BOM for non-ASCII installation paths.
     std::fs::write(&script_path, format!("\u{feff}{script}")).map_err(|e| e.to_string())?;
-    let mut helper = Command::new("powershell.exe");
+    let mut helper = Command::new(powershell);
     helper
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script_path)
@@ -559,18 +699,57 @@ fn arm(helper: Command, request: PathBuf) {
     }
 }
 
-/// Starts the armed helper, if any; true when it was launched.
-fn start_armed() -> bool {
+/// Disarms any pending `ExitRequested` helper, removes its request directory,
+/// and releases the cross-window install claim so another window can update
+/// after an aborted exit (R6B-36).
+pub fn cancel_armed_update() {
+    let armed = ARMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some((_, request)) = armed {
+        let _ = std::fs::remove_dir_all(request);
+    }
+    release_install();
+}
+
+/// Starts the armed helper, if any. Propagates spawn errors, cleans up the
+/// request directory, and releases the claim on failure so the app can stay
+/// open and report the error (R6B-37).
+pub fn try_start_armed() -> Result<(), String> {
     let armed = ARMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    armed.is_some_and(|(mut helper, _)| helper.spawn().is_ok())
+    let Some((mut helper, request)) = armed else {
+        release_install();
+        return Err("No update installer is ready to launch.".to_string());
+    };
+    match helper.spawn() {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&request);
+            release_install();
+            Err(format!("Could not start the update installer: {error}"))
+        }
+    }
+}
+
+/// Starts the armed helper and exits only if the helper spawned successfully;
+/// returns `Err` (keeping the app open) when spawning fails (R6B-37).
+pub fn try_exit_for_update() -> Result<(), String> {
+    try_start_armed()?;
+    std::process::exit(0)
 }
 
 /// The final step of an `ExitRequested` update, once every unsaved buffer
 /// is saved or discarded: start the helper (it waits for this process to
 /// exit, then installs) and exit.
 pub fn exit_for_update() -> ! {
-    start_armed();
-    std::process::exit(0)
+    match try_start_armed() {
+        Ok(()) => std::process::exit(0),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1)
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -669,14 +848,24 @@ mod tests {
 
     #[test]
     fn windows_script_quotes_paths_and_waits_before_installing() {
-        let script = windows_update_script(123, Path::new("C:\\User's 한글\\bin\\pitex.exe"), Path::new("C:\\cache\\updates\\req"), "INSTALL_HERE");
+        let script = windows_update_script(
+            123,
+            Path::new("C:\\User's 한글\\bin\\pitex.exe"),
+            Path::new("C:\\Old's\\bin\\pitex.exe"),
+            Path::new("C:\\cache\\updates\\req"),
+            "INSTALL_HERE",
+        );
         assert!(script.contains("'C:\\User''s 한글\\bin\\pitex.exe'"));
         assert!(script.find("Wait-Process").unwrap() < script.find("INSTALL_HERE").unwrap());
         assert!(script.find("INSTALL_HERE").unwrap() < script.find("Start-Process").unwrap());
-        assert!(script.contains("catch") && script.contains("exit 1"));
+        let catch = script.find("catch").unwrap();
+        let exit1 = script.find("exit 1").unwrap();
+        // Failure path logs and relaunches the existing exe before exiting 1 (R6-54).
+        let fallback = script[catch..exit1].find("'C:\\Old''s\\bin\\pitex.exe'").expect("catch must relaunch fallback exe");
+        assert!(script[catch..exit1].contains("Test-Path -LiteralPath") && fallback > 0);
         // The download goes only after success; a failure keeps it with the log.
         let cleanup = script.find("Remove-Item -LiteralPath 'C:\\cache\\updates\\req' -Recurse").unwrap();
-        assert!(script.find("exit 1").unwrap() < cleanup);
+        assert!(exit1 < cleanup);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -751,6 +940,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn terminal_install_holds_the_claim_until_its_command_exits() {
+        let _serial = test_serial();
         // Tools/Native check-updates builds this file with a compat stub that
         // never opens a terminal; the pitex-shell suite runs the real one.
         if env!("CARGO_PKG_NAME") != "pitex-shell" {
@@ -824,7 +1014,13 @@ mod tests {
             // Exercise the real wait/catch flow, replacing only app launch
             // and the error viewer to avoid opening UI during the test.
             let mocks = format!("function Start-Process {{ Set-Content -LiteralPath {} -Value launched }}\nfunction Invoke-Item {{}}\n", powershell_quote(&launched.to_string_lossy()));
-            let script = windows_update_script(app.id(), Path::new("test.exe"), &root.join("request"), &action);
+            let script = windows_update_script(
+                app.id(),
+                Path::new("test.exe"),
+                &root.join("missing-fallback.exe"),
+                &root.join("request"),
+                &action,
+            );
             std::fs::write(&script_path, format!("\u{feff}{mocks}{script}")).unwrap();
             let mut helper = Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
@@ -873,11 +1069,17 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// LW-27: a second install in the same process is refused while one
     /// runs, before it downloads anything.
     #[test]
     fn concurrent_install_is_refused() {
-        let _running = INSTALLING.lock().unwrap();
+        let _serial = test_serial();
+        let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let info = UpdateInfo { tag: "v9.0.0".into(), asset_name: "x.deb".into(), asset_url: "file:///nonexistent".into() };
         assert!(download_and_install(&info).unwrap_err().contains("already"));
     }
@@ -890,6 +1092,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn only_one_window_claims_an_install() {
+        let _serial = test_serial();
         let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = scratch("claim");
         std::fs::create_dir_all(&root).unwrap();
@@ -912,6 +1115,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn armed_helper_runs_only_when_the_exit_is_final() {
+        let _serial = test_serial();
+        let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = scratch("armed");
         let touch = |marker: &Path| {
             let mut helper = Command::new("sh");
@@ -928,14 +1133,221 @@ mod tests {
         assert!(!first.exists());
         arm(touch(&second), second_request.clone());
         assert!(!first_request.exists() && second_request.exists());
-        assert!(start_armed());
+        assert!(try_start_armed().is_ok());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !second.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(second.exists() && !first.exists());
-        assert!(!start_armed(), "a helper must start at most once");
+        assert!(try_start_armed().is_err(), "a helper must start at most once");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ubuntu_2204_derivatives_select_jammy_package() {
+        assert!(is_ubuntu_2204_os_release("ID=ubuntu\nVERSION_ID=\"22.04\"\nUBUNTU_CODENAME=jammy\n"));
+        assert!(is_ubuntu_2204_os_release("ID=linuxmint\nVERSION_ID=\"21.3\"\nUBUNTU_CODENAME=jammy\n"));
+        assert!(is_ubuntu_2204_os_release("ID=pop\nVERSION_ID=\"22.04\"\nUBUNTU_CODENAME=\"jammy\"\n"));
+        assert!(!is_ubuntu_2204_os_release("ID=ubuntu\nVERSION_ID=\"24.04\"\nUBUNTU_CODENAME=noble\n"));
+        assert!(!is_ubuntu_2204_os_release("ID=linuxmint\nVERSION_ID=\"22\"\nUBUNTU_CODENAME=noble\n"));
+        assert!(!is_ubuntu_2204_os_release("ID=debian\nVERSION_ID=\"12\"\n"));
+    }
+
+    #[test]
+    fn windows_portable_copy_prefers_zip_and_installed_copy_prefers_setup() {
+        let root = scratch("win-copy");
+        let installed_bin = root.join("installed").join("bin");
+        std::fs::create_dir_all(&installed_bin).unwrap();
+        std::fs::write(root.join("installed").join("uninstall.exe"), b"").unwrap();
+        let installed_exe = installed_bin.join("pitex.exe");
+
+        let portable_bin = root.join("portable").join("bin");
+        std::fs::create_dir_all(&portable_bin).unwrap();
+        let portable_exe = portable_bin.join("pitex.exe");
+
+        assert_eq!(
+            windows_asset_suffixes_for_exe(Some(&installed_exe))[0],
+            "windows-amd64-setup.exe"
+        );
+        assert_eq!(
+            windows_asset_suffixes_for_exe(Some(&portable_exe))[0],
+            "windows-amd64.zip"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tasklist_csv_detects_other_pitex_windows() {
+        let csv = "\"pitex.exe\",\"100\",\"Console\",\"1\",\"50,000 K\"\n\"PITEX.EXE\",\"200\",\"Console\",\"1\",\"48,000 K\"\n";
+        assert_eq!(other_pids_from_tasklist_csv(csv, "pitex.exe", 100), vec![200]);
+        let only_self = "\"pitex.exe\",\"100\",\"Console\",\"1\",\"50,000 K\"\n";
+        assert!(other_pids_from_tasklist_csv(only_self, "pitex.exe", 100).is_empty());
+        assert!(other_pids_from_tasklist_csv("INFO: No tasks are running.\n", "pitex.exe", 100).is_empty());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cancel_armed_update_disarms_removes_request_and_releases_claim() {
+        let _serial = test_serial();
+        let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = scratch("cancel-armed");
+        let request = root.join("req");
+        std::fs::create_dir_all(&request).unwrap();
+        claim_install(&root).unwrap();
+        arm(Command::new("nonexistent-helper-for-cancel-test"), request.clone());
+
+        cancel_armed_update();
+        assert!(!request.exists(), "canceled request directory must be removed");
+        assert!(
+            document_session_core::try_lock_file(&root.join("install.lock"), true)
+                .unwrap()
+                .is_some(),
+            "claim must be released so another window can update"
+        );
+        assert!(try_start_armed().is_err(), "disarmed helper must not launch");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn failed_helper_spawn_returns_error_cleans_up_and_releases_claim() {
+        let _serial = test_serial();
+        let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = scratch("spawn-fail");
+        let request = root.join("req");
+        std::fs::create_dir_all(&request).unwrap();
+        claim_install(&root).unwrap();
+        arm(
+            Command::new("/nonexistent/path/to/powershell.exe"),
+            request.clone(),
+        );
+
+        let err = try_exit_for_update().unwrap_err();
+        assert!(err.contains("Could not start the update installer"), "{err}");
+        assert!(!request.exists(), "failed spawn must clean up request directory");
+        assert!(
+            CLAIM
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "failed spawn must drop CLAIM immediately"
+        );
+        // On Unix, a failed `Command::spawn` returns `ENOENT` while the child
+        // is still inside `_exit(127)` closing inherited fds; wait briefly for
+        // the kernel to release the flock.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while document_session_core::try_lock_file(&root.join("install.lock"), true)
+            .unwrap()
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "failed spawn must release install claim"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// R6B-35: closing the originating Pitex window while an external terminal
+    /// is still running `sudo apt install` must keep `updates/install.lock`
+    /// held until the terminal command finishes.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn closing_first_window_keeps_terminal_install_claim() {
+        let _serial = test_serial();
+        if env!("CARGO_PKG_NAME") != "pitex-shell" {
+            return;
+        }
+        if std::env::var("PITEX_R6B35_CHILD").as_deref() == Ok("1") {
+            let asset = PathBuf::from(std::env::var("PITEX_R6B35_ASSET").unwrap());
+            let info = UpdateInfo {
+                tag: "v9.0.0".into(),
+                asset_name: "update.deb".into(),
+                asset_url: format!("file://{}", asset.display()),
+            };
+            assert!(matches!(download_and_install(&info), Ok(InstallOutcome::HandedToTerminal)));
+            let started = PathBuf::from(std::env::var("PITEX_R6B35_STARTED").unwrap());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !started.exists() {
+                assert!(std::time::Instant::now() < deadline, "terminal sudo did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Window A now exits immediately while the terminal is still at sudo.
+            return;
+        }
+        let on_path = |tool: &str| {
+            std::env::var_os("PATH")
+                .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()))
+        };
+        if !on_path("flock") || !on_path("curl") || !on_path("bash") {
+            return eprintln!("skipped: flock, curl or bash is not installed");
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("r6b35");
+        let stand_in = |name: &str, body: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let (started, go) = (root.join("sudo-started"), root.join("sudo-go"));
+        stand_in("pkexec", "exit 1");
+        stand_in("kgx", "shift; (\"$@\" </dev/null >/dev/null 2>&1 &)");
+        stand_in(
+            "sudo",
+            &format!(
+                "touch {}; while [ ! -e {} ]; do sleep 0.05; done",
+                shell_quote(&started.to_string_lossy()),
+                shell_quote(&go.to_string_lossy())
+            ),
+        );
+        let asset = root.join("asset.deb");
+        std::fs::write(&asset, "package").unwrap();
+        let cache = root.join("cache");
+        let new_path = std::env::join_paths(
+            std::iter::once(root.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+
+        // Spawn Window A in a child process and wait for Window A to exit.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "update::tests::closing_first_window_keeps_terminal_install_claim", "--nocapture"])
+            .env("PITEX_R6B35_CHILD", "1")
+            .env("PITEX_R6B35_ASSET", &asset)
+            .env("PITEX_R6B35_STARTED", &started)
+            .env("PATH", &new_path)
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Window A child failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Window A is now dead, but the terminal is still alive waiting on `go`.
+        let shared_lock = cache
+            .join(crate::identity::current().cache_dir_name)
+            .join("updates")
+            .join("install.lock");
+        assert!(
+            document_session_core::try_lock_file(&shared_lock, true)
+                .unwrap()
+                .is_none(),
+            "Window B must NOT acquire install.lock while the surviving terminal still runs"
+        );
+
+        // Let the terminal finish and verify the shared claim is released.
+        std::fs::write(&go, "").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while document_session_core::try_lock_file(&shared_lock, true)
+            .unwrap()
+            .is_none()
+        {
+            assert!(std::time::Instant::now() < deadline, "terminal never released install.lock");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

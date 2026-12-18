@@ -13,17 +13,28 @@ use std::ops::Range;
 use tex_domain::line_end::lines_with_breaks;
 
 /// Environments whose body TeX prints as is, `%` included.
-pub const VERBATIM_ENVIRONMENTS: [&str; 10] = [
+pub const VERBATIM_ENVIRONMENTS: &[&str] = &[
     "verbatim",
     "verbatim*",
     "Verbatim",
     "Verbatim*",
     "BVerbatim",
+    "BVerbatim*",
     "LVerbatim",
+    "LVerbatim*",
+    "SaveVerbatim",
+    "VerbatimOut",
     "lstlisting",
     "lstlisting*",
     "minted",
+    "minted*",
     "comment",
+    "alltt",
+    "filecontents",
+    "filecontents*",
+    "tcblisting",
+    "tcblisting*",
+    "tcbverbatimwrite",
 ];
 
 /// How an inline literal command reads a `{`-delimited argument.
@@ -55,6 +66,13 @@ enum Brace {
 /// shortcut: a `\verb` whose delimiter is on the next line is not followed
 /// there.
 pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
+    scan_inline_literal(text, at).map(|(end, _)| end)
+}
+
+/// Like `inline_literal_end`, also returning the remaining open `{` brace depth
+/// when a braced URL-like argument (`\url{…`, `\href{…`, `\doi{…`, `\path{…`,
+/// `\nolinkurl{…`) continues onto the next line.
+fn scan_inline_literal(text: &str, at: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     if bytes.get(at) != Some(&b'\\') {
         return None;
@@ -68,9 +86,9 @@ pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
         "verb" => (true, false, false, Brace::Char),
         "Verb" => (true, true, false, Brace::Char),
         "lstinline" => (false, true, false, Brace::FirstClose),
-        "mintinline" => (false, true, true, Brace::Nested),
+        "mintinline" | "mint" => (false, true, true, Brace::Nested),
         "path" | "url" | "nolinkurl" => (false, false, false, Brace::Nested),
-        "href" => (false, false, false, Brace::Only),
+        "href" | "doi" => (false, false, false, Brace::Only),
         _ => return None,
     };
     // Every scan stops at the line's end, found as it is reached: the lexer
@@ -98,33 +116,61 @@ pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
         }
         p
     };
+    // After the matching `]` of an optional `[...]` argument, tracking `{...}`
+    // brace depth so `morekeywords={a]b}` does not terminate the options early.
+    let after_bracket = |mut p: usize| {
+        let mut depth = 0usize;
+        while !stop(p) {
+            match bytes[p] {
+                b'\\' if !stop(p + 1) => p += 1,
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                b']' if depth == 0 => return p + 1,
+                _ => {}
+            }
+            p += 1;
+        }
+        p
+    };
     let mut p = name_end;
     if star && !stop(p) && bytes[p] == b'*' {
         p += 1;
     }
     // TeX skips the spaces after a command name before `\verb` reads its
     // delimiter (pdfTeX prints `a %b` for `\verb |a %b|`).
+    let had_space_before_delim = !stop(p) && matches!(bytes[p], b' ' | b'\t');
     p = blanks(p);
     while options && !stop(p) && bytes[p] == b'[' {
-        p = blanks(after(p + 1, b']'));
+        p = blanks(after_bracket(p + 1));
     }
     if language {
         if stop(p) || bytes[p] != b'{' {
-            return Some(line_end(p));
+            return Some((line_end(p), 0));
         }
         p = blanks(after(p + 1, b'}'));
     }
     if stop(p) {
-        return (brace != Brace::Only).then_some(p);
+        return (brace != Brace::Only).then_some((p, 0));
     }
     let delimiter = bytes[p];
     // TikZ's `\path` starts with options, a coordinate, a step, an overlay
     // spec, a keyword or a comment; url's takes a delimiter.
-    if name == "path"
-        && (matches!(delimiter, b'[' | b'(' | b'-' | b'+' | b'<' | b'%' | b'\\' | b';')
-            || delimiter.is_ascii_alphanumeric())
-    {
-        return None;
+    // A `%` delimiter is url's `\path%abc%` when a closing `%` appears on the
+    // same line and it is not a spaced TikZ comment (`\path % note`).
+    if name == "path" {
+        if delimiter == b'%' {
+            let has_closing = (p + 1..bytes.len())
+                .take_while(|&i| !stop(i))
+                .any(|i| bytes[i] == b'%');
+            let space_after = !stop(p + 1) && matches!(bytes[p + 1], b' ' | b'\t');
+            if !has_closing || (had_space_before_delim && space_after) {
+                return None;
+            }
+        } else if matches!(delimiter, b'[' | b'(' | b'-' | b'+' | b'<' | b'\\' | b';')
+            || delimiter.is_ascii_alphanumeric()
+        {
+            return None;
+        }
     }
     if delimiter == b'{' && matches!(brace, Brace::Nested | Brace::Only) {
         let mut depth = 0usize;
@@ -135,14 +181,14 @@ pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
                 b'}' => {
                     depth -= 1;
                     if depth == 0 {
-                        return Some(p + 1);
+                        return Some((p + 1, 0));
                     }
                 }
                 _ => {}
             }
             p += 1;
         }
-        return Some(p);
+        return Some((p, depth));
     }
     if brace == Brace::Only {
         return None;
@@ -155,33 +201,44 @@ pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
     // A multi-byte delimiter closes on the same bytes.
     let width = text[p..].chars().next().map_or(1, char::len_utf8);
     if width == 1 {
-        return Some(after(p + 1, close));
+        return Some((after(p + 1, close), 0));
     }
     let open = &bytes[p..p + width];
     let mut q = p + width;
     while !stop(q) {
         if bytes[q..].starts_with(open) {
-            return Some(q + width);
+            return Some((q + width, 0));
         }
         q += 1;
     }
-    Some(q)
+    Some((q, 0))
 }
 
 /// Where TeX starts a comment, one line at a time. A `%` starts one unless
 /// an odd run of backslashes escapes it or it is printed: inside an inline
 /// literal (`inline_literal_end`) or a verbatim environment, which can span
-/// lines.
+/// lines. Also recognizes custom verbatim environments declared via
+/// `\lstnewenvironment`, `\newminted`, `\newtcblisting`, `\DeclareTCBListing`,
+/// and `\DefineVerbatimEnvironment`.
 #[derive(Default)]
 pub struct TexCommentScan {
     /// The open verbatim environment.
     verbatim: Option<String>,
+    /// Remaining open `{` depth of a multiline braced inline literal (`\url{…`).
+    brace_depth: usize,
+    /// Custom verbatim environment names declared earlier in the document.
+    custom_verbatim: Vec<String>,
 }
 
 impl TexCommentScan {
-    /// Whether the previous line left a verbatim environment open.
+    /// Whether the previous line left a verbatim environment or multiline
+    /// braced literal open.
     pub fn in_verbatim(&self) -> bool {
-        self.verbatim.is_some()
+        self.verbatim.is_some() || self.brace_depth > 0
+    }
+
+    fn is_verbatim_env(&self, name: &str) -> bool {
+        VERBATIM_ENVIRONMENTS.contains(&name) || self.custom_verbatim.iter().any(|v| v == name)
     }
 
     /// Byte offset of the `%` that starts `line`'s comment. Feed every line
@@ -196,6 +253,22 @@ impl TexCommentScan {
         let bytes = line.as_bytes();
         let mut p = 0;
         let mut verbatim_from = self.verbatim.as_ref().map(|_| 0);
+        if self.brace_depth > 0 && self.verbatim.is_none() {
+            let start = 0;
+            while p < bytes.len() && self.brace_depth > 0 {
+                match bytes[p] {
+                    b'\\' if p + 1 < bytes.len() => p += 1,
+                    b'{' => self.brace_depth += 1,
+                    b'}' => self.brace_depth -= 1,
+                    _ => {}
+                }
+                p += 1;
+            }
+            printed(start..p);
+            if self.brace_depth > 0 {
+                return None;
+            }
+        }
         while p < bytes.len() {
             if let Some(open) = &self.verbatim {
                 let end = (bytes[p] == b'\\')
@@ -215,15 +288,23 @@ impl TexCommentScan {
                 b'%' => return Some(p),
                 b'\\' => {
                     if let Some((name, next)) = environment(line, p, "begin") {
-                        if VERBATIM_ENVIRONMENTS.contains(&name) {
+                        if self.is_verbatim_env(name) {
                             self.verbatim = Some(name.to_string());
                             verbatim_from = Some(p);
                             p = next;
                             continue;
                         }
                     }
-                    if let Some(end) = inline_literal_end(line, p) {
+                    if let Some(declared) = verbatim_declaration(line, p) {
+                        for env_name in declared {
+                            if !self.custom_verbatim.iter().any(|v| v == &env_name) {
+                                self.custom_verbatim.push(env_name);
+                            }
+                        }
+                    }
+                    if let Some((end, open_depth)) = scan_inline_literal(line, p) {
                         printed(p..end);
+                        self.brace_depth = open_depth;
                         p = end;
                         continue;
                     }
@@ -238,6 +319,69 @@ impl TexCommentScan {
         }
         None
     }
+}
+
+/// Extracts custom verbatim environment names declared at `line[p]`:
+/// - `\lstnewenvironment{name}`
+/// - `\DefineVerbatimEnvironment{name}` / `\RecustomVerbatimEnvironment{name}`
+/// - `\newtcblisting[...]{name}` / `\DeclareTCBListing{name}`
+/// - `\newminted[envname]{lang}` (declares `envname` and `envname*`, or `{lang}code` and `{lang}code*`)
+pub(crate) fn verbatim_declaration(line: &str, p: usize) -> Option<Vec<String>> {
+    let bytes = line.as_bytes();
+    if bytes.get(p) != Some(&b'\\') {
+        return None;
+    }
+    let name_end = (p + 1..bytes.len())
+        .find(|&i| !bytes[i].is_ascii_alphabetic())
+        .unwrap_or(bytes.len());
+    let cmd = &line[p + 1..name_end];
+    let rest = line[name_end..].trim_start_matches([' ', '\t']);
+    match cmd {
+        "lstnewenvironment" | "DefineVerbatimEnvironment" | "RecustomVerbatimEnvironment" => {
+            let env = braced_arg(rest)?.0.trim();
+            (!env.is_empty()).then(|| vec![env.to_string()])
+        }
+        "newtcblisting" | "DeclareTCBListing" => {
+            let rest = skip_opt_bracket(rest).trim_start_matches([' ', '\t']);
+            let env = braced_arg(rest)?.0.trim();
+            (!env.is_empty()).then(|| vec![env.to_string()])
+        }
+        "newminted" => {
+            if let Some((opt, _)) = opt_bracket(rest) {
+                let base = opt.trim();
+                if !base.is_empty() {
+                    return Some(vec![base.to_string(), format!("{base}*")]);
+                }
+            }
+            let lang = braced_arg(rest)?.0.trim();
+            (!lang.is_empty()).then(|| vec![format!("{lang}code"), format!("{lang}code*")])
+        }
+        _ => None,
+    }
+}
+
+fn opt_bracket(s: &str) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix('[')?;
+    let mut depth = 0usize;
+    for (i, b) in rest.bytes().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b']' if depth == 0 => return Some((&rest[..i], &rest[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn skip_opt_bracket(s: &str) -> &str {
+    opt_bracket(s).map_or(s, |(_, tail)| tail)
+}
+
+fn braced_arg(s: &str) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix('{')?;
+    let end = rest.find('}')?;
+    Some((&rest[..end], &rest[end + 1..]))
 }
 
 /// `\begin{name}`/`\end{name}` (per `keyword`) at the backslash `line[p]`:
@@ -370,5 +514,88 @@ mod tests {
         let blank = blank_inert(tikz);
         assert!(blank.contains("\\includegraphics{logo}"), "{blank:?}");
         assert!(!blank.contains("\\input{x}"), "{blank:?}");
+    }
+
+    #[test]
+    fn bracket_inside_braced_listing_options_does_not_end_options() {
+        let line = "\\lstinline[morekeywords={a]b}]|b% TODO: stuff| tail % real";
+        assert_eq!(
+            literal(line),
+            Some("\\lstinline[morekeywords={a]b}]|b% TODO: stuff|")
+        );
+        let mut scan = TexCommentScan::default();
+        assert_eq!(scan.comment_start(line), line.rfind('%'));
+    }
+
+    #[test]
+    fn multiline_braced_url_carries_across_lines() {
+        let mut scan = TexCommentScan::default();
+        assert_eq!(scan.comment_start("\\url{https://example.org/"), None);
+        assert!(scan.in_verbatim());
+        assert_eq!(scan.comment_start("abc%20def}"), None);
+        assert!(!scan.in_verbatim());
+        // Trailing comment after closing brace is still detected.
+        assert_eq!(scan.comment_start("\\url{https://example.org/"), None);
+        let line2 = "abc%20def} % comment";
+        assert_eq!(scan.comment_start(line2), line2.rfind('%'));
+    }
+
+    #[test]
+    fn url_path_with_paired_percent_delimiter_is_literal() {
+        assert_eq!(literal("\\path%abc% tail"), Some("\\path%abc%"));
+        assert_eq!(literal("\\path %abc% tail"), Some("\\path %abc%"));
+        assert_eq!(literal("\\path % c"), None);
+        assert_eq!(literal("\\path % 50% done"), None);
+        let mut scan = TexCommentScan::default();
+        assert_eq!(scan.comment_start("\\path%abc%"), None);
+        assert_eq!(scan.comment_start("\\path%abc% % note"), Some(11));
+    }
+
+    #[test]
+    fn extended_verbatim_environments_and_custom_declarations_preserve_percent() {
+        // Inline \doi and \mint.
+        assert_eq!(literal("\\doi{10.1002/x%3Cy} tail"), Some("\\doi{10.1002/x%3Cy}"));
+        assert_eq!(literal("\\mint{py}|a % b| tail"), Some("\\mint{py}|a % b|"));
+
+        // Built-in alltt, filecontents*, tcblisting.
+        for env in ["alltt", "filecontents", "filecontents*", "tcblisting"] {
+            let mut scan = TexCommentScan::default();
+            assert_eq!(scan.comment_start(&format!("\\begin{{{env}}}")), None);
+            assert_eq!(scan.comment_start("url = {http://x.org/a%20b}"), None, "{env}");
+            assert_eq!(scan.comment_start(&format!("\\end{{{env}}}")), None);
+            assert_eq!(scan.comment_start("% real comment"), Some(0), "{env}");
+        }
+
+        // Custom declarations: \lstnewenvironment, \newminted, \newtcblisting, \DefineVerbatimEnvironment.
+        let doc = "\
+\\lstnewenvironment{matlab}{}{}
+\\newminted{python}{}
+\\newminted[pybox]{python}{}
+\\newtcblisting[auto counter]{mybox}{}
+\\DefineVerbatimEnvironment{myverb}{Verbatim}{}
+\\begin{matlab}
+% normalise rows
+r = mod(k, 3); % remainder
+\\end{matlab}
+\\begin{pythoncode}
+x = 1 % 2
+\\end{pythoncode}
+\\begin{pybox*}
+y = 3 % 4
+\\end{pybox*}
+\\begin{mybox}
+z = 5 % 6
+\\end{mybox}
+\\begin{myverb}
+% TODO: printed
+\\end{myverb}
+% actual comment
+";
+        let mut scan = TexCommentScan::default();
+        let comments: Vec<_> = doc
+            .lines()
+            .filter_map(|line| scan.comment_start(line).map(|at| &line[at..]))
+            .collect();
+        assert_eq!(comments, vec!["% actual comment"]);
     }
 }

@@ -146,6 +146,110 @@ pub fn zotero_pick(get: impl Fn(&str, u64) -> Result<String, String>) -> ZoteroP
     }
 }
 
+/// Resolves the final `(target_path, declared)` off the GTK main loop,
+/// invoking `tex_search` (typically `kpsewhich`) only when `linked` is empty
+/// and `declared` does not yet exist on disk.
+pub fn resolve_import_target(
+    main: &Path,
+    linked: &[PathBuf],
+    declared: Option<PathBuf>,
+    tex_search: impl FnOnce(&Path, &str) -> TexLibrary,
+) -> (PathBuf, bool) {
+    let resolved_declared = declared.and_then(|path| {
+        if !linked.is_empty() || path.exists() {
+            return Some(path);
+        }
+        let found = main
+            .parent()
+            .and_then(|dir| path.strip_prefix(dir).ok()?.to_str().map(|name| tex_search(dir, name)))
+            .unwrap_or(TexLibrary::Missing);
+        match found {
+            TexLibrary::Missing => Some(path),
+            TexLibrary::Own(library) => Some(library),
+            TexLibrary::Shipped => None,
+        }
+    });
+    BibliographyImport::import_target(main, linked, resolved_declared)
+}
+
+/// Like `BibliographyImport::zotero_entries`, but also detects duplicate keys
+/// within a single Zotero pick response: identical duplicate entries are
+/// collapsed once, while distinct entries sharing a key are disambiguated so
+/// conflicting BibTeX entries are never appended and every distinct item is
+/// cited.
+pub fn zotero_entries(bibtex: &str, existing_keys: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
+    let (raw_keys, raw_new) = BibliographyImport::zotero_entries(bibtex, existing_keys);
+    let mut new_iter = raw_new.into_iter();
+    let mut used = existing_keys.clone();
+    let mut seen_new_bodies: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut cited_keys = Vec::with_capacity(raw_keys.len());
+    let mut entries_to_append = Vec::new();
+
+    for key in raw_keys {
+        if existing_keys.contains(&key) {
+            if !cited_keys.contains(&key) {
+                cited_keys.push(key);
+            }
+            continue;
+        }
+        let Some(entry_src) = new_iter.next() else {
+            continue;
+        };
+        let normalized = entry_src.trim().to_string();
+        if seen_new_bodies
+            .get(&key)
+            .is_some_and(|bodies| bodies.iter().any(|b| b == &normalized))
+        {
+            continue;
+        }
+        let final_key = if used.contains(&key) {
+            next_unique_zotero_key(&key, &used)
+        } else {
+            key.clone()
+        };
+        let final_entry = if final_key == key {
+            entry_src
+        } else {
+            rewrite_bibtex_entry_key(&entry_src, &key, &final_key)
+        };
+        used.insert(final_key.clone());
+        seen_new_bodies.entry(key).or_default().push(normalized);
+        cited_keys.push(final_key);
+        entries_to_append.push(final_entry);
+    }
+    (cited_keys, entries_to_append)
+}
+
+fn next_unique_zotero_key(base: &str, used: &BTreeSet<String>) -> String {
+    for suffix in 'a'..='z' {
+        let candidate = format!("{base}{suffix}");
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}{n}");
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn rewrite_bibtex_entry_key(entry: &str, old_key: &str, new_key: &str) -> String {
+    if let Some(open) = entry.find('{') {
+        let rest = &entry[open + 1..];
+        let trimmed_start = rest.len() - rest.trim_start().len();
+        let key_start = open + 1 + trimmed_start;
+        if entry[key_start..].starts_with(old_key) {
+            let key_end = key_start + old_key.len();
+            return format!("{}{}{}", &entry[..key_start], new_key, &entry[key_end..]);
+        }
+    }
+    entry.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +422,52 @@ mod tests {
         buffer.select_range(&buffer.iter_at_offset(6), &buffer.iter_at_offset(4));
         insert_citation(&buffer, &["b".to_string()], &packages);
         assert_eq!(buffer.text(&buffer.start_iter(), &buffer.end_iter(), true), "See \\citep{b}ab.");
+    }
+
+    #[test]
+    fn zotero_entries_disambiguates_colliding_keys_within_one_pick() {
+        let pick = "@misc{same,title={one}}\n@misc{same,title={two}}";
+        let existing = BTreeSet::new();
+        let (keys, entries) = zotero_entries(pick, &existing);
+        assert_eq!(keys, vec!["same".to_string(), "samea".to_string()]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], "@misc{same,title={one}}");
+        assert_eq!(entries[1], "@misc{samea,title={two}}");
+
+        // Identical duplicate entries in one pick collapse to a single key/entry.
+        let dup = "@misc{same,title={one}}\n@misc{same,title={one}}";
+        let (dup_keys, dup_entries) = zotero_entries(dup, &existing);
+        assert_eq!(dup_keys, vec!["same".to_string()]);
+        assert_eq!(dup_entries.len(), 1);
+    }
+
+    #[test]
+    fn resolve_import_target_runs_tex_search_only_when_declared_is_missing_and_unlinked() {
+        let main = PathBuf::from("/proj/main.tex");
+        let missing_declared = PathBuf::from("/proj/custom.bib");
+        let own_lib = PathBuf::from("/texmf/bibtex/bib/custom.bib");
+        let (target, declared) = resolve_import_target(
+            &main,
+            &[],
+            Some(missing_declared.clone()),
+            |dir, name| {
+                assert_eq!(dir, Path::new("/proj"));
+                assert_eq!(name, "custom.bib");
+                TexLibrary::Own(own_lib.clone())
+            },
+        );
+        assert_eq!(target, own_lib);
+        assert!(declared);
+
+        // When a linked .bib already exists, tex_search is never called.
+        let linked = vec![PathBuf::from("/proj/refs.bib")];
+        let (target, declared) = resolve_import_target(
+            &main,
+            &linked,
+            Some(missing_declared),
+            |_, _| panic!("tex_search must not run when linked bibs exist"),
+        );
+        assert_eq!(target, PathBuf::from("/proj/refs.bib"));
+        assert!(declared);
     }
 }

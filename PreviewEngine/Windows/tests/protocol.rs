@@ -72,6 +72,23 @@ fn main() {
         fs::write(out.join("compiler.pid"), std::process::id().to_string()).unwrap();
         loop { thread::sleep(Duration::from_secs(1)); }
     }
+    if text.contains("SUBINCLUDE") {
+        if fs::write(out.join("chapters/intro.aux"), "% subinclude\n").is_err() {
+            fs::write(log, "! I can't write on file `chapters/intro.aux'.\nNo pages of output.\n").unwrap();
+            std::process::exit(1);
+        }
+    }
+    let parent_preamble = if text.contains("PARENTINPUT") {
+        match fs::read_to_string("../preamble.tex") {
+            Ok(p) => p,
+            Err(_) => {
+                fs::write(log, "! LaTeX Error: File `../preamble.tex' not found.\nNo pages of output.\n").unwrap();
+                std::process::exit(1);
+            }
+        }
+    } else {
+        String::new()
+    };
     let chapter = fs::read_to_string("chapter.tex");
     if text.contains("FAIL") || (text.contains("INCLUDE") && chapter.is_err()) {
         fs::write(log, "! Fixture compilation failed.\nNo pages of output.\n").unwrap();
@@ -93,10 +110,15 @@ fn main() {
         fs::write(out.join(stem).with_extension("bcf"), "BIB=refs\n").unwrap();
     }
     let bbl = fs::read_to_string(out.join(stem).with_extension("bbl")).unwrap_or_default();
-    let body = format!("engine={tool} {} {} {bbl}", text, chapter.unwrap_or_default());
+    let body = format!("engine={tool} {} {} {} {bbl}", text, chapter.unwrap_or_default(), parent_preamble);
     fs::write(out.join(stem).with_extension("pdf"), format!("%PDF-1.4\n/Type /Page\n{body}\n%%EOF\n")).unwrap();
     let cwd = env::current_dir().unwrap();
-    fs::write(out.join(stem).with_extension("synctex"), format!("SyncTeX Version:1\nInput:1:{}\nInput:2:{}\nContent:\n", cwd.join(&main).display(), cwd.join("chapter.tex").display())).unwrap();
+    let extra_sync = if text.contains("PARENTINPUT") {
+        format!("Input:3:{}\n", cwd.join("../preamble.tex").display())
+    } else {
+        String::new()
+    };
+    fs::write(out.join(stem).with_extension("synctex"), format!("SyncTeX Version:1\nInput:1:{}\nInput:2:{}\n{extra_sync}Content:\n", cwd.join(&main).display(), cwd.join("chapter.tex").display())).unwrap();
     let error = text.contains("ERROR_PDF") || foreign;
     let recoverable = if error { "! Undefined control sequence.\n" } else { "" };
     // References settle once an earlier pass left the .aux.
@@ -172,12 +194,15 @@ impl Peer {
         };
         Self::spawn(root, out, command)
     }
-    fn spawn(root: &Path, out: &Path, mut command: Command) -> Self {
+    fn spawn(root: &Path, out: &Path, command: Command) -> Self {
+        Self::spawn_main(root, "main.tex", out, command)
+    }
+    fn spawn_main(root: &Path, main: &str, out: &Path, mut command: Command) -> Self {
         fs::create_dir_all(out).unwrap();
         let mut child = command
             .arg("--root")
             .arg(root)
-            .args(["--main", "main.tex", "--out"])
+            .args(["--main", main, "--out"])
             .arg(out)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -754,6 +779,75 @@ fn file_symlink_alias_uses_canonical_buffer_override_and_closes_to_disk() {
     peer.release(&first);
     peer.update(2, json!([]), json!([alias]));
     assert!(body(&peer.published(2)).contains("disk chapter"));
+    peer.quit();
+}
+
+#[test]
+fn subdirectory_includes_mirror_directories_into_build_on_cold_and_warm_passes() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    fs::create_dir_all(root.join("chapters")).unwrap();
+    fs::write(root.join("chapters/intro.tex"), "Intro\n").unwrap();
+    fs::write(root.join("main.tex"), "SUBINCLUDE\n").unwrap();
+    let mut peer = Peer::new(&root, &temp.0.join("preview"), compiler());
+    peer.update(1, json!([]), json!([]));
+    let first = peer.published(1);
+    assert_eq!(first["errors"], 0, "{first}");
+    peer.release(&first);
+    // A second pass stays warm and must also tolerate a newly added directory.
+    fs::create_dir_all(root.join("appendix")).unwrap();
+    fs::write(root.join("appendix/a.tex"), "App\n").unwrap();
+    peer.update(2, json!([{ "path": root.join("main.tex"), "text": "SUBINCLUDE updated\n" }]), json!([]));
+    let second = peer.published(2);
+    assert_eq!(second["errors"], 0, "{second}");
+    assert!(peer.out.join("build/appendix").is_dir());
+    peer.quit();
+}
+
+#[test]
+fn nested_main_runs_from_its_folder_and_resolves_parent_inputs_and_synctex() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    fs::create_dir_all(root.join("tex/chapters")).unwrap();
+    fs::write(root.join("preamble.tex"), "PREAMBLE_OK").unwrap();
+    fs::write(root.join("tex/chapter.tex"), "CH").unwrap();
+    fs::write(root.join("tex/chapters/intro.tex"), "INTRO").unwrap();
+    fs::write(root.join("tex/main.tex"), "PARENTINPUT SUBINCLUDE\n").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pitex-preview"));
+    command.arg("--engine").arg(compiler());
+    let mut peer = Peer::spawn_main(&root, "tex/main.tex", &temp.0.join("preview"), command);
+    peer.update(1, json!([]), json!([]));
+    let published = peer.published(1);
+    assert_eq!(published["errors"], 0, "{published}");
+    assert!(body(&published).contains("PREAMBLE_OK"));
+    let sync = fs::read_to_string(published["synctex"].as_str().unwrap()).unwrap();
+    assert!(sync.contains(&root.join("preamble.tex").to_string_lossy().replace('\\', "/")), "{sync}");
+    assert!(sync.contains(&root.join("tex/main.tex").to_string_lossy().replace('\\', "/")), "{sync}");
+    peer.quit();
+}
+
+#[test]
+fn updated_disk_file_overwrites_snapshot_target_even_if_previous_copy_was_readonly() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let data = root.join("data.tex");
+    fs::write(&data, "v1").unwrap();
+    fs::write(root.join("main.tex"), "ok").unwrap();
+    let mut peer = Peer::new(&root, &temp.0.join("preview"), compiler());
+    peer.update(1, json!([]), json!([]));
+    let first = peer.published(1);
+    peer.release(&first);
+    // Simulate a read-only source file whose disk contents then change.
+    let snap_data = peer.out.join("sources/data.tex");
+    let mut perms = fs::metadata(&snap_data).unwrap().permissions();
+    perms.set_readonly(true);
+    let _ = fs::set_permissions(&snap_data, perms);
+    // Ensure disk stamp changes (size differs).
+    fs::write(&data, "v2-longer").unwrap();
+    peer.update(2, json!([]), json!([]));
+    let second = peer.published(2);
+    assert_eq!(second["errors"], 0, "{second}");
+    assert_eq!(fs::read_to_string(&snap_data).unwrap(), "v2-longer");
     peer.quit();
 }
 

@@ -432,8 +432,23 @@ pub fn unstage_no_head_args(path: &str) -> [String; 4] {
 pub fn stage_all_args() -> [&'static str; 2] {
     ["add", "--all"]
 }
-pub fn unstage_all_args() -> [&'static str; 1] {
-    ["reset"]
+/// Path-scoped unstage so an in-progress merge (`MERGE_HEAD`) is never
+/// silently dropped the way a pathless `git reset` would drop it.
+pub fn unstage_all_args() -> [&'static str; 4] {
+    ["restore", "--staged", "--", "."]
+}
+/// Unstages only the currently staged entries from `status` without touching
+/// unmerged conflict entries (`UU`, etc.) during a conflicted merge.
+/// Returns `None` when nothing is staged.
+pub fn unstage_all_staged_args(status: &GitStatus) -> Option<Vec<String>> {
+    if status.staged.is_empty() {
+        return None;
+    }
+    let mut args = vec!["restore".into(), "--staged".into(), "--".into()];
+    for change in &status.staged {
+        args.extend(unstage_pathspecs(change));
+    }
+    Some(args)
 }
 pub fn unstage_all_no_head_args() -> [&'static str; 4] {
     ["rm", "-r", "--cached", "."]
@@ -1408,7 +1423,7 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
         }
         let x = bytes[0] as char;
         let y = bytes[1] as char;
-        let source = if matches!(x, 'R' | 'C') {
+        let source = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
             fields.next()
         } else {
             None
@@ -1456,7 +1471,11 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
         if x != ' ' {
             staged.push(GitChange {
                 path: path.clone(),
-                original_path,
+                original_path: if matches!(x, 'R' | 'C') {
+                    original_path.clone()
+                } else {
+                    None
+                },
                 kind: kind_from(x),
                 staged: true,
             });
@@ -1464,7 +1483,11 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
         if y != ' ' {
             unstaged.push(GitChange {
                 path,
-                original_path: None,
+                original_path: if matches!(y, 'R' | 'C') {
+                    original_path
+                } else {
+                    None
+                },
                 kind: kind_from(y),
                 staged: false,
             });
@@ -2633,5 +2656,98 @@ mod tests {
         let last = "x\r<<<<<<< HEAD\rours\r=======\r>>>>>>> b";
         assert_eq!(resolve_conflict_at_line(last, 1, GitConflictChoice::Current).unwrap(), "x\rours");
         assert_eq!(resolve_conflict_at_line(last, 1, GitConflictChoice::Incoming).unwrap(), "x");
+    }
+
+    #[test]
+    fn unstage_all_args_preserves_merge_head_and_targets_staged_only() {
+        let args: Vec<String> = unstage_all_args().map(String::from).to_vec();
+        assert_eq!(args, ["restore", "--staged", "--", "."]);
+        assert!(!changes_worktree(&args));
+
+        let status = parse_status("## main\0M  methods.tex\0UU intro.tex\0", "");
+        let staged_only = unstage_all_staged_args(&status).unwrap();
+        assert_eq!(staged_only, ["restore", "--staged", "--", ":(literal)methods.tex"]);
+        assert!(!changes_worktree(&staged_only));
+
+        let empty = parse_status("## main\0UU intro.tex\0", "");
+        assert!(unstage_all_staged_args(&empty).is_none());
+
+        // Real git check: unstage_all_args keeps MERGE_HEAD, and unstage_all_staged_args
+        // also keeps conflicted entries unmerged so commit_steps stays blocked.
+        let dir = std::env::temp_dir().join(format!(
+            "pitex-git-core-r6-03-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |a: &[&str]| {
+            std::process::Command::new("git")
+                .args(a)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-b", "main", "-q"]).status.success());
+        std::fs::write(dir.join("intro.tex"), "base\n").unwrap();
+        std::fs::write(dir.join("methods.tex"), "base\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-qm", "base"]).status.success());
+        assert!(git(&["checkout", "-qb", "coauthor"]).status.success());
+        std::fs::write(dir.join("intro.tex"), "theirs\n").unwrap();
+        std::fs::write(dir.join("methods.tex"), "coauthor\n").unwrap();
+        assert!(git(&["commit", "-qam", "coauthor"]).status.success());
+        assert!(git(&["checkout", "-q", "main"]).status.success());
+        std::fs::write(dir.join("intro.tex"), "ours\n").unwrap();
+        assert!(git(&["commit", "-qam", "ours"]).status.success());
+        let _ = git(&["merge", "coauthor"]);
+        assert!(dir.join(".git/MERGE_HEAD").exists());
+
+        // First: unstage_all_staged_args unstages methods.tex while preserving both MERGE_HEAD and UU intro.tex.
+        let raw = git(&["status", "--porcelain=v1", "-z", "-b"]).stdout;
+        let parsed = parse_status(&raw, "");
+        let cmd = unstage_all_staged_args(&parsed).unwrap();
+        let cmd_refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        assert!(git(&cmd_refs).status.success());
+        assert!(dir.join(".git/MERGE_HEAD").exists(), "MERGE_HEAD must survive unstage");
+        let after_raw = git(&["status", "--porcelain=v1", "-z", "-b"]).stdout;
+        let after = parse_status(&after_raw, "");
+        assert!(after.staged.is_empty());
+        assert!(after.unstaged.iter().any(|c| c.path == "intro.tex" && c.kind == GitChangeKind::Conflicted));
+        assert!(!after.has_committable_changes());
+
+        // Second: path-scoped unstage_all_args() also preserves MERGE_HEAD.
+        assert!(git(&unstage_all_args()).status.success());
+        assert!(dir.join(".git/MERGE_HEAD").exists(), "MERGE_HEAD must survive unstage_all_args");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_parses_worktree_rename_and_copy_without_spurious_staged_row() {
+        let status = parse_status("## main\0 R new.tex\0my chapter.tex\0 C dup.tex\0src file.tex\0", "");
+        assert!(status.staged.is_empty(), "worktree rename/copy must not create staged rows: {:?}", status.staged);
+        assert_eq!(status.unstaged.len(), 2);
+        assert_eq!(status.unstaged[0].path, "new.tex");
+        assert_eq!(status.unstaged[0].original_path.as_deref(), Some("my chapter.tex"));
+        assert_eq!(status.unstaged[0].kind, GitChangeKind::Renamed);
+        assert!(!status.unstaged[0].staged);
+        assert_eq!(status.unstaged[1].path, "dup.tex");
+        assert_eq!(status.unstaged[1].original_path.as_deref(), Some("src file.tex"));
+        assert_eq!(status.unstaged[1].kind, GitChangeKind::Copied);
+        assert!(!status.unstaged[1].staged);
+        assert_eq!(
+            commit_steps(&status, "rename"),
+            Some(vec![
+                untrack_live_output_args().map(String::from).to_vec(),
+                commit_args("rename", true),
+            ])
+        );
     }
 }

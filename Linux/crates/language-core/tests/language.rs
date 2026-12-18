@@ -845,3 +845,64 @@ fn bibtex_matches_parity_across_ascii_and_unicode() {
         }
     }
 }
+
+#[test]
+fn bibtex_percent_inside_field_does_not_mark_entry_unclosed_or_hide_indented_entry() {
+    let bib = "\
+@article{a,
+  title = {100% accuracy},
+  url = {https://example.org/a%20b}
+}
+  @article{b,
+    title = {Indented Entry}
+  }
+@article{c,
+  title = {Third}
+}
+";
+    let snap = LanguageFileSnapshot::new("refs.bib", 1, bib, TeXDialect::Bibtex).unwrap();
+    let index = ProjectLanguageIndex::new(vec![snap]).unwrap();
+    let keys: Vec<String> = index.bibliography().into_iter().map(|(_, e)| e.key).collect();
+    assert_eq!(keys, vec!["a", "b", "c"]);
+    assert!(index.diagnostics().is_empty(), "unexpected diagnostics: {:?}", index.diagnostics());
+}
+
+#[test]
+fn dollar_inside_verbatim_listing_does_not_break_marks_or_folding() {
+    let doc = "\
+\\begin{document}
+\\section{Intro}
+\\begin{figure}
+\\begin{lstlisting}
+echo $HOME
+\\end{lstlisting}
+\\end{figure}
+\\begin{figure}
+After $x + y$ prose words here.
+\\end{figure}
+\\end{document}
+";
+    let tokens = DeterministicTeXLexer::tokenize(doc, TeXDialect::Latex);
+    let marks: Vec<String> = language_core::marks_of(&tokens)
+        .into_iter()
+        .map(|(_, m)| match m {
+            language_core::Mark::Begin(e) => format!("begin:{e}"),
+            language_core::Mark::End(e) => format!("end:{e}"),
+            language_core::Mark::Section(s, _) => format!("section:{s}"),
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        vec![
+            "begin:document",
+            "section:section",
+            "begin:figure",
+            "begin:lstlisting",
+            "end:lstlisting",
+            "end:figure",
+            "begin:figure",
+            "end:figure",
+            "end:document",
+        ]
+    );
+}

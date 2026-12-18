@@ -116,6 +116,14 @@ fn old_find_regions_with_tokens(text: &str, line_starts: &[(usize, usize)], toke
     }
     close_sections(&mut open_sections, &mut regions, -1, line_starts.len());
     regions.sort_by_key(|r| r.header_line);
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for region in &mut regions {
+        let count = seen.entry(region.signature.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            region.signature = format!("{}#{}", region.signature, *count);
+        }
+    }
     regions
 }
 

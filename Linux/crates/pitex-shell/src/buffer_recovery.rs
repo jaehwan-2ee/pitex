@@ -448,4 +448,52 @@ mod writer_tests {
         writer.close();
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// R6-59: a project whose folder name contains non-UTF-8 bytes still gets
+    /// crash recovery copies that round-trip through `Orphans::find`.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_project_root_records_and_recovers() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let base = std::env::temp_dir().join(format!("pitex-recovery-nonutf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let store = RecoveryStore::open(&base).unwrap();
+        let store_dir = store.dir().to_path_buf();
+        let writer = RecoveryWriter::new(store);
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("main").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
+        };
+        let session = DocumentSession::new(&file, "saved".to_string(), None);
+        edit(&session, "unsaved draft in non-utf8 root");
+
+        let root = PathBuf::from(OsString::from_vec(b"/tmp/pitex-proj-\xff\xfe".to_vec()));
+        assert!(writer.record(Some((root.clone(), vec![session.snapshot()])), true));
+
+        let copies: Vec<PathBuf> = std::fs::read_dir(&store_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(copies.len(), 1);
+
+        // Simulate a crash by dropping the writer without calling `close()`,
+        // then wait for the worker thread to release the store lock.
+        drop(writer);
+        let mut orphans = document_session_core::Orphans::find(&base, None);
+        for _ in 0..50 {
+            if !orphans.buffers.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            orphans = document_session_core::Orphans::find(&base, None);
+        }
+        assert_eq!(orphans.buffers.len(), 1);
+        assert_eq!(orphans.buffers[0].root, root);
+        assert_eq!(orphans.buffers[0].path, "main.tex");
+        assert_eq!(orphans.buffers[0].text, "unsaved draft in non-utf8 root");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

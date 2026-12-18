@@ -153,6 +153,31 @@ pub fn build_console(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Wid
     root.upcast()
 }
 
+/// Guards against infinite shell respawn loops when `$SHELL` exits immediately.
+struct ShellRespawnGuard {
+    last_spawn: std::time::Instant,
+    consecutive_fast_exits: u32,
+}
+
+impl ShellRespawnGuard {
+    const FAST_EXIT_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+    const MAX_FAST_EXITS: u32 = 3;
+
+    fn new(now: std::time::Instant) -> Self {
+        Self { last_spawn: now, consecutive_fast_exits: 0 }
+    }
+
+    fn should_respawn(&mut self, now: std::time::Instant) -> bool {
+        if now.saturating_duration_since(self.last_spawn) < Self::FAST_EXIT_WINDOW {
+            self.consecutive_fast_exits = self.consecutive_fast_exits.saturating_add(1);
+        } else {
+            self.consecutive_fast_exits = 0;
+        }
+        self.last_spawn = now;
+        self.consecutive_fast_exits < Self::MAX_FAST_EXITS
+    }
+}
+
 fn build_terminal_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget {
     let terminal = compat::ShellTerminal::new();
     let widget = terminal.widget();
@@ -172,8 +197,25 @@ fn build_terminal_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
         let state = state.clone();
         terminal.spawn_shell(dir.as_deref(), move |ok| with_state_mut(&state, move |s| s.terminal_running = ok));
     }
-    terminal.connect_exited(|term| {
+    let respawn_guard = std::sync::Mutex::new(ShellRespawnGuard::new(std::time::Instant::now()));
+    terminal.connect_exited(move |term| {
         term.feed("\r\n\x1b[90m(shell exited)\x1b[0m\r\n");
+        let should_respawn = respawn_guard
+            .lock()
+            .map(|mut guard| guard.should_respawn(std::time::Instant::now()))
+            .unwrap_or(false);
+        let dir = STATE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .and_then(|s| s.try_borrow().ok())
+                .and_then(|s| s.model.project_url.clone())
+        });
+        with_app_state_mut(|s| s.terminal_running = false);
+        if should_respawn {
+            term.spawn_shell(dir.as_deref(), move |ok| {
+                with_app_state_mut(move |s| s.terminal_running = ok);
+            });
+        }
     });
     ui.terminal.replace(Some(terminal));
     widget
@@ -367,6 +409,7 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
     let changes_model = crate::git_list::GitList::new();
     let selection = gtk4::NoSelection::new(Some(changes_model.clone()));
     let factory = gtk4::SignalListItemFactory::new();
+    let state_for_bind = state.clone();
     factory.connect_bind(move |_, object| {
         use crate::git_list::Row;
         let item = object.downcast_ref::<gtk4::ListItem>().unwrap();
@@ -387,7 +430,13 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
                 &tr(lang, if *staged { "git.unstage_all" } else { "git.stage_all" }),
                 if *staged { AppState::git_unstage_all } else { AppState::git_stage_all },
             ).upcast(),
-            Row::Change(change) => git_change_row(change, lang).upcast(),
+            Row::Change(change) => {
+                let openable = state_for_bind
+                    .try_borrow()
+                    .ok()
+                    .is_some_and(|s| s.model.git_change_openable_path(change).is_some());
+                git_change_row_with_openable(change, lang, openable).upcast()
+            }
         };
         item.set_child(Some(&child));
     });
@@ -433,7 +482,9 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
             let Ok(mut s) = state.try_borrow_mut() else {
                 return;
             };
-            s.model.git_commit_message = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
+            s.model.set_git_commit_message(
+                b.text(&b.start_iter(), &b.end_iter(), false).to_string(),
+            );
             s.refresh_git_commit_button();
         });
     }
@@ -616,7 +667,12 @@ pub(crate) fn git_section_row(
 /// One `GitChange` row — badge letter, file name, path, and the
 /// open-file + stage/unstage + discard actions (row activation opens
 /// the working-tree diff).
+#[allow(dead_code)]
 pub(crate) fn git_change_row(change: &GitChange, lang: &str) -> gtk4::Box {
+    git_change_row_with_openable(change, lang, true)
+}
+
+fn git_change_row_with_openable(change: &GitChange, lang: &str, openable: bool) -> gtk4::Box {
     let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     hbox.set_margin_start(8);
     hbox.set_margin_end(8);
@@ -665,7 +721,7 @@ pub(crate) fn git_change_row(change: &GitChange, lang: &str) -> gtk4::Box {
     let change = change.clone();
     // Cloned before the toggle closure moves `change` — discard renders last.
     let discard_change = change.clone();
-    {
+    if openable {
         // ↗ opens the file itself — row activation shows its diff.
         let change = change.clone();
         let open = gtk4::Button::from_icon_name("document-open-symbolic");
@@ -4684,10 +4740,11 @@ fn shortcuts_page(
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
-        let (recording, refresh, edit, win_weak, page_weak) = (
+        let (recording, refresh, edit, keymap, win_weak, page_weak) = (
             recording.clone(),
             refresh.clone(),
             edit.clone(),
+            keymap.clone(),
             window.downgrade(),
             page.downgrade(),
         );
@@ -4728,7 +4785,11 @@ fn shortcuts_page(
                 };
                 if let Some(accel) = keybindings::canonical(&gtk4::accelerator_name(base_key, mods)) {
                     recording.set(None);
-                    edit(id, Box::new(move |keys| keys.assign(id, &accel)));
+                    if keymap.borrow().is_reserved(&accel) {
+                        refresh(Some((id, format!("{} is reserved", keybindings::label(&[accel])))));
+                    } else {
+                        edit(id, Box::new(move |keys| keys.assign(id, &accel)));
+                    }
                 }
             }
             // A lone modifier or an unmodified key keeps listening.
@@ -5228,4 +5289,60 @@ fn picks_len(list: &gtk4::ListBox) -> i32 {
         count += 1;
     }
     count
+}
+
+#[cfg(test)]
+mod wave3b_pane_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// R6-41: normal shell exits respawn indefinitely; rapid consecutive crashes
+    /// stop after MAX_FAST_EXITS so a broken `$SHELL` never spins.
+    #[test]
+    fn shell_respawn_guard_respawns_normal_exits_and_caps_rapid_crash_loops() {
+        let t0 = Instant::now();
+        let mut guard = ShellRespawnGuard::new(t0);
+        // Normal exit after running a sign-in script (> 500ms) always respawns.
+        let t1 = t0 + Duration::from_secs(2);
+        assert!(guard.should_respawn(t1));
+        // Even a quick exit right after (e.g. fast `bash script && exit`) respawns.
+        let t2 = t1 + Duration::from_millis(50);
+        assert!(guard.should_respawn(t2));
+        let t3 = t2 + Duration::from_millis(50);
+        assert!(guard.should_respawn(t3));
+        // Third rapid consecutive exit stops respawning.
+        let t4 = t3 + Duration::from_millis(50);
+        assert!(!guard.should_respawn(t4));
+        // Once enough time passes, respawning is allowed again.
+        let t5 = t4 + Duration::from_secs(2);
+        assert!(guard.should_respawn(t5));
+    }
+
+    /// R6B-38: `git_change_row_with_openable` omits the Open File button when
+    /// the change is outside the open subproject.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn git_change_row_omits_open_button_when_not_openable() {
+        gtk4::init().unwrap();
+        let change = GitChange {
+            path: "notes.tex".into(),
+            original_path: None,
+            kind: GitChangeKind::Modified,
+            staged: false,
+        };
+        let has_open_button = |row: &gtk4::Box| {
+            let mut child = row.first_child();
+            while let Some(widget) = child {
+                if let Ok(btn) = widget.clone().downcast::<gtk4::Button>() {
+                    if btn.icon_name().as_deref() == Some("document-open-symbolic") {
+                        return true;
+                    }
+                }
+                child = widget.next_sibling();
+            }
+            false
+        };
+        assert!(has_open_button(&git_change_row_with_openable(&change, "en", true)));
+        assert!(!has_open_button(&git_change_row_with_openable(&change, "en", false)));
+    }
 }
