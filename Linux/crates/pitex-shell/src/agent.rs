@@ -50,15 +50,25 @@ pub mod pi_paths {
     pub fn skills_directory() -> PathBuf {
         agent_directory().join("skills")
     }
-    pub fn runtime_directory() -> PathBuf {
+    /// App-owned parent for managed runtimes (`pi-runtime`, `node`). When
+    /// `PI_CODING_AGENT_DIR` is overridden (e.g. `/home/user/agent`), keep
+    /// managed directories inside it rather than climbing to its parent where
+    /// an unrelated `/home/user/node` project may live.
+    fn managed_root() -> PathBuf {
+        if std::env::var_os("PI_CODING_AGENT_DIR").is_some_and(|v| !v.is_empty()) {
+            return agent_directory().join(".pitex-managed");
+        }
         agent_directory()
             .parent()
-            .map(|p| p.join("pi-runtime"))
-            .unwrap_or_else(|| PathBuf::from("pi-runtime"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+    pub fn runtime_directory() -> PathBuf {
+        managed_root().join("pi-runtime")
     }
     /// Node.js that Pitex installs for itself (`pi_installer::install_pinned_node`).
     pub fn pinned_node_directory() -> PathBuf {
-        runtime_directory().with_file_name("node")
+        managed_root().join("node")
     }
     /// The pinned Node's executable directory (Windows archives have no bin/).
     pub fn pinned_node_bin() -> PathBuf {
@@ -1402,10 +1412,25 @@ impl PiAgentProcess {
 
         let stdout_thread = std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            while let Some(line) = next_agent_stdout_line(&mut reader, 4 * 1024 * 1024) {
-                if let Ok(value) = serde_json::from_slice::<Value>(&line) {
-                    if let Some(object) = value.as_object() {
-                        if let Some(event) = PiRPCEvent::new(object.clone()) {
+            while let Some(item) = next_agent_stdout_line(&mut reader, AGENT_STDOUT_LINE_CAP) {
+                match item {
+                    AgentStdoutLine::Line(line) => {
+                        if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                            if let Some(object) = value.as_object() {
+                                if let Some(event) = PiRPCEvent::new(object.clone()) {
+                                    if event_tx.send(event).is_err() {
+                                        break;
+                                    }
+                                    crate::app_ui::wake_agent();
+                                }
+                            }
+                        }
+                    }
+                    AgentStdoutLine::TooLong => {
+                        let mut object = Map::new();
+                        object.insert("type".into(), Value::String("line_too_long".into()));
+                        object.insert("limitBytes".into(), Value::from(AGENT_STDOUT_LINE_CAP as u64));
+                        if let Some(event) = PiRPCEvent::new(object) {
                             if event_tx.send(event).is_err() {
                                 break;
                             }
@@ -1566,7 +1591,7 @@ mod process_group_tests {
                 late_write.to_string_lossy().into_owned(),
                 ready.to_string_lossy().into_owned(),
             ],
-            &std::env::vars().collect(),
+            &utf8_env_vars(),
         ).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !ready.exists() && std::time::Instant::now() < deadline {
@@ -1587,7 +1612,7 @@ mod process_group_tests {
             Path::new("/bin/sh"),
             &std::env::temp_dir(),
             &["-c".into(), "sleep 30".into()],
-            &std::env::vars().collect(),
+            &utf8_env_vars(),
         ).unwrap());
         let command = PiRPCCommand::Prompt {
             message: "x".repeat(4 * 1024 * 1024),
@@ -1930,13 +1955,21 @@ pub fn session_matches(title: &str, query: &str) -> bool {
 }
 
 /// Each project's conversations live in their own folder (`--session-dir`),
-/// so the history list only shows this project's chats.
+/// so the history list only shows this project's chats. A short SHA-256 suffix
+/// keeps paths that differ only in punctuation distinct and bounds the folder
+/// name well below NAME_MAX (255 bytes) even for long CJK paths.
 pub fn session_directory(root: &Path) -> PathBuf {
-    let name: String = root
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect();
+    let digest = tex_domain::sha256(root.as_os_str().as_encoded_bytes());
+    let suffix: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let mut prefix = String::new();
+    for c in root.to_string_lossy().chars() {
+        let mapped = if c.is_ascii_alphanumeric() { c } else { '-' };
+        if prefix.len() + mapped.len_utf8() > 100 {
+            break;
+        }
+        prefix.push(mapped);
+    }
+    let name = format!("{prefix}-{suffix}");
     pi_paths::agent_directory().join("pitex-sessions").join(name)
 }
 
@@ -1969,23 +2002,42 @@ fn user_prompt_text(message: &Map<String, Value>) -> String {
 }
 
 /// Title = the first prompt as typed; sessions without one are skipped.
-/// Only the head of the file is read — later tool output can be large.
+/// Opens only regular files (non-blocking, so a FIFO in the session directory
+/// cannot wedge the app) and reads whole lines bounded by line count so a
+/// first message carrying large base64 images is not truncated mid-line.
 fn session_summary(path: &Path) -> Option<AgentSessionSummary> {
-    let mut head = Vec::new();
-    std::fs::File::open(path).ok()?.take(512 * 1024).read_to_end(&mut head).ok()?;
-    let head = String::from_utf8_lossy(&head);
-    let title = head.lines().find_map(|line| {
-        let entry: Value = serde_json::from_str(line).ok()?;
-        let message = entry.get("message")?.as_object()?;
-        (entry.get("type")?.as_str()? == "message" && message.get("role")?.as_str()? == "user")
-            .then(|| user_prompt_text(message))
-    })?;
+    const MAX_HEADER_LINES: usize = 128;
+    let file = document_session_core::open_regular_file(path).ok()?;
+    let modified = file.metadata().and_then(|m| m.modified()).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut title = None;
+    for _ in 0..MAX_HEADER_LINES {
+        let Some(item) = next_agent_stdout_line(&mut reader, AGENT_STDOUT_LINE_CAP) else {
+            break;
+        };
+        let AgentStdoutLine::Line(bytes) = item else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(message) = entry.get("message").and_then(|m| m.as_object()) else {
+            continue;
+        };
+        if entry.get("type").and_then(|t| t.as_str()) == Some("message")
+            && message.get("role").and_then(|r| r.as_str()) == Some("user")
+        {
+            title = Some(user_prompt_text(message));
+            break;
+        }
+    }
+    let title = title?;
     if title.is_empty() {
         return None;
     }
     Some(AgentSessionSummary {
         path: path.to_path_buf(),
-        modified: std::fs::metadata(path).and_then(|m| m.modified()).ok()?,
+        modified,
         title: title.chars().take(120).collect(),
         source: session_source(path),
     })
@@ -2202,6 +2254,15 @@ pub struct AgentCoordinator {
     launch_idle: bool,
     /// A launch reopened a chat: the queue drains once its messages are loaded.
     drain_after_reload: bool,
+    /// Config files changed mid-turn: restart once the running turn finishes.
+    pending_restart: bool,
+    /// When true, `drain_queue` defers dispatch to the host (`drain_pending()` /
+    /// `flush_pending_drain()`) so the host can refresh editor context and save
+    /// dirty buffers at dispatch time.
+    pub defer_drain_to_host: bool,
+    drain_pending: bool,
+    /// Background history-folder scan result (off the GTK thread).
+    history_rx: Option<Receiver<Vec<AgentSessionSummary>>>,
     #[cfg(test)]
     model_requests: Vec<(String, String)>,
 }
@@ -2349,6 +2410,10 @@ impl AgentCoordinator {
             catalog_commit_pending: false,
             launch_idle: false,
             drain_after_reload: false,
+            pending_restart: false,
+            defer_drain_to_host: false,
+            drain_pending: false,
+            history_rx: None,
             #[cfg(test)]
             model_requests: Vec::new(),
         }
@@ -2431,7 +2496,7 @@ impl AgentCoordinator {
         // connection state.
         std::thread::spawn(move || {
             let tools = PiToolchain::discover(
-                std::env::vars().collect(),
+                utf8_env_vars(),
                 &dirs::home_dir().unwrap_or_default(),
                 &PiToolchain::SYSTEM_DIRECTORIES,
             );
@@ -2444,6 +2509,7 @@ impl AgentCoordinator {
     /// Delivered on the UI thread when discovery completes — the awaited half of `prepareAgent`.
     /// `guard !Task.isCancelled` maps to the intentional-stop check.
     pub fn poll_toolchain(&mut self) {
+        self.poll_history();
         let Some(rx) = &self.toolchain_rx else { return };
         let Ok((tools, executable)) = rx.try_recv() else { return };
         self.toolchain_rx = None;
@@ -2672,7 +2738,11 @@ impl AgentCoordinator {
         self.retry_rewind = None;
         // A message cut off by the exit gets its final (non-streaming) render.
         self.finalize_entries();
+        self.pending_restart = false;
+        self.drain_pending = false;
+        self.history_rx = None;
         if !self.intentional_stop {
+            self.remember_resume_if_needed();
             self.connection = Connection::Failed("The agent process exited unexpectedly.".into());
             if !self.transcript.is_empty() {
                 self.push_turn_error(crate::turn_state::ErrorCode::Crashed, "The agent process exited unexpectedly.".into());
@@ -2704,8 +2774,20 @@ impl AgentCoordinator {
         self.rewind_offer = None;
         self.reopening = false;
         self.retry_rewind = None;
+        self.pending_restart = false;
+        self.drain_pending = false;
+        self.history_rx = None;
         self.finalize_entries();
         self.ui_revision += 1;
+    }
+
+    fn remember_resume_if_needed(&mut self) {
+        if !self.transcript.is_empty() && self.pending_resume.is_none() {
+            self.pending_resume = self
+                .session_file
+                .clone()
+                .filter(|path| session_source(path) == self.agent_provider && path.is_file());
+        }
     }
 
     /// Restart after provider/config changes — `shutdown` leaves
@@ -2713,12 +2795,7 @@ impl AgentCoordinator {
     /// the state is reset to `Idle` first.
     pub fn restart(&mut self) {
         // The old chat stays on screen; the same backend reopens it so the next message keeps its context.
-        if !self.transcript.is_empty() && self.pending_resume.is_none() {
-            self.pending_resume = self
-                .session_file
-                .clone()
-                .filter(|path| session_source(path) == self.agent_provider && path.is_file());
-        }
+        self.remember_resume_if_needed();
         self.shutdown();
         self.connection = Connection::Idle;
         self.intentional_stop = false;
@@ -2731,6 +2808,16 @@ impl AgentCoordinator {
             self.prepare();
         }
         self.ui_revision += 1;
+    }
+
+    /// Config-file reload: if a turn is running, postpone the restart until
+    /// `agent_end` so the active answer is not killed mid-stream.
+    pub fn restart_when_idle(&mut self) {
+        if self.is_running {
+            self.pending_restart = true;
+            return;
+        }
+        self.restart();
     }
 
     pub(crate) fn catalog_generation(&self) -> u64 {
@@ -2778,17 +2865,22 @@ impl AgentCoordinator {
         match effect {
             crate::catalog::PickEffect::None => {}
             crate::catalog::PickEffect::SetModel(model) => {
+                let encoded = crate::catalog::encode_model_preference(
+                    &self.agent_provider,
+                    &model.provider,
+                    &model.id,
+                );
                 if let Some(ticket) = self.switch_ticket.as_mut() {
                     if ticket.backend == self.agent_provider {
                         ticket.model = Some(model.clone());
-                        store.set_ai_default_model(&model.id);
+                        store.set_ai_default_model(&encoded);
                         self.preferred_model_id = None;
                         self.ui_revision += 1;
                         return;
                     }
                 }
-                store.set_ai_default_model(&model.id);
-                self.preferred_model_id = Some(model.id.clone());
+                store.set_ai_default_model(&encoded);
+                self.preferred_model_id = Some(encoded);
                 self.select_model(&Self::from_catalog(model));
             }
             crate::catalog::PickEffect::Switch { backend, model } => {
@@ -2812,7 +2904,9 @@ impl AgentCoordinator {
         });
         self.preferred_model_id = None;
         match &model {
-            Some(model) => store.set_ai_default_model(&model.id),
+            Some(model) => store.set_ai_default_model(
+                &crate::catalog::encode_model_preference(&backend, &model.provider, &model.id),
+            ),
             None => store.set_ai_default_model(""),
         }
         self.models.clear();
@@ -3254,9 +3348,38 @@ impl AgentCoordinator {
         self.ui_revision += 1;
     }
 
+    /// True when a queued message is ready for the host to refresh editor
+    /// context and persist dirty buffers before calling `flush_pending_drain`.
+    pub fn drain_pending(&self) -> bool {
+        self.drain_pending
+    }
+
+    /// Dispatches one queued message after the host has refreshed
+    /// `context_provider` and `persist_dirty_sessions`.
+    pub fn flush_pending_drain(&mut self) {
+        if !std::mem::take(&mut self.drain_pending) {
+            return;
+        }
+        self.drain_queue_now();
+    }
+
     /// One queued message per agent_end. A refused send goes back to the front
     /// (`handle_response`) and the queue waits for the user.
     fn drain_queue(&mut self) {
+        if self.pending_approval.is_some() || self.drain_request.is_some() {
+            return;
+        }
+        if self.queue.paused || self.queue.items.is_empty() {
+            return;
+        }
+        if self.defer_drain_to_host {
+            self.drain_pending = true;
+            return;
+        }
+        self.drain_queue_now();
+    }
+
+    fn drain_queue_now(&mut self) {
         if self.pending_approval.is_some() || self.drain_request.is_some() {
             return;
         }
@@ -3306,18 +3429,8 @@ impl AgentCoordinator {
         if self.is_branching() {
             return false;
         }
-        // A drained message gets its bubble once the backend accepts it (`handle_response`),
-        // so a refused one, back at the front of the queue, does not leave a duplicate.
-        if id.is_none() {
-            self.push_user_entry(trimmed, images.clone());
-        }
-        if !steer {
-            self.last_sent = Some((trimmed.to_string(), images.clone()));
-            // A new message replaces a crash Retry still waiting for the relaunch.
-            self.pending_retry = false;
-            self.clear_retry_offers();
-        }
-        self.status_message = None;
+        // Save dirty sessions BEFORE adding the user bubble so a failed save
+        // never leaves an unsent message in the transcript.
         if let Some(persist) = &mut self.persist_dirty_sessions {
             if let Some(problem) = (persist)() {
                 self.push_entry(AgentTranscriptEntry {
@@ -3330,6 +3443,7 @@ impl AgentCoordinator {
                     images: Vec::new(),
                     meta: EntryMeta::None,
                 });
+                self.ui_revision += 1;
                 return false;
             }
         }
@@ -3343,17 +3457,26 @@ impl AgentCoordinator {
         // A drained message may meet pi still settling (retry, compaction):
         // followUp waits for it there, and the bridges ignore it when idle.
         let command = if steer {
-            PiRPCCommand::Steer { message, images }
+            PiRPCCommand::Steer { message, images: images.clone() }
         } else {
             PiRPCCommand::Prompt {
                 message,
-                images,
+                images: images.clone(),
                 streaming_behavior: (self.is_running || id.is_some()).then(|| "followUp".to_string()),
             }
         };
         // Unit tests have no child process; they read what would have gone out.
         #[cfg(test)]
         if self.process.is_none() {
+            if id.is_none() {
+                self.push_user_entry(trimmed, images.clone());
+            }
+            if !steer {
+                self.last_sent = Some((trimmed.to_string(), images));
+                self.pending_retry = false;
+                self.clear_retry_offers();
+            }
+            self.status_message = None;
             self.prompt_wire.push(command.object());
             self.ui_revision += 1;
             return true;
@@ -3367,11 +3490,13 @@ impl AgentCoordinator {
             }
             self.status_message = Some(self.not_running_message());
             self.context_sent.clear();
+            self.ui_revision += 1;
             return false;
         };
         if !process.is_running() {
             self.status_message = Some(self.not_running_message());
             self.context_sent.clear();
+            self.ui_revision += 1;
             return false;
         }
         let sent = match process.send(&command, id) {
@@ -3383,6 +3508,20 @@ impl AgentCoordinator {
                 false
             }
         };
+        if sent {
+            // A drained message gets its bubble once the backend accepts it (`handle_response`),
+            // so a refused one, back at the front of the queue, does not leave a duplicate.
+            if id.is_none() {
+                self.push_user_entry(trimmed, images.clone());
+            }
+            if !steer {
+                self.last_sent = Some((trimmed.to_string(), images));
+                // A new message replaces a crash Retry still waiting for the relaunch.
+                self.pending_retry = false;
+                self.clear_retry_offers();
+            }
+            self.status_message = None;
+        }
         self.ui_revision += 1;
         sent
     }
@@ -3419,6 +3558,15 @@ impl AgentCoordinator {
         if let Some(process) = &self.process {
             let _ = process.send(&PiRPCCommand::Abort, None);
         }
+        // Clear `is_running` locally so Stop always recovers even if the
+        // backend already ended the turn or its `agent_end` was lost.
+        self.is_running = false;
+        self.note_turn_duration();
+        self.finalize_entries();
+        if std::mem::take(&mut self.pending_restart) {
+            self.restart();
+            return;
+        }
         self.ui_revision += 1;
     }
     pub fn new_session(&mut self) {
@@ -3426,11 +3574,19 @@ impl AgentCoordinator {
             return;
         }
         self.deny_queued_approvals();
+        let was_running = self.is_running;
+        self.is_running = false;
+        self.turn_started = None;
+        self.finalize_entries();
         if !self.process.as_ref().is_some_and(|p| p.is_running()) {
+            self.ui_revision += 1;
             return;
         }
         self.clear_transcript();
         if let Some(process) = &self.process {
+            if was_running {
+                let _ = process.send(&PiRPCCommand::Abort, None);
+            }
             let _ = process.send(&PiRPCCommand::NewSession, None);
         }
         self.ui_revision += 1;
@@ -3576,20 +3732,42 @@ impl AgentCoordinator {
     }
 
     pub fn load_past_sessions(&mut self) {
-        let files = self
+        self.past_sessions = self
             .session_directory
             .as_deref()
-            .and_then(|d| std::fs::read_dir(d).ok())
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"));
-        // Mirrors of retired backends (direct Codex and Grok) cannot be opened from any setting.
-        self.past_sessions = files
-            .filter_map(|p| session_summary(&p))
-            .filter(|s| crate::settings::visible_agent_providers().any(|c| c.id == s.source))
-            .collect();
-        self.past_sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
+            .map(load_past_sessions_in)
+            .unwrap_or_default();
+    }
+
+    /// Scans `session_directory` on a background thread so opening History
+    /// never blocks the GTK main loop on slow disk I/O.
+    pub fn load_past_sessions_async(&mut self) {
+        let Some(dir) = self.session_directory.clone() else {
+            self.past_sessions.clear();
+            self.history_requested = true;
+            self.ui_revision += 1;
+            return;
+        };
+        let (tx, rx) = channel();
+        self.history_rx = Some(rx);
+        std::thread::spawn(move || {
+            let sessions = load_past_sessions_in(&dir);
+            let _ = tx.send(sessions);
+            crate::app_ui::wake_agent();
+        });
+    }
+
+    /// Delivers the background history scan when ready.
+    pub fn poll_history(&mut self) {
+        let Some(rx) = &self.history_rx else { return };
+        let Ok(sessions) = rx.try_recv() else { return };
+        self.history_rx = None;
+        if self.is_running {
+            return;
+        }
+        self.past_sessions = sessions;
+        self.history_requested = true;
+        self.ui_revision += 1;
     }
 
     /// Opens the history list. A bridge backend first mirrors sessions the
@@ -3611,9 +3789,16 @@ impl AgentCoordinator {
 
     fn show_history_now(&mut self) {
         self.refresh_request_id = None;
-        self.load_past_sessions();
-        self.history_requested = true;
-        self.ui_revision += 1;
+        #[cfg(test)]
+        {
+            self.load_past_sessions();
+            self.history_requested = true;
+            self.ui_revision += 1;
+        }
+        #[cfg(not(test))]
+        {
+            self.load_past_sessions_async();
+        }
     }
 
     /// A history row was picked. Another backend's conversation switches the
@@ -3815,7 +4000,24 @@ impl AgentCoordinator {
             return;
         }
         let Some(preferred) = self.preferred_model_id.clone() else { return };
-        let Some(model) = self.models.iter().find(|m| m.id == preferred).cloned() else {
+        let (pref_backend, pref_provider, pref_id) =
+            crate::catalog::decode_model_preference(&preferred);
+        if let Some(backend) = pref_backend.as_deref() {
+            if backend != self.agent_provider {
+                return;
+            }
+        }
+        let Some(model) = self
+            .models
+            .iter()
+            .find(|m| {
+                m.id == pref_id
+                    && pref_provider
+                        .as_deref()
+                        .is_none_or(|provider| m.provider == provider)
+            })
+            .cloned()
+        else {
             return;
         };
         self.preferred_model_id = None;
@@ -3851,7 +4053,35 @@ impl AgentCoordinator {
                 if let Some(cb) = &mut self.on_agent_activity_finished {
                     cb();
                 }
+                if std::mem::take(&mut self.pending_restart) {
+                    self.restart();
+                    return;
+                }
                 self.drain_queue();
+            }
+            "line_too_long" => {
+                let limit_mib = event
+                    .object
+                    .get("limitBytes")
+                    .and_then(|v| v.as_u64())
+                    .map(|b| b / (1024 * 1024))
+                    .unwrap_or((AGENT_STDOUT_LINE_CAP / (1024 * 1024)) as u64);
+                let message = format!(
+                    "The agent sent a response larger than {limit_mib} MiB, so it could not be read."
+                );
+                let was_running = self.is_running;
+                self.is_running = false;
+                self.note_turn_duration();
+                self.finalize_entries();
+                self.messages_request_id = None;
+                self.status_message = Some(message.clone());
+                if was_running || !self.transcript.is_empty() {
+                    self.push_turn_error(crate::turn_state::ErrorCode::Crashed, message);
+                }
+                if std::mem::take(&mut self.pending_restart) {
+                    self.restart();
+                    return;
+                }
             }
             "message_start" => self.handle_message_start(event),
             "usage_update" => self.usage.merge(&event.object),
@@ -4022,6 +4252,10 @@ impl AgentCoordinator {
             if is_model_settings_response {
                 self.model_settings_request_id = None;
                 self.is_updating_model_settings = false;
+                if event.response_command().as_deref() == Some("set_model") {
+                    // Do not let the recovery GetState immediately retry the rejected model.
+                    self.preferred_model_id = None;
+                }
                 if matches!(
                     event.response_command().as_deref(),
                     Some("set_model" | "set_thinking_level")
@@ -4855,16 +5089,24 @@ impl AgentCoordinator {
         self.ui_revision += 1;
     }
 
-    /// History-limit trimming — verbatim didSet semantics (indices reset).
+    /// History-limit trimming — shifts tracked row indices by the number of
+    /// dropped rows so active streaming/tool cards stay linked to their rows.
     fn push_entry(&mut self, entry: AgentTranscriptEntry) {
         self.transcript.push(entry);
         if self.transcript.len() > self.history_limit {
             let drop = self.transcript.len() - self.history_limit;
             self.dropped_prompts += self.transcript[..drop].iter().filter(|e| e.role == TranscriptRole::User).count();
             self.transcript.drain(..drop);
-            self.assistant_entry_index = None;
-            self.thinking_entry_index = None;
-            self.tool_index_by_call_id.clear();
+            self.assistant_entry_index = self.assistant_entry_index.and_then(|i| i.checked_sub(drop));
+            self.thinking_entry_index = self.thinking_entry_index.and_then(|i| i.checked_sub(drop));
+            self.tool_index_by_call_id.retain(|_, idx| {
+                if *idx >= drop {
+                    *idx -= drop;
+                    true
+                } else {
+                    false
+                }
+            });
         }
     }
 
@@ -5242,7 +5484,7 @@ pub mod pi_installer {
         let tools = match tools {
             Some(tools) => tools,
             None => {
-                discovered = PiToolchain::discover(std::env::vars().collect(),
+                discovered = PiToolchain::discover(super::utf8_env_vars(),
                     &dirs::home_dir().unwrap_or_default(), &PiToolchain::SYSTEM_DIRECTORIES);
                 &discovered
             }
@@ -5250,7 +5492,7 @@ pub mod pi_installer {
         let with_node;
         let tools = if tools.bun.is_none() && tools.npm_command(&[]).is_none() {
             install_pinned_node()?;
-            with_node = PiToolchain::discover(std::env::vars().collect(),
+            with_node = PiToolchain::discover(super::utf8_env_vars(),
                 &dirs::home_dir().unwrap_or_default(), &PiToolchain::SYSTEM_DIRECTORIES);
             &with_node
         } else {
@@ -5472,11 +5714,33 @@ pub mod pi_installer {
             }
             // C headers are only for native addons, which the install skips (--ignore-scripts).
             let _ = std::fs::remove_dir_all(unpacked.join("include"));
-            if target.exists() { std::fs::remove_dir_all(&target).map_err(|e| e.to_string())?; }
-            std::fs::rename(&unpacked, &target).map_err(|e| e.to_string())
+            replace_managed_node_dir(&unpacked, &target)
         })();
         let _ = std::fs::remove_dir_all(&staging);
         result
+    }
+
+    pub(super) const PINNED_NODE_MARKER: &str = ".pitex-managed-node";
+
+    /// Marks `unpacked` as Pitex-owned and moves it into `target`. Refuses to
+    /// delete any pre-existing `target` that does not carry Pitex's ownership
+    /// marker so an unrelated user directory can never be wiped out.
+    pub(super) fn replace_managed_node_dir(unpacked: &Path, target: &Path) -> Result<(), String> {
+        std::fs::write(unpacked.join(PINNED_NODE_MARKER), format!("{PINNED_NODE_VERSION}\n"))
+            .map_err(|e| e.to_string())?;
+        if target.exists() {
+            if !target.join(PINNED_NODE_MARKER).is_file() {
+                return Err(format!(
+                    "Refusing to replace {} because it was not created by Pitex.",
+                    target.display()
+                ));
+            }
+            std::fs::remove_dir_all(target).map_err(|e| e.to_string())?;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(unpacked, target).map_err(|e| e.to_string())
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -5530,22 +5794,100 @@ pub mod pi_installer {
             .map_err(|error| format!("The install command could not be started: {error}"))
     }
 
-    /// Copy bundled skills into the agent skills dir (replacing stale copies).
+    const BUNDLED_SKILL_MANIFEST: &str = ".pitex-bundled-manifest.json";
+
+    /// Sync bundled skills into the agent skills dir without deleting user
+    /// additions or overwriting user-modified files.
     pub fn install_bundled_skills() -> Result<(), String> {
         let Some(bundled) = bundled_skills_directory() else { return Ok(()) };
         let destination = pi_paths::skills_directory();
-        std::fs::create_dir_all(&destination).map_err(|e| e.to_string())?;
-        let entries = std::fs::read_dir(&bundled).map_err(|e| e.to_string())?;
+        install_bundled_skills_from(&bundled, &destination)
+    }
+
+    pub(super) fn install_bundled_skills_from(bundled: &Path, destination: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(destination).map_err(|e| e.to_string())?;
+        let entries = std::fs::read_dir(bundled).map_err(|e| e.to_string())?;
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
             }
             let target = destination.join(&name);
-            if target.exists() {
-                let _ = std::fs::remove_dir_all(&target);
+            sync_bundled_skill(&entry.path(), &target).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn sync_bundled_skill(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        let manifest_path = to.join(BUNDLED_SKILL_MANIFEST);
+        let prev_manifest: std::collections::HashMap<String, String> = std::fs::read(&manifest_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let mut bundled_files = std::collections::BTreeMap::<String, PathBuf>::new();
+        collect_relative_files(from, from, &mut bundled_files)?;
+
+        let mut new_manifest = std::collections::BTreeMap::<String, String>::new();
+        for (rel, src_path) in &bundled_files {
+            let dest_path = to.join(rel);
+            let src_bytes = std::fs::read(src_path)?;
+            let src_hash = hex(&tex_domain::sha256(&src_bytes));
+            if !dest_path.exists() {
+                if let Some(parent) = dest_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&dest_path, &src_bytes)?;
+                new_manifest.insert(rel.clone(), src_hash);
+            } else if dest_path.is_file() {
+                let dest_bytes = std::fs::read(&dest_path)?;
+                let dest_hash = hex(&tex_domain::sha256(&dest_bytes));
+                if dest_hash == src_hash {
+                    new_manifest.insert(rel.clone(), src_hash);
+                } else if prev_manifest.get(rel).is_some_and(|h| h == &dest_hash) {
+                    // Unmodified older bundled file: safe to update.
+                    std::fs::write(&dest_path, &src_bytes)?;
+                    new_manifest.insert(rel.clone(), src_hash);
+                }
+                // Otherwise the user created or edited this file: preserve it.
             }
-            copy_dir_all(&entry.path(), &target).map_err(|e| e.to_string())?;
+        }
+        // Remove obsolete bundled files only if the user has not modified them.
+        for (rel, old_hash) in &prev_manifest {
+            if bundled_files.contains_key(rel) {
+                continue;
+            }
+            let obsolete = to.join(rel);
+            if obsolete.is_file() {
+                if let Ok(bytes) = std::fs::read(&obsolete) {
+                    if hex(&tex_domain::sha256(&bytes)) == *old_hash {
+                        let _ = std::fs::remove_file(&obsolete);
+                    }
+                }
+            }
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(&new_manifest) {
+            let _ = std::fs::write(&manifest_path, json);
+        }
+        Ok(())
+    }
+
+    fn collect_relative_files(
+        root: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<String, PathBuf>,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                collect_relative_files(root, &path, out)?;
+            } else if entry.file_type()?.is_file() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let key = rel.to_string_lossy().replace('\\', "/");
+                    out.insert(key, path);
+                }
+            }
         }
         Ok(())
     }
@@ -5561,7 +5903,7 @@ pub mod pi_installer {
             return Err("Pitex Agent is not installed yet.".into());
         }
         let tools = PiToolchain::discover(
-            std::env::vars().collect(),
+            super::utf8_env_vars(),
             &dirs::home_dir().unwrap_or_default(),
             &PiToolchain::SYSTEM_DIRECTORIES,
         );
@@ -5627,7 +5969,7 @@ pub mod pi_installer {
         }
         std::fs::create_dir_all(pi_paths::agent_directory()).map_err(|e| e.to_string())?;
         let tools = PiToolchain::discover(
-            std::env::vars().collect(),
+            super::utf8_env_vars(),
             &dirs::home_dir().unwrap_or_default(),
             &PiToolchain::SYSTEM_DIRECTORIES,
         );
@@ -5667,6 +6009,22 @@ pub mod pi_installer {
         Ok(script_path)
     }
 
+    /// Builds the Windows `.bat` sign-in script with `chcp 65001 >nul` so
+    /// UTF-8 paths (e.g. non-ASCII user names) are decoded correctly by `cmd`
+    /// and keeps the banner text pure ASCII.
+    #[allow(dead_code)]
+    pub(super) fn format_windows_authentication_script(
+        agent_dir: &str,
+        path_env: &str,
+        action: &str,
+        command: &str,
+        launch_command: &str,
+    ) -> String {
+        format!(
+            "@echo off\r\nchcp 65001 >nul\r\nset \"PI_CODING_AGENT_DIR={agent_dir}\"\r\nset \"PATH={path_env}\"\r\necho Pitex Agent {action} - pick a provider.\r\necho If the provider list does not open on its own, type {command} and press Enter.\r\n{launch_command}\r\n"
+        )
+    }
+
     /// Windows counterpart — a `.bat` file typed into the embedded
     /// terminal's shell (`cmd` by default; an external emulator is the
     /// fallback). ConPTY gives `pi` a real console, so the `stty`/`script`
@@ -5685,11 +6043,12 @@ pub mod pi_installer {
             .collect::<Vec<_>>()
             .join(" ");
         let script_path = pi_paths::agent_directory().join(format!("Pitex Agent {action}.bat"));
-        let script = format!(
-            "@echo off\r\nset \"PI_CODING_AGENT_DIR={}\"\r\nset \"PATH={}\"\r\necho Pitex Agent {action} — pick a provider.\r\necho If the provider list does not open on its own, type {command} and press Enter.\r\n{}\r\n",
-            pi_paths::agent_directory().to_string_lossy(),
+        let script = format_windows_authentication_script(
+            &pi_paths::agent_directory().to_string_lossy(),
             tools.environment.get("PATH").map(String::as_str).unwrap_or_default(),
-            launch_command
+            action,
+            command,
+            &launch_command,
         );
         std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
         Ok(script_path)
@@ -5705,19 +6064,6 @@ pub mod pi_installer {
             }
             text[start..].to_string()
         }
-    }
-    fn copy_dir_all(from: &PathBuf, to: &PathBuf) -> std::io::Result<()> {
-        std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            let dest = to.join(entry.file_name());
-            if entry.file_type()?.is_dir() {
-                copy_dir_all(&entry.path(), &dest)?;
-            } else {
-                std::fs::copy(entry.path(), dest)?;
-            }
-        }
-        Ok(())
     }
 
     // Toolchain-discovery tests stage fake `#!/bin/sh` binaries and chmod
@@ -6620,7 +6966,41 @@ mod toolchain_tests {
 
 /// One stdout line. A line past `cap` is discarded through its newline
 /// and is not returned, so the next event stays aligned.
-fn next_agent_stdout_line(reader: &mut impl BufRead, cap: usize) -> Option<Vec<u8>> {
+/// Maximum JSONL protocol line accepted from the agent subprocess (64 MiB —
+/// comfortably above 8 × 5 MiB base64 image attachments plus JSON framing).
+const AGENT_STDOUT_LINE_CAP: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum AgentStdoutLine {
+    Line(Vec<u8>),
+    TooLong,
+}
+
+/// UTF-8 environment entries, skipping any key or value that is not valid
+/// UTF-8 (`std::env::vars()` panics on non-UTF-8 `PWD`, `OLDPWD`, etc.).
+pub(crate) fn utf8_env_vars() -> HashMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+fn load_past_sessions_in(dir: &Path) -> Vec<AgentSessionSummary> {
+    let files = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"));
+    // Mirrors of retired backends (direct Codex and Grok) cannot be opened from any setting.
+    let mut sessions: Vec<AgentSessionSummary> = files
+        .filter_map(|p| session_summary(&p))
+        .filter(|s| crate::settings::visible_agent_providers().any(|c| c.id == s.source))
+        .collect();
+    sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
+    sessions
+}
+
+fn next_agent_stdout_line(reader: &mut impl BufRead, cap: usize) -> Option<AgentStdoutLine> {
     loop {
         let mut line = Vec::new();
         let mut skipped = false;
@@ -6628,10 +7008,13 @@ fn next_agent_stdout_line(reader: &mut impl BufRead, cap: usize) -> Option<Vec<u
             let mut byte = [0u8; 1];
             match reader.read(&mut byte) {
                 Ok(0) | Err(_) => {
-                    if skipped || line.is_empty() {
+                    if skipped {
+                        return Some(AgentStdoutLine::TooLong);
+                    }
+                    if line.is_empty() {
                         return None;
                     }
-                    return Some(line);
+                    return Some(AgentStdoutLine::Line(line));
                 }
                 Ok(_) if byte[0] == b'\n' => break,
                 Ok(_) if skipped => {}
@@ -6644,13 +7027,16 @@ fn next_agent_stdout_line(reader: &mut impl BufRead, cap: usize) -> Option<Vec<u
                 }
             }
         }
+        if skipped {
+            return Some(AgentStdoutLine::TooLong);
+        }
         if line.last() == Some(&b'\r') {
             line.pop();
         }
-        if skipped || line.is_empty() {
+        if line.is_empty() {
             continue;
         }
-        return Some(line);
+        return Some(AgentStdoutLine::Line(line));
     }
 }
 
@@ -8246,14 +8632,24 @@ now please"), "the envelope wraps the text");
     }
 
     #[test]
-    fn a_line_over_the_cap_is_dropped_and_the_next_line_is_kept() {
+    fn a_line_over_the_cap_reports_too_long_and_the_next_line_is_kept() {
         let mut input = Vec::new();
         input.extend_from_slice(b"{\"ok\":1}\n");
         input.extend(std::iter::repeat(b'x').take(20));
         input.extend_from_slice(b"\n{\"ok\":2}\n");
         let mut reader = std::io::Cursor::new(input);
-        assert_eq!(next_agent_stdout_line(&mut reader, 8).unwrap(), b"{\"ok\":1}");
-        assert_eq!(next_agent_stdout_line(&mut reader, 8).unwrap(), b"{\"ok\":2}");
+        assert_eq!(
+            next_agent_stdout_line(&mut reader, 8),
+            Some(AgentStdoutLine::Line(b"{\"ok\":1}".to_vec()))
+        );
+        assert_eq!(
+            next_agent_stdout_line(&mut reader, 8),
+            Some(AgentStdoutLine::TooLong)
+        );
+        assert_eq!(
+            next_agent_stdout_line(&mut reader, 8),
+            Some(AgentStdoutLine::Line(b"{\"ok\":2}".to_vec()))
+        );
         assert!(next_agent_stdout_line(&mut reader, 8).is_none());
     }
 
@@ -9085,5 +9481,456 @@ mod branch_tests {
         agent.handle(&event(json!({"type": "response", "command": "fork_session", "id": "g", "success": false, "error": "boom"})));
         assert_eq!(agent.transcript.last().unwrap().text, "Could not fork the chat: boom");
         assert_eq!(agent.transcript.last().unwrap().status, TranscriptStatus::Failed);
+    }
+}
+
+#[cfg(test)]
+mod wave2d_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn event(value: Value) -> PiRPCEvent {
+        PiRPCEvent::new(value.as_object().unwrap().clone()).unwrap()
+    }
+
+    fn coordinator() -> AgentCoordinator {
+        AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()))
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pitex-w2d-{label}-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn line_too_long_ends_running_turn_and_stop_and_new_session_clear_is_running() {
+        // A 5 MiB protocol line (e.g. two 1.7 MiB screenshots echoed in agent_end)
+        // is accepted by the raised cap.
+        let mut big = Vec::with_capacity(5 * 1024 * 1024 + 32);
+        big.extend_from_slice(b"{\"type\":\"agent_end\",\"pad\":\"");
+        big.extend(std::iter::repeat(b'a').take(5 * 1024 * 1024));
+        big.extend_from_slice(b"\"}\n");
+        let mut cursor = std::io::Cursor::new(big);
+        assert!(matches!(
+            next_agent_stdout_line(&mut cursor, AGENT_STDOUT_LINE_CAP),
+            Some(AgentStdoutLine::Line(line)) if line.len() > 5 * 1024 * 1024
+        ));
+
+        // An over-cap line emits line_too_long, which ends the running turn with an error.
+        let mut agent = coordinator();
+        agent.handle(&event(json!({"type": "agent_start"})));
+        assert!(agent.is_running);
+        agent.handle(&event(json!({"type": "line_too_long", "limitBytes": AGENT_STDOUT_LINE_CAP as u64})));
+        assert!(!agent.is_running, "line_too_long must end the running turn");
+        assert!(agent.status_message.as_deref().is_some_and(|m| m.contains("MiB")));
+        assert!(agent.transcript.iter().any(|e| e.status == TranscriptStatus::Failed));
+
+        // Stop clears is_running on its own even without a subsequent agent_end.
+        agent.handle(&event(json!({"type": "agent_start"})));
+        assert!(agent.is_running);
+        agent.stop();
+        assert!(!agent.is_running, "stop must clear is_running locally");
+
+        // New chat clears is_running on its own even without a subsequent agent_end.
+        agent.handle(&event(json!({"type": "agent_start"})));
+        assert!(agent.is_running);
+        agent.new_session();
+        assert!(!agent.is_running, "new_session must clear is_running locally");
+    }
+
+    #[test]
+    fn restart_when_idle_postpones_until_agent_end_without_killing_turn() {
+        let mut agent = coordinator();
+        agent.connection = Connection::Ready;
+        agent.push_user_entry("Rewrite the abstract.", Vec::new());
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.handle(&event(json!({"type": "message_start", "message": {"role": "assistant"}})));
+        agent.handle(&event(json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Draft answer."}})));
+
+        agent.restart_when_idle();
+        assert!(agent.is_running, "config change must not kill a running turn");
+        assert!(agent.pending_restart);
+        assert_eq!(agent.connection, Connection::Ready);
+        assert_eq!(agent.transcript.last().unwrap().text, "Draft answer.");
+
+        agent.handle(&event(json!({"type": "agent_end", "outcome": "completed"})));
+        assert!(!agent.is_running);
+        assert!(!agent.pending_restart, "postponed restart must run once agent_end arrives");
+        assert_eq!(agent.connection, Connection::Idle);
+        assert_eq!(agent.transcript.last().unwrap().text, "Draft answer.");
+    }
+
+    #[test]
+    fn deferred_queue_drain_uses_fresh_context_and_persists_at_dispatch_time() {
+        let mut agent = coordinator();
+        agent.defer_drain_to_host = true;
+        agent.capabilities = AgentCapabilities { steer: true, images: true, ..Default::default() };
+        let doc = Rc::new(RefCell::new("TWO".to_string()));
+        let doc_reader = doc.clone();
+        agent.context_provider = Some(Box::new(move || AgentContextSnapshot {
+            active_path: Some("main.tex".into()),
+            active_text: Some(doc_reader.borrow().clone()),
+            ..Default::default()
+        }));
+        let saves = Rc::new(RefCell::new(0usize));
+        let saves_writer = saves.clone();
+        agent.persist_dirty_sessions = Some(Box::new(move || {
+            *saves_writer.borrow_mut() += 1;
+            None
+        }));
+
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.submit("check doc", Vec::new(), false);
+        assert!(agent.prompt_wire.is_empty());
+
+        // Turn finishes: host is signaled to refresh context and persist before dispatch.
+        agent.handle(&event(json!({"type": "agent_end"})));
+        assert!(agent.drain_pending());
+        assert!(agent.prompt_wire.is_empty());
+
+        // Host updates the document context and flushes the drain.
+        *doc.borrow_mut() = "THREE".to_string();
+        agent.flush_pending_drain();
+        assert!(!agent.drain_pending());
+        assert_eq!(*saves.borrow(), 1, "queued message must persist dirty buffers at dispatch time");
+        assert_eq!(agent.prompt_wire.len(), 1);
+        let wire = agent.prompt_wire[0]["message"].as_str().unwrap();
+        assert!(wire.contains("THREE") && !wire.contains("TWO"), "wire carried stale context: {wire}");
+    }
+
+    #[test]
+    fn tool_cards_finish_after_history_limit_trims_earlier_rows() {
+        let mut agent = coordinator();
+        agent.history_limit = 50;
+        for i in 0..55 {
+            agent.push_user_entry(&format!("old {i}"), Vec::new());
+        }
+        agent.handle(&event(json!({"type": "tool_execution_start", "toolCallId": "read-a", "toolName": "read", "args": {"path": "a.tex"}})));
+        agent.handle(&event(json!({"type": "tool_execution_start", "toolCallId": "read-b", "toolName": "read", "args": {"path": "b.tex"}})));
+        agent.handle(&event(json!({"type": "tool_execution_end", "toolCallId": "read-a", "toolName": "read", "isError": false, "result": {"content": [{"type": "text", "text": "alpha"}]}})));
+        agent.handle(&event(json!({"type": "tool_execution_end", "toolCallId": "read-b", "toolName": "read", "isError": false, "result": {"content": [{"type": "text", "text": "beta"}]}})));
+
+        let tools: Vec<_> = agent
+            .transcript
+            .iter()
+            .filter(|e| e.role == TranscriptRole::Tool)
+            .map(|e| (e.status, e.detail.clone()))
+            .collect();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].0, TranscriptStatus::Done, "read-a must not stay Running after trimming");
+        assert_eq!(tools[1].0, TranscriptStatus::Done, "read-b must finish too");
+        assert!(tools[0].1.contains("alpha"));
+        assert!(tools[1].1.contains("beta"));
+    }
+
+    #[test]
+    fn process_did_exit_sets_pending_resume_when_transcript_is_on_screen() {
+        let dir = temp_dir("crash-resume");
+        let session = dir.join("pi-session.jsonl");
+        std::fs::write(
+            &session,
+            "{\"type\":\"session\",\"version\":1,\"id\":\"s1\",\"cwd\":\"/p\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+        )
+        .unwrap();
+
+        let mut agent = coordinator();
+        agent.push_user_entry("hi", Vec::new());
+        agent.session_file = Some(session.clone());
+        agent.intentional_stop = false;
+        agent.process_did_exit();
+
+        assert_eq!(
+            agent.pending_resume.as_deref(),
+            Some(session.as_path()),
+            "a crash with a transcript on screen must schedule resume for the next launch"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_summary_reads_first_user_message_with_large_image_over_512kib() {
+        let dir = temp_dir("large-image-history");
+        let path = dir.join("chat.jsonl");
+        let big_b64 = "A".repeat(650 * 1024);
+        let line1 = "{\"type\":\"session\",\"version\":1,\"id\":\"s1\",\"cwd\":\"/p\"}";
+        let line2 = json!({
+            "type": "message",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "image", "mimeType": "image/png", "data": big_b64},
+                    {"type": "text", "text": "describe figure"}
+                ]
+            }
+        })
+        .to_string();
+        std::fs::write(&path, format!("{line1}\n{line2}\n")).unwrap();
+
+        let summary = session_summary(&path).expect("chat with 650 KiB image must appear in History");
+        assert_eq!(summary.title, "describe figure");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_authentication_script_switches_to_utf8_code_page_and_uses_ascii_banner() {
+        let script = pi_installer::format_windows_authentication_script(
+            r"C:\Users\Jörg\pitex\pi",
+            r"C:\Users\Jörg\node;C:\Windows\System32",
+            "Login",
+            "/login",
+            r#""C:\Users\Jörg\node\node.exe" "cli.js""#,
+        );
+        assert!(script.starts_with("@echo off\r\nchcp 65001 >nul\r\n"), "{script}");
+        assert!(script.contains(r#"set "PI_CODING_AGENT_DIR=C:\Users\Jörg\pitex\pi""#));
+        assert!(!script.contains('—'), "banner must stay ASCII: {script}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn utf8_env_vars_skips_non_utf8_values_without_panicking() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let _env = pi_installer::tests::env_lock();
+        let key = "PITEX_TEST_NONUTF8_VAR";
+        std::env::set_var(key, OsStr::from_bytes(b"/tmp/caf\xe9"));
+        let vars = utf8_env_vars();
+        std::env::remove_var(key);
+        assert!(!vars.contains_key(key), "non-UTF-8 value must be skipped instead of panicking");
+    }
+
+    #[test]
+    fn failed_persist_does_not_leave_unsent_user_message_in_transcript() {
+        let mut agent = coordinator();
+        agent.persist_dirty_sessions = Some(Box::new(|| Some("disk full".into())));
+        agent.submit("do not ghost me", Vec::new(), false);
+
+        assert!(agent.prompt_wire.is_empty());
+        assert!(
+            !agent.transcript.iter().any(|e| e.role == TranscriptRole::User),
+            "unsent message must not appear in transcript as sent"
+        );
+        assert_eq!(agent.transcript.len(), 1);
+        assert_eq!(agent.transcript[0].role, TranscriptRole::Notice);
+        assert_eq!(agent.transcript[0].status, TranscriptStatus::Failed);
+    }
+
+    #[test]
+    fn session_directory_distinguishes_punctuation_and_bounds_long_cjk_paths() {
+        let _env = pi_installer::tests::env_lock();
+        let root = temp_dir("session-dir");
+        std::env::set_var("PI_CODING_AGENT_DIR", root.join("pi"));
+        let variants = [
+            Path::new("/work/icml 2026"),
+            Path::new("/work/icml-2026"),
+            Path::new("/work/icml_2026"),
+            Path::new("/work/icml/2026"),
+        ];
+        let dirs: std::collections::HashSet<PathBuf> =
+            variants.iter().map(|p| session_directory(p)).collect();
+        assert_eq!(dirs.len(), variants.len(), "paths differing only in punctuation must not collide");
+
+        let long_cjk = PathBuf::from(format!("/work/{}", "論文".repeat(120)));
+        let cjk_dir = session_directory(&long_cjk);
+        let name_len = cjk_dir.file_name().unwrap().as_encoded_bytes().len();
+        assert!(name_len <= 128, "folder name too long ({name_len} bytes)");
+        std::fs::create_dir_all(&cjk_dir).expect("long CJK session directory must be creatable");
+
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pinned_node_directory_does_not_escape_overridden_agent_dir_and_requires_marker() {
+        let _env = pi_installer::tests::env_lock();
+        let root = temp_dir("node-guard");
+        let user_node = root.join("node");
+        std::fs::create_dir_all(&user_node).unwrap();
+        std::fs::write(user_node.join("package.json"), "{\"name\":\"my-app\"}").unwrap();
+
+        let agent_dir = root.join("agent");
+        std::env::set_var("PI_CODING_AGENT_DIR", &agent_dir);
+        let pinned = pi_paths::pinned_node_directory();
+        assert_ne!(pinned, user_node, "pinned node must not collide with sibling user node/");
+        assert!(pinned.starts_with(&agent_dir), "pinned node must stay under overridden agent dir: {}", pinned.display());
+
+        // Even if replace_managed_node_dir is pointed at an existing directory
+        // without Pitex's ownership marker, it must refuse and preserve it.
+        let unpacked = root.join("unpacked-1");
+        std::fs::create_dir_all(&unpacked).unwrap();
+        let err = pi_installer::replace_managed_node_dir(&unpacked, &user_node).unwrap_err();
+        assert!(err.contains("not created by Pitex"), "{err}");
+        assert!(user_node.join("package.json").is_file(), "unrelated directory must stay intact");
+
+        // A directory created by Pitex (carrying the marker) can be replaced cleanly.
+        let managed_target = root.join("managed-node");
+        let unpacked2 = root.join("unpacked-2");
+        std::fs::create_dir_all(&unpacked2).unwrap();
+        std::fs::write(unpacked2.join("v.txt"), "1").unwrap();
+        pi_installer::replace_managed_node_dir(&unpacked2, &managed_target).unwrap();
+        assert!(managed_target.join(pi_installer::PINNED_NODE_MARKER).is_file());
+
+        let unpacked3 = root.join("unpacked-3");
+        std::fs::create_dir_all(&unpacked3).unwrap();
+        std::fs::write(unpacked3.join("v.txt"), "2").unwrap();
+        pi_installer::replace_managed_node_dir(&unpacked3, &managed_target).unwrap();
+        assert_eq!(std::fs::read_to_string(managed_target.join("v.txt")).unwrap(), "2");
+
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_bundled_skills_preserves_user_additions_and_edits_while_updating_unmodified_files() {
+        let root = temp_dir("skills-sync");
+        let bundled_v1 = root.join("bundled-v1/humanizer");
+        let bundled_v2 = root.join("bundled-v2/humanizer");
+        let dest = root.join("skills");
+        std::fs::create_dir_all(&bundled_v1).unwrap();
+        std::fs::write(bundled_v1.join("SKILL.md"), "v1 skill").unwrap();
+        std::fs::write(bundled_v1.join("helper.txt"), "v1 helper").unwrap();
+
+        pi_installer::install_bundled_skills_from(&root.join("bundled-v1"), &dest).unwrap();
+        let installed = dest.join("humanizer");
+        // User adds a custom file and edits SKILL.md, leaving helper.txt unmodified.
+        std::fs::write(installed.join("custom.md"), "my custom rules").unwrap();
+        std::fs::write(installed.join("SKILL.md"), "my edited skill").unwrap();
+
+        std::fs::create_dir_all(&bundled_v2).unwrap();
+        std::fs::write(bundled_v2.join("SKILL.md"), "v2 skill").unwrap();
+        std::fs::write(bundled_v2.join("helper.txt"), "v2 helper").unwrap();
+        std::fs::write(bundled_v2.join("new.txt"), "v2 new").unwrap();
+
+        pi_installer::install_bundled_skills_from(&root.join("bundled-v2"), &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(installed.join("custom.md")).unwrap(), "my custom rules");
+        assert_eq!(std::fs::read_to_string(installed.join("SKILL.md")).unwrap(), "my edited skill");
+        assert_eq!(std::fs::read_to_string(installed.join("helper.txt")).unwrap(), "v2 helper");
+        assert_eq!(std::fs::read_to_string(installed.join("new.txt")).unwrap(), "v2 new");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_set_model_clears_preferred_model_so_recovery_get_state_does_not_retry() {
+        let mut store = crate::settings::SettingsStore::new(Default::default());
+        let mut agent = AgentCoordinator::new(&store);
+        let m1 = PiModelDescriptor { id: "m1".into(), provider: "p1".into(), name: "M1".into(), context_window: None };
+        let m2 = PiModelDescriptor { id: "m2".into(), provider: "p1".into(), name: "M2".into(), context_window: None };
+        agent.models = vec![m1.clone(), m2.clone()];
+        agent.current_model = Some(m1.clone());
+        agent.note_live_models();
+
+        let menu = agent.catalog_menu("en");
+        let target_row = menu.rows.iter().find(|r| r.model.id == "m2").unwrap().id.clone();
+        agent.apply_catalog(&crate::catalog::SelectionIntent::Row(target_row), menu.generation, &mut store, "");
+        assert_eq!(agent.model_requests.len(), 1);
+
+        // Simulate backend rejecting set_model, followed by recovery get_state + levels.
+        agent.model_settings_request_id = Some("req-1".into());
+        agent.is_updating_model_settings = true;
+        agent.handle(&event(json!({
+            "type": "response", "id": "req-1", "command": "set_model",
+            "success": false, "error": "model not available"
+        })));
+        assert!(agent.preferred_model_id.is_none(), "failed set_model must clear preferred_model_id");
+        agent.model_settings_request_id = Some("req-2".into());
+        agent.is_updating_model_settings = true;
+        agent.handle(&event(json!({
+            "type": "response", "id": "req-2", "command": "get_state", "success": true,
+            "data": {"model": {"id": "m1", "provider": "p1", "name": "M1"}, "thinkingLevel": "off"}
+        })));
+        agent.handle(&event(json!({
+            "type": "response", "id": "req-2", "command": "get_available_thinking_levels", "success": true,
+            "data": {"levels": ["off", "high"]}
+        })));
+        assert_eq!(agent.model_requests.len(), 1, "rejected model must not be retried");
+        assert_eq!(agent.current_model, Some(m1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_skips_fifo_without_blocking_and_loads_async_off_ui_thread() {
+        let dir = temp_dir("history-fifo");
+        let fifo = dir.join("recording.jsonl");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+        std::fs::write(
+            dir.join("real.jsonl"),
+            "{\"type\":\"session\",\"version\":1,\"id\":\"r1\",\"cwd\":\"/p\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hello world\"}}\n",
+        )
+        .unwrap();
+
+        let mut agent = coordinator();
+        agent.session_directory = Some(dir.clone());
+        agent.load_past_sessions_async();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !agent.history_requested && std::time::Instant::now() < deadline {
+            agent.poll_toolchain();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(agent.history_requested, "history must complete without blocking on the FIFO");
+        assert_eq!(agent.past_sessions.len(), 1);
+        assert_eq!(agent.past_sessions[0].title, "hello world");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_picker_preserves_second_provider_with_same_model_id_across_reply_and_restart() {
+        let mut store = crate::settings::SettingsStore::new(Default::default());
+        let mut agent = AgentCoordinator::new(&store);
+        let first = PiModelDescriptor { id: "claude-sonnet".into(), provider: "anthropic".into(), name: "Sonnet".into(), context_window: None };
+        let second = PiModelDescriptor { id: "claude-sonnet".into(), provider: "openrouter".into(), name: "Sonnet".into(), context_window: None };
+        agent.models = vec![first.clone(), second.clone()];
+        agent.current_model = Some(first.clone());
+        agent.note_live_models();
+
+        let menu = agent.catalog_menu("en");
+        let second_row = menu
+            .rows
+            .iter()
+            .find(|r| r.model.id == "claude-sonnet" && r.model.provider == "openrouter")
+            .unwrap()
+            .id
+            .clone();
+        agent.apply_catalog(&crate::catalog::SelectionIntent::Row(second_row), menu.generation, &mut store, "");
+        assert_eq!(agent.model_requests, vec![("openrouter".into(), "claude-sonnet".into())]);
+
+        // Normal get_state + get_available_thinking_levels replies arrive.
+        agent.model_settings_request_id = Some("req-1".into());
+        agent.is_updating_model_settings = true;
+        agent.handle(&event(json!({
+            "type": "response", "id": "req-1", "command": "get_state", "success": true,
+            "data": {"model": {"id": "claude-sonnet", "provider": "openrouter", "name": "Sonnet"}, "thinkingLevel": "off"}
+        })));
+        agent.handle(&event(json!({
+            "type": "response", "id": "req-1", "command": "get_available_thinking_levels", "success": true,
+            "data": {"levels": ["off", "high"]}
+        })));
+        assert_eq!(agent.current_model, Some(second.clone()));
+        assert_eq!(
+            agent.model_requests,
+            vec![("openrouter".into(), "claude-sonnet".into())],
+            "must not switch back to the first provider"
+        );
+
+        // Restart: a fresh coordinator seeded from store.ai_default_model() restores openrouter.
+        let mut restarted = AgentCoordinator::new(&store);
+        restarted.preferred_model_id = Some(store.ai_default_model());
+        restarted.current_model = Some(first.clone());
+        restarted.handle(&event(json!({
+            "type": "response", "command": "get_available_models", "success": true,
+            "data": {"models": [
+                {"id": "claude-sonnet", "provider": "anthropic", "name": "Sonnet"},
+                {"id": "claude-sonnet", "provider": "openrouter", "name": "Sonnet"}
+            ]}
+        })));
+        assert_eq!(
+            restarted.model_requests,
+            vec![("openrouter".into(), "claude-sonnet".into())],
+            "restart must restore the second provider, not the first"
+        );
     }
 }
