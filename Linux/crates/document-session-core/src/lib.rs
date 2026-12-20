@@ -1165,8 +1165,10 @@ fn write_in_place(
         .write(true)
         .open(url)
         .map_err(classify_io)?;
-    file.set_len(0).map_err(classify_io)?;
+    // Overwrite first and cut the tail only once the new bytes are in: a
+    // write that fails (disk full, quota) leaves the old text in front.
     file.write_all(bytes).map_err(classify_io)?;
+    file.set_len(bytes.len() as u64).map_err(classify_io)?;
     file.sync_all().map_err(classify_io)?;
     Ok(Replaced::Done)
 }

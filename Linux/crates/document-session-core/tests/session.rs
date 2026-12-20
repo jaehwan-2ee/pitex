@@ -1051,6 +1051,24 @@ fn saving_preserves_hard_links() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// The in-place write replaces the whole text: a shorter save leaves no tail
+/// of the longer one behind.
+#[cfg(unix)]
+#[test]
+fn saving_shorter_text_over_a_hard_link_leaves_no_old_tail() {
+    let root = temp_root();
+    let main = root.join("main.tex");
+    let alias = root.join("alias.tex");
+    std::fs::write(&main, "a much longer first version").unwrap();
+    std::fs::hard_link(&main, &alias).unwrap();
+
+    let store = AtomicDocumentStore::new();
+    let outcome = store.save("short", &main, Some(DiskContentHash::hashing("a much longer first version")));
+    assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(&alias).unwrap(), "short");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// R6-59: crash recovery records and reloads buffers whose project root
 /// contains non-UTF-8 bytes.
 #[cfg(unix)]
