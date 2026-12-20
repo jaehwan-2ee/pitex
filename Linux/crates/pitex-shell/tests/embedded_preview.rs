@@ -388,7 +388,7 @@ fn adopted_disk_change_reaches_the_helper() {
         "\\documentclass{article}\n\\begin{document}\nchanged on disk\n\\end{document}\n",
     )
     .unwrap();
-    fx.model.process_disk_change(&main, false);
+    fx.model.process_disk_change(&main);
     fx.model.request_embedded_refresh_for_disk_change(&main, &fx.store);
     fx.flush();
     fx.published();

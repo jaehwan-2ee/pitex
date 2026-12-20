@@ -58,12 +58,12 @@ fn agent_refresh_on_a_large_project() {
     }
     // Their change time settles too (the refresh trusts stamps over 2 s old).
     std::thread::sleep(Duration::from_millis(2100));
-    model.refresh_after_agent_activity(true);
+    model.refresh_after_agent_activity();
 
     let mut runs: Vec<Duration> = (0..9)
         .map(|_| {
             let started = Instant::now();
-            model.refresh_after_agent_activity(true);
+            model.refresh_after_agent_activity();
             started.elapsed()
         })
         .collect();

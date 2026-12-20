@@ -382,6 +382,11 @@ impl DocumentSession {
         self.make_snapshot(&mut inner)
     }
 
+    /// The hash of the current text, computed once per text revision.
+    pub fn content_hash(&self) -> DiskContentHash {
+        self.inner.lock().unwrap().content_hash()
+    }
+
     pub fn apply(
         &self,
         mutation: DocumentMutation,

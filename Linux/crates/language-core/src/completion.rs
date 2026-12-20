@@ -3,7 +3,7 @@
 //! the project key-set merge feeding both platforms' completion UIs.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::vocabulary::{CommandCatalogue, CompletionVocabulary};
 use crate::{shortened, BibTeXEntry, CompletionKind, LanguageCompletion, LanguageIndex};
@@ -452,6 +452,10 @@ fn is_whitespace(unit: u8) -> bool {
     unit == b' ' as u8 || unit == b'\t' as u8 || unit == b'\n' as u8 || unit == b'\r' as u8
 }
 
+/// A popup longer than this is scrolled, not read: typing more of the key
+/// narrows it, so a large bibliography does not cost every keystroke.
+const MAX_CITATION_CANDIDATES: usize = 300;
+
 impl LanguageIndex {
     /// Project-wide candidates for a detected context: command contexts
     /// filter the built-in command list; citation/reference contexts filter
@@ -467,7 +471,7 @@ impl LanguageIndex {
         citation_keys: &BTreeSet<String>,
         vocabulary: &CompletionVocabulary,
         files: &[String],
-        bibliography: &[BibTeXEntry],
+        bibliography: &[&BibTeXEntry],
         label_details: &BTreeMap<String, String>,
     ) -> Vec<LanguageCompletion> {
         match context.kind {
@@ -482,7 +486,7 @@ impl LanguageIndex {
                 })
                 .collect(),
             CompletionContextKind::Citation => {
-                let mut entries: BTreeMap<&str, &BibTeXEntry> = BTreeMap::new();
+                let mut entries: HashMap<&str, &BibTeXEntry> = HashMap::with_capacity(bibliography.len());
                 for entry in bibliography {
                     entries.entry(&entry.key).or_insert(entry);
                 }
@@ -497,6 +501,7 @@ impl LanguageIndex {
                 by_key
                     .into_iter()
                     .chain(by_entry)
+                    .take(MAX_CITATION_CANDIDATES)
                     .map(|key| LanguageCompletion {
                         text: key.clone(),
                         kind: CompletionKind::Citation,

@@ -1080,3 +1080,13 @@ fn recovery_store_round_trips_non_utf8_project_root() {
     drop(orphans);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn session_content_hash_follows_every_edit() {
+    let session = make_session("abc");
+    assert_eq!(session.content_hash(), session.snapshot().content_hash());
+    session.apply(DocumentMutation::ReplaceRange { utf16_offset: 1, utf16_length: 1, text: "X".into() }, 0).unwrap();
+    assert_eq!(session.content_hash(), session.snapshot().content_hash());
+    session.apply(DocumentMutation::ReplaceText("new".into()), 1).unwrap();
+    assert_eq!(session.content_hash(), DiskContentHash::hashing("new"));
+}

@@ -342,7 +342,7 @@ fn save_state(model: &WorkspaceModel) -> DocumentSaveState {
 fn keep_mine_recreates_a_file_deleted_on_disk() {
     let (mut model, _dir, a) = dirty_a("deleted");
     std::fs::remove_file(&a).unwrap();
-    model.process_disk_change(&a, true);
+    model.process_disk_change(&a);
     assert_eq!(save_state(&model), DocumentSaveState::Conflicted);
     model.resolve_conflict(true);
     assert!(model.save_failure.take().is_some_and(|problem| problem.contains("deleted")));
@@ -359,7 +359,7 @@ fn keep_mine_recreates_a_file_deleted_on_disk() {
 fn keep_mine_overwrites_a_file_emptied_on_disk() {
     let (mut model, _dir, a) = dirty_a("emptied");
     std::fs::write(&a, "").unwrap();
-    model.process_disk_change(&a, true);
+    model.process_disk_change(&a);
     assert_eq!(save_state(&model), DocumentSaveState::Conflicted);
     model.resolve_conflict(false);
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine\n");
@@ -378,9 +378,9 @@ fn keep_mine_never_overwrites_a_version_it_has_not_seen() {
         } else {
             std::fs::write(&a, "external one\n").unwrap();
         }
-        model.process_disk_change(&a, true);
+        model.process_disk_change(&a);
         std::fs::write(&a, "external two\n").unwrap();
-        model.process_disk_change(&a, true);
+        model.process_disk_change(&a);
         model.resolve_conflict(false);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "external two\n", "deleted: {deleted}");
         assert!(model.save_failure.take().is_some_and(|problem| problem.contains("again")), "deleted: {deleted}");
@@ -400,7 +400,7 @@ fn an_unreadable_file_records_no_conflict() {
     let (mut model, _dir, a) = dirty_a("unreadable");
     std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
     let readable = std::fs::read(&a).is_ok();
-    model.process_disk_change(&a, true);
+    model.process_disk_change(&a);
     let state = save_state(&model);
     model.save();
     model.wait_for_pending_writes();
@@ -454,7 +454,7 @@ fn a_source_with_nul_bytes_is_refused_and_never_written() {
         assert_eq!(searched, [b.clone(), c], "{tag}");
         // A clean open tab keeps its text when the disk gains a NUL.
         std::fs::write(&b, &bytes).unwrap();
-        model.process_disk_change(&b, true);
+        model.process_disk_change(&b);
         assert_eq!(
             model.document_snapshot.as_ref().unwrap().text,
             "b on disk\n",
@@ -1010,7 +1010,7 @@ fn a_source_replaced_by_a_fifo_never_blocks_reload_or_save() {
     assert!(std::process::Command::new("mkfifo").arg(&a).status().unwrap().success());
     release_fifo_later(a.clone());
     let started = std::time::Instant::now();
-    model.process_disk_change(&a, true);
+    model.process_disk_change(&a);
     let failure = model.persist_dirty_sessions();
     assert!(started.elapsed() < Duration::from_secs(4), "reload or save waited on the FIFO");
     assert!(failure.is_some_and(|problem| problem.contains("could not be saved")));
@@ -1035,7 +1035,7 @@ fn save_as_onto_its_own_name_commits_the_session() {
     assert_eq!(snapshot.save_state, DocumentSaveState::Clean);
     assert_eq!(snapshot.disk_baseline_hash, DiskContentHash::hashing("mine\n"));
     assert_eq!(model.persist_dirty_sessions(), None);
-    model.process_disk_change(&a, true);
+    model.process_disk_change(&a);
     assert_eq!(save_state(&model), DocumentSaveState::Clean);
     assert_eq!(model.document_snapshot.as_ref().unwrap().text, "mine\n");
 }
@@ -1097,7 +1097,7 @@ fn an_own_write_of_a_closed_tab_never_hides_a_later_disk_change() {
     activate(&mut model, &a);
     assert_eq!(model.document_snapshot.as_ref().unwrap().text, "Two\n");
     std::fs::write(&a, "One\n").unwrap();
-    model.process_disk_change(&a, true);
+    model.process_disk_change(&a);
     let snapshot = model.document_snapshot.clone().unwrap();
     assert_eq!(snapshot.text, "One\n");
     assert_eq!(snapshot.save_state, DocumentSaveState::Clean);
@@ -1114,7 +1114,7 @@ fn an_own_write_echo_leaves_its_session_alone() {
     model.phase = WorkspacePhase::Ready;
     assert_eq!(model.persist_dirty_sessions(), None);
     edit(&mut model, &a, "One and more\n");
-    model.process_disk_change(&a, true);
+    model.process_disk_change(&a);
     let snapshot = model.document_snapshot.clone().unwrap();
     assert_eq!(snapshot.text, "One and more\n");
     assert_eq!(snapshot.save_state, DocumentSaveState::Dirty);

@@ -825,7 +825,7 @@ fn stale_synctex_responses_never_rebind() {
     };
     // Issue a real refresh and capture its stamped response id.
     let refresh_id = |fx: &mut Fixture| -> u64 {
-        fx.model.refresh_synctex_binding(pdf.clone());
+        fx.model.refresh_synctex_binding(pdf.clone(), None);
         let message = pump(&mut fx.model, &fx.rx, |m| {
             matches!(m, WorkspaceMessage::BindingRefreshed { .. })
         });

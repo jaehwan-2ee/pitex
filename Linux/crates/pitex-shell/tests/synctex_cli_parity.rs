@@ -111,7 +111,7 @@ fn in_process_lookups_match_the_cli_on_real_documents() {
             continue;
         }
         let binding = runner
-            .refresh_binding(&dir, &dir.join("main.pdf"), "parity", "main.tex")
+            .refresh_binding(&dir, &dir.join("main.pdf"), None, "parity", "main.tex")
             .unwrap();
         // Windows engines record non-ASCII names in the ANSI code page; both
         // paths then refuse the metadata (the app answers through the CLI).

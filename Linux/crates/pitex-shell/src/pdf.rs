@@ -692,6 +692,11 @@ pub struct PdfInfo { sizes: Vec<(f64, f64)>, links: Vec<Vec<PdfLink>>, outline: 
 impl PdfInfo {
     pub fn outline(&self) -> &[PdfOutlineItem] { &self.outline }
     pub fn links(&self, index: usize) -> &[PdfLink] { self.links.get(index).map_or(&[], Vec::as_slice) }
+    pub fn set_links(&mut self, index: usize, links: Vec<PdfLink>) {
+        if let Some(slot) = self.links.get_mut(index) {
+            *slot = links;
+        }
+    }
     pub fn page_count(&self) -> usize { self.sizes.len() }
     pub fn page_size(&self, index: usize) -> Option<(f64, f64)> { self.sizes.get(index).copied() }
 }
@@ -713,6 +718,9 @@ impl PdfRenderer {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let mut document: Option<(u64, PdfDocument)> = None;
+            // Pages whose links were sent: a page's links are found when it
+            // is first rendered, so a load does not wait for every page's.
+            let mut linked_pages = std::collections::HashSet::new();
             let mut cache: std::collections::VecDeque<(u64, RenderedPage)> = std::collections::VecDeque::new();
             let mut pending = None;
             loop {
@@ -722,10 +730,11 @@ impl PdfRenderer {
                 };
                 if let RenderRequest::Load(hash, data) = first {
                     cache.clear();
+                    linked_pages.clear();
                     document = PdfDocument::from_data(&data).map(|pdf| (hash, pdf));
                     let info = document.as_ref().map(|(_, pdf)| PdfInfo {
                         sizes: (0..pdf.page_count()).map(|i| pdf.page_size(i).unwrap_or((612.0, 792.0))).collect(),
-                        links: (0..pdf.page_count()).map(|i| pdf.links(i)).collect(),
+                        links: vec![Vec::new(); pdf.page_count()],
                         outline: pdf.outline(),
                     });
                     let _ = sink.send(crate::model::WorkspaceMessage::PdfLoaded { hash, info });
@@ -783,6 +792,10 @@ impl PdfRenderer {
                             }
                         }
                         let _ = sink.send(crate::model::WorkspaceMessage::PdfRendered { key, raster });
+                        if !thumbnail && linked_pages.insert(page) {
+                            let links = pdf.links(page);
+                            let _ = sink.send(crate::model::WorkspaceMessage::PdfPageLinks { hash, page, links });
+                        }
                     }
                 }
                 if let Some(RenderRequest::Find { hash, id, query }) = find {

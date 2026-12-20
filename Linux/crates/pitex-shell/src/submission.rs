@@ -506,6 +506,9 @@ pub struct Layout {
     members: Vec<(String, PathBuf)>,
     /// Members the build prints as written: shipped as their exact bytes.
     listings: HashSet<String>,
+    /// `.tex` members flattening cannot inline: shipped, comment-stripped,
+    /// beside the flattened `main`.
+    unflattened: HashSet<String>,
     /// Figures that resolve outside the project, which the bundle leaves out.
     pub external_figures: Vec<String>,
 }
@@ -574,10 +577,14 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
         .ok_or_else(|| ExportError::Failed(format!("{} has no archive entry", main.display())))?;
     let mut members: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut listings = HashSet::new();
+    let mut unflattened = HashSet::new();
     for (file, target) in shipped {
         if let Some(name) = name_of(file) {
             if inputs.listings.contains(file) {
                 listings.insert(name.clone());
+            }
+            if inputs.unflattened.contains(file) {
+                unflattened.insert(name.clone());
             }
             members.entry(name).or_insert(target);
         }
@@ -587,6 +594,7 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
         main_name,
         members: members.into_iter().collect(),
         listings,
+        unflattened,
         external_figures,
     })
 }
@@ -749,7 +757,7 @@ pub fn bundle_entries(
     }
     for (name, target) in &layout.members {
         let is_tex = has_extension(Path::new(name), &["tex"]) && !layout.listings.contains(name);
-        if flattened.is_some() && is_tex {
+        if flattened.is_some() && is_tex && !layout.unflattened.contains(name) {
             continue;
         }
         let member = if is_tex && !decl_lines.is_empty() {
@@ -1067,9 +1075,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
     let extra = fls_extra_inputs(main, root, &inputs.sources, &inputs.files);
     for path in extra {
         if has_extension(&path, &["tex"]) {
-            // Discovered via `.fls` from a reader `latexpand` does not expand:
-            // keep it as a shipped member even when `main.tex` is flattened.
-            inputs.listings.push(path.clone());
+            inputs.unflattened.push(path.clone());
         }
         inputs.files.push(path);
     }
@@ -1190,6 +1196,7 @@ mod tests {
             sources: vec![main.clone(), chap.clone()],
             files: vec![main.clone(), chap.clone(), sty.clone()],
             listings: Vec::new(),
+            unflattened: Vec::new(),
             missing_inputs: Vec::new(),
             missing_figures: Vec::new(),
             unreadable_sources: Vec::new(),
@@ -1241,6 +1248,7 @@ mod tests {
             sources: vec![main.clone(), chap.clone()],
             files: vec![main.clone(), chap.clone()],
             listings: Vec::new(),
+            unflattened: Vec::new(),
             missing_inputs: Vec::new(),
             missing_figures: Vec::new(),
             unreadable_sources: Vec::new(),
@@ -1284,6 +1292,7 @@ mod tests {
             sources: vec![main.clone()],
             files: vec![main.clone(), bib.clone()],
             listings: Vec::new(),
+            unflattened: Vec::new(),
             missing_inputs: Vec::new(),
             missing_figures: Vec::new(),
             unreadable_sources: Vec::new(),

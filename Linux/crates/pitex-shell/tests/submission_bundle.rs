@@ -1839,3 +1839,55 @@ fn export_never_flattens_past_includeonly() {
         assert!(text.contains("Incbody") && !text.contains("Excbody"), "{text}");
     }
 }
+
+/// A `.tex` file only the live build's recorder names (a macro-built
+/// `\input` path) still ships without its comments.
+#[test]
+fn export_strips_comments_from_files_only_the_live_recorder_names() {
+    let (dir, main) = project(
+        "live-recorder",
+        &[
+            ("main.tex", "\\documentclass{article}\n\\newcommand\\dir{sec}\n\\begin{document}\n\\input{\\dir/intro}\n\\end{document}\n"),
+            ("sec/intro.tex", "Intro text. % SECRET reviewer note\n% whole-line private comment\nMore.\n"),
+        ],
+    );
+    let live = dir.0.join(".pitex-live/main");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(
+        live.join("main.fls"),
+        format!("PWD {}\nINPUT ./main.tex\nINPUT ./sec/intro.tex\n", dir.0.display()),
+    )
+    .unwrap();
+    let zip = dir.0.join("out.zip");
+    export(&dir.0, &main, &zip).unwrap();
+    let Some(read) = read_zip(&zip) else { return };
+    let intro = String::from_utf8(read["sec/intro.tex"].clone()).unwrap();
+    assert!(!intro.contains("SECRET") && !intro.contains("private"), "{intro}");
+    assert!(intro.contains("Intro text.") && intro.contains("More."), "{intro}");
+}
+
+/// A recorder older than the sources describes an earlier build: a file
+/// the paper no longer reads stays out of the bundle.
+#[test]
+fn export_ignores_a_recorder_older_than_the_sources() {
+    let (dir, main) = project(
+        "stale-recorder",
+        &[
+            ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{ch1}\n\\end{document}\n"),
+            ("ch1.tex", "One.\n"),
+            ("old-notes.tex", "Removed text.\n"),
+        ],
+    );
+    let fls = dir.0.join("main.fls");
+    std::fs::write(
+        &fls,
+        format!("PWD {}\nINPUT ./main.tex\nINPUT ./ch1.tex\nINPUT ./old-notes.tex\n", dir.0.display()),
+    )
+    .unwrap();
+    let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    std::fs::File::options().write(true).open(&fls).unwrap().set_modified(day_ago).unwrap();
+    let zip = dir.0.join("out.zip");
+    export(&dir.0, &main, &zip).unwrap();
+    let Some(read) = read_zip(&zip) else { return };
+    assert!(!read.contains_key("old-notes.tex"), "{:?}", read.keys().collect::<Vec<_>>());
+}

@@ -34,6 +34,8 @@ pub struct Publication {
     pub coherent: bool,
     /// PDF bytes read by the reader thread; `None` if the file vanished.
     pub bytes: Option<std::sync::Arc<[u8]>>,
+    /// `pdf_identity` of `bytes`, taken on the reader thread too.
+    pub bytes_hash: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -431,6 +433,7 @@ fn parse_event(line: &str) -> Option<PreviewEvent> {
                 pdf,
                 synctex: text("synctex").map(PathBuf::from),
                 coherent: v.get("coherent").and_then(|x| x.as_bool()).unwrap_or(false),
+                bytes_hash: bytes.as_deref().map_or(0, crate::model::pdf_identity),
                 bytes,
             }))
         }
@@ -1359,6 +1362,7 @@ mod tests {
             synctex: Some(PathBuf::from("/s/p1/main.synctex")),
             coherent: true,
             bytes: None,
+            bytes_hash: 0,
         }
     }
 

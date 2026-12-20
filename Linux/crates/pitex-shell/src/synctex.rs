@@ -140,6 +140,7 @@ pub struct SyncTeXRunner {
     runner: ProcessRunner,
     tool_path: Mutex<Option<String>>,
     digest_cache: Mutex<HashMap<PathBuf, (FileStamp, String)>>,
+    binding_turn: Mutex<()>,
 }
 impl SyncTeXRunner {
     const ALLOWED_FIELDS: [&'static str; 11] = [
@@ -151,7 +152,14 @@ impl SyncTeXRunner {
             runner: ProcessRunner::default(),
             tool_path: Mutex::new(None),
             digest_cache: Mutex::new(HashMap::new()),
+            binding_turn: Mutex::new(()),
         }
+    }
+
+    /// Held for the length of one binding refresh, so refreshes run one at
+    /// a time.
+    pub fn binding_turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.binding_turn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// `refreshBinding` — resolved root/pdf + SHA-256 output hash + the
@@ -164,13 +172,17 @@ impl SyncTeXRunner {
         &self,
         project_root: &Path,
         pdf_url: &Path,
+        pdf_bytes: Option<&[u8]>,
         build_id: &str,
         main_relative: &str,
     ) -> Result<SyncTeXBinding, SyncTeXSupportError> {
         let root = standardize(project_root.to_path_buf());
         let pdf = standardize(pdf_url.to_path_buf());
         self.digest_cache.lock().unwrap().clear();
-        let output_hash = self.file_digest(&pdf)?;
+        let output_hash = match pdf_bytes {
+            Some(bytes) if !bytes.is_empty() => sha256_hex(bytes),
+            _ => self.file_digest(&pdf)?,
+        };
         let fingerprint = self.synctex_fingerprint(&pdf)?;
         // Parse once per build: the index already holds the `Input:` table,
         // so the file is read again only when the parse left no index. An
@@ -1178,10 +1190,15 @@ mod binding_tests {
 
         assert!(companion_usable(&pdf));
         let binding = SyncTeXRunner::new()
-            .refresh_binding(&dir, &pdf, "build-1", "main.tex")
+            .refresh_binding(&dir, &pdf, None, "build-1", "main.tex")
             .expect("valid .synctex.gz must bind despite empty plain .synctex");
         assert!(binding.source_paths.values().any(|p| p == &standardize(main.clone())));
         assert!(binding.index.is_some(), "native SyncTeX index should open the valid .gz");
+        // A publication passes the bytes it already read: same binding.
+        let from_bytes = SyncTeXRunner::new()
+            .refresh_binding(&dir, &pdf, Some(b"%PDF-1.7\n"), "build-1", "main.tex")
+            .unwrap();
+        assert_eq!(from_bytes.output_hash, binding.output_hash);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

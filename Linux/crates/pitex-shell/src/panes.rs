@@ -3093,16 +3093,6 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
 
     let editing = adw::PreferencesGroup::new();
     editing.set_title(&tr(lang, "settings.editor.editing"));
-    let (confirm_row, confirm) = compat::switch_row(&tr(lang, "settings.editor.confirm_overwrite"));
-    confirm.set_active(state.borrow().store.confirm_overwrite());
-    {
-        let state = state.clone();
-        confirm.connect_active_notify(move |r| {
-            let on = r.is_active();
-            with_state_mut(&state, move |s| s.store.set_confirm_overwrite(on));
-        });
-    }
-    editing.add(&confirm_row);
     // `Toggle("settings.editor.autocomplete", isOn: completesDelimitersBinding)`
     let (autocomplete_row, autocomplete) = compat::switch_row(&tr(lang, "settings.editor.autocomplete"));
     autocomplete.set_active(store_settings.editor.completes_delimiters);

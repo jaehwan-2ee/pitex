@@ -92,6 +92,63 @@ fn an_unsaved_background_chapter_is_not_reparsed_on_each_pause() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// R7LW-30: a typing pause that changes no include does no file-system
+/// work for the rest of a large project's include graph.
+#[test]
+#[ignore = "measures release timings with the other typing-pause budgets"]
+fn a_typing_pause_in_a_large_project_reuses_its_resolved_links() {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("pitex-many-chapters-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(root.join("chapters")).unwrap();
+    std::fs::create_dir_all(root.join("figures")).unwrap();
+    let main = root.join("main.tex");
+    let mut files = vec![main.clone()];
+    let mut inputs = String::new();
+    for c in 0..300 {
+        let chapter = root.join(format!("chapters/ch{c}.tex"));
+        let mut text = format!("\\section{{Chapter {c}}}\\label{{ch:{c}}}\nWords.\n");
+        for f in 0..3 {
+            let figure = root.join(format!("figures/f{c}-{f}.png"));
+            std::fs::write(&figure, "png").unwrap();
+            files.push(figure);
+            text.push_str(&format!("\\includegraphics{{figures/f{c}-{f}}}\n"));
+        }
+        std::fs::write(&chapter, text).unwrap();
+        files.push(chapter);
+        inputs.push_str(&format!("\\input{{chapters/ch{c}}}\n"));
+    }
+    std::fs::write(&main, format!("\\documentclass{{article}}\n\\begin{{document}}\nMain words.\n{inputs}\\end{{document}}\n")).unwrap();
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(root.clone());
+    model.project_files = files;
+    let (tx, rx) = std::sync::mpsc::channel();
+    model.activate_document(main.clone(), tx);
+    let Ok(crate::model::WorkspaceMessage::ActivateFinished { generation, root: active_root, result }) =
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+    else {
+        panic!("activation did not finish");
+    };
+    assert!(model.finish_activate(generation, active_root, result).is_some());
+    let session = model.registered_sessions.iter().find(|s| s.path().raw_value() == "main.tex").unwrap().clone();
+    model.refresh_structure();
+    let outline = model.outline_items.len();
+    let mut ms = Vec::new();
+    for _ in 0..9 {
+        let revision = session.snapshot().revision;
+        session.apply(DocumentMutation::ReplaceRange { utf16_offset: 45, utf16_length: 0, text: "a".into() }, revision).unwrap();
+        model.document_snapshot = Some(session.snapshot());
+        let started = Instant::now();
+        model.refresh_structure();
+        ms.push(started.elapsed().as_secs_f64() * 1e3);
+    }
+    let pause = median(ms.clone());
+    println!("300 chapters x 3 figures, typing pause: median={pause:.2} ms of {ms:.2?}");
+    assert_eq!(model.outline_items.len(), outline);
+    let budget = if cfg!(debug_assertions) { 200.0 } else { 15.0 } * crate::perf_budget_scale();
+    assert!(pause < budget, "a typing pause took {pause:.2} ms (budget {budget} ms)");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 #[ignore = "requires a GTK display"]
 fn typing_pause_structure_attach_and_recovery_stay_in_budget() {
