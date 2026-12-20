@@ -48,7 +48,8 @@ pub struct GitCommit {
     pub hash: String,
     pub subject: String,
     pub author: String,
-    pub relative_date: String,
+    /// Author date in Unix seconds; the panel formats its age with `relative_age`.
+    pub committed_at: i64,
     /// Branch/tag decorations (`main`, `origin/main`, `tag: v1.2.0`, …).
     pub refs: Vec<String>,
     pub is_head: bool,
@@ -232,9 +233,9 @@ pub fn changes_worktree(args: &[String]) -> bool {
         _ => false,
     }
 }
-/// `hash | author | relative | decorations | subject`, records separated
+/// `hash | author | unix time | decorations | subject`, records separated
 /// by \x1e — parsing survives spaces/newlines inside subjects.
-pub fn log_args(limit: usize) -> [String; 8] {
+pub fn log_args(limit: usize) -> [String; 7] {
     [
         "log".into(),
         // `git-ai` authorship notes live under refs/notes — not user
@@ -245,9 +246,23 @@ pub fn log_args(limit: usize) -> [String; 8] {
         "--topo-order".into(),
         "-n".into(),
         limit.to_string(),
-        "--date=relative".into(),
-        "--pretty=tformat:%h%x1f%an%x1f%ar%x1f%D%x1f%s%x1f%H%x1f%B%x1e".into(),
+        "--pretty=tformat:%h%x1f%an%x1f%at%x1f%D%x1f%s%x1f%H%x1f%B%x1e".into(),
     ]
+}
+
+/// "3 hours ago", with Git's thresholds for `--date=relative`.
+pub fn relative_age(then: i64, now: i64) -> String {
+    let seconds = (now - then).max(0);
+    let (count, unit) = match seconds {
+        0..=89 => (seconds, "second"),
+        90..=5399 => ((seconds + 30) / 60, "minute"),
+        5400..=129_599 => ((seconds + 1800) / 3600, "hour"),
+        129_600..=1_209_599 => ((seconds + 43_200) / 86_400, "day"),
+        1_209_600..=6_047_999 => ((seconds + 302_400) / 604_800, "week"),
+        6_048_000..=31_535_999 => ((seconds + 1_296_000) / 2_592_000, "month"),
+        _ => ((seconds + 15_768_000) / 31_536_000, "year"),
+    };
+    format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
 }
 
 /// Encodes `path` as a Git literal pathspec so glob characters (`[1]`, `*`, `?`)
@@ -1606,7 +1621,7 @@ pub fn parse_log(raw: &str) -> Vec<GitCommit> {
                 hash: hash.to_string(),
                 subject: fields[4].to_string(),
                 author: fields[1].to_string(),
-                relative_date: fields[2].to_string(),
+                committed_at: fields[2].trim().parse().unwrap_or(0),
                 refs,
                 is_head,
                 full_hash: fields
@@ -2268,10 +2283,11 @@ mod tests {
 
     #[test]
     fn log_parses_refs_and_head() {
-        // %h %an %ar %D %s %H %B — %B repeats the subject and adds the body.
-        let raw = "abc1234\x1fJane\x1f2 days ago\x1fHEAD -> main, origin/main, tag: v1.2.0\x1fRelease v1.2.0\x1fabc1234fullhash00\x1fRelease v1.2.0\n\nBody line.\n\x1edef5678\x1fBob\x1f3 days ago\x1f\x1fAdd feature\x1fdef5678fullhash00\x1fAdd feature\n\x1e";
+        // %h %an %at %D %s %H %B — %B repeats the subject and adds the body.
+        let raw = "abc1234\x1fJane\x1f1700000000\x1fHEAD -> main, origin/main, tag: v1.2.0\x1fRelease v1.2.0\x1fabc1234fullhash00\x1fRelease v1.2.0\n\nBody line.\n\x1edef5678\x1fBob\x1f1699900000\x1f\x1fAdd feature\x1fdef5678fullhash00\x1fAdd feature\n\x1e";
         let commits = parse_log(raw);
         assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].committed_at, 1_700_000_000);
         assert!(commits[0].is_head);
         assert_eq!(commits[0].refs, ["main", "origin/main", "tag: v1.2.0"]);
         assert_eq!(commits[0].subject, "Release v1.2.0");
@@ -2280,6 +2296,19 @@ mod tests {
         assert!(!commits[1].is_head);
         assert!(commits[1].refs.is_empty());
         assert_eq!(commits[1].message, "Add feature");
+    }
+
+    #[test]
+    fn relative_age_follows_gits_thresholds() {
+        let ago = |seconds: i64| relative_age(1_000_000 - seconds, 1_000_000);
+        assert_eq!(ago(1), "1 second ago");
+        assert_eq!(ago(120), "2 minutes ago");
+        assert_eq!(ago(2 * 3600), "2 hours ago");
+        assert_eq!(ago(3 * 86_400), "3 days ago");
+        assert_eq!(ago(21 * 86_400), "3 weeks ago");
+        assert_eq!(ago(90 * 86_400), "3 months ago");
+        assert_eq!(ago(800 * 86_400), "2 years ago");
+        assert_eq!(relative_age(2_000_000, 1_000_000), "0 seconds ago");
     }
 
     #[test]

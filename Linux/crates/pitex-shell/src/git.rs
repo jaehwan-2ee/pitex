@@ -39,7 +39,6 @@ pub(crate) struct GitCache {
     status: Option<Arc<git_core::GitStatus>>,
     refs: Option<String>,
     branch: String,
-    history_at: Option<Instant>,
     min_valid_request: u64,
     diffs: VecDeque<((String, Option<String>), Arc<git_core::GitDiffContent>)>,
     diff_bytes: usize,
@@ -863,15 +862,11 @@ fn collect_git_for_request(
     let mut cache = cache.lock().unwrap();
     cache.select(context, &root);
     let refs_changed = cache.refs.as_ref() != Some(&refs);
-    let history_changed = refs_changed || cache.branch != status.branch
-        || cache.history_at.map_or(true, |at| at.elapsed() >= Duration::from_secs(60));
+    let history_changed = refs_changed || cache.branch != status.branch;
     let commits = if history_changed {
         // A branch with no commits has no log; an empty refs fingerprint
         // lets us avoid that failing subprocess entirely.
         let raw = if refs.is_empty() { String::new() } else { runner.run(&root, git_core::log_args(80).as_slice())? };
-        if request >= cache.min_valid_request {
-            cache.history_at = Some(Instant::now());
-        }
         Some(git_core::parse_log(&raw))
     } else { None };
     let branches = refs_changed.then(|| git_core::branches_from_refs(&refs_raw));
@@ -924,7 +919,6 @@ impl WorkspaceModel {
         let mut cache = self.git_cache.lock().unwrap();
         cache.min_valid_request = next;
         cache.refs = None;
-        cache.history_at = None;
     }
 
     /// `refreshGit()` — repo detection, status, branches, and log on a
@@ -953,10 +947,14 @@ impl WorkspaceModel {
 
     /// Loads `HEAD` text for the active document so the editor gutter can
     /// show live added/modified/deleted bars even before the Git panel opens.
+    /// The text stays until the reply lands, unless it belongs to another document.
     pub fn refresh_active_git_head(&mut self) {
         let request = self.git_head_request.get().wrapping_add(1);
         self.git_head_request.set(request);
-        self.git_head_text = None;
+        if self.git_head_doc != self.active_document_url {
+            self.git_head_text = None;
+        }
+        self.git_head_doc = self.active_document_url.clone();
         let Some(doc) = self.active_document_url.clone() else {
             return;
         };
@@ -984,6 +982,14 @@ impl WorkspaceModel {
             let text = runner.run(&dir, &args).ok();
             let _ = tx.send(WorkspaceMessage::GitHeadLoaded { path: doc, request, text });
         });
+    }
+
+    /// After a Git poll: HEAD text changes only with HEAD, the branch or the
+    /// active document, and `history_changed` covers the first two.
+    pub fn refresh_active_git_head_if_changed(&mut self, history_changed: bool) {
+        if history_changed || self.git_head_doc != self.active_document_url {
+            self.refresh_active_git_head();
+        }
     }
 
     pub fn apply_git_head_loaded(&mut self, path: PathBuf, request: u64, text: Option<String>) -> bool {
@@ -3071,7 +3077,7 @@ mod tests {
             hash: "HEAD".into(),
             subject: String::new(),
             author: String::new(),
-            relative_date: String::new(),
+            committed_at: 0,
             refs: Vec::new(),
             is_head: true,
             full_hash: String::new(),
@@ -3352,7 +3358,7 @@ mod tests {
     }
 
     #[test]
-    fn history_poll_counts_and_invalidation_cover_refs_detached_head_and_relative_dates() {
+    fn history_poll_counts_and_invalidation_cover_refs_and_detached_head() {
         let project = TestProject::new(); project.init();
         std::fs::write(project.0.join("main.tex"), "one").unwrap();
         let first_hash = project.commit("initial");
@@ -3377,8 +3383,6 @@ mod tests {
         run_git(&project.0, ["switch", "--detach", first_hash.as_str()]).unwrap();
         let detached = collect_git(&project.0, &runner, &context, &cache).unwrap().unwrap();
         assert!(detached.commits.unwrap().iter().any(|c| c.is_head && c.full_hash == first_hash));
-        cache.lock().unwrap().history_at = Some(Instant::now() - Duration::from_secs(61));
-        assert!(collect_git(&project.0, &runner, &context, &cache).unwrap().unwrap().commits.is_some());
         let other_context = GitWorkspaceContext { generation: 2, ..context.clone() };
         assert!(collect_git(&project.0, &runner, &other_context, &cache).unwrap().unwrap().commits.is_some());
         run_git(&project.0, ["switch", "--orphan", "empty"]).unwrap();
@@ -4342,6 +4346,40 @@ mod tests {
         assert_eq!(frames, [Some(b"abc".to_vec()), None, Some(Vec::new())]);
         assert!(parse_file_frames(b"F 9\nabc", 1).is_err());
         assert!(parse_file_frames(b"O\n", 2).is_err());
+    }
+
+    #[test]
+    fn git_poll_keeps_the_head_text_and_reloads_it_only_when_history_or_document_changed() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "one\n").unwrap();
+        std::fs::write(project.0.join("other.tex"), "two\n").unwrap();
+        project.commit("base");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.active_document_url = Some(project.0.join("main.tex"));
+        let mut load = |model: &mut WorkspaceModel| match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitHeadLoaded { path, request, text } => model.apply_git_head_loaded(path, request, text),
+            other => panic!("expected GitHeadLoaded, got {other:?}"),
+        };
+        model.refresh_active_git_head();
+        assert!(load(&mut model));
+        assert_eq!(model.git_head_text.as_deref(), Some("one\n"));
+
+        model.refresh_active_git_head_if_changed(false);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "an unchanged poll must not read HEAD");
+
+        model.refresh_active_git_head_if_changed(true);
+        assert_eq!(model.git_head_text.as_deref(), Some("one\n"), "the old text stays until the new one arrives");
+        assert!(!load(&mut model), "identical text is not a change");
+
+        model.active_document_url = Some(project.0.join("other.tex"));
+        model.refresh_active_git_head_if_changed(false);
+        assert_eq!(model.git_head_text, None);
+        assert!(load(&mut model));
+        assert_eq!(model.git_head_text.as_deref(), Some("two\n"));
     }
 
     /// R6B-55: Atomic stash drop/pop must compare-and-delete under Git's ref

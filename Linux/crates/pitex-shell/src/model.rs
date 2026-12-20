@@ -2858,6 +2858,8 @@ pub struct WorkspaceModel {
     pub git_diff: Option<GitDiff>,
     /// Committed HEAD text for the active document (for editor gutter markers).
     pub git_head_text: Option<String>,
+    /// The document `git_head_text` was loaded for.
+    pub git_head_doc: Option<PathBuf>,
     pub git_head_request: std::cell::Cell<u64>,
     /// `gitExpandedCommits`/`gitCommitFiles`/`gitCommitFilesBusy` — graph
     /// rows expanded to list their changed files, and the lazy per-commit
@@ -3055,6 +3057,7 @@ impl WorkspaceModel {
             save_failure: None,
             git_diff: None,
             git_head_text: None,
+            git_head_doc: None,
             git_head_request: std::cell::Cell::new(0),
             git_expanded_commits: std::collections::HashSet::new(),
             git_commit_files: HashMap::new(),
@@ -4090,6 +4093,7 @@ impl WorkspaceModel {
                     self.git_commit_files.clear();
                     self.git_commit_files_busy.clear();
         self.git_head_text = None;
+        self.git_head_doc = None;
         self.git_head_request.set(self.git_head_request.get().wrapping_add(1));
         self.git_stashes.clear();
         self.active_line_blame = None;

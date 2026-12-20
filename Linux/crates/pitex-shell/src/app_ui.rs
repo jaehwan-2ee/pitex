@@ -8948,6 +8948,7 @@ impl AppState {
                     self.refresh_git();
                     return;
                 }
+                let history_changed = matches!(&result, Ok(Some(refresh)) if refresh.commits.is_some());
                 if self.model.apply_git_refreshed(&result) {
                     // Repo state cleared — an open diff refers to a repo
                     // that may be gone (`clearGitHistoryState`).
@@ -8955,9 +8956,10 @@ impl AppState {
                 }
                 self.refresh_git_panel();
                 if self.model.git_status.is_some() {
-                    self.model.refresh_active_git_head();
+                    self.model.refresh_active_git_head_if_changed(history_changed);
                 } else {
                     self.model.git_head_text = None;
+                    self.model.git_head_doc = None;
                     self.refresh_git_gutter_marks();
                 }
             }

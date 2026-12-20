@@ -850,7 +850,9 @@ pub(crate) fn git_commit_row(
     vbox.append(&title);
     let subtitle = gtk4::Label::new(Some(&format!(
         "{} · {} · {}",
-        commit.author, commit.relative_date, commit.hash
+        commit.author,
+        git_core::relative_age(commit.committed_at, gtk4::glib::real_time() / 1_000_000),
+        commit.hash
     )));
     subtitle.add_css_class("caption");
     subtitle.add_css_class("dim-label");
