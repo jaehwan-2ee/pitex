@@ -858,6 +858,37 @@ pub fn parse_commit_files(raw: &str) -> Vec<GitCommitFile> {
 /// a hunk count as removed/added/context. Within each change block the
 /// removed lines pair with the added lines in order; uneven tails
 /// leave the opposite side empty.
+/// What `git diff --no-index /dev/null <path>` prints for a new file, built
+/// from the file's bytes so a whole folder needs no process per file. Binary
+/// is Git's own rule: a NUL byte in the first 8000 bytes.
+pub fn untracked_file_diff(path: &str, content: &[u8]) -> String {
+    let mut diff = format!("diff --git a/{path} b/{path}\nnew file mode 100644\n");
+    if content.iter().take(8000).any(|&byte| byte == 0) {
+        diff.push_str(&format!("Binary files /dev/null and b/{path} differ\n"));
+        return diff;
+    }
+    if content.is_empty() {
+        return diff;
+    }
+    let text = String::from_utf8_lossy(content);
+    let (body, newline) = match text.strip_suffix('\n') {
+        Some(body) => (body, true),
+        None => (&*text, false),
+    };
+    let lines: Vec<&str> = body.split('\n').collect();
+    let count = if lines.len() == 1 { String::new() } else { format!(",{}", lines.len()) };
+    diff.push_str(&format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1{count} @@\n"));
+    for line in lines {
+        diff.push('+');
+        diff.push_str(line);
+        diff.push('\n');
+    }
+    if !newline {
+        diff.push_str("\\ No newline at end of file\n");
+    }
+    diff
+}
+
 pub fn parse_file_diff(raw: &str) -> Vec<GitDiffRow> {
     let mut rows = Vec::new();
     let mut removed: Vec<GitDiffLine> = Vec::new();
@@ -2824,6 +2855,33 @@ mod tests {
 
         assert!(git(&verified_stash_drop_args("stash@{1}", &before[1])).status.success());
         assert_eq!(oids(()), [before[0].clone(), before[2].clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untracked_file_diff_matches_git_for_text_empty_and_binary_files() {
+        let dir = std::env::temp_dir().join(format!("pitex-git-core-untracked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases: [(&str, &[u8]); 4] = [
+            ("two.tex", b"one\ntwo\n"),
+            ("loose.tex", b"no newline"),
+            ("empty.tex", b""),
+            ("blob.bin", b"\0\x01\x02"),
+        ];
+        for (name, content) in cases {
+            std::fs::write(dir.join(name), content).unwrap();
+            let git = std::process::Command::new("git")
+                .args(["diff", "--no-index", "--unified=3", "--", "/dev/null", name])
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            let git = String::from_utf8(git.stdout).unwrap();
+            let ours = untracked_file_diff(name, content);
+            // The index line carries hashes, and Git also records the file mode.
+            let essential = |text: &str| text.lines().filter(|l| !l.starts_with("index ") && !l.starts_with("new file mode")).collect::<Vec<_>>().join("\n");
+            assert_eq!(essential(&ours), essential(&git), "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

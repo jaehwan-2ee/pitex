@@ -365,6 +365,34 @@ impl GitRunner {
         }
     }
 
+    /// The bytes of each file, or `None` for a symlink, special file or file
+    /// above `MAX_UNTRACKED_FILE_BYTES`. A remote runner reads all of them
+    /// with one device command.
+    fn read_small_files(&self, root: &str, files: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+        let Self::Remote(sync) = self else {
+            return files.iter().map(|file| read_small_local_file(&Path::new(root).join(file))).collect();
+        };
+        let script = format!(
+            concat!(
+                "cd -- \"$1\" || exit 3; shift; ",
+                "for p in \"$@\"; do ",
+                "if [ -L \"$p\" ] || [ ! -f \"$p\" ]; then printf 'O\\n'; ",
+                "else n=$(wc -c < \"$p\") || exit 4; ",
+                "if [ \"$n\" -gt {cap} ]; then printf 'O\\n'; ",
+                "else printf 'F %s\\n' \"$n\"; head -c \"$n\" -- \"$p\" || exit 5; fi; fi; ",
+                "done"
+            ),
+            cap = MAX_UNTRACKED_FILE_BYTES
+        );
+        let mut args = vec![root.to_string()];
+        args.extend(files.iter().cloned());
+        let output = sync.client.run(&script, &args, None, None).map_err(|e| e.to_string())?;
+        if output.status != 0 {
+            return Err(output.stderr_text().trim().to_string());
+        }
+        parse_file_frames(&output.standard_output, files.len())
+    }
+
     fn read_diff_output(&self, dir: &str, args: &[String], cancel: &build_core::CancellationToken) -> Result<GitOutput, String> {
         if cancel.is_cancelled() { return Err("Git diff cancelled".into()); }
         let output = if self.is_remote() {
@@ -460,6 +488,41 @@ fn collect_commit_diff(
 /// Cap expanded untracked-directory diffs so a massive folder cannot stall the diff view.
 const MAX_UNTRACKED_DIR_DIFF_FILES: usize = 200;
 
+/// Untracked files above this size keep the per-file `git diff --no-index`.
+const MAX_UNTRACKED_FILE_BYTES: usize = 256 * 1024;
+
+fn read_small_local_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let name = path.display();
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{name}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_UNTRACKED_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("{name}: {e}"))?;
+    Ok((bytes.len() <= MAX_UNTRACKED_FILE_BYTES).then_some(bytes))
+}
+
+/// Reads the `O\n` / `F <size>\n<bytes>` frames `read_small_files` asks the device for.
+fn parse_file_frames(mut rest: &[u8], count: usize) -> Result<Vec<Option<Vec<u8>>>, String> {
+    let bad = || "The device sent unreadable file contents.".to_string();
+    let mut files = Vec::with_capacity(count);
+    for _ in 0..count {
+        let end = rest.iter().position(|&b| b == b'\n').ok_or_else(bad)?;
+        let header = std::str::from_utf8(&rest[..end]).map_err(|_| bad())?;
+        rest = &rest[end + 1..];
+        if header == "O" {
+            files.push(None);
+            continue;
+        }
+        let size: usize = header.strip_prefix("F ").and_then(|n| n.trim().parse().ok()).ok_or_else(bad)?;
+        let (body, tail) = rest.split_at_checked(size).ok_or_else(bad)?;
+        files.push(Some(body.to_vec()));
+        rest = tail;
+    }
+    Ok(files)
+}
+
 fn collect_working_diff(
     runner: &GitRunner,
     root: &str,
@@ -483,19 +546,26 @@ fn collect_working_diff(
         list_args.push(format!(":(literal){}", change.path));
         let raw_list = runner.read_diff(root, &list_args, &[0], cancel)?;
         let files = git_core::snapshot_files(&raw_list);
+        let files: Vec<String> = files.into_iter().take(MAX_UNTRACKED_DIR_DIFF_FILES).collect();
+        let contents = runner.read_small_files(root, &files)?;
         let mut sections = Vec::new();
-        for path in files.into_iter().take(MAX_UNTRACKED_DIR_DIFF_FILES) {
+        for (path, content) in files.into_iter().zip(contents) {
             if cancel.is_cancelled() {
                 return Err("Git diff cancelled".into());
             }
-            let child = GitChange {
-                path: path.clone(),
-                original_path: None,
-                kind: GitChangeKind::Untracked,
-                staged: false,
+            let stdout = match content {
+                Some(bytes) => git_core::untracked_file_diff(&path, &bytes),
+                None => {
+                    let child = GitChange {
+                        path: path.clone(),
+                        original_path: None,
+                        kind: GitChangeKind::Untracked,
+                        staged: false,
+                    };
+                    let args = git_core::working_file_diff_args(&child);
+                    runner.read_diff(root, args.as_slice(), &[0, 1], cancel)?
+                }
             };
-            let args = git_core::working_file_diff_args(&child);
-            let stdout = runner.read_diff(root, args.as_slice(), &[0, 1], cancel)?;
             sections.push(git_core::GitDiffFileSection {
                 binary: is_binary_diff(&stdout),
                 rows: git_core::parse_file_diff(&stdout),
@@ -4236,6 +4306,42 @@ mod tests {
         let paths: Vec<&str> = content.sections.iter().map(|s| s.file.path.as_str()).collect();
         assert_eq!(paths, vec!["sub/a.tex", "sub/b.tex"]);
         assert!(content.sections.iter().all(|s| !s.rows.is_empty()));
+    }
+
+    #[test]
+    fn untracked_folder_diff_reads_files_without_a_git_process_per_file() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
+        project.commit("base");
+        std::fs::create_dir_all(project.0.join("sub")).unwrap();
+        std::fs::write(project.0.join("sub/a.tex"), "alpha\nbeta\n").unwrap();
+        std::fs::write(project.0.join("sub/blob.bin"), [0u8, 1, 2]).unwrap();
+        std::fs::write(project.0.join("sub/big.tex"), vec![b'x'; MAX_UNTRACKED_FILE_BYTES + 1]).unwrap();
+
+        let (_, row) = listed_row(&project, "sub/", false);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let content = collect_working_diff(
+            &GitRunner::CountingLocal(calls.clone()),
+            &project.0.to_string_lossy(),
+            &row,
+            &build_core::CancellationToken::new(),
+        )
+        .unwrap();
+        let sections: Vec<(&str, bool)> = content.sections.iter().map(|s| (s.file.path.as_str(), s.binary)).collect();
+        assert_eq!(sections, [("sub/a.tex", false), ("sub/big.tex", false), ("sub/blob.bin", true)]);
+        assert!(!content.sections[0].rows.is_empty());
+        // One status call plus one `git diff --no-index` for the file above the cap.
+        let diffs = calls.lock().unwrap().iter().filter(|args| args[0] == "diff").count();
+        assert_eq!(diffs, 1);
+    }
+
+    #[test]
+    fn device_file_frames_round_trip_and_reject_truncated_output() {
+        let frames = parse_file_frames(b"F 3\nabcO\nF  0\n", 3).unwrap();
+        assert_eq!(frames, [Some(b"abc".to_vec()), None, Some(Vec::new())]);
+        assert!(parse_file_frames(b"F 9\nabc", 1).is_err());
+        assert!(parse_file_frames(b"O\n", 2).is_err());
     }
 
     /// R6B-55: Atomic stash drop/pop must compare-and-delete under Git's ref
