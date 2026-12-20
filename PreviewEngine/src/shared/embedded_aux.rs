@@ -1281,29 +1281,7 @@ fn bibliography(
     if let Some((document, _)) = control {
         bibliography_control::sourcemap(&mut all, document, &mut result.warnings);
     }
-    // Resolve crossref/xdata without mutating the input database.
-    for _ in 0..8 {
-        let previous = all.clone();
-        for e in all.values_mut() {
-            for parent in ["xdata", "crossref"] {
-                for key in field(e, parent)
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-                {
-                    if let Some(p) = previous.get(&key) {
-                        for (k, v) in &p.fields {
-                            if k != "crossref" && k != "xdata" {
-                                e.fields.entry(k.clone()).or_insert(v.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    inherit_parent_fields(&mut all);
     let mut cited = Vec::new();
     let mut seen = BTreeSet::new();
     let mut all_cited = false;
@@ -1507,6 +1485,41 @@ fn bibliography(
         }
     };
     result.files.insert(output, bbl);
+}
+/// Resolve crossref/xdata without mutating the input database. Chains are
+/// followed up to eight levels; a round that inherits nothing ends it.
+fn inherit_parent_fields(all: &mut BTreeMap<String, Entry>) {
+    let parents = |e: &Entry| {
+        ["xdata", "crossref"]
+            .into_iter()
+            .flat_map(|parent| field(e, parent).split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    if all.values().all(|e| parents(e).is_empty()) {
+        return;
+    }
+    for _ in 0..8 {
+        let previous = all.clone();
+        let mut inherited = false;
+        for e in all.values_mut() {
+            for key in parents(e) {
+                if let Some(p) = previous.get(&key) {
+                    for (k, v) in &p.fields {
+                        if k != "crossref" && k != "xdata" && !e.fields.contains_key(k) {
+                            e.fields.insert(k.clone(), v.clone());
+                            inherited = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !inherited {
+            break;
+        }
+    }
 }
 fn option_value(s: &str, key: &str) -> Option<String> {
     for (position, _) in s.match_indices(key) {
@@ -2480,6 +2493,17 @@ mod tests {
         assert!(bbl.find("{second}").unwrap() < bbl.find("{first}").unwrap());
         assert!(bbl.contains("2025"));
         assert!(bbl.contains("Press"));
+    }
+    #[test]
+    fn crossref_chains_inherit_through_every_level() {
+        let map: BTreeMap<String, String> = BTreeMap::from([
+            ("main.tex".into(), r"\usepackage{natbib}\cite{paper}\bibliographystyle{unsrtnat}\bibliography{refs}".into()),
+            ("refs.bib".into(), r"@inproceedings{paper,title={Paper},crossref={proc}} @proceedings{proc,booktitle={Proceedings},crossref={series}} @book{series,year=2023,publisher={Series Press}}".into()),
+        ]);
+        let bbl = &prepare("main.tex", |s| map.get(s).cloned()).files["main.bbl"];
+        assert!(bbl.contains("Proceedings"), "{bbl}");
+        assert!(bbl.contains("Series Press"), "{bbl}");
+        assert!(bbl.contains("2023"), "{bbl}");
     }
     #[test]
     fn minted_aliases_options_and_inline() {

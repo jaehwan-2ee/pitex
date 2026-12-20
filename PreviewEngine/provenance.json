@@ -1694,7 +1694,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/embedded_aux.rs",
-   "sha256": "4c9f303c1db6a45495b53f004d89be4608bf29677b586e3b6b1665e4305be117"
+   "sha256": "d442a69364ef839c3018fbadc83e01b4de1dd8650509b6f86da1178d8819ac7f"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
