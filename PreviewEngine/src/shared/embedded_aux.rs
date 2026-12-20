@@ -76,11 +76,34 @@ pub fn default_extension_for_kind(kind: u32) -> Option<&'static str> {
     }
 }
 
-static PROJECT_PATHS: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+/// The engine's project folders and the keys it has already resolved, so a
+/// file the engine opens on every pass costs one `realpath` walk per update.
+struct EngineKeys {
+    root: String,
+    main_dir: String,
+    keys: BTreeMap<String, String>,
+}
+
+static ENGINE_KEYS: std::sync::Mutex<EngineKeys> = std::sync::Mutex::new(EngineKeys {
+    root: String::new(),
+    main_dir: String::new(),
+    keys: BTreeMap::new(),
+});
 
 pub fn set_project_paths(root: &str, main_dir: &str) {
-    if let Ok(mut guard) = PROJECT_PATHS.lock() {
-        *guard = Some((root.to_string(), main_dir.to_string()));
+    if let Ok(mut guard) = ENGINE_KEYS.lock() {
+        *guard = EngineKeys {
+            root: root.to_string(),
+            main_dir: main_dir.to_string(),
+            keys: BTreeMap::new(),
+        };
+    }
+}
+
+/// Files and links may have changed on disk; resolve every key again.
+pub fn forget_engine_keys() {
+    if let Ok(mut guard) = ENGINE_KEYS.lock() {
+        guard.keys.clear();
     }
 }
 
@@ -151,12 +174,15 @@ pub fn canonical_vfs_key(root: &str, main_dir: &str, raw_path: &str) -> String {
 }
 
 pub fn canonical_vfs_key_for_engine(raw_path: &str) -> String {
-    let (root, main_dir) = PROJECT_PATHS
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .unwrap_or_default();
-    canonical_vfs_key(&root, &main_dir, raw_path)
+    let Ok(mut guard) = ENGINE_KEYS.lock() else {
+        return canonical_vfs_key("", "", raw_path);
+    };
+    if let Some(key) = guard.keys.get(raw_path) {
+        return key.clone();
+    }
+    let key = canonical_vfs_key(&guard.root, &guard.main_dir, raw_path);
+    guard.keys.insert(raw_path.to_string(), key.clone());
+    key
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2909,6 +2935,37 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn engine_keys_follow_a_retargeted_link_after_a_rescan() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!(
+            "pitex-engine-keys-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for folder in ["draft", "final"] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+            fs::write(dir.join(folder).join("intro.tex"), folder).unwrap();
+        }
+        symlink(dir.join("draft"), dir.join("current")).unwrap();
+        let root = fs::canonicalize(&dir).unwrap().to_string_lossy().into_owned();
+        set_project_paths(&root, &root);
+        assert_eq!(canonical_vfs_key_for_engine("current/intro.tex"), "draft/intro.tex");
+
+        fs::remove_file(dir.join("current")).unwrap();
+        symlink(dir.join("final"), dir.join("current")).unwrap();
+        // Within one update the engine keeps the key it resolved.
+        assert_eq!(canonical_vfs_key_for_engine("current/intro.tex"), "draft/intro.tex");
+        forget_engine_keys();
+        assert_eq!(canonical_vfs_key_for_engine("current/intro.tex"), "final/intro.tex");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
     #[test]
     fn canonical_vfs_key_resolves_symlink_aliases_to_override_identity() {
         use std::fs;

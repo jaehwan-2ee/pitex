@@ -2491,6 +2491,7 @@ pub unsafe extern "C" fn txp_engine_begin_changes(mut self_0: *mut tex_engine) {
 }
 #[no_mangle]
 pub unsafe extern "C" fn txp_engine_detect_changes(mut self_0: *mut tex_engine) {
+    crate::embedded_aux::forget_engine_keys();
     let mut e: *mut fileentry_t = ::core::ptr::null_mut::<fileentry_t>();
     let mut index: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     loop {
