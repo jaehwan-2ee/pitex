@@ -66,6 +66,7 @@ fn main() {
     // One line per pass, outside the build directory the helper resets.
     fs::OpenOptions::new().create(true).append(true).open(out.parent().unwrap().join("compiler-runs.txt")).unwrap().write_all(b"pass\n").unwrap();
     if text.contains("NOLOG") { std::process::exit(1); }
+    if text.contains("SLOW") { thread::sleep(Duration::from_millis(800)); }
     if text.contains("LOOP") {
         let child = Command::new(env::current_exe().unwrap()).arg("--descendant").spawn().unwrap();
         fs::write(out.join("descendant.pid"), child.id().to_string()).unwrap();
@@ -377,6 +378,32 @@ fn publications_are_bounded_and_latest_update_wins_when_released() {
     peer.release(&held.remove(0));
     let newest = peer.published(6);
     assert!(body(&newest).contains("newest sixth"));
+    peer.quit();
+}
+
+#[test]
+fn typing_during_a_compile_publishes_it_then_the_newest_text() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let out = temp.0.join("preview");
+    let mut peer = Peer::new(&root, &out, compiler());
+    let first = published_body(&mut peer, 1, json!([{ "path":main, "text":"SLOW one" }]), json!([]));
+    assert!(first.contains("SLOW one"));
+    peer.update(2, json!([{ "path":main, "text":"SLOW two" }]), json!([]));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while compiler_runs(&out) < 2 {
+        assert!(Instant::now() < deadline, "second compile starts");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    peer.update(3, json!([{ "path":main, "text":"SLOW three" }]), json!([]));
+    peer.update(4, json!([{ "path":main, "text":"SLOW four" }]), json!([]));
+    let second = peer.published(2);
+    assert!(body(&second).contains("SLOW two"));
+    peer.release(&second);
+    let newest = peer.published(4);
+    assert!(body(&newest).contains("SLOW four"));
+    assert_eq!(compiler_runs(&out), 3, "the typed burst compiles once");
     peer.quit();
 }
 

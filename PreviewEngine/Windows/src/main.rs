@@ -19,6 +19,9 @@ use std::time::{Duration, Instant, SystemTime};
 const MAX_PUBLICATIONS: usize = 4;
 const PASS_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PASSES: u8 = 3;
+// An update lets the running generation finish and publish unless it has
+// already taken this many times the last finished generation's time.
+const SUPERSEDE_FACTOR: u32 = 3;
 // The app's walk caps (Mac/Sources/AppShell/FolderScanLimits.swift). A
 // bigger project is refused instead of copied into %TEMP% without a bound.
 const MAX_SCAN_ENTRIES: usize = 50_000;
@@ -249,6 +252,8 @@ struct Session {
     build: PathBuf,
     warm: Option<OsString>,
     warm_start: bool,
+    /// How long the last finished generation took, from its first pass.
+    last_duration: Option<Duration>,
 }
 
 impl Session {
@@ -258,6 +263,7 @@ impl Session {
             build: cfg.out.join("build"),
             warm: None,
             warm_start: false,
+            last_duration: None,
             cfg,
             overrides: BTreeMap::new(),
             materialized: HashMap::new(),
@@ -324,14 +330,22 @@ impl Session {
                 self.overrides.extend(replacements);
                 self.generation = generation;
                 self.pending = true;
-                // Dropping the tree kills the compiler and every child before
-                // its output directory can be reset or sources can be changed.
-                self.running = None;
-                self.completed = None;
+                self.cancel_if_superseded();
             }
             _ => error("protocol", "Unknown request operation"),
         }
         true
+    }
+
+    /// Dropping the tree kills the compiler and every child before its
+    /// output directory can be reset or sources can be changed. A run that
+    /// is on time finishes and publishes first; one far over the last
+    /// generation's time is likely stuck, so a newer generation replaces it.
+    fn cancel_if_superseded(&mut self) {
+        let Some(run) = &self.running else { return };
+        if superseded(run.total_started.elapsed(), self.last_duration) {
+            self.running = None;
+        }
     }
 
     fn snapshot_directory(&self, directory: &Path, walk: &mut Walk) -> io::Result<()> {
@@ -558,10 +572,10 @@ impl Session {
         );
     }
 
-    fn spawn(&mut self, mut command: Command, pass: u8, bibliography: bool, total_started: Instant) -> io::Result<()> {
+    fn spawn(&mut self, mut command: Command, generation: u64, pass: u8, bibliography: bool, total_started: Instant) -> io::Result<()> {
         self.running = Some(Running {
             tree: ProcessTree::spawn(&mut command)?,
-            generation: self.generation,
+            generation,
             pass,
             bibliography,
             started: Instant::now(),
@@ -583,7 +597,7 @@ impl Session {
         }
     }
 
-    fn start_bibliography(&mut self, tool: &str, total_started: Instant) -> io::Result<()> {
+    fn start_bibliography(&mut self, tool: &str, generation: u64, total_started: Instant) -> io::Result<()> {
         let capture = File::create(self.build.join("bibliography-output.log"))?;
         let mut command = Command::new(tool);
         command
@@ -594,10 +608,10 @@ impl Session {
             .stderr(Stdio::from(capture));
         self.search_path(&mut command, "BIBINPUTS", true);
         self.search_path(&mut command, "BSTINPUTS", true);
-        self.spawn(command, 2, true, total_started)
+        self.spawn(command, generation, 2, true, total_started)
     }
 
-    fn start_pass(&mut self, pass: u8, total_started: Instant) -> io::Result<()> {
+    fn start_pass(&mut self, generation: u64, pass: u8, total_started: Instant) -> io::Result<()> {
         let capture = File::create(self.build.join("compiler-output.log"))?;
         let mut command = Command::new(self.engine());
         let main_name = self.cfg.main.file_name().unwrap();
@@ -615,7 +629,7 @@ impl Session {
             .stdout(Stdio::from(capture.try_clone()?))
             .stderr(Stdio::from(capture));
         self.search_path(&mut command, "TEXINPUTS", false);
-        self.spawn(command, pass, false, total_started)
+        self.spawn(command, generation, pass, false, total_started)
     }
 
     fn artifact(&self, extension: &str) -> PathBuf {
@@ -648,13 +662,29 @@ impl Session {
     }
 
     fn tick(&mut self) {
-        if self.pending && self.publications.len() < MAX_PUBLICATIONS {
+        if self.pending {
+            self.cancel_if_superseded();
+        }
+        // A finished older generation publishes before the next one resets
+        // the build directory; the app shows it as still updating.
+        if self.running.is_none() && self.publications.len() < MAX_PUBLICATIONS {
+            if let Some((generation, started)) = self.completed.take() {
+                if let Err(e) = self.publish(generation, started) {
+                    self.failed(generation, "io", e);
+                }
+            }
+        }
+        if self.pending
+            && self.running.is_none()
+            && self.completed.is_none()
+            && self.publications.len() < MAX_PUBLICATIONS
+        {
             self.pending = false;
             if let Err(e) = self.snapshot() {
                 self.failed(self.generation, "io", e);
                 return;
             }
-            if let Err(e) = self.start_pass(1, Instant::now()) {
+            if let Err(e) = self.start_pass(self.generation, 1, Instant::now()) {
                 if e.kind() == io::ErrorKind::NotFound {
                     let engine = self.engine();
                     let engine = engine.to_string_lossy();
@@ -665,15 +695,6 @@ impl Session {
             }
         }
         let Some(run) = self.running.as_mut() else {
-            if self.publications.len() < MAX_PUBLICATIONS {
-                if let Some((generation, started)) = self.completed.take() {
-                    if generation == self.generation {
-                        if let Err(e) = self.publish(generation, started) {
-                            self.failed(generation, "io", e);
-                        }
-                    }
-                }
-            }
             return;
         };
         if run.started.elapsed() > PASS_TIMEOUT {
@@ -692,7 +713,7 @@ impl Session {
                 if run.bibliography {
                     // Its warnings and errors still leave TeX to report what
                     // is missing; the database log lands in the .blg file.
-                    if let Err(e) = self.start_pass(run.pass, run.total_started) {
+                    if let Err(e) = self.start_pass(run.generation, run.pass, run.total_started) {
                         self.failed(run.generation, "io", e);
                     }
                     return;
@@ -700,7 +721,7 @@ impl Session {
                 if !status.success() && std::mem::take(&mut self.warm_start) {
                     // The kept auxiliaries may be what broke this pass (e.g. a
                     // removed package's .toc lines): redo the generation cold.
-                    if let Err(e) = self.clear_build().and_then(|()| self.start_pass(1, run.total_started)) {
+                    if let Err(e) = self.clear_build().and_then(|()| self.start_pass(run.generation, 1, run.total_started)) {
                         self.failed(run.generation, "io", e);
                     }
                     return;
@@ -719,7 +740,7 @@ impl Session {
                 }
                 if run.pass == 1 {
                     if let Some(tool) = self.bibliography_tool() {
-                        match self.start_bibliography(tool, run.total_started) {
+                        match self.start_bibliography(tool, run.generation, run.total_started) {
                             Ok(()) => return,
                             // A distribution without the tool keeps `[?]`, as
                             // its own build would; publish what TeX made.
@@ -738,11 +759,12 @@ impl Session {
                         || log.contains("Label(s) may have changed")
                         || log.contains("rerunfilecheck Warning"));
                 if rerun {
-                    if let Err(e) = self.start_pass(run.pass + 1, run.total_started) {
+                    if let Err(e) = self.start_pass(run.generation, run.pass + 1, run.total_started) {
                         self.failed(run.generation, "io", e);
                     }
                 } else {
                     self.warm = status.success().then(|| self.engine());
+                    self.last_duration = Some(run.total_started.elapsed());
                     self.completed = Some((run.generation, run.total_started));
                 }
             }
@@ -819,6 +841,12 @@ impl Session {
             synctex::legacy_path,
         ))
     }
+}
+
+/// Whether a running generation should give way to a newer one. Without a
+/// finished generation to compare with, it always does.
+fn superseded(elapsed: Duration, last_duration: Option<Duration>) -> bool {
+    last_duration.map_or(true, |last| elapsed > last * SUPERSEDE_FACTOR)
 }
 
 fn page_count(pdf: &[u8], log: &str) -> usize {
@@ -904,6 +932,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    #[test]
+    fn a_run_on_time_finishes_and_a_stuck_one_gives_way() {
+        let last = Some(Duration::from_secs(2));
+        assert!(!super::superseded(Duration::from_secs(1), last));
+        assert!(!super::superseded(Duration::from_secs(6), last));
+        assert!(super::superseded(Duration::from_millis(6_001), last));
+        assert!(super::superseded(Duration::ZERO, None));
+    }
+
     #[test]
     fn walk_caps_match_the_app() {
         let swift = include_str!("../../../Mac/Sources/AppShell/FolderScanLimits.swift");
