@@ -7,6 +7,7 @@
 //! `terminal_core::encode_key` for the keys a terminal owns.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -136,6 +137,8 @@ struct Inner {
     /// Cursor blink phase and active timer (armed only while focused).
     cursor_on: Cell<bool>,
     blink_source: RefCell<Option<glib::SourceId>>,
+    /// This terminal's key in `WAKE_TARGETS`.
+    wake_id: Cell<Option<u64>>,
     /// Anchor of the in-progress drag selection (grid point).
     sel_anchor: Cell<Point>,
     /// Widget-relative pointer position for scroll reports, and the last
@@ -191,6 +194,7 @@ impl EmbeddedTerminal {
             preedit: RefCell::new(String::new()),
             cursor_on: Cell::new(true),
             blink_source: RefCell::new(None),
+            wake_id: Cell::new(None),
             sel_anchor: Cell::new(Point::new(Line(0), Column(0))),
             pointer: Cell::new((0.0, 0.0)),
             last_mouse_cell: Cell::new(None),
@@ -250,13 +254,8 @@ impl EmbeddedTerminal {
         }
         #[cfg(windows)]
         {
-            let powershell = crate::settings::Preferences::standard()
-                .string("customShellExecutable")
-                .is_some_and(|prog| {
-                    let lower = prog.to_ascii_lowercase();
-                    lower.contains("powershell") || lower.contains("pwsh")
-                });
-            crate::compat::windows_command_in_dir(command, dir, powershell)
+            let program = crate::settings::Preferences::standard().string("customShellExecutable");
+            crate::compat::windows_command_in_dir(command, dir, crate::compat::windows_shell(program.as_deref()))
         }
     }
 
@@ -520,33 +519,37 @@ impl EmbeddedTerminal {
     }
 
     /// Coalesced PTY→GTK hop: the session fires this from its reader
-    /// thread; we post one `idle_add_once` (Send captures only) that asks
-    /// for a redraw. The draw callback drains the event queue.
+    /// thread; we post one `idle_add_once` (Send captures only) that
+    /// handles the queued events (exit notices, clipboard and size queries)
+    /// and asks for a redraw. A hidden pane is not drawn, so the events
+    /// cannot wait for the draw callback.
     fn wire_redraw(inner: &Rc<Inner>) {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        inner.wake_id.set(Some(id));
+        WAKE_TARGETS.with_borrow_mut(|targets| targets.insert(id, Rc::downgrade(inner)));
         let pending = Arc::new(AtomicBool::new(false));
-        let weak = glib::SendWeakRef::from(inner.area.downgrade());
         inner.session.borrow().set_wakeup(move || {
             if pending.swap(true, Ordering::SeqCst) {
                 return;
             }
             let pending = pending.clone();
-            let weak = weak.clone();
             glib::idle_add_once(move || {
                 pending.store(false, Ordering::SeqCst);
-                if let Some(area) = weak.upgrade() {
-                    area.queue_draw();
+                let inner = WAKE_TARGETS.with_borrow(|targets| targets.get(&id).and_then(Weak::upgrade));
+                if let Some(inner) = inner {
+                    inner.handle_events();
+                    inner.area.queue_draw();
                 }
             });
         });
     }
 
-    /// The draw callback: drain session events first (exit notices,
-    /// clipboard requests), then paint the grid.
+    /// The draw callback paints the grid.
     fn wire_draw(inner: &Rc<Inner>) {
         let weak = Rc::downgrade(inner);
         inner.area.set_draw_func(move |_area, cr, width, height| {
             let Some(inner) = weak.upgrade() else { return };
-            inner.handle_events();
             inner.update_size(width, height);
             inner.sync_scrollbar();
             inner.paint(cr);
@@ -554,10 +557,19 @@ impl EmbeddedTerminal {
     }
 }
 
+thread_local! {
+    /// The terminals a reader thread's wake-up reaches, by id: the
+    /// wake-up itself must be `Send`, so it names its terminal.
+    static WAKE_TARGETS: RefCell<HashMap<u64, Weak<Inner>>> = RefCell::new(HashMap::new());
+}
+
 impl Drop for Inner {
     fn drop(&mut self) {
         if let Some(id) = self.blink_source.borrow_mut().take() {
             id.remove();
+        }
+        if let Some(id) = self.wake_id.get() {
+            let _ = WAKE_TARGETS.try_with(|targets| targets.borrow_mut().remove(&id));
         }
     }
 }
@@ -611,7 +623,7 @@ impl Inner {
         let events: Vec<SessionEvent> = self.session.borrow().drain_events().collect();
         for event in events {
             match event {
-                SessionEvent::Wakeup | SessionEvent::Title(_) => {}
+                SessionEvent::Title(_) => {}
                 SessionEvent::Bell => self.area.error_bell(),
                 SessionEvent::Exited(_) => {
                     self.alive.set(false);
@@ -1390,6 +1402,33 @@ mod scroll_range_tests {
             adjustment.lower() + adjustment.page_size() <= adjustment.upper(),
             "page {} does not fit {}..{}", adjustment.page_size(), adjustment.lower(), adjustment.upper()
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod hidden_terminal_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A pane that is never drawn still learns that its shell exited, so
+    /// the next command goes to an external terminal, not a dead session.
+    #[test]
+    #[ignore = "requires a GTK display; run alone"]
+    fn a_hidden_terminal_notices_its_shell_exit() {
+        gtk4::init().unwrap();
+        let terminal = EmbeddedTerminal::new();
+        terminal.inner.session.borrow_mut().spawn(terminal_core::SpawnOptions {
+            shell: Some(terminal_core::Shell::new("/bin/sh".into(), vec!["-c".into(), "exit 0".into()])),
+            working_directory: None, env: Vec::new(),
+            cols: 80, rows: 24, cell_width: 9, cell_height: 17,
+        }).unwrap();
+        terminal.inner.alive.set(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while terminal.inner.alive.get() {
+            while glib::MainContext::default().pending() { glib::MainContext::default().iteration(false); }
+            assert!(Instant::now() < deadline, "the exit of a hidden terminal's shell was never handled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 

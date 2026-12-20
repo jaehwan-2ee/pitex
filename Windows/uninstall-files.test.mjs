@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -159,4 +159,33 @@ test("the running-copy check tells this copy, another copy and a failed probe ap
   assert.equal(check(listed(null, executable)), 3, "this copy");
   assert.equal(check("throw 'WMI is unavailable'"), 1, "probe failure");
   assert.equal(check(listed(null), null), 2, "no executable to look for");
+});
+
+test("an upgrade deletes only the files the installed bundle listed and this one dropped", () => {
+  const lines = readFileSync(new URL("pitex.nsi", import.meta.url), "utf8").split("\n").map((line) => line.trim());
+  const at = lines.findIndex((line) => line.startsWith("nsExec::ExecToStack") && line.includes("PITEX_NEW_LIST"));
+  const fileAt = lines.findIndex((line) => line.startsWith("File /r "));
+  const runningAt = lines.findIndex((line) => line.includes("PITEX_INSTALL_EXE"));
+  assert.ok(runningAt < at && at < fileAt, "the prune runs after the running-copy check and before File /r");
+  const call = nsisArguments(lines[at]);
+  assert.equal(call.length, 2, `nsExec receives one command line: ${JSON.stringify(call)}`);
+  const command = nsisValue(call[1], { INSTDIR: instdir });
+  assert.equal(command.includes("O'Brien"), false, "paths reach PowerShell as data");
+  if (noPowershell) return;
+  const root = mkdtempSync(join(tmpdir(), "pitex-prune-"));
+  const install = join(root, "install");
+  mkdirSync(join(install, "lib"), { recursive: true });
+  for (const name of ["lib/old.dll", "lib/kept.dll", "notes.txt"]) writeFileSync(join(install, name), "x");
+  writeFileSync(join(root, "outside.txt"), "x");
+  writeFileSync(join(install, "installed-files.txt"), "lib/old.dll\nlib/kept.dll\n../outside.txt\n");
+  writeFileSync(join(root, "new-list.txt"), "lib/kept.dll\n");
+  const script = command.match(/-Command "(.*)"$/)[1];
+  const result = spawnSync(powershell, ["-NoProfile", "-Command", script], {
+    env: { ...process.env, PITEX_INSTALL_DIR: install, PITEX_NEW_LIST: join(root, "new-list.txt") },
+  });
+  assert.equal(result.status, 0, String(result.stderr));
+  assert.equal(existsSync(join(install, "lib/old.dll")), false);
+  assert.ok(existsSync(join(install, "lib/kept.dll")));
+  assert.ok(existsSync(join(install, "notes.txt")));
+  assert.ok(existsSync(join(root, "outside.txt")));
 });

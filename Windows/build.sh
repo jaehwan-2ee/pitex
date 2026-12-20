@@ -182,6 +182,11 @@ cat > "$DIST/etc/fonts/fonts.conf" <<'EOF'
 </fontconfig>
 EOF
 
+# The bundle's own file list. An upgrade (installer or in-app update)
+# deletes what the installed list names and this one does not.
+(cd "$DIST" && find . \( -type f -o -type l \) ! -name installed-files.txt | sed 's|^\./||' | LC_ALL=C sort) > "$HERE/dist/installed-files.txt"
+mv "$HERE/dist/installed-files.txt" "$DIST/installed-files.txt"
+
 cat > "$HERE/dist/channel-vars.sh" <<EOF
 PITEX_BUNDLE='$PITEX_BUNDLE'
 PITEX_NAME='$PITEX_NAME'
