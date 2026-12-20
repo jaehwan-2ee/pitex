@@ -1648,30 +1648,39 @@ impl WorkspaceModel {
         Ok(())
     }
 
-    /// Returns the project-openable local path for `change` if it belongs to
-    /// the currently open project/mirror, or `None` if it lies outside it
-    /// (for example a sibling folder in a parent Git repository).
-    pub fn git_change_openable_path(&self, change: &GitChange) -> Option<PathBuf> {
+    /// The local path of `change` when it lies inside the open project (the
+    /// mirror for SSH), or `None` for a sibling folder in a parent Git
+    /// repository.
+    fn git_change_project_path(&self, change: &GitChange) -> Option<PathBuf> {
         let root = &self.git_status.as_ref()?.root;
         let path = match &self.remote {
             Some(remote) => remote.sync.mirror.local_path(root, &change.path)?,
             None => PathBuf::from(root).join(&change.path),
         };
-        self.project_files.contains(&path).then_some(path)
+        path.starts_with(self.project_url.as_ref()?).then_some(path)
+    }
+
+    /// The path the Changes row's open button leads to: a source file of the
+    /// open project that still exists. A cheap check, since every bound row
+    /// runs it.
+    pub fn git_change_openable_path(&self, change: &GitChange) -> Option<PathBuf> {
+        let path = self.git_change_project_path(change)?;
+        (change.kind != GitChangeKind::Deleted && !change.path.ends_with('/') && Self::is_source_file(&path)).then_some(path)
     }
 
     /// `openGitChange` — open the file at its repo-relative path. A remote
     /// `root` is a device path, so the change maps back into the mirror;
-    /// paths outside the open subproject or mirror report why they cannot open.
+    /// other paths report why they cannot open.
     pub fn git_open_change(&mut self, change: &GitChange) {
         if self.git_status.is_none() {
             return;
         }
         let Some(path) = self.git_change_openable_path(change) else {
-            self.git_error = Some(format!(
-                "Cannot open '{}': it is outside the open project.",
-                change.path
-            ));
+            self.git_error = Some(if self.git_change_project_path(change).is_some() {
+                format!("Cannot open '{}': Pitex opens only text sources of a project.", change.path)
+            } else {
+                format!("Cannot open '{}': it is outside the open project.", change.path)
+            });
             return;
         };
         let Some(tx) = self.sink() else { return };
@@ -4273,6 +4282,14 @@ mod tests {
 
         assert_eq!(model.git_change_openable_path(inside_row), Some(in_project));
         assert_eq!(model.git_change_openable_path(outside_row), None);
+
+        // A file type the editor does not open is inside the project, so its
+        // message says so instead of calling it outside.
+        std::fs::write(project.0.join("paper/tool.py"), "print(1)\n").unwrap();
+        let script = GitChange { path: "paper/tool.py".into(), original_path: None, kind: GitChangeKind::Untracked, staged: false };
+        assert_eq!(model.git_change_openable_path(&script), None);
+        model.git_open_change(&script);
+        assert!(model.git_error.as_deref().is_some_and(|e| e.contains("tool.py") && !e.contains("outside")), "{:?}", model.git_error);
 
         model.git_open_change(outside_row);
         assert!(
