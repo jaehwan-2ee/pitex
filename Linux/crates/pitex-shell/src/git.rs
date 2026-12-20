@@ -983,8 +983,9 @@ impl WorkspaceModel {
     }
 
     /// `gitOperationAny` — argv candidates tried in order until one exits 0
-    /// (`restore --staged` → `reset HEAD` → `rm --cached` on a no-commit repo).
-    fn git_operation_any(&mut self, candidates: Vec<Vec<String>>, guard: Option<git_core::RowGuard>) {
+    /// (`restore --staged` → `reset HEAD`). `no_head` runs last, and only on a
+    /// repository with no commit; with a HEAD the first error is reported.
+    fn git_operation_any(&mut self, candidates: Vec<Vec<String>>, no_head: Vec<String>, guard: Option<git_core::RowGuard>) {
         if self.git_busy { return; }
         let Some(root) = self.git_status.as_ref().map(|s| s.root.clone()) else {
             return;
@@ -1000,19 +1001,22 @@ impl WorkspaceModel {
                 let _ = tx.send(WorkspaceMessage::GitOpFinished { context, error: Some(error), clear_commit: false });
                 return;
             }
-            let mut last_error = None;
+            let mut error = None;
             for args in &candidates {
                 match runner.run(&root, args) {
                     Ok(_) => {
-                        last_error = None;
+                        error = None;
                         break;
                     }
-                    Err(e) => last_error = Some(e),
+                    Err(e) => error = error.or(Some(e)),
                 }
+            }
+            if error.is_some() && runner.run(&root, &git_core::head_exists_args().map(String::from)).is_err() {
+                error = runner.run(&root, &no_head).err();
             }
             let _ = tx.send(WorkspaceMessage::GitOpFinished {
                 context,
-                error: last_error,
+                error,
                 clear_commit: false,
             });
         });
@@ -1028,8 +1032,7 @@ impl WorkspaceModel {
         self.git_operation_any(vec![
             git_core::unstage_args(change),
             git_core::unstage_fallback_args(change),
-            git_core::unstage_no_head_args(&change.path).to_vec(),
-        ], Some(git_core::unstage_guard(change)));
+        ], git_core::unstage_no_head_args(&change.path).to_vec(), Some(git_core::unstage_guard(change)));
     }
 
     pub fn git_stage_all(&mut self) {
@@ -1043,22 +1046,13 @@ impl WorkspaceModel {
         let Some(status) = self.git_status.as_ref() else {
             return;
         };
-        let Some(staged_args) = git_core::unstage_all_staged_args(status) else {
+        let (Some(staged_args), Some(fallback_args)) =
+            (git_core::unstage_all_staged_args(status), git_core::unstage_all_fallback_args(status))
+        else {
             return;
         };
-        let has_conflicts = status
-            .unstaged
-            .iter()
-            .any(|c| c.kind == GitChangeKind::Conflicted);
-        let mut candidates = vec![staged_args];
-        if !has_conflicts {
-            candidates.push(
-                git_core::unstage_all_no_head_args()
-                    .map(String::from)
-                    .to_vec(),
-            );
-        }
-        self.git_operation_any(candidates, None);
+        let no_head = git_core::unstage_all_no_head_args().map(String::from).to_vec();
+        self.git_operation_any(vec![staged_args, fallback_args], no_head, None);
     }
 
     pub fn git_commit(&mut self) {
@@ -3725,6 +3719,78 @@ mod tests {
             !after.has_committable_changes(),
             "Commit must remain blocked while conflict exists"
         );
+    }
+
+    fn unstage_all_from(project: &TestProject, status: Arc<git_core::GitStatus>) -> Option<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.git_status = Some(status);
+        model.git_unstage_all();
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => error,
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unstage_all_with_a_stale_panel_keeps_every_tracked_file_in_the_index() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("a.tex"), "a\n").unwrap();
+        std::fs::write(project.0.join("b.tex"), "b\n").unwrap();
+        project.commit("base");
+        std::fs::write(project.0.join("new.tex"), "new\n").unwrap();
+        run_git(&project.0, ["add", "new.tex"]).unwrap();
+        let shown = listed_status(&project);
+        // The panel is a few seconds old: the path is no longer staged.
+        run_git(&project.0, ["restore", "--staged", "new.tex"]).unwrap();
+
+        unstage_all_from(&project, shown);
+        assert_eq!(run_git(&project.0, ["ls-files"]).unwrap(), "a.tex\nb.tex\n");
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "?? new.tex\n");
+    }
+
+    #[test]
+    fn unstage_all_before_the_first_commit_empties_the_index() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("a.tex"), "a\n").unwrap();
+        run_git(&project.0, ["add", "a.tex"]).unwrap();
+        assert_eq!(unstage_all_from(&project, listed_status(&project)), None);
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "?? a.tex\n");
+    }
+
+    #[test]
+    fn discard_of_an_unstaged_rename_restores_the_old_name_and_removes_the_new_one() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("old.tex"), "one\ntwo\nthree\n").unwrap();
+        project.commit("base");
+        std::fs::rename(project.0.join("old.tex"), project.0.join("new.tex")).unwrap();
+        run_git(&project.0, ["add", "-N", "new.tex"]).unwrap();
+        let row = listed_row(&project, "new.tex", false);
+        assert_eq!((row.1.kind, row.1.original_path.as_deref()), (GitChangeKind::Renamed, Some("old.tex")));
+        assert!(git_core::discard_deletes_file(&row.1));
+
+        assert_eq!(act_on_row(&project, row, WorkspaceModel::git_discard), None);
+        assert!(!project.0.join("new.tex").exists());
+        assert_eq!(std::fs::read_to_string(project.0.join("old.tex")).unwrap(), "one\ntwo\nthree\n");
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "");
+    }
+
+    #[test]
+    fn discard_of_an_unstaged_intent_to_add_file_removes_it_instead_of_emptying_it() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("a.tex"), "a\n").unwrap();
+        project.commit("base");
+        std::fs::write(project.0.join("new.tex"), "new\n").unwrap();
+        run_git(&project.0, ["add", "-N", "new.tex"]).unwrap();
+        assert_eq!(changes_row(&project, "new.tex", false, WorkspaceModel::git_discard), None);
+        assert!(!project.0.join("new.tex").exists());
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "");
     }
 
     /// R6-69: Discard must handle an untracked dangling symlink, an untracked

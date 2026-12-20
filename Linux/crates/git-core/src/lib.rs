@@ -425,9 +425,13 @@ pub fn hash_object_args(files: &[String]) -> Vec<String> {
     args.extend(files.iter().cloned());
     args
 }
-/// No-HEAD repos can only unstage by dropping the index entry.
+/// No-HEAD repos can only unstage by dropping the index entry; run it only
+/// when `head_exists_args` fails.
 pub fn unstage_no_head_args(path: &str) -> [String; 4] {
     ["rm".into(), "--cached".into(), "--".into(), literal_pathspec(path)]
+}
+pub fn head_exists_args() -> [&'static str; 4] {
+    ["rev-parse", "-q", "--verify", "HEAD"]
 }
 pub fn stage_all_args() -> [&'static str; 2] {
     ["add", "--all"]
@@ -441,15 +445,25 @@ pub fn unstage_all_args() -> [&'static str; 4] {
 /// unmerged conflict entries (`UU`, etc.) during a conflicted merge.
 /// Returns `None` when nothing is staged.
 pub fn unstage_all_staged_args(status: &GitStatus) -> Option<Vec<String>> {
+    unstage_all_with(status, ["restore", "--staged", "--"])
+}
+/// `reset` exists in git older than 2.23 and never drops `MERGE_HEAD` when
+/// given paths.
+pub fn unstage_all_fallback_args(status: &GitStatus) -> Option<Vec<String>> {
+    unstage_all_with(status, ["reset", "-q", "--"])
+}
+fn unstage_all_with(status: &GitStatus, command: [&str; 3]) -> Option<Vec<String>> {
     if status.staged.is_empty() {
         return None;
     }
-    let mut args = vec!["restore".into(), "--staged".into(), "--".into()];
+    let mut args: Vec<String> = command.map(String::from).to_vec();
     for change in &status.staged {
         args.extend(unstage_pathspecs(change));
     }
     Some(args)
 }
+/// Empties the index. Only for a repository with no commit yet: with a HEAD
+/// it would stage the deletion of every tracked file.
 pub fn unstage_all_no_head_args() -> [&'static str; 4] {
     ["rm", "-r", "--cached", "."]
 }
@@ -640,6 +654,15 @@ pub fn discard_steps(change: &GitChange) -> Vec<Vec<String>> {
         if change.kind == GitChangeKind::Deleted {
             return vec![checkout_index_args(path)];
         }
+        // An intent-to-add file (` A`, or the new name of ` R`) has an empty
+        // index blob that a plain checkout would write over the file.
+        if matches!(change.kind, GitChangeKind::Added | GitChangeKind::Renamed) {
+            let mut steps = vec![unstage_no_head_args(path).to_vec(), clean_args(path)];
+            if let (GitChangeKind::Renamed, Some(original)) = (change.kind, &change.original_path) {
+                steps.push(checkout_index_args(original));
+            }
+            return steps;
+        }
         return vec![discard_args(path).to_vec()];
     }
     let restore_deleted = |deleted: &str| {
@@ -658,6 +681,12 @@ pub fn discard_steps(change: &GitChange) -> Vec<Vec<String>> {
         (GitChangeKind::Added | GitChangeKind::Copied, _) => vec![remove_file_args(path).to_vec()],
         _ => vec![discard_staged_args(path).to_vec()],
     }
+}
+/// True when Discard deletes a never-committed file from disk (untracked or
+/// intent-to-add), so the confirmation uses the delete wording.
+pub fn discard_deletes_file(change: &GitChange) -> bool {
+    change.kind == GitChangeKind::Untracked
+        || (!change.staged && matches!(change.kind, GitChangeKind::Added | GitChangeKind::Renamed))
 }
 fn checkout_index_args(path: &str) -> Vec<String> {
     vec!["checkout-index".into(), "-u".into(), "--".into(), path.into()]
