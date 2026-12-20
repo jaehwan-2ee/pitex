@@ -1762,6 +1762,13 @@ pub fn stash_drop_args(reference: &str) -> [String; 3] {
     ["stash".into(), "drop".into(), reference.into()]
 }
 
+/// Drops `reference` only if it still names `oid`, checked and dropped by one
+/// git process so a device needs a single round trip and no local file edit.
+pub fn verified_stash_drop_args(reference: &str, oid: &str) -> Vec<String> {
+    let alias = r#"alias.pitex-verified-drop=!f() { [ "$(git rev-parse -q --verify "$1")" = "$2" ] && git stash drop -q "$1"; }; f"#;
+    ["-c", alias, "pitex-verified-drop", reference, oid].map(String::from).to_vec()
+}
+
 pub fn parse_stash_list(raw: &str) -> Vec<GitStashEntry> {
     raw.lines()
         .filter_map(|line| {
@@ -2778,5 +2785,45 @@ mod tests {
                 commit_args("rename", true),
             ])
         );
+    }
+
+    #[test]
+    fn verified_stash_drop_removes_only_the_stash_that_still_has_the_oid() {
+        let dir = std::env::temp_dir().join(format!("pitex-git-core-stash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |a: &[String]| {
+            std::process::Command::new("git")
+                .args(a)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap()
+        };
+        let run = |a: &[&str]| assert!(git(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.tex"), "base\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        for text in ["one\n", "two\n", "three\n"] {
+            std::fs::write(dir.join("a.tex"), text).unwrap();
+            run(&["stash", "push", "-q", "-m", text.trim()]);
+        }
+        let oids = |_: ()| {
+            String::from_utf8(git(&["stash".into(), "list".into(), "--format=%H".into()]).stdout).unwrap().lines().map(String::from).collect::<Vec<_>>()
+        };
+        let before = oids(());
+        assert_eq!(before.len(), 3);
+
+        let stale = git(&verified_stash_drop_args("stash@{1}", &before[2]));
+        assert!(!stale.status.success());
+        assert_eq!(oids(()), before, "a stash that moved must stay");
+
+        assert!(git(&verified_stash_drop_args("stash@{1}", &before[1])).status.success());
+        assert_eq!(oids(()), [before[0].clone(), before[2].clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

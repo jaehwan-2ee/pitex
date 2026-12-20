@@ -1409,10 +1409,12 @@ fn atomic_stash_drop(
         }
     }
 
-    // Cannot guarantee atomic compare-and-delete across multiple stashes here
-    // (e.g. remote SSH or non-files ref backend): leave the stash intact rather
-    // than risking deleting a newly pushed stash by ordinal.
-    Err("Cannot safely drop this stash while multiple stashes exist on this backend; drop it from a terminal.".into())
+    // A remote repository or a non-files ref backend: one git process on the
+    // device verifies the entry and drops it.
+    runner
+        .run(root, &git_core::verified_stash_drop_args(&entry.reference, &entry.oid))
+        .map(|_| ())
+        .map_err(|_| stale_msg.to_string())
 }
 
 fn run_verified_stash_drop(
