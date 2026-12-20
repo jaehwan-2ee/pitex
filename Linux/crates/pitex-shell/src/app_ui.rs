@@ -2101,7 +2101,7 @@ impl AppState {
         );
         let git_marks: Rc<RefCell<std::collections::BTreeMap<usize, git_core::GitGutterMark>>> =
             Rc::new(RefCell::new(std::collections::BTreeMap::new()));
-        let git_renderer = sourceview5::GutterRendererText::new();
+        let git_renderer = crate::fold::text_renderer();
         git_renderer.set_xalign(1.0);
         git_renderer.set_width_request(6);
         {

@@ -2937,6 +2937,7 @@ mod gtk_tests {
         state
             .borrow_mut()
             .handle_workspace_drop(vec![project.join("appendix/proof.tex")], project.join("chapters"));
+        drive("in-tree move settled", Duration::from_secs(5), &|| !file_op_running());
         assert!(!project.join("appendix/proof.tex").exists());
         assert!(project.join("chapters/proof.tex").is_file());
         assert!(state
@@ -3013,6 +3014,7 @@ mod gtk_tests {
         state
             .borrow_mut()
             .workspace_duplicate_entries(&["chapters/background.tex".to_string()]);
+        drive("duplicate settled", Duration::from_secs(5), &|| !file_op_running());
         assert!(project.join("chapters/background copy.tex").is_file());
         state
             .borrow_mut()
@@ -3094,6 +3096,7 @@ mod gtk_tests {
             is_dir: false,
             seen: None,
         };
+        crate::app_ui::LAST_TOAST.take();
         let moved = state.borrow_mut().apply_workspace_move(
             &[
                 op(project.join("chapters/vanished.tex"), project.join("appendix/vanished.tex")),
@@ -3102,7 +3105,9 @@ mod gtk_tests {
             ConflictChoice::Skip,
             false,
         );
-        assert!(moved.is_err(), "{moved:?}");
+        assert!(moved.is_ok(), "the move runs off the GTK thread: {moved:?}");
+        drive("half-failed move settled", Duration::from_secs(5), &|| !file_op_running());
+        assert!(!crate::app_ui::LAST_TOAST.take().is_empty(), "the failed item must be reported");
         assert!(project.join("appendix/proof.tex").is_file());
         let open = state.borrow().model.open_documents.clone();
         assert!(open.contains(&standardize(project.join("appendix/proof.tex"))), "{open:?}");
@@ -3127,10 +3132,13 @@ mod gtk_tests {
         let toast = crate::app_ui::LAST_TOAST.take();
         assert!(!toast.is_empty(), "the failed item must be reported");
 
+        crate::app_ui::LAST_TOAST.take();
         assert!(state
             .borrow_mut()
             .workspace_trash_entries(&["chapters/vanished.tex".to_string(), "appendix/proof.tex".to_string()])
-            .is_err());
+            .is_ok());
+        drive("half-failed trash settled", Duration::from_secs(5), &|| !file_op_running());
+        assert!(!crate::app_ui::LAST_TOAST.take().is_empty(), "the failed item must be reported");
         assert!(!project.join("appendix/proof.tex").exists());
         let open = state.borrow().model.open_documents.clone();
         assert!(!open.contains(&standardize(project.join("appendix/proof.tex"))), "{open:?}");
