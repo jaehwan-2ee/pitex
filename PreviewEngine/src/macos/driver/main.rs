@@ -654,7 +654,7 @@ pub const MAX_RERUNS: ::core::ffi::c_int = 5 as ::core::ffi::c_int;
 pub const MAX_UNRELEASED: ::core::ffi::c_int = 4 as ::core::ffi::c_int;
 pub const INTERMEDIATE_INTERVAL_MS: ::core::ffi::c_int = 350 as ::core::ffi::c_int;
 pub const WATCHDOG_MS: ::core::ffi::c_int = 20000 as ::core::ffi::c_int;
-pub const MAX_GENERATION_MS: ::core::ffi::c_longlong = 30000 as ::core::ffi::c_longlong;
+pub const MAX_STALLED_MS: ::core::ffi::c_longlong = 30000 as ::core::ffi::c_longlong;
 pub const MAX_GENERATION_PAGES: ::core::ffi::c_int = 5000 as ::core::ffi::c_int;
 pub const LOG_CAP: ::core::ffi::c_int = (8 as ::core::ffi::c_int) << 20 as ::core::ffi::c_int;
 static mut cfg: C2RustUnnamed_0 = C2RustUnnamed_0 {
@@ -1045,7 +1045,9 @@ static mut force_publish: bool = false;
 static mut current_seq: ::core::ffi::c_int = 0;
 static mut generation: ::core::ffi::c_longlong = 0;
 static mut generation_start_ms: ::core::ffi::c_longlong = 0;
+static mut page_progress: crate::embedded_aux::PageProgress = crate::embedded_aux::PageProgress::new();
 static mut last_publish_ms: ::core::ffi::c_longlong = 0;
+static mut last_publish_cost_ms: ::core::ffi::c_longlong = 0;
 static mut published_pages_this_pass: ::core::ffi::c_int = 0;
 static mut rerun_count: ::core::ffi::c_int = 0;
 static mut watchdog_killed: bool = false;
@@ -1584,6 +1586,7 @@ unsafe extern "C" fn publish(
                 pbuf_free(&raw mut b);
             }
             last_publish_ms = now_ms();
+            last_publish_cost_ms = last_publish_ms - t0;
             pbuf_free(&raw mut pdf);
             pbuf_free(&raw mut warnings);
             return true_0 != 0;
@@ -1871,6 +1874,7 @@ unsafe extern "C" fn publish(
     pbuf_free(&raw mut ev);
     pbuf_free(&raw mut warnings);
     last_publish_ms = now_ms();
+    last_publish_cost_ms = last_publish_ms - t0;
     current_seq = if complete as ::core::ffi::c_int != 0 {
         seq
     } else {
@@ -2434,6 +2438,7 @@ unsafe extern "C" fn apply_update() {
         published_pages_this_pass = 0 as ::core::ffi::c_int;
         txp_engine_step(engine, true_0 != 0);
         generation_start_ms = now_ms();
+        page_progress.restart(generation_start_ms as i64);
         was_running = txp_engine_get_status(engine) as ::core::ffi::c_uint
             == DOC_RUNNING as ::core::ffi::c_int as ::core::ffi::c_uint;
     } else if txp_engine_get_status(engine) as ::core::ffi::c_uint
@@ -2597,6 +2602,7 @@ unsafe extern "C" fn on_pass_end() {
         );
         txp_engine_restart(engine);
         published_pages_this_pass = 0 as ::core::ffi::c_int;
+        page_progress.restart(now_ms() as i64);
         was_running = true_0 != 0;
         return;
     }
@@ -2607,8 +2613,8 @@ unsafe extern "C" fn on_pass_end() {
                 b"TeX exceeded the 5000-page preview limit (possible infinite loop). Edit the document to retry.\0"
                     as *const u8 as *const ::core::ffi::c_char
             }
-            Some(crate::embedded_aux::GenerationBudgetExceeded::WallTimeBudget) => {
-                b"TeX exceeded the 30-second preview time budget (possible infinite loop). Edit the document to retry.\0"
+            Some(crate::embedded_aux::GenerationBudgetExceeded::NoNewPage) => {
+                b"TeX shipped no new page for 30 seconds (possible infinite loop). Edit the document to retry.\0"
                     as *const u8 as *const ::core::ffi::c_char
             }
             _ => {
@@ -2635,6 +2641,7 @@ unsafe extern "C" fn on_pass_end() {
             );
             txp_engine_restart(engine);
             published_pages_this_pass = 0 as ::core::ffi::c_int;
+            page_progress.restart(now_ms() as i64);
             was_running = true_0 != 0;
             return;
         }
@@ -2655,7 +2662,7 @@ unsafe extern "C" fn on_pass_end() {
     snapshot_take(&raw mut s);
     let mut rerun: bool = false_0 != 0;
     if rerun_count < MAX_RERUNS && refresh_embedded_bibliography() {
-        rerun=true;rerun_count+=1;was_running=true;published_pages_this_pass=0;
+        rerun=true;rerun_count+=1;was_running=true;published_pages_this_pass=0;page_progress.restart(now_ms() as i64);
     }
     if !rerun && txp_engine_aux_dirty(engine) as ::core::ffi::c_int != 0 && rerun_count < MAX_RERUNS {
         txp_engine_start_finishing(engine);
@@ -2664,6 +2671,7 @@ unsafe extern "C" fn on_pass_end() {
             rerun_count += 1;
             was_running = true_0 != 0;
             published_pages_this_pass = 0 as ::core::ffi::c_int;
+            page_progress.restart(now_ms() as i64);
         }
     }
     let mut pages: ::core::ffi::c_int = xdv_index_page_count(s.index);
@@ -2700,7 +2708,11 @@ unsafe extern "C" fn maybe_publish_intermediate() {
         return;
     }
     let mut t: ::core::ffi::c_longlong = now_ms();
-    if t - last_publish_ms < INTERMEDIATE_INTERVAL_MS as ::core::ffi::c_longlong
+    if t - last_publish_ms
+        < crate::embedded_aux::intermediate_publish_interval_ms(
+            INTERMEDIATE_INTERVAL_MS as i64,
+            last_publish_cost_ms as i64,
+        ) as ::core::ffi::c_longlong
         || t - generation_start_ms < 120 as ::core::ffi::c_longlong
     {
         return;
@@ -2735,22 +2747,22 @@ unsafe extern "C" fn run_engine_slice() {
         == DOC_RUNNING as ::core::ffi::c_int as ::core::ffi::c_uint
     {
         let idle_ms = txp_engine_idle_ms(engine) as i64;
-        let elapsed_ms = (now_ms() - generation_start_ms) as i64;
         let pages = xdv_index_page_count(txp_engine_xdv(engine));
+        let stalled_ms = page_progress.stalled_ms(pages, now_ms() as i64);
         if let Some(reason) = crate::embedded_aux::check_generation_budget(
             idle_ms,
-            elapsed_ms,
+            stalled_ms,
             pages,
             WATCHDOG_MS as i64,
-            MAX_GENERATION_MS as i64,
+            MAX_STALLED_MS as i64,
             MAX_GENERATION_PAGES,
         ) {
             let reason_str: *const ::core::ffi::c_char = match reason {
                 crate::embedded_aux::GenerationBudgetExceeded::IdleTimeout => {
                     b"no engine progress\0" as *const u8 as *const ::core::ffi::c_char
                 }
-                crate::embedded_aux::GenerationBudgetExceeded::WallTimeBudget => {
-                    b"generation time budget exceeded\0" as *const u8 as *const ::core::ffi::c_char
+                crate::embedded_aux::GenerationBudgetExceeded::NoNewPage => {
+                    b"no new page shipped\0" as *const u8 as *const ::core::ffi::c_char
                 }
                 crate::embedded_aux::GenerationBudgetExceeded::PageBudget => {
                     b"generation page budget exceeded\0" as *const u8 as *const ::core::ffi::c_char

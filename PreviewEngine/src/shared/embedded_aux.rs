@@ -162,16 +162,43 @@ pub fn canonical_vfs_key_for_engine(raw_path: &str) -> String {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GenerationBudgetExceeded {
     IdleTimeout,
-    WallTimeBudget,
+    NoNewPage,
     PageBudget,
+}
+
+/// When the running pass last shipped a new page. A long document keeps
+/// shipping pages; a loop that never ships one stalls.
+#[derive(Copy, Clone, Debug)]
+pub struct PageProgress {
+    pages: i32,
+    at_ms: i64,
+}
+
+impl PageProgress {
+    pub const fn new() -> Self {
+        Self { pages: 0, at_ms: 0 }
+    }
+
+    /// A restarted or rerun pass ships its pages again from the first.
+    pub fn restart(&mut self, now_ms: i64) {
+        *self = Self { pages: 0, at_ms: now_ms };
+    }
+
+    /// Milliseconds since the page count last grew.
+    pub fn stalled_ms(&mut self, pages: i32, now_ms: i64) -> i64 {
+        if pages > self.pages {
+            *self = Self { pages, at_ms: now_ms };
+        }
+        now_ms - self.at_ms
+    }
 }
 
 pub fn check_generation_budget(
     idle_ms: i64,
-    elapsed_ms: i64,
+    stalled_ms: i64,
     pages: i32,
     max_idle_ms: i64,
-    max_wall_ms: i64,
+    max_stalled_ms: i64,
     max_pages: i32,
 ) -> Option<GenerationBudgetExceeded> {
     if max_idle_ms > 0 && idle_ms > max_idle_ms {
@@ -180,10 +207,16 @@ pub fn check_generation_budget(
     if max_pages > 0 && pages > max_pages {
         return Some(GenerationBudgetExceeded::PageBudget);
     }
-    if max_wall_ms > 0 && elapsed_ms > max_wall_ms {
-        return Some(GenerationBudgetExceeded::WallTimeBudget);
+    if max_stalled_ms > 0 && stalled_ms > max_stalled_ms {
+        return Some(GenerationBudgetExceeded::NoNewPage);
     }
     None
+}
+
+/// Every intermediate publication converts the whole document again, so the
+/// wait before the next one grows with what the last conversion cost.
+pub fn intermediate_publish_interval_ms(min_interval_ms: i64, last_conversion_ms: i64) -> i64 {
+    min_interval_ms.max(4 * last_conversion_ms)
 }
 
 pub const MAX_AUX_READ_BYTES: usize = 16 * 1024 * 1024;
@@ -2897,7 +2930,7 @@ mod tests {
     }
 
     #[test]
-    fn check_generation_budget_enforces_idle_wall_and_page_limits() {
+    fn check_generation_budget_enforces_idle_stall_and_page_limits() {
         assert_eq!(
             check_generation_budget(1_000, 5_000, 100, 20_000, 30_000, 5_000),
             None
@@ -2915,10 +2948,43 @@ mod tests {
             check_generation_budget(0, 2_500, 5_001, 20_000, 30_000, 5_000),
             Some(GenerationBudgetExceeded::PageBudget)
         );
-        // Infinite loop making forward progress without shipping pages still trips wall-time budget.
+        // A loop that keeps the engine busy without shipping a page stalls.
         assert_eq!(
             check_generation_budget(0, 30_001, 10, 20_000, 30_000, 5_000),
-            Some(GenerationBudgetExceeded::WallTimeBudget)
+            Some(GenerationBudgetExceeded::NoNewPage)
         );
+    }
+
+    #[test]
+    fn long_documents_that_keep_shipping_pages_never_stall() {
+        let mut progress = PageProgress::new();
+        progress.restart(0);
+        // 110 pages at 200 ms each, then a second pass after a rerun.
+        for page in 1..=110 {
+            let now = page as i64 * 200;
+            assert_eq!(progress.stalled_ms(page, now), 0);
+        }
+        assert_eq!(progress.stalled_ms(110, 22_000 + 29_000), 29_000);
+        progress.restart(51_000);
+        for page in 1..=110 {
+            let now = 51_000 + page as i64 * 200;
+            let stalled = progress.stalled_ms(page, now);
+            assert_eq!(
+                check_generation_budget(0, stalled, page, 20_000, 30_000, 5_000),
+                None
+            );
+        }
+        // Nothing new for longer than the limit is a stall.
+        let stalled = progress.stalled_ms(110, 51_000 + 22_000 + 30_001);
+        assert_eq!(
+            check_generation_budget(0, stalled, 110, 20_000, 30_000, 5_000),
+            Some(GenerationBudgetExceeded::NoNewPage)
+        );
+    }
+
+    #[test]
+    fn intermediate_publications_back_off_with_conversion_cost() {
+        assert_eq!(intermediate_publish_interval_ms(350, 6), 350);
+        assert_eq!(intermediate_publish_interval_ms(350, 254), 1_016);
     }
 }

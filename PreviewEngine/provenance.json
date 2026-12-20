@@ -503,7 +503,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/linux/driver/main.rs",
-   "sha256": "abdc50a369520809e32bd75b6333c6555972cf019b5e09cfd620525ee9e9ffb7",
+   "sha256": "6b42726ad0500509d3f1ee569959ccf65d3d829bb5ccce1102b9d82c2bf76d30",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/main.c",
@@ -1112,7 +1112,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/driver/main.rs",
-   "sha256": "dbca3ed0a8ade0e4bd74491e0c8594f086c2c3da58966b7e2d47de2206047c65",
+   "sha256": "a1bc931089a0c4e5bb1945bc633044de70e7334735b0c3ea0503d22fc45c5a74",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/main.c",
@@ -1694,7 +1694,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/embedded_aux.rs",
-   "sha256": "99a4ca5d149b65cfdc7accafe7ee0ea14c6a25d107e31370ea99754eb98ea776"
+   "sha256": "7f41d977f0599b3e4032a6fdcda2611099f1737d31d380aef624f5f766c82709"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
