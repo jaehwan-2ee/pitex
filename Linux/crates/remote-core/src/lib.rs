@@ -1834,17 +1834,20 @@ pub mod remote_scripts {
     /// the `-ef` check and our rename (microseconds) is still replaced —
     /// closing that needs renameat2/renamex_np, which sh cannot reach.
     pub fn commit_upload() -> String {
-        commit_upload_script(false)
+        commit_upload_script(false, false)
     }
 
-    /// Like `commit_upload()`, but preserves the replaced regular file's
-    /// permission bits onto the staged temp file before renaming it over the
-    /// target so uploads do not reset remote modes (e.g. `0664`, `0755`).
+    /// The script uploads run: like `commit_upload()`, but it preserves the
+    /// replaced regular file's permission bits onto the staged temp file
+    /// before renaming it over the target, so uploads do not reset remote
+    /// modes (e.g. `0664`, `0755`), and it reports `E/` for anything at the
+    /// path that is not a regular file (a FIFO or device), which hashing
+    /// would block on forever.
     pub(super) fn commit_upload_preserving_mode() -> String {
-        commit_upload_script(true)
+        commit_upload_script(true, true)
     }
 
-    fn commit_upload_script(preserve_mode: bool) -> String {
+    pub(super) fn commit_upload_script(preserve_mode: bool, regular_files_only: bool) -> String {
         let setup = [
             r#"cd -- "$1" || exit 3"#.to_string(),
             HASH_COMMAND.to_string(),
@@ -1868,6 +1871,11 @@ pub mod remote_scripts {
             r#"a "$p"; v=$?"#.to_string(),
             r#"if [ $v = 1 ]; then printf 'E/%s\n' "$p"; continue; fi"#.to_string(),
             r#"if [ -L "$p" ] || [ -d "$p" ]; then printf 'C/%s\n' "$p"; continue; fi"#.to_string(),
+            if regular_files_only {
+                r#"if [ -e "$p" ] && [ ! -f "$p" ]; then printf 'E/%s\n' "$p"; continue; fi"#.to_string()
+            } else {
+                String::new()
+            },
             r#"case $p in */*) d=${p%/*} ;; *) d=. ;; esac"#.to_string(),
             r#"if [ $v = 2 ]; then mkdir -p -- "$d" || { printf 'E/%s\n' "$p"; continue; }; fi"#.to_string(),
             // Beside the target, so the final rename stays on one filesystem.
@@ -1880,6 +1888,7 @@ pub mod remote_scripts {
             r#"elif [ "$b" != - ]; then printf 'C/%s\n' "$p"; elif ln -- "$w" "$p" 2>/dev/null; then if [ "$p" -ef "$w" ]; then printf 'U/%s\n' "$p"; else rm -f -- "$p/${w##*/}"; printf 'C/%s\n' "$p"; fi; elif [ -e "$p" ] || [ -L "$p" ]; then printf 'C/%s\n' "$p"; else f; fi"#.to_string(),
             r#"rm -f -- ${w:+"$w"} ${o:+"$o"}; w=; o="#.to_string(),
         ];
+        let per_file: Vec<String> = per_file.into_iter().filter(|step| !step.is_empty()).collect();
         format!(
             "{}; while IFS= read -r l; do {}; done < \"$t/expect\"",
             setup.join("; "),
@@ -5547,5 +5556,114 @@ mod git_tests {
         assert!(remote_root.join("chapters/intro.tex").is_file(), "file must never be permanently deleted");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod regular_file_script_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    /// Runs `script` with `root` as `$1` and `input` on stdin; `None` if it
+    /// is still running after five seconds (then it is killed).
+    fn run_bounded(script: &str, root: &Path, input: &[u8]) -> Option<String> {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script, "pitex"])
+            .arg(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(input).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Some(String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned())
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pitex-r7m03-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mkfifo(path: &Path) {
+        assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+    }
+
+    /// A FIFO that replaced a synced file on the device is refused by an
+    /// upload at once instead of blocking it on the hash read.
+    #[test]
+    fn an_upload_over_a_named_pipe_is_refused_without_blocking() {
+        let base = scratch("upload");
+        let (root, package) = (base.join("project"), base.join("package"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(package.join("data")).unwrap();
+        mkfifo(&root.join("chapter.tex"));
+        std::fs::write(root.join("plain.tex"), "old").unwrap();
+        std::fs::write(package.join("data/chapter.tex"), "new").unwrap();
+        std::fs::write(package.join("data/plain.tex"), "new").unwrap();
+        let new = sha256_hex(b"new");
+        std::fs::write(
+            package.join("expect"),
+            format!("{0} {new} chapter.tex\n{0} {new} plain.tex\n", sha256_hex(b"old")),
+        )
+        .unwrap();
+        let archive = base.join("upload.tar");
+        assert!(Command::new("tar")
+            .arg("-cf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&package)
+            .args(["expect", "data"])
+            .status()
+            .unwrap()
+            .success());
+        let output = run_bounded(&remote_scripts::commit_upload_preserving_mode(), &root, &std::fs::read(&archive).unwrap())
+            .expect("the upload blocked on a named pipe");
+        let mut lines: Vec<&str> = output.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["E/chapter.tex", "U/plain.tex"]);
+        use std::os::unix::fs::FileTypeExt;
+        assert!(std::fs::symlink_metadata(root.join("chapter.tex")).unwrap().file_type().is_fifo());
+        assert_eq!(std::fs::read_to_string(root.join("plain.tex")).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_probe_of_a_named_pipe_reports_it_unavailable_without_blocking() {
+        let root = scratch("probe");
+        mkfifo(&root.join("chapter.tex"));
+        let output = run_bounded(&remote_scripts::probe_regular_files(), &root, b"chapter.tex\n")
+            .expect("the probe blocked on a named pipe");
+        assert_eq!(output, "E/chapter.tex\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Once the Swift side ships its regular-file fixtures, both
+    /// platforms must emit them byte for byte.
+    #[test]
+    fn regular_file_scripts_match_the_swift_fixtures_when_present() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../Fixtures/expected/remote-scripts");
+        for (name, script) in [
+            ("probeRegularFiles.sh", remote_scripts::probe_regular_files()),
+            ("commitUploadRegularFiles.sh", remote_scripts::commit_upload_script(false, true)),
+        ] {
+            if let Ok(expected) = std::fs::read(dir.join(name)) {
+                assert_eq!(script.as_bytes(), expected.as_slice(), "{name}");
+            }
+        }
     }
 }
