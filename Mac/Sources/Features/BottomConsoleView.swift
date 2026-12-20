@@ -57,6 +57,7 @@ struct BottomConsoleView: View {
     @ObservedObject private var appearance = AppearanceSettings.shared
     @State private var issueFilter: IssueFilter = .all
     @State private var logFilter = ""
+    @State private var filteredLog = FilteredLogMemo()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -289,7 +290,21 @@ struct BottomConsoleView: View {
     }
 
     private func logText(_ log: String) -> some View {
-        BuildLogTextView(log: BuildLogParser.lines(of: log, matching: logFilter))
+        BuildLogTextView(log: filteredLog.lines(of: log, matching: logFilter))
+    }
+}
+
+/// The last filtered log: a body pass for any other workspace change reuses
+/// it instead of splitting a log of up to 4 MiB again.
+private final class FilteredLogMemo {
+    private var key: (log: String, query: String)?
+    private var result = ""
+
+    func lines(of log: String, matching query: String) -> String {
+        if let key, key.log == log, key.query == query { return result }
+        result = BuildLogParser.lines(of: log, matching: query)
+        key = (log, query)
+        return result
     }
 }
 

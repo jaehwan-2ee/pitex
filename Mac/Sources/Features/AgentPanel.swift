@@ -416,6 +416,9 @@ struct AgentPanel: View {
                     return .handled
                 }
                 .onChange(of: draft) { _, _ in completionIndex = 0 }
+                .onChange(of: activeMention?.query) { _, query in
+                    mentionMatches = query.map { AgentFileMention.matches(coordinator.mentionFiles(), query: $0) } ?? []
+                }
                 .accessibilityIdentifier("pitex.assistant.message")
 
             if let meter = coordinator.contextMeter {
@@ -514,10 +517,9 @@ struct AgentPanel: View {
         return draft.distance(from: draft.startIndex, to: min(range.upperBound, draft.endIndex))
     }
 
-    private var mentionMatches: [String] {
-        guard let mention = activeMention else { return [] }
-        return AgentFileMention.matches(coordinator.mentionFiles(), query: mention.query)
-    }
+    /// Ranking every project file is too slow for `body`, which runs on each streamed
+    /// transcript flush; it reruns only when the `@` query changes.
+    @State private var mentionMatches: [String] = []
 
     private var mentionCompletionList: some View {
         VStack(alignment: .leading, spacing: 0) {

@@ -41,6 +41,12 @@ final class UpdateChecker: ObservableObject {
     /// The signed bundle identifier — read from the running bundle; stable
     /// resolves to `app.pitex.desktop` and nightly to `app.pitex.desktop.nightly`.
     private static let bundleIdentifier = AppIdentity.current.bundleIdentifier
+    static var updatesDirectory: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("\(bundleIdentifier)/updates", isDirectory: true)
+    }
+    /// The release already opened for a drag install, so later launches do not download it again.
+    private static let manualTagKey = "pitex.update.manualTag"
 
     var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
@@ -132,14 +138,26 @@ final class UpdateChecker: ObservableObject {
     /// left behind if a previous run terminated mid-install.
     func sweepAbandonedStages(
         appDirectory: URL = Bundle.main.bundleURL.deletingLastPathComponent(),
-        tempDirectory: URL = FileManager.default.temporaryDirectory
+        tempDirectory: URL = FileManager.default.temporaryDirectory,
+        updatesDirectory: URL = UpdateChecker.updatesDirectory
     ) {
         let stagePrefix = ".\(AppIdentity.current.tempPrefix)-update-"
         let mountPrefix = "\(AppIdentity.current.tempPrefix)-update-"
         let activeStagePath = activeStagedBundle?.path
         let activeMountPath = activeMountPoint?.path
+        let launchedAt = Date()
         Task.detached(priority: .utility) {
             let files = FileManager.default
+            // Downloads from earlier runs; one finished after this launch started is the current install's.
+            if let entries = try? files.contentsOfDirectory(
+                at: updatesDirectory, includingPropertiesForKeys: [.contentModificationDateKey]
+            ) {
+                for entry in entries {
+                    let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?
+                        .contentModificationDate
+                    if let modified, modified < launchedAt { try? files.removeItem(at: entry) }
+                }
+            }
             if let entries = try? files.contentsOfDirectory(
                 at: appDirectory, includingPropertiesForKeys: nil
             ) {
@@ -171,17 +189,23 @@ final class UpdateChecker: ObservableObject {
     func autoUpdate() async {
         guard phase != .checking && phase != .downloading && phase != .installing
             && phase != .installed else { return }
+        // Claim the phase so a Settings check cannot run beside this install.
+        phase = .checking
         let task = Task { @MainActor in
             do {
                 let (tag, asset) = try await self.latestRelease()
-                guard UpdateBundle.isNewer(tag: tag, than: self.currentVersion) else { return }
+                guard UpdateBundle.isNewer(tag: tag, than: self.currentVersion),
+                      UserDefaults.standard.string(forKey: Self.manualTagKey) != tag else {
+                    self.phase = .idle
+                    return
+                }
                 self.availableTag = tag
                 self.pendingAsset = asset
                 try await self.install(tag: tag, asset: asset)
             } catch {
                 // Auto-update failures stay silent; the manual check in Settings
                 // surfaces the same error on demand.
-                if self.phase == .downloading || self.phase == .installing {
+                if self.phase == .checking || self.phase == .downloading || self.phase == .installing {
                     self.phase = .idle
                     self.detail = ""
                 }
@@ -284,8 +308,7 @@ final class UpdateChecker: ObservableObject {
             throw NSError(domain: "PitexUpdate", code: 4,
                           userInfo: [NSLocalizedDescriptionKey: "Download failed"])
         }
-        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("\(Self.bundleIdentifier)/updates", isDirectory: true)
+        let dir = Self.updatesDirectory
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = dir.appendingPathComponent("\(UUID().uuidString)-\(asset.name)")
         try? FileManager.default.removeItem(at: dest)
@@ -394,6 +417,7 @@ final class UpdateChecker: ObservableObject {
             } catch {
                 // /Applications needs admin — hand the mounted image to the user.
                 keepDMGForManual = true
+                UserDefaults.standard.set(tag, forKey: Self.manualTagKey)
                 NSWorkspace.shared.open(dmg)
                 phase = .manual
                 detail = String(localized: "settings.updates.manual")
@@ -409,23 +433,32 @@ final class UpdateChecker: ObservableObject {
     /// beside it passes `verifyInstalledBundle`: a failed copy or an
     /// incomplete release leaves the installed version untouched.
     func replaceBundle(at destination: URL, with source: URL, tag: String) async throws {
-        let files = FileManager.default
         let staged = destination.deletingLastPathComponent()
             .appendingPathComponent(".\(AppIdentity.current.tempPrefix)-update-\(UUID().uuidString).app")
         activeStagedBundle = staged
-        defer {
+        // The copy out of the compressed image and the cleanup are slow: keep them off the main actor.
+        func removeStaged() async {
             if activeStagedBundle == staged { activeStagedBundle = nil }
-            try? files.removeItem(at: staged)
+            await Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: staged) }.value
         }
-        try files.copyItem(at: source, to: staged)
-        try await verifyInstalledBundle(staged, tag: tag)
-        // Recheck the on-disk destination version immediately before replacing
-        // so a slower installer can never downgrade a newer version installed meanwhile.
-        if let installedVersion = UpdateBundle.installedVersion(at: destination),
-           !UpdateBundle.isNewer(tag: tag, than: installedVersion) {
-            throw UpdateBundle.Failure.alreadyInstalled(installed: installedVersion, attempted: tag)
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try FileManager.default.copyItem(at: source, to: staged)
+            }.value
+            try Task.checkCancellation()
+            try await verifyInstalledBundle(staged, tag: tag)
+            // Recheck the on-disk destination version immediately before replacing
+            // so a slower installer can never downgrade a newer version installed meanwhile.
+            if let installedVersion = UpdateBundle.installedVersion(at: destination),
+               !UpdateBundle.isNewer(tag: tag, than: installedVersion) {
+                throw UpdateBundle.Failure.alreadyInstalled(installed: installedVersion, attempted: tag)
+            }
+            _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged, options: .usingNewMetadataOnly)
+        } catch {
+            await removeStaged()
+            throw error
         }
-        _ = try files.replaceItemAt(destination, withItemAt: staged, options: .usingNewMetadataOnly)
+        await removeStaged()
     }
 
     /// Exit so the new build runs. The relaunch is only asked for here:

@@ -1,7 +1,7 @@
 // Subagent nesting, fork_session and rewind for Claude Code (M9).
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -275,6 +275,24 @@ test("fork_session copies the first turns into a new Claude session and switches
 
     await adapter.handleCommand({ type: "fork_session", id: "f0", keepTurns: 0 }, collected.host);
     assert.equal(reply("fork_session").success, false, "nothing to fork before the first message");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a streamed message that changes nothing stored does not reread or rewrite the session index", async () => {
+  const { dir, adapter, opened, collected } = await twoTurns();
+  try {
+    const index = join(dir, "codex-session-index.json");
+    assert.equal(existsSync(index), true, "the first turns stored the session");
+    // A rewrite or a reread would find the index gone and store the record again.
+    rmSync(index);
+    const shown = () => collected.events.filter((event) => event.type === "message_update").length;
+    const before = shown();
+    opened.at(-1)!.push({ type: "stream_event", session_id: "sess-1", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "more" } } });
+    await until(() => shown() > before);
+    assert.equal(existsSync(index), false);
   } finally {
     await adapter.stop();
     rmSync(dir, { recursive: true, force: true });

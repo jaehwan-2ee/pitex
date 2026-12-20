@@ -78,6 +78,8 @@ public enum SSHError: Error, Equatable, LocalizedError, Sendable {
     /// The remote command failed.
     case remote(status: Int32, message: String)
     case invalidConnection(String)
+    /// The command went quiet for longer than its `timeout` and was ended.
+    case timedOut
     case cancelled
 
     public var errorDescription: String? {
@@ -88,6 +90,8 @@ public enum SSHError: Error, Equatable, LocalizedError, Sendable {
             return message.isEmpty ? "The remote command failed (exit \(status))." : message
         case let .invalidConnection(message):
             return message
+        case .timedOut:
+            return "The remote command timed out."
         case .cancelled:
             return "Cancelled."
         }
@@ -181,24 +185,28 @@ public struct SSHClient: Sendable {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// Default operation deadline for non-streaming remote commands.
+    /// How long a non-streaming remote command may go without moving a byte
+    /// (in or out, including the files streamed to or from disk) before it
+    /// is ended. A long transfer is not bound by it.
     public static let defaultCommandTimeout: TimeInterval = 120
 
     /// Runs `script` to completion; `input` or `inputFile` is sent to its
     /// stdin, and stdout goes to `outputFile` instead of memory when given
-    /// (tar streams can be large).
+    /// (tar streams can be large). With `maxStdoutBytes`, ssh is ended once
+    /// that much stdout arrived and `standardOutput` is cut to it.
     public func run(
         _ script: String,
         arguments: [String] = [],
         input: Data? = nil,
         inputFile: URL? = nil,
         outputFile: URL? = nil,
-        timeout: TimeInterval? = defaultCommandTimeout
+        timeout: TimeInterval? = defaultCommandTimeout,
+        maxStdoutBytes: Int? = nil
     ) async throws -> SSHCommandResult {
         let argv = try self.arguments(script: script, arguments: arguments, tty: false)
         let result = try await ProcessPipe.run(executable: sshExecutable, arguments: argv,
                                                input: input, inputFile: inputFile, outputFile: outputFile,
-                                               timeout: timeout)
+                                               timeout: timeout, maxStdoutBytes: maxStdoutBytes)
         if result.status == 255 {
             throw SSHError.connection(Self.firstLine(result.stderrText) ?? "ssh exited with status 255")
         }
@@ -228,8 +236,16 @@ public struct SSHClient: Sendable {
     /// git config apply. `GIT_TERMINAL_PROMPT=0` and a batch-mode
     /// `GIT_SSH_COMMAND` make a fetch/pull/push that would prompt for
     /// credentials fail with git's message instead of hanging the pane.
-    public func runGit(_ arguments: [String], in remoteDir: String) async throws -> SSHCommandResult {
-        try await run(RemoteScripts.loginExec, arguments: Self.gitExecArguments(remoteDir, arguments))
+    /// `timeout` nil lets a push or a slow hook run until the caller cancels;
+    /// `maxStdoutBytes` cuts a large diff short.
+    public func runGit(
+        _ arguments: [String],
+        in remoteDir: String,
+        timeout: TimeInterval? = defaultCommandTimeout,
+        maxStdoutBytes: Int? = nil
+    ) async throws -> SSHCommandResult {
+        try await run(RemoteScripts.loginExec, arguments: Self.gitExecArguments(remoteDir, arguments),
+                      timeout: timeout, maxStdoutBytes: maxStdoutBytes)
     }
 
     /// `git rev-parse --show-toplevel` in `remoteDir`, then status and

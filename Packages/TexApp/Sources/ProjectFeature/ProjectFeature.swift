@@ -193,54 +193,47 @@ public func buildProjectFileTree(
     relativePaths: [String],
     relativeDirectories: [String] = []
 ) -> [ProjectFileNode] {
-    var roots: [ProjectFileNode] = []
+    let root = ProjectTreeBuilder(path: "")
     for directory in relativeDirectories {
         let components = directory.split(separator: "/").map(String.init)
         guard !components.isEmpty else { continue }
-        insertDirectory(components: components[...], prefix: "", into: &roots)
+        var node = root
+        for component in components { node = node.directory(named: component) }
     }
     for path in relativePaths {
         let components = path.split(separator: "/").map(String.init)
-        guard !components.isEmpty else { continue }
-        insert(components: components[...], prefix: "", into: &roots)
+        guard let name = components.last else { continue }
+        var node = root
+        for component in components.dropLast() { node = node.directory(named: component) }
+        node.files.insert(name)
     }
-    return sorted(roots)
+    return root.nodes()
 }
 
-private func insertDirectory(components: ArraySlice<String>, prefix: String, into nodes: inout [ProjectFileNode]) {
-    guard let head = components.first else { return }
-    let nodePath = prefix.isEmpty ? head : "\(prefix)/\(head)"
-    if let index = nodes.firstIndex(where: { $0.isDirectory && $0.name == head }) {
-        guard components.count > 1 else { return }
-        var children = nodes[index].children ?? []
-        insertDirectory(components: components.dropFirst(), prefix: nodePath, into: &children)
-        nodes[index] = ProjectFileNode(path: nodePath, name: head, isDirectory: true, children: children)
-    } else {
-        var children: [ProjectFileNode] = []
-        if components.count > 1 {
-            insertDirectory(components: components.dropFirst(), prefix: nodePath, into: &children)
-        }
-        nodes.append(ProjectFileNode(path: nodePath, name: head, isDirectory: true, children: children))
-    }
-}
+/// Children indexed by name, so a folder with many entries builds in linear time.
+private final class ProjectTreeBuilder {
+    let path: String
+    var directories: [String: ProjectTreeBuilder] = [:]
+    var files: Set<String> = []
 
-private func insert(components: ArraySlice<String>, prefix: String, into nodes: inout [ProjectFileNode]) {
-    guard let head = components.first else { return }
-    let nodePath = prefix.isEmpty ? head : "\(prefix)/\(head)"
-    if components.count == 1 {
-        if !nodes.contains(where: { !$0.isDirectory && $0.name == head }) {
-            nodes.append(ProjectFileNode(path: nodePath, name: head, isDirectory: false, children: nil))
-        }
-        return
+    init(path: String) { self.path = path }
+
+    func directory(named name: String) -> ProjectTreeBuilder {
+        if let existing = directories[name] { return existing }
+        let child = ProjectTreeBuilder(path: path.isEmpty ? name : "\(path)/\(name)")
+        directories[name] = child
+        return child
     }
-    if let index = nodes.firstIndex(where: { $0.isDirectory && $0.name == head }) {
-        var children = nodes[index].children ?? []
-        insert(components: components.dropFirst(), prefix: nodePath, into: &children)
-        nodes[index] = ProjectFileNode(path: nodePath, name: head, isDirectory: true, children: children)
-    } else {
-        var children: [ProjectFileNode] = []
-        insert(components: components.dropFirst(), prefix: nodePath, into: &children)
-        nodes.append(ProjectFileNode(path: nodePath, name: head, isDirectory: true, children: children))
+
+    /// Directories sort before files; siblings order by name.
+    func nodes() -> [ProjectFileNode] {
+        let folders = directories.sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }.map {
+            ProjectFileNode(path: $0.value.path, name: $0.key, isDirectory: true, children: $0.value.nodes())
+        }
+        let leaves = files.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.map {
+            ProjectFileNode(path: path.isEmpty ? $0 : "\(path)/\($0)", name: $0, isDirectory: false, children: nil)
+        }
+        return folders + leaves
     }
 }
 
@@ -253,17 +246,6 @@ public func projectFileLabels(_ paths: [String]) -> [String: String] {
         let label = counts[name, default: []].count > 1 ? "\(name) (\(parent.isEmpty ? "." : parent))" : name
         return (path, label)
     }, uniquingKeysWith: { first, _ in first })
-}
-
-private func sorted(_ nodes: [ProjectFileNode]) -> [ProjectFileNode] {
-    nodes.sorted { lhs, rhs in
-        if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-        return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-    }.map { node in
-        ProjectFileNode(path: node.path, name: node.name,
-                        isDirectory: node.isDirectory,
-                        children: node.children.map { sorted($0) })
-    }
 }
 
 /// The active document's dependency hierarchy and its separate compiled PDF.

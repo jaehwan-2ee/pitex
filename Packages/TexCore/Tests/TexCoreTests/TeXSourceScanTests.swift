@@ -29,6 +29,20 @@ final class TeXSourceScanTests: XCTestCase {
         XCTAssertEqual(commentStart("\\verbatimfont|%|"), 14)
     }
 
+    func testTikZPathIsNotALiteral() {
+        /// The comment is the last `%` in every line below.
+        func lastPercent(_ text: String) -> Int { Array(text.utf8).lastIndex(of: 37)! }
+        for tikz in ["\\path[draw] (a) -- (b); % TODO note", "\\path (a) -- (b); %c", "\\path -- (b); %c", "\\path+(1,0); %c",
+                     "\\path<2> (a); %c", "\\path\\foo; %c", "\\path; %c", "\\path coordinate (a); %c", "\\path 1; %c",
+                     "\\path % note", "\\path%abc"] {
+            XCTAssertEqual(commentStart(tikz), lastPercent(tikz), tikz)
+        }
+        // url's `\path` keeps its delimiter, so a `%` inside it is text.
+        for url in ["\\path{a%b} %c", "\\path|a%b| %c", "\\path%a%b %c"] {
+            XCTAssertEqual(commentStart(url), lastPercent(url), url)
+        }
+    }
+
     func testCommentSearchStopsAtEveryLineEnd() {
         for terminator in ["\n", "\r", "\r\n"] {
             XCTAssertEqual(commentStart("ab\(terminator)% c"), 2, terminator.debugDescription)

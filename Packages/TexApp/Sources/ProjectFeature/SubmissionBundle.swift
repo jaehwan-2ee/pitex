@@ -298,7 +298,7 @@ public enum SubmissionBundle {
             i = afterLang
             skipBlanks()
             return scanDelimited(allowBraces: true)
-        case "url", "path", "nolinkurl":
+        case "url", "nolinkurl":
             return scanDelimited(allowBraces: true)
         case "doi", "href":
             return scanBracedGroup()
@@ -1130,6 +1130,13 @@ public enum SubmissionBundle {
         return flattened
     }
 
+    /// What an archive path holds: transformed text, or a source file the
+    /// stage copies straight from disk so figures never sit in memory.
+    public enum BundleContent {
+        case data(Data)
+        case file(URL)
+    }
+
     /// Assembles relative archive paths and contents for the bundle.
     /// Each file ships under the path it is given, which for a linked figure
     /// is the name the sources use, with its target's bytes. Files whose path
@@ -1146,7 +1153,7 @@ public enum SubmissionBundle {
         files: [URL],
         flattened: String?,
         bbl: URL?
-    ) throws -> [(path: String, data: Data)] {
+    ) throws -> [(path: String, content: BundleContent)] {
         let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
         let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
@@ -1177,9 +1184,9 @@ public enum SubmissionBundle {
             return rel
         }
 
-        var map: [String: Data] = [:]
+        var map: [String: BundleContent] = [:]
         if let flattened, let rel = relativePath(for: mainStd) {
-            map[rel] = Data(stripComments(flattened).utf8)
+            map[rel] = .data(Data(stripComments(flattened).utf8))
         }
 
         for std in inRoot {
@@ -1188,12 +1195,20 @@ public enum SubmissionBundle {
             if flattened != nil && ext == "tex" {
                 continue
             }
-            guard let raw = try? Data(contentsOf: std) else { throw UnreadableInputError(path: rel) }
-            // Text that is not UTF-8 (a Latin-1 chapter) ships unchanged.
-            if ext == "tex", let text = String(data: raw, encoding: .utf8) {
-                map[rel] = Data(stripComments(text).utf8)
+            // A link ships under its own name with its target's bytes.
+            let source = std.resolvingSymlinksInPath()
+            guard (try? source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  FileManager.default.isReadableFile(atPath: source.path) else { throw UnreadableInputError(path: rel) }
+            if ext == "tex" {
+                guard let raw = try? Data(contentsOf: source) else { throw UnreadableInputError(path: rel) }
+                // Text that is not UTF-8 (a Latin-1 chapter) ships unchanged.
+                if let text = String(data: raw, encoding: .utf8) {
+                    map[rel] = .data(Data(stripComments(text).utf8))
+                } else {
+                    map[rel] = .data(raw)
+                }
             } else {
-                map[rel] = raw
+                map[rel] = .file(source)
             }
         }
 
@@ -1207,7 +1222,7 @@ public enum SubmissionBundle {
                     throw UnreadableInputError(path: relativePath(for: bblTarget) ?? bblTarget.lastPathComponent)
                 }
                 if let rel = relativePath(for: bblTarget) {
-                    map[rel] = data
+                    map[rel] = .data(data)
                 }
             }
         }
@@ -1259,10 +1274,13 @@ public enum SubmissionBundle {
         try fm.createDirectory(at: stage, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stage) }
 
-        for (rel, data) in entries {
+        for (rel, content) in entries {
             let target = stage.appendingPathComponent(rel)
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: target)
+            switch content {
+            case let .data(data): try data.write(to: target)
+            case let .file(source): try fm.copyItem(at: source, to: target)
+            }
         }
 
         let tempZip = destination

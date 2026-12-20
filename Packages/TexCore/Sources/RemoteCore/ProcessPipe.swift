@@ -13,6 +13,10 @@ import Glibc
 /// child. A process that outlives the child and holds its stdout or stderr
 /// (ssh's ControlMaster, a backgrounded command) gets `drainLimit` after
 /// the child exits; then the readers stop, as they do at once on cancel.
+///
+/// `timeout` bounds inactivity, not the whole run: it restarts whenever
+/// bytes move on a pipe or through the files the child reads or writes
+/// directly, so a long transfer survives and a stalled command dies.
 enum ProcessPipe {
     static let drainLimit: DispatchTimeInterval = .seconds(2)
 
@@ -27,7 +31,13 @@ enum ProcessPipe {
         var process: Process?
         var cancelled = false
         var timedOut = false
+        var finished = false
+        var lastActivity = DispatchTime.now()
+        var filePositions: [Int64] = []
+        var watchdog: DispatchWorkItem?
         let readers = ReaderStop()
+
+        func touch() { withLock { $0.lastActivity = .now() } }
 
         func withLock<T>(_ body: (Box) -> T) -> T {
             lock.lock(); defer { lock.unlock() }
@@ -43,7 +53,8 @@ enum ProcessPipe {
         outputFile: URL?,
         currentDirectory: URL? = nil,
         environment: [String: String] = [:],
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        maxStdoutBytes: Int? = nil
     ) async throws -> SSHCommandResult {
         _ = ignoreSigpipe
         let box = Box()
@@ -109,65 +120,57 @@ enum ProcessPipe {
                                             : SSHError.connection("\(executable.path) could not be started."))
                         return
                     }
-                    let timeoutItem: DispatchWorkItem?
                     if let timeout, timeout > 0 {
-                        let item = DispatchWorkItem {
-                            box.withLock { box in
-                                guard !box.cancelled else { return }
-                                box.timedOut = true
-                                if let process = box.process, process.isRunning {
-                                    process.terminate()
-                                    let pid = process.processIdentifier
-                                    if pid > 0 {
-                                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(250)) {
-                                            box.withLock { box in
-                                                if box.process?.isRunning == true {
-                                                    _ = kill(pid, SIGKILL)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            box.readers.stop()
+                        // The child reads `inputFile` and writes `outputFile`
+                        // itself: their shared offsets are its progress.
+                        let files = [inputHandle, outputHandle].compactMap { $0?.fileDescriptor }
+                        box.withLock { box in
+                            box.filePositions = files.map { Int64(lseek($0, 0, SEEK_CUR)) }
+                            box.lastActivity = .now()
+                            armWatchdog(box, timeout: timeout, files: files, after: timeout)
                         }
-                        timeoutItem = item
-                        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: item)
-                    } else {
-                        timeoutItem = nil
                     }
                     // Not waited for: once the child is gone the write ends
                     // with EPIPE, unless another process holds the pipe
                     // without reading, which must not hold the result.
                     if let input, let stdin {
                         DispatchQueue.global().async {
-                            try? stdin.fileHandleForWriting.write(contentsOf: input)
+                            var offset = 0
+                            while offset < input.count {
+                                let end = min(offset + 65_536, input.count)
+                                guard (try? stdin.fileHandleForWriting.write(contentsOf: input[offset..<end])) != nil else { break }
+                                box.touch()
+                                offset = end
+                            }
                             try? stdin.fileHandleForWriting.close()
                         }
                     }
                     if outputHandle == nil {
                         group.enter()
                         DispatchQueue.global().async {
-                            let data = readAll(stdout, box.readers)
+                            let data = readAll(stdout, box, limit: maxStdoutBytes)
                             box.withLock { $0.output = data }
                             group.leave()
                         }
                     }
                     group.enter()
                     DispatchQueue.global().async {
-                        let data = readAll(stderr, box.readers)
+                        let data = readAll(stderr, box)
                         box.withLock { $0.error = data }
                         group.leave()
                     }
                     group.wait()
-                    timeoutItem?.cancel()
+                    box.withLock { box in
+                        box.finished = true
+                        box.watchdog?.cancel()
+                    }
                     try? outputHandle?.close()
                     try? inputHandle?.close()
                     let (output, error, cancelled, timedOut) = box.withLock { ($0.output, $0.error, $0.cancelled, $0.timedOut) }
                     if cancelled {
                         continuation.resume(throwing: SSHError.cancelled)
                     } else if timedOut {
-                        continuation.resume(throwing: SSHError.remote(status: -1, message: "The remote command timed out."))
+                        continuation.resume(throwing: SSHError.timedOut)
                     } else {
                         continuation.resume(returning: SSHCommandResult(
                             status: process.terminationStatus, standardOutput: output, standardError: error))
@@ -248,9 +251,61 @@ enum ProcessPipe {
         DispatchQueue.global().asyncAfter(deadline: .now() + drainLimit) { readers.stop() }
     }
 
-    private static func readAll(_ pipe: Pipe, _ readers: ReaderStop) -> Data {
+    /// Reads to the end of `pipe`. With `limit`, stops once that many bytes
+    /// are in, keeps exactly `limit` and terminates the child.
+    private static func readAll(_ pipe: Pipe, _ box: Box, limit: Int? = nil) -> Data {
         var data = Data()
-        while let chunk = readers.read(pipe.fileHandleForReading.fileDescriptor) { data.append(chunk) }
+        while let chunk = box.readers.read(pipe.fileHandleForReading.fileDescriptor) {
+            box.touch()
+            data.append(chunk)
+            if let limit, data.count >= limit {
+                data.removeLast(data.count - limit)
+                box.withLock { terminate($0) }
+                box.readers.stop()
+                break
+            }
+        }
         return data
+    }
+
+    /// Checks `timeout` seconds from now whether anything moved since the
+    /// last check; ends the child if not, else checks again when the quiet
+    /// stretch could have reached `timeout`. Called with the box locked.
+    private static func armWatchdog(_ box: Box, timeout: TimeInterval, files: [Int32], after delay: TimeInterval) {
+        let item = DispatchWorkItem {
+            let expired: Bool = box.withLock { box in
+                guard !box.finished, !box.cancelled else { return false }
+                let positions = files.map { Int64(lseek($0, 0, SEEK_CUR)) }
+                if positions != box.filePositions {
+                    box.filePositions = positions
+                    box.lastActivity = .now()
+                }
+                let idle = Double(DispatchTime.now().uptimeNanoseconds &- box.lastActivity.uptimeNanoseconds) / 1e9
+                if idle < timeout {
+                    armWatchdog(box, timeout: timeout, files: files, after: timeout - idle)
+                    return false
+                }
+                box.timedOut = true
+                terminate(box)
+                return true
+            }
+            if expired { box.readers.stop() }
+        }
+        box.watchdog = item
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    /// SIGTERM, then SIGKILL 250 ms later if the child is still there.
+    /// Called with the box locked.
+    private static func terminate(_ box: Box) {
+        guard let process = box.process, process.isRunning else { return }
+        process.terminate()
+        let pid = process.processIdentifier
+        guard pid > 0 else { return }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(250)) {
+            box.withLock { box in
+                if box.process?.isRunning == true { _ = kill(pid, SIGKILL) }
+            }
+        }
     }
 }

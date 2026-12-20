@@ -201,6 +201,12 @@ public final class RecoveryOrphans {
         return grouped
     }
 
+    /// Takes `root` out of the offer once it was handled; its copies stay on
+    /// disk (and locked) until discarded or this object goes.
+    public func removeRoot(_ root: String) {
+        buffers.removeAll { $0.root == root }
+    }
+
     deinit {
         let manager = FileManager.default
         for (directory, lock) in locks {

@@ -56,12 +56,31 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         }
     }
     nonisolated(unsafe) private var observer: NSObjectProtocol?
+    nonisolated(unsafe) private var storageObserver: NSObjectProtocol?
     /// Recompute after a typing pause, sharing the highlighter cadence.
     private var recomputeTask: Task<Void, Never>?
+    /// Hidden character ranges and text length at the last `applyFolds`, to
+    /// tell an edit that only shifted the folds from one that changed them.
+    private var appliedHiddenRanges: [NSRange] = []
+    private var appliedLength = 0
+    /// Characters edited since the last `applyFolds`, in current offsets.
+    private var editedSinceApply: NSRange?
 
     func attach(to textView: NSTextView) {
         self.textView = textView
         textView.layoutManager?.delegate = self
+        if let storage = textView.textStorage {
+            storageObserver = NotificationCenter.default.addObserver(
+                forName: NSTextStorage.didProcessEditingNotification,
+                object: storage,
+                queue: nil
+            ) { [weak self, weak storage] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let storage, storage.editedMask.contains(.editedCharacters) else { return }
+                    self.noteEdit(storage.editedRange, changeInLength: storage.changeInLength, length: storage.length)
+                }
+            }
+        }
         observer = NotificationCenter.default.addObserver(
             forName: NSText.didChangeNotification,
             object: textView,
@@ -78,13 +97,40 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
             }
         }
         recompute()
+        // A background tab's editor comes back with the folds it left with.
+        if let parked = Self.parkedFolds.object(forKey: textView) {
+            Self.parkedFolds.removeObject(forKey: textView)
+            var changed = false
+            for index in regions.indices where !regions[index].folded && parked.contains(regions[index].headerLine) {
+                regions[index].folded = true
+                regions[index].signature = signature(of: regions[index])
+                changed = true
+            }
+            if changed { applyFolds() }
+        }
     }
+
+    /// Folded header lines of text views that are not mounted, such as a
+    /// background tab's editor; weak keys drop a closed tab's entry.
+    private static let parkedFolds = NSMapTable<NSTextView, NSIndexSet>.weakToStrongObjects()
 
     func detach() {
         recomputeTask?.cancel()
         recomputeTask = nil
+        if let textView {
+            let folded = IndexSet(regions.filter(\.folded).map(\.headerLine))
+            if folded.isEmpty {
+                Self.parkedFolds.removeObject(forKey: textView)
+            } else {
+                Self.parkedFolds.setObject(folded as NSIndexSet, forKey: textView)
+            }
+        }
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
+        if let storageObserver { NotificationCenter.default.removeObserver(storageObserver) }
+        storageObserver = nil
+        appliedHiddenRanges = []
+        editedSinceApply = nil
         // Unhide everything before relinquishing the delegate so no stale
         // zero-height fragments remain.
         if let layoutManager = textView?.layoutManager {
@@ -413,16 +459,42 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
             }
         }
         hasFoldedRegions = anyFolded
+        let length = (textView.string as NSString).length
+        let edited = editedSinceApply
+        editedSinceApply = nil
+        defer {
+            appliedHiddenRanges = hiddenCharRanges
+            appliedLength = length
+        }
         if lines == hiddenLines && lines.isEmpty { return }
         hiddenLines = lines
         layoutState = LayoutState(lineStarts: lineStarts, hiddenLines: lines)
-        // Rebuild layout so the delegate's zero-height fragments apply, then
-        // mark the hidden glyphs not-shown so they do not paint.
-        layoutManager.invalidateLayout(
-            forCharacterRange: NSRange(location: 0, length: (textView.string as NSString).length),
-            actualCharacterRange: nil
-        )
-        layoutManager.ensureLayout(for: container)
+        if Self.foldsOnlyShifted(from: appliedHiddenRanges, to: hiddenCharRanges, lengthDelta: length - appliedLength) {
+            // Typing with a fold elsewhere: the same text stays hidden. Lines
+            // from the edit on may have been laid out under the stale line
+            // starts; invalidate them and let layout run lazily, instead of a
+            // synchronous layout of the whole document per typing pause.
+            if let edited {
+                let at = NSRange(location: min(max(edited.location, 0), length), length: 0)
+                let start = (textView.string as NSString).lineRange(for: at).location
+                layoutManager.invalidateLayout(
+                    forCharacterRange: NSRange(location: start, length: length - start),
+                    actualCharacterRange: nil
+                )
+            }
+            // The flag below is set after layout, as on the full path.
+            for range in hiddenCharRanges { layoutManager.ensureLayout(forCharacterRange: range) }
+        } else {
+            // A fold opened, closed or changed its extent: rebuild layout so the
+            // delegate's zero-height fragments apply.
+            layoutManager.invalidateLayout(
+                forCharacterRange: NSRange(location: 0, length: length),
+                actualCharacterRange: nil
+            )
+            layoutManager.ensureLayout(for: container)
+        }
+        // Mark the hidden glyphs not-shown so they do not paint; an edit or a
+        // whole-storage attribute change regenerates glyphs without the flag.
         for range in hiddenCharRanges {
             let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             for glyph in glyphs.location..<NSMaxRange(glyphs) {
@@ -431,6 +503,33 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
             layoutManager.invalidateDisplay(forGlyphRange: glyphs)
         }
         textView.needsDisplay = true
+    }
+
+    /// True when `new` hides the same text as `old`: the same count and
+    /// lengths, each range in place or moved by the edit's length change.
+    static func foldsOnlyShifted(from old: [NSRange], to new: [NSRange], lengthDelta: Int) -> Bool {
+        guard old.count == new.count, !old.isEmpty else { return false }
+        return zip(old, new).allSatisfy { before, after in
+            before.length == after.length
+                && (before.location == after.location || before.location + lengthDelta == after.location)
+        }
+    }
+
+    /// Folds `range` (post-edit offsets) into the edits since the last apply,
+    /// moving the earlier span by the edit's length change.
+    private func noteEdit(_ range: NSRange, changeInLength delta: Int, length: Int) {
+        guard range.location != NSNotFound else { return }
+        guard let previous = editedSinceApply else {
+            editedSinceApply = range
+            return
+        }
+        let editStart = range.location
+        let previousEnd = NSMaxRange(previous)
+        let shiftedStart = previous.location >= editStart ? previous.location + delta : previous.location
+        let shiftedEnd = previousEnd >= editStart ? previousEnd + delta : previousEnd
+        let start = max(0, min(shiftedStart, editStart))
+        let end = min(length, max(shiftedEnd, NSMaxRange(range)))
+        editedSinceApply = NSRange(location: start, length: max(0, end - start))
     }
 
     private func clearHiddenGlyphs(layoutManager: NSLayoutManager) {

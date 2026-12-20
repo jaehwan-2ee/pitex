@@ -86,8 +86,15 @@ final class SubmissionBundleTests: XCTestCase {
         return root
     }
 
-    private func entries(_ list: [(path: String, data: Data)]) -> [String: String] {
-        Dictionary(uniqueKeysWithValues: list.map { ($0.path, String(decoding: $0.data, as: UTF8.self)) })
+    private func bytes(_ content: SubmissionBundle.BundleContent) -> Data {
+        switch content {
+        case let .data(data): data
+        case let .file(url): (try? Data(contentsOf: url)) ?? Data()
+        }
+    }
+
+    private func entries(_ list: [(path: String, content: SubmissionBundle.BundleContent)]) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: list.map { ($0.path, String(decoding: bytes($0.content), as: UTF8.self)) })
     }
 
     func testBundleEntriesStripEveryTeXFileAndKeepTheLayout() throws {
@@ -105,6 +112,21 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertEqual(result["main.tex"], SubmissionBundle.stripComments(Self.main))
         XCTAssertEqual(result["sections/intro.tex"], "Intro text %\n")
         XCTAssertEqual(result["localpkg.sty"], "% package comment\n")
+    }
+
+    func testNonTeXFilesStayOnDiskUntilTheStageCopy() throws {
+        let root = try fixture()
+        let files = ["main.tex", "figs/plot.pdf"].map { root.appendingPathComponent($0) }
+        let result = try SubmissionBundle.bundleEntries(
+            root: root, main: root.appendingPathComponent("main.tex"), files: files, flattened: nil, bbl: nil
+        )
+        guard case let .file(url)? = result.first(where: { $0.path == "figs/plot.pdf" })?.content else {
+            return XCTFail("a figure ships as a file entry")
+        }
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "%PDF-1.4 plot")
+        guard case .data? = result.first(where: { $0.path == "main.tex" })?.content else {
+            return XCTFail("a TeX file ships as stripped data")
+        }
     }
 
     func testBBLComesFromTheBuildOutput() throws {
@@ -673,8 +695,8 @@ final class SubmissionBundleTests: XCTestCase {
         try bytes.write(to: legacy)
         let files = [main, legacy]
         let unflattened = try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: nil, bbl: nil)
-        XCTAssertEqual(unflattened.first { $0.path == "legacy.tex" }?.data, bytes)
-        XCTAssertEqual(unflattened.first { $0.path == "main.tex" }?.data, Data(SubmissionBundle.stripComments(Self.main).utf8))
+        XCTAssertEqual(unflattened.first { $0.path == "legacy.tex" }.map { self.bytes($0.content) }, bytes)
+        XCTAssertEqual(unflattened.first { $0.path == "main.tex" }.map { self.bytes($0.content) }, Data(SubmissionBundle.stripComments(Self.main).utf8))
         // A flattener given the chapter would decode it: it is not run.
         XCTAssertNil(SubmissionBundle.flatten(root: root, main: main, files: files, bbl: nil,
                                               path: try fakeLatexpand("/bin/cat legacy.tex", in: root)))
@@ -741,6 +763,8 @@ final class SubmissionBundleTests: XCTestCase {
             ("\\mintinline{c}{printf(\"%d\")} after % drop\n", "\\mintinline{c}{printf(\"%d\")} after %\n"),
             ("\\Verb|50% off| after % drop\n", "\\Verb|50% off| after %\n"),
             ("\\path|a%b| after % drop\n", "\\path|a%b| after %\n"),
+            ("\\path[draw] (a) -- (b); % drop\n", "\\path[draw] (a) -- (b); %\n"),
+            ("\\path (a) -- (b); % TODO drop\n", "\\path (a) -- (b); %\n"),
             ("\\nolinkurl{a%b} \\nolinkurl|c%d| % drop\n", "\\nolinkurl{a%b} \\nolinkurl|c%d| %\n"),
             ("\\doi{10.1/a%3Cb} after % drop\n", "\\doi{10.1/a%3Cb} after %\n"),
             ("\\verb a%b  after % drop\n", "\\verb a%b  after %\n"),

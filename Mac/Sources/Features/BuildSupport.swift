@@ -173,7 +173,9 @@ struct TeXProjectResolver {
     }
 
     private var infos: [URL: FileInfo] = [:]
-    private var canonicalCache: [URL: URL] = [:]
+    /// Caller-owned like `diskCache`: refreshBuildTarget keeps it across
+    /// calls and drops it when the project inventory changes.
+    var canonicalCache: [URL: URL] = [:]
     var activeText: (url: URL, text: String)? {
         didSet {
             if let old = oldValue { infos.removeValue(forKey: canonical(old.url)) }
@@ -1056,10 +1058,11 @@ extension WorkspaceModel {
               oldValue?.contentHash != snapshot.contentHash,
               BuildInputs.contains(snapshot.path.rawValue) else { return }
         noteEmbeddedPreviewEdit()
-        if !liveScheduler.enabled, let binding = syncTeXBinding, let root = projectURL {
+        let staleReason = "Source changed since the last build. Rebuild to refresh SyncTeX."
+        if !liveScheduler.enabled, syncTeXState != .stale(staleReason), let binding = syncTeXBinding, let root = projectURL {
             let edited = root.appendingPathComponent(snapshot.path.rawValue).standardizedFileURL
             if binding.sourcePaths.values.contains(where: { $0.standardizedFileURL == edited }) {
-                markSyncTeXStale("Source changed since the last build. Rebuild to refresh SyncTeX.")
+                markSyncTeXStale(staleReason)
             }
         }
         // Power state can change between edits; the next deadline uses it.

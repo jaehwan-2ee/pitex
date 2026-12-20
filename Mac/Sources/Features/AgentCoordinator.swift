@@ -260,16 +260,26 @@ final class AgentCoordinator: ObservableObject {
     var persistDirtySessions: () async -> String? = { nil }
     /// After a turn, a rewind or a stop: the files the agent's edit and
     /// write tools named since the last call (absolute, or relative to the
-    /// project), which the preview counts as edits.
-    var agentActivityDidFinish: ([String]) async -> Void = { _ in }
-    /// shortcut: files a shell command writes are not seen here; the forced
-    /// flush still sends them, below a final build's floor until the next
-    /// edit. Upgrade when the bridge reports a shell call's written files.
+    /// project), which the preview counts as edits, and whether any tool ran
+    /// that may have changed files. A turn of reads alone changes nothing to refresh.
+    var agentActivityDidFinish: ([String], _ mayHaveChangedFiles: Bool) async -> Void = { _, _ in }
+    /// shortcut: files a shell command writes are not seen here; any shell or
+    /// unknown tool still forces the flush, which sends them below a final
+    /// build's floor until the next edit. Upgrade when the bridge reports a
+    /// shell call's written files.
     private var writtenPaths: Set<String> = []
+    private var ranFileChangingTool = false
 
-    private func takeWrittenPaths() -> [String] {
-        defer { writtenPaths = [] }
-        return writtenPaths.sorted()
+    private func takeActivity() -> (written: [String], mayHaveChangedFiles: Bool) {
+        defer {
+            writtenPaths = []
+            ranFileChangingTool = false
+        }
+        return (writtenPaths.sorted(), ranFileChangingTool)
+    }
+
+    private func noteTool(name: String, detail: AgentToolDetail?) {
+        if AgentToolDetail.mayChangeFiles(toolName: name, detail: detail) { ranFileChangingTool = true }
     }
 
     private var process: (any AgentSession)?
@@ -312,6 +322,7 @@ final class AgentCoordinator: ObservableObject {
     private var pendingDeltas: [UUID: String] = [:]
     private var deltaFlushTask: Task<Void, Never>?
     private var prepareTask: Task<Void, Never>?
+    private var pastSessionsTask: Task<Void, Never>?
     private var prepareGeneration: UInt64 = 0
     private var installTask: Task<Void, Never>?
     private var retired = false
@@ -636,6 +647,8 @@ final class AgentCoordinator: ObservableObject {
         queue.clear()
         installTask?.cancel()
         installTask = nil
+        pastSessionsTask?.cancel()
+        pastSessionsTask = nil
         pendingConfigRestart?.cancel()
         pendingConfigRestart = nil
         pendingDeferredConfigRestart = false
@@ -1259,7 +1272,8 @@ final class AgentCoordinator: ObservableObject {
         }
         // agent_end normally schedules this too; perform it here before
         // the close snapshot rather than depending on that Task's timing.
-        await agentActivityDidFinish(takeWrittenPaths())
+        let activity = takeActivity()
+        await agentActivityDidFinish(activity.written, activity.mayHaveChangedFiles)
         return nil
     }
 
@@ -1522,7 +1536,7 @@ final class AgentCoordinator: ObservableObject {
         sendModelSettings(.getState)
         composerReplacement = draft
         // Restored files: the workspace reloads them like an agent edit.
-        Task { await agentActivityDidFinish(files) }
+        Task { await agentActivityDidFinish(files, true) }
     }
 
     /// A new todo snapshot: one activity row per change, then the checklist follows it.
@@ -1547,10 +1561,10 @@ final class AgentCoordinator: ObservableObject {
     /// folder, so distinct projects never share history and long paths stay
     /// within `NAME_MAX`.
     static func sessionDirectory(for root: URL) -> URL {
-        let name = AgentSessionHistory.sessionDirectoryName(for: root.standardizedFileURL.path)
-        return PiPaths.agentDirectory
-            .appendingPathComponent("pitex-sessions", isDirectory: true)
-            .appendingPathComponent(name, isDirectory: true)
+        AgentSessionHistory.sessionDirectory(
+            for: root.standardizedFileURL.path,
+            in: PiPaths.agentDirectory.appendingPathComponent("pitex-sessions", isDirectory: true)
+        )
     }
 
     /// Opens the history list. A bridge backend first mirrors sessions the
@@ -1568,18 +1582,31 @@ final class AgentCoordinator: ObservableObject {
     private func listPastSessions() {
         refreshRequestID = nil
         let expectedRoot = contextProvider().projectRoot?.standardizedFileURL.path
-        let files = sessionDirectory.flatMap {
+        let directory = sessionDirectory
+        // Reading every chat's head is file I/O, so the list opens once it is ready.
+        pastSessionsTask?.cancel()
+        pastSessionsTask = Task { [weak self] in
+            let sessions = await Task.detached(priority: .userInitiated) {
+                Self.pastSessions(in: directory, expectedProjectPath: expectedRoot)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.pastSessions = sessions
+            self.showingSessionHistory = true
+        }
+    }
+
+    nonisolated private static func pastSessions(in directory: URL?, expectedProjectPath: String?) -> [AgentSessionSummary] {
+        let files = directory.flatMap {
             try? FileManager.default.contentsOfDirectory(
                 at: $0, includingPropertiesForKeys: [.contentModificationDateKey]
             )
         } ?? []
-        pastSessions = files
+        return files
             .filter { $0.pathExtension == "jsonl" }
-            .compactMap { Self.sessionSummary($0, expectedProjectPath: expectedRoot) }
+            .compactMap { sessionSummary($0, expectedProjectPath: expectedProjectPath) }
             // Mirrors of retired backends (direct Codex and Grok) cannot be opened from any setting.
             .filter { ShippedAgentProvider(rawValue: $0.source) != nil }
             .sorted { $0.date > $1.date }
-        showingSessionHistory = true
     }
 
     /// A history row was picked. Another backend's conversation switches the
@@ -1618,8 +1645,7 @@ final class AgentCoordinator: ObservableObject {
     nonisolated static func sessionSummary(_ url: URL, expectedProjectPath: String? = nil) -> AgentSessionSummary? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        let head = String(decoding: (try? handle.read(upToCount: 512 * 1024)) ?? Data(), as: UTF8.self)
-        guard let title = AgentSessionHistory.sessionTitle(fromJSONLHead: head, expectedProjectPath: expectedProjectPath) else {
+        guard let title = AgentSessionHistory.sessionTitle(reading: handle, expectedProjectPath: expectedProjectPath) else {
             return nil
         }
         let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
@@ -2036,8 +2062,8 @@ final class AgentCoordinator: ObservableObject {
             noteTurnEnd(event)
             sendSilently(.getSessionStats)
             SubscriptionUsageStore.shared.refresh(provider: currentModel?.provider)
-            let written = takeWrittenPaths()
-            Task { await agentActivityDidFinish(written) }
+            let activity = takeActivity()
+            Task { await agentActivityDidFinish(activity.written, activity.mayHaveChangedFiles) }
             if pendingDeferredConfigRestart {
                 pendingDeferredConfigRestart = false
                 restart()
@@ -2263,6 +2289,18 @@ final class AgentCoordinator: ObservableObject {
         case "prompt":
             // A bridge creates the file with the first prompt; pi named it in get_state.
             if let file = event.responseData?["sessionFile"] as? String { sessionFile = file }
+            // pi consumed the prompt itself (an extension command or input handler) and starts no
+            // turn, so no `agent_start`/`agent_end` will release the counter or drain the queue.
+            if event.responseData?["disposition"] as? String == "handled" {
+                pendingPromptDispatches = max(0, pendingPromptDispatches - 1)
+                guard !isRunning, pendingPromptDispatches == 0 else { return }
+                if pendingDeferredConfigRestart, pendingApproval == nil {
+                    pendingDeferredConfigRestart = false
+                    restart()
+                    return
+                }
+                drainQueue()
+            }
         case "switch_session":
             reopening = false
             if event.responseData?["cancelled"] as? Bool != true {
@@ -2427,6 +2465,7 @@ final class AgentCoordinator: ObservableObject {
         let name = event.string("toolName") ?? "tool"
         var tool = AgentToolDetail(event.nested("detail"))
         tool?.parentCallID = event.string("parentToolCallId")
+        noteTool(name: name, detail: tool)
         if let path = AgentToolDetail.writtenPath(toolName: name, args: event.nested("args"), detail: tool) {
             writtenPaths.insert(path)
         }
@@ -2458,6 +2497,7 @@ final class AgentCoordinator: ObservableObject {
         transcript[index].status = toolStatus(event) ?? (event.bool("isError") ? .failed : .done)
         mergeToolDetail(event, at: index)
         // A card typed only by its result still names the file it wrote.
+        noteTool(name: transcript[index].title, detail: transcript[index].tool)
         if let path = AgentToolDetail.writtenPath(toolName: transcript[index].title, args: nil, detail: transcript[index].tool) {
             writtenPaths.insert(path)
         }

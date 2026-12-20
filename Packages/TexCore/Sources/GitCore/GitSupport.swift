@@ -101,11 +101,14 @@ public struct GitDiffLine: Sendable, Equatable {
     public let number: Int
     public let text: String
     public let kind: Kind
+    /// Changed-word Character ranges of a paired removed/added line; filled by `markChangedWords`.
+    public var changedWords: [Range<Int>]
 
-    public init(number: Int, text: String, kind: Kind) {
+    public init(number: Int, text: String, kind: Kind, changedWords: [Range<Int>] = []) {
         self.number = number
         self.text = text
         self.kind = kind
+        self.changedWords = changedWords
     }
 }
 
@@ -398,9 +401,9 @@ public enum GitSupport {
     /// shortcut: that refusal also hits a case-only rename on a
     /// case-insensitive disk; compare the names if users report it.
     /// True when Discard removes a never-committed file from disk (untracked
-    /// or intent-to-add ` A`), so confirmation prompts use the delete wording.
+    /// or intent-to-add ` A` / ` R`), so confirmation prompts use the delete wording.
     public static func discardDeletesFile(_ change: GitChange) -> Bool {
-        change.kind == .untracked || (!change.staged && change.kind == .added)
+        change.kind == .untracked || (!change.staged && (change.kind == .added || change.kind == .renamed))
     }
 
     public static func discardSteps(_ change: GitChange) -> [[String]] {
@@ -408,6 +411,10 @@ public enum GitSupport {
         guard change.staged else {
             if change.kind == .added {
                 return [unstageNoHeadArgs(change.path), cleanArgs(change.path)]
+            }
+            // ` R` is `mv old new && git add -N new`: new is intent-to-add, old is still indexed.
+            if change.kind == .renamed, let original = change.originalPath {
+                return [unstageNoHeadArgs(change.path), cleanArgs(change.path), checkoutIndexArgs(original)]
             }
             return [change.kind == .deleted ? checkoutIndexArgs(change.path) : discardArgs(change.path)]
         }
@@ -969,6 +976,19 @@ public enum GitSupport {
             keepB[j] = true
         }
         return (unkeptSpans(a, keepA), unkeptSpans(b, keepB))
+    }
+
+    /// Attaches `changedWordRanges` to each removed/added `pair` item, so the
+    /// view does not diff words again every time it redraws a row.
+    public static func markChangedWords(_ items: [GitDiffItem]) -> [GitDiffItem] {
+        items.map { item in
+            guard case let .pair(left?, right?) = item, left.kind == .removed, right.kind == .added else { return item }
+            let ranges = changedWordRanges(left.text, right.text)
+            var marked = (left: left, right: right)
+            marked.left.changedWords = ranges.old
+            marked.right.changedWords = ranges.new
+            return .pair(left: marked.left, right: marked.right)
+        }
     }
 
     private static func wordTokens(_ line: String) -> [(text: Substring, range: Range<Int>)] {
