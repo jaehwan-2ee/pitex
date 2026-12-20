@@ -541,7 +541,7 @@ fn guard_refusal(
     runner.run(root, &guard.status_args()).map_or_else(Some, |raw| guard.refusal(&raw))
 }
 
-/// The row's content captured synchronously before its confirmation prompt opens (`git_row_snapshot`).
+/// The row's content captured before its confirmation prompt can be answered (`git_row_snapshot`).
 pub struct GitRowSnapshot {
     root: String,
     baseline: Result<String, String>,
@@ -1468,16 +1468,20 @@ impl WorkspaceModel {
         self.git_discard_confirmed(change, None);
     }
 
-    /// Captures what `change` holds right now before its Discard confirmation
-    /// prompt opens. `git_discard_confirmed` refuses unless the files, symlinks,
-    /// and index entries under the row are still identical.
-    pub fn git_row_snapshot(&self, change: &GitChange) -> Option<GitRowSnapshot> {
+    /// The read that captures what `change` holds before its Discard
+    /// confirmation prompt can be answered; it hashes every file under the
+    /// row, so run it off the GTK thread. `git_discard_confirmed` refuses
+    /// unless the files, symlinks, and index entries under the row are still
+    /// identical.
+    pub fn git_row_snapshot(&self, change: &GitChange) -> Option<impl FnOnce() -> GitRowSnapshot + Send + 'static> {
         let shown = self.git_status.as_deref()?;
         let guard = git_core::row_guard(change, shown);
         let root = shown.root.clone();
         let runner = GitRunner::for_workspace(self.remote.as_ref());
-        let baseline = row_snapshot(&runner, &root, &guard);
-        Some(GitRowSnapshot { root, baseline })
+        Some(move || {
+            let baseline = row_snapshot(&runner, &root, &guard);
+            GitRowSnapshot { root, baseline }
+        })
     }
 
     pub fn git_discard_confirmed(&mut self, change: &GitChange, confirmed: Option<GitRowSnapshot>) {
@@ -2423,7 +2427,7 @@ mod tests {
             model.set_event_sink(tx);
             model.project_url = Some(project.0.clone());
             model.git_status = Some(status);
-            let snapshot = model.git_row_snapshot(&row).unwrap();
+            let snapshot = model.git_row_snapshot(&row).unwrap()();
             change();
             model.git_discard_confirmed(&row, Some(snapshot));
             match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
@@ -3818,7 +3822,7 @@ mod tests {
             model.set_event_sink(tx);
             model.project_url = Some(project.0.clone());
             model.git_status = Some(status);
-            let snapshot = model.git_row_snapshot(&row).unwrap();
+            let snapshot = model.git_row_snapshot(&row).unwrap()();
             model.git_discard_confirmed(&row, Some(snapshot));
             match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
                 WorkspaceMessage::GitOpFinished { error, .. } => {
@@ -3992,7 +3996,7 @@ mod tests {
         model.project_url = Some(project.0.clone());
         model.git_status = Some(status);
 
-        let snapshot = model.git_row_snapshot(&row).unwrap();
+        let snapshot = model.git_row_snapshot(&row).unwrap()();
         // Immediate edit with no sleep — baseline must already have captured "v1\n".
         std::fs::write(project.0.join("a.tex"), "v2-newer\n").unwrap();
         model.git_discard_confirmed(&row, Some(snapshot));
@@ -4031,7 +4035,7 @@ mod tests {
         model.project_url = Some(project.0.clone());
         model.git_status = Some(status);
 
-        let snapshot = model.git_row_snapshot(&row).unwrap();
+        let snapshot = model.git_row_snapshot(&row).unwrap()();
         std::fs::remove_file(project.0.join("mylink")).unwrap();
         symlink("second.txt", project.0.join("mylink")).unwrap();
 
@@ -4077,7 +4081,7 @@ mod tests {
         model.git_status = Some(status);
 
         let started = Instant::now();
-        let snapshot = model.git_row_snapshot(&row).unwrap();
+        let snapshot = model.git_row_snapshot(&row).unwrap()();
         model.git_discard_confirmed(&row, Some(snapshot));
         match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             WorkspaceMessage::GitOpFinished { error, .. } => assert_eq!(error, None),

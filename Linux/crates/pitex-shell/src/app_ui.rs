@@ -7559,10 +7559,11 @@ impl AppState {
         let Some(change) = self.git_pending_discard.clone() else {
             return;
         };
-        self.git_pending_discard_snapshot = self.model.git_row_snapshot(&change);
+        self.git_pending_discard_snapshot = None;
+        let snapshot_job = self.model.git_row_snapshot(&change);
         let lang = self.language;
         let window = UI.with(|ui| ui.window.borrow().clone());
-        let key = if change.kind == git_core::GitChangeKind::Untracked {
+        let key = if git_core::discard_deletes_file(&change) {
             "git.discard_confirm_untracked"
         } else {
             "git.discard_confirm"
@@ -7575,9 +7576,23 @@ impl AppState {
             &tr1(lang, key, &change.path),
         );
         dialog.add_button(&tr(lang, "git.cancel"), gtk4::ResponseType::Cancel);
-        dialog
-            .add_button(&tr(lang, "git.discard"), gtk4::ResponseType::Accept)
-            .add_css_class("destructive-action");
+        let discard = dialog.add_button(&tr(lang, "git.discard"), gtk4::ResponseType::Accept);
+        discard.add_css_class("destructive-action");
+        // Discard waits for the baseline so the prompt can never be confirmed
+        // against a row that was not read yet.
+        if let Some(job) = snapshot_job {
+            discard.set_sensitive(false);
+            glib::spawn_future_local(async move {
+                if let Ok(snapshot) = gio::spawn_blocking(job).await {
+                    with_app_state_mut(move |st| {
+                        if st.git_pending_discard.as_ref() == Some(&change) {
+                            st.git_pending_discard_snapshot = Some(snapshot);
+                            discard.set_sensitive(true);
+                        }
+                    });
+                }
+            });
+        }
         dialog.connect_response(|d, response| {
             if response == gtk4::ResponseType::Accept {
                 with_app_state_mut(|st| {
