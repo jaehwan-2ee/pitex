@@ -74,9 +74,10 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
                 forName: NSTextStorage.didProcessEditingNotification,
                 object: storage,
                 queue: nil
-            ) { [weak self, weak storage] _ in
+            ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, let storage, storage.editedMask.contains(.editedCharacters) else { return }
+                    guard let self, let storage = self.textView?.textStorage,
+                          storage.editedMask.contains(.editedCharacters) else { return }
                     self.noteEdit(storage.editedRange, changeInLength: storage.changeInLength, length: storage.length)
                 }
             }
