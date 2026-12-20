@@ -8812,6 +8812,10 @@ impl WorkspaceModel {
         let command_text = command_text.trim();
         let magic = self.main_magic_comments();
         if !command_text.is_empty() {
+            // The final build applies `% !TeX program` to a preset only.
+            if Self::engine_stage_for_preset(command_text).is_none() {
+                return build_core::equation_exact::ExactEquationProfile::resolve(command_text);
+            }
             return build_core::equation_exact::ExactEquationProfile::resolve_with_magic(
                 command_text,
                 &magic,
@@ -11144,6 +11148,13 @@ mod wave2a_fixes {
         model.build_command_text = "latexmk -pdf -interaction=nonstopmode -synctex=1 {file}".into();
 
         let store = SettingsStore::new(crate::settings::Preferences::standard());
+        let profile = model.exact_equation_profile(&store).expect("profile");
+        assert_eq!(profile.engine, build_core::equation_exact::ExactEquationEngine::XeLaTeX);
+
+        // A custom command is built with the engine it names, whatever the
+        // leftover comment says.
+        std::fs::write(&main, "% !TeX program = pdflatex\n\\documentclass{article}\n").unwrap();
+        model.build_command_text = "xelatex -interaction=nonstopmode {file}".into();
         let profile = model.exact_equation_profile(&store).expect("profile");
         assert_eq!(profile.engine, build_core::equation_exact::ExactEquationEngine::XeLaTeX);
 

@@ -709,10 +709,14 @@ impl BuildLogParser {
             }
         }
         let records = self.parse_fresh_line(&line, location_file);
+        // Only a path cut in two is worth rejoining: a 79-column line with
+        // spaces is ordinary output, and gluing it to the next line would
+        // name its text as the file of that line's diagnostic.
         if records.is_empty()
             && self.pending_classic_error.is_none()
             && raw_line.len() == 79
             && !line.trim_start().starts_with('!')
+            && !line.contains(char::is_whitespace)
         {
             self.pending_wrap = Some(line);
         }
@@ -2544,7 +2548,10 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             .finish_kept_restore(&output_url)
             .and_then(|()| read_build_pdf(&output_url))
         {
-            Ok(snapshot) => snapshot,
+            Ok(mut snapshot) => {
+                snapshot.snapshot_synctex(&output_url);
+                snapshot
+            }
             Err(_) => {
                 let lifecycle = BuildLifecycle::Failed {
                     exit_code: None,
@@ -2735,7 +2742,14 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 active.and_then(|a| a.reported_output_pdf.clone()),
             )
         };
-        let is_unchanged = unchanged(&preexisting, &output_url);
+        let reported_elsewhere = reported_output_pdf
+            .as_ref()
+            .is_some_and(|reported| resolving_symlinks_in_path(&standardized_path(reported)) != output_url);
+        // Only these two cases ask, and the PDF is already in `read`.
+        let is_unchanged = (no_pages || reported_elsewhere).then(|| match preexisting.bytes.as_deref() {
+            Some(bytes) => matches!(&read, Ok(Some(data)) if data == bytes),
+            None => unchanged_without_bytes(&preexisting, &output_url),
+        });
         // R6-12: if the compiler wrote its PDF elsewhere (e.g. `.latexmkrc`
         // `$out_dir = "build"`) and `output_url` was not updated, fail clearly
         // instead of publishing an older PDF or reporting a cryptic MissingPDF.
@@ -2743,7 +2757,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             let resolved_reported = resolving_symlinks_in_path(&standardized_path(&reported));
             if resolved_reported != output_url
                 && resolved_reported.is_file()
-                && (!output_url.exists() || is_unchanged)
+                && (!output_url.exists() || is_unchanged == Some(true))
             {
                 let disposition =
                     self.restore_for_build(&id, &mut preexisting, &output_url, &ownership)?;
@@ -2767,7 +2781,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 )));
             }
         }
-        let stale = no_pages && is_unchanged;
+        let stale = no_pages && is_unchanged == Some(true);
         let successful = match read {
             Ok(Some(data)) if !data.is_empty() && !stale => Some(data),
             Ok(None) if output_url.exists() && !stale => None,
@@ -3427,6 +3441,8 @@ fn mirror_tex_subdirectories(root: &Path, output_url: &Path) -> Result<(), Build
                 )));
             }
         };
+        // The first `.tex` file mirrors its folder for all of them.
+        let mut mirrored = false;
         for entry in entries {
             let Ok(entry) = entry else {
                 continue;
@@ -3471,9 +3487,10 @@ fn mirror_tex_subdirectories(root: &Path, output_url: &Path) -> Result<(), Build
                 }
                 continue;
             }
-            if path.extension().map(|e| e == "tex") != Some(true) {
+            if path.extension().map(|e| e == "tex") != Some(true) || mirrored {
                 continue;
             }
+            mirrored = true;
             let Some(parent) = path.parent() else { continue };
             let Ok(relative) = parent.strip_prefix(root) else {
                 continue;
@@ -3504,14 +3521,29 @@ struct PdfSnapshot {
     identity: Option<FileIdentity>,
     /// Pre-build snapshots of `.synctex.gz` and `.synctex` beside the PDF
     /// so a failed build never leaves its own SyncTeX next to the restored PDF (R6-13).
-    synctex_gz: Option<Vec<u8>>,
-    synctex_plain: Option<Vec<u8>>,
+    synctex_gz: Companion,
+    synctex_plain: Companion,
 }
 
 impl PdfSnapshot {
     fn exists(&self) -> bool {
         self.bytes.is_some() || self.kept_on_disk
     }
+
+    /// Records the SyncTeX files beside `output`, which only the snapshot
+    /// taken before the build needs.
+    fn snapshot_synctex(&mut self, output: &Path) {
+        self.synctex_gz = read_companion_snapshot(&output.with_extension("synctex.gz"));
+        self.synctex_plain = read_companion_snapshot(&output.with_extension("synctex"));
+    }
+}
+
+/// A SyncTeX file beside the PDF as the build found it.
+enum Companion {
+    Absent,
+    Bytes(Vec<u8>),
+    /// There, but too large or unreadable to keep: a rollback leaves it alone.
+    NotSnapshotted,
 }
 
 impl Drop for PdfSnapshot {
@@ -3522,61 +3554,47 @@ impl Drop for PdfSnapshot {
     }
 }
 
-fn read_companion_snapshot(path: &Path) -> Option<Vec<u8>> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BUILD_PDF_BYTES {
-        return None;
-    }
-    std::fs::read(path).ok()
-}
-
-fn read_build_pdf(path: &Path) -> std::io::Result<PdfSnapshot> {
-    let identity = file_identity(path)?.map(|(identity, _)| identity);
-    let synctex_gz = read_companion_snapshot(&path.with_extension("synctex.gz"));
-    let synctex_plain = read_companion_snapshot(&path.with_extension("synctex"));
+fn read_companion_snapshot(path: &Path) -> Companion {
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PdfSnapshot {
-                bytes: None,
-                kept_on_disk: false,
-                backup: None,
-                identity,
-                synctex_gz,
-                synctex_plain,
-            });
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Companion::Absent,
+        Err(_) => return Companion::NotSnapshotted,
+    };
+    if !meta.is_file() || meta.len() > MAX_BUILD_PDF_BYTES {
+        return Companion::NotSnapshotted;
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => Companion::Bytes(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Companion::Absent,
+        Err(_) => Companion::NotSnapshotted,
+    }
+}
+
+/// The PDF at `path`, read once. Its SyncTeX companions are not read here:
+/// see `PdfSnapshot::snapshot_synctex`.
+fn read_build_pdf(path: &Path) -> std::io::Result<PdfSnapshot> {
+    let identity = file_identity(path)?.map(|(identity, _)| identity);
+    let snapshot = |bytes, kept_on_disk| PdfSnapshot {
+        bytes,
+        kept_on_disk,
+        backup: None,
+        identity,
+        synctex_gz: Companion::NotSnapshotted,
+        synctex_plain: Companion::NotSnapshotted,
+    };
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(snapshot(None, false)),
         Err(error) => return Err(error),
     };
     if meta.len() > MAX_BUILD_PDF_BYTES {
-        return Ok(PdfSnapshot {
-            bytes: None,
-            kept_on_disk: true,
-            backup: None,
-            identity,
-            synctex_gz,
-            synctex_plain,
-        });
+        return Ok(snapshot(None, true));
     }
     let data = std::fs::read(path)?;
     if data.len() as u64 > MAX_BUILD_PDF_BYTES {
-        return Ok(PdfSnapshot {
-            bytes: None,
-            kept_on_disk: true,
-            backup: None,
-            identity,
-            synctex_gz,
-            synctex_plain,
-        });
+        return Ok(snapshot(None, true));
     }
-    Ok(PdfSnapshot {
-        bytes: Some(data),
-        kept_on_disk: false,
-        backup: None,
-        identity,
-        synctex_gz,
-        synctex_plain,
-    })
+    Ok(snapshot(Some(data), false))
 }
 
 /// A build that died with its process left its backup behind: remove the ones
@@ -3795,20 +3813,20 @@ fn restore_synctex_companions(
     output: &Path,
 ) -> Result<(), BuildOrchestratorError> {
     for (ext, snapshot) in [
-        ("synctex.gz", previous.synctex_gz.as_deref()),
-        ("synctex", previous.synctex_plain.as_deref()),
+        ("synctex.gz", &previous.synctex_gz),
+        ("synctex", &previous.synctex_plain),
     ] {
         let companion = output.with_extension(ext);
         match snapshot {
-            Some(bytes) => {
+            Companion::Bytes(bytes) => {
                 if std::fs::read(&companion).ok().as_deref() != Some(bytes) {
                     let _ = atomic_write(&companion, bytes);
                 }
             }
-            None => match std::fs::remove_file(&companion) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => {}
-            },
+            Companion::Absent => {
+                let _ = std::fs::remove_file(&companion);
+            }
+            Companion::NotSnapshotted => {}
         }
     }
     Ok(())
@@ -3888,6 +3906,11 @@ fn unchanged(previous: &PdfSnapshot, output: &Path) -> bool {
     if let Some(bytes) = previous.bytes.as_deref() {
         return read_build_pdf(output).is_ok_and(|current| current.bytes.as_deref() == Some(bytes));
     }
+    unchanged_without_bytes(previous, output)
+}
+
+/// `unchanged` for a previous PDF that was not held in memory.
+fn unchanged_without_bytes(previous: &PdfSnapshot, output: &Path) -> bool {
     let Some(backup) = &previous.backup else {
         return !previous.kept_on_disk && std::fs::symlink_metadata(output).is_err();
     };
