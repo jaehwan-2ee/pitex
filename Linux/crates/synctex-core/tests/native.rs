@@ -119,6 +119,37 @@ fn corrupt_metadata_is_answered_without_crashing() {
     }
 }
 
+/// A PDF written long after its SyncTeX file (xdvipdfmx after a slow image
+/// pass) still binds to it; mtime only picks between two usable companions.
+#[test]
+fn a_lone_companion_is_used_however_much_older_than_the_pdf() {
+    let source_doc = std::fs::read_dir(corpus())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("main.synctex.gz").is_file())
+        .expect("corpus document with main.synctex.gz");
+    let temp = std::env::temp_dir().join(format!("pitex-synctex-r7-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let pdf = temp.join("main.pdf");
+    let gz = temp.join("main.synctex.gz");
+    std::fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+    std::fs::write(&gz, std::fs::read(source_doc.join("main.synctex.gz")).unwrap()).unwrap();
+    let later = std::fs::metadata(&gz).unwrap().modified().unwrap() + std::time::Duration::from_secs(30);
+    std::fs::File::options().write(true).open(&pdf).unwrap().set_modified(later).unwrap();
+    assert_eq!(synctex_core::cli_workspace::usable_companion_path(&pdf), Some(gz.clone()));
+    assert_eq!(synctex_core::cli_workspace::metadata_path(&pdf), gz);
+
+    // Both usable: the newer file wins.
+    let plain = temp.join("main.synctex");
+    std::fs::write(&plain, b"SyncTeX Version:1\nInput:1:main.tex\n").unwrap();
+    let newest = later + std::time::Duration::from_secs(30);
+    std::fs::File::options().write(true).open(&plain).unwrap().set_modified(newest).unwrap();
+    assert_eq!(synctex_core::cli_workspace::usable_companion_path(&pdf), Some(plain));
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
 #[test]
 fn empty_plain_synctex_does_not_mask_valid_compressed_companion() {
     let source_doc = std::fs::read_dir(corpus())

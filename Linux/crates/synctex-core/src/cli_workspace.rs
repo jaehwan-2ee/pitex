@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "anchors.rs"]
 mod anchors;
@@ -57,58 +57,41 @@ fn companion_has_input(path: &Path) -> bool {
     })
 }
 
-fn companion_file_usable(path: &Path, pdf_mtime: Option<SystemTime>) -> bool {
+fn companion_file_usable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() == 0 {
-        return false;
-    }
-    if let (Some(pdf_mtime), Ok(sync_mtime)) = (pdf_mtime, meta.modified()) {
-        if sync_mtime
-            .checked_add(Duration::from_secs(2))
-            .is_some_and(|limit| limit < pdf_mtime)
-        {
-            return false;
-        }
-    }
-    companion_has_input(path)
+    meta.is_file() && meta.len() > 0 && companion_has_input(path)
 }
 
-/// Returns the validated `.synctex` or `.synctex.gz` companion for `pdf`,
-/// preferring a usable (non-empty, non-stale, input-bearing) companion so an
-/// empty or corrupt plain `.synctex` never masks a valid `.synctex.gz`.
+/// Returns the validated `.synctex` or `.synctex.gz` companion for `pdf`:
+/// a usable (non-empty, input-bearing) one, so an empty or corrupt plain
+/// `.synctex` never masks a valid `.synctex.gz`. A lone companion is used
+/// whatever its age (the PDF may be written well after the engine closed it);
+/// when both are usable the newer one wins.
 pub fn usable_companion_path(pdf: &Path) -> Option<PathBuf> {
-    let pdf_mtime = std::fs::metadata(pdf).and_then(|meta| meta.modified()).ok();
     let plain = pdf.with_extension("synctex");
-    if companion_file_usable(&plain, pdf_mtime) {
-        return Some(plain);
-    }
     let gz = pdf.with_extension("synctex.gz");
-    if companion_file_usable(&gz, pdf_mtime) {
-        return Some(gz);
+    match (companion_file_usable(&plain), companion_file_usable(&gz)) {
+        (true, true) => {
+            let modified = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+            Some(if modified(&gz) > modified(&plain) { gz } else { plain })
+        }
+        (true, false) => Some(plain),
+        (false, true) => Some(gz),
+        (false, false) => None,
     }
-    None
 }
 
-/// The companion file to use for `pdf`: prefers a validated usable companion
-/// (plain `.synctex`, then `.synctex.gz`), falling back to upstream's open
-/// order when neither validates so callers see the same path for fingerprint,
-/// parsed index, and CLI queries.
+/// The companion file to use for `pdf`: the validated usable companion,
+/// falling back to upstream's open order when neither validates so callers
+/// see the same path for fingerprint, parsed index, and CLI queries.
 pub fn metadata_path(pdf: &Path) -> PathBuf {
-    let plain = pdf.with_extension("synctex");
-    let gz = pdf.with_extension("synctex.gz");
-    if !plain.is_file() {
-        return gz;
-    }
-    let pdf_mtime = std::fs::metadata(pdf).and_then(|meta| meta.modified()).ok();
-    if companion_file_usable(&plain, pdf_mtime) {
-        return plain;
-    }
-    if gz.is_file() {
-        return gz;
-    }
-    plain
+    usable_companion_path(pdf).unwrap_or_else(|| {
+        let plain = pdf.with_extension("synctex");
+        let gz = pdf.with_extension("synctex.gz");
+        if gz.is_file() || !plain.is_file() { gz } else { plain }
+    })
 }
 
 /// That file's bytes, decompressed.
