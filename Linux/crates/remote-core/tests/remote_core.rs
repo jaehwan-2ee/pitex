@@ -1435,6 +1435,114 @@ fn case_only_remote_rename_keeps_the_mirror_file() {
     assert!(sync.push().unwrap().uploaded.is_empty(), "the device and the mirror agree");
 }
 
+/// A mirror of `remote` pulled once through the local shell.
+#[cfg(unix)]
+fn pulled_mirror(directory: &TempDir, remote: &Path) -> (RemoteMirror, RemoteSync) {
+    let client = local_shell_client(directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    (mirror, sync)
+}
+
+/// A file that grew past the size limit, or became a symlink, is still
+/// there: a pull reports it instead of replacing it with the device copy.
+#[cfg(unix)]
+#[test]
+fn pull_keeps_a_local_file_it_cannot_hash() {
+    let directory = TempDir::new("unhashable");
+    let remote = directory.join("remote");
+    write(&remote.join("big.tex"), "device");
+    write(&remote.join("link.tex"), "device");
+    let (mirror, sync) = pulled_mirror(&directory, &remote);
+    let big = mirror.root().join("big.tex");
+    std::fs::File::options().write(true).open(&big).unwrap().set_len(RemoteSyncRules::MAXIMUM_FILE_SIZE).unwrap();
+    let link = mirror.root().join("link.tex");
+    std::fs::remove_file(&link).unwrap();
+    write(&directory.join("elsewhere.tex"), "mine");
+    std::os::unix::fs::symlink(directory.join("elsewhere.tex"), &link).unwrap();
+    let report = sync.pull().unwrap();
+    assert_eq!(report.conflicts, ["big.tex", "link.tex"]);
+    assert!(report.downloaded.is_empty());
+    assert_eq!(std::fs::metadata(&big).unwrap().len(), RemoteSyncRules::MAXIMUM_FILE_SIZE);
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+}
+
+/// A file of 50 MB or more can never be uploaded, so it never stops its
+/// folder from going to the device's Trash.
+#[cfg(unix)]
+#[test]
+fn trash_ignores_a_local_file_sync_cannot_hold() {
+    let directory = TempDir::new("trash-oversized");
+    let remote = directory.join("remote");
+    let trash_dir = directory.join("xdg-data");
+    std::fs::create_dir_all(&trash_dir).unwrap();
+    write(&remote.join("drafts/old.tex"), "device");
+    let client = local_shell_client_with_trash(&directory, &trash_dir);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    let big = mirror.root().join("drafts/big.bin");
+    write(&big, "");
+    std::fs::File::options().write(true).open(&big).unwrap().set_len(RemoteSyncRules::MAXIMUM_FILE_SIZE).unwrap();
+    sync.trash_entry("drafts").unwrap();
+    assert!(!remote.join("drafts").exists());
+    assert!(!mirror.root().join("drafts").exists());
+}
+
+/// The close prompt asks only whether the mirror differs from the last sync.
+#[cfg(unix)]
+#[test]
+fn unsynced_changes_follow_the_manifest() {
+    let directory = TempDir::new("unsynced");
+    let remote = directory.join("remote");
+    write(&remote.join("a.tex"), "device");
+    write(&remote.join("b.tex"), "device");
+    let (mirror, sync) = pulled_mirror(&directory, &remote);
+    let paths = ["a.tex", "b.tex", "missing.tex", ".git/config"];
+    assert!(!sync.has_unsynced_changes(paths));
+    let a = mirror.root().join("a.tex");
+    write(&a, "edited");
+    assert!(sync.has_unsynced_changes(paths));
+    write(&a, "device");
+    assert!(!sync.has_unsynced_changes(paths), "back to the synced bytes");
+    write(&mirror.root().join("new.tex"), "mine");
+    assert!(sync.has_unsynced_changes(["new.tex"]), "a file the manifest never saw");
+}
+
+/// A relaunch starts from the device hashes the last run saved: an idle
+/// pull reads nothing on the device. Without a manifest it starts over.
+#[cfg(unix)]
+#[test]
+fn device_hashes_survive_a_relaunch() {
+    let directory = TempDir::new("stat-persist");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base");
+    let client = hash_logging_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    RemoteSync::new(mirror.clone(), client.clone(), None).pull().unwrap();
+    assert_eq!(take_hashed(&directory), ["main.tex"]);
+    let relaunched = RemoteSync::new(mirror.clone(), client.clone(), None);
+    assert!(relaunched.pull().unwrap().downloaded.is_empty());
+    assert_eq!(take_hashed(&directory), Vec::<String>::new(), "a relaunch rehashed the device");
+    std::fs::remove_file(mirror.manifest_path()).unwrap();
+    RemoteSync::new(mirror, client, None).pull().unwrap();
+    assert_eq!(take_hashed(&directory), ["main.tex"]);
+}
+
 // ─── Live, against a real sshd (skipped unless configured) ──
 
 /// Configure with PITEX_TEST_SSH_DESTINATION (+ _PORT, _KEY, _KNOWN_HOSTS).

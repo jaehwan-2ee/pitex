@@ -3778,13 +3778,6 @@ impl WorkspaceModel {
             return true;
         }
         let Some(root) = &self.project_url else { return false };
-        let Ok(data) = std::fs::read(remote.sync.mirror.manifest_path()) else {
-            return true;
-        };
-        let Ok(manifest) = serde_json::from_slice::<HashMap<String, String>>(&data) else {
-            return true;
-        };
-        let mut checked = HashSet::new();
         let candidates = self
             .registered_sessions
             .iter()
@@ -3793,26 +3786,9 @@ impl WorkspaceModel {
                 Self::relative_path(url, root)
                     .ok()
                     .map(|rel| rel.raw_value().to_string())
-            }));
-        for path in candidates {
-            if !checked.insert(path.clone()) || remote_core::RemoteSyncRules::is_excluded_path(&path) {
-                continue;
-            }
-            let url = root.join(&path);
-            let Ok(meta) = std::fs::symlink_metadata(&url) else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() >= remote_core::RemoteSyncRules::MAXIMUM_FILE_SIZE {
-                continue;
-            }
-            let Ok(bytes) = document_session_core::read_regular_file(&url, remote_core::RemoteSyncRules::MAXIMUM_FILE_SIZE) else {
-                return true;
-            };
-            if manifest.get(&path).map(String::as_str) != Some(remote_core::sha256_hex(&bytes).as_str()) {
-                return true;
-            }
-        }
-        false
+            }))
+            .collect::<Vec<_>>();
+        remote.sync.has_unsynced_changes(candidates.iter().map(String::as_str))
     }
 
     /// Remote Save uploads, then builds only when it commits a TeX build
@@ -3972,11 +3948,14 @@ impl WorkspaceModel {
     /// Window came forward: pull when the last pull is over a minute old
     /// (`pullRemoteIfStale`).
     pub fn pull_remote_if_stale(&mut self) {
+        // A pull during a remote build would download the outputs the build
+        // is still writing and make its own placement see them as an edit.
         let stale = self
             .remote
             .as_ref()
             .map(|r| {
-                !matches!(r.status, crate::remote::RemoteStatus::Syncing)
+                !self.is_building()
+                    && !matches!(r.status, crate::remote::RemoteStatus::Syncing)
                     && r.last_pull
                         .map(|t| t.elapsed() > std::time::Duration::from_secs(60))
                         .unwrap_or(true)
@@ -10850,7 +10829,8 @@ mod wave2a_fixes {
     fn r6_33_has_pending_remote_uploads_is_false_when_clean_and_synced() {
         let root = temp_dir("r6-33");
         let mirror_dir = root.join("mirror");
-        let files_dir = mirror_dir.join("files");
+        let remote = make_remote_workspace(&mirror_dir);
+        let files_dir = remote.sync.mirror.root();
         std::fs::create_dir_all(&files_dir).unwrap();
         let main = files_dir.join("main.tex");
         std::fs::write(&main, "hello\n").unwrap();
@@ -10862,13 +10842,37 @@ mod wave2a_fixes {
         model.project_url = Some(files_dir.clone());
         model.project_files = vec![main.clone()];
         let session = open_session(&mut model, &files_dir, "main.tex", "hello\n");
-        model.remote = Some(make_remote_workspace(&mirror_dir));
+        model.remote = Some(remote);
 
         assert!(!model.has_pending_remote_uploads(), "clean synced project has no pending uploads");
+
+        std::fs::write(&main, "changed behind the editor\n").unwrap();
+        assert!(model.has_pending_remote_uploads(), "a file that differs from the manifest must require upload");
+        std::fs::write(&main, "hello\n").unwrap();
+        assert!(!model.has_pending_remote_uploads(), "back to the synced bytes");
 
         let _ = session.apply(DocumentMutation::ReplaceText("edited\n".into()), 0).unwrap();
         assert!(model.has_pending_remote_uploads(), "dirty session must require upload");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn focus_pull_waits_for_a_remote_build() {
+        let root = temp_dir("focus-pull");
+        let mut remote = make_remote_workspace(&root.join("mirror"));
+        remote.status = crate::remote::RemoteStatus::Synced;
+        let mut model = WorkspaceModel::new();
+        model.remote = Some(remote);
+        model.build_state = WorkspaceBuildState::Building;
+        model.pull_remote_if_stale();
+        assert!(
+            matches!(model.remote.as_ref().unwrap().status, crate::remote::RemoteStatus::Synced),
+            "a pull started while the device was building"
+        );
+        model.build_state = WorkspaceBuildState::Failed("stopped".into());
+        model.pull_remote_if_stale();
+        assert!(matches!(model.remote.as_ref().unwrap().status, crate::remote::RemoteStatus::Syncing));
         let _ = std::fs::remove_dir_all(&root);
     }
 

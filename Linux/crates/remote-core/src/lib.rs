@@ -1198,6 +1198,7 @@ fn last_path_component(path: &str) -> String {
 /// ```text
 /// <store>/<slug>/remote.json              — which device/folder this mirrors
 /// <store>/<slug>/manifest.json            — content hashes at the last sync
+/// <store>/<slug>/remote-stats.json        — device stat → hash, to skip rehashing
 /// <store>/<slug>/work/                    — transfer staging
 /// <store>/<slug>/project/<folder name>/   — the project root the editor opens
 /// ```
@@ -1251,6 +1252,9 @@ impl RemoteMirror {
     }
     pub fn manifest_path(&self) -> PathBuf {
         self.directory.join("manifest.json")
+    }
+    pub fn remote_stats_path(&self) -> PathBuf {
+        self.directory.join("remote-stats.json")
     }
     pub fn work_dir(&self) -> PathBuf {
         self.directory.join("work")
@@ -2164,8 +2168,15 @@ impl RemoteSync {
     pub fn new(mirror: RemoteMirror, client: SshClient, gate: Option<Arc<dyn MirrorWriteGate>>) -> Self {
         let manifest = std::fs::read(mirror.manifest_path())
             .ok()
-            .and_then(|data| serde_json::from_slice::<HashMap<String, String>>(&data).ok())
+            .and_then(|data| serde_json::from_slice::<HashMap<String, String>>(&data).ok());
+        // The device hashes were taken against that manifest's baseline: with
+        // no manifest the mirror starts over, so they start over too.
+        let remote_stats = manifest
+            .as_ref()
+            .and_then(|_| std::fs::read(mirror.remote_stats_path()).ok())
+            .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
+        let manifest = manifest.unwrap_or_default();
         Self {
             mirror,
             client,
@@ -2175,7 +2186,7 @@ impl RemoteSync {
                 conflicts: BTreeSet::new(),
                 #[cfg(windows)]
                 clashing: HashSet::new(),
-                remote_stats: HashMap::new(),
+                remote_stats,
             })),
             local_cache: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -2283,7 +2294,17 @@ impl RemoteSync {
                 local.insert(path, hash);
             }
         }
-        let plan = SyncPlanner::pull(&remote, &inner.manifest, &local);
+        let mut plan = SyncPlanner::pull(&remote, &inner.manifest, &local);
+        // `local` omits a path that is absent and one that is present but
+        // cannot be hashed (too large, unreadable, a symlink). Only the
+        // first may be filled from the device.
+        let (download, occupied): (Vec<String>, Vec<String>) = plan
+            .download
+            .drain(..)
+            .partition(|path| local.contains_key(path) || !self.local_unhashable(path));
+        plan.download = download;
+        plan.conflicts.extend(occupied);
+        plan.conflicts.sort();
         // Windows: remote paths the mirror cannot hold (reserved names,
         // trailing dots/spaces) are per-file failures, and paths colliding
         // under case folding are per-file failures too — never conflicts:
@@ -2427,7 +2448,10 @@ impl RemoteSync {
                 // ran makes this a conflict instead of a loss. The bytes are
                 // rehashed: an edit can keep the cached size and mtime.
                 sync.drop_local_cache(path);
-                if sync.local_hash(path).as_deref() != local.get(path).map(String::as_str) {
+                let current = sync.local_hash(path);
+                if current.as_deref() != local.get(path).map(String::as_str)
+                    || (current.is_none() && sync.local_unhashable(path))
+                {
                     inner.conflicts.insert(path.clone());
                     continue;
                 }
@@ -2443,6 +2467,7 @@ impl RemoteSync {
                     continue;
                 }
                 inner.manifest.insert(path.clone(), file.hash.clone());
+                sync.remember_local_hash(path, &file.hash);
                 inner.conflicts.remove(path);
                 report.downloaded.push(path.clone());
             }
@@ -2461,6 +2486,10 @@ impl RemoteSync {
             }
             sync.save_manifest(inner)
         })?;
+        // Best effort: a lost cache only costs the next launch a rehash.
+        if let Ok(bytes) = serde_json::to_vec(&inner.remote_stats) {
+            let _ = write_atomic(&self.mirror.remote_stats_path(), &bytes);
+        }
         report.conflicts = inner.conflicts.iter().cloned().collect();
         #[cfg(windows)]
         failed.extend(blocked);
@@ -3062,10 +3091,7 @@ impl RemoteSync {
             });
         }
         let mut inner = lock(&self.inner);
-        #[cfg(windows)]
-        let case_only = from.eq_ignore_ascii_case(to);
-        #[cfg(not(windows))]
-        let case_only = false;
+        let case_only = cfg!(windows) && names_fold_together(from, to);
         if !case_only {
             if !replace {
                 if self.contained_url(to, false).is_some_and(|local| item_exists(&local)) {
@@ -3426,6 +3452,17 @@ impl RemoteSync {
         Ok(())
     }
 
+    /// A regular file at `path` that differs from the manifest. One of 50 MB
+    /// or more can never be uploaded, so it is local-only and never counts.
+    fn has_unuploaded_content(&self, inner: &SyncInner, path: &str, meta: &std::fs::Metadata) -> bool {
+        if meta.len() >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
+            return false;
+        }
+        self.drop_local_cache(path);
+        let hash = self.local_hash(path);
+        hash.is_none() || hash.as_deref() != inner.manifest.get(path).map(String::as_str)
+    }
+
     /// Returns mirror paths at or under `path` that have unuploaded local
     /// content (absent from `manifest` or hashed differently from `manifest`).
     fn unuploaded_mirror_files(&self, inner: &SyncInner, path: &str) -> Vec<String> {
@@ -3437,9 +3474,7 @@ impl RemoteSync {
         };
         let mut dirty = Vec::new();
         if meta.is_file() {
-            self.drop_local_cache(path);
-            let hash = self.local_hash(path);
-            if hash.is_none() || hash.as_deref() != inner.manifest.get(path).map(String::as_str) {
+            if self.has_unuploaded_content(inner, path, &meta) {
                 dirty.push(path.to_string());
             }
             return dirty;
@@ -3474,9 +3509,7 @@ impl RemoteSync {
                     continue;
                 };
                 let rel_path = parts.join("/");
-                self.drop_local_cache(&rel_path);
-                let hash = self.local_hash(&rel_path);
-                if hash.is_none() || hash.as_deref() != inner.manifest.get(&rel_path).map(String::as_str) {
+                if self.has_unuploaded_content(inner, &rel_path, &meta) {
                     dirty.push(rel_path);
                 }
             }
@@ -3988,6 +4021,43 @@ impl RemoteSync {
         Some(hash)
     }
 
+    /// Whether any of `paths` (mirror-relative) differs from the saved
+    /// manifest, or the manifest cannot be read. Cheap enough for the UI
+    /// thread: it never waits for a transfer, and a file whose size and
+    /// modification time still match the stamp of the hash this engine took
+    /// is not read again.
+    pub fn has_unsynced_changes<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> bool {
+        let Some(manifest) = std::fs::read(self.mirror.manifest_path())
+            .ok()
+            .and_then(|data| serde_json::from_slice::<HashMap<String, String>>(&data).ok())
+        else {
+            return true;
+        };
+        let mut checked = HashSet::new();
+        for path in paths {
+            if !checked.insert(path) || RemoteSyncRules::is_excluded_path(path) {
+                continue;
+            }
+            let Some(url) = self.contained_url(path, false) else { continue };
+            let Ok(meta) = std::fs::symlink_metadata(&url) else { continue };
+            if !meta.is_file() || meta.len() >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
+                continue;
+            }
+            if self.local_hash(path).as_deref() != manifest.get(path).map(String::as_str) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A file or symlink sits at `path` although `local_hash` has no hash
+    /// for it: too large, unreadable or not regular.
+    fn local_unhashable(&self, path: &str) -> bool {
+        self.contained_url(path, false).is_some_and(|url| {
+            std::fs::symlink_metadata(&url).is_ok_and(|meta| !meta.is_dir() || is_reparse_point(&meta))
+        })
+    }
+
     /// Every mirrored local file (same exclusions as the remote listing).
     fn local_hashes(&self) -> HashMap<String, String> {
         let mut hashes = HashMap::new();
@@ -4061,6 +4131,22 @@ impl RemoteSync {
         Ok(())
     }
 
+    /// Records `hash` as the content of the file just placed at `path`, so
+    /// `has_unsynced_changes` need not read it back.
+    fn remember_local_hash(&self, path: &str, hash: &str) {
+        let Some(metadata) = self
+            .contained_url(path, false)
+            .and_then(|url| std::fs::metadata(url).ok())
+        else {
+            return;
+        };
+        let Ok(modified) = metadata.modified() else { return };
+        lock(&self.local_cache).insert(
+            path.to_string(),
+            LocalCacheEntry { size: metadata.len(), modified, hash: hash.to_string() },
+        );
+    }
+
     fn drop_local_cache(&self, path: &str) {
         lock(&self.local_cache).remove(path);
     }
@@ -4088,6 +4174,12 @@ fn remote_io_json(error: serde_json::Error) -> SshError {
         status: -1,
         message: error.to_string(),
     }
+}
+
+/// Whether two paths are one name once case is folded the way NTFS folds it
+/// (all of Unicode, as `pull` compares them).
+fn names_fold_together(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 fn item_exists(url: &Path) -> bool {
@@ -5092,6 +5184,13 @@ mod git_tests {
                 "--porcelain=v1",
             ]
         );
+    }
+
+    #[test]
+    fn case_only_renames_fold_non_ascii_names() {
+        assert!(names_fold_together("Übung.tex", "übung.tex"));
+        assert!(names_fold_together("Main.tex", "main.TEX"));
+        assert!(!names_fold_together("Übung.tex", "uebung.tex"));
     }
 
     #[test]
