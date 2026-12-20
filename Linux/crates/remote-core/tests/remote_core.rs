@@ -732,10 +732,14 @@ fn transport(client: SshClient) -> SshClient {
 /// remote scripts against a local folder.
 #[cfg(unix)]
 fn local_shell_client(directory: &TempDir) -> SshClient {
-    use std::os::unix::fs::PermissionsExt;
     let executable = directory.join("ssh-local");
-    write(&executable, "#!/bin/sh\nfor argument do command=$argument; done\nexec /bin/sh -c \"exec $command\"\n");
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Written by a child process: a write fd held here while another test
+    // thread forks makes exec fail with ETXTBSY.
+    write_test_executable(
+        &executable,
+        "#!/bin/sh\nfor argument do command=$argument; done\nexec /bin/sh -c \"exec $command\"\n",
+        0o700,
+    );
     let mut client = SshClient::new(SshConnection::new("fixture", "fixture", None, None, None));
     client.ssh_executable = executable;
     client.control_directory = None;

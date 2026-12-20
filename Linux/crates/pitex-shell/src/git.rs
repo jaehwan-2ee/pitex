@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::collections::VecDeque;
 
 /// Identifies the mounted workspace, including the particular SSH sync
@@ -2215,6 +2215,7 @@ fn cleaned_commit_message(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn unchanged_refresh_reuses_snapshot_but_staging_updates_it() {
