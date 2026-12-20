@@ -1545,15 +1545,7 @@ fn bibtex_bbl(entries: &[Entry], style: &str, natbib: bool) -> String {
                 .filter(|c| c.is_alphabetic())
                 .take(3)
                 .collect::<String>();
-            let year = field(e, "year");
-            format!(
-                "[{letters}{}]",
-                if year.len() >= 2 {
-                    &year[year.len() - 2..]
-                } else {
-                    year
-                }
-            )
+            format!("[{letters}{}]", year_suffix(field(e, "year")))
         } else {
             String::new()
         };
@@ -1669,16 +1661,12 @@ fn alpha_label(e: &Entry) -> String {
             .take(3)
             .collect()
     };
-    let year = bib_year(e);
-    let suffix = year
-        .chars()
-        .rev()
-        .take(2)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<String>();
-    format!("{family}{suffix}")
+    format!("{family}{}", year_suffix(&bib_year(e)))
+}
+/// The last two characters of a year, as alpha labels show it.
+fn year_suffix(year: &str) -> &str {
+    let start = year.char_indices().rev().nth(1).map_or(0, |(i, _)| i);
+    &year[start..]
 }
 fn biblatex_bbl(
     entries: &[Entry],
@@ -2470,6 +2458,17 @@ mod tests {
         let p = highlight_block("let s = \"한국어\"; // {x}\n", "rust", "", &mut vec![]);
         assert!(p.contains("한국어"));
         assert!(p.contains("\\{x\\}"));
+    }
+    #[test]
+    fn alpha_fallback_labels_keep_multibyte_years_whole() {
+        let map: BTreeMap<String, String> = BTreeMap::from([
+            ("main.tex".into(), r"\cite{a}\cite{b}\cite{c}\bibliographystyle{alpha}\bibliography{refs}".into()),
+            ("refs.bib".into(), "@book{a,author={Jane Doe},year={2020年}} @book{b,author={Max Roe},year={２０２１}} @book{c,author={Ann Poe},year={7}}".into()),
+        ]);
+        let bbl = &prepare("main.tex", |s| map.get(s).cloned()).files["main.bbl"];
+        assert!(bbl.contains("\\bibitem[Doe0年]{a}"), "{bbl}");
+        assert!(bbl.contains("\\bibitem[Roe２１]{b}"), "{bbl}");
+        assert!(bbl.contains("\\bibitem[Poe7]{c}"), "{bbl}");
     }
     #[test]
     fn source_citation_order_and_crossref() {
