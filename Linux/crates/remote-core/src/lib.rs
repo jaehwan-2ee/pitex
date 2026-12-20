@@ -4010,14 +4010,21 @@ impl RemoteSync {
             }
         }
         let hash = sha256_hex_file(&url)?;
-        lock(&self.local_cache).insert(
-            path.to_string(),
-            LocalCacheEntry {
-                size,
-                modified,
-                hash: hash.clone(),
-            },
-        );
+        // A write in the same clock tick as this read would keep size and
+        // mtime: remember only a stamp old enough to have settled.
+        let settled = std::time::SystemTime::now()
+            .duration_since(modified)
+            .is_ok_and(|age| age >= std::time::Duration::from_secs(1));
+        if settled {
+            lock(&self.local_cache).insert(
+                path.to_string(),
+                LocalCacheEntry {
+                    size,
+                    modified,
+                    hash: hash.clone(),
+                },
+            );
+        }
         Some(hash)
     }
 

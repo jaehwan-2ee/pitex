@@ -64,28 +64,21 @@ fn companion_file_usable(path: &Path) -> bool {
     meta.is_file() && meta.len() > 0 && companion_has_input(path)
 }
 
-/// Returns the validated `.synctex` or `.synctex.gz` companion for `pdf`:
-/// a usable (non-empty, input-bearing) one, so an empty or corrupt plain
-/// `.synctex` never masks a valid `.synctex.gz`. A lone companion is used
-/// whatever its age (the PDF may be written well after the engine closed it);
-/// when both are usable the newer one wins.
+/// Returns the validated `.synctex` or `.synctex.gz` companion for `pdf`,
+/// preferring a usable (non-empty, input-bearing) companion so an empty or
+/// corrupt plain `.synctex` never masks a valid `.synctex.gz`. Age is not a
+/// test: XeLaTeX closes the SyncTeX file before xdvipdfmx writes the PDF,
+/// seconds later for an image-heavy document.
 pub fn usable_companion_path(pdf: &Path) -> Option<PathBuf> {
-    let plain = pdf.with_extension("synctex");
-    let gz = pdf.with_extension("synctex.gz");
-    match (companion_file_usable(&plain), companion_file_usable(&gz)) {
-        (true, true) => {
-            let modified = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
-            Some(if modified(&gz) > modified(&plain) { gz } else { plain })
-        }
-        (true, false) => Some(plain),
-        (false, true) => Some(gz),
-        (false, false) => None,
-    }
+    [pdf.with_extension("synctex"), pdf.with_extension("synctex.gz")]
+        .into_iter()
+        .find(|companion| companion_file_usable(companion))
 }
 
-/// The companion file to use for `pdf`: the validated usable companion,
-/// falling back to upstream's open order when neither validates so callers
-/// see the same path for fingerprint, parsed index, and CLI queries.
+/// The companion file to use for `pdf`: prefers a validated usable companion
+/// (plain `.synctex`, then `.synctex.gz`), falling back to upstream's open
+/// order when neither validates so callers see the same path for fingerprint,
+/// parsed index, and CLI queries.
 pub fn metadata_path(pdf: &Path) -> PathBuf {
     usable_companion_path(pdf).unwrap_or_else(|| {
         let plain = pdf.with_extension("synctex");

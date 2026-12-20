@@ -181,8 +181,8 @@ fn open_existing_output_resolves_synctex_without_a_manual_compile() {
             live_leftover_without_inputs_loses_to_the_sibling_pair as fn(),
         ),
         (
-            "pdf newer than synctex",
-            pdf_newer_than_synctex_compiles_in_the_background as fn(),
+            "synctex written before a slow pdf",
+            synctex_written_before_a_slow_pdf_binds as fn(),
         ),
         (
             "pdf without synctex",
@@ -275,19 +275,23 @@ fn live_leftover_without_inputs_loses_to_the_sibling_pair() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-fn pdf_newer_than_synctex_compiles_in_the_background() {
-    let root = temp_project("stale");
+/// XeLaTeX closes the SyncTeX file before xdvipdfmx writes the PDF, seconds
+/// later for an image-heavy document: that companion still binds.
+fn synctex_written_before_a_slow_pdf_binds() {
+    let root = temp_project("slow-pdf");
     let tex = write_source(&root);
     let pdf = root.join("main.pdf");
     let sync = root.join("main.synctex");
     write_pdf(&pdf);
     write_synctex(&sync, &tex);
     let now = SystemTime::now();
-    set_mtime(&sync, now.checked_sub(Duration::from_secs(60)).unwrap());
+    set_mtime(&sync, now.checked_sub(Duration::from_secs(5)).unwrap());
     set_mtime(&pdf, now);
 
     let mut opened = open_project(&root);
-    assert_background_compile(&mut opened);
+    let message = pump_binding(&mut opened);
+    apply_binding(&mut opened, message);
+    assert_resolved(&opened, &pdf);
     let _ = std::fs::remove_dir_all(&root);
 }
 
