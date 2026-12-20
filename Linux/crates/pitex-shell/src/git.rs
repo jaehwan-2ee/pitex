@@ -3866,7 +3866,9 @@ mod tests {
 
         assert_eq!(act_on_row(&project, row, WorkspaceModel::git_discard), None);
         assert!(!project.0.join("new.tex").exists());
-        assert_eq!(std::fs::read_to_string(project.0.join("old.tex")).unwrap(), "one\ntwo\nthree\n");
+        // Git for Windows checks the file out with CRLF (core.autocrlf).
+        let restored = std::fs::read_to_string(project.0.join("old.tex")).unwrap();
+        assert_eq!(restored.replace("\r\n", "\n"), "one\ntwo\nthree\n");
         assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "");
     }
 
