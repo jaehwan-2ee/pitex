@@ -478,12 +478,24 @@ fn is_wsl_launcher(program: &str) -> bool {
 
 /// R9W-10: the line that runs the `.bat` at `script` from the configured
 /// shell. MSYS shells (Git Bash) rewrite a lone `/c` into a path, so they
-/// get `cmd //c` and a single-quoted path.
+/// get `cmd //c` and single quotes.
+///
+/// R10W-08: `cmd /c "<path>"` drops the quotes when the path holds one of
+/// `&<>()@^|` (a profile folder `Kim (Lab)`). With `/s` only the outer pair
+/// of `""<path>""` goes. The line is read by the shell first: `cmd` takes
+/// `^"` as a plain quote, so the path stays inside one quoted run;
+/// PowerShell passes what follows `--%` as it is; Git Bash enters the
+/// folder itself and hands `cmd` only the file name.
 #[cfg(any(windows, test))]
 pub(crate) fn windows_batch_command(script: &str, shell: WindowsShell) -> String {
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
     match shell {
-        WindowsShell::Posix => format!("cmd //c '{}'", script.replace('\'', "'\\''")),
-        _ => format!("cmd /c \"{script}\""),
+        WindowsShell::Posix => match script.rsplit_once('\\') {
+            Some((folder, name)) => format!("(cd {} && cmd //c {})", quote(folder), quote(name)),
+            None => format!("cmd //c {}", quote(script)),
+        },
+        WindowsShell::PowerShell => format!("cmd --% /s /c \"\"{script}\"\""),
+        WindowsShell::Cmd | WindowsShell::Other => format!("cmd /s /c ^\"\"{script}\"^\""),
     }
 }
 
@@ -507,6 +519,15 @@ pub(crate) fn cmd_change_directory(dir: &str) -> String {
     } else {
         format!("cd /d \"{dir}\"")
     }
+}
+
+/// R10W-07: `cmd.exe` refuses a UNC current directory and starts in
+/// `C:\Windows`, so the terminal starts it without one and sends
+/// `cmd_change_directory` for the folder this returns.
+#[cfg(any(windows, test))]
+pub(crate) fn cmd_unc_directory(dir: Option<&Path>, shell: WindowsShell) -> Option<String> {
+    let dir = dir.and_then(Path::to_str).filter(|d| d.starts_with(r"\\"))?;
+    (shell == WindowsShell::Cmd).then(|| dir.to_owned())
 }
 
 /// Windows counterpart of `unix_command_in_dir`, in the language of `shell`.
@@ -537,12 +558,12 @@ pub(crate) fn windows_command_in_dir(command: &str, dir: Option<&Path>, shell: W
     }
 }
 
-/// `cmd /c start "" cmd /k <command>`: `start` treats only a quoted first
-/// argument as the window title (R6-88); an empty argument is quoted as `""`
-/// by Rust's Windows command-line builder.
+/// R10W-09: the raw command line of the conhost fallback's `cmd`. The
+/// `\"` that `Command::arg` writes for a quote means nothing to `cmd`, and
+/// a `cmd /c start` in front would read the line once more.
 #[cfg(any(windows, test))]
-fn windows_conhost_args(command: &str) -> [&str; 6] {
-    ["/c", "start", "", "cmd", "/k", command]
+fn windows_conhost_line(command: &str) -> String {
+    format!("/k {command}")
 }
 
 /// The bottom-console terminal. `vte` builds embed a real VTE widget
@@ -787,8 +808,10 @@ fn spawn_external_terminal(command: &str, dir: Option<&Path>) -> bool {
     if wt.spawn().is_ok() {
         return true;
     }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
     let mut conhost = std::process::Command::new("cmd");
-    conhost.args(windows_conhost_args(command));
+    conhost.raw_arg(windows_conhost_line(command)).creation_flags(CREATE_NEW_CONSOLE);
     if let Some(d) = dir {
         conhost.current_dir(d);
     }
@@ -1005,18 +1028,47 @@ mod tests {
     #[test]
     fn a_posix_windows_shell_gets_posix_hand_offs() {
         let bash = windows_shell(Some(r"C:\Git\bin\bash.exe"));
-        assert_eq!(windows_batch_command(r"C:\Users\me\Pitex Agent Login.bat", bash), r"cmd //c 'C:\Users\me\Pitex Agent Login.bat'");
-        assert_eq!(windows_batch_command(r"C:\o'k\a.bat", bash), r"cmd //c 'C:\o'\''k\a.bat'");
-        assert_eq!(windows_batch_command(r"C:\a b\x.bat", windows_shell(None)), r#"cmd /c "C:\a b\x.bat""#);
+        assert_eq!(windows_batch_command(r"C:\Users\me\Pitex Agent Login.bat", bash), r"(cd 'C:\Users\me' && cmd //c 'Pitex Agent Login.bat')");
+        assert_eq!(windows_batch_command(r"C:\o'k\a.bat", bash), r"(cd 'C:\o'\''k' && cmd //c 'a.bat')");
+        assert_eq!(windows_batch_command(r"C:\a b\x.bat", windows_shell(None)), r#"cmd /s /c ^""C:\a b\x.bat"^""#);
         assert_eq!(windows_local_shell(bash), remote_core::LocalShell::Posix);
         assert_eq!(windows_local_shell(windows_shell(Some("pwsh"))), remote_core::LocalShell::PowerShell);
         assert_eq!(windows_local_shell(windows_shell(None)), remote_core::LocalShell::Cmd);
     }
 
     #[test]
-    fn windows_conhost_fallback_passes_empty_title_argument() {
-        let args = windows_conhost_args("echo hi");
-        assert_eq!(args, ["/c", "start", "", "cmd", "/k", "echo hi"]);
+    fn windows_conhost_fallback_passes_the_command_raw() {
+        let command = windows_batch_command(r"C:\Users\Kim (Lab)\pi\Pitex Agent Login.bat", WindowsShell::Cmd);
+        assert_eq!(windows_conhost_line(&command), format!("/k {command}"));
+        assert!(!windows_conhost_line(&command).contains(r#"\""#));
+    }
+
+    /// R10W-07: only `cmd` with a UNC folder enters it after the start.
+    #[test]
+    fn cmd_enters_a_unc_folder_after_it_starts() {
+        let unc = Some(Path::new(r"\\nas\share\paper"));
+        assert_eq!(cmd_unc_directory(unc, WindowsShell::Cmd).as_deref(), Some(r"\\nas\share\paper"));
+        assert_eq!(cmd_unc_directory(unc, WindowsShell::PowerShell), None);
+        assert_eq!(cmd_unc_directory(Some(Path::new(r"C:\paper")), WindowsShell::Cmd), None);
+        assert_eq!(cmd_unc_directory(None, WindowsShell::Cmd), None);
+    }
+
+    /// R10W-08: the script path keeps its quotes in `cmd` through `&()@^`.
+    #[test]
+    fn a_batch_path_with_cmd_special_characters_stays_quoted() {
+        let script = r"C:\Users\Kim (Lab) & Co\pi\Pitex Agent Login.bat";
+        assert_eq!(
+            windows_batch_command(script, WindowsShell::Cmd),
+            r#"cmd /s /c ^""C:\Users\Kim (Lab) & Co\pi\Pitex Agent Login.bat"^""#
+        );
+        assert_eq!(
+            windows_batch_command(script, WindowsShell::PowerShell),
+            r#"cmd --% /s /c ""C:\Users\Kim (Lab) & Co\pi\Pitex Agent Login.bat"""#
+        );
+        assert_eq!(
+            windows_batch_command(script, WindowsShell::Posix),
+            r"(cd 'C:\Users\Kim (Lab) & Co\pi' && cmd //c 'Pitex Agent Login.bat')"
+        );
     }
 
     #[cfg(unix)]

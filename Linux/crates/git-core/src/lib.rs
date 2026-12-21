@@ -458,31 +458,40 @@ pub fn unstage_all_args() -> [&'static str; 4] {
 }
 /// Unstages only the currently staged entries from `status` without touching
 /// unmerged conflict entries (`UU`, etc.) during a conflicted merge.
-/// Returns `None` when nothing is staged.
-pub fn unstage_all_staged_args(status: &GitStatus) -> Option<Vec<String>> {
+/// Returns `None` when nothing is staged; otherwise one or more commands to
+/// run in order.
+pub fn unstage_all_staged_args(status: &GitStatus) -> Option<Vec<Vec<String>>> {
     unstage_all_with(status, ["restore", "--staged", "--"])
 }
 /// `reset` exists in git older than 2.23 and never drops `MERGE_HEAD` when
 /// given paths.
-pub fn unstage_all_fallback_args(status: &GitStatus) -> Option<Vec<String>> {
+pub fn unstage_all_fallback_args(status: &GitStatus) -> Option<Vec<Vec<String>>> {
     unstage_all_with(status, ["reset", "-q", "--"])
 }
-fn unstage_all_with(status: &GitStatus, command: [&str; 3]) -> Option<Vec<String>> {
+/// R9W-13, R10L-01: Windows refuses a command line over 32,767 characters,
+/// so a long list is split across commands. A whole-tree pathspec would
+/// also reset entries the panel does not list as staged (`git add -N`).
+fn unstage_all_with(status: &GitStatus, command: [&str; 3]) -> Option<Vec<Vec<String>>> {
     if status.staged.is_empty() {
         return None;
     }
-    let mut args: Vec<String> = command.map(String::from).to_vec();
-    let paths: Vec<String> = status.staged.iter().flat_map(unstage_pathspecs).collect();
-    // R9W-13: Windows refuses a command line over 32,767 characters. With
-    // no unmerged entry to keep, the whole tree is the same set of changes.
-    let long = paths.iter().map(|p| p.len() + 3).sum::<usize>() > UNSTAGE_ALL_COMMAND_LIMIT;
-    let unmerged = status.hidden > 0 || status.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted);
-    if long && !unmerged {
-        args.push(":/".into());
-    } else {
-        args.extend(paths);
+    let start = || command.map(String::from).to_vec();
+    let mut commands = Vec::new();
+    let mut current = start();
+    let mut length = 0;
+    for change in &status.staged {
+        // A rename's two names stay in one command.
+        let paths: Vec<String> = unstage_pathspecs(change).collect();
+        let size: usize = paths.iter().map(|p| p.len() + 3).sum();
+        if length + size > UNSTAGE_ALL_COMMAND_LIMIT && current.len() > command.len() {
+            commands.push(std::mem::replace(&mut current, start()));
+            length = 0;
+        }
+        length += size;
+        current.extend(paths);
     }
-    Some(args)
+    commands.push(current);
+    Some(commands)
 }
 
 /// Room for the path list of one `git` command line, well below Windows'
@@ -2786,15 +2795,56 @@ mod tests {
             .map(|i| change(&format!("figures/dataset/sample-{i:04}-with-a-long-name.png"), GitChangeKind::Added, true))
             .collect();
         let many = status(staged.clone(), vec![]);
-        let args = unstage_all_staged_args(&many).unwrap();
-        assert_eq!(args, ["restore", "--staged", "--", ":/"]);
-        assert_eq!(unstage_all_fallback_args(&many).unwrap(), ["reset", "-q", "--", ":/"]);
-        // An unmerged entry keeps the per-path list that leaves it alone.
-        let conflicted = status(staged, vec![change("intro.tex", GitChangeKind::Conflicted, false)]);
-        assert_eq!(unstage_all_staged_args(&conflicted).unwrap().len(), 3 + 1000);
-        // A short list stays per path.
+        // R10L-01: every command stays under the limit and the commands
+        // name each staged path once, with no whole-tree pathspec.
+        for commands in [unstage_all_staged_args(&many).unwrap(), unstage_all_fallback_args(&many).unwrap()] {
+            assert!(commands.len() > 1);
+            assert!(commands.iter().all(|c| c[3..].iter().map(|p| p.len() + 3).sum::<usize>() <= UNSTAGE_ALL_COMMAND_LIMIT));
+            let named: Vec<&String> = commands.iter().flat_map(|c| &c[3..]).collect();
+            assert_eq!(named.len(), 1000);
+            assert!(named.iter().all(|p| p.starts_with(":(literal)figures/")));
+        }
+        // A short list stays one command.
         let few = status(vec![change("a.tex", GitChangeKind::Modified, true)], vec![]);
-        assert_eq!(unstage_all_staged_args(&few).unwrap(), ["restore", "--staged", "--", ":(literal)a.tex"]);
+        assert_eq!(unstage_all_staged_args(&few).unwrap(), [["restore", "--staged", "--", ":(literal)a.tex"]]);
+    }
+
+    #[test]
+    fn unstage_all_of_a_long_list_keeps_intent_to_add_entries() {
+        let dir = std::env::temp_dir().join(format!("pitex-git-core-r10l01-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("figures")).unwrap();
+        let git = |a: &[&str]| {
+            std::process::Command::new("git")
+                .args(a)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        assert!(git(&["commit", "-q", "--allow-empty", "-m", "base"]).status.success());
+        for i in 0..1000 {
+            std::fs::write(dir.join(format!("figures/sample-{i:04}-with-a-long-name.png")), "x").unwrap();
+        }
+        std::fs::write(dir.join("ita.tex"), "new\n").unwrap();
+        assert!(git(&["add", "figures"]).status.success());
+        assert!(git(&["add", "-N", "ita.tex"]).status.success());
+        let status = parse_status(&git(&["status", "--porcelain=v1", "-z", "-b"]).stdout, "");
+        assert_eq!(status.staged.len(), 1000);
+        let commands = unstage_all_staged_args(&status).unwrap();
+        assert!(commands.len() > 1);
+        for command in &commands {
+            let args: Vec<&str> = command.iter().map(String::as_str).collect();
+            assert!(git(&args).status.success());
+        }
+        let after = String::from_utf8(git(&["status", "--porcelain=v1"]).stdout).unwrap();
+        assert!(after.lines().any(|l| l == " A ita.tex"), "{after}");
+        assert!(!after.lines().any(|l| l.starts_with('A')), "{after}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2805,8 +2855,8 @@ mod tests {
 
         let status = parse_status("## main\0M  methods.tex\0UU intro.tex\0", "");
         let staged_only = unstage_all_staged_args(&status).unwrap();
-        assert_eq!(staged_only, ["restore", "--staged", "--", ":(literal)methods.tex"]);
-        assert!(!changes_worktree(&staged_only));
+        assert_eq!(staged_only, [["restore", "--staged", "--", ":(literal)methods.tex"]]);
+        assert!(!changes_worktree(&staged_only[0]));
 
         let empty = parse_status("## main\0UU intro.tex\0", "");
         assert!(unstage_all_staged_args(&empty).is_none());
@@ -2851,7 +2901,7 @@ mod tests {
         // First: unstage_all_staged_args unstages methods.tex while preserving both MERGE_HEAD and UU intro.tex.
         let raw = git(&["status", "--porcelain=v1", "-z", "-b"]).stdout;
         let parsed = parse_status(&raw, "");
-        let cmd = unstage_all_staged_args(&parsed).unwrap();
+        let cmd = unstage_all_staged_args(&parsed).unwrap().remove(0);
         let cmd_refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
         assert!(git(&cmd_refs).status.success());
         assert!(dir.join(".git/MERGE_HEAD").exists(), "MERGE_HEAD must survive unstage");

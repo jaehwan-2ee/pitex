@@ -248,15 +248,21 @@ impl LoginShellCommandPlan {
     }
     #[cfg(windows)]
     pub fn invocation_arguments(&self) -> Vec<String> {
-        let name = std::path::Path::new(&self.shell_executable)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if name.starts_with("powershell") || name.starts_with("pwsh") {
-            vec!["-NoProfile".into(), "-Command".into(), self.command.clone()]
-        } else {
-            vec!["/c".into(), self.command.clone()]
-        }
+        windows_invocation_arguments(&self.shell_executable, &self.command)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_invocation_arguments(shell_executable: &str, command: &str) -> Vec<String> {
+    let name = shell_executable.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    if name.starts_with("powershell") || name.starts_with("pwsh") {
+        vec!["-NoProfile".into(), "-Command".into(), command.into()]
+    } else if matches!(stem, "bash" | "sh" | "zsh" | "dash" | "ksh" | "mksh" | "fish") {
+        // R10W-06: a POSIX shell (Git Bash) reads `/c` as a script name.
+        vec!["-c".into(), command.into()]
+    } else {
+        vec!["/c".into(), command.into()]
     }
 }
 
@@ -2401,7 +2407,8 @@ struct ActiveBuild {
     reported_output_pdf: Option<PathBuf>,
     /// True when latexmk logged moving/copying a PDF from an aux directory.
     moved_output_pdf: bool,
-    /// latexmk found every target up to date, so it ran no pass.
+    /// latexmk said "Nothing to do", so it ran no pass. (It prints "All
+    /// targets ... are up-to-date" after a pass as well.)
     latexmk_up_to_date: bool,
 }
 
@@ -2848,8 +2855,13 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         };
         // R9L-01: latexmk compared contents and ran nothing, so the recorder
         // still describes these sources; date it now so a source re-saved
-        // with the same text does not make it look stale to Export.
-        if up_to_date {
+        // with the same text does not make it look stale to Export. With
+        // `$aux_dir` latexmk's recorder is elsewhere, and the file beside the
+        // PDF is a leftover (R10L-02).
+        let recorder_elsewhere = || {
+            source_directory_for(&target).map_or(true, |dir| latexmkrc_uses_aux_dir(&target.project_root, &dir))
+        };
+        if up_to_date && !recorder_elsewhere() {
             let recorder = output_url.with_extension("fls");
             if let Ok(file) = std::fs::File::options().write(true).open(&recorder) {
                 let _ = file.set_modified(std::time::SystemTime::now());
@@ -3834,7 +3846,6 @@ fn scan_build_output_line(active: &mut ActiveBuild, line: &str) {
         }
     } else if let Some(rest) = trimmed.strip_prefix("Latexmk: All targets (") {
         if let Some(end) = rest.find(") are up-to-date") {
-            active.latexmk_up_to_date = true;
             let raw = rest[..end].trim().trim_matches('"');
             if !raw.is_empty() && !raw.contains(' ') {
                 let path = Path::new(raw);
@@ -3846,6 +3857,9 @@ fn scan_build_output_line(active: &mut ActiveBuild, line: &str) {
                 active.reported_output_pdf = Some(resolved);
             }
         }
+    }
+    if trimmed.starts_with("Latexmk: Nothing to do for ") {
+        active.latexmk_up_to_date = true;
     }
     if trimmed.contains("Moving '") || trimmed.contains("Copying '") {
         active.moved_output_pdf = true;
@@ -4217,6 +4231,17 @@ mod windows_command_tests {
         assert_eq!(windows_variable(&environment, "PATH").map(String::as_str), Some("C:\\bin"));
         assert_eq!(windows_variable(&environment, "PATHEXT").map(String::as_str), Some(".EXE"));
         assert_eq!(windows_variable(&environment, "HOME"), None);
+    }
+
+    /// R10W-06: each Windows shell gets its own command flag.
+    #[test]
+    fn windows_shells_get_their_command_flag() {
+        let flag = |shell: &str| windows_invocation_arguments(shell, "latexmk main.tex")[..1].to_vec();
+        assert_eq!(flag(r"C:\Windows\System32\cmd.exe"), ["/c"]);
+        assert_eq!(flag(r"C:\Program Files\Git\bin\bash.exe"), ["-c"]);
+        assert_eq!(flag("sh"), ["-c"]);
+        assert_eq!(flag("pwsh.exe"), ["-NoProfile"]);
+        assert_eq!(windows_invocation_arguments("bash.exe", "x").last().unwrap(), "x");
     }
 
     /// R9W-05: quotes inside the command reach `cmd` as typed; R9W-06: a

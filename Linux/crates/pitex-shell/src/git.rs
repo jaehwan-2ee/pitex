@@ -1080,7 +1080,8 @@ impl WorkspaceModel {
     /// `gitOperationAny` — argv candidates tried in order until one exits 0
     /// (`restore --staged` → `reset HEAD`). `no_head` runs last, and only on a
     /// repository with no commit; with a HEAD the first error is reported.
-    fn git_operation_any(&mut self, candidates: Vec<Vec<String>>, no_head: Vec<String>, guard: Option<git_core::RowGuard>) {
+    /// Runs the first candidate whose commands all succeed, in order.
+    fn git_operation_any(&mut self, candidates: Vec<Vec<Vec<String>>>, no_head: Vec<String>, guard: Option<git_core::RowGuard>) {
         if self.git_busy { return; }
         let Some(root) = self.git_status.as_ref().map(|s| s.root.clone()) else {
             return;
@@ -1097,8 +1098,8 @@ impl WorkspaceModel {
                 return;
             }
             let mut error = None;
-            for args in &candidates {
-                match runner.run(&root, args) {
+            for commands in &candidates {
+                match commands.iter().try_for_each(|args| runner.run(&root, args).map(drop)) {
                     Ok(_) => {
                         error = None;
                         break;
@@ -1130,8 +1131,8 @@ impl WorkspaceModel {
 
     pub fn git_unstage(&mut self, change: &GitChange) {
         self.git_operation_any(vec![
-            git_core::unstage_args(change),
-            git_core::unstage_fallback_args(change),
+            vec![git_core::unstage_args(change)],
+            vec![git_core::unstage_fallback_args(change)],
         ], git_core::unstage_no_head_args(&change.path).to_vec(), Some(git_core::unstage_guard(change)));
     }
 

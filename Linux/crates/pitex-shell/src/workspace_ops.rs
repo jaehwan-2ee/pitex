@@ -1923,7 +1923,8 @@ pub fn plan_reference_updates(
             .unwrap();
     let re_bib = Regex::new(r"\\bibliography\s*\{([^}]+)\}").unwrap();
     let re_addbib = Regex::new(r"\\addbibresource(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}").unwrap();
-    let re_root_magic = Regex::new(r"(?im)^(\s*%\s*!\s*tex\s+root\s*=\s*)([^\r\n]+)$").unwrap();
+    // R10L-05: CRLF or lone-CR line ends, and a leading BOM, as `model.rs` reads them.
+    let re_root_magic = Regex::new(r"(?imR)^(\x{FEFF}?\s*%\s*!\s*tex\s+root\s*=\s*)([^\r\n]+)$").unwrap();
 
     const IMG_EXTS: &[&str] = &[
         "pdf", "png", "jpg", "jpeg", "eps", "svg", "gif", "tif", "tiff", "bmp", "webp",
@@ -3578,5 +3579,21 @@ mod tests {
         );
         assert_eq!(chap_updates.len(), 1);
         assert_eq!(chap_updates[0].updated_text, "% !TeX root = ../../main.tex\nBody\n");
+
+        // R10L-05: CRLF, lone CR and a leading BOM, after a move and after
+        // the root file's rename.
+        write(&root.join("thesis.tex"), "\\documentclass{article}\n");
+        for (lead, eol) in [("", "\r\n"), ("", "\r"), ("\u{feff}", "\n"), ("\u{feff}", "\r\n")] {
+            let text = format!("{lead}% !TeX root = ../main.tex{eol}Body{eol}");
+            let moved = root.join("chapters/deep/one.tex");
+            let updates = plan_reference_updates(&chap_moves, &root, &[(moved, text.clone())]);
+            assert_eq!(updates.len(), 1, "{text:?}");
+            assert_eq!(updates[0].updated_text, format!("{lead}% !TeX root = ../../main.tex{eol}Body{eol}"));
+            let chapter = root.join("chapters/two.tex");
+            let renamed = [(root.join("main.tex"), root.join("thesis.tex"))];
+            let updates = plan_reference_updates(&renamed, &root, &[(chapter, text.clone())]);
+            assert_eq!(updates.len(), 1, "{text:?}");
+            assert_eq!(updates[0].updated_text, format!("{lead}% !TeX root = ../thesis.tex{eol}Body{eol}"));
+        }
     }
 }

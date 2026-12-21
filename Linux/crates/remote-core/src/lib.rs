@@ -1527,15 +1527,28 @@ impl RemoteSyncRules {
                 folder_spellings.entry(path[..end].to_uppercase()).or_default().insert(&path[..end]);
             }
         }
+        // R10W-05: a file `Data` beside a folder `data/` clashes too (the
+        // same spelling is a type change, not a clash).
+        let file_folders: HashSet<String> = paths
+            .iter()
+            .map(|path| path.to_uppercase())
+            .zip(&paths)
+            .filter(|(fold, path)| folder_spellings.get(fold).is_some_and(|spellings| !spellings.contains(path.as_str())))
+            .map(|(fold, _)| fold)
+            .collect();
         let mut by_fold: HashMap<String, HashSet<&String>> = HashMap::new();
         for path in paths {
+            let fold = path.to_uppercase();
             let clashing_folder = path
                 .match_indices('/')
                 .map(|(end, _)| path[..end].to_uppercase())
-                .find(|folder| folder_spellings.get(folder).is_some_and(|spellings| spellings.len() > 1));
+                .chain(file_folders.contains(&fold).then(|| fold.clone()))
+                .find(|folder| {
+                    folder_spellings.get(folder).is_some_and(|spellings| spellings.len() > 1) || file_folders.contains(folder)
+                });
             let key = match clashing_folder {
                 Some(folder) => format!("{folder}/"),
-                None => path.to_uppercase(),
+                None => fold,
             };
             by_fold.entry(key).or_default().insert(path);
         }
@@ -1567,6 +1580,48 @@ fn manifest_spelling(local: HashMap<String, String>, manifest: &HashMap<String, 
             None => (path, hash),
         })
         .collect()
+}
+
+/// R10W-04: a case-only rename on the device (manifest `Main.tex`, device
+/// `main.tex`) is the same file in a case-insensitive mirror. While the
+/// local copy is unchanged, the manifest takes the device's spelling, so the
+/// pair is not a clash and later device edits arrive.
+#[cfg(any(windows, test))]
+fn adopt_case_renames(
+    remote: &HashMap<String, String>,
+    manifest: &mut HashMap<String, String>,
+    conflicts: &BTreeSet<String>,
+    local: &mut HashMap<String, String>,
+) {
+    let mut by_fold: HashMap<String, Vec<&String>> = HashMap::new();
+    for path in remote.keys() {
+        by_fold.entry(path.to_uppercase()).or_default().push(path);
+    }
+    let renamed: Vec<(String, String)> = manifest
+        .iter()
+        .filter(|(old, hash)| !remote.contains_key(*old) && !conflicts.contains(*old) && local.get(*old) == Some(*hash))
+        .filter_map(|(old, _)| match by_fold.get(&old.to_uppercase())?.as_slice() {
+            [new] if !manifest.contains_key(*new) => Some((old.clone(), (*new).clone())),
+            _ => None,
+        })
+        .collect();
+    for (old, new) in renamed {
+        if let Some(hash) = manifest.remove(&old) {
+            local.remove(&old);
+            local.insert(new.clone(), hash.clone());
+            manifest.insert(new, hash);
+        }
+    }
+}
+
+/// R10W-03: the manifest's spelling of one path, as `manifest_spelling`.
+#[cfg(any(windows, test))]
+fn manifest_key<'a>(path: &'a str, manifest: &'a HashMap<String, String>) -> &'a str {
+    if manifest.contains_key(path) {
+        return path;
+    }
+    let upper = path.to_uppercase();
+    manifest.keys().find(|known| known.to_uppercase() == upper).map_or(path, String::as_str)
 }
 
 /// Pure pull decisions over three hash maps (path → SHA-256): the remote
@@ -2343,6 +2398,11 @@ impl RemoteSync {
                 local.insert(path, hash);
             }
         }
+        #[cfg(windows)]
+        {
+            let inner = &mut *inner;
+            adopt_case_renames(&remote, &mut inner.manifest, &inner.conflicts, &mut local);
+        }
         let mut plan = SyncPlanner::pull(&remote, &inner.manifest, &local);
         // `local` omits a path that is absent and one that is present but
         // cannot be hashed (too large, unreadable, a symlink). Only the
@@ -2566,6 +2626,14 @@ impl RemoteSync {
     /// excluded name (`.DS_Store`, `.git/…`) never syncs, so it is skipped
     /// quietly like every other sync skips it.
     pub fn push_paths(&self, paths: &[String]) -> Result<SyncReport, SshError> {
+        // The upload and the checks below use the manifest's spelling.
+        #[cfg(windows)]
+        let spelled: Vec<String> = {
+            let inner = lock(&self.inner);
+            paths.iter().map(|p| manifest_key(p, &inner.manifest).to_owned()).collect()
+        };
+        #[cfg(windows)]
+        let paths = &spelled[..];
         let report = self.push_matching(|path| paths.iter().any(|p| p == path))?;
         let inner = lock(&self.inner);
         let missing: Vec<&str> = paths
@@ -2682,6 +2750,11 @@ impl RemoteSync {
         if expected.is_empty() {
             return Ok(());
         }
+        // R10W-03: the upload went to the manifest's spelling; probe that.
+        #[cfg(windows)]
+        let spelled = manifest_spelling(expected.clone(), &lock(&self.inner).manifest);
+        #[cfg(windows)]
+        let expected = &spelled;
         let mut paths: Vec<String> = expected.keys().cloned().collect();
         paths.sort();
         let unsupported = paths.iter().any(|path| {
@@ -4120,7 +4193,11 @@ impl RemoteSync {
             if !meta.is_file() || meta.len() >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
                 continue;
             }
-            if self.local_hash(path).as_deref() != manifest.get(path).map(String::as_str) {
+            #[cfg(windows)]
+            let known = manifest.get(manifest_key(path, &manifest));
+            #[cfg(not(windows))]
+            let known = manifest.get(path);
+            if self.local_hash(path).as_deref() != known.map(String::as_str) {
                 return true;
             }
         }
@@ -5351,6 +5428,45 @@ mod git_tests {
         let mut spelled: Vec<(String, String)> = manifest_spelling(local, &manifest).into_iter().collect();
         spelled.sort();
         assert_eq!(spelled, [("new.tex".to_string(), "h3".to_string()), ("sub/b.tex".to_string(), "h2".to_string())]);
+        // R10W-03: Save's check and a one-file push look the path up the same way.
+        assert_eq!(manifest_key("Sub/b.tex", &manifest), "sub/b.tex");
+        assert_eq!(manifest_key("new.tex", &manifest), "new.tex");
+    }
+
+    /// R10W-05: a device file and a folder that differ only in case clash as
+    /// one group; the same spelling is a type change, not a clash.
+    #[test]
+    fn a_file_and_a_folder_that_differ_in_case_clash() {
+        let paths: Vec<String> = ["Data", "data/x.csv", "data/y.csv", "main.tex"].into_iter().map(String::from).collect();
+        assert_eq!(
+            RemoteSyncRules::case_clashing_groups(paths.iter()),
+            vec![vec!["Data".to_string(), "data/x.csv".to_string(), "data/y.csv".to_string()]]
+        );
+        let type_change: Vec<String> = ["data", "data/x.csv"].into_iter().map(String::from).collect();
+        assert!(RemoteSyncRules::case_clashing_groups(type_change.iter()).is_empty());
+    }
+
+    /// R10W-04: a case-only rename on the device re-keys an unchanged local
+    /// entry (a file or every file of a folder), so nothing clashes; an
+    /// edited local copy is left to the clash report.
+    #[test]
+    fn case_only_device_rename_adopts_the_new_spelling() {
+        let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let remote = map(&[("main.tex", "h2"), ("figures/a.png", "a"), ("edited.tex", "e")]);
+        let mut manifest = map(&[("Main.tex", "h1"), ("Figures/a.png", "a"), ("Edited.tex", "e")]);
+        let mut local = map(&[("Main.tex", "h1"), ("main.tex", "h1"), ("Figures/a.png", "a"), ("Edited.tex", "mine")]);
+        adopt_case_renames(&remote, &mut manifest, &BTreeSet::new(), &mut local);
+        assert_eq!(manifest, map(&[("main.tex", "h1"), ("figures/a.png", "a"), ("Edited.tex", "e")]));
+        assert_eq!(local.get("main.tex").map(String::as_str), Some("h1"));
+        let keys: Vec<&String> = remote.keys().chain(manifest.keys()).collect();
+        assert_eq!(
+            RemoteSyncRules::case_clashing_groups(keys.into_iter()),
+            vec![vec!["Edited.tex".to_string(), "edited.tex".to_string()]]
+        );
+        let plan = SyncPlanner::pull(&remote, &manifest, &local);
+        assert!(plan.download.contains(&"main.tex".to_string()), "the device's edit arrives");
     }
 
     #[test]

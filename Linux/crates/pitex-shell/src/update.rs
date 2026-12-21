@@ -607,7 +607,7 @@ fn install_zip(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, S
     // exe's grandparent. Anything else (a cargo target dir) is not a
     // self-installed bundle; open the download instead.
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let install_root = current_exe
+    let Some(install_root) = current_exe
         .parent()
         .filter(|bin| {
             bin.file_name()
@@ -616,11 +616,12 @@ fn install_zip(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, S
         })
         .and_then(|bin| bin.parent())
         .map(|p| p.to_path_buf())
-        .ok_or_else(|| "The app is not running from an installed bundle.".to_string())
-        .or_else(|e| {
-            reveal(downloaded);
-            Err(e)
-        })?;
+    else {
+        // R10W-10: an outcome that keeps the revealed download.
+        let _ = std::fs::remove_dir_all(&staging);
+        reveal(downloaded);
+        return Ok(InstallOutcome::ManualFallback);
+    };
     let bundle = staging.join(crate::identity::current().windows_zip_root);
     let action = format!(
         "{}\n& robocopy {} {} /E /IS /IT /NFL /NDL /NJH /NJS /NP /R:10 /W:1\nif ($LASTEXITCODE -ge 8) {{ throw \"Bundle copy failed: $LASTEXITCODE\" }}",

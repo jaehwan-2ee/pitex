@@ -2003,30 +2003,42 @@ fn prepare_session_directory(root: &Path) -> PathBuf {
         let _ = std::fs::remove_dir(&legacy);
     }
     let _ = std::fs::create_dir_all(&sessions);
+    remove_duplicate_mirrors(&sessions);
     sessions
 }
 
 /// The bridge's map from a chat file to its CLI conversation (Claude, agy).
 const SESSION_INDEX_NAME: &str = "codex-session-index.json";
 
+fn load_session_index(path: &Path) -> Option<Map<String, Value>> {
+    let index: Map<String, Value> = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (index.get("version") == Some(&Value::from(1)) && index.get("sessions").is_some_and(Value::is_object)).then_some(index)
+}
+
+fn index_file_name(key: &str) -> &str {
+    Path::new(key).file_name().and_then(|n| n.to_str()).unwrap_or(key)
+}
+
+fn write_session_index(sessions: &Path, index: &Map<String, Value>) -> bool {
+    let Ok(text) = serde_json::to_string_pretty(index) else { return false };
+    let temporary = sessions.join(format!("{SESSION_INDEX_NAME}.{}.tmp", std::process::id()));
+    let written = std::fs::write(&temporary, format!("{text}\n"))
+        .and_then(|_| std::fs::rename(&temporary, sessions.join(SESSION_INDEX_NAME)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.is_ok()
+}
+
 /// R9M-04: adds the legacy index entries the current index lacks, so moved
-/// chats keep their CLI conversation. 1.2.11 and 1.2.12 mirrored every CLI
-/// conversation as `<prefix>-<threadId>.jsonl`; such a mirror of a thread a
-/// legacy chat holds is removed with its entry, so History lists it once.
-/// An index that cannot be read or parsed stays as it is.
+/// chats keep their CLI conversation. An index that cannot be read or
+/// parsed stays as it is.
 fn merge_legacy_index(legacy: &Path, sessions: &Path) {
-    fn load(path: &Path) -> Option<Map<String, Value>> {
-        let index: Map<String, Value> = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-        (index.get("version") == Some(&Value::from(1)) && index.get("sessions").is_some_and(Value::is_object)).then_some(index)
-    }
-    fn name(key: &str) -> &str {
-        Path::new(key).file_name().and_then(|n| n.to_str()).unwrap_or(key)
-    }
     let legacy_file = legacy.join(SESSION_INDEX_NAME);
     let current_file = sessions.join(SESSION_INDEX_NAME);
-    let Some(old) = load(&legacy_file) else { return };
+    let Some(old) = load_session_index(&legacy_file) else { return };
     let mut index = if current_file.exists() {
-        let Some(current) = load(&current_file) else { return };
+        let Some(current) = load_session_index(&current_file) else { return };
         current
     } else {
         serde_json::from_str(r#"{"version":1,"sessions":{}}"#).expect("empty index")
@@ -2034,33 +2046,48 @@ fn merge_legacy_index(legacy: &Path, sessions: &Path) {
     let Some(current) = index.get_mut("sessions").and_then(Value::as_object_mut) else { return };
     let mut changed = false;
     for (key, record) in old.get("sessions").and_then(Value::as_object).into_iter().flatten() {
-        if current.keys().any(|known| name(known) == name(key)) {
+        if current.keys().any(|known| index_file_name(known) == index_file_name(key)) {
             continue;
-        }
-        if let Some(thread) = record.get("threadId").and_then(Value::as_str) {
-            let mirror = format!("-{thread}.jsonl");
-            let mirrors: Vec<String> = current
-                .iter()
-                .filter(|(k, r)| r.get("threadId").and_then(Value::as_str) == Some(thread) && name(k).ends_with(&mirror))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for mirror_key in mirrors {
-                let _ = std::fs::remove_file(sessions.join(name(&mirror_key)));
-                current.remove(&mirror_key);
-            }
         }
         current.insert(key.clone(), record.clone());
         changed = true;
     }
-    if changed {
-        let Ok(text) = serde_json::to_string_pretty(&index) else { return };
-        let temporary = sessions.join(format!("{SESSION_INDEX_NAME}.{}.tmp", std::process::id()));
-        if std::fs::write(&temporary, format!("{text}\n")).and_then(|_| std::fs::rename(&temporary, &current_file)).is_err() {
-            let _ = std::fs::remove_file(&temporary);
-            return;
-        }
+    if changed && !write_session_index(sessions, &index) {
+        return;
     }
     let _ = std::fs::remove_file(&legacy_file);
+}
+
+/// R9M-04, R10M-07: 1.2.11 to 1.2.13 mirrored every CLI conversation as
+/// `<prefix>-<threadId>.jsonl`, and 1.2.13 also kept the moved legacy chat
+/// of that thread, so History listed it twice. Such a mirror goes with its
+/// entry, but only while the other chat of that thread is on disk (R10L-03).
+fn remove_duplicate_mirrors(sessions: &Path) {
+    let Some(mut index) = load_session_index(&sessions.join(SESSION_INDEX_NAME)) else { return };
+    let Some(current) = index.get_mut("sessions").and_then(Value::as_object_mut) else { return };
+    fn thread_of(record: &Value) -> Option<&str> {
+        record.get("threadId").and_then(Value::as_str)
+    }
+    let mirrors: Vec<String> = current
+        .iter()
+        .filter_map(|(key, record)| {
+            let thread = thread_of(record)?;
+            let suffix = format!("-{thread}.jsonl");
+            let is_mirror = |k: &str| index_file_name(k).ends_with(&suffix);
+            let kept = current.iter().any(|(other, r)| {
+                thread_of(r) == Some(thread) && !is_mirror(other) && sessions.join(index_file_name(other)).is_file()
+            });
+            (is_mirror(key) && kept).then(|| key.clone())
+        })
+        .collect();
+    if mirrors.is_empty() {
+        return;
+    }
+    for key in &mirrors {
+        let _ = std::fs::remove_file(sessions.join(index_file_name(key)));
+        current.remove(key);
+    }
+    write_session_index(sessions, &index);
 }
 
 /// `/compact` with its optional instructions (None when there are none); None for any other text.
@@ -4371,8 +4398,14 @@ impl AgentCoordinator {
                 self.send_model_settings(PiRPCCommand::GetState, None);
             }
             if event.response_command().as_deref() == Some("switch_session") {
-                // The crashed chat cannot be reopened (no saved backend session): a fresh one gets the message.
-                self.resend_retry();
+                if silent {
+                    // The crashed chat cannot be reopened (no saved backend session): a fresh one gets the message.
+                    self.resend_retry();
+                } else {
+                    // R10L-06: `resume` cleared the screen, but the backend stays in the chat it had open;
+                    // show that chat again. What waits goes out once it is back.
+                    self.reload_messages();
+                }
             }
             if matches!(event.response_command().as_deref(), Some("prompt" | "steer")) {
                 // A refused message never reached the session.
@@ -5155,10 +5188,9 @@ impl AgentCoordinator {
 
     /// Redraws the chat from the backend (after a switch, fork or rewind).
     fn reload_messages(&mut self) {
-        if let Some(process) = &self.process {
-            let request_id = uuid_v4();
-            self.messages_request_id = Some(request_id.clone());
-            let _ = process.send(&PiRPCCommand::GetMessages, Some(&request_id));
+        let request_id = uuid_v4();
+        if self.send_restart_command(&PiRPCCommand::GetMessages, Some(&request_id)) {
+            self.messages_request_id = Some(request_id);
         }
         self.send_model_settings(PiRPCCommand::GetState, None);
         self.ui_revision += 1;
@@ -8004,6 +8036,11 @@ mod session_history_tests {
                 agent.handle(&response(json!({"type": "response", "id": "m", "command": "get_messages", "success": true, "data": {"messages": []}})));
             } else {
                 agent.handle(&response(json!({"type": "response", "id": "s", "command": "switch_session", "success": false, "error": "gone"})));
+                // R10L-06: the chat still open is drawn again first.
+                assert_eq!(agent.prompt_wire.len(), 1);
+                assert_eq!(agent.prompt_wire.remove(0)["type"], "get_messages");
+                let id = agent.messages_request_id.clone().unwrap();
+                agent.handle(&response(json!({"type": "response", "id": id, "command": "get_messages", "success": true, "data": {"messages": []}})));
             }
             assert_eq!(agent.prompt_wire.len(), 1, "reopened={reopened}");
             assert!(agent.prompt_wire[0]["message"].as_str().unwrap().contains("next"));
@@ -8136,6 +8173,25 @@ mod session_history_tests {
         agent.handle(&response(json!({"type": "response", "id": "u", "command": "switch_session", "success": false, "error": "This agent cannot resume chats."})));
         assert_eq!(agent.status_message.as_deref(), Some("This agent cannot resume chats."));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R10L-06: a History row that fails to open redraws the chat the backend still has open.
+    #[test]
+    fn a_failed_switch_redraws_the_open_chat() {
+        let mut agent = queue_agent(false);
+        agent.submit("hello", Vec::new(), false);
+        agent.handle(&response(json!({"type": "response", "id": "p", "command": "prompt", "success": true})));
+        agent.handle(&event(json!({"type": "agent_end"})));
+        // What `resume` does once the switch went out (the test agent has no process).
+        agent.clear_transcript();
+        assert!(user_rows(&agent).is_empty());
+        agent.handle(&response(json!({"type": "response", "id": "s", "command": "switch_session", "success": false, "error": "That conversation has no Claude Code session to resume."})));
+        assert_eq!(agent.status_message.as_deref(), Some("That conversation has no Claude Code session to resume."));
+        assert_eq!(agent.prompt_wire.last().unwrap()["type"], "get_messages");
+        let id = agent.messages_request_id.clone().unwrap();
+        let messages = json!([{"role": "user", "content": "hello"}]);
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "get_messages", "success": true, "data": {"messages": messages}})));
+        assert_eq!(user_rows(&agent), vec!["hello"]);
     }
 
     #[test]
@@ -9942,6 +9998,52 @@ mod wave2d_tests {
         assert!(sessions.join("claude-T2.jsonl").exists());
         assert_eq!(std::fs::read_to_string(sessions.join("claude-U1.jsonl")).unwrap(), "saved transcript\n");
         assert!(!legacy.exists());
+
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R10L-03: a mirror stays while the legacy chat of its thread is not on
+    /// disk. R10M-07: the duplicate 1.2.13 left (legacy folder already gone)
+    /// goes once that chat is there.
+    #[test]
+    fn duplicate_mirror_goes_only_beside_the_real_chat() {
+        let _env = wave2d_env_lock();
+        let root = temp_dir("session-index-mirrors");
+        std::env::set_var("PI_CODING_AGENT_DIR", root.join("pi"));
+        let project = Path::new("/work/My Paper");
+        let sessions = session_directory(project);
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("claude-T1.jsonl"), "mirror\n").unwrap();
+        std::fs::write(
+            sessions.join(SESSION_INDEX_NAME),
+            r#"{"version":1,"sessions":{"claude-T1.jsonl":{"threadId":"T1","updatedAt":"b"}}}"#,
+        )
+        .unwrap();
+        let legacy = root.join("pi").join("pitex-sessions").join("-work-My-Paper");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(
+            legacy.join(SESSION_INDEX_NAME),
+            r#"{"version":1,"sessions":{"claude-U1.jsonl":{"threadId":"T1","updatedAt":"a"}}}"#,
+        )
+        .unwrap();
+        let keys = || -> Vec<String> {
+            let index: Value = serde_json::from_slice(&std::fs::read(sessions.join(SESSION_INDEX_NAME)).unwrap()).unwrap();
+            let mut keys: Vec<String> = index["sessions"].as_object().unwrap().keys().cloned().collect();
+            keys.sort_unstable();
+            keys
+        };
+
+        prepare_session_directory(project);
+        assert!(sessions.join("claude-T1.jsonl").exists(), "no legacy chat on disk, so the mirror stays");
+        assert_eq!(keys(), ["claude-T1.jsonl", "claude-U1.jsonl"]);
+
+        // The 1.2.13 state: both entries, the legacy chat moved, no legacy folder.
+        assert!(!legacy.exists());
+        std::fs::write(sessions.join("claude-U1.jsonl"), "saved transcript\n").unwrap();
+        prepare_session_directory(project);
+        assert!(!sessions.join("claude-T1.jsonl").exists());
+        assert_eq!(keys(), ["claude-U1.jsonl"]);
 
         std::env::remove_var("PI_CODING_AGENT_DIR");
         let _ = std::fs::remove_dir_all(&root);

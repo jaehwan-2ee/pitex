@@ -338,7 +338,13 @@ pub fn session_root() -> PathBuf {
     let uid = unsafe { libc::getuid() };
     #[cfg(not(unix))]
     let uid = 0;
-    std::env::temp_dir().join(format!("{prefix}-{uid}"))
+    let temp = std::env::temp_dir();
+    // R10W-01: `TEMP` often has 8.3 short names (`C:\Users\JOHNSM~1\...`),
+    // and the helper reports its canonical (long) `--out` path; compare in
+    // that spelling.
+    #[cfg(windows)]
+    let temp = std::fs::canonicalize(&temp).map_or(temp, |long| crate::workspace_ops::strip_verbatim_prefix(&long));
+    temp.join(format!("{prefix}-{uid}"))
 }
 
 /// True for an artifact path inside the embedded preview's session root.
@@ -1068,6 +1074,29 @@ mod tests {
             assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700, "{}", dir.display());
         }
         let _ = std::fs::remove_dir_all(&run);
+    }
+
+    /// R10W-01: the root is spelled as the helper's canonical paths are,
+    /// whatever spelling `TMP` has.
+    #[cfg(windows)]
+    #[test]
+    fn session_root_is_canonical_on_windows() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        let real = crate::workspace_ops::strip_verbatim_prefix(&std::fs::canonicalize(std::env::temp_dir()).unwrap());
+        let detour = real.join(format!("pitex-tmp-{}", std::process::id()));
+        std::fs::create_dir_all(&detour).unwrap();
+        let saved: Vec<_> = ["TMP", "XDG_RUNTIME_DIR"].map(|name| (name, std::env::var_os(name))).into();
+        std::env::remove_var("XDG_RUNTIME_DIR");
+        std::env::set_var("TMP", detour.join(".."));
+        let root = session_root();
+        let published = real.join(root.file_name().unwrap()).join("1-1").join("p1").join("main.pdf");
+        let recognised = is_preview_artifact(&published.to_string_lossy());
+        for (name, value) in saved {
+            match value { Some(v) => std::env::set_var(name, v), None => std::env::remove_var(name) }
+        }
+        let _ = std::fs::remove_dir(&detour);
+        assert!(root.starts_with(&real), "{}", root.display());
+        assert!(recognised);
     }
 
     #[derive(Clone, Default)]

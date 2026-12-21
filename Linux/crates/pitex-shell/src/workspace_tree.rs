@@ -1541,6 +1541,9 @@ impl AppState {
         self.restart_embedded_preview();
         self.refresh_after_document_change();
         self.install_watchers();
+        // R10L-07: a moved document is a new session; the timer armed for
+        // the old one saves nothing.
+        self.rearm_autosaves();
 
         if offer_ref_update {
             self.offer_reference_updates(moves.to_vec());

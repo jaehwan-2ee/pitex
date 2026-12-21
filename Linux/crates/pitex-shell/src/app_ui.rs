@@ -1959,7 +1959,7 @@ impl AppState {
         AUTOSAVE_SOURCES.with(|s| s.borrow_mut().push((session, id)));
     }
 
-    fn rearm_autosaves(&self) {
+    pub(crate) fn rearm_autosaves(&self) {
         if self.autosave_suspended || !self.store.auto_save() || self.model.remote.is_some() || !self.model.read_write {
             return;
         }
@@ -4732,19 +4732,17 @@ impl AppState {
 
     /// Edit → Format Document — `formatActiveDocument()`.
     pub fn format_document_action(&mut self) {
-        if let (Some(editor), Some(tx)) = (&self.editor, self.tx.clone()) {
-            if editor.view().is_editable() {
-                self.model.format_active_document(editor.text(), tx);
-            }
+        // R10L-04: not while a Git diff covers the editor.
+        if let (Some(editor), Some(tx)) = (self.editable_editor(), self.tx.clone()) {
+            self.model.format_active_document(editor.text(), tx);
         }
     }
 
     /// Applies a Format Document result as one undoable edit, the caret kept
     /// on its line — only while `url`'s buffer still holds `source`.
     fn apply_formatted(&mut self, url: &Path, source: &str, formatted: &str) {
-        let Some(editor) = self.editor.clone() else { return };
-        if !editor.view().is_editable()
-            || self.model.active_document_url.as_deref() != Some(url)
+        let Some(editor) = self.editable_editor() else { return };
+        if self.model.active_document_url.as_deref() != Some(url)
             || formatted == source
             || editor.text() != source
         {
@@ -16289,6 +16287,72 @@ mod state_borrow_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// R10L-07: renaming the folder of dirty documents gives them new
+    /// sessions; their autosave is armed again and still writes them.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn autosave_survives_a_folder_rename() {
+        let root = std::env::temp_dir().join(format!("pitex-autosave-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+        adw::init().unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        std::fs::create_dir_all(root.join("chapters")).unwrap();
+        let (a, b) = (root.join("chapters/a.tex"), root.join("chapters/b.tex"));
+        std::fs::write(&a, "A on disk\n").unwrap();
+        std::fs::write(&b, "B on disk\n").unwrap();
+        let mut store = crate::settings::SettingsStore::new(crate::settings::Preferences::standard());
+        store.set_auto_save(true);
+        store.set_auto_save_delay(1);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new(store, tx, "test".into());
+        st.model.project_url = Some(root.clone());
+        st.model.project_files = vec![a.clone(), b.clone()];
+        st.model.open_documents = vec![a.clone(), b.clone()];
+        let state = Rc::new(RefCell::new(st));
+        STATE.with(|s| *s.borrow_mut() = Some(state.clone()));
+        let open = |name: &str, id: &str| {
+            let file = project_core::ProjectFile {
+                document_id: tex_domain::StableDocumentID::new(id).unwrap(),
+                path: tex_domain::NormalizedRelativePath::new(name).unwrap(),
+            };
+            let text = std::fs::read_to_string(root.join(name)).unwrap();
+            let mut st = state.borrow_mut();
+            let session = st.model.registry.open(&root, &file, text, None).unwrap();
+            st.model.registered_sessions.push(session.clone());
+            session
+        };
+        let context = glib::MainContext::default();
+        let drive = |d: Duration| {
+            let until = std::time::Instant::now() + d;
+            while std::time::Instant::now() < until {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        for (name, id, text) in [("chapters/a.tex", "a", "A DRAFT\n"), ("chapters/b.tex", "b", "B DRAFT\n")] {
+            let session = open(name, id);
+            let mut st = state.borrow_mut();
+            st.model.active_document_url = Some(root.join(name));
+            st.active_session = Some(session.clone());
+            let revision = session.snapshot().revision;
+            session.apply(DocumentMutation::ReplaceText(text.into()), revision).unwrap();
+            st.model.document_snapshot = Some(session.snapshot());
+            st.schedule_autosave();
+        }
+        state.borrow_mut().workspace_rename_entry("chapters", "sections", false).unwrap();
+        drive(Duration::from_millis(3000));
+        let disk = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
+        assert_eq!(disk("sections/a.tex"), "A DRAFT\n", "the background tab");
+        assert_eq!(disk("sections/b.tex"), "B DRAFT\n", "the active tab");
+        STATE.with(|s| s.borrow_mut().take());
+        state.borrow_mut().shutdown_agent();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// LW-36: the autosave timer belongs to the tab whose edit armed it.
     /// Switching to a clean tab before it fires still saves the edited one
     /// and leaves the clean one alone; a draft discarded, or a workspace
@@ -17131,6 +17195,7 @@ mod symbol_insert_tests {
         insert_at_cursor_replaces_selection_as_one_undo_step();
         insert_at_cursor_refuses_without_an_editable_visible_editor();
         toggle_comment_refuses_a_hidden_or_read_only_editor();
+        format_result_skips_a_hidden_editor();
     }
 
     /// A glyph click puts the command into the document at the caret, not
@@ -17209,6 +17274,26 @@ mod symbol_insert_tests {
         state.borrow_mut().model.document_snapshot = None;
         assert!(!state.borrow_mut().insert_at_cursor_action("\\alpha"));
         assert_eq!(editor.text(), "ab");
+    }
+
+    /// R10L-04: a Format Document result does not replace a document a Git
+    /// diff covers.
+    fn format_result_skips_a_hidden_editor() {
+        let (state, _column) = workspace("\\item a");
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        let url = std::path::PathBuf::from("/tmp/main.tex");
+        state.borrow_mut().model.git_diff = Some(crate::model::GitDiff {
+            id: 1,
+            source: crate::model::GitDiffSource::WorkingTree { staged: false },
+            file: None,
+            sections: None,
+            error: None,
+        });
+        state.borrow_mut().apply_formatted(&url, "\\item a", "\t\\item a");
+        assert_eq!(editor.text(), "\\item a");
+        state.borrow_mut().model.git_diff = None;
+        state.borrow_mut().apply_formatted(&url, "\\item a", "\t\\item a");
+        assert_eq!(editor.text(), "\t\\item a");
     }
 
     /// R9L-03: Ctrl+/ is a window-wide shortcut; it must not comment out a
