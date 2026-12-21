@@ -470,34 +470,24 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         if lines == hiddenLines && lines.isEmpty { return }
         hiddenLines = lines
         layoutState = LayoutState(lineStarts: lineStarts, hiddenLines: lines)
-        if Self.foldsOnlyShifted(from: appliedHiddenRanges, to: hiddenCharRanges, lengthDelta: length - appliedLength) {
-            // Typing with a fold elsewhere: the same text stays hidden and the
-            // lines before the edit keep their layout. Lines from the edit on
-            // may have been laid out under the stale line starts, so they are
-            // laid out again before the hidden glyphs are marked below, as on
-            // the full path; only the text before the edit is spared. Below the
-            // last fold a stale line start still names a line after every
-            // hidden one, so an edit there needs no layout at all.
-            let lastHiddenEnd = hiddenCharRanges.map(NSMaxRange).max() ?? 0
-            if let edited {
-                let at = NSRange(location: min(max(edited.location, 0), length), length: 0)
-                let start = (textView.string as NSString).lineRange(for: at).location
-                guard start < lastHiddenEnd else { return markHidden(hiddenCharRanges, in: layoutManager, textView) }
-                layoutManager.invalidateLayout(
-                    forCharacterRange: NSRange(location: start, length: length - start),
-                    actualCharacterRange: nil
-                )
-                layoutManager.ensureLayout(for: container)
+        // Typing below the last fold, with every fold where it was: the hidden
+        // glyphs and the layout above the edit are untouched, and a stale line
+        // start below the folds still names a line after every hidden one, so
+        // nothing needs laying out. Any other change lays out the whole text
+        // before the hidden glyphs are marked.
+        let lastHiddenEnd = hiddenCharRanges.map(NSMaxRange).max() ?? 0
+        if let edited, Self.foldsOnlyShifted(from: appliedHiddenRanges, to: hiddenCharRanges, lengthDelta: length - appliedLength) {
+            let at = NSRange(location: min(max(edited.location, 0), length), length: 0)
+            if (textView.string as NSString).lineRange(for: at).location >= lastHiddenEnd {
+                return markHidden(hiddenCharRanges, in: layoutManager, textView)
             }
-        } else {
-            // A fold opened, closed or changed its extent: rebuild layout so the
-            // delegate's zero-height fragments apply.
-            layoutManager.invalidateLayout(
-                forCharacterRange: NSRange(location: 0, length: length),
-                actualCharacterRange: nil
-            )
-            layoutManager.ensureLayout(for: container)
         }
+        // Rebuild layout so the delegate's zero-height fragments apply.
+        layoutManager.invalidateLayout(
+            forCharacterRange: NSRange(location: 0, length: length),
+            actualCharacterRange: nil
+        )
+        layoutManager.ensureLayout(for: container)
         markHidden(hiddenCharRanges, in: layoutManager, textView)
     }
 
