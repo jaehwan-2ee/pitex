@@ -722,11 +722,18 @@ struct AgentPanel: View {
             let consumed = MainActor.assumeIsolated { () -> Bool in
                 let pasteboard = NSPasteboard.general
                 // Text (and a copied file's name) pastes as usual.
-                guard pasteboard.string(forType: .string) == nil,
-                      let image = NSImage(pasteboard: pasteboard),
-                      let tiff = image.tiffRepresentation,
-                      let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return false }
-                coordinator.attachImage(name: "pasted.png", mimeType: "image/png", data: png)
+                guard pasteboard.string(forType: .string) == nil else { return false }
+                for type in AgentComposer.nativeImageTypes {
+                    if let data = pasteboard.data(forType: NSPasteboard.PasteboardType(type.identifier)) {
+                        coordinator.attachImage(name: "pasted.\(type.fileExtension)", mimeType: type.mimeType, data: data)
+                        return true
+                    }
+                }
+                guard let source = pasteboard.data(forType: .tiff) ?? NSImage(pasteboard: pasteboard)?.tiffRepresentation else { return false }
+                Task.detached {
+                    guard let png = pngData(from: source) else { return }
+                    await coordinator.attachImage(name: "pasted.png", mimeType: "image/png", data: png)
+                }
                 return true
             }
             return consumed ? nil : event
@@ -751,10 +758,16 @@ struct AgentPanel: View {
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 handled = true
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                    guard let data, let rep = NSBitmapImageRep(data: data),
-                          let png = rep.representation(using: .png, properties: [:]) else { return }
-                    Task { @MainActor in coordinator.attachImage(name: "dropped.png", mimeType: "image/png", data: png) }
+                let native = AgentComposer.nativeImageTypes.first { provider.hasItemConformingToTypeIdentifier($0.identifier) }
+                provider.loadDataRepresentation(forTypeIdentifier: native?.identifier ?? UTType.image.identifier) { data, _ in
+                    guard let data else { return }
+                    if let native {
+                        Task { @MainActor in
+                            coordinator.attachImage(name: "dropped.\(native.fileExtension)", mimeType: native.mimeType, data: data)
+                        }
+                    } else if let png = pngData(from: data) {
+                        Task { @MainActor in coordinator.attachImage(name: "dropped.png", mimeType: "image/png", data: png) }
+                    }
                 }
             }
         }
@@ -2373,6 +2386,11 @@ final class AgentMathRenderer: ObservableObject {
             recordFailure(for: key)
         }
     }
+}
+
+/// Any image type AppKit reads, as PNG; run it off the main actor.
+private func pngData(from data: Data) -> Data? {
+    NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:])
 }
 
 /// Black ink on white paper → black ink on transparency, for a template

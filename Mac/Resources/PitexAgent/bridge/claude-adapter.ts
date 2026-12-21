@@ -1079,10 +1079,10 @@ export class ClaudeAdapter implements CliAdapter {
     const reported = reportedPermissionMode(message);
     if (!reported || reported.mode === this.mode) return;
     if (!reported.init && (reported.mode === "default" || reported.mode === "plan")) {
-      void this.applyMode(reported.mode, false);
+      this.applyMode(reported.mode, false).catch(() => {});
       return;
     }
-    void this.query?.setPermissionMode?.(this.mode);
+    Promise.resolve(this.query?.setPermissionMode?.(this.mode)).catch(() => {});
   }
 
   /**
@@ -1155,8 +1155,9 @@ export class ClaudeAdapter implements CliAdapter {
     if (!this.sessionPath || !this.sessionId) return;
     const record = JSON.stringify([this.sessionDir, this.sessionPath, this.sessionId, this.modelId, this.mode, this.stream.todos, this.resumeAt]);
     if (record === this.rememberedRecord) return;
-    rememberSession(this.sessionDir, this.sessionPath, this.sessionId, this.modelId ?? undefined, this.mode, this.stream.todos, this.resumeAt);
-    this.rememberedRecord = record;
+    if (rememberSession(this.sessionDir, this.sessionPath, this.sessionId, this.modelId ?? undefined, this.mode, this.stream.todos, this.resumeAt)) {
+      this.rememberedRecord = record;
+    }
   }
 
   /** The replayed transcript without todo tool rows, and the last todo list for the checklist. */

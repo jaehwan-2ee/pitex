@@ -520,6 +520,7 @@ extension WorkspaceModel {
         }
 
         await restorePreparedOpenDocuments(migration, moved: true)
+        if isDirectory { workspaceFolderMoves.append((relativePath, newRelativePath)) }
         await rescanProjectNow()
 
         var appliedRefUpdates: [String: (original: String, updated: String)] = [:]
@@ -826,6 +827,7 @@ extension WorkspaceModel {
             }
         }
 
+        workspaceFolderMoves += completedMoves.filter { $0.isDirectory }.map { ($0.oldPath, $0.newPath) }
         await rescanProjectNow()
 
         var appliedRefUpdates: [String: (original: String, updated: String)] = [:]

@@ -33,6 +33,7 @@ final class SnippetTests: XCTestCase {
         let parsed = SnippetText.parse("\\begin{x}\n\t$1\n\\end{x}", indent: "  ")
         XCTAssertEqual(parsed.text, "\\begin{x}\n  \t\n  \\end{x}")
         XCTAssertEqual(parsed.stops.first, NSRange(location: 13, length: 0))
+        XCTAssertEqual(SnippetText.parse("a\nb", indent: " ", lineBreak: "\r\n").text, "a\r\n b")
         let emoji = SnippetText.parse("😀${1:한}", indent: "")
         XCTAssertEqual(emoji.stops.first, NSRange(location: 2, length: 1))
     }
@@ -69,6 +70,8 @@ final class SnippetTests: XCTestCase {
         XCTAssertNil(SnippetText.expansion(text: "seq", caret: 3, snippets: snippets))
         XCTAssertNil(SnippetText.expansion(text: "eq ", caret: 3, snippets: snippets))
         XCTAssertNotNil(SnippetText.expansion(text: "한글eq", caret: 4, snippets: snippets))
+        XCTAssertEqual(SnippetText.expansion(text: "a\r\n  eq", caret: 7, snippets: snippets)?.text,
+                       "\\begin{equation}\r\n  \t\r\n  \\end{equation}")
     }
 
     func testSessionGrowsTheCurrentStopAndShiftsLaterOnes() {

@@ -1,5 +1,6 @@
 import EditorFeature
 import Foundation
+import LanguageCore
 
 /// Tab after `trigger` replaces it with `body`.
 public struct Snippet: Equatable, Sendable {
@@ -136,9 +137,10 @@ public struct SnippetText: Equatable, Sendable {
     /// the end of `text` when the body has none.
     public var stops: [NSRange]
 
-    /// `indent` follows every newline, so a block keeps the caret line's indentation.
-    public static func parse(_ body: String, indent: String) -> SnippetText {
-        let units = Array(body.replacingOccurrences(of: "\n", with: "\n" + indent).utf16)
+    /// Every newline becomes `lineBreak` (the document's) followed by
+    /// `indent`, so a block keeps the caret line's indentation.
+    public static func parse(_ body: String, indent: String, lineBreak: String = "\n") -> SnippetText {
+        let units = Array(body.replacingOccurrences(of: "\n", with: lineBreak + indent).utf16)
         var output: [UInt16] = []
         var found: [Int: NSRange] = [:]
         var index = 0
@@ -208,7 +210,7 @@ public struct SnippetText: Equatable, Sendable {
         let lineStart = nsText.lineRange(for: NSRange(location: start, length: 0)).location
         let indent = nsText.substring(with: NSRange(location: lineStart, length: start - lineStart))
             .prefix { $0 == " " || $0 == "\t" }
-        let parsed = parse(snippet.body, indent: String(indent))
+        let parsed = parse(snippet.body, indent: String(indent), lineBreak: TeXSourceScan.lineBreak(in: text))
         return (NSRange(location: start, length: caret - start), parsed.text,
                 parsed.stops.map { NSRange(location: $0.location + start, length: $0.length) })
     }

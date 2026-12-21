@@ -1606,7 +1606,10 @@ final class PDFViewControls: ObservableObject {
         searching = true
         let limit = Self.findLimit
         findTask = Task { [weak self] in
-            let (hits, truncated) = await Task.detached(priority: .userInitiated) { () -> ([PDFTextHit], Bool) in
+            // A burst of keystrokes searches once, for the last query.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            let search = Task.detached(priority: .userInitiated) { () -> ([PDFTextHit], Bool) in
                 guard !Task.isCancelled, let document = PDFDocument(data: data) else { return ([], false) }
                 var collected: [PDFTextHit] = []
                 var cursor: PDFSelection? = nil
@@ -1636,7 +1639,9 @@ final class PDFViewControls: ObservableObject {
                     cursor = selection
                 }
                 return ([], false)
-            }.value
+            }
+            // Cancelling this task must stop the detached search it waits on.
+            let (hits, truncated) = await withTaskCancellationHandler { await search.value } onCancel: { search.cancel() }
             guard let self, !Task.isCancelled, generation == self.findGeneration, let document = self.pdfView?.document else { return }
             self.searching = false
             let previous = self.findIndex

@@ -76,6 +76,46 @@ public struct BuildLogParser: Sendable {
             .joined(separator: "\n")
     }
 
+    /// `lines(of:matching:)` for a log that keeps growing: when the next log
+    /// extends the last one, only its reopened last line and the text after
+    /// it are filtered again.
+    public struct Filter: Sendable {
+        private var log = ""
+        private var query = ""
+        /// Matching complete lines of `log`, and the UTF-8 offset after its last line break.
+        private var settled = ""
+        private var settledEnd = 0
+        private var result = ""
+
+        public init() {}
+
+        public mutating func lines(of next: String, matching nextQuery: String) -> String {
+            guard !nextQuery.isEmpty else { return next }
+            if nextQuery == query, next == log { return result }
+            if nextQuery != query || !next.hasPrefix(log) {
+                settled = ""
+                settledEnd = 0
+            }
+            log = next
+            query = nextQuery
+            let needle = nextQuery.lowercased()
+            let utf8 = next.utf8
+            let pending = Substring(utf8[utf8.index(utf8.startIndex, offsetBy: settledEnd)...])
+            var lines = pending.split(separator: "\n", omittingEmptySubsequences: false)
+            let partial = lines.removeLast()
+            for line in lines where line.lowercased().contains(needle) {
+                settled += settled.isEmpty ? String(line) : "\n" + line
+            }
+            settledEnd = utf8.count - partial.utf8.count
+            if partial.lowercased().contains(needle) {
+                result = settled.isEmpty ? String(partial) : settled + "\n" + partial
+            } else {
+                result = settled
+            }
+            return result
+        }
+    }
+
     private let projectRoot: URL
     private var workingDirectory: URL
     private var buffers: [BuildLogChannel: Data] = [:]

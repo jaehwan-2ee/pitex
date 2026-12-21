@@ -58,22 +58,22 @@ final class SettingsStore: ObservableObject {
     /// the next change overwrite it with defaults.
     private var storedSettingsUnreadable = false
     @Published var customShellExecutable: String {
-        didSet { UserDefaults.standard.set(customShellExecutable, forKey: "customShellExecutable") }
+        didSet { store(customShellExecutable, forKey: "customShellExecutable") }
     }
     @Published var switchToPDFOnBuild: Bool {
-        didSet { UserDefaults.standard.set(switchToPDFOnBuild, forKey: "pitex.pref.build.switchToPDFOnBuild") }
+        didSet { store(switchToPDFOnBuild, forKey: "pitex.pref.build.switchToPDFOnBuild") }
     }
     /// `pitex.pref.preview.separateWindow` — a project opens with its
     /// preview already in its own window. Off keeps the inline pane.
     @Published var previewInSeparateWindow: Bool {
-        didSet { UserDefaults.standard.set(previewInSeparateWindow, forKey: "pitex.pref.preview.separateWindow") }
+        didSet { store(previewInSeparateWindow, forKey: "pitex.pref.preview.separateWindow") }
     }
     /// `pitex.pref.preview.invertPDF` — Dark PDF: the preview inverts page luma.
     @Published var invertPDF: Bool {
-        didSet { UserDefaults.standard.set(invertPDF, forKey: "pitex.pref.preview.invertPDF") }
+        didSet { store(invertPDF, forKey: "pitex.pref.preview.invertPDF") }
     }
     @Published var jumpToCursorAfterBuild: Bool {
-        didSet { UserDefaults.standard.set(jumpToCursorAfterBuild, forKey: "pitex.pref.build.jumpToCursorAfterBuild") }
+        didSet { store(jumpToCursorAfterBuild, forKey: "pitex.pref.build.jumpToCursorAfterBuild") }
     }
     /// `pitex.pref.build.liveCompile*` — rebuild automatically once typing
     /// pauses. Live builds save open edited files first and write into the
@@ -81,7 +81,7 @@ final class SettingsStore: ObservableObject {
     /// (Same key names on Linux/Windows.)
     static let liveCompileDelayRange = 200...10_000
     @Published var liveCompileEnabled: Bool {
-        didSet { UserDefaults.standard.set(liveCompileEnabled, forKey: "pitex.pref.build.liveCompileEnabled") }
+        didSet { store(liveCompileEnabled, forKey: "pitex.pref.build.liveCompileEnabled") }
     }
     /// Idle milliseconds before a live build starts, clamped 200…10000.
     @Published var liveCompileDelayMilliseconds: Int {
@@ -89,13 +89,13 @@ final class SettingsStore: ObservableObject {
             let clamped = min(max(liveCompileDelayMilliseconds, Self.liveCompileDelayRange.lowerBound),
                               Self.liveCompileDelayRange.upperBound)
             if clamped != liveCompileDelayMilliseconds { liveCompileDelayMilliseconds = clamped }
-            UserDefaults.standard.set(liveCompileDelayMilliseconds,
+            store(liveCompileDelayMilliseconds,
                                       forKey: "pitex.pref.build.liveCompileDelayMilliseconds")
         }
     }
     /// SyncTeX moves the PDF to the caret after a successful live build.
     @Published var liveCompileFollowCursor: Bool {
-        didSet { UserDefaults.standard.set(liveCompileFollowCursor, forKey: "pitex.pref.build.liveCompileFollowCursor") }
+        didSet { store(liveCompileFollowCursor, forKey: "pitex.pref.build.liveCompileFollowCursor") }
     }
     /// `pitex.pref.build.livePreviewBackend` — which engine produces the
     /// live editing preview: `embedded` (previews edits without saving
@@ -107,48 +107,48 @@ final class SettingsStore: ObservableObject {
         didSet {
             let normalized = Self.livePreviewBackendValue(livePreviewBackend)
             if normalized != livePreviewBackend { livePreviewBackend = normalized }
-            UserDefaults.standard.set(livePreviewBackend, forKey: "pitex.pref.build.livePreviewBackend")
+            store(livePreviewBackend, forKey: "pitex.pref.build.livePreviewBackend")
         }
     }
     /// Legacy backup key, retained for compatibility. Launch always shows
     /// Open and does not use this value to reopen a saved workspace.
     @Published var restoreSession: Bool {
-        didSet { UserDefaults.standard.set(restoreSession, forKey: "pitex.pref.editor.restoreSession") }
+        didSet { store(restoreSession, forKey: "pitex.pref.editor.restoreSession") }
     }
     @Published var codeFolding: Bool {
-        didSet { UserDefaults.standard.set(codeFolding, forKey: "pitex.pref.editor.codeFolding") }
+        didSet { store(codeFolding, forKey: "pitex.pref.editor.codeFolding") }
     }
     @Published var vimMode: Bool {
-        didSet { UserDefaults.standard.set(vimMode, forKey: "pitex.pref.editor.vimMode") }
+        didSet { store(vimMode, forKey: "pitex.pref.editor.vimMode") }
     }
     @Published var minimap: Bool {
-        didSet { UserDefaults.standard.set(minimap, forKey: "pitex.pref.editor.minimap") }
+        didSet { store(minimap, forKey: "pitex.pref.editor.minimap") }
     }
     /// Optional LanguageTool grammar check, off by default.
     @Published var languageToolEnabled: Bool {
-        didSet { UserDefaults.standard.set(languageToolEnabled, forKey: LanguageTool.enabledKey) }
+        didSet { store(languageToolEnabled, forKey: LanguageTool.enabledKey) }
     }
     /// LanguageTool server base URL (defaults to http://localhost:8081).
     @Published var languageToolURL: String {
-        didSet { UserDefaults.standard.set(languageToolURL, forKey: LanguageTool.serverURLKey) }
+        didSet { store(languageToolURL, forKey: LanguageTool.serverURLKey) }
     }
     @Published var spellCheck: Bool {
-        didSet { UserDefaults.standard.set(spellCheck, forKey: "pitex.pref.editor.spellCheck") }
+        didSet { store(spellCheck, forKey: "pitex.pref.editor.spellCheck") }
     }
     /// The user snippet library; only a changed library is stored.
     @Published var snippets: String {
         didSet {
             if snippets == SnippetLibrary.defaultText {
-                UserDefaults.standard.removeObject(forKey: SnippetLibrary.preferenceKey)
+                store(nil, forKey: SnippetLibrary.preferenceKey)
             } else {
-                UserDefaults.standard.set(snippets, forKey: SnippetLibrary.preferenceKey)
+                store(snippets, forKey: SnippetLibrary.preferenceKey)
             }
         }
     }
     /// A spell-checker language code, or "" to identify the language automatically.
     @Published var spellCheckLanguage: String {
         didSet {
-            UserDefaults.standard.set(spellCheckLanguage, forKey: "pitex.pref.editor.spellCheckLanguage")
+            store(spellCheckLanguage, forKey: "pitex.pref.editor.spellCheckLanguage")
             Self.applySpellCheckLanguage(spellCheckLanguage)
         }
     }
@@ -167,42 +167,42 @@ final class SettingsStore: ObservableObject {
         checker.automaticallyIdentifiesLanguages = language.isEmpty || !checker.setLanguage(language)
     }
     @Published var inverseSyncHighlight: Bool {
-        didSet { UserDefaults.standard.set(inverseSyncHighlight, forKey: "pitex.pref.synctex.inverseHighlight") }
+        didSet { store(inverseSyncHighlight, forKey: "pitex.pref.synctex.inverseHighlight") }
     }
     @Published var forwardSyncHighlight: Bool {
-        didSet { UserDefaults.standard.set(forwardSyncHighlight, forKey: "pitex.pref.synctex.forwardHighlight") }
+        didSet { store(forwardSyncHighlight, forKey: "pitex.pref.synctex.forwardHighlight") }
     }
     @Published var autoSave: Bool {
-        didSet { UserDefaults.standard.set(autoSave, forKey: "pitex.pref.editor.autoSave") }
+        didSet { store(autoSave, forKey: "pitex.pref.editor.autoSave") }
     }
     @Published var autoSaveDelay: Int {
-        didSet { UserDefaults.standard.set(autoSaveDelay, forKey: "pitex.pref.editor.autoSaveDelay") }
+        didSet { store(autoSaveDelay, forKey: "pitex.pref.editor.autoSaveDelay") }
     }
     @Published var confirmOverwrite: Bool {
-        didSet { UserDefaults.standard.set(confirmOverwrite, forKey: "pitex.pref.editor.confirmOverwrite") }
+        didSet { store(confirmOverwrite, forKey: "pitex.pref.editor.confirmOverwrite") }
     }
     @Published var chatHistoryLimit: Int {
-        didSet { UserDefaults.standard.set(chatHistoryLimit, forKey: "ai.chatHistoryLimit") }
+        didSet { store(chatHistoryLimit, forKey: "ai.chatHistoryLimit") }
     }
     @Published var aiDefaultModel: String {
-        didSet { UserDefaults.standard.set(aiDefaultModel, forKey: "ai.defaultModel") }
+        didSet { store(aiDefaultModel, forKey: "ai.defaultModel") }
     }
     @Published var aiAttachDefault: Bool {
-        didSet { UserDefaults.standard.set(aiAttachDefault, forKey: "ai.attachDefault") }
+        didSet { store(aiAttachDefault, forKey: "ai.attachDefault") }
     }
     /// `ai.autocompletion` — the Copilot-style inline ghost-text toggle,
     /// default OFF: it spawns a pi subprocess, so opt-in (same key on
     /// Linux/Windows).
     @Published var aiAutocompletion: Bool {
-        didSet { UserDefaults.standard.set(aiAutocompletion, forKey: "ai.autocompletion") }
+        didSet { store(aiAutocompletion, forKey: "ai.autocompletion") }
     }
     /// `ai.autocompletionModel` — the pi `--model` pattern for inline
     /// completion; empty uses pi's default model.
     @Published var aiAutocompletionModel: String {
-        didSet { UserDefaults.standard.set(aiAutocompletionModel, forKey: "ai.autocompletionModel") }
+        didSet { store(aiAutocompletionModel, forKey: "ai.autocompletionModel") }
     }
     @Published var aiFontSize: Double {
-        didSet { UserDefaults.standard.set(aiFontSize, forKey: "ai.fontSize") }
+        didSet { store(aiFontSize, forKey: "ai.fontSize") }
     }
     @Published private(set) var disabledBackends: [String] = []
 
@@ -212,7 +212,7 @@ final class SettingsStore: ObservableObject {
             .parse(stored: disabledBackends, offered: offered)
             .toggled(id, disabled: disabled, offered: offered)
         guard next.ids != disabledBackends else { return }
-        UserDefaults.standard.set(next.ids, forKey: "ai.disabledBackends")
+        store(next.ids, forKey: "ai.disabledBackends")
         disabledBackends = next.ids
     }
 
@@ -232,7 +232,7 @@ final class SettingsStore: ObservableObject {
             if agentProvider == oldValue {
                 return
             }
-            UserDefaults.standard.set(agentProvider, forKey: "ai.agentProvider")
+            store(agentProvider, forKey: "ai.agentProvider")
         }
     }
     static func agentProviderValue(_ stored: String?) -> String {
@@ -243,46 +243,46 @@ final class SettingsStore: ObservableObject {
         return provider.rawValue
     }
     @Published var defaultBuildCommand: String {
-        didSet { UserDefaults.standard.set(defaultBuildCommand, forKey: "project.defaultBuildCommand") }
+        didSet { store(defaultBuildCommand, forKey: "project.defaultBuildCommand") }
     }
     @Published var defaultCustomCommand: String {
-        didSet { UserDefaults.standard.set(defaultCustomCommand, forKey: "project.defaultCustomCommand") }
+        didSet { store(defaultCustomCommand, forKey: "project.defaultCustomCommand") }
     }
     /// `pitex.pref.update.autoInstall` — check GitHub Releases on launch and
     /// install a newer build without asking (same key on Linux/Windows).
     @Published var autoInstallUpdates: Bool {
-        didSet { UserDefaults.standard.set(autoInstallUpdates, forKey: "pitex.pref.update.autoInstall") }
+        didSet { store(autoInstallUpdates, forKey: "pitex.pref.update.autoInstall") }
     }
     /// Render the Markdown preview on every edit — off keeps the last render.
     @Published var markdownLivePreview: Bool {
-        didSet { UserDefaults.standard.set(markdownLivePreview, forKey: "pitex.pref.markdown.livePreview") }
+        didSet { store(markdownLivePreview, forKey: "pitex.pref.markdown.livePreview") }
     }
     /// Keep the editor and the Markdown preview scrolled to the same place.
     @Published var markdownSyncScroll: Bool {
-        didSet { UserDefaults.standard.set(markdownSyncScroll, forKey: "pitex.pref.markdown.syncScroll") }
+        didSet { store(markdownSyncScroll, forKey: "pitex.pref.markdown.syncScroll") }
     }
     /// `system` | `light` | `dark` — unknown values resolve to `system`.
     @Published var markdownTheme: String {
-        didSet { UserDefaults.standard.set(markdownTheme, forKey: "pitex.pref.markdown.theme") }
+        didSet { store(markdownTheme, forKey: "pitex.pref.markdown.theme") }
     }
     /// Preview root font size, clamped 10…28.
     @Published var markdownFontSize: Double {
-        didSet { UserDefaults.standard.set(markdownFontSize, forKey: "pitex.pref.markdown.fontSize") }
+        didSet { store(markdownFontSize, forKey: "pitex.pref.markdown.fontSize") }
     }
     /// `pitex.pref.equationPreview.*` — Overleaf-style equation hover/caret
     /// preview (same key names on Linux/Windows).
     @Published var equationPreviewEnabled: Bool {
-        didSet { UserDefaults.standard.set(equationPreviewEnabled, forKey: "pitex.pref.equationPreview.enabled") }
+        didSet { store(equationPreviewEnabled, forKey: "pitex.pref.equationPreview.enabled") }
     }
     @Published var equationPreviewWhileTyping: Bool {
-        didSet { UserDefaults.standard.set(equationPreviewWhileTyping, forKey: "pitex.pref.equationPreview.whileTyping") }
+        didSet { store(equationPreviewWhileTyping, forKey: "pitex.pref.equationPreview.whileTyping") }
     }
     /// `above` | `below` — unknown values resolve to `above`.
     @Published var equationPreviewPlacement: String {
         didSet {
             let normalized = Self.equationPreviewPlacementValue(equationPreviewPlacement)
             if normalized != equationPreviewPlacement { equationPreviewPlacement = normalized }
-            UserDefaults.standard.set(equationPreviewPlacement, forKey: "pitex.pref.equationPreview.placement")
+            store(equationPreviewPlacement, forKey: "pitex.pref.equationPreview.placement")
         }
     }
     /// `fast` | `fastWithTeXFallback` — unknown values resolve to `fast`.
@@ -290,7 +290,7 @@ final class SettingsStore: ObservableObject {
         didSet {
             let normalized = Self.equationPreviewRendererValue(equationPreviewRenderer)
             if normalized != equationPreviewRenderer { equationPreviewRenderer = normalized }
-            UserDefaults.standard.set(equationPreviewRenderer, forKey: "pitex.pref.equationPreview.renderer")
+            store(equationPreviewRenderer, forKey: "pitex.pref.equationPreview.renderer")
         }
     }
     /// Debounce before the popover opens; values snap to 0/80/150 ms.
@@ -298,30 +298,30 @@ final class SettingsStore: ObservableObject {
         didSet {
             let snapped = Self.equationPreviewDelayValue(equationPreviewDelayMilliseconds)
             if snapped != equationPreviewDelayMilliseconds { equationPreviewDelayMilliseconds = snapped }
-            UserDefaults.standard.set(equationPreviewDelayMilliseconds,
+            store(equationPreviewDelayMilliseconds,
                                       forKey: "pitex.pref.equationPreview.delay")
         }
     }
     /// `pitex.pref.referenceHover.enabled` — previews of `\cite`, `\ref`,
     /// `\input` and `\includegraphics` targets on hover.
     @Published var referenceHoverEnabled: Bool {
-        didSet { UserDefaults.standard.set(referenceHoverEnabled, forKey: "pitex.pref.referenceHover.enabled") }
+        didSet { store(referenceHoverEnabled, forKey: "pitex.pref.referenceHover.enabled") }
     }
     /// Devices for "Open via SSH" (Settings → SSH).
     @Published var sshConnections: [SSHConnection] {
         didSet {
             if let data = try? JSONEncoder().encode(sshConnections) {
-                UserDefaults.standard.set(data, forKey: "pitex.pref.ssh.connections")
+                store(data, forKey: "pitex.pref.ssh.connections")
             }
         }
     }
     /// The device "Open via SSH" preselects.
     @Published var lastSSHConnectionID: UUID? {
-        didSet { UserDefaults.standard.set(lastSSHConnectionID?.uuidString, forKey: "pitex.pref.ssh.lastConnection") }
+        didSet { store(lastSSHConnectionID?.uuidString, forKey: "pitex.pref.ssh.lastConnection") }
     }
     /// Settings → Keyboard Shortcuts; the menus read it live.
     @Published var keymap: Keymap {
-        didSet { UserDefaults.standard.set(keymap.overrides, forKey: Keymap.preferenceKey) }
+        didSet { store(keymap.overrides, forKey: Keymap.preferenceKey) }
     }
     private static let settingsKey = "dev.pitex.settings"
 
@@ -379,6 +379,8 @@ final class SettingsStore: ObservableObject {
     /// Re-read every key from UserDefaults — used after a settings import
     /// wrote new values behind the store's back.
     func reload() {
+        reloading = true
+        defer { reloading = false }
         if let data = UserDefaults.standard.data(forKey: Self.settingsKey) {
             do {
                 let decoded = try JSONDecoder().decode(PersistedSettings.self, from: data)
@@ -526,8 +528,18 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    /// True while `reload` assigns what it read: nothing is written back, so
+    /// a launch stores no default the user never set.
+    private var reloading = false
+
+    /// Writes one preference unless `reload` is assigning it; nil removes it.
+    private func store(_ value: Any?, forKey key: String) {
+        guard !reloading else { return }
+        if let value { UserDefaults.standard.set(value, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+    }
+
     private func persist() {
-        guard !storedSettingsUnreadable else { return }
+        guard !storedSettingsUnreadable, !reloading else { return }
         if let data = try? JSONEncoder().encode(settings) {
             UserDefaults.standard.set(data, forKey: Self.settingsKey)
         }
@@ -753,7 +765,7 @@ struct SettingsView: View {
             }
             Section("settings.compile.shell") {
                 LabeledContent("settings.compile.shell_path") {
-                    TextField("/bin/zsh", text: $store.customShellExecutable)
+                    DraftField(title: "/bin/zsh", value: $store.customShellExecutable)
                         .textFieldStyle(.roundedBorder)
                 }
                 Toggle("settings.compile.shell_ack", isOn: shellAckBinding)
@@ -863,7 +875,7 @@ struct SettingsView: View {
                 Toggle("settings.editor.minimap", isOn: $store.minimap)
                 Toggle("settings.editor.languagetool", isOn: $store.languageToolEnabled)
                     .accessibilityIdentifier("pitex.settings.languageTool.enabled")
-                TextField("settings.editor.languagetool_url", text: $store.languageToolURL)
+                DraftField(title: "settings.editor.languagetool_url", value: $store.languageToolURL)
                     .disabled(!store.languageToolEnabled)
                     .accessibilityIdentifier("pitex.settings.languageTool.url")
                 Text("settings.editor.languagetool_hint")
@@ -871,7 +883,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             Section("settings.editor.snippets") {
-                TextEditor(text: $store.snippets)
+                DraftField(value: $store.snippets, multiline: true)
                     .font(.system(.body, design: .monospaced))
                     .frame(minHeight: 180)
                     .accessibilityIdentifier("pitex.settings.snippets")
@@ -1662,6 +1674,50 @@ struct SettingsView: View {
 
 /// Font-family chooser for the Appearance tab: a filterable popup listing the
 /// fixed-pitch fonts first, then all installed families.
+/// Edits a copy of a store string and commits it on Return, on focus loss,
+/// or half a second after typing stops in the multi-line editor, so a
+/// keystroke does not publish the shared store to every window and write
+/// the whole value to UserDefaults.
+private struct DraftField: View {
+    var title: LocalizedStringKey = ""
+    @Binding var value: String
+    var multiline = false
+    @State private var draft: String?
+    @State private var commitTask: Task<Void, Never>?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let text = Binding(get: { draft ?? value }, set: { draft = $0; scheduleCommit() })
+        Group {
+            if multiline {
+                TextEditor(text: text)
+            } else {
+                TextField(title, text: text).onSubmit(commit)
+            }
+        }
+        .focused($focused)
+        .onChange(of: focused) { _, isFocused in if !isFocused { commit() } }
+        .onDisappear(perform: commit)
+    }
+
+    private func scheduleCommit() {
+        guard multiline else { return }
+        commitTask?.cancel()
+        commitTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            commit()
+        }
+    }
+
+    private func commit() {
+        commitTask?.cancel()
+        commitTask = nil
+        if let draft, draft != value { value = draft }
+        draft = nil
+    }
+}
+
 private struct FontFamilyPicker: View {
     @Binding var selection: String
     @State private var filter = ""

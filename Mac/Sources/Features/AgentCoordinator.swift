@@ -2070,6 +2070,8 @@ final class AgentCoordinator: ObservableObject {
                 return
             }
             drainQueue()
+        case "line_too_long":
+            handleLineTooLong(event)
         case "message_start":
             handleMessageStart(event)
         case "usage_update":
@@ -2139,6 +2141,27 @@ final class AgentCoordinator: ObservableObject {
             ))
         default:
             break
+        }
+    }
+
+    /// A line past the stdout cap was dropped, most likely the `agent_end` or `get_messages` reply:
+    /// the turn would never end, so end it here as failed.
+    private func handleLineTooLong(_ event: PiRPCEvent) {
+        let limit = event.object["limitBytes"] as? Int ?? AgentStdoutAssembler.defaultMaxLineBytes
+        let message = "The agent sent a response larger than \(limit / (1024 * 1024)) MiB, so it could not be read."
+        let wasRunning = isRunning
+        noteTurnDuration()
+        isRunning = false
+        pendingPromptDispatches = 0
+        finalizeEntries()
+        messagesRequestID = nil
+        statusMessage = message
+        if wasRunning || !transcript.isEmpty {
+            appendTurnError(.crashed, text: message)
+        }
+        if pendingDeferredConfigRestart {
+            pendingDeferredConfigRestart = false
+            restart()
         }
     }
 

@@ -142,7 +142,14 @@ struct WorkspaceOutlineView: NSViewRepresentable {
             lastTree = tree
             guard let outlineView else { return }
 
-            let expandedPaths = currentExpandedPaths(in: outlineView)
+            var expandedPaths = currentExpandedPaths(in: outlineView)
+            for move in workspace.workspaceFolderMoves {
+                expandedPaths = Set(expandedPaths.map { path in
+                    path == move.from ? move.to
+                        : path.hasPrefix(move.from + "/") ? move.to + path.dropFirst(move.from.count) : path
+                })
+            }
+            workspace.workspaceFolderMoves = []
             let selectedPaths = currentSelectedPaths(in: outlineView)
 
             var nextBoxes: [String: OutlineNodeBox] = [:]

@@ -1279,7 +1279,11 @@ public enum SubmissionBundle {
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             switch content {
             case let .data(data): try data.write(to: target)
-            case let .file(source): try fm.copyItem(at: source, to: target)
+            case let .file(source):
+                // Two spellings of one name (case, Unicode form) meet on a
+                // case-insensitive stage; the later copy wins, as a write does.
+                if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
+                try fm.copyItem(at: source, to: target)
             }
         }
 

@@ -161,7 +161,7 @@ public enum MathSourceScanner {
 
 private enum Keyword {
     case begin, end, par
-    case inlineVerbatim, rawGroup, mintinline
+    case inlineVerbatim, rawGroup, path, mintinline
     case newcommand, renewcommand, providecommand, declareMathOperator, newenvironment, renewenvironment
     case input, importFile, subimport, usepackage
     case textArgument
@@ -171,7 +171,7 @@ private let keywordTable: [[(bytes: [UInt8], keyword: Keyword)]] = {
     let entries: [(String, Keyword)] = [
         ("begin", .begin), ("end", .end), ("par", .par),
         ("verb", .inlineVerbatim), ("Verb", .inlineVerbatim), ("lstinline", .inlineVerbatim),
-        ("url", .rawGroup), ("path", .rawGroup), ("href", .rawGroup), ("mintinline", .mintinline),
+        ("url", .rawGroup), ("path", .path), ("href", .rawGroup), ("mintinline", .mintinline),
         ("newcommand", .newcommand), ("renewcommand", .renewcommand), ("providecommand", .providecommand),
         ("DeclareMathOperator", .declareMathOperator),
         ("newenvironment", .newenvironment), ("renewenvironment", .renewenvironment),
@@ -323,6 +323,7 @@ private struct Scanner {
         case .inlineVerbatim: skipInlineVerbatim(mint: false)
         case .mintinline: skipInlineVerbatim(mint: true)
         case .rawGroup: skipRawGroupOrDelimited()
+        case .path: skipUrlPath(nameStart, nameEnd)
         case .newcommand: parseCommandDefinition(start: start, kind: .newCommand)
         case .renewcommand: parseCommandDefinition(start: start, kind: .renewCommand)
         case .providecommand: parseCommandDefinition(start: start, kind: .provideCommand)
@@ -483,6 +484,8 @@ private struct Scanner {
                     skipInlineVerbatim(mint: false)
                 case .rawGroup:
                     skipRawGroupOrDelimited()
+                case .path:
+                    skipUrlPath(nameStart, nameEnd)
                 default:
                     break
                 }
@@ -569,6 +572,13 @@ private struct Scanner {
             guard let (_, _, end) = balancedGroup() else { return }
             i = end
         }
+        skipRawGroupOrDelimited()
+    }
+
+    /// url's `\path` reads its argument raw; TikZ's `\path[draw] …` is an
+    /// ordinary command. `TeXSourceScan.literalEnd` tells the two apart.
+    mutating func skipUrlPath(_ nameStart: Int, _ nameEnd: Int) {
+        guard TeXSourceScan.literalEnd(b, name: nameStart..<nameEnd) != nil else { return }
         skipRawGroupOrDelimited()
     }
 

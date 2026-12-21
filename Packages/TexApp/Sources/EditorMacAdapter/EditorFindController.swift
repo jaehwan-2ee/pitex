@@ -45,7 +45,7 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
     let finder = NSTextFinder()
     let counter = NSTextField(labelWithString: "0 / 0")
     private weak var textView: NSTextView?
-    private weak var scrollView: NSScrollView?
+    private(set) weak var scrollView: NSScrollView?
     private var matchesObserver: NSKeyValueObservation?
     private var countTask: Task<Void, Never>?
     private var countGeneration = 0
@@ -57,9 +57,12 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
     private var countedOptions: NSDictionary?
     private var contentRevision = 0
     private var countedRevision = -1
-    /// Ranges last painted with a find wash. Cleared by range so a bracket
-    /// match outside those ranges keeps its own temporary background.
+    /// The matches the wash stands for; only visible ones are painted, and
+    /// a scroll paints the rest as they come into view.
     private var painted: [NSRange] = []
+    /// Ranges that carry a wash. Cleared by range so a bracket match outside
+    /// those ranges keeps its own temporary background.
+    private var washed = Set<NSRange>()
     /// Painted ranges that carry the current-match color.
     private var paintedCurrent: [NSRange] = []
     /// A new match set or palette repaints every match; a selection change
@@ -157,7 +160,8 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
                 }.value
                 guard !Task.isCancelled, let self, generation == self.countGeneration else { return }
                 self.counting = false
-                self.matches = found
+                // An edit that leaves the matches where they were repaints nothing.
+                if found != self.matches { self.matches = found }
                 self.showCount()
             }
         } else if !counting {
@@ -207,10 +211,11 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
             return
         }
         let length = (view.string as NSString).length
-        for range in painted where range.length > 0 && NSMaxRange(range) <= length {
+        for range in washed where range.length > 0 && NSMaxRange(range) <= length {
             manager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
         }
         painted = []
+        washed = []
         paintedCurrent = []
         needsFullPaint = true
     }
@@ -239,9 +244,11 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
                                                        selected: selectedRanges, visible: visible)
             for range in repaint.wash where NSMaxRange(range) <= length {
                 manager.addTemporaryAttribute(.backgroundColor, value: colors.wash, forCharacterRange: range)
+                washed.insert(range)
             }
             for range in repaint.current where NSMaxRange(range) <= length {
                 manager.addTemporaryAttribute(.backgroundColor, value: colors.current, forCharacterRange: range)
+                washed.insert(range)
             }
             paintedCurrent = repaint.current
             return
@@ -249,14 +256,18 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
         clearPaintedRanges()
         restoreCaretChrome()
         let selected = Set(selectedRanges)
+        let visible = visibleCharacterRanges.first?.rangeValue ?? NSRange(location: 0, length: 0)
         var next: [NSRange] = []
         var current: [NSRange] = []
         next.reserveCapacity(matches.count)
         for range in matches where range.length > 0 && NSMaxRange(range) <= length {
             let isCurrent = selected.contains(range)
-            manager.addTemporaryAttribute(.backgroundColor, value: isCurrent ? colors.current : colors.wash, forCharacterRange: range)
             next.append(range)
             if isCurrent { current.append(range) }
+            // Off-screen matches are painted by `fillVisibleHoles` on scroll.
+            guard isCurrent || NSIntersectionRange(range, visible).length > 0 else { continue }
+            manager.addTemporaryAttribute(.backgroundColor, value: isCurrent ? colors.current : colors.wash, forCharacterRange: range)
+            washed.insert(range)
         }
         painted = next
         paintedCurrent = current
@@ -278,6 +289,7 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
             && manager.temporaryAttribute(.backgroundColor, atCharacterIndex: range.location, effectiveRange: nil) == nil {
             manager.addTemporaryAttribute(.backgroundColor, value: current.contains(range) ? colors.current : colors.wash,
                                           forCharacterRange: range)
+            washed.insert(range)
         }
     }
 

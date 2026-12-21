@@ -541,6 +541,30 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: mirror.root.appendingPathComponent("sec07.tex"), encoding: .utf8), "edit")
     }
 
+    /// R8M-06: a pull that finds the device as it was does not rewrite
+    /// `hash-cache.json`.
+    func testIdlePullDoesNotRewriteTheHashCache() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-idle-cache-\(UUID().uuidString)")
+        let remote = directory.appendingPathComponent("remote")
+        try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        for index in 0..<4 {
+            try "base".write(to: remote.appendingPathComponent("sec\(index).tex"), atomically: false, encoding: .utf8)
+        }
+        let client = try hashLoggingClient(in: directory)
+        let mirror = try RemoteMirror.prepare(
+            for: RemoteProject(connection: client.connection, remoteRoot: remote.path),
+            store: directory.appendingPathComponent("store"))
+        let sync = RemoteSync(mirror: mirror, client: client)
+        try await Task.sleep(for: .seconds(3))
+        try await sync.pull()
+        try await sync.pull() // records the device stats the engine just saw
+        try manager.removeItem(at: mirror.hashCacheURL)
+        try await sync.pull()
+        XCTAssertFalse(manager.fileExists(atPath: mirror.hashCacheURL.path), "an idle pull rewrote hash-cache.json")
+    }
+
     /// A file changed within the device's last seconds can still change
     /// again in the same timestamp tick: its stat is not trusted next pull.
     func testPullDoesNotTrustARacyStat() async throws {
@@ -766,6 +790,47 @@ final class RemoteCoreTests: XCTestCase {
                                sshExecutable: executable, controlDirectory: nil)
         let result = try await client.run("ignored", timeout: 10, maxStdoutBytes: 4_096)
         XCTAssertEqual(result.standardOutput.count, 4_096)
+    }
+
+    /// R8M-04: ssh ended on purpose at the cap exits 255 like a lost
+    /// connection; the cut output is the result, not an error.
+    func testRunCutAtMaxStdoutBytesIsNotAConnectionError() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-cut255-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("ssh-flood")
+        // Foundation may start the child with SIGTERM blocked; unblocking it
+        // makes the fake end like OpenSSH does, with status 255.
+        try """
+            #!/usr/bin/perl
+            use POSIX;
+            $SIG{TERM} = sub { exit 255 };
+            sigprocmask(SIG_UNBLOCK, POSIX::SigSet->new(SIGTERM));
+            $| = 1;
+            print "0123456789012345678901234567890123456789\\n" while 1;
+            """.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let client = SSHClient(connection: SSHConnection(name: "fixture", destination: "fixture"),
+                               sshExecutable: executable, controlDirectory: nil)
+        let result = try await client.run("ignored", timeout: 10, maxStdoutBytes: 4_096)
+        XCTAssertEqual(result.standardOutput.count, 4_096)
+        XCTAssertTrue(result.truncated)
+    }
+
+    /// R8M-04: a real exit 255 below the cap is still a lost connection.
+    func testRunStatus255BelowTheCapIsAConnectionError() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-lost255-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("ssh-lost")
+        try "#!/bin/sh\necho partial\necho 'no route' >&2\nexit 255\n".write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let client = SSHClient(connection: SSHConnection(name: "fixture", destination: "fixture"),
+                               sshExecutable: executable, controlDirectory: nil)
+        do {
+            _ = try await client.run("ignored", timeout: 10, maxStdoutBytes: 4_096)
+            XCTFail("expected a connection error")
+        } catch SSHError.connection {}
     }
 
     /// A local-shell "ssh" that rewrites `remote/main.tex` to `torn` right

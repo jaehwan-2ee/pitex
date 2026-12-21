@@ -7,7 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, symlinkSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -1500,6 +1500,67 @@ test("a Claude todo list survives switching away and resuming the chat", async (
     assert.deepEqual(data.todos, expected);
     assert.equal(JSON.stringify(data.messages).includes("TodoWrite"), false);
     assert.deepEqual(data.messages.map((message) => message.role), ["user", "assistant"]);
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a setPermissionMode that fails after the query closed does not end the bridge", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-modefail-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const base = scriptedQuery(opened, "todos");
+  let attempts = 0;
+  const adapter = new ClaudeAdapter({
+    query: (args) => {
+      const handle = base(args);
+      opened.at(-1)!.query.setPermissionMode = async () => {
+        attempts += 1;
+        throw new Error("query closed");
+      };
+      return handle;
+    },
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const collected = collect();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await adapter.handleCommand({ type: "prompt", id: "p", message: "Plan it" }, collected.host);
+    await waitUntil(() => attempts > 0, "the mode reset");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a Claude chat whose index write was skipped is stored on the next message", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-retry-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const index = join(dir, "codex-session-index.json");
+  mkdirSync(index);
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery([], "todos"),
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const collected = collect();
+  const ends = () => collected.events.filter((event) => event.type === "agent_end").length;
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "Plan it" }, collected.host);
+    await waitUntil(() => ends() === 1, "first turn");
+    rmSync(index, { recursive: true });
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "Plan it again" }, collected.host);
+    await waitUntil(() => ends() === 2, "second turn");
+    assert.equal(loadIndex(dir).sessions[basename(claudeSession(dir))]?.threadId, "sess-1");
   } finally {
     await adapter.stop();
     rmSync(dir, { recursive: true, force: true });

@@ -36,6 +36,14 @@ final class AgentComposerTests: XCTestCase {
         XCTAssertEqual(AgentComposer.byteSize(3 * 1024 * 1024 / 2), "1.5 MB")
     }
 
+    func testNativeImageTypesAreExactlyTheOnesAnAgentImageAccepts() throws {
+        for type in AgentComposer.nativeImageTypes {
+            XCTAssertNoThrow(try AgentImage(name: "x.\(type.fileExtension)", mimeType: type.mimeType, data: Data([1]), attached: 0))
+            XCTAssertEqual(AgentComposer.imageMIMEType(path: "x.\(type.fileExtension)"), type.mimeType)
+        }
+        XCTAssertEqual(AgentComposer.nativeImageTypes.map(\.identifier), ["public.png", "public.jpeg", "com.compuserve.gif", "org.webmproject.webp"])
+    }
+
     func testReturnQueuesDuringATurnAndWhileAnApprovalWaits() {
         XCTAssertEqual(AgentComposer.route(running: false, approvalPending: false, now: false, canSteer: true), .send)
         XCTAssertEqual(AgentComposer.route(running: false, approvalPending: false, now: true, canSteer: true), .send)

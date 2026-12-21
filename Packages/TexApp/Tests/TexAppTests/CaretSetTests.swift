@@ -70,6 +70,53 @@ final class CaretSetTests: XCTestCase {
         XCTAssertEqual(set.addingNextOccurrence(in: "aaaa"), set)
     }
 
+    /// The forward search picks what scanning every occurrence picked.
+    func testAddNextOccurrenceMatchesAFullScan() {
+        func fullScan(_ set: CaretSet, _ text: NSString) -> CaretSet {
+            let needle = text.substring(with: set.primary)
+            var found: [NSRange] = []
+            for location in 0..<text.length where location + needle.utf16.count <= text.length
+                && text.substring(with: NSRange(location: location, length: needle.utf16.count)) == needle {
+                found.append(NSRange(location: location, length: needle.utf16.count))
+            }
+            let free = { (c: NSRange) in !set.ranges.contains { $0.length > 0 && c.location < NSMaxRange($0) && $0.location < NSMaxRange(c) } }
+            let after = found.filter { $0.location >= NSMaxRange(set.primary) }
+            guard let next = (after + found).first(where: free) else { return set }
+            return CaretSet(ranges: set.ranges + [next], primaryIndex: set.ranges.count)
+        }
+        var seed: UInt64 = 7
+        func random(_ bound: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int((seed >> 33) % UInt64(bound))
+        }
+        for _ in 0..<300 {
+            let text = String((0..<(1 + random(24))).map { _ in "ab"[String.Index(utf16Offset: random(2), in: "ab")] }) as NSString
+            let start = random(text.length)
+            var set = CaretSet(r(start, 1 + random(min(3, text.length - start))))
+            for _ in 0..<4 {
+                let expected = fullScan(set, text)
+                set = set.addingNextOccurrence(in: text)
+                XCTAssertEqual(set, expected, text as String)
+            }
+        }
+    }
+
+    /// An input method's commit at the primary: its marked text took the
+    /// primary's place, and the carets after it moved by the difference.
+    func testReplacingPrimaryWithMarkedTextShiftsTheCaretsAfterIt() {
+        let set = CaretSet(ranges: [r(0, 3), r(10, 3), r(20, 3)], primaryIndex: 1)
+        let marked = set.replacingPrimary(with: r(10, 1))
+        XCTAssertEqual(marked.ranges, [r(0, 3), r(10, 1), r(18, 3)])
+        XCTAssertEqual(marked.primary, r(10, 1))
+        var text = "foo x foo y foo z" as NSString
+        let carets = CaretSet(ranges: [r(0, 3), r(6, 3), r(12, 3)], primaryIndex: 1)
+        text = text.replacingCharacters(in: r(6, 3), with: "ㅎ") as NSString
+        let (edits, next) = carets.replacingPrimary(with: r(6, 1)).inserting("한")
+        for edit in edits { text = text.replacingCharacters(in: edit.range, with: edit.replacement) as NSString }
+        XCTAssertEqual(text, "한 x 한 y 한 z")
+        XCTAssertEqual(next.ranges, [r(1), r(5), r(9)])
+    }
+
     func testSelectAllOccurrencesKeepsThePrimaryOccurrence() {
         let text = "foo bar foo bar foo" as NSString
         var set = CaretSet(r(9)).selectingAllOccurrences(in: text)

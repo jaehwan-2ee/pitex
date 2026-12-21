@@ -134,6 +134,11 @@ public struct Keymap: Equatable, Sendable {
         KeyCommand("saveas", "command.save_as", "cmd+shift+s"),
         KeyCommand("saveall", "command.save_all", "cmd+opt+s"),
         KeyCommand("comment", "command.toggle_comment", "cmd+/"),
+        KeyCommand("togglefold", "command.toggle_fold", "cmd+opt+["),
+        KeyCommand("formatdocument", "command.format_document", "opt+shift+f"),
+        KeyCommand("gotoline", "command.go_to_line", "cmd+l"),
+        KeyCommand("gotodefinition", "command.go_to_definition", "f12"),
+        KeyCommand("renamelabel", "command.rename_label", "f2"),
         KeyCommand("addnextoccurrence", "command.add_next_occurrence", "cmd+d"),
         KeyCommand("selectalloccurrences", "command.select_all_occurrences", "cmd+shift+l"),
         KeyCommand("sendsel", "command.send_selection_ai", "cmd+shift+a"),
@@ -152,6 +157,13 @@ public struct Keymap: Equatable, Sendable {
         KeyCommand("spliteditor", "command.split_editor", "cmd+\\"),
         KeyCommand("find", "editor.find", "cmd+f"),
         KeyCommand("projectfind", "command.find_in_project", "cmd+shift+f"),
+        KeyCommand("focusnextpane", "command.focus_next_pane", "f6"),
+        KeyCommand("focuspreviouspane", "command.focus_previous_pane", "shift+f6"),
+        // Format menu entries, keyed by their titles (`SurroundCommand.format`).
+        KeyCommand("command.format_bold", "command.format_bold", "cmd+shift+b"),
+        KeyCommand("command.format_italic", "command.format_italic", "cmd+shift+i"),
+        KeyCommand("command.format_emphasis", "command.format_emphasis", "cmd+shift+e"),
+        KeyCommand("command.format_inline_math", "command.format_inline_math", "cmd+shift+m"),
         KeyCommand("settings", "command.settings", "cmd+,"),
     ]
 

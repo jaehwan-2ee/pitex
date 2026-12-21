@@ -45,9 +45,37 @@ env:
   PITEX_ASSET_PREFIX: ${{ inputs.channel == 'nightly' && 'Pitex-Nightly' || 'Pitex' }}
 
 jobs:
+  # A tag whose app version was not bumped ships a DMG that every Mac client
+  # downloads, fails to verify and is offered again; fail before building.
+  tag-version:
+    name: Tag matches app versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare the tag with Info.plist and the Cargo packages
+        if: ${{ github.ref_type == 'tag' }}
+        run: |
+          set -euo pipefail
+          want="${GITHUB_REF_NAME#v}"
+          plist=$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb"))["CFBundleShortVersionString"])' Mac/Config/Info.plist)
+          status=0
+          check() {
+            if [ "$2" != "$want" ]; then
+              echo "::error file=$1::$1 is version '$2', the tag is '$want'" >&2
+              status=1
+            fi
+          }
+          check Mac/Config/Info.plist "$plist"
+          for manifest in Linux/crates/pitex/Cargo.toml Windows/crates/pitex-windows/Cargo.toml; do
+            check "$manifest" "$(sed -n 's/^version = "\(.*\)"$/\1/p' "$manifest" | head -n 1)"
+          done
+          exit "$status"
+
   deb-installer:
     name: Sandboxed APT installer (Ubuntu ${{ matrix.ubuntu }})
     runs-on: ubuntu-24.04
+    needs: [tag-version]
     timeout-minutes: 30
     strategy:
       matrix:
@@ -196,6 +224,7 @@ jobs:
   linux-deb:
     name: Linux deb (Ubuntu 24.04+)
     runs-on: ubuntu-24.04
+    needs: [tag-version]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -272,6 +301,7 @@ jobs:
     # and links against GTK 4.6 / libadwaita 1.1 — and dpkg-shlibdeps emits
     # dependencies satisfiable on 22.04. There is no VTE-GTK4 on 22.04.
     runs-on: ubuntu-24.04
+    needs: [tag-version]
     timeout-minutes: 45
     container: ubuntu:22.04
     steps:
@@ -339,6 +369,7 @@ jobs:
     # Portable zip: pitex.exe + the GTK runtime DLLs and resources, bundled
     # by Windows/build.sh under a real UCRT64 toolchain.
     runs-on: windows-latest
+    needs: [tag-version]
     timeout-minutes: 40
     defaults:
       run:
@@ -569,29 +600,46 @@ jobs:
   bundle-helpers:
     name: Bundle Rust preview-engine helpers (macos-15)
     runs-on: macos-15
+    needs: [tag-version]
     timeout-minutes: 30
+    env:
+      SHA_TK: 3f55cd3670f1ff1a439d5a40071870b9e4ca2be8877a0eb80e24783cb532b380
+      SHA_HB: b7132e148358a45185c9feafd049dbaf243649d3c44414b3534d9c95d18592b9
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-10-04
-      - name: Build + bundle preview-engine helpers
+      - name: Install build tools
+        id: tools
+        run: |
+          set -euo pipefail
+          brew install pkgconf freetype graphite2 icu4c@78 libpng zlib \
+            autoconf automake libtool meson ninja
+          # Everything the cached builds below were compiled against.
+          versions=$(brew list --versions freetype graphite2 icu4c@78 libpng zlib)
+          echo "key=${ImageOS:-}-${ImageVersion:-}-$(printf '%s' "$versions" | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      # The source-built dependency prefix is fixed by the pinned tarballs, the
+      # build recipe below (bump `v1` when it changes) and the tools above.
+      - name: Restore source-built dependencies
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/pe-deps
+            ${{ runner.temp }}/pe-deplicenses
+          key: pe-deps-v1-${{ steps.tools.outputs.key }}-${{ env.SHA_TK }}-${{ env.SHA_HB }}
+      - name: Build TECkit and HarfBuzz
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         env:
-          PITEX_BUNDLE_INSTALL_DEPS: "1"
           MACOSX_DEPLOYMENT_TARGET: "15.0"
         run: |
           set -euo pipefail
           PRIV_PREFIX="$RUNNER_TEMP/pe-deps"
-          export DEP_SEARCH_DIRS="$PRIV_PREFIX/lib"
-          export DEP_LICENSE_DIR="$RUNNER_TEMP/pe-deplicenses"
+          DEP_LICENSE_DIR="$RUNNER_TEMP/pe-deplicenses"
           mkdir -p "$DEP_LICENSE_DIR/teckit" "$DEP_LICENSE_DIR/harfbuzz" \
-            "$RUNNER_TEMP/pe-src" "$PRIV_PREFIX" \
-            pe-payload/Contents/Helpers pe-payload/Contents/Resources
-          brew install pkgconf freetype graphite2 icu4c@78 libpng zlib \
-            autoconf automake libtool meson ninja
+            "$RUNNER_TEMP/pe-src" "$PRIV_PREFIX"
           cd "$RUNNER_TEMP/pe-src"
-          SHA_TK=3f55cd3670f1ff1a439d5a40071870b9e4ca2be8877a0eb80e24783cb532b380
-          SHA_HB=b7132e148358a45185c9feafd049dbaf243649d3c44414b3534d9c95d18592b9
           curl -fsSLO https://github.com/silnrsi/teckit/releases/download/v2.5.13/teckit-2.5.13.tar.xz
           curl -fsSLO https://github.com/harfbuzz/harfbuzz/releases/download/14.5.0/harfbuzz-14.5.0.tar.xz
           echo "$SHA_TK  teckit-2.5.13.tar.xz" | shasum -a 256 -c -
@@ -611,6 +659,29 @@ jobs:
             -Dintrospection=disabled
           ninja -C build && ninja -C build install
           cp COPYING AUTHORS "$DEP_LICENSE_DIR/harfbuzz/" 2>/dev/null || cp COPYING "$DEP_LICENSE_DIR/harfbuzz/"
+      # Cargo's output, valid for these exact sources (the toolchain pin is
+      # PreviewEngine/rust-toolchain.toml) and the dependencies above.
+      - name: Restore preview-engine build
+        id: pe-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/pitex-preview-engine
+          key: pe-build-${{ steps.tools.outputs.key }}-${{ env.SHA_TK }}-${{ env.SHA_HB }}-${{ hashFiles('PreviewEngine/**') }}
+      - name: Bundle preview-engine helpers
+        env:
+          PITEX_BUNDLE_INSTALL_DEPS: "1"
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+        run: |
+          set -euo pipefail
+          PRIV_PREFIX="$RUNNER_TEMP/pe-deps"
+          export DEP_SEARCH_DIRS="$PRIV_PREFIX/lib"
+          export DEP_LICENSE_DIR="$RUNNER_TEMP/pe-deplicenses"
+          mkdir -p pe-payload/Contents/Helpers pe-payload/Contents/Resources
+          # A hit means the sources match the cached build; a checkout stamps
+          # them newer than its outputs, which would rebuild everything.
+          if [ '${{ steps.pe-cache.outputs.cache-hit }}' = true ]; then
+            find PreviewEngine -exec touch -t 200001010000 {} +
+          fi
           export PKG_CONFIG_PATH="$PRIV_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           # W5/A2-D6: keg-only icu4c@78 — resolve via its own pkgconfig dir.
           # (N4: assignment split from export so a brew failure isn't masked.)

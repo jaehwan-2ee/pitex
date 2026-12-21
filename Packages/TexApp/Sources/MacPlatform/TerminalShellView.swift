@@ -18,6 +18,8 @@ public final class TerminalSession: ObservableObject {
     private static let maxPendingCommands = 4
     private var pendingDirectory: URL?
     private var projectDirectory: URL?
+    /// The project root the running shell was started for.
+    private var shellProject: URL?
     private var currentDirectory: URL?
     private var respawnPolicy = TerminalRespawnPolicy()
 
@@ -89,9 +91,7 @@ public final class TerminalSession: ObservableObject {
         self.font = font
         self.foregroundColor = foregroundColor
         self.backgroundColor = backgroundColor
-        if let directory {
-            projectDirectory = directory
-        }
+        adoptProjectDirectory(directory)
 
         let view: LocalProcessTerminalView
         if let existing = terminalView {
@@ -123,7 +123,48 @@ public final class TerminalSession: ObservableObject {
     /// Records the active project directory for initial launch and future
     /// respawns without injecting `cd` keystrokes into a running shell.
     fileprivate func syncProjectDirectory(_ directory: URL?) {
+        adoptProjectDirectory(directory)
+        if terminalView == nil, let hostContainer, directory != nil {
+            mount(in: hostContainer, directory: directory, font: font,
+                  foregroundColor: foregroundColor, backgroundColor: backgroundColor)
+        }
+    }
+
+    /// A shell belongs to its project: closing the project ends it, and
+    /// another project root starts a fresh one there, so a command sent next
+    /// never runs in the old project or its SSH session.
+    private func adoptProjectDirectory(_ directory: URL?) {
+        guard directory != projectDirectory else { return }
         projectDirectory = directory
+        guard let old = terminalView, let shellProject, directory != shellProject else { return }
+        if let directory {
+            respawnPolicy.resetForExplicitAction()
+            replaceTerminalView(startingIn: directory)
+        } else {
+            Self.end(old)
+            terminalView = nil
+            isRunning = false
+            self.shellProject = nil
+        }
+    }
+
+    /// Ends a dropped view's shell and reaps it off the main thread. Closing
+    /// the pty hangs the shell up; one still alive after 2 s gets SIGKILL.
+    private static func end(_ view: LocalProcessTerminalView) {
+        view.processDelegate = nil
+        view.removeFromSuperview()
+        let pid = view.process.shellPid
+        view.terminate()
+        guard pid > 0 else { return }
+        DispatchQueue.global(qos: .utility).async {
+            var status: Int32 = 0
+            for _ in 0..<20 {
+                if waitpid(pid, &status, WNOHANG) != 0 { return }
+                usleep(100_000)
+            }
+            kill(pid, SIGKILL)
+            waitpid(pid, &status, 0)
+        }
     }
 
     fileprivate func unmount(from container: NSView) {
@@ -170,8 +211,7 @@ public final class TerminalSession: ObservableObject {
 
     private func replaceTerminalView(startingIn directory: URL) {
         if let old = terminalView {
-            old.processDelegate = nil
-            old.removeFromSuperview()
+            Self.end(old)
         }
         isRunning = false
         let frame = hostContainer?.bounds ?? NSRect(x: 0, y: 0, width: 480, height: 160)
@@ -190,6 +230,7 @@ public final class TerminalSession: ObservableObject {
             fallback: projectDirectory
         )
         currentDirectory = resolvedDirectory
+        shellProject = projectDirectory
         var environment = ProcessInfo.processInfo.environment
         environment["TERM"] = "xterm-256color"
         environment["COLORTERM"] = "truecolor"

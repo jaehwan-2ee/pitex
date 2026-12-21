@@ -109,12 +109,33 @@ final class AgentSessionHistoryTests: XCTestCase {
         XCTAssertNil(try title(of: [header, prompt], project: "/tmp/project-b"))
         // The first prompt decides: later lines, even broken ones, are never reached.
         XCTAssertEqual(try title(of: [header, prompt, "{not json"]), "Fix équation 2")
-        // Nothing past `limit` counts.
+        // Only the first `maxLines` lines count.
         let url = directory.appendingPathComponent("long.jsonl")
         try Data(([header] + Array(repeating: #"{"type":"note"}"#, count: 50) + [prompt]).joined(separator: "\n").utf8).write(to: url)
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        XCTAssertNil(AgentSessionHistory.sessionTitle(reading: handle, expectedProjectPath: nil, limit: 100))
+        XCTAssertNil(AgentSessionHistory.sessionTitle(reading: handle, expectedProjectPath: nil, maxLines: 20))
+        try handle.seek(toOffset: 0)
+        XCTAssertEqual(AgentSessionHistory.sessionTitle(reading: handle, expectedProjectPath: nil), "Fix équation 2")
+    }
+
+    func testSessionTitleFindsAFirstPromptCarryingALargeInlineImage() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-title-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let header = #"{"type":"session","cwd":"/tmp/project-a"}"#
+        func first(imageBytes: Int, maxLineBytes: Int = AgentStdoutAssembler.defaultMaxLineBytes) throws -> String? {
+            let blob = String(repeating: "A", count: imageBytes)
+            let message = #"{"type":"message","message":{"role":"user","content":[{"type":"image","data":"\#(blob)"},{"type":"text","text":"What is this?"}]}}"#
+            try Data([header, message].joined(separator: "\n").utf8).write(to: url)
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            return AgentSessionHistory.sessionTitle(reading: handle, expectedProjectPath: "/tmp/project-a", maxLineBytes: maxLineBytes)
+        }
+        XCTAssertEqual(try first(imageBytes: 300 * 1024), "What is this?")
+        XCTAssertEqual(try first(imageBytes: 650 * 1024), "What is this?")
+        XCTAssertEqual(try first(imageBytes: 7 * 1024 * 1024), "What is this?")
+        // A line over the cap is skipped, so that chat has no title.
+        XCTAssertNil(try first(imageBytes: 4096, maxLineBytes: 1024))
     }
 
     func testAChatFolderUnderTheLegacyNameMovesToTheCurrentOneOnce() throws {
@@ -132,13 +153,75 @@ final class AgentSessionHistoryTests: XCTestCase {
         XCTAssertEqual(current.lastPathComponent, AgentSessionHistory.sessionDirectoryName(for: project))
         XCTAssertEqual(try String(contentsOf: current.appendingPathComponent("a.jsonl"), encoding: .utf8), "chat")
         XCTAssertFalse(fileManager.fileExists(atPath: legacy.path))
+    }
 
-        // A folder that already exists wins; a leftover legacy folder is not merged or removed.
+    func testLegacyChatsMergeIntoACurrentFolderThatAlreadyExists() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-sessions-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fileManager = FileManager.default
+        let project = "/Users/me/My Paper"
+        let legacy = base.appendingPathComponent("-Users-me-My-Paper", isDirectory: true)
+        let current = base.appendingPathComponent(AgentSessionHistory.sessionDirectoryName(for: project), isDirectory: true)
         try fileManager.createDirectory(at: legacy, withIntermediateDirectories: true)
-        try Data("old".utf8).write(to: legacy.appendingPathComponent("b.jsonl"))
+        try fileManager.createDirectory(at: current, withIntermediateDirectories: true)
+        try Data("old-b".utf8).write(to: legacy.appendingPathComponent("b.jsonl"))
+        try Data("old-shared".utf8).write(to: legacy.appendingPathComponent("shared.jsonl"))
+        try Data("new-shared".utf8).write(to: current.appendingPathComponent("shared.jsonl"))
+        func index(_ sessions: [String: String]) throws -> Data {
+            try JSONSerialization.data(withJSONObject: [
+                "version": 1,
+                "sessions": sessions.mapValues { ["threadId": $0, "updatedAt": "2026-01-01T00:00:00Z"] },
+            ])
+        }
+        func threads(in directory: URL) throws -> [String: String] {
+            let data = try Data(contentsOf: directory.appendingPathComponent("codex-session-index.json"))
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let sessions = try XCTUnwrap(object["sessions"] as? [String: [String: Any]])
+            return sessions.compactMapValues { $0["threadId"] as? String }
+        }
+        try index(["claude-a.jsonl": "t-legacy-a", "/old/Paper/claude-c.jsonl": "t-legacy-c", "claude-n.jsonl": "t-legacy-n"])
+            .write(to: legacy.appendingPathComponent("codex-session-index.json"))
+        try index(["claude-n.jsonl": "t-new-n"]).write(to: current.appendingPathComponent("codex-session-index.json"))
+
         XCTAssertEqual(AgentSessionHistory.sessionDirectory(for: project, in: base), current)
-        XCTAssertTrue(fileManager.fileExists(atPath: legacy.appendingPathComponent("b.jsonl").path))
-        XCTAssertFalse(fileManager.fileExists(atPath: current.appendingPathComponent("b.jsonl").path))
+        XCTAssertEqual(try String(contentsOf: current.appendingPathComponent("b.jsonl"), encoding: .utf8), "old-b")
+        XCTAssertEqual(try String(contentsOf: current.appendingPathComponent("shared.jsonl"), encoding: .utf8), "new-shared")
+        XCTAssertEqual(try threads(in: current), [
+            "claude-a.jsonl": "t-legacy-a", "/old/Paper/claude-c.jsonl": "t-legacy-c", "claude-n.jsonl": "t-new-n",
+        ])
+        // The conflicting chat stays behind, so the legacy folder stays; nothing more moves.
+        XCTAssertEqual(try fileManager.contentsOfDirectory(atPath: legacy.path), ["shared.jsonl"])
+
+        try fileManager.removeItem(at: legacy.appendingPathComponent("shared.jsonl"))
+        XCTAssertEqual(AgentSessionHistory.sessionDirectory(for: project, in: base), current)
+        XCTAssertFalse(fileManager.fileExists(atPath: legacy.path))
+    }
+
+    func testLegacyIndexWithoutACurrentOneIsCopiedAndAnUnreadableCurrentOneIsKept() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-sessions-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fileManager = FileManager.default
+        let project = "/Users/me/My Paper"
+        let legacy = base.appendingPathComponent("-Users-me-My-Paper", isDirectory: true)
+        let current = base.appendingPathComponent(AgentSessionHistory.sessionDirectoryName(for: project), isDirectory: true)
+        try fileManager.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: current, withIntermediateDirectories: true)
+        let legacyIndex = Data(#"{"version":1,"sessions":{"claude-a.jsonl":{"threadId":"t1","updatedAt":"x"}}}"#.utf8)
+        try legacyIndex.write(to: legacy.appendingPathComponent("codex-session-index.json"))
+
+        _ = AgentSessionHistory.sessionDirectory(for: project, in: base)
+        let copied = try String(contentsOf: current.appendingPathComponent("codex-session-index.json"), encoding: .utf8)
+        XCTAssertTrue(copied.contains("t1"))
+        XCTAssertFalse(fileManager.fileExists(atPath: legacy.path))
+
+        try fileManager.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try legacyIndex.write(to: legacy.appendingPathComponent("codex-session-index.json"))
+        try Data("{broken".utf8).write(to: current.appendingPathComponent("codex-session-index.json"))
+        _ = AgentSessionHistory.sessionDirectory(for: project, in: base)
+        XCTAssertEqual(try String(contentsOf: current.appendingPathComponent("codex-session-index.json"), encoding: .utf8), "{broken")
+        XCTAssertTrue(fileManager.fileExists(atPath: legacy.appendingPathComponent("codex-session-index.json").path))
     }
 
     func testAuthConfigFingerprintIgnoresOAuthTokenRefreshButDetectsLoginChanges() {

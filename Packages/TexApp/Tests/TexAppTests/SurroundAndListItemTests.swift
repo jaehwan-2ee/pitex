@@ -80,6 +80,8 @@ final class SurroundAndListItemTests: XCTestCase {
         XCTAssertEqual(continued?.1, ("\\begin{itemize}\n  \\item one\n  \\item " as NSString).length)
         XCTAssertEqual(newline("\\begin{description}\n\\item[A] x|")?.0, "\\begin{description}\n\\item[A] x\n\\item ")
         XCTAssertEqual(newline("\\begin{enumerate}\n\\item 한글|😀")?.0, "\\begin{enumerate}\n\\item 한글\n\\item 😀")
+        XCTAssertEqual(newline("\\begin{itemize}\r\n  \\item one|\r\n\\end{itemize}")?.0,
+                       "\\begin{itemize}\r\n  \\item one\r\n  \\item \r\n\\end{itemize}")
     }
 
     func testReturnOnAnEmptyItemLeavesTheList() {

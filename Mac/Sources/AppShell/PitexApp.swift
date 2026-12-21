@@ -324,6 +324,9 @@ final class WorkspaceModel: ObservableObject {
     }
     /// Relative paths the Workspace outline should reveal and select after a file op.
     @Published var workspaceSelectRequest: [String]?
+    /// Folders renamed or moved since the outline last rebuilt, so it keeps
+    /// them expanded under their new paths.
+    var workspaceFolderMoves: [(from: String, to: String)] = []
     /// Dedicated UndoManager for Workspace sidebar file operations (separate from editor text undo).
     /// Explicit per-operation grouping prevents async file operations from coalescing into one undo step.
     let workspaceUndoManager: UndoManager = {
@@ -588,7 +591,12 @@ final class WorkspaceModel: ObservableObject {
     /// Each in-project file with its project-relative path, in `projectFiles`
     /// order. Built with the tree so mentions, the agent context and Quick
     /// Open do not standardize every URL again on each use.
-    private(set) var projectRelativeFiles: [(url: URL, path: String)] = []
+    private(set) var projectRelativeFiles: [(url: URL, path: String)] = [] {
+        didSet { quickOpenItems = nil }
+    }
+    /// Quick Open's rows for a query, kept while the file list stands so a
+    /// publish during a build or sync does not filter and sort again.
+    private var quickOpenItems: (query: String, items: [NavigationItem])?
     @Published internal(set) var buildTargetMessage: String?
 
     /// Parsed-file cache handed to each refreshBuildTarget resolver so a
@@ -5015,11 +5023,14 @@ final class WorkspaceModel: ObservableObject {
     func navigationItems(_ prompt: NavigationPrompt, query: String) -> [NavigationItem] {
         switch prompt {
         case .quickOpen:
+            if let quickOpenItems, quickOpenItems.query == query { return quickOpenItems.items }
             var files: [String: URL] = [:]
             for (url, path) in projectRelativeFiles where Self.isSourceFile(url) { files[path] = url }
-            return QuickOpen.filter(query: query, candidates: Array(files.keys)).map {
+            let items = QuickOpen.filter(query: query, candidates: Array(files.keys)).map {
                 NavigationItem(id: $0, title: $0, file: files[$0])
             }
+            quickOpenItems = (query, items)
+            return items
         case .goToSymbol:
             let activeName = activeDocumentURL?.lastPathComponent ?? ""
             let top = outlineItems.map(\.level).min() ?? 0
@@ -6470,7 +6481,7 @@ private struct WorkspaceCommandContent: Commands {
                 .keyboardShortcut(shortcut("comment"))
                 .disabled(workspace.documentSaveState == nil)
             Button("command.toggle_fold") { workspace.toggleFoldAtCaret() }
-                .keyboardShortcut("[", modifiers: [.command, .option])
+                .keyboardShortcut(shortcut("togglefold"))
                 .disabled(workspace.documentSaveState == nil)
             Button("command.add_next_occurrence") {
                 NotificationCenter.default.post(name: .pitexAddNextOccurrence, object: nil)
@@ -6483,13 +6494,13 @@ private struct WorkspaceCommandContent: Commands {
             .keyboardShortcut(shortcut("selectalloccurrences"))
             .disabled(workspace.documentSaveState == nil)
             Button("command.format_document") { workspace.formatActiveDocument() }
-                .keyboardShortcut("f", modifiers: [.shift, .option])
+                .keyboardShortcut(shortcut("formatdocument"))
                 .disabled(!workspace.canFormatActiveDocument)
             Button("command.check_grammar") { workspace.checkGrammar() }
                 .disabled(workspace.documentSaveState == nil || !languageToolEnabled)
             Divider()
             Button("command.go_to_line") { workspace.navigationPrompt = .goToLine }
-                .keyboardShortcut("l")
+                .keyboardShortcut(shortcut("gotoline"))
                 .disabled(workspace.environment == nil)
             Button("command.go_to_symbol") { workspace.navigationPrompt = .goToSymbol }
                 .keyboardShortcut(shortcut("gotosymbol"))
@@ -6497,10 +6508,10 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.go_to_definition") {
                 workspace.routeEditorKey(NSF12FunctionKey) { Task { await workspace.goToDefinition() } }
             }
-                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF12FunctionKey)!)), modifiers: [])
+                .keyboardShortcut(shortcut("gotodefinition"))
                 .disabled(workspace.environment == nil)
             Button("command.rename_label") { workspace.routeEditorKey(NSF2FunctionKey) { workspace.beginRenameLabel() } }
-                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF2FunctionKey)!)), modifiers: [])
+                .keyboardShortcut(shortcut("renamelabel"))
                 .disabled(workspace.environment == nil)
             Divider()
             Button("command.zotero_cite") { workspace.insertCitationFromZotero() }
@@ -6517,7 +6528,7 @@ private struct WorkspaceCommandContent: Commands {
                 Button(LocalizedStringKey(command.title)) {
                     workspace.surroundSelection(prefix: command.prefix, suffix: command.suffix)
                 }
-                .keyboardShortcut(command.key.map { KeyboardShortcut(KeyEquivalent($0), modifiers: [.command, .shift]) })
+                .keyboardShortcut(command.key == nil ? nil : shortcut(command.title))
                 .disabled(workspace.documentSaveState == nil)
             }
             Divider()
@@ -6578,10 +6589,10 @@ private struct WorkspaceCommandContent: Commands {
                 .disabled(!workspace.hasProject)
             Divider()
             Button("command.focus_next_pane") { workspace.focusPane(forward: true) }
-                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF6FunctionKey)!)), modifiers: [])
+                .keyboardShortcut(shortcut("focusnextpane"))
                 .disabled(!workspace.hasProject)
             Button("command.focus_previous_pane") { workspace.focusPane(forward: false) }
-                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF6FunctionKey)!)), modifiers: [.shift])
+                .keyboardShortcut(shortcut("focuspreviouspane"))
                 .disabled(!workspace.hasProject)
             Divider()
             Button("command.fold_all") { workspace.setAllFolded(true) }

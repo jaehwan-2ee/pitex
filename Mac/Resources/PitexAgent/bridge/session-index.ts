@@ -109,8 +109,9 @@ export function saveIndex(
  * never hangs. An index that does not parse is kept as `<index>.<time>.bad`, and one that cannot
  * be read right now is left alone and this update skipped, so neither is overwritten.
  * A change that writes many files calls `stillWorking` between them, so its lock never looks stale.
+ * Returns false when the index could not be read and the update was skipped.
  */
-function updateIndex(sessionDir: string, change: (index: SessionIndex, stillWorking: () => void) => boolean): void {
+function updateIndex(sessionDir: string, change: (index: SessionIndex, stillWorking: () => void) => boolean): boolean {
   mkdirSync(sessionDir, { recursive: true });
   const target = indexPath(sessionDir);
   const lock = `${target}.lock`;
@@ -137,7 +138,7 @@ function updateIndex(sessionDir: string, change: (index: SessionIndex, stillWork
     try {
       text = retryTransientFs(() => readFileSync(target, "utf8"));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
     }
     const parsed = text === null ? null : parseIndex(text);
     if (text !== null && !parsed) retryTransientFs(() => renameSync(target, `${target}.${Date.now()}.bad`));
@@ -153,6 +154,7 @@ function updateIndex(sessionDir: string, change: (index: SessionIndex, stillWork
       stillWorking();
       saveIndex(sessionDir, index);
     }
+    return true;
   } finally {
     if (locked) {
       try {
@@ -190,7 +192,7 @@ export function rememberSession(
   mode?: string,
   todos?: TodoItem[] | null,
   resumeAt?: string | null
-): void {
+): boolean {
   const key = sessionKey(sessionPath);
   const record = {
     threadId,
@@ -204,8 +206,8 @@ export function rememberSession(
     const { updatedAt: _, ...stored } = index.sessions[key] ?? { updatedAt: "" };
     return isDeepStrictEqual(stored, record);
   };
-  if (unchanged(loadIndex(sessionDir))) return;
-  updateIndex(sessionDir, (index) => {
+  if (unchanged(loadIndex(sessionDir))) return true;
+  return updateIndex(sessionDir, (index) => {
     if (unchanged(index)) return false;
     for (const storedKey of Object.keys(index.sessions)) {
       if (storedKey !== key && basename(storedKey) === key) delete index.sessions[storedKey];

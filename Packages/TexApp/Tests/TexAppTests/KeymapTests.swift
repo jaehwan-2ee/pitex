@@ -1,3 +1,4 @@
+import EditorMacAdapter
 import SettingsFeature
 import XCTest
 
@@ -107,10 +108,28 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(Set(defaults).count, defaults.count)
     }
 
+    /// A menu shortcut that used to be fixed, such as ⌘L, is a conflict like any other.
+    func testBindingAFormerlyFixedMenuShortcutDisplacesItsCommand() {
+        var keymap = Keymap()
+        XCTAssertEqual(keymap.assign(shortcut("cmd+l"), to: "build"), ["gotoline"])
+        XCTAssertNil(keymap.shortcut(for: "gotoline"))
+        XCTAssertEqual(keymap.assign(shortcut("cmd+shift+b"), to: "save"), ["command.format_bold"])
+    }
+
+    /// Every Format menu entry with a letter has a keymap row under its title.
+    func testFormatMenuShortcutsLiveInTheKeymap() {
+        let ids = Set(Keymap.commands.map(\.id))
+        for command in SurroundCommand.format where command.key != nil {
+            XCTAssertTrue(ids.contains(command.title), command.title)
+        }
+    }
+
     /// Every E command with a default shortcut lives in `Keymap.commands`.
     func testEveryDefaultShortcutCommandIsInTable() {
         let ids = Set(Keymap.commands.map(\.id))
-        for required in ["foldall", "unfoldall", "addnextoccurrence", "selectalloccurrences", "spliteditor"] {
+        for required in ["foldall", "unfoldall", "addnextoccurrence", "selectalloccurrences", "spliteditor",
+                         "togglefold", "formatdocument", "gotoline", "gotodefinition", "renamelabel",
+                         "focusnextpane", "focuspreviouspane"] {
             XCTAssertTrue(ids.contains(required), "Missing keybinding row for \(required)")
         }
     }

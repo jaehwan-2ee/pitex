@@ -107,6 +107,7 @@
    "dependencies": [
     "EditorFeature",
     "DocumentSessionCore",
+    "LanguageCore",
     "AppPorts"
    ]
   },

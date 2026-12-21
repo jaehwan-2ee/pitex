@@ -7,13 +7,16 @@
 // Run with the rest of the bridge suite: node --test Mac/Resources/PitexAgent/bridge/test.ts
 
 import assert from "node:assert/strict";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import type { AdapterHost } from "./adapter.ts";
-import { AcpAdapter, cliLaunchSpec, cliSettingsRelativePath, findCli } from "./acp-adapter.ts";
+import { AcpAdapter, AcpRpc, MAX_LINE_CHARS, cliLaunchSpec, cliSettingsRelativePath, findCli } from "./acp-adapter.ts";
 import {
   approvalFromPermission,
   approvalKey,
@@ -138,6 +141,11 @@ function prompt(msg) {
       update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Late reply" } });
       update({ sessionUpdate: "usage_update", used: 10, size: 100 });
     }, 900);
+    return;
+  }
+  if (text.startsWith("crash")) {
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Partial" } });
+    setTimeout(() => process.exit(1), 30);
     return;
   }
   if (text.startsWith("usage")) {
@@ -1401,6 +1409,87 @@ test("resume degrades when the CLI does not advertise loadSession", { timeout: 2
   } finally {
     await shutdown(booted);
   }
+});
+
+test("an agy that exits mid-turn still ends the turn and reports the failure", { timeout: 20_000 }, async () => {
+  const booted = await boot();
+  const { adapter, host, events } = booted;
+  try {
+    await adapter.handleCommand({ type: "prompt", id: "p", message: "crash now" }, host);
+    await waitUntil("agent_end", () => count(events, "agent_end") === 1);
+    assert.equal(count(events, "turn_end"), 1);
+    assert.ok(events.findIndex((event) => event.type === "turn_end") < events.findIndex((event) => event.type === "agent_end"));
+    assert.ok(events.some((event) => event.type === "extension_error"));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(count(events, "agent_end"), 1);
+  } finally {
+    await shutdown(booted);
+  }
+});
+
+test("the bridge stops its CLI and removes its temp folder on SIGTERM and SIGHUP", { skip: process.platform === "win32", timeout: 30_000 }, async () => {
+  for (const signal of ["SIGTERM", "SIGHUP"] as const) {
+    const prepared = prepare();
+    const bridge = spawn(process.execPath, [fileURLToPath(new URL("./cli.ts", import.meta.url))], {
+      cwd: prepared.project,
+      env: { ...prepared.env, PITEX_CLI_ADAPTER: "agy", PITEX_SESSION_DIR: prepared.sessionDir },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    let output = "";
+    bridge.stdout.on("data", (chunk) => (output += chunk));
+    const exited = new Promise<[number | null, string | null]>((resolve) => bridge.on("exit", (code, sig) => resolve([code, sig])));
+    try {
+      bridge.stdin.write('{"type":"get_state","id":"s"}\n');
+      await waitUntil("the bridge to start", () => output.includes('"command":"get_state"'));
+      const cliDir = traffic(prepared.record).find((line) => line._spawn)?._spawn.cliDir as string;
+      assert.ok(existsSync(cliDir));
+      bridge.kill(signal);
+      assert.deepEqual(await exited, [0, null], signal);
+      assert.equal(existsSync(cliDir), false, `${signal} removes the per-process settings folder`);
+    } finally {
+      bridge.kill("SIGKILL");
+      rmSync(prepared.dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function rpcOver(received: string[]): { rpc: AcpRpc; push: (chunk: string) => void } {
+  const stdout = Object.assign(new EventEmitter(), { setEncoding() {} });
+  const child = Object.assign(new EventEmitter(), { stdout, stdin: new EventEmitter() }) as unknown as ChildProcessWithoutNullStreams;
+  const rpc = new AcpRpc("agy", child, (method) => received.push(method), () => {});
+  return { rpc, push: (chunk) => stdout.emit("data", chunk) };
+}
+
+test("AcpRpc joins a line split across chunks and drops one over the host's line cap", () => {
+  const received: string[] = [];
+  const { push } = rpcOver(received);
+  push('{"method":"a","par');
+  push('ams":{}}\n\n{"method":"b"}\r\n{"method":"c"}');
+  push("\n");
+  assert.deepEqual(received, ["a", "b", "c"]);
+
+  received.length = 0;
+  const block = "x".repeat(1024 * 1024);
+  push('{"method":"huge","params":{"pad":"');
+  for (let i = 0; i <= MAX_LINE_CHARS / block.length; i++) push(block);
+  push('"}}\n{"method":"after"}\n');
+  assert.deepEqual(received, ["after"]);
+
+  received.length = 0;
+  push(`{"method":"huge","params":{"pad":"${"x".repeat(MAX_LINE_CHARS)}"}}\n{"method":"again"}\n`);
+  assert.deepEqual(received, ["again"]);
+});
+
+test("AcpRpc reads one long line in small chunks in linear time", () => {
+  const received: string[] = [];
+  const { push } = rpcOver(received);
+  const started = Date.now();
+  push('{"method":"long","params":{"pad":"');
+  const piece = "x".repeat(4096);
+  for (let i = 0; i < 4096; i++) push(piece);
+  push('"}}\n');
+  assert.deepEqual(received, ["long"]);
+  assert.ok(Date.now() - started < 1000, `took ${Date.now() - started} ms`);
 });
 
 test("a session update after abort does not reopen the turn", { timeout: 20_000 }, async () => {

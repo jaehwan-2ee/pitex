@@ -81,12 +81,24 @@ public struct CaretSet: Equatable {
             ranges[primaryIndex] = word
             return CaretSet(ranges: ranges, primaryIndex: primaryIndex)
         }
-        let found = Self.occurrences(of: text.substring(with: primary), in: text)
+        let needle = text.substring(with: primary)
         let isFree = { (candidate: NSRange) in
             !ranges.contains { $0.length > 0 && candidate.location < NSMaxRange($0) && $0.location < NSMaxRange(candidate) }
         }
-        let after = found.filter { $0.location >= NSMaxRange(primary) }
-        guard let next = (after + found).first(where: isFree) else { return self }
+        // The first free occurrence starting in `start..<end`, overlapping ones included.
+        func firstFree(from start: Int, before end: Int) -> NSRange? {
+            var from = start
+            while from < end {
+                let match = text.range(of: needle, options: .literal, range: NSRange(location: from, length: text.length - from))
+                guard match.location != NSNotFound, match.location < end else { return nil }
+                if isFree(match) { return match }
+                from = match.location + 1
+            }
+            return nil
+        }
+        // Forward from the primary, then once around from the top.
+        guard let next = firstFree(from: NSMaxRange(primary), before: text.length)
+                ?? firstFree(from: 0, before: NSMaxRange(primary)) else { return self }
         return CaretSet(ranges: ranges + [next], primaryIndex: ranges.count)
     }
 
@@ -111,6 +123,15 @@ public struct CaretSet: Equatable {
             selected.append(range)
         }
         return CaretSet(ranges: selected, primaryIndex: index)
+    }
+
+    /// The set after an input method replaced the primary with its marked
+    /// text at `marked`: carets after the primary move with it.
+    public func replacingPrimary(with marked: NSRange) -> CaretSet {
+        let end = NSMaxRange(primary), shift = NSMaxRange(marked) - end
+        var next = ranges.map { $0.location >= end ? NSRange(location: $0.location + shift, length: $0.length) : $0 }
+        next[primaryIndex] = marked
+        return CaretSet(ranges: next, primaryIndex: primaryIndex)
     }
 
     public func inserting(_ string: String) -> (edits: [Edit], carets: CaretSet) {

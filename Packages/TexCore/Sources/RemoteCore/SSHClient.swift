@@ -102,6 +102,9 @@ public struct SSHCommandResult: Sendable {
     public let status: Int32
     public let standardOutput: Data
     public let standardError: Data
+    /// ssh was ended because stdout reached `maxStdoutBytes`; its exit status
+    /// (255 for a signalled ssh) says nothing about the connection then.
+    public var truncated = false
 
     public var stdoutText: String { String(decoding: standardOutput, as: UTF8.self) }
     public var stderrText: String { String(decoding: standardError, as: UTF8.self) }
@@ -207,7 +210,7 @@ public struct SSHClient: Sendable {
         let result = try await ProcessPipe.run(executable: sshExecutable, arguments: argv,
                                                input: input, inputFile: inputFile, outputFile: outputFile,
                                                timeout: timeout, maxStdoutBytes: maxStdoutBytes)
-        if result.status == 255 {
+        if result.status == 255, !result.truncated {
             throw SSHError.connection(Self.firstLine(result.stderrText) ?? "ssh exited with status 255")
         }
         return result

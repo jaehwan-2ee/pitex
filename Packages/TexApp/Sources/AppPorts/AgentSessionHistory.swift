@@ -85,19 +85,71 @@ public enum AgentSessionHistory {
         String(standardizedPath.map { $0.isLetter || $0.isNumber ? $0 : "-" })
     }
 
+    /// The bridge's per-project map from a session file to its CLI conversation id.
+    static let sessionIndexName = "codex-session-index.json"
+
     /// The saved-sessions folder of the project at `standardizedPath` under `base`. A folder
-    /// still under the legacy name moves to the current one once, so earlier chats stay listed.
+    /// still under the legacy name moves to the current one, or merges into it when the current
+    /// one exists too, so earlier chats stay listed. A move that fails is tried again next time.
     public static func sessionDirectory(
         for standardizedPath: String, in base: URL, fileManager: FileManager = .default
     ) -> URL {
         let directory = base.appendingPathComponent(sessionDirectoryName(for: standardizedPath), isDirectory: true)
         let legacy = base.appendingPathComponent(legacySessionDirectoryName(for: standardizedPath), isDirectory: true)
-        if legacy != directory,
-           !fileManager.fileExists(atPath: directory.path),
-           fileManager.fileExists(atPath: legacy.path) {
-            try? fileManager.moveItem(at: legacy, to: directory)
+        guard legacy != directory, fileManager.fileExists(atPath: legacy.path) else { return directory }
+        if !fileManager.fileExists(atPath: directory.path),
+           (try? fileManager.moveItem(at: legacy, to: directory)) != nil {
+            return directory
         }
+        mergeLegacySessions(from: legacy, into: directory, fileManager: fileManager)
         return directory
+    }
+
+    /// Moves each legacy chat the current folder lacks, adds the legacy index entries the current
+    /// index lacks, and removes the legacy folder once nothing is left in it.
+    private static func mergeLegacySessions(from legacy: URL, into directory: URL, fileManager: FileManager) {
+        guard (try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)) != nil else { return }
+        let names = (try? fileManager.contentsOfDirectory(atPath: legacy.path)) ?? []
+        for name in names where name.hasSuffix(".jsonl") {
+            let target = directory.appendingPathComponent(name)
+            if !fileManager.fileExists(atPath: target.path) {
+                try? fileManager.moveItem(at: legacy.appendingPathComponent(name), to: target)
+            }
+        }
+        mergeLegacyIndex(from: legacy, into: directory, fileManager: fileManager)
+        if let rest = try? fileManager.contentsOfDirectory(atPath: legacy.path), rest.isEmpty {
+            try? fileManager.removeItem(at: legacy)
+        }
+    }
+
+    /// An index file that cannot be read, or the current one that cannot be parsed, stays as it is.
+    private static func mergeLegacyIndex(from legacy: URL, into directory: URL, fileManager: FileManager) {
+        func load(_ url: URL) -> [String: Any]? {
+            guard let data = fileManager.contents(atPath: url.path),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  object["version"] as? Int == 1, object["sessions"] is [String: Any] else { return nil }
+            return object
+        }
+        let legacyFile = legacy.appendingPathComponent(sessionIndexName)
+        let currentFile = directory.appendingPathComponent(sessionIndexName)
+        guard let old = load(legacyFile) else { return }
+        var index: [String: Any] = ["version": 1, "sessions": [String: Any]()]
+        if fileManager.fileExists(atPath: currentFile.path) {
+            guard let current = load(currentFile) else { return }
+            index = current
+        }
+        var sessions = index["sessions"] as? [String: Any] ?? [:]
+        let known = Set(sessions.keys.map { URL(fileURLWithPath: $0).lastPathComponent })
+        let missing = (old["sessions"] as? [String: Any] ?? [:])
+            .filter { !known.contains(URL(fileURLWithPath: $0.key).lastPathComponent) }
+        if !missing.isEmpty {
+            sessions.merge(missing) { current, _ in current }
+            index["sessions"] = sessions
+            guard let data = try? JSONSerialization.data(
+                withJSONObject: index, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            ), (try? data.write(to: currentFile, options: .atomic)) != nil else { return }
+        }
+        try? fileManager.removeItem(at: legacyFile)
     }
 
     /// Extracts a session's display title from the head of a `.jsonl` transcript.
@@ -117,29 +169,27 @@ public enum AgentSessionHistory {
 
     /// `sessionTitle(fromJSONLHead:)` for a file, reading `chunkSize` bytes at a time and
     /// stopping at the first line that decides the title, so a long transcript is not loaded.
-    /// Only the first `limit` bytes count, as in the head the list used to read whole.
+    /// Only the first `maxLines` lines count, and a line may run up to `maxLineBytes`, because
+    /// pi stores a first message's images inline. A longer line is skipped.
     public static func sessionTitle(
         reading handle: FileHandle,
         expectedProjectPath: String? = nil,
-        limit: Int = 512 * 1024,
+        maxLines: Int = 128,
+        maxLineBytes: Int = AgentStdoutAssembler.defaultMaxLineBytes,
         chunkSize: Int = 16 * 1024
     ) -> String? {
         var scan = TitleScan(expectedProjectPath: expectedProjectPath)
-        var buffer = Data()
-        var consumed = 0
-        while consumed < limit,
-              let chunk = try? handle.read(upToCount: min(chunkSize, limit - consumed)), !chunk.isEmpty {
-            consumed += chunk.count
-            buffer.append(chunk)
-            var start = buffer.startIndex
-            while let end = buffer[start...].firstIndex(of: 0x0A) {
-                if let verdict = scan.feed(Data(buffer[start..<end])) { return verdict.title }
-                start = end + 1
+        var assembler = AgentStdoutAssembler(maxLineBytes: maxLineBytes)
+        var seen = 0
+        while seen < maxLines, let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty {
+            for item in assembler.append(chunk) {
+                seen += 1
+                if case .line(let line) = item, let verdict = scan.feed(line) { return verdict.title }
+                if seen == maxLines { return scan.fallback }
             }
-            buffer.removeSubrange(buffer.startIndex..<start)
         }
-        // A last line without a newline; a line cut by `limit` fails to parse and is skipped.
-        if let verdict = scan.feed(buffer) { return verdict.title }
+        // A last line without a newline.
+        if seen < maxLines, let verdict = scan.feed(assembler.buffered) { return verdict.title }
         return scan.fallback
     }
 

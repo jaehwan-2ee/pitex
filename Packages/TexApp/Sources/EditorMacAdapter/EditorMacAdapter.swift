@@ -1,6 +1,7 @@
 import AppPorts
 import EditorFeature
 import Foundation
+import LanguageCore
 
 #if os(macOS)
 import AppKit
@@ -236,14 +237,26 @@ private final class SessionTextView: NSTextView {
 
     override func doCommand(by selector: Selector) {
         if isCompleting { completionHandledInput = true }
+        if !isCompleting, multiCaretCommand?(selector) == true { return }
         super.doCommand(by: selector)
     }
+
+    /// With several carets, text the view commits (typing or an input
+    /// method's composition) and editing commands go to every caret.
+    /// True = handled.
+    var multiCaretText: (@MainActor (String) -> Bool)?
+    var multiCaretCommand: (@MainActor (Selector) -> Bool)?
 
     /// Auto-closes delimiters typed from the keyboard (`EditorText.pairAction`).
     /// Paste, drops, completion and IME commits never reach this path.
     var completesDelimiters = true
 
     override func insertText(_ insertString: Any, replacementRange: NSRange) {
+        if !isCompleting, replacementRange.location == NSNotFound || hasMarkedText(),
+           let text = (insertString as? String) ?? (insertString as? NSAttributedString)?.string,
+           multiCaretText?(text) == true {
+            return
+        }
         guard let typed = (insertString as? String) ?? (insertString as? NSAttributedString)?.string,
               typed.utf16.count == 1, let character = typed.first,
               replacementRange.location == NSNotFound, applyPairAction(typed: character) else {
@@ -342,7 +355,8 @@ private final class SessionTextView: NSTextView {
             scrollRangeToVisible(edit.selection)
             return
         }
-        insertText(EditorText.newlineInsertion(lineBeforeCaret: lineBeforeCaret()), replacementRange: selectedRange())
+        insertText(EditorText.newlineInsertion(lineBeforeCaret: lineBeforeCaret(), lineBreak: TeXSourceScan.lineBreak(in: string)),
+                   replacementRange: selectedRange())
     }
 
     /// The caret line's text before the selection start.
@@ -551,6 +565,16 @@ private final class SessionTextView: NSTextView {
         guard super.becomeFirstResponder() else { return false }
         onBecomeFirstResponder?()
         return true
+    }
+
+    /// A tab's text view outlives the scroll view it is mounted in, and the
+    /// find bar lives in that scroll view: a remount needs a new controller.
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        if let findController, findController.scrollView !== enclosingScrollView {
+            findController.isFindBarVisible = false
+            self.findController = nil
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -852,6 +876,16 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// Saves a pasted clipboard image; see `SessionTextView.imagePasteHandler`.
     public var onImagePaste: (@MainActor (_ png: Data, _ selection: NSRange) -> Bool)? {
         didSet { sessionTextView.imagePasteHandler = onImagePaste }
+    }
+
+    /// Several carets: committed text and editing commands (newline, tab,
+    /// deletes) reach every caret; see `SessionTextView.multiCaretText`.
+    public var onMultiCaretText: (@MainActor (String) -> Bool)? {
+        didSet { sessionTextView.multiCaretText = onMultiCaretText }
+    }
+
+    public var onMultiCaretCommand: (@MainActor (Selector) -> Bool)? {
+        didSet { sessionTextView.multiCaretCommand = onMultiCaretCommand }
     }
 
     /// Runs when the text view takes keyboard focus, e.g. a click into the
@@ -1552,8 +1586,8 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         EditorText.tabInsertion(lineBeforeCaret: lineBeforeCaret, tabWidth: tabWidth, insertsSpaces: insertsSpaces)
     }
 
-    public nonisolated static func newlineInsertion(lineBeforeCaret: String) -> String {
-        EditorText.newlineInsertion(lineBeforeCaret: lineBeforeCaret)
+    public nonisolated static func newlineInsertion(lineBeforeCaret: String, lineBreak: String) -> String {
+        EditorText.newlineInsertion(lineBeforeCaret: lineBeforeCaret, lineBreak: lineBreak)
     }
 
     /// Format menu: wraps or unwraps the selection; see `EditorText.surroundEdit`.
@@ -1601,8 +1635,8 @@ public final class EditorMacAdapter {
         EditorText.tabInsertion(lineBeforeCaret: lineBeforeCaret, tabWidth: tabWidth, insertsSpaces: insertsSpaces)
     }
 
-    public nonisolated static func newlineInsertion(lineBeforeCaret: String) -> String {
-        EditorText.newlineInsertion(lineBeforeCaret: lineBeforeCaret)
+    public nonisolated static func newlineInsertion(lineBeforeCaret: String, lineBreak: String) -> String {
+        EditorText.newlineInsertion(lineBeforeCaret: lineBeforeCaret, lineBreak: lineBreak)
     }
 
     public nonisolated static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {

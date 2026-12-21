@@ -1,5 +1,6 @@
 import EditorFeature
 import Foundation
+import LanguageCore
 
 public struct LineCommentEdit: Equatable {
     public var range: NSRange
@@ -142,7 +143,7 @@ enum EditorText {
             return SelectionEdit(range: NSRange(location: markerStart, length: lineEnd - markerStart), replacement: "",
                                  selection: NSRange(location: markerStart, length: 0))
         }
-        let insert = "\n" + nsText.substring(with: NSRange(location: lineStart, length: markerStart - lineStart)) + "\\item "
+        let insert = TeXSourceScan.lineBreak(in: text) + nsText.substring(with: NSRange(location: lineStart, length: markerStart - lineStart)) + "\\item "
         let caretAfter = caret + (insert as NSString).length
         return SelectionEdit(range: NSRange(location: caret, length: 0), replacement: insert,
                              selection: NSRange(location: caretAfter, length: 0))
@@ -169,10 +170,11 @@ enum EditorText {
         return String(repeating: " ", count: width - column % width)
     }
 
-    /// What Return types: a newline plus the leading whitespace of the
-    /// caret's line up to the caret (auto-indent, as GtkSourceView does).
-    static func newlineInsertion(lineBeforeCaret: String) -> String {
-        "\n" + lineBeforeCaret.prefix { $0 == " " || $0 == "\t" }
+    /// What Return types: the document's line break plus the leading
+    /// whitespace of the caret's line up to the caret (auto-indent, as
+    /// GtkSourceView does).
+    static func newlineInsertion(lineBeforeCaret: String, lineBreak: String) -> String {
+        lineBreak + lineBeforeCaret.prefix { $0 == " " || $0 == "\t" }
     }
 
     /// Indents (or outdents) every line touched by `selection` by one tab,

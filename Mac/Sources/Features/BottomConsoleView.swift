@@ -295,16 +295,13 @@ struct BottomConsoleView: View {
 }
 
 /// The last filtered log: a body pass for any other workspace change reuses
-/// it instead of splitting a log of up to 4 MiB again.
+/// it, and a running build's flush filters only what it appended, instead of
+/// splitting a log of up to 4 MiB again.
 private final class FilteredLogMemo {
-    private var key: (log: String, query: String)?
-    private var result = ""
+    private var filter = BuildLogParser.Filter()
 
     func lines(of log: String, matching query: String) -> String {
-        if let key, key.log == log, key.query == query { return result }
-        result = BuildLogParser.lines(of: log, matching: query)
-        key = (log, query)
-        return result
+        filter.lines(of: log, matching: query)
     }
 }
 

@@ -491,6 +491,28 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(BuildLogParser.lines(of: log, matching: "absent"), "")
     }
 
+    /// A growing log filtered piece by piece reads like the whole log filtered.
+    func testIncrementalLogFilterMatchesAFullFilter() {
+        var seed: UInt64 = 11
+        func random(_ bound: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int((seed >> 33) % UInt64(bound))
+        }
+        let pieces = ["Warn", "warning", "\n", "x", "ok\n", "\n\n", "한 warn", "WARNing\n"]
+        for _ in 0..<50 {
+            var filter = BuildLogParser.Filter()
+            var log = ""
+            var query = "warn"
+            for step in 0..<40 {
+                if random(10) == 0 { log = String(log.suffix(random(log.count + 1))) }
+                if step == 20 { query = "ok" }
+                log += pieces[random(pieces.count)]
+                XCTAssertEqual(filter.lines(of: log, matching: query), BuildLogParser.lines(of: log, matching: query), log)
+                XCTAssertEqual(filter.lines(of: log, matching: ""), log)
+            }
+        }
+    }
+
     /// GAP-10: magic comments pick the engine, the BibTeX, the spelling
     /// dictionary and shell escape; unknown values never reach a plan.
     func testMagicCommentsParseOnlyKnownValues() {
