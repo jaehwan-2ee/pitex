@@ -96,12 +96,13 @@ public enum AgentSessionHistory {
     ) -> URL {
         let directory = base.appendingPathComponent(sessionDirectoryName(for: standardizedPath), isDirectory: true)
         let legacy = base.appendingPathComponent(legacySessionDirectoryName(for: standardizedPath), isDirectory: true)
-        guard legacy != directory, fileManager.fileExists(atPath: legacy.path) else { return directory }
-        if !fileManager.fileExists(atPath: directory.path),
-           (try? fileManager.moveItem(at: legacy, to: directory)) != nil {
-            return directory
+        if legacy != directory, fileManager.fileExists(atPath: legacy.path) {
+            if fileManager.fileExists(atPath: directory.path)
+                || (try? fileManager.moveItem(at: legacy, to: directory)) == nil {
+                mergeLegacySessions(from: legacy, into: directory, fileManager: fileManager)
+            }
         }
-        mergeLegacySessions(from: legacy, into: directory, fileManager: fileManager)
+        dropDuplicateMirrors(in: directory, fileManager: fileManager)
         return directory
     }
 
@@ -122,49 +123,73 @@ public enum AgentSessionHistory {
         }
     }
 
+    private static func loadIndex(_ url: URL, fileManager: FileManager) -> [String: Any]? {
+        guard let data = fileManager.contents(atPath: url.path),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["version"] as? Int == 1, object["sessions"] is [String: Any] else { return nil }
+        return object
+    }
+
+    private static func writeIndex(_ index: [String: Any], to url: URL) -> Bool {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: index, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        ) else { return false }
+        return (try? data.write(to: url, options: .atomic)) != nil
+    }
+
     /// An index file that cannot be read, or the current one that cannot be parsed, stays as it is.
     private static func mergeLegacyIndex(from legacy: URL, into directory: URL, fileManager: FileManager) {
-        func load(_ url: URL) -> [String: Any]? {
-            guard let data = fileManager.contents(atPath: url.path),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  object["version"] as? Int == 1, object["sessions"] is [String: Any] else { return nil }
-            return object
-        }
         let legacyFile = legacy.appendingPathComponent(sessionIndexName)
         let currentFile = directory.appendingPathComponent(sessionIndexName)
-        guard let old = load(legacyFile) else { return }
+        guard let old = loadIndex(legacyFile, fileManager: fileManager) else { return }
         var index: [String: Any] = ["version": 1, "sessions": [String: Any]()]
         if fileManager.fileExists(atPath: currentFile.path) {
-            guard let current = load(currentFile) else { return }
+            guard let current = loadIndex(currentFile, fileManager: fileManager) else { return }
             index = current
         }
         var sessions = index["sessions"] as? [String: Any] ?? [:]
         let known = Set(sessions.keys.map { URL(fileURLWithPath: $0).lastPathComponent })
         let missing = (old["sessions"] as? [String: Any] ?? [:])
             .filter { !known.contains(URL(fileURLWithPath: $0.key).lastPathComponent) }
-        // 1.2.11 and 1.2.12 mirrored chats Pitex had started as bare `<prefix>-<threadId>.jsonl`
-        // files. The legacy chat of the same thread replaces such a mirror, so it is listed once.
-        for (key, record) in missing {
-            let name = URL(fileURLWithPath: key).lastPathComponent
-            guard let thread = (record as? [String: Any])?["threadId"] as? String, !thread.isEmpty,
-                  fileManager.fileExists(atPath: directory.appendingPathComponent(name).path) else { continue }
-            let mirror = "\(source(fileName: name))-\(thread).jsonl"
-            guard mirror != name else { continue }
-            for (currentKey, currentRecord) in sessions
-            where URL(fileURLWithPath: currentKey).lastPathComponent == mirror
-                && (currentRecord as? [String: Any])?["threadId"] as? String == thread {
-                sessions[currentKey] = nil
-                try? fileManager.removeItem(at: directory.appendingPathComponent(mirror))
-            }
-        }
         if !missing.isEmpty {
             sessions.merge(missing) { current, _ in current }
             index["sessions"] = sessions
-            guard let data = try? JSONSerialization.data(
-                withJSONObject: index, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            ), (try? data.write(to: currentFile, options: .atomic)) != nil else { return }
+            guard writeIndex(index, to: currentFile) else { return }
         }
         try? fileManager.removeItem(at: legacyFile)
+    }
+
+    /// 1.2.11 to 1.2.13 mirrored chats Pitex had started as bare `<prefix>-<threadId>.jsonl`
+    /// files, and 1.2.13 merged the legacy chats next to them (R10M-07). A mirror whose thread
+    /// another indexed chat holds on disk is a duplicate: it and its entry go, so the chat is
+    /// listed once. Without that chat file the mirror is the only copy and stays (R10L-03).
+    private static func dropDuplicateMirrors(in directory: URL, fileManager: FileManager) {
+        let file = directory.appendingPathComponent(sessionIndexName)
+        guard var index = loadIndex(file, fileManager: fileManager),
+              var sessions = index["sessions"] as? [String: Any] else { return }
+        func thread(_ record: Any) -> String? {
+            ((record as? [String: Any])?["threadId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        }
+        var replaced: [String: String] = [:]  // mirror file name → its thread
+        for (key, record) in sessions {
+            let name = URL(fileURLWithPath: key).lastPathComponent
+            guard let thread = thread(record) else { continue }
+            let mirror = "\(source(fileName: name))-\(thread).jsonl"
+            if mirror != name, fileManager.fileExists(atPath: directory.appendingPathComponent(name).path) {
+                replaced[mirror] = thread
+            }
+        }
+        var dropped: [String] = []
+        for (key, record) in sessions {
+            let name = URL(fileURLWithPath: key).lastPathComponent
+            guard let mirrorThread = replaced[name], thread(record) == mirrorThread else { continue }
+            sessions[key] = nil
+            dropped.append(name)
+        }
+        guard !dropped.isEmpty else { return }
+        index["sessions"] = sessions
+        guard writeIndex(index, to: file) else { return }
+        for name in dropped { try? fileManager.removeItem(at: directory.appendingPathComponent(name)) }
     }
 
     /// Extracts a session's display title from the head of a `.jsonl` transcript.

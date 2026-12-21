@@ -397,6 +397,13 @@ final class WorkspaceModel: ObservableObject {
             scheduleStructureRefresh()
             scheduleAutosave()
             noteLiveCompileEdit(oldValue: oldValue)
+            // R10M-04: an edit of `% !TEX program` changes the previews' engine.
+            if let documentSnapshot, let oldValue, documentSnapshot.documentID == oldValue.documentID,
+               documentSnapshot.contentHash != oldValue.contentHash,
+               TeXMagicComments.parseHeader(documentSnapshot.text).engine
+                != TeXMagicComments.parseHeader(oldValue.text).engine {
+                refreshEquationPreviewProfile()
+            }
         }
     }
     /// The active document's save state; nil while no document is open.
@@ -603,6 +610,8 @@ final class WorkspaceModel: ObservableObject {
     /// document activation doesn't re-read and re-parse every project
     /// .tex file. Keyed on FileStamp; cleared with the workspace.
     private var resolverDiskCache: [URL: TeXProjectResolver.DiskEntry] = [:]
+    /// The latest `refreshEquationPreviewProfile()` call; an older one that finishes later is dropped.
+    var equationProfileRequest = 0
     /// The retained PDF's stamp when a restore found it unchanged and still
     /// could not bind SyncTeX to it.
     private var unboundRetainedPDFStamp: (path: String, stamp: FileStamp)?
@@ -622,7 +631,7 @@ final class WorkspaceModel: ObservableObject {
             // work compiled under the old one is dead.
             performLiveRequests(liveScheduler.invalidate())
             // The exact equation preview follows the project's engine.
-            equationPreview?.setBuildCommand(buildCommandText)
+            refreshEquationPreviewProfile()
         }
     }
     /// Free-form terminal command run with ⌃⌘B, remembered per project.
@@ -776,6 +785,8 @@ final class WorkspaceModel: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.syncLiveScheduler()
+                // R10M-04: the engine setting and the fallback command pick the exact preview's engine.
+                self.refreshEquationPreviewProfile()
                 // A new completion model clears its "off" notice at once.
                 self.completion?.followModel(self.settings.aiAutocompletionModel.trimmingCharacters(in: .whitespacesAndNewlines))
             }
@@ -1773,7 +1784,6 @@ final class WorkspaceModel: ObservableObject {
             openDocuments = [initialURL]
             documentSnapshot = snapshot
             equationPreview.setDocument(initialURL)
-            equationPreview.setBuildCommand(buildCommandText)
             refreshBuildTarget()
             buildState = .unavailable("No build has run yet for this project.")
             syncTeXState = .unavailable(
@@ -3063,6 +3073,8 @@ final class WorkspaceModel: ObservableObject {
     private func restoreBuiltPreview() async {
         guard !isBuilding, let root = projectURL, let source = buildSourceURL(),
               let relative = try? Self.relativePath(for: source, root: root).rawValue else { return }
+        let context = projectGeneration
+        let epoch = syncTeXEpoch
         // An editing preview is session-owned (its artifacts may already be
         // released) — it is never re-read as a project build output.
         if let retained = retainedPDF, retained.isEmbeddedPreview, retained.sourceTarget == relative { return }
@@ -3112,6 +3124,10 @@ final class WorkspaceModel: ObservableObject {
                 continue
             }
         }
+        // R10M-05: a target switch, a build or a project change during the
+        // read owns the preview now; this PDF belongs to the old state.
+        guard projectGeneration == context, projectURL == root, syncTeXEpoch == epoch, !isBuilding,
+              buildSourceURL() == source else { return }
         if let oversizedCandidate {
             latestBuiltPDF = BuiltPDF(path: oversizedCandidate, source: relative)
             retainedPDF = nil
@@ -4700,6 +4716,8 @@ final class WorkspaceModel: ObservableObject {
                     )) != nil else { throw failure }
                     // A background tab: its later save is an own write, which counts no edit (MAC-27).
                     noteBackgroundInputEdit(session.path.rawValue)
+                    // R10M-06: the other split pane may show this file.
+                    await refreshEditors(showing: url)
                     scheduleStructureRefresh()
                 }
                 return (result, nil)
@@ -6052,6 +6070,7 @@ final class WorkspaceModel: ObservableObject {
         }
         // Equation-preview context and exact preamble start at the main file.
         equationPreview?.setRootFile(buildSourceURL())
+        refreshEquationPreviewProfile()
     }
 
     /// Unsaved text of an open document — the equation preview reads

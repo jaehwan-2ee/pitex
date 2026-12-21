@@ -19,7 +19,10 @@ import {
   CLAUDE_SIGNED_OUT,
   ClaudeAdapter,
   claudeChildEnv,
+  claudeLaunch,
+  defaultAuthStatus,
   findClaude,
+  resolveClaudeShim,
   type CanUseToolOptions,
   type ClaudeQueryFn,
   type ClaudeQueryHandle,
@@ -382,6 +385,49 @@ test("findClaude honors CLAUDE_PATH and PATH", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(cmdDir, { recursive: true, force: true });
+  }
+});
+
+test("R10W-02: an npm claude.cmd is followed to the file it starts, never spawned", () => {
+  const shim = "C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd";
+  const npmJs = [
+    "@ECHO off", "GOTO start", ":find_dp0", "SET dp0=%~dp0", "EXIT /b", ":start", "SETLOCAL", "CALL :find_dp0",
+    'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ") ELSE (", '  SET "_prog=node"', ")",
+    'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*',
+  ].join("\r\n");
+  const read = (text: string) => () => text;
+  assert.equal(
+    resolveClaudeShim(shim, "win32", read(npmJs)),
+    "C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js"
+  );
+  const npmExe = '@ECHO off\r\nGOTO start\r\n:start\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n';
+  assert.equal(
+    resolveClaudeShim(shim, "win32", read(npmExe)),
+    "C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"
+  );
+  const oldShim = '@IF EXIST "%~dp0\\node.exe" (\r\n  "%~dp0\\node.exe"  "%~dp0\\..\\lib\\claude\\cli.js" %*\r\n)';
+  assert.equal(resolveClaudeShim("C:\\tools\\bin\\CLAUDE.BAT", "win32", read(oldShim)), "C:\\tools\\lib\\claude\\cli.js");
+  for (const text of ["@echo off\r\nclaude-real %*\r\n", 'IF EXIST "%dp0%\\node.exe" ( "%dp0%\\node.exe" )']) {
+    assert.throws(() => resolveClaudeShim(shim, "win32", read(text)), /CLAUDE_PATH/);
+  }
+  assert.throws(() => resolveClaudeShim(shim, "win32", () => { throw new Error("EACCES"); }), /CLAUDE_PATH/);
+  assert.equal(resolveClaudeShim("C:\\bin\\claude.exe", "win32", read(npmJs)), "C:\\bin\\claude.exe");
+  assert.equal(resolveClaudeShim("/usr/local/bin/claude.cmd", "darwin", read(npmJs)), "/usr/local/bin/claude.cmd");
+
+  assert.deepEqual(claudeLaunch("C:\\npm\\cli.js", ["--version"]), { command: process.execPath, args: ["C:\\npm\\cli.js", "--version"] });
+  assert.deepEqual(claudeLaunch("C:\\bin\\claude.exe", ["--version"]), { command: "C:\\bin\\claude.exe", args: ["--version"] });
+});
+
+test("R10W-02: auth status runs a followed JavaScript entry with this runtime", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-js-"));
+  try {
+    const cli = join(dir, "cli.js");
+    writeFileSync(cli, 'process.stdout.write(JSON.stringify({ args: process.argv.slice(2) }));\n');
+    const status = await defaultAuthStatus(cli, dir, process.env);
+    assert.equal(status.code, 0);
+    assert.deepEqual(JSON.parse(status.stdout), { args: ["auth", "status"] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

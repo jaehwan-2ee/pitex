@@ -2238,6 +2238,9 @@ final class AgentCoordinator: ObservableObject {
             if event.responseCommand == "switch_session" {
                 // The crashed chat cannot be reopened (no saved backend session): a fresh one gets the message.
                 resendRetry()
+                // R10L-06: a History row that fails to open leaves the agent on the chat it had,
+                // which `resume` already blanked: draw that chat again.
+                if !silent { requestMessages() }
             }
             if event.responseCommand == "prompt" || event.responseCommand == "steer" {
                 // A refused message never reached the session.

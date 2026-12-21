@@ -48,7 +48,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, closeSync, existsSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { promptImages, statsFromUsage, type AdapterHost, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
@@ -379,13 +379,46 @@ export function findClaude(env: NodeJS.ProcessEnv, platform = process.platform):
   return null;
 }
 
+/**
+ * Windows: Node refuses to spawn a `.cmd` / `.bat` file without a shell
+ * (EINVAL, CVE-2024-27980), and the SDK passes JSON arguments a cmd.exe line
+ * cannot carry. An npm install leaves only such a shim, so follow it to the
+ * file it starts: the last `"%dp0%\…"` path in it (npm's cmd-shim format).
+ * Elsewhere, and for any other file, the binary is returned as it is.
+ */
+export function resolveClaudeShim(
+  binary: string,
+  platform = process.platform,
+  read: (path: string) => string = (path) => readFileSync(path, "utf8")
+): string {
+  if (platform !== "win32" || !/\.(cmd|bat)$/i.test(binary)) return binary;
+  let text = "";
+  try {
+    text = read(binary);
+  } catch {
+    // Reported below like a shim without a target.
+  }
+  const targets = [...text.matchAll(/"%~?dp0%?\\([^"%]+)"/gi)].map((match) => match[1]);
+  const target = targets.at(-1);
+  if (!target || /^node\.exe$/i.test(target)) {
+    throw new Error(`Claude Code at ${binary} is a launcher Pitex cannot follow. Set CLAUDE_PATH to its claude.exe or cli.js.`);
+  }
+  return win32.join(win32.dirname(binary), target);
+}
+
+/** A JavaScript entry (a followed npm shim) runs with this process's runtime, as the SDK runs it with node or bun. */
+export function claudeLaunch(binary: string, args: string[]): { command: string; args: string[] } {
+  return /\.m?js$/i.test(binary) ? { command: process.execPath, args: [binary, ...args] } : { command: binary, args };
+}
+
 export function defaultAuthStatus(
   binary: string,
   cwd: string,
   env: NodeJS.ProcessEnv
 ): Promise<{ stdout: string; code: number | null }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, ["auth", "status"], {
+    const launch = claudeLaunch(binary, ["auth", "status"]);
+    const child = spawn(launch.command, launch.args, {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -417,7 +450,8 @@ export function defaultAuthStatus(
 
 async function defaultVersion(binary: string, cwd: string, env: NodeJS.ProcessEnv): Promise<string | null> {
   return new Promise((resolve) => {
-    const child = spawn(binary, ["--version"], { cwd, env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    const launch = claudeLaunch(binary, ["--version"]);
+    const child = spawn(launch.command, launch.args, { cwd, env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
     let stdout = "";
     const timer = setTimeout(() => child.kill(), 15000);
     child.stdout.setEncoding("utf8");
@@ -561,8 +595,9 @@ export class ClaudeAdapter implements CliAdapter {
     this.developerInstructions = options.developerInstructions ?? "";
     this.childEnv = claudeChildEnv(options.env);
     try {
-      this.binary = findClaude(options.env);
-      if (!this.binary) throw new Error(CLAUDE_MISSING);
+      const found = findClaude(options.env);
+      if (!found) throw new Error(CLAUDE_MISSING);
+      this.binary = resolveClaudeShim(found);
       const status = await (this.deps.authStatus ?? defaultAuthStatus)(this.binary, this.cwd, this.childEnv);
       if (!parseClaudeAuthStatus(status.stdout, status.code)) throw new Error(CLAUDE_SIGNED_OUT);
       if (!this.catalogProbe) {

@@ -1279,7 +1279,9 @@ public actor RemoteSync {
             localCache = Self.remappedKeys(localCache, from: oldPath, to: newPath)
             remoteStats = Self.remappedKeys(remoteStats, from: oldPath, to: newPath)
             conflicts = Self.remappedKeys(conflicts, from: oldPath, to: newPath)
+            // R10M-01: the values are device spellings under the moved folder too.
             knownDeviceDirs = Self.remappedKeys(knownDeviceDirs, from: oldPath, to: newPath)
+                .mapValues { Self.remapPath($0, from: oldPath, to: newPath) }
             for key in manifest.keys { Self.recordDeviceDirs(of: key, into: &knownDeviceDirs) }
             try saveManifest()
         }

@@ -121,6 +121,16 @@ final class WorkspaceFileOperationsTests: XCTestCase {
             ),
             "\\includegraphics{../figures/plot.pdf}\n\\includegraphics{../figures/photo.png}"
         )
+        // R10M-08: a CRLF document gets CRLF between the dropped lines.
+        XCTAssertEqual(
+            WorkspaceDropSnippet.snippet(
+                for: ["figures/plot.pdf", "figures/photo.png"],
+                baseDirectory: "paper",
+                activeDocumentRelativePath: "paper/main.tex",
+                activeDocumentText: "\\documentclass{article}\r\n"
+            ),
+            "\\includegraphics{../figures/plot.pdf}\r\n\\includegraphics{../figures/photo.png}"
+        )
         XCTAssertEqual(
             WorkspaceDropSnippet.snippet(
                 for: ["refs/main.bib"],

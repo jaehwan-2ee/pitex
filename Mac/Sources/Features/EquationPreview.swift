@@ -667,10 +667,9 @@ final class EquationPreviewController {
         }
     }
 
-    /// The project's build command: its engine and shell-escape policy are
-    /// the only ones the exact preview may use.
-    func setBuildCommand(_ command: String) {
-        let profile = ExactEquationProfile.resolve(buildCommand: command)
+    /// The engine and shell-escape policy the build runs: the only ones
+    /// the exact preview may use.
+    func setExactProfile(_ profile: ExactEquationProfile?) {
         exactProfile = profile
         apply(engine.setExactProfile(profile?.identity, nowMs: nowMs))
     }

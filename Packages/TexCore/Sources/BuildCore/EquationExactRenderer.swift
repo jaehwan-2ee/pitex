@@ -110,6 +110,31 @@ public struct ExactEquationProfile: Hashable, Codable, Sendable {
         return ExactEquationProfile(engine: engine, shellEscape: shellEscape)
     }
 
+    /// The profile of the engine the build runs (R10M-04), picked as the
+    /// build picks it: for a preset command, or a blank one (the engine
+    /// setting), the main file's `% !TEX program` wins; a custom command is
+    /// the user's and is read as it is.
+    public static func resolve(buildCommand: String, documentEngine: BuildToolStage?,
+                               engineSetting: BuildToolStage) -> ExactEquationProfile? {
+        let command = buildCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stage: BuildToolStage
+        if let preset = BuildToolStage.forCommandPreset(command) {
+            stage = documentEngine ?? preset
+        } else if command.isEmpty {
+            stage = documentEngine ?? engineSetting
+        } else {
+            return resolve(buildCommand: command)
+        }
+        let engine: ExactEquationEngine
+        switch stage {
+        case .pdflatex, .latexmk: engine = .pdfLaTeX
+        case .xelatex, .latexmkXeLaTeX: engine = .xeLaTeX
+        case .lualatex, .latexmkLuaLaTeX: engine = .luaLaTeX
+        case .bibtex, .makeindex: return nil
+        }
+        return ExactEquationProfile(engine: engine, shellEscape: .projectDefault)
+    }
+
     static let jobName = "pitex-equation"
 
     /// Fixed argv — nothing in it comes from the document text.
