@@ -624,7 +624,7 @@ jobs:
       - name: Actions that hit a busy state are queued, not dropped
         # GTK initialises once per process, so each window test runs alone.
         run: |
-          for test in open_via_ssh_menu_item_opens_the_sheet autosave_held_off_by_a_borrow_still_saves panes_settings_switch_flipped_under_a_borrow_is_saved autosave_saves_the_tab_that_armed_it files_changed_on_disk_together_refresh_the_structure_once; do
+          for test in open_via_ssh_menu_item_opens_the_sheet autosave_held_off_by_a_borrow_still_saves panes_settings_switch_flipped_under_a_borrow_is_saved autosave_saves_the_tab_that_armed_it autosave_survives_a_folder_rename files_changed_on_disk_together_refresh_the_structure_once; do
             GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "app_ui::state_borrow_tests::$test" -- --ignored --exact --nocapture
           done
         working-directory: Linux
