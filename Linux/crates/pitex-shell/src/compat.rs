@@ -478,12 +478,14 @@ pub(crate) fn windows_command_in_dir(command: &str, dir: Option<&Path>, shell: W
                 format!("Set-Location -LiteralPath {quoted}; {command}")
             }
         }
+        // `cd` refuses a UNC path (`\\server\share`); `pushd` maps a drive
+        // letter for one and acts as `cd /d` for any other.
         WindowsShell::Cmd => {
             let escaped = dir.replace('"', "\"\"");
             if command.trim().is_empty() {
-                format!("cd /d \"{escaped}\"")
+                format!("pushd \"{escaped}\"")
             } else {
-                format!("cd /d \"{escaped}\" && {command}")
+                format!("pushd \"{escaped}\" && {command}")
             }
         }
         WindowsShell::Posix => unix_command_in_dir(command, Some(Path::new(dir))),
@@ -933,9 +935,13 @@ mod tests {
         let run = |program: Option<&str>| windows_command_in_dir("pdflatex main.tex", dir, windows_shell(program));
         assert_eq!(
             windows_command_in_dir("pdflatex main.tex", Some(Path::new(r"C:\my paper")), windows_shell(None)),
-            r#"cd /d "C:\my paper" && pdflatex main.tex"#
+            r#"pushd "C:\my paper" && pdflatex main.tex"#
         );
-        assert_eq!(run(Some(r"C:\Windows\System32\cmd.exe")), r#"cd /d "C:\o'brien" && pdflatex main.tex"#);
+        assert_eq!(run(Some(r"C:\Windows\System32\cmd.exe")), r#"pushd "C:\o'brien" && pdflatex main.tex"#);
+        assert_eq!(
+            windows_command_in_dir("pdflatex main.tex", Some(Path::new(r"\\server\share\paper")), windows_shell(None)),
+            r#"pushd "\\server\share\paper" && pdflatex main.tex"#
+        );
         assert_eq!(run(Some("pwsh.exe")), r"Set-Location -LiteralPath 'C:\o''brien'; pdflatex main.tex");
         assert_eq!(run(Some(r"C:\Program Files\PowerShell\7\pwsh.exe")), run(Some("powershell")));
         assert_eq!(run(Some(r"C:\Program Files\Git\bin\bash.exe")), r"cd -- 'C:\o'\''brien' && pdflatex main.tex");

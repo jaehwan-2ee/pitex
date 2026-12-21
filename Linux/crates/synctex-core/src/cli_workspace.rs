@@ -66,13 +66,22 @@ fn companion_file_usable(path: &Path) -> bool {
 
 /// Returns the validated `.synctex` or `.synctex.gz` companion for `pdf`,
 /// preferring a usable (non-empty, input-bearing) companion so an empty or
-/// corrupt plain `.synctex` never masks a valid `.synctex.gz`. Age is not a
-/// test: XeLaTeX closes the SyncTeX file before xdvipdfmx writes the PDF,
-/// seconds later for an image-heavy document.
+/// corrupt plain `.synctex` never masks a valid `.synctex.gz`. Age against
+/// the PDF is not a test: XeLaTeX closes the SyncTeX file before xdvipdfmx
+/// writes the PDF, seconds later for an image-heavy document. Between two
+/// usable companions the one written later is the last build's (a plain file
+/// left by an earlier `-synctex=-1` build must not win); on a tie the plain
+/// one does, as in the synctex tool's own open order.
 pub fn usable_companion_path(pdf: &Path) -> Option<PathBuf> {
-    [pdf.with_extension("synctex"), pdf.with_extension("synctex.gz")]
+    let modified = |path: &PathBuf| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mut usable = [pdf.with_extension("synctex"), pdf.with_extension("synctex.gz")]
         .into_iter()
-        .find(|companion| companion_file_usable(companion))
+        .filter(|companion| companion_file_usable(companion));
+    let plain_or_first = usable.next()?;
+    Some(match usable.next() {
+        Some(gz) if modified(&gz) > modified(&plain_or_first) => gz,
+        _ => plain_or_first,
+    })
 }
 
 /// The companion file to use for `pdf`: prefers a validated usable companion

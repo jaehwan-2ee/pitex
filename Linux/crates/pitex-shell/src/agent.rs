@@ -1984,15 +1984,22 @@ fn legacy_session_directory(root: &Path) -> PathBuf {
     pi_paths::agent_directory().join("pitex-sessions").join(name)
 }
 
-/// `session_directory`, created, after moving a pre-1.2.11 folder of this
-/// project to the new name once so earlier chats stay in History.
+/// `session_directory`, created, after moving the chats of a pre-1.2.11
+/// folder of this project into it so they stay in History. 1.2.11 created the
+/// new folder without moving the old one, so both can exist: then each chat
+/// whose name is free moves over, and the old folder goes once it is empty.
 fn prepare_session_directory(root: &Path) -> PathBuf {
     let sessions = session_directory(root);
-    if !sessions.exists() {
-        let legacy = legacy_session_directory(root);
-        if legacy.is_dir() {
-            let _ = std::fs::rename(&legacy, &sessions);
+    let legacy = legacy_session_directory(root);
+    if legacy.is_dir() && std::fs::rename(&legacy, &sessions).is_err() {
+        for entry in std::fs::read_dir(&legacy).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let target = sessions.join(&name);
+            if Path::new(&name).extension().is_some_and(|e| e == "jsonl") && !target.exists() {
+                let _ = std::fs::rename(entry.path(), target);
+            }
         }
+        let _ = std::fs::remove_dir(&legacy);
     }
     let _ = std::fs::create_dir_all(&sessions);
     sessions
@@ -5190,7 +5197,10 @@ impl AgentCoordinator {
         if let Some(pdf_data) = &context.pdf_data {
             let mut cache = self.pdf_text_cache.borrow_mut();
             if !cache.as_ref().map(|(data, _)| Arc::ptr_eq(data, pdf_data)).unwrap_or(false) {
-                *cache = Some((pdf_data.clone(), crate::pdf::extract_text(pdf_data)));
+                // Only the bounded text is sent, so only the first pages are read.
+                let text = crate::pdf::extract_text(pdf_data, PDF_CONTEXT_BYTES)
+                    .map(|text| bounded(&text, PDF_CONTEXT_BYTES));
+                *cache = Some((pdf_data.clone(), text));
             }
             if let Some(pdf_text) = cache.as_ref().and_then(|(_, text)| text.as_ref()) {
                 let sent_before = self.context_sent.insert("pdf".into(), pdf_text.clone()).as_ref() == Some(pdf_text);
@@ -5200,8 +5210,7 @@ impl AgentCoordinator {
                         .clone()
                         .unwrap_or_else(|| "the built PDF preview".into());
                     parts.push(format!(
-                        "Text extracted from {label}:\n```\n{}\n```",
-                        bounded(&pdf_text, 48_000)
+                        "Text extracted from {label}:\n```\n{pdf_text}\n```"
                     ));
                 }
             }
@@ -5285,6 +5294,8 @@ fn changed_lines(old: &str, new: &str) -> Option<(usize, usize, String)> {
     let changed = lines[prefix..lines.len() - suffix].join("\n");
     (changed.len() * 2 <= new.len()).then_some((prefix + 1, old.len() - prefix - suffix, changed))
 }
+
+const PDF_CONTEXT_BYTES: usize = 48_000;
 
 fn bounded(text: &str, limit: usize) -> String {
     if text.len() <= limit {
@@ -5477,6 +5488,15 @@ pub mod pi_installer {
         }
         let _ = install_bundled_skills();
         Ok(None)
+    }
+
+    /// Settings' Install and Reinstall rows: the pinned version is installed
+    /// even over a current one, so a damaged runtime can be repaired.
+    /// Returns the installed version.
+    pub fn reinstall() -> Result<String, String> {
+        install()?;
+        let _ = install_bundled_skills();
+        Ok(installed_version().unwrap_or_else(|| DESIRED_VERSION.into()))
     }
 
     /// `install(toolchain:)` — both package managers install locally; no
@@ -9791,12 +9811,36 @@ mod wave2d_tests {
         assert_eq!(std::fs::read_to_string(sessions.join("chat.jsonl")).unwrap(), "old chat\n");
         assert!(!legacy.exists());
 
-        // A legacy folder that reappears later never replaces the current one.
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_chats_merge_into_a_session_folder_that_already_exists() {
+        let _env = wave2d_env_lock();
+        let root = temp_dir("session-dir-merge");
+        std::env::set_var("PI_CODING_AGENT_DIR", root.join("pi"));
+        let project = Path::new("/work/My Paper");
+        // 1.2.11 created the new folder at start and left the old one.
+        let sessions = session_directory(project);
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("new.jsonl"), "new chat\n").unwrap();
+        std::fs::write(sessions.join("same.jsonl"), "current\n").unwrap();
+        let legacy = root.join("pi").join("pitex-sessions").join("-work-My-Paper");
         std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("other.jsonl"), "x").unwrap();
+        std::fs::write(legacy.join("old.jsonl"), "old chat\n").unwrap();
+        std::fs::write(legacy.join("same.jsonl"), "older\n").unwrap();
+
         assert_eq!(prepare_session_directory(project), sessions);
-        assert!(sessions.join("chat.jsonl").exists());
-        assert!(!sessions.join("other.jsonl").exists());
+        assert_eq!(std::fs::read_to_string(sessions.join("old.jsonl")).unwrap(), "old chat\n");
+        assert_eq!(std::fs::read_to_string(sessions.join("new.jsonl")).unwrap(), "new chat\n");
+        // A name taken in the new folder is never overwritten; the old chat stays put.
+        assert_eq!(std::fs::read_to_string(sessions.join("same.jsonl")).unwrap(), "current\n");
+        assert_eq!(std::fs::read_to_string(legacy.join("same.jsonl")).unwrap(), "older\n");
+
+        std::fs::remove_file(legacy.join("same.jsonl")).unwrap();
+        prepare_session_directory(project);
+        assert!(!legacy.exists(), "an emptied legacy folder is removed");
 
         std::env::remove_var("PI_CODING_AGENT_DIR");
         let _ = std::fs::remove_dir_all(&root);

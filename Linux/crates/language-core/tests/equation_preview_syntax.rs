@@ -247,3 +247,30 @@ fn large_fixture_scan_is_linear_and_stable() {
         .iter()
         .all(|r| r.range.end_utf8_offset() <= source.len() as i64));
 }
+
+/// R8M-17: TikZ's `\path` takes options and coordinates, not url's verbatim
+/// argument, so math in its node labels is previewed like `\draw`'s.
+#[test]
+fn tikz_path_node_math_is_not_read_as_a_url_path() {
+    let bodies = |source: &str| -> Vec<String> {
+        MathSourceScanner::scan(source)
+            .regions
+            .iter()
+            .map(|r| {
+                let start = r.range.utf8_offset as usize;
+                source[start..r.range.end_utf8_offset() as usize].to_string()
+            })
+            .collect()
+    };
+    let draw = "\\draw[->] (0,0) node {$a$} -- (1,0) node {$b$};\nText $x+y$.\n";
+    assert_eq!(bodies(draw), ["$a$", "$b$", "$x+y$"]);
+    assert_eq!(bodies(&draw.replace("\\draw[->]", "\\path[draw]")), ["$a$", "$b$", "$x+y$"]);
+    // Node math across a line break pairs its own dollars.
+    let split = "\\path[draw] (0,0) node {$a +\nb$};\nText $x$.\n";
+    let regions = MathSourceScanner::scan(split).regions;
+    assert_eq!(bodies(split), ["$a +\nb$", "$x$"]);
+    assert!(regions.iter().all(|r| r.is_well_formed && r.is_complete));
+    // url's `\path` still hides what it prints.
+    assert_eq!(bodies("\\path|$not math$| and $m$.\n"), ["$m$"]);
+    assert_eq!(bodies("\\path{$not math$} and $m$.\n"), ["$m$"]);
+}

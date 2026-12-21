@@ -478,10 +478,14 @@ impl PdfDocument {
         Some(PdfLinkTarget::Page { page, top: top.map(|t| t.clamp(0.0, height)) })
     }
 
-    /// All pages' text concatenated — PDFKit `document.string` equivalent.
-    pub fn text(&self) -> String {
+    /// The pages' text concatenated (PDFKit `document.string`), read only
+    /// until it is longer than `limit` bytes.
+    pub fn text(&self, limit: usize) -> String {
         let mut out = String::new();
         for index in 0..self.page_count {
+            if out.len() > limit {
+                break;
+            }
             let page = unsafe { poppler_document_get_page(self.raw, index as c_int) };
             if page.is_null() {
                 continue;
@@ -511,9 +515,10 @@ impl Drop for PdfDocument {
     }
 }
 
-/// PDF text extraction for the agent envelope (PDFKit `document.string`).
-pub fn extract_text(data: &[u8]) -> Option<String> {
-    PdfDocument::from_data(data).map(|d| d.text())
+/// PDF text extraction for the agent envelope (PDFKit `document.string`):
+/// the first pages, until the text is longer than `limit` bytes.
+pub fn extract_text(data: &[u8], limit: usize) -> Option<String> {
+    PdfDocument::from_data(data).map(|d| d.text(limit))
 }
 
 /// Page 1 on white paper at `scale`, cropped to the ink plus `pad_points`
@@ -935,6 +940,40 @@ mod tests {
             format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes(),
         );
         pdf
+    }
+
+    #[test]
+    fn text_stops_reading_pages_once_past_the_limit() {
+        let content = |word: &str| {
+            let ops = format!("BT /F1 12 Tf 10 10 Td ({word}) Tj ET");
+            format!("<< /Length {} >>\nstream\n{ops}\nendstream", ops.len()).into_bytes()
+        };
+        let (one, two, three) = (content("alpha"), content("bravo"), content("charlie"));
+        let page = |contents: u32| {
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents {contents} 0 R /Resources << /Font << /F1 9 0 R >> >> >>"
+            )
+            .into_bytes()
+        };
+        let (p1, p2, p3) = (page(6), page(7), page(8));
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+            &p1,
+            &p2,
+            &p3,
+            &one,
+            &two,
+            &three,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ]);
+        let all = extract_text(&pdf, usize::MAX).expect("synthetic pdf");
+        assert!(all.contains("alpha") && all.contains("bravo") && all.contains("charlie"), "{all:?}");
+        // Over the limit after the first page, so the later pages are never read.
+        let first = extract_text(&pdf, 3).expect("synthetic pdf");
+        assert!(first.contains("alpha") && !first.contains("bravo"), "{first:?}");
+        let two_pages = extract_text(&pdf, "alpha".len() + 1).expect("synthetic pdf");
+        assert!(two_pages.contains("bravo") && !two_pages.contains("charlie"), "{two_pages:?}");
     }
 
     #[test]

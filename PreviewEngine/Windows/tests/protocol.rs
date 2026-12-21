@@ -524,20 +524,24 @@ fn cancellation_discards_stale_output_and_shutdown_stops_descendants() {
     let main = root.join("main.tex");
     let out = temp.0.join("preview");
     let mut peer = Peer::new(&root, &out, compiler());
-    peer.update(1, json!([{ "path":main, "text":"LOOP" }]), json!([]));
+    // A successful generation sets the time a stuck one is measured against.
+    peer.update(1, json!([{ "path":main, "text":"quick" }]), json!([]));
+    let quick = peer.published(1);
+    peer.release(&quick);
+    peer.update(2, json!([{ "path":main, "text":"LOOP" }]), json!([]));
     let descendant = out.join("build/descendant.pid");
     wait_for_file(&descendant);
     let pid: u32 = fs::read_to_string(&descendant).unwrap().parse().unwrap();
     peer.update(
-        2,
+        3,
         json!([{ "path":main, "text":"newest after loop" }]),
         json!([]),
     );
-    let recovered = peer.published(2);
+    let recovered = peer.published(3);
     assert!(body(&recovered).contains("newest after loop"));
     assert_stopped(pid);
     peer.release(&recovered);
-    peer.update(3, json!([{ "path":main, "text":"LOOP" }]), json!([]));
+    peer.update(4, json!([{ "path":main, "text":"LOOP" }]), json!([]));
     wait_for_file(&descendant);
     let pid: u32 = fs::read_to_string(&descendant).unwrap().parse().unwrap();
     peer.quit();

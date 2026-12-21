@@ -638,7 +638,8 @@ pub enum WorkspaceMessage {
     GitHeadLoaded {
         path: PathBuf,
         request: u64,
-        text: Option<String>,
+        /// `Ok(None)`: the file is not in HEAD. `Err`: the read failed.
+        text: Result<Option<String>, String>,
     },
     /// Background `git_core::gutter_diff` finished for `generation`.
     GitGutterDiffComputed {
@@ -2860,6 +2861,8 @@ pub struct WorkspaceModel {
     pub git_head_text: Option<String>,
     /// The document `git_head_text` was loaded for.
     pub git_head_doc: Option<PathBuf>,
+    /// The last HEAD read failed; the next Git poll reads it again.
+    pub git_head_retry: bool,
     pub git_head_request: std::cell::Cell<u64>,
     /// `gitExpandedCommits`/`gitCommitFiles`/`gitCommitFilesBusy` — graph
     /// rows expanded to list their changed files, and the lazy per-commit
@@ -3058,6 +3061,7 @@ impl WorkspaceModel {
             git_diff: None,
             git_head_text: None,
             git_head_doc: None,
+            git_head_retry: false,
             git_head_request: std::cell::Cell::new(0),
             git_expanded_commits: std::collections::HashSet::new(),
             git_commit_files: HashMap::new(),
@@ -6370,15 +6374,12 @@ impl WorkspaceModel {
             .or_else(|| self.project_url.clone())
             .filter(|_| takes_file);
         // Neither the active document nor the root may include itself.
+        // Listed files are already standardized, so they compare as they are.
         let own = [self.active_document_url.clone(), self.build_source_url()].map(|u| u.map(standardize));
         let files: Vec<String> = base
             .map(|base| {
-                self.project_files
-                    .iter()
-                    .filter(|file| !own.contains(&Some(standardize((*file).clone()))))
-                    .filter_map(|file| Self::relative_path(file, &base).ok())
-                    .map(|path| path.raw_value().to_string())
-                    .collect()
+                let candidates = self.project_files.iter().filter(|file| !own.contains(&Some((*file).clone())));
+                Self::relative_paths(candidates, &base)
             })
             .unwrap_or_default();
         let bibliography: Vec<&BibTeXEntry> = match context.kind {
@@ -8888,15 +8889,7 @@ impl WorkspaceModel {
         context.active_text = self.document_snapshot.as_ref().map(|s| s.text.to_string());
         context.selection_text = self.selection_bytes().map(|(text, range)| text.byte_slice(range));
         if let Some(root) = &self.project_url {
-            context.project_files = self
-                .project_files
-                .iter()
-                .filter_map(|f| {
-                    Self::relative_path(f, root)
-                        .ok()
-                        .map(|p| p.raw_value().to_string())
-                })
-                .collect();
+            context.project_files = Self::relative_paths(&self.project_files, root);
         }
         if let WorkspaceBuildState::Succeeded { pdf, .. } = &self.build_state {
             context.pdf_data = Some(pdf.clone());
@@ -9136,10 +9129,32 @@ impl WorkspaceModel {
         // Component-wise comparison — a string prefix check cannot work on
         // Windows, where `canonicalize` produces `\`-separated `\\?\C:\…`
         // verbatim paths while the prefix was appended with '/'.
+        Self::relative_to_standard_root(&standardize(url.to_path_buf()), &standardize(root.to_path_buf()))
+    }
+
+    /// `relative_path` of many files against one root, for the lists that are
+    /// filled while the user types. The root is standardized once. A listed
+    /// file is already standardized by the scan, so it is only resolved again
+    /// when it does not start with that root.
+    pub fn relative_paths<'a>(files: impl IntoIterator<Item = &'a PathBuf>, root: &Path) -> Vec<String> {
         let root = standardize(root.to_path_buf());
-        let file = standardize(url.to_path_buf());
+        files
+            .into_iter()
+            .filter_map(|file| {
+                Self::relative_to_standard_root(file, &root)
+                    .or_else(|_| Self::relative_to_standard_root(&standardize(file.clone()), &root))
+                    .ok()
+            })
+            .map(|path| path.raw_value().to_string())
+            .collect()
+    }
+
+    fn relative_to_standard_root(
+        file: &Path,
+        root: &Path,
+    ) -> Result<NormalizedRelativePath, WorkspaceOpenError> {
         let relative = file
-            .strip_prefix(&root)
+            .strip_prefix(root)
             .map_err(|_| WorkspaceOpenError::OutsideProject)?;
         // `NormalizedRelativePath` is a POSIX path and rejects '\', so the
         // components rejoin with '/' regardless of the platform separator.
@@ -9604,6 +9619,32 @@ mod open_bounds {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn relative_paths_match_relative_path_for_every_listed_file() {
+        let dir = scratch("relative-paths");
+        let root = dir.join("paper");
+        std::fs::create_dir_all(root.join("chapters")).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        for file in ["paper/main.tex", "paper/chapters/one.tex", "elsewhere/x.tex"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let files = [
+            standardize(root.join("main.tex")),
+            standardize(root.join("chapters/one.tex")),
+            // An unresolved spelling still lands inside the project.
+            root.join("chapters/../main.tex"),
+            standardize(dir.join("elsewhere/x.tex")),
+        ];
+        let expected: Vec<String> = files
+            .iter()
+            .filter_map(|f| WorkspaceModel::relative_path(f, &root).ok())
+            .map(|p| p.raw_value().to_string())
+            .collect();
+        assert_eq!(expected, ["main.tex", "chapters/one.tex", "main.tex"]);
+        assert_eq!(WorkspaceModel::relative_paths(&files, &root), expected);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn rss_bytes() -> u64 {

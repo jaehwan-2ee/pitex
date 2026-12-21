@@ -174,6 +174,10 @@ impl Preferences {
                 .map_err(|e| format!("Invalid {key}: {e}"))?;
                 let normalized = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
                 applied.push((key.clone(), normalized));
+            } else if key == "customShellExecutable" && value.as_str().is_some_and(|v| !v.is_empty() && !runs_here(v)) {
+                // Another platform's shell (`/bin/zsh` from a Mac): this
+                // machine keeps its own.
+                continue;
             } else {
                 applied.push((key.clone(), value.clone()));
             }
@@ -182,6 +186,19 @@ impl Preferences {
         self.update(|values| values.extend(applied));
         Ok(count)
     }
+}
+
+/// Whether `program`, a path or a name looked up on PATH, is a file on this
+/// machine.
+fn runs_here(program: &str) -> bool {
+    let path = std::path::Path::new(program);
+    if path.components().count() > 1 {
+        return path.is_file();
+    }
+    let exe = format!("{program}.exe");
+    let names = if cfg!(windows) && path.extension().is_none() { vec![program, exe.as_str()] } else { vec![program] };
+    std::env::var_os("PATH")
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| names.iter().any(|name| dir.join(name).is_file())))
 }
 
 /// `stored` with this window's change from `before` to `after` applied:
@@ -1466,6 +1483,19 @@ mod tests {
         // Relaunch reads back the exact imported settings, not factory defaults.
         let relaunched = SettingsStore::new(Preferences::load(path.clone()).0);
         assert_eq!(relaunched.settings, store.settings);
+
+        // R8M-33: a shell this machine does not have is not imported; one it has is.
+        let shell = store.prefs().string("customShellExecutable");
+        let missing = br#"{"preferences": {"customShellExecutable": "/nonexistent/pitex/zsh"}}"#;
+        assert_eq!(store.prefs_mut().import_backup(missing).unwrap(), 0);
+        assert_eq!(store.prefs().string("customShellExecutable"), shell);
+        let here = std::env::current_exe().unwrap();
+        let present = serde_json::json!({"preferences": {"customShellExecutable": here}}).to_string();
+        assert_eq!(store.prefs_mut().import_backup(present.as_bytes()).unwrap(), 1);
+        assert_eq!(store.prefs().string("customShellExecutable").as_deref(), here.to_str());
+        // An empty value (the default shell) still clears a custom one.
+        let default = br#"{"preferences": {"customShellExecutable": ""}}"#;
+        assert_eq!(store.prefs_mut().import_backup(default).unwrap(), 1);
 
         // An invalid `dev.pitex.settings` blob is rejected and preserves prior settings.
         let invalid_backup = br#"{"preferences": {"dev.pitex.settings": {"editor": {"fontSize": 14}}}}"#;

@@ -184,6 +184,7 @@ test("an upgrade deletes only the files the installed bundle listed and this one
     env: { ...process.env, PITEX_INSTALL_DIR: install, PITEX_NEW_LIST: join(root, "new-list.txt") },
   });
   assert.equal(result.status, 0, String(result.stderr));
+  assert.equal(String(result.stderr).trim(), "", "the prune raises no PowerShell error");
   assert.equal(existsSync(join(install, "lib/old.dll")), false);
   assert.ok(existsSync(join(install, "lib/kept.dll")));
   assert.ok(existsSync(join(install, "notes.txt")));

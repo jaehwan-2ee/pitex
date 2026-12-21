@@ -11,6 +11,17 @@ pub fn ends_line(bytes: &[u8], at: usize) -> bool {
     }
 }
 
+/// The document's line break: the first one in `text` (LF, CRLF or a lone
+/// CR), or LF when it has none. Port of `TeXSourceScan.lineBreak(in:)`.
+pub fn line_break(text: &str) -> &'static str {
+    let bytes = text.as_bytes();
+    match bytes.iter().position(|&b| b == b'\n' || b == b'\r') {
+        Some(i) if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') => "\r\n",
+        Some(i) if bytes[i] == b'\r' => "\r",
+        _ => "\n",
+    }
+}
+
 /// The 0-based line holding byte `offset` of `text`, and where it starts.
 pub fn line_at(text: &str, offset: usize) -> (usize, usize) {
     let bytes = text.as_bytes();
@@ -50,6 +61,15 @@ pub fn lines_with_breaks(text: &str) -> impl Iterator<Item = (usize, usize, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_break_is_the_documents() {
+        assert_eq!(line_break("a\r\nb\nc"), "\r\n");
+        assert_eq!(line_break("a\nb\r\n"), "\n");
+        assert_eq!(line_break("a\rb"), "\r");
+        assert_eq!(line_break("a\r"), "\r");
+        assert_eq!(line_break("no break"), "\n");
+    }
 
     #[test]
     fn lf_crlf_and_a_lone_cr_each_end_one_line() {

@@ -4014,21 +4014,26 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     }));
     install.set_subtitle(&tr(lang, "settings.ai.runtime_note"));
     install.set_activatable(true);
-    {
-        install.connect_activated(move |_| {
-            std::thread::spawn(move || {
-                let result = crate::agent::pi_installer::ensure_installed();
-                let msg = match result {
-                    Ok(_) => "Pitex Agent installed.".to_string(),
-                    Err(e) => format!("Install failed: {e}"),
-                };
-                // `invoke` needs `Send` — reach the state through the
-                // main-thread-local `STATE` inside the callback instead of
-                // capturing the `Rc` here.
-                gtk4::glib::MainContext::default().invoke(move || with_app_state_mut(move |s| s.toast(&msg)));
-            });
+    install.connect_activated(move |_| {
+        // The install renames the runtime folder aside, which a running agent
+        // holds open on Windows: stop it first, as Update does.
+        with_app_state_mut(move |s| {
+            if crate::agent::pi_installer::installation_in_progress() {
+                s.toast(&tr(lang, "settings.ai.updating_agent"));
+                return;
+            }
+            if s.agent.as_ref().is_some_and(|agent| agent.is_running) {
+                s.toast(&tr(lang, "settings.ai.update_busy"));
+                return;
+            }
+            if let Some(agent) = s.agent.as_mut() {
+                agent.shutdown();
+                agent.connection = crate::agent::Connection::Connecting;
+            }
+            s.refresh_assistant();
+            crate::app_ui::install_agent_runtime(true);
         });
-    }
+    });
     agent_group.add(&install);
     ai.add(&agent_group);
 

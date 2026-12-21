@@ -374,14 +374,19 @@ impl GitRunner {
         let script = format!(
             concat!(
                 "cd -- \"$1\" || exit 3; shift; ",
+                // Each file is read once into a scratch file and the frame
+                // carries what was read, so a file that changes meanwhile
+                // cannot shift the frames after it.
+                "t=$(mktemp) || exit 4; trap 'rm -f \"$t\"' EXIT; ",
                 "for p in \"$@\"; do ",
                 "if [ -L \"$p\" ] || [ ! -f \"$p\" ]; then printf 'O\\n'; ",
-                "else n=$(wc -c < \"$p\") || exit 4; ",
+                "else head -c {over} -- \"$p\" > \"$t\" || exit 5; n=$(wc -c < \"$t\") || exit 4; ",
                 "if [ \"$n\" -gt {cap} ]; then printf 'O\\n'; ",
-                "else printf 'F %s\\n' \"$n\"; head -c \"$n\" -- \"$p\" || exit 5; fi; fi; ",
+                "else printf 'F %s\\n' \"$n\"; cat -- \"$t\" || exit 5; fi; fi; ",
                 "done"
             ),
-            cap = MAX_UNTRACKED_FILE_BYTES
+            cap = MAX_UNTRACKED_FILE_BYTES,
+            over = MAX_UNTRACKED_FILE_BYTES + 1
         );
         let mut args = vec![root.to_string()];
         args.extend(files.iter().cloned());
@@ -951,6 +956,7 @@ impl WorkspaceModel {
     pub fn refresh_active_git_head(&mut self) {
         let request = self.git_head_request.get().wrapping_add(1);
         self.git_head_request.set(request);
+        self.git_head_retry = false;
         if self.git_head_doc != self.active_document_url {
             self.git_head_text = None;
         }
@@ -979,23 +985,36 @@ impl WorkspaceModel {
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
             let args = git_core::head_file_args(&rel_path);
-            let text = runner.run(&dir, &args).ok();
+            let text = match runner.output(&dir, &args) {
+                Ok(output) if output.code == 0 => Ok(Some(output.text())),
+                // git's own refusal: the file is not in HEAD, or there is no commit.
+                Ok(output) if output.code == 128 => Ok(None),
+                Ok(output) => Err(output.error_text()),
+                Err(error) => Err(error),
+            };
             let _ = tx.send(WorkspaceMessage::GitHeadLoaded { path: doc, request, text });
         });
     }
 
     /// After a Git poll: HEAD text changes only with HEAD, the branch or the
-    /// active document, and `history_changed` covers the first two.
+    /// active document, and `history_changed` covers the first two. A read
+    /// that failed is tried again.
     pub fn refresh_active_git_head_if_changed(&mut self, history_changed: bool) {
-        if history_changed || self.git_head_doc != self.active_document_url {
+        if history_changed || self.git_head_retry || self.git_head_doc != self.active_document_url {
             self.refresh_active_git_head();
         }
     }
 
-    pub fn apply_git_head_loaded(&mut self, path: PathBuf, request: u64, text: Option<String>) -> bool {
+    /// A read that failed (a dropped connection, a spawn error) keeps the
+    /// markers as they are and is tried again at the next Git poll.
+    pub fn apply_git_head_loaded(&mut self, path: PathBuf, request: u64, text: Result<Option<String>, String>) -> bool {
         if request != self.git_head_request.get() || self.active_document_url.as_ref() != Some(&path) {
             return false;
         }
+        let Ok(text) = text else {
+            self.git_head_retry = true;
+            return false;
+        };
         let changed = self.git_head_text != text;
         self.git_head_text = text;
         changed
@@ -1087,7 +1106,12 @@ impl WorkspaceModel {
                     Err(e) => error = error.or(Some(e)),
                 }
             }
-            if error.is_some() && runner.run(&root, &git_core::head_exists_args().map(String::from)).is_err() {
+            // Only git itself saying "no HEAD" (exit 1) means there is no
+            // commit; a dropped connection must not unstage by deleting.
+            let no_commit = || {
+                runner.output(&root, &git_core::head_exists_args().map(String::from)).is_ok_and(|probe| probe.code == 1)
+            };
+            if error.is_some() && no_commit() {
                 error = runner.run(&root, &no_head).err();
             }
             let _ = tx.send(WorkspaceMessage::GitOpFinished {
@@ -3408,19 +3432,12 @@ mod tests {
         assert_eq!(remote, [8, 16]);
     }
 
-    /// An SSH refresh reads rev-parse, status and show-ref in one ssh
-    /// call (Win32-OpenSSH pays a full handshake per call), and the pane
-    /// gets the same snapshot a local read gives, NUL-separated names included.
+    /// A remote runner whose ssh runs the device command on this machine,
+    /// logging one line per call to the returned file.
     #[cfg(unix)]
-    #[test]
-    fn remote_refresh_reads_the_repository_in_one_ssh_round_trip() {
-        let project = TestProject::new(); project.init();
-        std::fs::write(project.0.join("main.tex"), "one").unwrap();
-        project.commit("initial");
-        std::fs::write(project.0.join("main.tex"), "two").unwrap();
-        std::fs::write(project.0.join("odd\nname é.tex"), "new").unwrap();
-        let device = project.0.to_str().unwrap().to_string();
-        let store = project.0.with_extension("store");
+    fn local_shell_remote(device_dir: &Path) -> (GitRunner, remote_core::RemoteMirror, PathBuf) {
+        let device = device_dir.to_str().unwrap().to_string();
+        let store = device_dir.with_extension("store");
         let mirror = remote_core::RemoteMirror::prepare(
             remote_core::RemoteProject::new(
                 remote_core::SshConnection::new("test", "unused.test", None, None, None), device.as_str()),
@@ -3435,6 +3452,39 @@ mod tests {
         client.ssh_executable = ssh;
         client.control_directory = None;
         let remote = GitRunner::Remote(Arc::new(remote_core::RemoteSync::new(mirror.clone(), client, None)));
+        (remote, mirror, calls)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_small_file_reads_frame_what_was_read() {
+        let project = TestProject::new();
+        std::fs::create_dir_all(&project.0).unwrap();
+        std::fs::write(project.0.join("a.tex"), "alpha\n").unwrap();
+        std::fs::write(project.0.join("big.bin"), vec![b'x'; MAX_UNTRACKED_FILE_BYTES + 1]).unwrap();
+        std::fs::write(project.0.join("empty.tex"), "").unwrap();
+        std::os::unix::fs::symlink("a.tex", project.0.join("link.tex")).unwrap();
+        let (remote, _mirror, _calls) = local_shell_remote(&project.0);
+        let names = ["a.tex", "big.bin", "missing.tex", "link.tex", "empty.tex", "a.tex"].map(String::from);
+        let files = remote.read_small_files(project.0.to_str().unwrap(), &names).unwrap();
+        assert_eq!(
+            files,
+            [Some(b"alpha\n".to_vec()), None, None, None, Some(Vec::new()), Some(b"alpha\n".to_vec())]
+        );
+    }
+
+    /// An SSH refresh reads rev-parse, status and show-ref in one ssh
+    /// call (Win32-OpenSSH pays a full handshake per call), and the pane
+    /// gets the same snapshot a local read gives, NUL-separated names included.
+    #[cfg(unix)]
+    #[test]
+    fn remote_refresh_reads_the_repository_in_one_ssh_round_trip() {
+        let project = TestProject::new(); project.init();
+        std::fs::write(project.0.join("main.tex"), "one").unwrap();
+        project.commit("initial");
+        std::fs::write(project.0.join("main.tex"), "two").unwrap();
+        std::fs::write(project.0.join("odd\nname é.tex"), "new").unwrap();
+        let (remote, mirror, calls) = local_shell_remote(&project.0);
         let ssh_calls = || std::fs::read_to_string(&calls).unwrap_or_default().lines().count();
         let cache = Mutex::new(GitCache::default());
         let remote_context = context(&mirror.root());
@@ -3461,7 +3511,7 @@ mod tests {
         for args in [&git_core::top_level_args()[..], &git_core::status_args()[..], &git_core::refs_args()[..]] {
             assert!(script.contains(&args.join(" ")), "git_state runs {args:?}");
         }
-        let _ = std::fs::remove_dir_all(store);
+        let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
     }
 
     #[test]
@@ -4400,6 +4450,22 @@ mod tests {
         assert_eq!(model.git_head_text, None);
         assert!(load(&mut model));
         assert_eq!(model.git_head_text.as_deref(), Some("two\n"));
+
+        // A failed read keeps the markers, and the next poll reads HEAD again.
+        let request = model.git_head_request.get();
+        let failed = Err("ssh: connection reset".to_string());
+        assert!(!model.apply_git_head_loaded(project.0.join("other.tex"), request, failed));
+        assert_eq!(model.git_head_text.as_deref(), Some("two\n"));
+        model.refresh_active_git_head_if_changed(false);
+        assert!(!load(&mut model), "the retry reads the same text");
+
+        // A file that is not in HEAD has no HEAD text.
+        std::fs::write(project.0.join("new.tex"), "x\n").unwrap();
+        model.active_document_url = Some(project.0.join("new.tex"));
+        model.refresh_active_git_head_if_changed(false);
+        load(&mut model);
+        assert_eq!(model.git_head_text, None);
+        assert_eq!(model.git_head_doc, model.active_document_url, "not in HEAD is an answer, not a failure");
     }
 
     /// R6B-55: Atomic stash drop/pop must compare-and-delete under Git's ref

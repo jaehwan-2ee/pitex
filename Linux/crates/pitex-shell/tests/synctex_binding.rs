@@ -1,6 +1,7 @@
 //! When a plain `.synctex` and a `.synctex.gz` both sit next to the PDF,
-//! synctex reads the plain one. The binding must describe that same file:
-//! its source table once came from the `.gz` while queries read the plain one.
+//! the newer one is the last build's. The binding must describe the file
+//! the queries read: its source table once came from the `.gz` while
+//! queries read the plain one.
 use pitex_shell::synctex::SyncTeXRunner;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -35,6 +36,13 @@ fn the_binding_reads_the_file_synctex_reads() {
     );
     gz.write_all(stale.as_bytes()).unwrap();
     gz.finish().unwrap();
+    let plain_time = std::fs::metadata(root.join("main.synctex")).unwrap().modified().unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("main.synctex.gz"))
+        .unwrap()
+        .set_modified(plain_time - std::time::Duration::from_secs(600))
+        .unwrap();
 
     let binding = SyncTeXRunner::new()
         .refresh_binding(&root, &root.join("main.pdf"), None, "open-order", "main.tex")

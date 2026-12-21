@@ -430,7 +430,7 @@ impl<'a> Scanner<'a> {
             }
             Keyword::InlineVerbatim => self.skip_inline_verbatim(false),
             Keyword::MintInline => self.skip_inline_verbatim(true),
-            Keyword::RawGroup => self.skip_raw_group_or_delimited(),
+            Keyword::RawGroup => self.skip_url_argument(start),
             Keyword::NewCommand => self.parse_command_definition(start, MathDefinitionKind::NewCommand),
             Keyword::RenewCommand => self.parse_command_definition(start, MathDefinitionKind::RenewCommand),
             Keyword::ProvideCommand => self.parse_command_definition(start, MathDefinitionKind::ProvideCommand),
@@ -668,7 +668,7 @@ impl<'a> Scanner<'a> {
                             }
                         }
                         Some(Keyword::InlineVerbatim) => self.skip_inline_verbatim(false),
-                        Some(Keyword::RawGroup) => self.skip_raw_group_or_delimited(),
+                        Some(Keyword::RawGroup) => self.skip_url_argument(command_start),
                         _ => {}
                     }
                 }
@@ -781,6 +781,22 @@ impl<'a> Scanner<'a> {
         if mint {
             let Some((_, _, end)) = self.balanced_group() else { return };
             self.i = end;
+        }
+        self.skip_raw_group_or_delimited();
+    }
+
+    /// The argument of `\url`, `\href` or url's `\path`. TikZ's `\path`
+    /// (`\path[draw] (0,0) node {$a$};`) has none: the source scan's rule
+    /// tells the two apart, and its math stays visible.
+    fn skip_url_argument(&mut self, command_start: usize) {
+        if self.b[command_start..].starts_with(b"\\path") {
+            let line_end = (command_start..self.count())
+                .find(|&i| matches!(self.b[i], NEWLINE | CARRIAGE_RETURN))
+                .unwrap_or(self.count());
+            let line = std::str::from_utf8(&self.b[command_start..line_end]).unwrap_or_default();
+            if crate::literal::inline_literal_end(line, 0).is_none() {
+                return;
+            }
         }
         self.skip_raw_group_or_delimited();
     }

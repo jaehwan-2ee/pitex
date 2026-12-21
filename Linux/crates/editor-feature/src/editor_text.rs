@@ -105,7 +105,8 @@ const LIST_ENVIRONMENTS: [&str; 3] = ["itemize", "enumerate", "description"];
 /// `EditorText.listItemNewline`: Return after `\item` on a line inside an
 /// itemize, enumerate or description continues the list with the same
 /// indentation; on an empty `\item` it clears the marker instead and adds
-/// no line, which ends the list (LaTeX Workshop). None = plain newline.
+/// no line, which ends the list (LaTeX Workshop). The new line ends with
+/// the document's own break, so a CRLF file stays CRLF. None = plain newline.
 pub fn list_item_newline(text: &str, caret: usize) -> Option<SelectionEdit> {
     let at = utf16_to_byte(text, caret)?;
     // LF, CRLF and a lone CR each end a line.
@@ -125,7 +126,7 @@ pub fn list_item_newline(text: &str, caret: usize) -> Option<SelectionEdit> {
         let marker = utf16_len(&text[..line_start + indent.len()]);
         return Some(SelectionEdit { range: marker..marker + utf16_len(body), replacement: String::new(), selection: marker..marker });
     }
-    let insert = format!("\n{indent}\\item ");
+    let insert = format!("{}{indent}\\item ", tex_domain::line_end::line_break(text));
     let caret_after = caret + utf16_len(&insert);
     Some(SelectionEdit { range: caret..caret, replacement: insert, selection: caret_after..caret_after })
 }
@@ -266,6 +267,10 @@ mod tests {
         // Splitting an item moves the rest of the line to the new item.
         let (text, _) = newline_at("\\begin{enumerate}\n\\item 한글|😀", "|").unwrap();
         assert_eq!(text, "\\begin{enumerate}\n\\item 한글\n\\item 😀");
+        // R8M-19: a CRLF document gets a CRLF break, not a bare LF.
+        let (crlf, caret) = newline_at("\\begin{itemize}\r\n  \\item one|\r\n\\end{itemize}", "|").unwrap();
+        assert_eq!(crlf, "\\begin{itemize}\r\n  \\item one\r\n  \\item \r\n\\end{itemize}");
+        assert_eq!(caret, "\\begin{itemize}\r\n  \\item one\r\n  \\item ".len());
     }
 
     #[test]

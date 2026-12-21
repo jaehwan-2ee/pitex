@@ -961,16 +961,24 @@ fn supplied_by_tex(directory: &Path, name: &str, path_env: &str) -> bool {
     }
 }
 
-/// Reads the newest fresh `<stem>.fls` recorder file from the last build
-/// (next to `main` or under `.pitex-live/`) and returns project input files it
-/// read that `existing_files` does not yet include, excluding build outputs and
+/// What the last build's recorder read beyond the files the sources name.
+struct RecorderInputs {
+    files: Vec<PathBuf>,
+    /// A source changed after that build, so the list may be out of date.
+    stale: bool,
+}
+
+/// Reads the newest `<stem>.fls` recorder file from the last build (next to
+/// `main` or under `.pitex-live/`) and returns project input files it read
+/// that `existing_files` does not yet include, excluding build outputs and
 /// auxiliary artifacts.
 fn fls_extra_inputs(
     main: &Path,
     root: &Path,
     sources: &[PathBuf],
     existing_files: &[PathBuf],
-) -> Vec<PathBuf> {
+) -> RecorderInputs {
+    let none = || RecorderInputs { files: Vec::new(), stale: false };
     const BUILD_ARTIFACT_EXTS: &[&str] = &[
         "aux", "log", "out", "toc", "lof", "lot", "fls", "fdb_latexmk", "bbl", "bcf", "blg",
         "synctex", "gz", "nav", "snm", "vrb", "idx", "ilg", "ind", "glo", "gls", "glg", "acn",
@@ -983,7 +991,7 @@ fn fls_extra_inputs(
         .map(standardize)
         .unwrap_or_else(|_| standardize(main.to_path_buf()));
     let (Some(stem), Some(main_dir)) = (main_canon.file_stem(), main_canon.parent()) else {
-        return Vec::new();
+        return none();
     };
     let name = format!("{}.fls", stem.to_string_lossy());
     let mut live = root_canon.join(".pitex-live");
@@ -1002,14 +1010,12 @@ fn fls_extra_inputs(
     let modified = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     candidates.sort_by_key(|p| std::cmp::Reverse(modified(p)));
     let newest_tex = sources.iter().filter_map(modified).max();
-    let Some(fls_path) = candidates
-        .into_iter()
-        .find(|p| newest_tex.is_none_or(|t| modified(p).is_some_and(|m| m >= t)))
-    else {
-        return Vec::new();
+    let Some(fls_path) = candidates.into_iter().next() else {
+        return none();
     };
+    let stale = newest_tex.is_some_and(|t| modified(&fls_path).is_none_or(|m| m < t));
     let Ok(bytes) = read_file(&fls_path) else {
-        return Vec::new();
+        return none();
     };
     let text = String::from_utf8_lossy(&bytes);
     let mut pwd = main_dir.to_path_buf();
@@ -1064,7 +1070,7 @@ fn fls_extra_inputs(
         }
         extras.push(canon);
     }
-    extras
+    RecorderInputs { files: extras, stale }
 }
 
 /// Full submission bundle export for `main` in `root` to `destination`.
@@ -1072,8 +1078,23 @@ fn fls_extra_inputs(
 pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportReport, ExportError> {
     let mut resolver = TeXProjectResolver::new();
     let mut inputs = resolver.submission_inputs(main);
-    let extra = fls_extra_inputs(main, root, &inputs.sources, &inputs.files);
-    for path in extra {
+    let recorded = fls_extra_inputs(main, root, &inputs.sources, &inputs.files);
+    // Only the recorder knows an input built from a macro (`\input{\dir/x}`).
+    // One older than the sources may name a file the paper no longer reads,
+    // or miss one it now reads, so the bundle would be wrong either way.
+    if recorded.stale && !recorded.files.is_empty() {
+        let root_canon = std::fs::canonicalize(root).map(standardize).unwrap_or_else(|_| root.to_path_buf());
+        let names: Vec<String> = recorded
+            .files
+            .iter()
+            .map(|p| p.strip_prefix(&root_canon).unwrap_or(p).display().to_string())
+            .collect();
+        return Err(ExportError::Failed(format!(
+            "the last build read {}, which the sources do not name, and a source changed since. Build the project, then export again",
+            names.join(", ")
+        )));
+    }
+    for path in recorded.files {
         if has_extension(&path, &["tex"]) {
             inputs.unflattened.push(path.clone());
         }
@@ -1334,7 +1355,7 @@ mod tests {
         )
         .unwrap();
 
-        let extras = fls_extra_inputs(&main, &dir.0, &[main.clone()], &[main.clone()]);
+        let extras = fls_extra_inputs(&main, &dir.0, &[main.clone()], &[main.clone()]).files;
         let names: Vec<String> = extras
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))

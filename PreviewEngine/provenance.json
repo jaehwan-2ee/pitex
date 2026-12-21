@@ -108,7 +108,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "Windows/src/main.rs",
-   "sha256": "55e34a25c7d237c80be3bb60065c6e3f00ff5682040d2a6eb9f0d5c8589f0462"
+   "sha256": "bcffe60620190d4937efecd5c377b992dd82437648656b743e869f64c86e204d"
   },
   {
    "license_in_file": "none-in-file",
@@ -126,7 +126,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "Windows/tests/protocol.rs",
-   "sha256": "d2a1bead9b0c1155abe84f342223d4154b8c1ac08771c0f5fe4ad2c6b52cc076"
+   "sha256": "d79f921336930202b9ccb7973aeb0e7b8378c56366ab8d1db444c706f58a0ecc"
   },
   {
    "license_in_file": "none-in-file",
@@ -503,7 +503,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/linux/driver/main.rs",
-   "sha256": "6b42726ad0500509d3f1ee569959ccf65d3d829bb5ccce1102b9d82c2bf76d30",
+   "sha256": "bc3767c7fee0629e9a2f1f7774c91ed5c7947cba0c9dfee27d84ba69cb6ea69b",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/main.c",
@@ -1112,7 +1112,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/driver/main.rs",
-   "sha256": "a1bc931089a0c4e5bb1945bc633044de70e7334735b0c3ea0503d22fc45c5a74",
+   "sha256": "147210b0de28c3661b2af126c40d63150edd3672666e2c58dbfb06884f7246b1",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/main.c",
@@ -1694,7 +1694,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/embedded_aux.rs",
-   "sha256": "1887b33dc4a77cf3b4b96c26bc22d250c145873bf6fce7ec2a7b6e098e7a96da"
+   "sha256": "4017da8c8f9325586d1f057cf054de2a8ae60d268700669970107ac97346645d"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
@@ -2468,7 +2468,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "Linux/crates/synctex-core/src/cli_workspace.rs",
-   "sha256": "bd6f3b0a759acdf41e8a01e1ce68a5f6aa824daa5ffaa681ec77bd86ee993b5c"
+   "sha256": "4106974312d03509558613fd27208b99ca62cc3293f83cfc8c5a5b6232f74699"
   }
  ],
  "upstream": {

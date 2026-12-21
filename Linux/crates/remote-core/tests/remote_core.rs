@@ -17,6 +17,21 @@ use std::process::Command;
 #[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
+/// For tests that never reach a file only the mirror holds.
+fn no_local_trash(urls: &[PathBuf]) -> Result<(), String> {
+    panic!("unexpected local Trash: {urls:?}")
+}
+
+/// A local Trash that moves each item into `bin` and records what it took.
+fn trash_into(bin: &Path, taken: &Mutex<Vec<PathBuf>>, urls: &[PathBuf]) -> Result<(), String> {
+    std::fs::create_dir_all(bin).map_err(|e| e.to_string())?;
+    for url in urls {
+        std::fs::rename(url, bin.join(url.file_name().unwrap())).map_err(|e| e.to_string())?;
+        taken.lock().unwrap().push(url.clone());
+    }
+    Ok(())
+}
+
 /// A unique directory under the system temp folder, removed on drop.
 struct TempDir(PathBuf);
 
@@ -1454,7 +1469,9 @@ fn pulled_mirror(directory: &TempDir, remote: &Path) -> (RemoteMirror, RemoteSyn
 }
 
 /// A file that grew past the size limit, or became a symlink, is still
-/// there: a pull reports it instead of replacing it with the device copy.
+/// there: a pull never replaces it with the device copy. While the device
+/// copy is unchanged it is only a local change sync cannot hold; once the
+/// device copy changes too it is a conflict.
 #[cfg(unix)]
 #[test]
 fn pull_keeps_a_local_file_it_cannot_hash() {
@@ -1470,17 +1487,22 @@ fn pull_keeps_a_local_file_it_cannot_hash() {
     write(&directory.join("elsewhere.tex"), "mine");
     std::os::unix::fs::symlink(directory.join("elsewhere.tex"), &link).unwrap();
     let report = sync.pull().unwrap();
-    assert_eq!(report.conflicts, ["big.tex", "link.tex"]);
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert!(report.downloaded.is_empty());
+    write(&remote.join("big.tex"), "device, edited");
+    let report = sync.pull().unwrap();
+    assert_eq!(report.conflicts, ["big.tex"]);
     assert!(report.downloaded.is_empty());
     assert_eq!(std::fs::metadata(&big).unwrap().len(), RemoteSyncRules::MAXIMUM_FILE_SIZE);
     assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
 }
 
 /// A file of 50 MB or more can never be uploaded, so it never stops its
-/// folder from going to the device's Trash.
+/// folder from going to the device's Trash, and as the mirror holds its only
+/// copy it goes to this computer's Trash.
 #[cfg(unix)]
 #[test]
-fn trash_ignores_a_local_file_sync_cannot_hold() {
+fn trash_sends_a_local_file_sync_cannot_hold_to_the_local_trash() {
     let directory = TempDir::new("trash-oversized");
     let remote = directory.join("remote");
     let trash_dir = directory.join("xdg-data");
@@ -1497,9 +1519,27 @@ fn trash_ignores_a_local_file_sync_cannot_hold() {
     let big = mirror.root().join("drafts/big.bin");
     write(&big, "");
     std::fs::File::options().write(true).open(&big).unwrap().set_len(RemoteSyncRules::MAXIMUM_FILE_SIZE).unwrap();
-    sync.trash_entry("drafts").unwrap();
+    let bin = directory.join("local-trash");
+    let taken = Mutex::new(Vec::new());
+    // A failed local Trash leaves the mirror folder and its large file in place.
+    let refused = sync.trash_entry("drafts", &|_| Err("no Trash here".into())).unwrap_err();
+    assert!(refused.to_string().contains("no Trash here"), "{refused}");
+    assert!(big.exists());
+    write(&remote.join("drafts/old.tex"), "device");
+    sync.trash_entry("drafts", &|urls| trash_into(&bin, &taken, urls)).unwrap();
     assert!(!remote.join("drafts").exists());
     assert!(!mirror.root().join("drafts").exists());
+    assert_eq!(*taken.lock().unwrap(), [big.clone()]);
+    assert_eq!(std::fs::metadata(bin.join("big.bin")).unwrap().len(), RemoteSyncRules::MAXIMUM_FILE_SIZE);
+
+    // A large file alone exists only in the mirror: the device step finds
+    // nothing, and the file goes to the local Trash.
+    let lone = mirror.root().join("video.bin");
+    write(&lone, "");
+    std::fs::File::options().write(true).open(&lone).unwrap().set_len(RemoteSyncRules::MAXIMUM_FILE_SIZE).unwrap();
+    sync.trash_entry("video.bin", &|urls| trash_into(&bin, &taken, urls)).unwrap();
+    assert!(!lone.exists());
+    assert!(bin.join("video.bin").exists());
 }
 
 /// The close prompt asks only whether the mirror differs from the last sync.
@@ -2350,7 +2390,7 @@ fn workspace_ops_refuse_to_destroy_mirror_only_text() {
 
     // (1) Unuploaded edit in drafts/old.tex: trash_entry(drafts) must refuse.
     write(&mirror.root().join("drafts/old.tex"), "V2 mirror only\n");
-    let err = sync.trash_entry("drafts").unwrap_err();
+    let err = sync.trash_entry("drafts", &no_local_trash).unwrap_err();
     assert!(err.to_string().contains("unuploaded"), "{err}");
     assert_eq!(read(&mirror.root().join("drafts/old.tex")).as_deref(), Some("V2 mirror only\n"));
     assert_eq!(read(&remote.join("drafts/old.tex")).as_deref(), Some("V1 on device\n"));
@@ -2359,9 +2399,9 @@ fn workspace_ops_refuse_to_destroy_mirror_only_text() {
     // (2) Mirror-only untitled.tex: rename (replace=false), replace (replace=true),
     // duplicate, and create_file must all refuse and keep the mirror-only text.
     write(&mirror.root().join("untitled.tex"), "Draft only in mirror\n");
-    assert!(sync.move_entry("a.tex", "untitled.tex", false).is_err());
+    assert!(sync.move_entry("a.tex", "untitled.tex", None).is_err());
     assert_eq!(read(&mirror.root().join("untitled.tex")).as_deref(), Some("Draft only in mirror\n"));
-    assert!(sync.move_entry("a.tex", "untitled.tex", true).is_err());
+    assert!(sync.move_entry("a.tex", "untitled.tex", Some(&no_local_trash)).is_err());
     assert_eq!(read(&mirror.root().join("untitled.tex")).as_deref(), Some("Draft only in mirror\n"));
     assert!(sync.duplicate_entry("a.tex", "untitled.tex").is_err());
     assert_eq!(read(&mirror.root().join("untitled.tex")).as_deref(), Some("Draft only in mirror\n"));
@@ -2392,21 +2432,21 @@ fn device_replace_stages_and_restores_on_concurrent_remote_edit() {
 
     // Collaborator saves newer target.tex on device after pull.
     write(&remote.join("target.tex"), "v2 collaborator\n");
-    let err = sync.move_entry("src.tex", "target.tex", true).unwrap_err();
+    let err = sync.move_entry("src.tex", "target.tex", Some(&no_local_trash)).unwrap_err();
     assert!(err.to_string().contains("changed on"), "{err}");
     assert_eq!(read(&remote.join("target.tex")).as_deref(), Some("v2 collaborator\n"));
     assert_eq!(read(&remote.join("src.tex")).as_deref(), Some("source\n"));
     assert!(!trash_dir.join("Trash/files").exists(), "newer target must not go to Trash");
 
     // trash_replaced_entry also refuses and restores when device changed.
-    let err = sync.trash_replaced_entry("target.tex").unwrap_err();
+    let err = sync.trash_replaced_entry("target.tex", &no_local_trash).unwrap_err();
     assert!(err.to_string().contains("changed on"), "{err}");
     assert_eq!(read(&remote.join("target.tex")).as_deref(), Some("v2 collaborator\n"));
     assert!(!trash_dir.join("Trash/files").exists());
 
     // Collaborator adds an unrecorded file inside folder/: replacing folder/ refuses.
     write(&remote.join("folder/new_collab.tex"), "secret\n");
-    let err = sync.move_entry("src.tex", "folder", true).unwrap_err();
+    let err = sync.move_entry("src.tex", "folder", Some(&no_local_trash)).unwrap_err();
     assert!(err.to_string().contains("changed on"), "{err}");
     assert_eq!(read(&remote.join("folder/new_collab.tex")).as_deref(), Some("secret\n"));
     assert_eq!(read(&remote.join("src.tex")).as_deref(), Some("source\n"));
@@ -2415,7 +2455,7 @@ fn device_replace_stages_and_restores_on_concurrent_remote_edit() {
     // After syncing, replacing the unchanged target.tex succeeds and trashes
     // the old copy under its original basename.
     sync.pull().unwrap();
-    sync.move_entry("src.tex", "target.tex", true).unwrap();
+    sync.move_entry("src.tex", "target.tex", Some(&no_local_trash)).unwrap();
     assert_eq!(read(&remote.join("target.tex")).as_deref(), Some("source\n"));
     assert!(!remote.join("src.tex").exists());
     assert_eq!(read(&trash_dir.join("Trash/files/target.tex")).as_deref(), Some("v2 collaborator\n"));
@@ -2484,6 +2524,46 @@ fn remote_build_preserves_external_mirror_edit_on_output_conflict() {
     );
 }
 
+/// R8LW-07: a pull during a remote build (from the Git panel) writes the
+/// half-written output into the mirror with its manifest hash. That copy is
+/// the sync's, not the user's edit, so the finished output replaces it.
+#[cfg(unix)]
+#[test]
+fn a_pull_during_a_remote_build_is_not_an_outside_edit() {
+    let directory = TempDir::new("r8lw-07-pull-during-build");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    write(&remote.join("main.pdf"), "%PDF-prebuild");
+    let (mirror, sync) = pulled_mirror(&directory, &remote);
+    let sync = Arc::new(sync);
+    let executor = RemoteBuildExecutor::new(sync.clone());
+    executor.set_outputs(vec!["main.pdf".to_string()], Some("main.pdf".to_string()));
+    let plan = build_core::DirectCommandPlan::new(
+        "/bin/sh",
+        vec!["-c".to_string(), "printf '%%PDF-partial' > main.pdf; sleep 3; printf '%%PDF-final' > main.pdf".to_string()],
+        build_core::WorkingDirectoryPolicy::ProjectRoot,
+        build_core::EnvironmentPolicy::Inherit { overrides: HashMap::new() },
+    )
+    .unwrap();
+    let request = build_core::BuildProcessRequest {
+        build_id: build_core::BuildID::new("r8lw07").unwrap(),
+        stage_index: 0,
+        command: build_core::BuildProcessCommand::Direct(plan),
+        project_root: mirror.root(),
+        source_directory: mirror.root(),
+    };
+    let build = std::thread::spawn(move || {
+        build_core::BuildProcessExecuting::execute(&executor, &request, &mut |_| {}).unwrap()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    sync.pull().unwrap();
+    assert_eq!(read(&mirror.root().join("main.pdf")).as_deref(), Some("%PDF-partial"));
+    let result = build.join().unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(read(&mirror.root().join("main.pdf")).as_deref(), Some("%PDF-final"));
+    assert!(!mirror.root().join("main (from remote build).pdf").exists());
+}
+
 /// R6-19: Missing source in move_entry / duplicate_entry reports the source
 /// name, not the destination name.
 #[cfg(unix)]
@@ -2501,7 +2581,7 @@ fn move_and_duplicate_report_missing_source_name_not_destination() {
     let sync = RemoteSync::new(mirror.clone(), client, None);
     sync.pull().unwrap();
 
-    let err = sync.move_entry("untitled.tex", "paper.tex", false).unwrap_err();
+    let err = sync.move_entry("untitled.tex", "paper.tex", None).unwrap_err();
     assert!(err.to_string().contains("untitled.tex"), "{err}");
     assert!(!err.to_string().contains("paper.tex"), "{err}");
 

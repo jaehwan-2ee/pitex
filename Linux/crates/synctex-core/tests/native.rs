@@ -120,8 +120,8 @@ fn corrupt_metadata_is_answered_without_crashing() {
 }
 
 /// A PDF written long after its SyncTeX file (xdvipdfmx after a slow image
-/// pass) still binds to it; with two usable companions the plain one wins,
-/// as in the synctex tool's own open order.
+/// pass) still binds to it. With two usable companions the newer one wins,
+/// and on a tie the plain one, as in the synctex tool's own open order.
 #[test]
 fn a_lone_companion_is_used_however_much_older_than_the_pdf() {
     let source_doc = std::fs::read_dir(corpus())
@@ -143,6 +143,17 @@ fn a_lone_companion_is_used_however_much_older_than_the_pdf() {
 
     let plain = temp.join("main.synctex");
     std::fs::write(&plain, b"SyncTeX Version:1\nInput:1:main.tex\n").unwrap();
+    let gz_time = std::fs::metadata(&gz).unwrap().modified().unwrap();
+    std::fs::File::options().write(true).open(&plain).unwrap().set_modified(gz_time).unwrap();
+    assert_eq!(synctex_core::cli_workspace::usable_companion_path(&pdf), Some(plain.clone()));
+
+    // R8LW-13: a plain file left by an earlier uncompressed build loses to
+    // the newer compressed one, and wins again once it is the newer.
+    let earlier = gz_time - std::time::Duration::from_secs(600);
+    std::fs::File::options().write(true).open(&plain).unwrap().set_modified(earlier).unwrap();
+    assert_eq!(synctex_core::cli_workspace::usable_companion_path(&pdf), Some(gz.clone()));
+    assert_eq!(synctex_core::cli_workspace::metadata_path(&pdf), gz);
+    std::fs::File::options().write(true).open(&plain).unwrap().set_modified(later).unwrap();
     assert_eq!(synctex_core::cli_workspace::usable_companion_path(&pdf), Some(plain));
 
     let _ = std::fs::remove_dir_all(&temp);

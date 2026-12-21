@@ -108,6 +108,11 @@ impl Fixture {
     }
 }
 
+/// None of these tests reaches a file only the mirror holds.
+fn no_local_trash(urls: &[PathBuf]) -> Result<(), String> {
+    panic!("unexpected local Trash: {urls:?}")
+}
+
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
@@ -234,7 +239,7 @@ fn importing_files_uploads_only_what_the_import_created() {
     )
     .unwrap();
     let ((created, error), pushed) =
-        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip);
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip, &no_local_trash);
     assert_eq!(error, None);
     assert_eq!(created, vec![root.join("chapter.tex"), root.join("figs")]);
     assert_eq!(pushed, Some(Ok(Vec::new())));
@@ -249,7 +254,7 @@ fn importing_files_uploads_only_what_the_import_created() {
         workspace_ops::plan_copy_in(&[external.join("paste/a.png")], &root.join("figs"), &root)
             .unwrap();
     let ((created, error), _) =
-        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::KeepBoth);
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::KeepBoth, &no_local_trash);
     assert_eq!((created, error), (vec![root.join("figs/a (1).png")], None));
     assert_eq!(fx.device("figs/a (1).png"), "pasted");
     assert_eq!(fx.device("figs/a.png"), "a");
@@ -268,7 +273,7 @@ fn an_import_that_collides_on_the_device_reports_the_conflict() {
     let ops = workspace_ops::plan_copy_in(&[external.join("chapter.tex")], &root, &root).unwrap();
     assert!(!ops[0].conflict, "the mirror has no chapter.tex yet");
     let ((created, error), pushed) =
-        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip);
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip, &no_local_trash);
     assert_eq!((created, error), (vec![root.join("chapter.tex")], None));
     let pushed = pushed.expect("the import was uploaded");
     assert_eq!(pushed, Ok(vec!["chapter.tex".to_string()]));
@@ -316,7 +321,7 @@ fn a_remote_move_replaces_only_what_the_prompt_showed() {
     write(&fx.device.join("dst/second.tex"), "their late second\n");
     write(&fx.mirror("dst/second.tex"), "their late second\n");
     let (moved, error) =
-        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace, &no_local_trash);
     assert_eq!(
         moved,
         vec![(fx.mirror("src/first.tex"), fx.mirror("dst/first.tex"))]
@@ -328,12 +333,12 @@ fn a_remote_move_replaces_only_what_the_prompt_showed() {
 
     let ops = workspace_ops::plan_move(&[fx.mirror("docs/docs")], &root, &root).unwrap();
     let (moved, error) =
-        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace, &no_local_trash);
     assert!(moved.is_empty() && error.is_some(), "{moved:?} {error:?}");
     assert_eq!(fx.device("docs/docs/draft.tex"), "draft\n");
     assert_eq!(fx.device("docs/sibling.tex"), "sibling\n");
     // The device-side refusal holds on its own too.
-    assert!(fx.sync().move_entry("docs/docs", "docs", true).is_err());
+    assert!(fx.sync().move_entry("docs/docs", "docs", Some(&no_local_trash)).is_err());
     assert_eq!(fx.device("docs/docs/draft.tex"), "draft\n");
 }
 
@@ -387,7 +392,7 @@ fn editing_a_move_destination_during_the_move_keeps_both_drafts() {
             target.snapshot().revision,
         )
         .unwrap();
-    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace, &no_local_trash);
     assert_eq!((moved.clone(), error), (vec![(src.clone(), dst.clone())], None));
     // The GTK completion order.
     fx.model.close_documents_under(std::slice::from_ref(&dst), &agreed);
@@ -430,14 +435,14 @@ fn a_file_too_large_to_sync_never_displaces_the_remote_file() {
             let ops = workspace_ops::plan_copy_in(std::slice::from_ref(&source), &root, &root).unwrap();
             assert_eq!(ops[0].conflict, target == "taken.pdf");
             let ((created, error), pushed) =
-                workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+                workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Replace, &no_local_trash);
             if ok {
                 assert_eq!((created, error), (vec![root.join(target)], None), "{len} {target}");
                 assert!(pushed.unwrap().is_ok());
                 assert_eq!(device_len(&fx, target), Some(len));
                 assert_eq!(std::fs::metadata(fx.mirror(target)).unwrap().len(), len);
                 // Back to the starting state for the next size.
-                fx.sync().trash_entry(target).unwrap();
+                fx.sync().trash_entry(target, &no_local_trash).unwrap();
                 if target == "taken.pdf" {
                     write(&fx.device.join("taken.pdf"), "old poster");
                     fx.sync().pull().unwrap();
@@ -476,7 +481,7 @@ fn an_import_skips_names_the_project_never_syncs() {
     write(&external.join("paper/node_modules/x/index.js"), "x");
     let ops = workspace_ops::plan_copy_in(&[external.join("paper")], &root, &root).unwrap();
     let ((created, error), pushed) =
-        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip);
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip, &no_local_trash);
     assert_eq!((created, error), (vec![root.join("paper")], None));
     assert_eq!(pushed, Some(Ok(Vec::new())));
     assert_eq!(fx.device("paper/a.tex"), "a\n");
@@ -509,20 +514,20 @@ fn a_device_only_edit_is_never_displaced_by_replace() {
     write(&fx.device.join("dst/p.tex"), "collaborator update\n");
     write(&fx.device.join("copy/p.tex"), "collaborator copy update\n");
 
-    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &move_ops, ConflictChoice::Replace);
+    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &move_ops, ConflictChoice::Replace, &no_local_trash);
     assert!(moved.is_empty() && error.is_some(), "{moved:?} {error:?}");
     assert_eq!(fx.device("dst/p.tex"), "collaborator update\n");
     assert_eq!(fx.device("src/p.tex"), "orig A\n");
 
     let ((created, error), pushed) =
-        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &copy_ops, ConflictChoice::Replace);
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &copy_ops, ConflictChoice::Replace, &no_local_trash);
     assert!(created.is_empty() && error.is_some() && pushed.is_none(), "{created:?} {error:?}");
     assert_eq!(fx.device("copy/p.tex"), "collaborator copy update\n");
     assert_eq!(std::fs::read_to_string(fx.mirror("copy/p.tex")).unwrap(), "orig C\n");
 
     // Unchanged on the device, Replace goes ahead.
     write(&fx.device.join("dst/p.tex"), "orig B\n");
-    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &move_ops, ConflictChoice::Replace);
+    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &move_ops, ConflictChoice::Replace, &no_local_trash);
     assert_eq!((moved.len(), error), (1, None));
     assert_eq!(fx.device("dst/p.tex"), "orig A\n");
 }
@@ -547,25 +552,25 @@ fn a_device_only_file_in_a_replaced_folder_is_never_displaced() {
     write(&fx.device.join("dst/fig/new.tex"), "collaborator file\n");
 
     let (moved, error) =
-        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace, &no_local_trash);
     assert!(moved.is_empty() && error.is_some(), "{moved:?} {error:?}");
-    assert!(fx.sync().trash_replaced_entry("dst/fig").is_err());
+    assert!(fx.sync().trash_replaced_entry("dst/fig", &no_local_trash).is_err());
     assert_eq!(fx.device("dst/fig/new.tex"), "collaborator file\n");
     assert_eq!(fx.device("dst/fig/a.tex"), "theirs\n");
     assert_eq!(fx.device("src/fig/a.tex"), "mine\n");
 
     // An unrecorded target the device now holds as a link.
     std::os::unix::fs::symlink(fx.device.join("other"), fx.device.join("linked")).unwrap();
-    assert!(fx.sync().trash_replaced_entry("linked").is_err());
+    assert!(fx.sync().trash_replaced_entry("linked", &no_local_trash).is_err());
     assert!(fx.device.join("linked").exists());
 
     // Gone again, the recorded folder is replaced as shown.
     std::fs::remove_file(fx.device.join("dst/fig/new.tex")).unwrap();
     let (moved, error) =
-        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace, &no_local_trash);
     assert_eq!((moved.len(), error), (1, None));
     assert_eq!(fx.device("dst/fig/a.tex"), "mine\n");
-    assert!(fx.sync().trash_replaced_entry("other/fig").is_ok());
+    assert!(fx.sync().trash_replaced_entry("other/fig", &no_local_trash).is_ok());
 }
 
 /// LX-28 on an SSH project: an import that leaves a linked folder out says
@@ -580,7 +585,7 @@ fn a_remote_import_that_leaves_a_linked_folder_out_reports_it() {
     std::os::unix::fs::symlink(external.join("real"), external.join("photos/pictures")).unwrap();
     let ops = workspace_ops::plan_copy_in(&[external.join("photos")], &root, &root).unwrap();
     let ((created, error), pushed) =
-        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip);
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip, &no_local_trash);
     assert_eq!(created, vec![root.join("photos")]);
     assert!(error.is_some_and(|e| e.to_string().contains("pictures")));
     assert_eq!(pushed, Some(Ok(Vec::new())));
@@ -607,7 +612,7 @@ fn a_refused_device_trash_leaves_both_sides_of_a_remote_move() {
     let script = script.replacen("\n", &format!("\nexport PATH={}:$PATH\n", stubs.display()), 1);
     std::fs::write(&fake_ssh, script).unwrap();
 
-    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace, &no_local_trash);
     assert!(moved.is_empty() && error.is_some(), "{moved:?} {error:?}");
     assert_eq!(fx.device("src/p.tex"), "mine\n");
     assert_eq!(fx.device("dst/p.tex"), "theirs\n");
