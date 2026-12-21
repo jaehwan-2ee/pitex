@@ -6481,7 +6481,7 @@ private struct WorkspaceCommandContent: Commands {
                 .keyboardShortcut(shortcut("comment"))
                 .disabled(workspace.documentSaveState == nil)
             Button("command.toggle_fold") { workspace.toggleFoldAtCaret() }
-                .keyboardShortcut(shortcut("togglefold"))
+                .keyboardShortcut("[", modifiers: [.command, .option])
                 .disabled(workspace.documentSaveState == nil)
             Button("command.add_next_occurrence") {
                 NotificationCenter.default.post(name: .pitexAddNextOccurrence, object: nil)
@@ -6494,13 +6494,13 @@ private struct WorkspaceCommandContent: Commands {
             .keyboardShortcut(shortcut("selectalloccurrences"))
             .disabled(workspace.documentSaveState == nil)
             Button("command.format_document") { workspace.formatActiveDocument() }
-                .keyboardShortcut(shortcut("formatdocument"))
+                .keyboardShortcut("f", modifiers: [.shift, .option])
                 .disabled(!workspace.canFormatActiveDocument)
             Button("command.check_grammar") { workspace.checkGrammar() }
                 .disabled(workspace.documentSaveState == nil || !languageToolEnabled)
             Divider()
             Button("command.go_to_line") { workspace.navigationPrompt = .goToLine }
-                .keyboardShortcut(shortcut("gotoline"))
+                .keyboardShortcut("l")
                 .disabled(workspace.environment == nil)
             Button("command.go_to_symbol") { workspace.navigationPrompt = .goToSymbol }
                 .keyboardShortcut(shortcut("gotosymbol"))
@@ -6508,10 +6508,10 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.go_to_definition") {
                 workspace.routeEditorKey(NSF12FunctionKey) { Task { await workspace.goToDefinition() } }
             }
-                .keyboardShortcut(shortcut("gotodefinition"))
+                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF12FunctionKey)!)), modifiers: [])
                 .disabled(workspace.environment == nil)
             Button("command.rename_label") { workspace.routeEditorKey(NSF2FunctionKey) { workspace.beginRenameLabel() } }
-                .keyboardShortcut(shortcut("renamelabel"))
+                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF2FunctionKey)!)), modifiers: [])
                 .disabled(workspace.environment == nil)
             Divider()
             Button("command.zotero_cite") { workspace.insertCitationFromZotero() }
@@ -6528,7 +6528,7 @@ private struct WorkspaceCommandContent: Commands {
                 Button(LocalizedStringKey(command.title)) {
                     workspace.surroundSelection(prefix: command.prefix, suffix: command.suffix)
                 }
-                .keyboardShortcut(command.key == nil ? nil : shortcut(command.title))
+                .keyboardShortcut(command.key.map { KeyboardShortcut(KeyEquivalent($0), modifiers: [.command, .shift]) })
                 .disabled(workspace.documentSaveState == nil)
             }
             Divider()
@@ -6589,10 +6589,10 @@ private struct WorkspaceCommandContent: Commands {
                 .disabled(!workspace.hasProject)
             Divider()
             Button("command.focus_next_pane") { workspace.focusPane(forward: true) }
-                .keyboardShortcut(shortcut("focusnextpane"))
+                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF6FunctionKey)!)), modifiers: [])
                 .disabled(!workspace.hasProject)
             Button("command.focus_previous_pane") { workspace.focusPane(forward: false) }
-                .keyboardShortcut(shortcut("focuspreviouspane"))
+                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF6FunctionKey)!)), modifiers: [.shift])
                 .disabled(!workspace.hasProject)
             Divider()
             Button("command.fold_all") { workspace.setAllFolded(true) }

@@ -731,6 +731,7 @@
 "settings.shortcuts.reset" = "恢复默认";
 "settings.shortcuts.reset_all" = "全部重置";
 "settings.shortcuts.moved" = "已从“%@”移来，该命令现在没有快捷键";
+"settings.shortcuts.reserved" = "菜单中的“%@”正在使用，请换一个快捷键";
 "settings.ssh.connections" = "SSH 连接";
 "settings.ssh.empty" = "还没有设备。可从 SSH 配置添加主机,或手动输入。";
 "settings.ssh.add" = "添加 SSH 连接…";

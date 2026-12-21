@@ -731,6 +731,7 @@
 "settings.shortcuts.reset" = "Reset to Default";
 "settings.shortcuts.reset_all" = "Reset All";
 "settings.shortcuts.moved" = "Taken from %@, which is now unbound";
+"settings.shortcuts.reserved" = "Used by %@ in the menu; choose another shortcut";
 "settings.ssh.connections" = "SSH Connections";
 "settings.ssh.empty" = "No devices yet. Add a host from your SSH config or enter one manually.";
 "settings.ssh.add" = "Add SSH Connection…";

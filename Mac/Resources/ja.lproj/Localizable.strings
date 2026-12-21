@@ -732,6 +732,7 @@
 "settings.shortcuts.reset" = "デフォルトに戻す";
 "settings.shortcuts.reset_all" = "すべてリセット";
 "settings.shortcuts.moved" = "%@ から移動しました（そちらは割り当てなしになりました）";
+"settings.shortcuts.reserved" = "メニューの %@ が使用中です。別のショートカットを選んでください";
 "settings.ssh.connections" = "SSH接続";
 "settings.ssh.empty" = "デバイスがまだありません。SSH設定からホストを追加するか、手動で入力してください。";
 "settings.ssh.add" = "SSH接続を追加…";

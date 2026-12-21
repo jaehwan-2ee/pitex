@@ -108,28 +108,26 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(Set(defaults).count, defaults.count)
     }
 
-    /// A menu shortcut that used to be fixed, such as ⌘L, is a conflict like any other.
-    func testBindingAFormerlyFixedMenuShortcutDisplacesItsCommand() {
-        var keymap = Keymap()
-        XCTAssertEqual(keymap.assign(shortcut("cmd+l"), to: "build"), ["gotoline"])
-        XCTAssertNil(keymap.shortcut(for: "gotoline"))
-        XCTAssertEqual(keymap.assign(shortcut("cmd+shift+b"), to: "save"), ["command.format_bold"])
-    }
-
-    /// Every Format menu entry with a letter has a keymap row under its title.
-    func testFormatMenuShortcutsLiveInTheKeymap() {
-        let ids = Set(Keymap.commands.map(\.id))
-        for command in SurroundCommand.format where command.key != nil {
-            XCTAssertTrue(ids.contains(command.title), command.title)
+    /// The fixed menu shortcuts parse, belong to no table command, and match
+    /// the Format menu's letters.
+    func testFixedMenuShortcutsAreFreeOfTheTable() {
+        let defaults = Set(Keymap.commands.compactMap(\.defaultShortcut))
+        for fixed in Keymap.fixedShortcuts {
+            XCTAssertFalse(defaults.contains(fixed.shortcut), fixed.titleKey)
+            XCTAssertEqual(Keymap.fixedCommand(holding: fixed.shortcut), fixed.titleKey)
+        }
+        XCTAssertEqual(Keymap.fixedCommand(holding: shortcut("cmd+l")), "command.go_to_line")
+        XCTAssertNil(Keymap.fixedCommand(holding: shortcut("cmd+b")))
+        for command in SurroundCommand.format {
+            guard let key = command.key else { continue }
+            XCTAssertEqual(Keymap.fixedCommand(holding: shortcut("cmd+shift+\(key)")), command.title)
         }
     }
 
     /// Every E command with a default shortcut lives in `Keymap.commands`.
     func testEveryDefaultShortcutCommandIsInTable() {
         let ids = Set(Keymap.commands.map(\.id))
-        for required in ["foldall", "unfoldall", "addnextoccurrence", "selectalloccurrences", "spliteditor",
-                         "togglefold", "formatdocument", "gotoline", "gotodefinition", "renamelabel",
-                         "focusnextpane", "focuspreviouspane"] {
+        for required in ["foldall", "unfoldall", "addnextoccurrence", "selectalloccurrences", "spliteditor"] {
             XCTAssertTrue(ids.contains(required), "Missing keybinding row for \(required)")
         }
     }

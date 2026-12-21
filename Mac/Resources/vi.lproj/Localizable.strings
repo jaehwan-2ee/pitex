@@ -731,6 +731,7 @@
 "settings.shortcuts.reset" = "Đặt lại mặc định";
 "settings.shortcuts.reset_all" = "Đặt lại tất cả";
 "settings.shortcuts.moved" = "Đã lấy từ %@, lệnh đó giờ không có phím tắt";
+"settings.shortcuts.reserved" = "%@ trong menu đang dùng phím tắt này; hãy chọn phím tắt khác";
 "settings.ssh.connections" = "Kết nối SSH";
 "settings.ssh.empty" = "Chưa có thiết bị. Thêm máy chủ từ cấu hình SSH hoặc nhập thủ công.";
 "settings.ssh.add" = "Thêm kết nối SSH…";

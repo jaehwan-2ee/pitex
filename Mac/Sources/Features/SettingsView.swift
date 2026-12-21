@@ -2051,6 +2051,11 @@ private struct ShortcutsSettingsPane: View {
             return
         }
         stopRecording()
+        if let fixed = Keymap.fixedCommand(holding: shortcut) {
+            let format = NSLocalizedString("settings.shortcuts.reserved", comment: "")
+            movedNote = (id, String(format: format, NSLocalizedString(fixed, comment: "")))
+            return
+        }
         let lost = store.keymap.assign(shortcut, to: id)
         updateMovedNote(for: id, displaced: lost)
     }

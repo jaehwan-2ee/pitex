@@ -731,6 +731,7 @@
 "settings.shortcuts.reset" = "Сбросить по умолчанию";
 "settings.shortcuts.reset_all" = "Сбросить все";
 "settings.shortcuts.moved" = "Взято у «%@», теперь у этой команды нет сочетания";
+"settings.shortcuts.reserved" = "Используется командой «%@» в меню; выберите другое сочетание";
 "settings.ssh.connections" = "Подключения SSH";
 "settings.ssh.empty" = "Устройств пока нет. Добавьте хост из конфигурации SSH или введите его вручную.";
 "settings.ssh.add" = "Добавить подключение SSH…";
