@@ -1813,7 +1813,10 @@ fn no_pages_or_empty_output_fails_but_an_up_to_date_rerun_succeeds() {
             pdf: None,
         },
         // latexmk with nothing to do: no TeX pass, same file.
-        Behavior::Success { chunks: vec![chunk("Latexmk: All targets (main.pdf) are up-to-date\n", stdout)], pdf: None },
+        Behavior::Success {
+            chunks: vec![chunk("Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n", stdout)],
+            pdf: None,
+        },
         Behavior::Success { chunks: vec![], pdf: Some(Vec::new()) },
     ]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
@@ -1845,9 +1848,15 @@ fn latexmk_up_to_date_run_redates_the_recorder() {
     let recorder = fixture.root.join("main.fls");
     let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     let age = |path: &PathBuf| std::fs::metadata(path).unwrap().modified().unwrap();
+    let nothing_to_do = "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n";
+    // R10L-02: latexmk ends a run that compiled with the same "All targets"
+    // line; only "Nothing to do" means no pass ran.
+    let compiled = "Latexmk: applying rule 'pdflatex'...\nLatexmk: All targets (main.pdf) are up-to-date\n";
     let fake = Arc::new(FakeExecutor::new(vec![
         Behavior::Success { chunks: vec![], pdf: Some(b"%PDF-1".to_vec()) },
-        Behavior::Success { chunks: vec![chunk("Latexmk: All targets (main.pdf) are up-to-date\n", stdout)], pdf: None },
+        Behavior::Success { chunks: vec![chunk(compiled, stdout)], pdf: Some(b"%PDF-2".to_vec()) },
+        Behavior::Success { chunks: vec![chunk(nothing_to_do, stdout)], pdf: None },
+        Behavior::Success { chunks: vec![chunk(nothing_to_do, stdout)], pdf: None },
     ]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
     let set_old = || {
@@ -1859,9 +1868,19 @@ fn latexmk_up_to_date_run_redates_the_recorder() {
     assert_eq!(age(&recorder), hour_ago, "a real pass owns its recorder");
 
     set_old();
+    select_and_build(&orchestrator, &fixture, "compiled").unwrap();
+    assert_eq!(age(&recorder), hour_ago, "a pass that compiled owns its recorder");
+
+    set_old();
     std::fs::write(&fixture.source_url, "source").unwrap();
     select_and_build(&orchestrator, &fixture, "up-to-date").unwrap();
     assert!(age(&recorder) >= age(&fixture.source_url));
+
+    // With `$aux_dir` the file beside the PDF is not latexmk's recorder.
+    set_old();
+    std::fs::write(fixture.root.join(".latexmkrc"), "$aux_dir = 'aux';\n").unwrap();
+    select_and_build(&orchestrator, &fixture, "aux-dir").unwrap();
+    assert_eq!(age(&recorder), hour_ago, "a leftover recorder stays stale");
 }
 
 /// LX-08 with the real compiler: an empty body after a titled build fails

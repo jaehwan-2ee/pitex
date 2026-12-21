@@ -231,7 +231,8 @@ impl EmbeddedTerminal {
         if !self.inner.alive.get() {
             self.spawn_shell(dir, |_| {});
             if self.inner.alive.get() {
-                self.inner.session.borrow().write(format!("{command}\r").into_bytes());
+                let line = Self::command_in_dir(command, dir);
+                self.inner.session.borrow().write(format!("{line}\r").into_bytes());
                 self.inner.scroll_to_bottom();
                 return;
             }
@@ -263,6 +264,7 @@ impl EmbeddedTerminal {
     /// fires synchronously — same outcome as the VTE path's callback.
     pub fn spawn_shell(&self, dir: Option<&Path>, on_result: impl Fn(bool) + 'static) {
         let shell = Self::shell();
+        let unc = Self::cmd_unc_directory(dir);
         let (cell_w, cell_h) = self.inner.cell.get();
         // Before the first allocation there is no measured size — spawn at
         // the classic 80×24; the draw callback resizes (SIGWINCH) on show.
@@ -273,7 +275,7 @@ impl EmbeddedTerminal {
         };
         let result = self.inner.session.borrow_mut().spawn(terminal_core::SpawnOptions {
             shell: Some(shell),
-            working_directory: dir.map(|d| d.to_path_buf()),
+            working_directory: dir.filter(|_| unc.is_none()).map(|d| d.to_path_buf()),
             env: vec![
                 ("TERM".into(), "xterm-256color".into()),
                 ("COLORTERM".into(), "truecolor".into()),
@@ -287,6 +289,11 @@ impl EmbeddedTerminal {
         match result {
             Ok(()) => {
                 self.inner.alive.set(true);
+                #[cfg(windows)]
+                if let Some(unc) = unc {
+                    let line = crate::compat::cmd_change_directory(&unc);
+                    self.inner.session.borrow().write(format!("{line}\r").into_bytes());
+                }
                 on_result(true);
             }
             Err(err) => {
@@ -301,6 +308,19 @@ impl EmbeddedTerminal {
     /// `$SHELL -l` on Unix (24.04 parity); on Windows the configured shell
     /// (`customShellExecutable`, cmd.exe by default — powershell.exe if the
     /// user picks it) or `%COMSPEC%`.
+    fn cmd_unc_directory(dir: Option<&Path>) -> Option<String> {
+        #[cfg(windows)]
+        {
+            let program = crate::settings::Preferences::standard().string("customShellExecutable");
+            crate::compat::cmd_unc_directory(dir, crate::compat::windows_shell(program.as_deref()))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = dir;
+            None
+        }
+    }
+
     fn shell() -> terminal_core::Shell {
         #[cfg(unix)]
         {
