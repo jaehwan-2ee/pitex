@@ -727,7 +727,7 @@ fn present_remote_browser(
     });
     path_entry.connect_activate({
         let go = go.clone();
-        move |entry| go(entry.text().to_string())
+        move |entry| go(entry.text().trim().to_string())
     });
     let choose = {
         let listing = listing.clone();

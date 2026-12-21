@@ -2979,3 +2979,25 @@ fn push_preserves_existing_remote_file_permissions() {
         "build.sh should retain 0755"
     );
 }
+
+/// R9L-13: a listed folder whose name ends with a space opens itself, not
+/// the folder without the space.
+#[cfg(unix)]
+#[test]
+fn list_directory_keeps_edge_spaces_of_a_folder_name() {
+    let directory = TempDir::new("edge-space");
+    let remote = directory.join("remote");
+    std::fs::create_dir_all(remote.join("draft ")).unwrap();
+    write(&remote.join("draft /inside.tex"), "x");
+    std::fs::create_dir_all(remote.join("draft")).unwrap();
+    write(&remote.join("draft/other.tex"), "x");
+    let executable = directory.join("ssh-local");
+    write_test_executable(&executable, "#!/bin/sh\nfor argument do command=$argument; done\nexec /bin/sh -c \"exec $command\"\n", 0o700);
+    let mut client = SshClient::new(SshConnection::new("fixture", "fixture", None, None, None));
+    client.ssh_executable = executable;
+    client.control_directory = None;
+    let root = remote.canonicalize().unwrap();
+    let listing = client.list_directory(&format!("{}/draft ", root.display())).unwrap();
+    assert_eq!(listing.files, ["inside.tex"]);
+    assert!(listing.path.ends_with("/draft "), "{}", listing.path);
+}

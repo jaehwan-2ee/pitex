@@ -2487,20 +2487,21 @@ impl AppState {
                 }
             }),
         );
-        install_list_item_key(
-            editor.view(),
-            Rc::new({
-                let editor = Rc::downgrade(editor);
-                move || editor.upgrade().is_some_and(|editor| editor.has_marked_text())
-            }),
-        );
+        // R9L-08: like auto-pairing, both yield to the multi-cursor
+        // controller when there are several carets.
+        let yields = Rc::new({
+            let editor = Rc::downgrade(editor);
+            let mc = self.multi_cursor.as_ref().map(Rc::downgrade);
+            move || {
+                editor.upgrade().is_some_and(|editor| editor.has_marked_text())
+                    || mc.as_ref().and_then(|mc| mc.upgrade()).is_some_and(|mc| mc.is_multi())
+            }
+        });
+        install_list_item_key(editor.view(), yields.clone());
 
         install_snippet_key(
             editor.view(),
-            Rc::new({
-                let editor = Rc::downgrade(editor);
-                move || editor.upgrade().is_some_and(|editor| editor.has_marked_text())
-            }),
+            yields,
             Rc::new(|| {
                 STATE.with(|s| {
                     s.borrow()
@@ -2862,6 +2863,13 @@ impl AppState {
     /// Routes a batch of CLI/OS open paths together so multi-file opens
     /// (`pitex main.tex chapter.tex`) never spawn duplicate or stray windows.
     pub fn open_routed_batch(&mut self, paths: Vec<PathBuf>) {
+        self.route_batch(paths, false);
+    }
+
+    /// `open_routed_batch` for a launch; `fresh_window` says this process
+    /// built its window for these paths, so it closes when another window
+    /// takes them all (R9L-12).
+    fn route_batch(&mut self, paths: Vec<PathBuf>, fresh_window: bool) {
         let mut remaining = Vec::new();
         for path in paths {
             if !self.show_if_owned(&path) {
@@ -2877,9 +2885,24 @@ impl AppState {
         }
         let first = remaining.remove(0);
         // Another Pitex window (a separate process) may own the project;
-        // ask off the GTK thread and come back only when none took it.
-        crate::window_ipc::offer_to_other_windows(first, move |path| {
-            with_app_state_mut(move |st| st.open_unclaimed_batch(path, remaining))
+        // ask off the GTK thread. R9L-06: a claimed first file still leaves
+        // the rest of the batch to route.
+        crate::window_ipc::offer_to_other_windows_result(first, move |path, claimed| {
+            with_app_state_mut(move |st| {
+                if !claimed {
+                    return st.open_unclaimed_batch(path, remaining);
+                }
+                let empty = st.model.project_url.is_none() && !matches!(st.model.phase, WorkspacePhase::Loading(_));
+                match after_claimed_open(remaining, fresh_window, empty) {
+                    AfterClaim::Route(rest) => st.route_batch(rest, fresh_window),
+                    AfterClaim::CloseWindow => {
+                        if let Some(window) = UI.with(|ui| ui.window.borrow().clone()) {
+                            window.close();
+                        }
+                    }
+                    AfterClaim::Stay => {}
+                }
+            })
         });
     }
 
@@ -4341,7 +4364,7 @@ impl AppState {
     /// the transformed line range (UTF-16), the buffer applies it as a user
     /// action so undo groups it and the adapter's change hook submits it.
     pub fn toggle_comment_action(&mut self) {
-        let Some(editor) = self.editor.clone() else { return };
+        let Some(editor) = self.editable_editor() else { return };
         // The transform reads the text the live selection belongs to.
         self.publish_session_snapshot();
         self.sync_editor_selection();
@@ -6334,8 +6357,14 @@ impl AppState {
                             // configured PowerShell a quoted path is
                             // a string literal, not an invocation.
                             #[cfg(windows)]
-                            let command =
-                                format!("cmd /c \"{}\"", script.display());
+                            let command = crate::compat::windows_batch_command(
+                                &script.display().to_string(),
+                                crate::compat::windows_shell(
+                                    crate::settings::Preferences::standard()
+                                        .string("customShellExecutable")
+                                        .as_deref(),
+                                ),
+                            );
                             st.model.console_section = ConsoleSection::Terminal;
                             st.model.bottom_panel_visible = true;
                             st.refresh_console_visibility();
@@ -7467,15 +7496,27 @@ impl AppState {
                     self.model.git_commit_files_busy.iter().cloned().collect();
                 let loaded: std::collections::BTreeSet<String> =
                     self.model.git_commit_files.keys().cloned().collect();
-                // Each row shows its commit's age, so the rows are rebuilt
-                // at most once a minute while the list is shown.
+                // Each row shows its commit's age: once a minute the ages
+                // are updated in place, without rebuilding the rows (R9L-09).
                 let minute = glib::real_time() / 60_000_000;
                 let graph_state = (expanded, busy, loaded, minute);
                 if *ui.git_rendered_commits.borrow() == self.model.git_commits
-                    && *ui.git_rendered_graph_state.borrow() == graph_state
                     && list.first_child().is_some()
                 {
-                    return;
+                    let mut rendered = ui.git_rendered_graph_state.borrow_mut();
+                    let (ref e, ref b, ref l, rendered_minute) = *rendered;
+                    if (e, b, l) == (&graph_state.0, &graph_state.1, &graph_state.2) {
+                        if rendered_minute != minute {
+                            rendered.3 = minute;
+                            let mut row = list.first_child();
+                            for commit in &self.model.git_commits {
+                                let Some(current) = row else { break };
+                                crate::panes::refresh_git_commit_age(&current, commit);
+                                row = current.next_sibling();
+                            }
+                        }
+                        return;
+                    }
                 }
                 *ui.git_rendered_commits.borrow_mut() = self.model.git_commits.clone();
                 *ui.git_rendered_graph_state.borrow_mut() = graph_state;
@@ -10540,7 +10581,7 @@ fn completion_popup_flag(view: &sourceview5::View) -> Rc<Cell<bool>> {
 /// `install_build_key`; every other Return keeps GtkSourceView's newline.
 pub fn install_list_item_key(
     view: &sourceview5::View,
-    has_marked_text: Rc<dyn Fn() -> bool>,
+    yields: Rc<dyn Fn() -> bool>,
 ) -> gtk4::EventControllerKey {
     let popup_visible = completion_popup_flag(view);
     let keys = gtk4::EventControllerKey::new();
@@ -10561,7 +10602,7 @@ pub fn install_list_item_key(
         };
         if !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
             || !chord.is_empty()
-            || has_marked_text()
+            || yields()
             || popup_visible.get()
             || buffer.has_selection()
             || !view.is_editable()
@@ -10619,7 +10660,7 @@ impl GtkSnippetSession {
 /// its default behaviour when no trigger or session applies.
 pub fn install_snippet_key(
     view: &sourceview5::View,
-    has_marked_text: Rc<dyn Fn() -> bool>,
+    yields: Rc<dyn Fn() -> bool>,
     snippets_text: Rc<dyn Fn() -> String>,
 ) -> gtk4::EventControllerKey {
     let popup_visible = Rc::new(Cell::new(false));
@@ -10664,7 +10705,7 @@ pub fn install_snippet_key(
             | gdk::ModifierType::META_MASK;
         let Some(view) = weak.upgrade() else { return glib::Propagation::Proceed };
         let ghost_visible = UI.with(|ui| ui.ghost_label.borrow().as_ref().is_some_and(|l| l.is_visible()));
-        if state.intersects(forbidden) || !view.is_editable() || has_marked_text() || popup_visible.get() || ghost_visible {
+        if state.intersects(forbidden) || !view.is_editable() || yields() || popup_visible.get() || ghost_visible {
             return glib::Propagation::Proceed;
         }
         let buffer = view.buffer();
@@ -12410,6 +12451,26 @@ fn turn_error_row(
     row.upcast()
 }
 
+/// What a window does after another window took the first file of a batch.
+#[derive(Debug, PartialEq)]
+enum AfterClaim {
+    /// Route the rest of the batch the same way.
+    Route(Vec<PathBuf>),
+    /// A window built for this launch has nothing left to show.
+    CloseWindow,
+    Stay,
+}
+
+fn after_claimed_open(rest: Vec<PathBuf>, fresh_window: bool, window_is_empty: bool) -> AfterClaim {
+    if !rest.is_empty() {
+        AfterClaim::Route(rest)
+    } else if fresh_window && window_is_empty {
+        AfterClaim::CloseWindow
+    } else {
+        AfterClaim::Stay
+    }
+}
+
 // ─── window assembly ─────────────────────────────────────────────────────────
 
 /// Marks a process spawned by `open_in_new_window`.
@@ -12422,7 +12483,7 @@ const NEW_WINDOW_FLAG: &str = "--new-window";
 // Only the first instance receives OS opens; `window_ipc` lets it (and every
 // spawned window) hand a file to the window that already owns its project.
 fn open_in_new_window(paths: &[PathBuf]) -> std::io::Result<()> {
-    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    let mut cmd = std::process::Command::new(launchable_exe(std::env::current_exe()?));
     cmd.arg(NEW_WINDOW_FLAG)
         .args(paths)
         .stdin(std::process::Stdio::null());
@@ -12431,6 +12492,17 @@ fn open_in_new_window(paths: &[PathBuf]) -> std::io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// R9L-07: after a package upgrade replaced the running binary, Linux
+/// reports it as `<path> (deleted)`; the new binary is at `<path>`.
+fn launchable_exe(exe: PathBuf) -> PathBuf {
+    if cfg!(target_os = "linux") && !exe.exists() {
+        if let Some(path) = exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+            return PathBuf::from(path);
+        }
+    }
+    exe
 }
 
 /// `run_with_args` takes UTF-8 text. A native argument that is not (a
@@ -12529,7 +12601,8 @@ pub(crate) fn connect_workspace_open_events(app: &adw::Application, app_version:
     // `application(_:open:)` — files passed on the command line (or via the
     // desktop file) open as projects, mirroring the macOS entry point.
     app.connect_open(move |app, files, _hint| {
-        if !window_running() {
+        let fresh_window = !window_running();
+        if fresh_window {
             build_window(app, &version);
         }
         let cwd = std::env::current_dir().unwrap_or_default();
@@ -12549,7 +12622,7 @@ pub(crate) fn connect_workspace_open_events(app: &adw::Application, app_version:
             }
         }
         if !paths.is_empty() {
-            with_app_state_mut(move |st| st.open_routed_batch(paths));
+            with_app_state_mut(move |st| st.route_batch(paths, fresh_window));
         }
         for uri in unresolvable {
             with_app_state_mut(move |st| st.toast(&format!("Could not open {uri}")));
@@ -17057,6 +17130,7 @@ mod symbol_insert_tests {
         symbol_click_without_document_copies_command();
         insert_at_cursor_replaces_selection_as_one_undo_step();
         insert_at_cursor_refuses_without_an_editable_visible_editor();
+        toggle_comment_refuses_a_hidden_or_read_only_editor();
     }
 
     /// A glyph click puts the command into the document at the caret, not
@@ -17135,6 +17209,29 @@ mod symbol_insert_tests {
         state.borrow_mut().model.document_snapshot = None;
         assert!(!state.borrow_mut().insert_at_cursor_action("\\alpha"));
         assert_eq!(editor.text(), "ab");
+    }
+
+    /// R9L-03: Ctrl+/ is a window-wide shortcut; it must not comment out a
+    /// line of a document a diff covers or a read-only view shows.
+    fn toggle_comment_refuses_a_hidden_or_read_only_editor() {
+        let (state, _column) = workspace("ab");
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        state.borrow_mut().model.git_diff = Some(crate::model::GitDiff {
+            id: 1,
+            source: crate::model::GitDiffSource::WorkingTree { staged: false },
+            file: None,
+            sections: None,
+            error: None,
+        });
+        state.borrow_mut().toggle_comment_action();
+        assert_eq!(editor.text(), "ab");
+        state.borrow_mut().model.git_diff = None;
+        editor.view().set_editable(false);
+        state.borrow_mut().toggle_comment_action();
+        assert_eq!(editor.text(), "ab");
+        editor.view().set_editable(true);
+        state.borrow_mut().toggle_comment_action();
+        assert_eq!(editor.text(), "%ab");
     }
 }
 
@@ -19929,7 +20026,90 @@ mod fold_multi_cursor_tests {
         collapsing_the_section_around_the_caret_keeps_the_caret_visible();
         occurrences_in_folded_text_unfold_it_before_editing();
         delimiters_typed_into_several_selections_reach_each_one();
+        return_on_item_lines_with_several_carets_reaches_each_one();
+        a_minute_tick_keeps_the_commit_rows();
         save_right_after_a_key_writes_that_key();
+    }
+
+    /// R9L-09: a new minute updates the commit ages in place; rebuilding the
+    /// rows would tear down a context menu open on one of them.
+    fn a_minute_tick_keeps_the_commit_rows() {
+        let (state, root) = open("GitMinute", "x\n");
+        let commit = git_core::GitCommit {
+            hash: "abc1234".into(),
+            subject: "subject".into(),
+            author: "me".into(),
+            committed_at: glib::real_time() / 1_000_000 - 90,
+            refs: vec![],
+            is_head: true,
+            full_hash: "abc1234abc1234abc1234abc1234abc1234abc12".into(),
+            message: "subject".into(),
+        };
+        // The project's own first Git read lands first (not a repository).
+        for _ in 0..60 {
+            drain();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stage = |state: &Rc<RefCell<AppState>>| {
+            let mut st = state.borrow_mut();
+            st.model.console_section = ConsoleSection::Git;
+            st.model.bottom_panel_visible = true;
+            st.model.git_status = Some(std::sync::Arc::new(git_core::parse_status("## main\0", root.to_str().unwrap())));
+            st.model.git_commits = vec![commit.clone()];
+        };
+        stage(&state);
+        state.borrow().refresh_console_visibility();
+        drain();
+        stage(&state);
+        state.borrow().refresh_git_panel();
+        drain();
+        let list = UI.with(|ui| ui.git_graph_list.borrow().clone()).expect("commit list");
+        let row = list.row_at_index(0).expect("commit row");
+        let age = || {
+            let mut found = None;
+            let mut stack = vec![row.clone().upcast::<gtk4::Widget>()];
+            while let Some(widget) = stack.pop() {
+                if widget.widget_name() == "pitex.git.commit.subtitle" {
+                    found = widget.clone().downcast::<gtk4::Label>().ok().map(|l| l.text().to_string());
+                }
+                let mut child = widget.first_child();
+                while let Some(c) = child {
+                    child = c.next_sibling();
+                    stack.push(c);
+                }
+            }
+            found.expect("age label")
+        };
+        // A stale label stands in for one rendered a minute ago.
+        let label_text = age();
+        UI.with(|ui| ui.git_rendered_graph_state.borrow_mut().3 -= 1);
+        stage(&state);
+        state.borrow().refresh_git_panel();
+        drain();
+        assert_eq!(list.row_at_index(0).as_ref(), Some(&row), "the row survived the minute tick");
+        assert!(row.root().is_some());
+        assert_eq!(age(), label_text, "the age is recomputed in place");
+        assert_eq!(UI.with(|ui| ui.git_rendered_graph_state.borrow().3), glib::real_time() / 60_000_000);
+        close(state, root);
+    }
+
+    /// R9L-08: Return on `\\item` lines with two carets belongs to the
+    /// multi-cursor controller, not to the single-caret list continuation.
+    fn return_on_item_lines_with_several_carets_reaches_each_one() {
+        let source = "\\item a\n\\item b\n";
+        let (state, root) = open("ItemMulti", source);
+        let (view, buf, mc) = {
+            let st = state.borrow();
+            let editor = st.editor.as_ref().unwrap();
+            (editor.view().clone(), editor.buffer().clone(), st.multi_cursor.clone().unwrap())
+        };
+        buf.place_cursor(&buf.iter_at_offset(7));
+        mc.toggle_caret_at(15);
+        assert!(mc.is_multi());
+        assert!(press(&view, gdk::Key::Return));
+        assert_eq!(text(&buf), "\\item a\n\n\\item b\n\n");
+        assert!(mc.is_multi(), "both carets remain");
+        close(state, root);
     }
 
     /// Runs the view's capture-phase key controllers in GTK's dispatch
@@ -20483,5 +20663,34 @@ mod r6_wave3a_tests {
         state.ensure_agent();
         assert!(state.agent.as_ref().unwrap().defer_drain_to_host);
         state.shutdown_agent();
+    }
+}
+
+#[cfg(test)]
+mod launch_routing_tests {
+    use super::*;
+
+    /// R9L-06 and R9L-12: a claimed first file leaves the rest of the batch
+    /// to route; with nothing left, only a window built for this launch
+    /// that shows nothing closes.
+    #[test]
+    fn a_claimed_open_routes_the_rest_or_closes_an_empty_launch_window() {
+        let rest = vec![PathBuf::from("/p2/ch2.tex")];
+        assert_eq!(after_claimed_open(rest.clone(), true, true), AfterClaim::Route(rest.clone()));
+        assert_eq!(after_claimed_open(rest.clone(), false, false), AfterClaim::Route(rest));
+        assert_eq!(after_claimed_open(Vec::new(), true, true), AfterClaim::CloseWindow);
+        assert_eq!(after_claimed_open(Vec::new(), true, false), AfterClaim::Stay);
+        assert_eq!(after_claimed_open(Vec::new(), false, true), AfterClaim::Stay, "a window the user had open stays");
+    }
+
+    /// R9L-07: an upgraded binary reads as `<path> (deleted)`; the new one is
+    /// at `<path>`. A path that exists is used as is.
+    #[test]
+    fn a_replaced_binary_launches_from_its_original_path() {
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(launchable_exe(exe.clone()), exe);
+        let deleted = PathBuf::from(format!("{} (deleted)", exe.display()));
+        let expected = if cfg!(target_os = "linux") { exe } else { deleted.clone() };
+        assert_eq!(launchable_exe(deleted), expected);
     }
 }

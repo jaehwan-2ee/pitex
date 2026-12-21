@@ -326,6 +326,9 @@ pub fn download_and_install(info: &UpdateInfo) -> Result<InstallOutcome, String>
     if IN_TERMINAL.load(std::sync::atomic::Ordering::Acquire) {
         return Err(IN_TERMINAL_MESSAGE.to_string());
     }
+    // R9W-15: refuse before the download, not after it.
+    #[cfg(windows)]
+    ensure_no_other_windows_open()?;
     let root = download_directory()?;
     claim_install(&root)?;
     let downloaded = download_into(&root, info);
@@ -335,13 +338,19 @@ pub fn download_and_install(info: &UpdateInfo) -> Result<InstallOutcome, String>
         release_install();
     }
     let downloaded = downloaded?;
-    // Linux installs from its own /tmp copy. On Windows the helper (or the
-    // user, after a reveal) still needs the file; the helper removes it.
-    #[cfg(not(windows))]
-    if let Some(request) = downloaded.parent() {
-        let _ = std::fs::remove_dir_all(request);
+    if !keeps_download(&outcome) {
+        if let Some(request) = downloaded.parent() {
+            let _ = std::fs::remove_dir_all(request);
+        }
     }
     outcome
+}
+
+/// Linux installs from its own /tmp copy. On Windows the helper (or the
+/// user, after a reveal) still needs the file, and the helper removes it;
+/// a refused or failed install reveals nothing, so its copy goes (R9W-15).
+fn keeps_download(outcome: &Result<InstallOutcome, String>) -> bool {
+    cfg!(windows) && outcome.is_ok()
 }
 
 /// Download into a fresh `<root>/<uuid>/` directory; the file name is kept
@@ -413,6 +422,10 @@ fn install_impl(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, 
             }
             return Err(format!("{} was not installed: {}", info.tag, text.trim()));
         }
+        Ok(status) if pkexec_dismissed(status.code()) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err("The update was cancelled.".into());
+        }
         _ => {}
     }
     // No polkit agent (or it failed): hand the install to the user.
@@ -430,6 +443,14 @@ fn install_impl(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, 
     }
     reveal(&staged);
     Ok(InstallOutcome::ManualFallback)
+}
+
+/// R9L-11: `pkexec` exits 126 when the user dismissed the authentication
+/// dialog (`man pkexec`); 127 (not authorized, no agent) still falls back
+/// to the terminal.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn pkexec_dismissed(code: Option<i32>) -> bool {
+    code == Some(126)
 }
 
 #[cfg(windows)]
@@ -817,6 +838,24 @@ pub fn auto_update(current: &str) -> Result<Option<(UpdateInfo, InstallOutcome)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R9L-11: only a dismissed polkit dialog cancels; other failures fall
+    /// back to the terminal.
+    #[test]
+    fn a_dismissed_polkit_dialog_cancels_the_install() {
+        assert!(pkexec_dismissed(Some(126)));
+        assert!(!pkexec_dismissed(Some(127)));
+        assert!(!pkexec_dismissed(Some(1)));
+        assert!(!pkexec_dismissed(None));
+    }
+
+    /// R9W-15: a refused or failed install leaves no installer behind.
+    #[test]
+    fn a_failed_install_discards_its_download() {
+        assert!(!keeps_download(&Err("Close the other Pitex windows before installing the update.".into())));
+        assert_eq!(keeps_download(&Ok(InstallOutcome::ManualFallback)), cfg!(windows));
+        assert_eq!(keeps_download(&Ok(InstallOutcome::ExitRequested)), cfg!(windows));
+    }
 
     #[test]
     fn newer_tag_wins() {

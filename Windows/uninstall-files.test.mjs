@@ -190,3 +190,22 @@ test("an upgrade deletes only the files the installed bundle listed and this one
   assert.ok(existsSync(join(install, "notes.txt")));
   assert.ok(existsSync(join(root, "outside.txt")));
 });
+
+test("uninstall removes uninstall.exe before the file list empties the install folder", () => {
+  // R9W-16: the list ends with RMDir "$INSTDIR", which removes only an
+  // empty folder, so uninstall.exe must already be gone by then.
+  const lines = readFileSync(new URL("pitex.nsi", import.meta.url), "utf8").split("\n").map((line) => line.trim());
+  const remove = lines.indexOf('Delete "$INSTDIR\\uninstall.exe"');
+  const list = lines.indexOf('!include "uninstall-files.nsh"');
+  assert.ok(remove >= 0 && list >= 0, "both lines are in pitex.nsi");
+  assert.ok(remove < list, "uninstall.exe is deleted before the file list runs");
+});
+
+test("the bundle ships GLib's spawn helper beside the GLib DLL", () => {
+  // R9W-03: GIO starts a desktop program (default app, web link) through
+  // gspawn-win64-helper.exe; outside MSYS2 only the bundle can provide it.
+  const build = readFileSync(new URL("build.sh", import.meta.url), "utf8");
+  assert.match(build, /cp "\$PREFIX\/bin\/gspawn-win64-helper\.exe" "\$PREFIX\/bin\/gspawn-win64-helper-console\.exe" "\$BIN\/"/);
+  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+  assert.match(release, /bin\\gspawn-win64-helper\.exe/);
+});

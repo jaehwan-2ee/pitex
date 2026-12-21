@@ -2308,21 +2308,21 @@ pub fn local_cd_command(
         ));
     }
     if is_windows {
-        let is_pwsh = windows_shell.is_some_and(|sh| {
-            let low = sh.to_ascii_lowercase();
-            low.contains("powershell") || low.contains("pwsh")
-        });
-        if is_pwsh {
+        use crate::compat::WindowsShell;
+        let shell = crate::compat::windows_shell(windows_shell);
+        if shell == WindowsShell::PowerShell {
             let escaped = text.replace('\'', "''");
             Ok(format!("Set-Location -LiteralPath '{escaped}'"))
+        } else if shell == WindowsShell::Posix {
+            // R9W-10: Git Bash reads POSIX syntax, not `cd /d`.
+            Ok(crate::compat::unix_command_in_dir("", Some(&clean)))
         } else {
             if text.contains('%') || text.contains('"') {
                 return Err(WorkspaceOpError::InvalidName(
                     "cmd.exe cannot safely open folders containing '%' or '\"'; switch the terminal shell to PowerShell.".into(),
                 ));
             }
-            // `cd` refuses a UNC path; `pushd` maps a drive letter for one.
-            Ok(format!("pushd \"{text}\""))
+            Ok(crate::compat::cmd_change_directory(&text))
         }
     } else {
         let escaped = text.replace('\'', "'\\''");
@@ -2731,17 +2731,21 @@ mod tests {
         assert!(local_cd_command(Path::new("/tmp/bad\nrm -rf /"), false, None).is_err());
         assert_eq!(
             local_cd_command(Path::new(r"\\?\C:\Users\me\paper"), true, None).unwrap(),
-            r#"pushd "C:\Users\me\paper""#
+            r#"cd /d "C:\Users\me\paper""#
         );
         assert_eq!(
             local_cd_command(Path::new(r"\\?\UNC\server\share\paper"), true, None).unwrap(),
-            r#"pushd "\\server\share\paper""#
+            r#"popd 2>nul & pushd "\\server\share\paper""#
         );
         assert!(local_cd_command(Path::new(r"C:\Users\100%\paper"), true, None).is_err());
         assert_eq!(
             local_cd_command(Path::new(r"\\?\C:\Users\me\O'Neil"), true, Some("pwsh.exe"))
                 .unwrap(),
             "Set-Location -LiteralPath 'C:\\Users\\me\\O''Neil'"
+        );
+        assert_eq!(
+            local_cd_command(Path::new(r"\\?\C:\Users\me\O'Neil"), true, Some(r"C:\Git\bin\bash.exe")).unwrap(),
+            r"cd -- 'C:\Users\me\O'\''Neil'"
         );
     }
 

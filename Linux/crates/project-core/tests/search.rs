@@ -172,6 +172,15 @@ fn replace_honours_case_and_whole_word() {
     assert_eq!(replace_all("cat concat", &whole, "dog").unwrap(), ("dog concat".to_string(), 1));
 }
 
+/// R9L-15: a whole-word match that overlaps a rejected one is still found,
+/// and Replace All reaches it.
+#[test]
+fn whole_word_finds_a_match_overlapping_a_rejected_one() {
+    let whole = SearchOptions { whole_word: true, ..opts("a-a") };
+    assert_eq!(ranges("xa-a-a", &whole), vec![(1, 3, 6)]);
+    assert_eq!(replace_all("xa-a-a", &whole, "b").unwrap(), ("xa-b".to_string(), 1));
+}
+
 /// Every hit of a long line keeps its own position, and all of them share one
 /// copy of the line.
 #[test]

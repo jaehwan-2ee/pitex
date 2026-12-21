@@ -237,6 +237,7 @@ dependencies = [
  "document-session-core",
  "language-core",
  "serde",
+ "tex-domain",
 ]
 
 [[package]]
@@ -1088,6 +1089,7 @@ dependencies = [
  "synctex-core",
  "terminal-core",
  "tex-domain",
+ "unicode-segmentation",
  "webkit6",
  "webview2-com",
  "windows",

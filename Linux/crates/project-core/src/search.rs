@@ -226,13 +226,40 @@ fn is_reportable_match(m: Match<'_>, text: &str, whole_word: bool) -> bool {
 /// Zero-length matches are dropped: they have nothing to show or replace.
 /// Whole word only checks an edge whose own character is a word character,
 /// so `\section` still matches after a space.
+/// A rejected match resumes the search one character after its start, so a
+/// valid match that overlaps it is still found (R9L-15).
 fn reportable_matches<'t>(re: &'t Regex, text: &'t str, whole_word: bool) -> impl Iterator<Item = Match<'t>> {
-    re.find_iter(text).filter(move |&m| is_reportable_match(m, text, whole_word))
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        while start <= text.len() {
+            let m = re.find_at(text, start)?;
+            if is_reportable_match(m, text, whole_word) {
+                start = m.end();
+                return Some(m);
+            }
+            start = after_start(text, m);
+        }
+        None
+    })
+}
+
+fn after_start(text: &str, m: Match<'_>) -> usize {
+    m.start() + text[m.start()..].chars().next().map_or(1, char::len_utf8)
 }
 
 fn reportable_captures<'t>(re: &'t Regex, text: &'t str, whole_word: bool) -> impl Iterator<Item = Captures<'t>> {
-    re.captures_iter(text).filter(move |caps| {
-        is_reportable_match(caps.get(0).expect("group 0"), text, whole_word)
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        while start <= text.len() {
+            let caps = re.captures_at(text, start)?;
+            let m = caps.get(0).expect("group 0");
+            if is_reportable_match(m, text, whole_word) {
+                start = m.end();
+                return Some(caps);
+            }
+            start = after_start(text, m);
+        }
+        None
     })
 }
 

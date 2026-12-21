@@ -1054,9 +1054,10 @@ impl SshClient {
     }
 
     /// Lists `path` on the remote; empty or `~` means the home directory,
-    /// `~/x` is relative to it.
+    /// `~/x` is relative to it. The path is taken as is: a folder name may
+    /// start or end with a space (R9L-13); the caller trims typed text.
     pub fn list_directory(&self, path: &str) -> Result<RemoteDirectoryListing, SshError> {
-        let mut target = path.trim().to_string();
+        let mut target = path.to_string();
         if target == "~" {
             target.clear();
         } else if let Some(rest) = target.strip_prefix("~/") {
@@ -1238,6 +1239,10 @@ impl RemoteMirror {
             _ => return None,
         };
         if !RemoteSyncRules::is_safe_relative_path(relative) {
+            return None;
+        }
+        #[cfg(windows)]
+        if !RemoteSyncRules::is_supported_local_path(relative) {
             return None;
         }
         let mut out = self.root();
@@ -1478,20 +1483,22 @@ impl RemoteSyncRules {
     /// Windows-only: a path the local filesystem can actually hold — every
     /// component clear of reserved device names (the part before any
     /// extension counts, so `aux.tex` is still AUX), trailing dots/spaces
-    /// and `< > : " | ? *`. A remote file failing this is a per-file
-    /// failure, never a write under a mangled name. Unix accepts all of
-    /// these, so there is no such check there.
-    #[cfg(windows)]
+    /// and `< > : " | ? * \`. A remote file failing this is a per-file
+    /// failure, never a write under a mangled name. `\` is a separator on
+    /// Windows, so a device name holding one (`..\..\Desktop\x`) would
+    /// leave the mirror (R9W-01). Unix accepts all of these, so there is no
+    /// such check there; tests build it everywhere.
+    #[cfg(any(windows, test))]
     pub fn is_supported_local_path(path: &str) -> bool {
         path.split('/').all(Self::is_supported_local_component)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     fn is_supported_local_component(name: &str) -> bool {
         if name.ends_with('.') || name.ends_with(' ') {
             return false;
         }
-        if name.chars().any(|c| "<>:\"|?*".contains(c)) {
+        if name.chars().any(|c| "<>:\"|?*\\".contains(c)) {
             return false;
         }
         let base = &name[..name.find('.').unwrap_or(name.len())];
@@ -1509,11 +1516,28 @@ impl RemoteSyncRules {
     /// file under the filesystem's case-insensitivity — `Main.tex` and
     /// `main.tex` cannot both exist in the mirror, so writing one would
     /// clobber the other. Each group is sorted; groups are sorted too.
-    #[cfg(windows)]
+    /// R9W-12: paths under folders that differ only in case (`Sub/a.tex`,
+    /// `sub/b.tex`) land in one local folder too, so they clash as a group.
+    #[cfg(any(windows, test))]
     pub fn case_clashing_groups<'a>(paths: impl Iterator<Item = &'a String>) -> Vec<Vec<String>> {
+        let paths: Vec<&String> = paths.collect();
+        let mut folder_spellings: HashMap<String, HashSet<&str>> = HashMap::new();
+        for path in &paths {
+            for (end, _) in path.match_indices('/') {
+                folder_spellings.entry(path[..end].to_uppercase()).or_default().insert(&path[..end]);
+            }
+        }
         let mut by_fold: HashMap<String, HashSet<&String>> = HashMap::new();
         for path in paths {
-            by_fold.entry(path.to_uppercase()).or_default().insert(path);
+            let clashing_folder = path
+                .match_indices('/')
+                .map(|(end, _)| path[..end].to_uppercase())
+                .find(|folder| folder_spellings.get(folder).is_some_and(|spellings| spellings.len() > 1));
+            let key = match clashing_folder {
+                Some(folder) => format!("{folder}/"),
+                None => path.to_uppercase(),
+            };
+            by_fold.entry(key).or_default().insert(path);
         }
         let mut groups: Vec<Vec<String>> = by_fold
             .into_values()
@@ -1527,6 +1551,22 @@ impl RemoteSyncRules {
         groups.sort();
         groups
     }
+}
+
+/// R9W-12: the mirror folder on disk may be spelled `Sub` while the
+/// manifest knows `sub/b.tex`; on a case-insensitive filesystem that is the
+/// same file, so it keeps the manifest's spelling instead of uploading as
+/// a new one.
+#[cfg(any(windows, test))]
+fn manifest_spelling(local: HashMap<String, String>, manifest: &HashMap<String, String>) -> HashMap<String, String> {
+    let known: HashMap<String, &String> = manifest.keys().map(|path| (path.to_uppercase(), path)).collect();
+    local
+        .into_iter()
+        .map(|(path, hash)| match known.get(&path.to_uppercase()) {
+            Some(spelled) => ((*spelled).clone(), hash),
+            None => (path, hash),
+        })
+        .collect()
 }
 
 /// Pure pull decisions over three hash maps (path → SHA-256): the remote
@@ -2564,6 +2604,8 @@ impl RemoteSync {
             .retain(|path| !RemoteSyncRules::is_excluded_path(path));
         let changed: Vec<String> = {
             let local = self.local_hashes();
+            #[cfg(windows)]
+            let local = manifest_spelling(local, &inner.manifest);
             let mut changed: Vec<String> = local
                 .iter()
                 .filter(|(path, hash)| wanted(path) && inner.manifest.get(*path) != Some(*hash))
@@ -3457,11 +3499,7 @@ impl RemoteSync {
         }
         argv.push("--".into());
         argv.push(target_host);
-        let remote_cmd = format!(
-            "/bin/sh -c 'cd -- \"$1\" && exec \"${{SHELL:-/bin/sh}}\" -l' sh {}",
-            SshClient::quote(&target)
-        );
-        argv.push(remote_cmd);
+        argv.push(remote_login_command(&target));
         format_local_shell_command(&argv, shell)
     }
 
@@ -4907,6 +4945,9 @@ mod windows_tests {
         let (_store, sync) = mirror("names");
         assert!(sync.contained_url("aux.tex", true).is_none());
         assert!(sync.contained_url("dir/NUL.tex", true).is_none());
+        // R9W-01: a backslash name never becomes a path outside the mirror.
+        assert!(sync.contained_url("..\\..\\..\\Desktop\\x", true).is_none());
+        assert!(sync.contained_url("\\Users\\Public\\x.tex", false).is_none());
     }
 
     #[test]
@@ -4990,7 +5031,26 @@ pub enum LocalShell {
     PowerShell,
 }
 
+/// The device command that opens a login shell in `target`. It holds no
+/// `"`: Windows PowerShell 5.1 passes inner `"` to `ssh.exe` unescaped and
+/// `cmd.exe` toggles its quoting on each one (R9W-08, R9W-09). `set -f` and
+/// an empty `IFS` keep `$1` one word without quotes.
+fn remote_login_command(target: &str) -> String {
+    format!(
+        "/bin/sh -c 'set -f; IFS=; cd -- $1 && exec ${{SHELL:-/bin/sh}} -l' sh {}",
+        SshClient::quote(target)
+    )
+}
+
 fn format_local_shell_command(argv: &[String], shell: LocalShell) -> Result<String, SshError> {
+    // R9W-08 and R9W-09: neither Windows shell can pass a `"` inside an
+    // argument through to `ssh.exe` safely; only user data can hold one.
+    if shell != LocalShell::Posix && argv.iter().skip(1).any(|a| a.contains('"')) {
+        return Err(SshError::Remote {
+            status: -1,
+            message: "The SSH terminal command cannot pass '\"' through the Windows shell; rename the folder or connection field that holds it.".into(),
+        });
+    }
     match shell {
         LocalShell::Posix => Ok(argv
             .iter()
@@ -5247,6 +5307,52 @@ mod git_tests {
         }
     }
 
+    /// R9W-01: a `\` in a device name is a separator on Windows; such a
+    /// name is refused there like the other unsupported names, so it never
+    /// reaches a path outside the mirror. The check builds on every host.
+    #[test]
+    fn backslash_names_are_unsupported_on_windows() {
+        for path in [
+            "..\\..\\..\\..\\..\\..\\..\\..\\Documents\\x.tex",
+            "figs\\plot.pdf",
+            "\\Users\\Public\\x.tex",
+            "dir/..\\x.tex",
+        ] {
+            assert!(!RemoteSyncRules::is_supported_local_path(path), "{path}");
+        }
+        assert!(RemoteSyncRules::is_supported_local_path("figs/plot.pdf"));
+        // The git panel's mapping refuses them on Windows; on Unix the name
+        // is one ordinary file inside the mirror.
+        let project = mirror("/srv/p");
+        let mapped = project.local_path("/srv/p", "..\\..\\x.tex");
+        if cfg!(windows) {
+            assert_eq!(mapped, None);
+        } else {
+            assert_eq!(mapped, Some(project.root().join("..\\..\\x.tex")));
+        }
+    }
+
+    /// R9W-12: folders that differ only in case put their files in one
+    /// local folder, so the files clash; and a file on disk under the other
+    /// spelling keeps the manifest's name.
+    #[test]
+    fn case_only_folder_twins_clash_and_keep_the_manifest_spelling() {
+        let remote: Vec<String> = ["Sub/a.tex", "sub/b.tex", "other/c.tex"].into_iter().map(String::from).collect();
+        assert_eq!(
+            RemoteSyncRules::case_clashing_groups(remote.iter()),
+            vec![vec!["Sub/a.tex".to_string(), "sub/b.tex".to_string()]]
+        );
+        let same: Vec<String> = ["Sub/a.tex", "Sub/b.tex"].into_iter().map(String::from).collect();
+        assert!(RemoteSyncRules::case_clashing_groups(same.iter()).is_empty());
+
+        let manifest: HashMap<String, String> = [("sub/b.tex".to_string(), "h1".to_string())].into();
+        let local: HashMap<String, String> =
+            [("Sub/b.tex".to_string(), "h2".to_string()), ("new.tex".to_string(), "h3".to_string())].into();
+        let mut spelled: Vec<(String, String)> = manifest_spelling(local, &manifest).into_iter().collect();
+        spelled.sort();
+        assert_eq!(spelled, [("new.tex".to_string(), "h3".to_string()), ("sub/b.tex".to_string(), "h2".to_string())]);
+    }
+
     #[test]
     fn git_exec_arguments_prefix_env_and_git() {
         let args = git_exec_arguments(
@@ -5359,6 +5465,48 @@ mod git_tests {
         assert!(sync
             .interactive_shell_command(Some("bad\ninject"), LocalShell::Posix)
             .is_err());
+        // R9W-09: no `"` reaches the Windows shells, so PowerShell 5.1 and
+        // `ssh.exe` cannot split the device command.
+        assert!(!cmd.contains("\\\""), "{cmd}");
+        assert!(!pwsh.contains('"'), "{pwsh}");
+    }
+
+    /// R9W-08: a `"` in a device folder would end `cmd.exe`'s quoting and
+    /// run the rest locally; both Windows shells refuse it.
+    #[test]
+    fn windows_shells_refuse_a_quote_in_the_device_path() {
+        let conn = SshConnection::new("lab", "gpu.example.edu", None, None, None);
+        let mirror = RemoteMirror {
+            project: RemoteProject::new(conn, "/srv/team/x\"&calc&\"y"),
+            directory: PathBuf::from("/tmp/m"),
+        };
+        let client = SshClient::new(mirror.project.connection.clone());
+        let sync = RemoteSync::new(mirror, client, None);
+        assert!(sync.interactive_shell_command(None, LocalShell::Cmd).is_err());
+        assert!(sync.interactive_shell_command(None, LocalShell::PowerShell).is_err());
+        assert!(sync.interactive_shell_command(None, LocalShell::Posix).is_ok());
+    }
+
+    /// R9W-09: the quote-free device command still enters a folder with
+    /// spaces and glob characters as one word.
+    #[cfg(unix)]
+    #[test]
+    fn remote_login_command_enters_a_folder_with_spaces() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("pitex-login-cmd-{}", std::process::id()));
+        let target = base.join("my * paper");
+        std::fs::create_dir_all(&target).unwrap();
+        let shell = base.join("print-dir");
+        std::fs::write(&shell, "#!/bin/sh\npwd\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(remote_login_command(target.to_str().unwrap()))
+            .env("SHELL", &shell)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), target.to_str().unwrap());
     }
 
     #[cfg(unix)]

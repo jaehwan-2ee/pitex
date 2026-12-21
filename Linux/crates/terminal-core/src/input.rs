@@ -184,6 +184,10 @@ pub fn encode_paste(text: &str, modes: KeyModes) -> Vec<u8> {
     // so one pasted newline sends one Enter instead of two commands.
     let text = text.replace("\r\n", "\n").replace('\n', "\r");
     if modes.bracketed_paste {
+        // R9L-05: an ESC (or another control) in the text could end the
+        // bracket early and run the rest as typed input; drop all C0
+        // controls but tab and Enter.
+        let text: String = text.chars().filter(|&c| c >= ' ' || c == '\t' || c == '\r').collect();
         [b"\x1b[200~", text.as_bytes(), b"\x1b[201~"].concat()
     } else {
         text.into_bytes()
@@ -371,6 +375,15 @@ mod tests {
         assert_eq!(encode_paste("a\nb", on), b"\x1b[200~a\rb\x1b[201~");
         assert_eq!(encode_paste("a\r\nb\rc\nd", off), b"a\rb\rc\rd");
         assert_eq!(encode_paste("한글\r\ntext", on), "\x1b[200~한글\rtext\x1b[201~".as_bytes());
+    }
+
+    /// R9L-05: pasted text cannot close the bracket itself.
+    #[test]
+    fn bracketed_paste_drops_an_end_marker_inside_the_text() {
+        let on = KeyModes { bracketed_paste: true, ..Default::default() };
+        let pasted = encode_paste("ls\x1b[201~touch /tmp/x\n\tok\x03", on);
+        assert_eq!(pasted, b"\x1b[200~ls[201~touch /tmp/x\r\tok\x1b[201~");
+        assert_eq!(pasted.windows(6).filter(|w| w == b"\x1b[201~").count(), 1);
     }
 
     #[test]

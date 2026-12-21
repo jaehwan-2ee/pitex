@@ -472,11 +472,22 @@ fn unstage_all_with(status: &GitStatus, command: [&str; 3]) -> Option<Vec<String
         return None;
     }
     let mut args: Vec<String> = command.map(String::from).to_vec();
-    for change in &status.staged {
-        args.extend(unstage_pathspecs(change));
+    let paths: Vec<String> = status.staged.iter().flat_map(unstage_pathspecs).collect();
+    // R9W-13: Windows refuses a command line over 32,767 characters. With
+    // no unmerged entry to keep, the whole tree is the same set of changes.
+    let long = paths.iter().map(|p| p.len() + 3).sum::<usize>() > UNSTAGE_ALL_COMMAND_LIMIT;
+    let unmerged = status.hidden > 0 || status.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted);
+    if long && !unmerged {
+        args.push(":/".into());
+    } else {
+        args.extend(paths);
     }
     Some(args)
 }
+
+/// Room for the path list of one `git` command line, well below Windows'
+/// 32,767-character limit.
+const UNSTAGE_ALL_COMMAND_LIMIT: usize = 24_000;
 /// Empties the index. Only for a repository with no commit yet: with a HEAD
 /// it would stage the deletion of every tracked file.
 pub fn unstage_all_no_head_args() -> [&'static str; 4] {
@@ -2752,6 +2763,38 @@ mod tests {
         let last = "x\r<<<<<<< HEAD\rours\r=======\r>>>>>>> b";
         assert_eq!(resolve_conflict_at_line(last, 1, GitConflictChoice::Current).unwrap(), "x\rours");
         assert_eq!(resolve_conflict_at_line(last, 1, GitConflictChoice::Incoming).unwrap(), "x");
+    }
+
+    /// R9W-13: hundreds of staged paths would pass Windows' command-line
+    /// limit; without an unmerged entry the whole tree is unstaged instead.
+    #[test]
+    fn unstage_all_of_many_paths_stays_under_the_windows_command_limit() {
+        let change = |path: &str, kind, staged| GitChange { path: path.into(), original_path: None, kind, staged };
+        let status = |staged: Vec<GitChange>, unstaged: Vec<GitChange>| GitStatus {
+            hidden: 0,
+            hidden_staged: 0,
+            root: "/p".into(),
+            repo_name: "p".into(),
+            branch: "main".into(),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            staged,
+            unstaged,
+        };
+        let staged: Vec<GitChange> = (0..1000)
+            .map(|i| change(&format!("figures/dataset/sample-{i:04}-with-a-long-name.png"), GitChangeKind::Added, true))
+            .collect();
+        let many = status(staged.clone(), vec![]);
+        let args = unstage_all_staged_args(&many).unwrap();
+        assert_eq!(args, ["restore", "--staged", "--", ":/"]);
+        assert_eq!(unstage_all_fallback_args(&many).unwrap(), ["reset", "-q", "--", ":/"]);
+        // An unmerged entry keeps the per-path list that leaves it alone.
+        let conflicted = status(staged, vec![change("intro.tex", GitChangeKind::Conflicted, false)]);
+        assert_eq!(unstage_all_staged_args(&conflicted).unwrap().len(), 3 + 1000);
+        // A short list stays per path.
+        let few = status(vec![change("a.tex", GitChangeKind::Modified, true)], vec![]);
+        assert_eq!(unstage_all_staged_args(&few).unwrap(), ["restore", "--staged", "--", ":(literal)a.tex"]);
     }
 
     #[test]

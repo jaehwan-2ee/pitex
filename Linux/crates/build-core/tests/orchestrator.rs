@@ -1836,6 +1836,34 @@ fn no_pages_or_empty_output_fails_but_an_up_to_date_rerun_succeeds() {
     assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-old title");
 }
 
+/// R9L-01: latexmk's "up-to-date" run leaves the recorder in place; it must
+/// then be dated after the sources, or Export keeps calling it stale.
+#[test]
+fn latexmk_up_to_date_run_redates_the_recorder() {
+    let fixture = Fixture::new(&["main.fls"]);
+    let stdout = BuildLogChannel::StandardOutput;
+    let recorder = fixture.root.join("main.fls");
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let age = |path: &PathBuf| std::fs::metadata(path).unwrap().modified().unwrap();
+    let fake = Arc::new(FakeExecutor::new(vec![
+        Behavior::Success { chunks: vec![], pdf: Some(b"%PDF-1".to_vec()) },
+        Behavior::Success { chunks: vec![chunk("Latexmk: All targets (main.pdf) are up-to-date\n", stdout)], pdf: None },
+    ]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
+    let set_old = || {
+        std::fs::write(&recorder, "INPUT main.tex\n").unwrap();
+        std::fs::File::options().write(true).open(&recorder).unwrap().set_modified(hour_ago).unwrap();
+    };
+    set_old();
+    select_and_build(&orchestrator, &fixture, "full").unwrap();
+    assert_eq!(age(&recorder), hour_ago, "a real pass owns its recorder");
+
+    set_old();
+    std::fs::write(&fixture.source_url, "source").unwrap();
+    select_and_build(&orchestrator, &fixture, "up-to-date").unwrap();
+    assert!(age(&recorder) >= age(&fixture.source_url));
+}
+
 /// LX-08 with the real compiler: an empty body after a titled build fails
 /// and leaves the old PDF as the previous result; latexmk's no-op rerun of
 /// an unchanged paper still succeeds.

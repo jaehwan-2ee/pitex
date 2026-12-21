@@ -468,6 +468,8 @@ jobs:
           $app = Join-Path $env:GITHUB_WORKSPACE "Windows\dist\$bundle\bin\$binary"
           $helper = Join-Path $env:GITHUB_WORKSPACE "Windows\dist\$bundle\bin\pitex-preview.exe"
           if (-not (Test-Path $helper)) { throw 'Editing-preview helper missing from bundle' }
+          $spawnHelper = Join-Path $env:GITHUB_WORKSPACE "Windows\dist\$bundle\bin\gspawn-win64-helper.exe"
+          if (-not (Test-Path $spawnHelper)) { throw 'GLib spawn helper missing from bundle' }
           # A portable install must work without the runner's UCRT64 DLLs.
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           Remove-Item Env:GSETTINGS_SCHEMA_DIR -ErrorAction SilentlyContinue
@@ -563,7 +565,7 @@ jobs:
           $installed = Join-Path $env:RUNNER_TEMP "$display installed smoke"
           $installer = Start-Process -FilePath $setup -ArgumentList "/S /D=$installed" -PassThru -Wait
           if ($installer.ExitCode -ne 0) { throw "Silent installer failed: $($installer.ExitCode)" }
-          foreach ($file in @("bin\$binary", 'bin\pitex-preview.exe', 'bin\WebView2Loader.dll', 'lib\gdk-pixbuf-2.0\2.10.0\loaders.cache', 'share\glib-2.0\schemas\gschemas.compiled', 'uninstall.exe')) {
+          foreach ($file in @("bin\$binary", 'bin\pitex-preview.exe', 'bin\WebView2Loader.dll', 'bin\gspawn-win64-helper.exe', 'lib\gdk-pixbuf-2.0\2.10.0\loaders.cache', 'share\glib-2.0\schemas\gschemas.compiled', 'uninstall.exe')) {
             if (-not (Test-Path (Join-Path $installed $file))) { throw "Missing installed file: $file" }
           }
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"

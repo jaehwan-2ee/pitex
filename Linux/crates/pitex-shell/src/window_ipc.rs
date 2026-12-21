@@ -200,20 +200,9 @@ fn offer_in_dir(dir: &Path, file: &Path, deadline: Instant) -> bool {
     }
 }
 
-/// Offers `file` to the other Pitex windows on a worker thread; when none
-/// takes it, `unclaimed` runs on the GTK thread. The whole lookup is
-/// bounded by one TIMEOUT, so the GTK thread never waits on a busy peer.
-pub fn offer_to_other_windows(file: PathBuf, unclaimed: impl FnOnce(PathBuf) + Send + 'static) {
-    offer_to_other_windows_result(file, move |file, claimed| {
-        if !claimed {
-            unclaimed(file);
-        }
-    });
-}
-
-/// Like `offer_to_other_windows`, but always notifies `done(file, claimed)` on
-/// the GTK thread so a spawned window whose file was claimed elsewhere can exit
-/// instead of staying open as an empty window.
+/// Offers `file` to the other Pitex windows on a worker thread and notifies
+/// `done(file, claimed)` on the GTK thread. The whole lookup is bounded by
+/// one TIMEOUT, so the GTK thread never waits on a busy peer.
 pub fn offer_to_other_windows_result(
     file: PathBuf,
     done: impl FnOnce(PathBuf, bool) + Send + 'static,

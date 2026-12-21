@@ -82,7 +82,9 @@ impl DocumentText {
         Some(self.char_to_byte(start)..self.char_to_byte(end))
     }
 
-    /// Zero-based line of byte `bytes`, counting `\n` only, clamped to the end.
+    /// Zero-based line of byte `bytes`, clamped to the end. LF, CRLF and a
+    /// lone CR each end a line, as in `tex_domain::line_end` (ropey's
+    /// `cr_lines`).
     pub fn byte_to_line(&self, bytes: usize) -> usize {
         self.rope.byte_to_line(bytes.min(self.rope.len_bytes()))
     }
@@ -262,6 +264,18 @@ impl<'de> Deserialize<'de> for DocumentText {
 mod tests {
     use super::*;
     use crate::utf16_to_byte;
+
+    /// R9L-16: lines end where TeX ends them, so a lone-CR file reports the
+    /// selection's real line, as `tex_domain::line_end::line_at` does.
+    #[test]
+    fn byte_to_line_counts_lf_crlf_and_lone_cr() {
+        for source in ["a\rb\rc", "a\r\nb\r\nc", "a\nb\nc", "a\rb\r\nc\n"] {
+            let text = DocumentText::new(source.to_string());
+            for offset in 0..=source.len() {
+                assert_eq!(text.byte_to_line(offset), tex_domain::line_end::line_at(source, offset).0, "{source:?} at {offset}");
+            }
+        }
+    }
 
     /// Real LaTeX with astral characters, plus CRLF and a lone CR.
     fn documents() -> Vec<String> {

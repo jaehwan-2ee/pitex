@@ -1928,3 +1928,74 @@ fn export_never_drops_a_macro_input_silently_after_a_save() {
         other => panic!("a saved source after the build must not export without the macro input: {other:?}"),
     }
 }
+
+/// R9W-17: a build after the save that writes the PDF but no recorder (a
+/// custom command, direct engine stages) cannot clear the refusal, so the
+/// message names Clean instead of another build.
+#[test]
+fn export_names_clean_when_the_build_recipe_writes_no_recorder() {
+    let (dir, main) = project(
+        "orphan-recorder",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\newcommand{\\dir}{sections}\n\\begin{document}\n\\input{\\dir/intro}\n\\end{document}\n",
+            ),
+            ("sections/intro.tex", "Intro.\n"),
+        ],
+    );
+    let fls = dir.0.join("main.fls");
+    std::fs::write(&fls, format!("PWD {}\nINPUT ./main.tex\nINPUT ./sections/intro.tex\n", dir.0.display())).unwrap();
+    let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    std::fs::File::options().write(true).open(&fls).unwrap().set_modified(day_ago).unwrap();
+    let zip = dir.0.join("out.zip");
+    match export(&dir.0, &main, &zip) {
+        Err(ExportError::Failed(detail)) => assert!(detail.contains("Build the project"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
+    // The rebuild writes the PDF only.
+    std::fs::write(dir.0.join("main.pdf"), b"%PDF-1.5").unwrap();
+    match export(&dir.0, &main, &zip) {
+        Err(ExportError::Failed(detail)) => assert!(detail.contains("Clean the build files"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// R9L-01: with real latexmk, re-saving a source with the same text makes
+/// the recorder look stale; latexmk's "up-to-date" rebuild then runs no
+/// pass, and Export must accept the recorder after that rebuild.
+#[test]
+fn export_accepts_the_recorder_after_an_up_to_date_latexmk_rebuild() {
+    use build_core::{BuildID, BuildOrchestrator, BuildPipeline, BuildTarget, BuildToolStage, EngineOptions, StreamingBuildExecutor};
+    let on_path = |tool: &str| {
+        std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()))
+    };
+    if !on_path("pdflatex") || !on_path("latexmk") {
+        return eprintln!("skipped: pdflatex or latexmk is not installed");
+    }
+    let main_text = "\\documentclass{article}\n\\newcommand{\\dir}{sections}\n\\begin{document}\n\\input{\\dir/intro}\n\\end{document}\n";
+    let (dir, main) = project("latexmk-resave", &[("main.tex", main_text), ("sections/intro.tex", "Intro.\n")]);
+    let generated = ["main.pdf", "main.aux", "main.log", "main.fls", "main.fdb_latexmk", "main.synctex.gz"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let target = BuildTarget::new(&dir.0, "main.tex", "main.pdf", generated, None).unwrap();
+    let orchestrator = BuildOrchestrator::new(StreamingBuildExecutor::default());
+    let build = |id: &str| {
+        orchestrator
+            .select(target.clone(), BuildPipeline::single_pass(BuildToolStage::Latexmk, EngineOptions::default()))
+            .unwrap();
+        orchestrator.build(BuildID::new(id).unwrap(), std::sync::Arc::new(|_| {})).unwrap();
+    };
+    build("first");
+    let zip = dir.0.join("out.zip");
+    assert_eq!(export(&dir.0, &main, &zip).unwrap().files, 2);
+    std::fs::remove_file(&zip).unwrap();
+
+    // Same text, newer time (a Discard, a branch switch, a sync tool).
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(&main, main_text).unwrap();
+    assert!(export(&dir.0, &main, &zip).is_err(), "the recorder is older than the save");
+    build("up-to-date");
+    assert_eq!(export(&dir.0, &main, &zip).unwrap().files, 2);
+}

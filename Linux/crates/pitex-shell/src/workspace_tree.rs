@@ -2027,19 +2027,10 @@ impl AppState {
                 None::<String>
             }
         };
-        let local_shell = if cfg!(windows) {
-            let is_pwsh = win_shell.as_deref().is_some_and(|sh| {
-                let low = sh.to_ascii_lowercase();
-                low.contains("powershell") || low.contains("pwsh")
-            });
-            if is_pwsh {
-                remote_core::LocalShell::PowerShell
-            } else {
-                remote_core::LocalShell::Cmd
-            }
-        } else {
-            remote_core::LocalShell::Posix
-        };
+        #[cfg(windows)]
+        let local_shell = crate::compat::windows_local_shell(crate::compat::windows_shell(win_shell.as_deref()));
+        #[cfg(not(windows))]
+        let local_shell = remote_core::LocalShell::Posix;
         let command = if let Some(remote) = &self.model.remote {
             match remote
                 .sync

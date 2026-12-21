@@ -966,6 +966,9 @@ struct RecorderInputs {
     files: Vec<PathBuf>,
     /// A source changed after that build, so the list may be out of date.
     stale: bool,
+    /// A later build wrote the PDF but not this recorder (a recipe without
+    /// one), so building again cannot refresh it.
+    orphaned: bool,
 }
 
 /// Reads the newest `<stem>.fls` recorder file from the last build (next to
@@ -978,7 +981,7 @@ fn fls_extra_inputs(
     sources: &[PathBuf],
     existing_files: &[PathBuf],
 ) -> RecorderInputs {
-    let none = || RecorderInputs { files: Vec::new(), stale: false };
+    let none = || RecorderInputs { files: Vec::new(), stale: false, orphaned: false };
     const BUILD_ARTIFACT_EXTS: &[&str] = &[
         "aux", "log", "out", "toc", "lof", "lot", "fls", "fdb_latexmk", "bbl", "bcf", "blg",
         "synctex", "gz", "nav", "snm", "vrb", "idx", "ilg", "ind", "glo", "gls", "glg", "acn",
@@ -1014,6 +1017,9 @@ fn fls_extra_inputs(
         return none();
     };
     let stale = newest_tex.is_some_and(|t| modified(&fls_path).is_none_or(|m| m < t));
+    let orphaned = stale
+        && modified(&fls_path.with_extension("pdf"))
+            .is_some_and(|pdf| newest_tex.is_some_and(|t| pdf >= t));
     let Ok(bytes) = read_file(&fls_path) else {
         return none();
     };
@@ -1070,7 +1076,7 @@ fn fls_extra_inputs(
         }
         extras.push(canon);
     }
-    RecorderInputs { files: extras, stale }
+    RecorderInputs { files: extras, stale, orphaned }
 }
 
 /// Full submission bundle export for `main` in `root` to `destination`.
@@ -1089,8 +1095,14 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
             .iter()
             .map(|p| p.strip_prefix(&root_canon).unwrap_or(p).display().to_string())
             .collect();
+        // R9W-17: a recipe that writes no recorder can never refresh it.
+        let next = if recorded.orphaned {
+            "The current build recipe does not update its recorder: Clean the build files, then export again"
+        } else {
+            "Build the project, then export again"
+        };
         return Err(ExportError::Failed(format!(
-            "the last build read {}, which the sources do not name, and a source changed since. Build the project, then export again",
+            "the last build read {}, which the sources do not name, and a source changed since. {next}",
             names.join(", ")
         )));
     }

@@ -232,11 +232,13 @@ impl CompletionContextDetector {
             indent_end += 1;
         }
         let indent = &source[line_start..indent_end];
-        let head = format!("}}\n{indent}");
+        // The document's own line break, so a CRLF file stays CRLF.
+        let line_break = tex_domain::line_end::line_break(source);
+        let head = format!("}}{line_break}{indent}");
         Some(EnvironmentClosure {
             replace_start_utf16: caret_utf16_offset,
             replace_end_utf16: caret_utf16_offset,
-            text: format!("{head}\n{indent}\\end{{{}}}", context.prefix),
+            text: format!("{head}{line_break}{indent}\\end{{{}}}", context.prefix),
             caret_utf16: caret_utf16_offset + head.encode_utf16().count(),
         })
     }

@@ -1473,7 +1473,7 @@ fn resolved_executable(
         return Ok(executable.to_string());
     }
     let names = pathext_candidates(executable, environment);
-    let path = environment.get("PATH").cloned().unwrap_or_default();
+    let path = windows_variable(environment, "PATH").cloned().unwrap_or_default();
     for entry in std::env::split_paths(&path) {
         let folder = if entry.as_os_str().is_empty() {
             directory.to_path_buf()
@@ -1500,8 +1500,7 @@ fn pathext_candidates(executable: &str, environment: &HashMap<String, String>) -
     if Path::new(executable).extension().is_some() {
         return vec![executable.to_string()];
     }
-    let pathext = environment
-        .get("PATHEXT")
+    let pathext = windows_variable(environment, "PATHEXT")
         .map(|s| s.as_str())
         .unwrap_or(".COM;.EXE;.BAT;.CMD");
     pathext
@@ -1510,6 +1509,33 @@ fn pathext_candidates(executable: &str, environment: &HashMap<String, String>) -
         .map(|e| format!("{executable}{e}"))
         .chain(std::iter::once(executable.to_string()))
         .collect()
+}
+
+/// R9W-02: Windows variable names ignore case, and a process started from
+/// Explorer has `Path`, not `PATH`.
+#[cfg(any(windows, test))]
+fn windows_variable<'a>(environment: &'a HashMap<String, String>, name: &str) -> Option<&'a String> {
+    environment.get(name).or_else(|| environment.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value))
+}
+
+/// R9W-05 and R9W-06: the raw command line for `cmd.exe /c <command>`.
+/// `cmd` does not read the C runtime's `\"` escapes that `Command::arg`
+/// writes, so the command goes raw after `/s /c`, which strips only the
+/// outer quotes. `cmd` also refuses a UNC current directory, so for one
+/// it runs from `pushd` (and `popd` releases the drive letter `pushd`
+/// mapped); the command keeps failing with a nonzero code. Returns the line
+/// and whether the directory was UNC.
+#[cfg(any(windows, test))]
+fn cmd_command_line(command: &str, directory: &Path) -> (String, bool) {
+    let directory = directory.to_string_lossy();
+    let unc = directory
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| (directory.starts_with(r"\\") && !directory.starts_with(r"\\?\")).then(|| directory.to_string()));
+    match unc {
+        Some(unc) => (format!("/s /c \"pushd \"{unc}\" && ({command}) && popd || (popd & exit 1)\""), true),
+        None => (format!("/s /c \"{command}\""), false),
+    }
 }
 
 #[cfg(unix)]
@@ -1667,6 +1693,13 @@ fn spawn(
     })
 }
 
+#[cfg(windows)]
+fn is_cmd(executable: &str) -> bool {
+    Path::new(executable)
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("cmd"))
+}
+
 /// Windows counterpart — `std::process::Command` with piped output. Rust
 /// routes .cmd/.bat shims through cmd.exe with its native argument escaping.
 /// PowerShell scripts still need an explicit interpreter.
@@ -1693,12 +1726,26 @@ fn spawn(
         }
         _ => {
             let mut c = std::process::Command::new(executable);
-            c.args(arguments);
+            match arguments {
+                [flag, line] if flag.eq_ignore_ascii_case("/c") && is_cmd(executable) => {
+                    use std::os::windows::process::CommandExt;
+                    let (raw, unc) = cmd_command_line(line, directory);
+                    c.raw_arg(raw);
+                    if unc {
+                        c.current_dir(std::env::temp_dir());
+                    }
+                }
+                _ => {
+                    c.args(arguments);
+                }
+            }
             c
         }
     };
+    if command.get_current_dir().is_none() {
+        command.current_dir(directory);
+    }
     command
-        .current_dir(directory)
         .env_clear()
         .envs(environment)
         .stdin(std::process::Stdio::null())
@@ -2354,6 +2401,8 @@ struct ActiveBuild {
     reported_output_pdf: Option<PathBuf>,
     /// True when latexmk logged moving/copying a PDF from an aux directory.
     moved_output_pdf: bool,
+    /// latexmk found every target up to date, so it ran no pass.
+    latexmk_up_to_date: bool,
 }
 
 const NO_PAGES: &str = "no pages of output.";
@@ -2517,6 +2566,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 output_scan_line: String::new(),
                 reported_output_pdf: None,
                 moved_output_pdf: false,
+                latexmk_up_to_date: false,
             });
             state.log_sequence = 0;
             (target, pipeline)
@@ -2734,12 +2784,13 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         };
         // TeX's "no pages" with the old file still in place is the old
         // paper, not this run's; a no-op rerun (no TeX pass) keeps its PDF.
-        let (no_pages, reported_output_pdf) = {
+        let (no_pages, reported_output_pdf, up_to_date) = {
             let state = self.state.lock().unwrap();
             let active = state.active.as_ref();
             (
                 active.is_some_and(|a| a.no_pages),
                 active.and_then(|a| a.reported_output_pdf.clone()),
+                active.is_some_and(|a| a.latexmk_up_to_date),
             )
         };
         let reported_elsewhere = reported_output_pdf
@@ -2795,6 +2846,15 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 return Err(BuildOrchestratorError::MissingPDF);
             }
         };
+        // R9L-01: latexmk compared contents and ran nothing, so the recorder
+        // still describes these sources; date it now so a source re-saved
+        // with the same text does not make it look stale to Export.
+        if up_to_date {
+            let recorder = output_url.with_extension("fls");
+            if let Ok(file) = std::fs::File::options().write(true).open(&recorder) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+        }
         {
             let mut state = self.state.lock().unwrap();
             state.last_successful_pdf = successful;
@@ -3774,6 +3834,7 @@ fn scan_build_output_line(active: &mut ActiveBuild, line: &str) {
         }
     } else if let Some(rest) = trimmed.strip_prefix("Latexmk: All targets (") {
         if let Some(end) = rest.find(") are up-to-date") {
+            active.latexmk_up_to_date = true;
             let raw = rest[..end].trim().trim_matches('"');
             if !raw.is_empty() && !raw.contains(' ') {
                 let path = Path::new(raw);
@@ -4141,5 +4202,35 @@ impl BuildProcessExecuting for StreamingBuildExecutor {
         if let Some(token) = self.running.lock().unwrap().get(&build_id.raw_value) {
             token.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod windows_command_tests {
+    use super::*;
+
+    /// R9W-02: `Path` (Explorer's spelling) is found as `PATH`.
+    #[test]
+    fn windows_variables_are_found_in_any_case() {
+        let environment: HashMap<String, String> =
+            [("Path".to_string(), "C:\\bin".to_string()), ("PathExt".to_string(), ".EXE".to_string())].into();
+        assert_eq!(windows_variable(&environment, "PATH").map(String::as_str), Some("C:\\bin"));
+        assert_eq!(windows_variable(&environment, "PATHEXT").map(String::as_str), Some(".EXE"));
+        assert_eq!(windows_variable(&environment, "HOME"), None);
+    }
+
+    /// R9W-05: quotes inside the command reach `cmd` as typed; R9W-06: a
+    /// UNC folder runs through `pushd`/`popd` and keeps failure nonzero.
+    #[test]
+    fn cmd_gets_the_command_raw_and_a_unc_folder_through_pushd() {
+        let command = r#"tectonic --outdir ".pitex-live/my paper" "my paper.tex""#;
+        assert_eq!(
+            cmd_command_line(command, Path::new(r"C:\paper")),
+            (format!(r#"/s /c "{command}""#), false)
+        );
+        let pushd = format!(r#"/s /c "pushd "\\nas\share\paper" && ({command}) && popd || (popd & exit 1)""#);
+        assert_eq!(cmd_command_line(command, Path::new(r"\\?\UNC\nas\share\paper")), (pushd.clone(), true));
+        assert_eq!(cmd_command_line(command, Path::new(r"\\nas\share\paper")), (pushd, true));
+        assert!(!cmd_command_line("x", Path::new(r"\\?\C:\paper")).1, "a verbatim local path is not UNC");
     }
 }

@@ -167,8 +167,10 @@ Section "Uninstall"
   !insertmacro RemoveOwnedAssociation ".bib"
   !insertmacro RemoveOwnedAssociation ".md"
   !insertmacro RemoveOwnedAssociation ".markdown"
-  !include "uninstall-files.nsh"
+  ; Before the file list: its last line, RMDir "$INSTDIR", removes the
+  ; folder only once it is empty (R9W-16).
   Delete "$INSTDIR\uninstall.exe"
+  !include "uninstall-files.nsh"
   Delete "$SMPROGRAMS\${NAME}\${NAME}.lnk"
   Delete "$SMPROGRAMS\${NAME}\Uninstall ${NAME}.lnk"
   RMDir "$SMPROGRAMS\${NAME}"

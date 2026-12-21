@@ -57,6 +57,8 @@ pub struct Proxy {
     events: Sender<SessionEvent>,
     writer: Arc<Mutex<Option<EventLoopSender>>>,
     wakeup: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
+    /// The code of `ChildExit`, held for the `Exit` that always follows it.
+    exit_code: Arc<Mutex<Option<i32>>>,
 }
 
 impl EventListener for Proxy {
@@ -75,8 +77,13 @@ impl EventListener for Proxy {
             }
             // Grid or cursor changed: a repaint carries no data to queue.
             Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => return wake(),
-            Event::ChildExit(code) => SessionEvent::Exited(Some(code)),
-            Event::Exit => SessionEvent::Exited(None),
+            // R9L-04: one exit sends `ChildExit(code)` and then `Exit`;
+            // report it once, with the code.
+            Event::ChildExit(code) => {
+                *self.exit_code.lock().unwrap() = Some(code);
+                return;
+            }
+            Event::Exit => SessionEvent::Exited(self.exit_code.lock().unwrap().take()),
             Event::ClipboardStore(ty, text) => SessionEvent::SetClipboard(ty, text),
             Event::ClipboardLoad(ty, fmt) => SessionEvent::ClipboardQuery(ty, fmt),
             Event::ColorRequest(index, fmt) => SessionEvent::ColorQuery(index, fmt),
@@ -143,6 +150,7 @@ impl Session {
             events,
             writer: Arc::new(Mutex::new(None)),
             wakeup: Arc::new(Mutex::new(None)),
+            exit_code: Arc::new(Mutex::new(None)),
         };
         let config = Config { scrolling_history: scrollback, ..Default::default() };
         let term = Term::new(config, &TermSize::new(cols, rows), proxy.clone());
@@ -214,8 +222,20 @@ impl Session {
         self.term.lock().scroll_display(scroll);
     }
 
+    fn shut_down(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.send(Msg::Shutdown);
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+
     /// Spawn the shell on a new PTY and start the reader/event thread.
     pub fn spawn(&mut self, opts: SpawnOptions) -> io::Result<()> {
+        // A respawn replaces the loop: stop the old one rather than leave it
+        // running unowned.
+        self.shut_down();
         let options = Options {
             shell: Some(opts.shell.unwrap_or_else(default_shell)),
             working_directory: opts.working_directory,
@@ -243,11 +263,6 @@ impl Drop for Session {
     /// child (SIGHUP + reap on Unix; ConPTY teardown terminates the shell
     /// on Windows) — no orphaned shells when the app quits.
     fn drop(&mut self) {
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.send(Msg::Shutdown);
-        }
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        self.shut_down();
     }
 }

@@ -821,6 +821,7 @@ fn stale_synctex_responses_never_rebind() {
         project_root: root.clone(),
         source_root: root.clone(),
         source_paths: Default::default(),
+        recorded_inputs: Default::default(),
         index: None,
     };
     // Issue a real refresh and capture its stamped response id.
@@ -1018,6 +1019,7 @@ fn restore_binds_only_matched_pdf_and_metadata() {
             project_root: root.clone(),
             source_root: root.clone(),
             source_paths: Default::default(),
+            recorded_inputs: Default::default(),
             index: None,
         })
     };
