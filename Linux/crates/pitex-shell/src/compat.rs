@@ -436,7 +436,6 @@ pub(crate) fn unix_command_in_dir(command: &str, dir: Option<&Path>) -> String {
 }
 
 /// The command language of a Windows terminal shell.
-#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowsShell {
     Cmd,
@@ -449,7 +448,6 @@ pub(crate) enum WindowsShell {
 
 /// Classifies the `customShellExecutable` setting by its file name; no
 /// setting means `%COMSPEC%`, cmd.exe.
-#[cfg(any(windows, test))]
 pub(crate) fn windows_shell(program: Option<&str>) -> WindowsShell {
     let Some(program) = program.map(str::trim).filter(|p| !p.is_empty()) else {
         return WindowsShell::Cmd;
@@ -458,8 +456,56 @@ pub(crate) fn windows_shell(program: Option<&str>) -> WindowsShell {
     match name.strip_suffix(".exe").unwrap_or(&name) {
         "cmd" => WindowsShell::Cmd,
         "powershell" | "pwsh" => WindowsShell::PowerShell,
+        // R9W-11: System32's `bash.exe` is the WSL launcher, which has no
+        // `C:\` paths; a bare `bash` finds it first when WSL is installed.
+        "bash" if is_wsl_launcher(program) => WindowsShell::Other,
         "bash" | "sh" | "zsh" | "dash" | "ksh" | "mksh" | "fish" => WindowsShell::Posix,
         _ => WindowsShell::Other,
+    }
+}
+
+fn is_wsl_launcher(program: &str) -> bool {
+    let lower = program.to_ascii_lowercase().replace('/', "\\");
+    match lower.rsplit_once('\\') {
+        Some((folder, _)) => folder.ends_with("\\system32") || folder.ends_with("\\sysnative"),
+        None => {
+            cfg!(windows)
+                && std::env::var_os("SystemRoot")
+                    .is_some_and(|root| Path::new(&root).join("System32").join("bash.exe").is_file())
+        }
+    }
+}
+
+/// R9W-10: the line that runs the `.bat` at `script` from the configured
+/// shell. MSYS shells (Git Bash) rewrite a lone `/c` into a path, so they
+/// get `cmd //c` and a single-quoted path.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_batch_command(script: &str, shell: WindowsShell) -> String {
+    match shell {
+        WindowsShell::Posix => format!("cmd //c '{}'", script.replace('\'', "'\\''")),
+        _ => format!("cmd /c \"{script}\""),
+    }
+}
+
+/// R9W-10: the SSH terminal command's dialect for the configured shell; a
+/// POSIX shell would expand `$1` inside `cmd.exe`'s double quotes.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_local_shell(shell: WindowsShell) -> remote_core::LocalShell {
+    match shell {
+        WindowsShell::PowerShell => remote_core::LocalShell::PowerShell,
+        WindowsShell::Posix => remote_core::LocalShell::Posix,
+        WindowsShell::Cmd | WindowsShell::Other => remote_core::LocalShell::Cmd,
+    }
+}
+
+/// `cmd.exe` text that enters `dir`. `cd` refuses a UNC path, and `pushd`
+/// maps a drive letter for one that only `popd` releases (R9W-07): a UNC
+/// folder pops the previous command's letter first; any other uses `cd /d`.
+pub(crate) fn cmd_change_directory(dir: &str) -> String {
+    if dir.starts_with(r"\\") {
+        format!("popd 2>nul & pushd \"{dir}\"")
+    } else {
+        format!("cd /d \"{dir}\"")
     }
 }
 
@@ -478,14 +524,12 @@ pub(crate) fn windows_command_in_dir(command: &str, dir: Option<&Path>, shell: W
                 format!("Set-Location -LiteralPath {quoted}; {command}")
             }
         }
-        // `cd` refuses a UNC path (`\\server\share`); `pushd` maps a drive
-        // letter for one and acts as `cd /d` for any other.
         WindowsShell::Cmd => {
-            let escaped = dir.replace('"', "\"\"");
+            let change = cmd_change_directory(&dir.replace('"', "\"\""));
             if command.trim().is_empty() {
-                format!("pushd \"{escaped}\"")
+                change
             } else {
-                format!("pushd \"{escaped}\" && {command}")
+                format!("{change} && {command}")
             }
         }
         WindowsShell::Posix => unix_command_in_dir(command, Some(Path::new(dir))),
@@ -935,19 +979,38 @@ mod tests {
         let run = |program: Option<&str>| windows_command_in_dir("pdflatex main.tex", dir, windows_shell(program));
         assert_eq!(
             windows_command_in_dir("pdflatex main.tex", Some(Path::new(r"C:\my paper")), windows_shell(None)),
-            r#"pushd "C:\my paper" && pdflatex main.tex"#
+            r#"cd /d "C:\my paper" && pdflatex main.tex"#
         );
-        assert_eq!(run(Some(r"C:\Windows\System32\cmd.exe")), r#"pushd "C:\o'brien" && pdflatex main.tex"#);
+        assert_eq!(run(Some(r"C:\Windows\System32\cmd.exe")), r#"cd /d "C:\o'brien" && pdflatex main.tex"#);
+        // R9W-07: each command releases the drive letter the previous
+        // `pushd` mapped, so repeated commands never use the letters up.
         assert_eq!(
             windows_command_in_dir("pdflatex main.tex", Some(Path::new(r"\\server\share\paper")), windows_shell(None)),
-            r#"pushd "\\server\share\paper" && pdflatex main.tex"#
+            r#"popd 2>nul & pushd "\\server\share\paper" && pdflatex main.tex"#
         );
         assert_eq!(run(Some("pwsh.exe")), r"Set-Location -LiteralPath 'C:\o''brien'; pdflatex main.tex");
         assert_eq!(run(Some(r"C:\Program Files\PowerShell\7\pwsh.exe")), run(Some("powershell")));
         assert_eq!(run(Some(r"C:\Program Files\Git\bin\bash.exe")), r"cd -- 'C:\o'\''brien' && pdflatex main.tex");
         assert_eq!(run(Some(r"C:\msys64\usr\bin\zsh.exe")), run(Some("bash")));
         assert_eq!(run(Some("wsl.exe")), "pdflatex main.tex");
+        // R9W-11: the WSL launcher is not Git Bash.
+        assert_eq!(windows_shell(Some(r"C:\Windows\System32\bash.exe")), WindowsShell::Other);
+        assert_eq!(windows_shell(Some(r"C:\WINDOWS\Sysnative\BASH.EXE")), WindowsShell::Other);
+        assert_eq!(windows_shell(Some(r"C:\Program Files\Git\bin\bash.exe")), WindowsShell::Posix);
         assert_eq!(run(Some(r"C:\tools\nu.exe")), "pdflatex main.tex");
+    }
+
+    /// R9W-10: Git Bash gets its own syntax for the sign-in script and the
+    /// SSH terminal command.
+    #[test]
+    fn a_posix_windows_shell_gets_posix_hand_offs() {
+        let bash = windows_shell(Some(r"C:\Git\bin\bash.exe"));
+        assert_eq!(windows_batch_command(r"C:\Users\me\Pitex Agent Login.bat", bash), r"cmd //c 'C:\Users\me\Pitex Agent Login.bat'");
+        assert_eq!(windows_batch_command(r"C:\o'k\a.bat", bash), r"cmd //c 'C:\o'\''k\a.bat'");
+        assert_eq!(windows_batch_command(r"C:\a b\x.bat", windows_shell(None)), r#"cmd /c "C:\a b\x.bat""#);
+        assert_eq!(windows_local_shell(bash), remote_core::LocalShell::Posix);
+        assert_eq!(windows_local_shell(windows_shell(Some("pwsh"))), remote_core::LocalShell::PowerShell);
+        assert_eq!(windows_local_shell(windows_shell(None)), remote_core::LocalShell::Cmd);
     }
 
     #[test]

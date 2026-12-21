@@ -793,6 +793,38 @@ fn git_change_row_with_openable(change: &GitChange, lang: &str, openable: bool) 
 /// One `GitCommit` row — disclosure chevron, lane dot + connector,
 /// subject, ref chips, and the author · date · hash subtitle. Activation
 /// toggles the changed-files list (VSCode/GitLens-style expansion).
+const GIT_COMMIT_SUBTITLE: &str = "pitex.git.commit.subtitle";
+
+fn git_commit_subtitle(commit: &GitCommit) -> String {
+    format!(
+        "{} · {} · {}",
+        commit.author,
+        git_core::relative_age(commit.committed_at, gtk4::glib::real_time() / 1_000_000),
+        commit.hash
+    )
+}
+
+/// R9L-09: brings a row's commit age up to date in place, so a minute tick
+/// keeps the row (and a context menu open on it).
+pub(crate) fn refresh_git_commit_age(row: &gtk4::Widget, commit: &GitCommit) {
+    fn find(widget: &gtk4::Widget) -> Option<gtk4::Label> {
+        if widget.widget_name() == GIT_COMMIT_SUBTITLE {
+            return widget.clone().downcast().ok();
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(found) = find(&current) {
+                return Some(found);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+    if let Some(label) = find(row) {
+        label.set_text(&git_commit_subtitle(commit));
+    }
+}
+
 pub(crate) fn git_commit_row(
     commit: &GitCommit,
     expanded: bool,
@@ -848,12 +880,8 @@ pub(crate) fn git_commit_row(
         title.append(&chip);
     }
     vbox.append(&title);
-    let subtitle = gtk4::Label::new(Some(&format!(
-        "{} · {} · {}",
-        commit.author,
-        git_core::relative_age(commit.committed_at, gtk4::glib::real_time() / 1_000_000),
-        commit.hash
-    )));
+    let subtitle = gtk4::Label::new(Some(&git_commit_subtitle(commit)));
+    subtitle.set_widget_name(GIT_COMMIT_SUBTITLE);
     subtitle.add_css_class("caption");
     subtitle.add_css_class("dim-label");
     subtitle.set_xalign(0.0);

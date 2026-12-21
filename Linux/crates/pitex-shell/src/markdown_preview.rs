@@ -53,9 +53,20 @@ const REFUSED_EXTENSIONS: &[&str] = &[
 ];
 
 /// Windows executables and script-host types — `start file.exe` runs them,
-/// so a Markdown link must never reach the OS handler with one.
-#[cfg(windows)]
+/// so a Markdown link must never reach the OS handler with one. R9W-14:
+/// Python's installer makes running the default action for its types, and
+/// `.url`, `.chm` and ClickOnce files start programs too.
 const REFUSED_EXTENSIONS_WINDOWS: &[&str] = &[
+    "py",
+    "pyw",
+    "pyz",
+    "pyzw",
+    "pyc",
+    "url",
+    "chm",
+    "application",
+    "appref-ms",
+    "settingcontent-ms",
     "exe",
     "com",
     "msi",
@@ -127,19 +138,7 @@ pub fn preview_link_action(uri: &str) -> PreviewLinkAction {
     let refused_extension = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| REFUSED_EXTENSIONS.iter().any(|r| e.eq_ignore_ascii_case(r)))
-        .unwrap_or(false);
-    #[cfg(windows)]
-    let refused_extension = refused_extension
-        || path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| {
-                REFUSED_EXTENSIONS_WINDOWS
-                    .iter()
-                    .any(|r| e.eq_ignore_ascii_case(r))
-            })
-            .unwrap_or(false);
+        .is_some_and(|e| is_refused_extension(e, cfg!(windows)));
     if refused_extension {
         return PreviewLinkAction::Refuse;
     }
@@ -153,6 +152,11 @@ pub fn preview_link_action(uri: &str) -> PreviewLinkAction {
         }
     }
     PreviewLinkAction::OpenFile(path)
+}
+
+fn is_refused_extension(extension: &str, windows: bool) -> bool {
+    let listed = |list: &[&str]| list.iter().any(|r| extension.eq_ignore_ascii_case(r));
+    listed(REFUSED_EXTENSIONS) || (windows && listed(REFUSED_EXTENSIONS_WINDOWS))
 }
 
 /// `pitex.pref.markdown.theme` resolver — `system` (and any unknown value)
@@ -886,6 +890,19 @@ mod tests {
 #[cfg(test)]
 mod portable_tests {
     use super::*;
+
+    /// R9W-14: on Windows a preview link never hands a script or shortcut
+    /// type to its default handler, which would run it.
+    #[test]
+    fn windows_refuses_script_and_shortcut_links() {
+        for extension in ["py", "PYW", "pyz", "url", "chm", "application", "appref-ms", "exe", "ps1"] {
+            assert!(is_refused_extension(extension, true), "{extension}");
+        }
+        for extension in ["pdf", "png", "tex", "md"] {
+            assert!(!is_refused_extension(extension, true), "{extension}");
+        }
+        assert!(!is_refused_extension("py", false), "Unix judges scripts by their mode bits");
+    }
 
     #[test]
     fn render_dedup_detects_text_change_at_same_url_and_revision() {

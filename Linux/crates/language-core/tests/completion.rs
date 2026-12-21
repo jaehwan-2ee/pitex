@@ -459,6 +459,16 @@ fn environment_closure_adds_end_at_the_line_indent() {
     assert!(CompletionContextDetector::environment_closure("\\begin{", 7).is_none());
 }
 
+/// R9M-05 (Rust twin): the closure uses the document's line break.
+#[test]
+fn environment_closure_keeps_the_document_line_break() {
+    let crlf = CompletionContextDetector::environment_closure("x\r\n  \\begin{itemize\r\nnext", 19).unwrap();
+    assert_eq!(crlf.text, "}\r\n  \r\n  \\end{itemize}");
+    assert_eq!(crlf.caret_utf16, 19 + 5);
+    let cr = CompletionContextDetector::environment_closure("x\r\\begin{proof", 14).unwrap();
+    assert_eq!(cr.text, "}\r\r\\end{proof}");
+}
+
 // ── file and package arguments (mirrors Swift CompletionContextTests) ──
 
 const PROJECT_FILES: &[&str] = &[

@@ -94,6 +94,10 @@ cp "$PREFIX/bin/libenchant-2-2.dll" "$BIN/"
 mkdir -p "$DIST/lib/enchant-2" "$DIST/share/hunspell"
 cp "$PREFIX/lib/enchant-2/enchant_hunspell.dll" "$DIST/lib/enchant-2/"
 cp "$PREFIX/share/hunspell/en_US.aff" "$PREFIX/share/hunspell/en_US.dic" "$DIST/share/hunspell/"
+# GIO starts a desktop program (open in the default app, a clicked web
+# link) through GLib's spawn helper, which GLib looks for beside its DLL.
+# Outside MSYS2 nothing else provides it (R9W-03).
+cp "$PREFIX/bin/gspawn-win64-helper.exe" "$PREFIX/bin/gspawn-win64-helper-console.exe" "$BIN/"
 
 # Seed the dependency closure with executables and dynamically loaded
 # modules, then include the dependencies of every newly copied DLL.

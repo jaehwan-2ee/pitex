@@ -57,3 +57,52 @@ fn non_utf8_environment_variable_does_not_panic_process_runner() {
     assert_eq!(result.termination, ProcessTermination::Exited { code: 0 });
     assert_eq!(String::from_utf8_lossy(&result.standard_output).trim(), "ok");
 }
+
+/// R9W-02: a process started from Explorer spells the variable `Path`; a
+/// bare program name must still resolve through it (and `PathExt`).
+#[cfg(windows)]
+#[test]
+fn windows_bare_name_resolves_through_path_in_any_case() {
+    let system_root = std::env::var("SystemRoot").unwrap();
+    let environment = [
+        ("Path".to_string(), format!("{system_root}\\System32")),
+        ("PathExt".to_string(), ".EXE".to_string()),
+        ("SystemRoot".to_string(), system_root),
+    ];
+    let plan = DirectCommandPlan::new(
+        "hostname",
+        Vec::new(),
+        WorkingDirectoryPolicy::ProjectRoot,
+        EnvironmentPolicy::Replace(environment.into_iter().collect()),
+    )
+    .unwrap();
+    let result = ProcessRunner::default()
+        .run(&plan, &std::env::temp_dir(), None, Some(std::time::Duration::from_secs(10)), None, None)
+        .unwrap();
+    assert_eq!(result.termination, ProcessTermination::Exited { code: 0 });
+}
+
+/// R9W-05: a custom command with quotes reaches `cmd.exe` as typed, so a
+/// quoted name with a space stays one argument.
+#[cfg(windows)]
+#[test]
+fn windows_cmd_login_shell_keeps_quoted_arguments() {
+    let root = std::env::temp_dir().join(format!("pitex cmd quotes {}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("my paper.tex"), "x").unwrap();
+    let authority = ShellAuthority::new(ShellAuthoritySource::UserConfiguration, true, "test").unwrap();
+    let plan = LoginShellCommandPlan::new(
+        "cmd.exe",
+        r#"if exist "my paper.tex" (echo found) else (echo missing)"#,
+        WorkingDirectoryPolicy::ProjectRoot,
+        EnvironmentPolicy::Inherit { overrides: Default::default() },
+        authority,
+    )
+    .unwrap();
+    let result = ProcessRunner::default()
+        .run_login_shell(&plan, &root, None, Some(std::time::Duration::from_secs(10)), None, None)
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(result.termination, ProcessTermination::Exited { code: 0 }, "{}", String::from_utf8_lossy(&result.standard_error));
+    assert_eq!(String::from_utf8_lossy(&result.standard_output).trim(), "found");
+}

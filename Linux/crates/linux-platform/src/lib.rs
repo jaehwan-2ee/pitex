@@ -395,7 +395,7 @@ impl LinuxDefaultEditorRegistration {
         app_ports::identity::current().linux_desktop_id
     }
     /// Content types claimed by "Use for .tex Files".
-    const TEX_TYPES: &'static [&'static str] = &["text/x-tex", "text/x-bib"];
+    const TEX_TYPES: &'static [&'static str] = &["text/x-tex", "text/x-bibtex"];
     /// Claimed only by the Markdown tab's button — the TeX button leaves it.
     const MARKDOWN_TYPES: &'static [&'static str] = &["text/markdown"];
 
@@ -730,13 +730,29 @@ mod tests {
         };
         assert_eq!(
             calls(LinuxDefaultEditorRegistration::TEX_TYPES),
-            "default p.desktop text/x-tex\ndefault p.desktop text/x-bib\n"
+            "default p.desktop text/x-tex\ndefault p.desktop text/x-bibtex\n"
         );
         assert_eq!(
             calls(LinuxDefaultEditorRegistration::MARKDOWN_TYPES),
             "default p.desktop text/markdown\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R9L-10: `.bib` is `text/x-bibtex` in shared-mime-info; the desktop
+    /// files claim exactly the types the Settings buttons register.
+    #[test]
+    fn desktop_files_claim_the_registered_types() {
+        let mut expected: Vec<&str> = LinuxDefaultEditorRegistration::TEX_TYPES.to_vec();
+        expected.extend(LinuxDefaultEditorRegistration::MARKDOWN_TYPES);
+        assert!(expected.contains(&"text/x-bibtex"));
+        for name in ["dev.pitex.app.desktop", "dev.pitex.app.nightly.desktop"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging").join(name);
+            let text = std::fs::read_to_string(&path).unwrap();
+            let line = text.lines().find_map(|l| l.strip_prefix("MimeType=")).unwrap();
+            let claimed: Vec<&str> = line.split(';').filter(|t| !t.is_empty()).collect();
+            assert_eq!(claimed, expected, "{name}");
+        }
     }
 
     #[test]

@@ -7,19 +7,22 @@ use language_core::SourceRange;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 
 pub const MISSPELLED_TAG: &str = "pitex-misspelled";
 
 /// Byte ranges of the prose words `is_correct` rejects. Words are runs of
 /// letters with inner apostrophes; runs holding a digit and single letters
-/// are skipped.
+/// are skipped. A letter's combining marks, virama and joiners belong to it
+/// (R9L-14), so the scan steps by grapheme cluster.
 pub fn misspelled(source: &str, prose: &[SourceRange], mut is_correct: impl FnMut(&str) -> bool) -> Vec<Range<usize>> {
     let mut result = Vec::new();
     for range in prose {
         let base = range.utf8_offset as usize;
         let text = &source[base..range.end_utf8_offset() as usize];
         let mut word_start = None;
-        for (index, ch) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        let clusters = text.grapheme_indices(true).map(|(index, cluster)| (index, cluster.chars().next().unwrap_or(' ')));
+        for (index, ch) in clusters.chain(std::iter::once((text.len(), ' '))) {
             let in_word = ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}';
             match (in_word, word_start) {
                 (true, None) => word_start = Some(index),
@@ -489,6 +492,18 @@ mod tests {
         });
         assert_eq!(asked, ["Helo", "don't", "helo's", "quoted"]);
         assert_eq!(words.iter().map(|r| &source[r.clone()]).collect::<Vec<_>>(), ["helo's"]);
+    }
+
+    /// R9L-14: combining marks, a virama and ZWNJ stay inside the word.
+    #[test]
+    fn words_keep_their_marks_virama_and_joiners() {
+        let source = "हिन्दी می\u{200c}خواهم cafe\u{301} nai\u{308}ve";
+        let mut asked = Vec::new();
+        misspelled(source, &prose(source), |word| {
+            asked.push(word.to_string());
+            true
+        });
+        assert_eq!(asked, ["हिन्दी", "می\u{200c}خواهم", "cafe\u{301}", "nai\u{308}ve"]);
     }
 
     #[test]

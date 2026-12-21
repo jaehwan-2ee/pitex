@@ -310,7 +310,7 @@ impl EmbeddedTerminal {
         {
             match crate::settings::Preferences::standard().string("customShellExecutable") {
                 Some(prog) if !prog.trim().is_empty() => {
-                    terminal_core::Shell::new(prog, Vec::new())
+                    terminal_core::Shell::new(quoted_shell_program(prog.trim()), Vec::new())
                 }
                 _ => terminal_core::default_shell(),
             }
@@ -1564,5 +1564,32 @@ mod application_input_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         eprintln!("PASS terminal mouse/focus/keypad, scroll/copy, UTF-8 CRLF paste and extended palette queries through GTK/PTY");
+    }
+}
+
+/// R9W-04: the terminal library joins the program into a command line
+/// unquoted, so the child would read `C:\\Program` as its own name; a path
+/// with a space is quoted unless the setting already is.
+#[cfg(any(windows, test))]
+fn quoted_shell_program(program: &str) -> String {
+    if program.contains(' ') && !program.starts_with('"') {
+        format!("\"{program}\"")
+    } else {
+        program.to_string()
+    }
+}
+
+#[cfg(test)]
+mod shell_program_tests {
+    use super::quoted_shell_program;
+
+    #[test]
+    fn a_shell_path_with_a_space_is_quoted_once() {
+        assert_eq!(
+            quoted_shell_program(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            r#""C:\Program Files\PowerShell\7\pwsh.exe""#
+        );
+        assert_eq!(quoted_shell_program(r#""C:\Program Files\Git\bin\bash.exe""#), r#""C:\Program Files\Git\bin\bash.exe""#);
+        assert_eq!(quoted_shell_program("cmd.exe"), "cmd.exe");
     }
 }

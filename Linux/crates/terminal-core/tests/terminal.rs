@@ -177,3 +177,40 @@ fn input_reaches_the_shell() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// R9L-04: alacritty sends `ChildExit(code)` and then `Exit` for one exit;
+/// the UI must see one `Exited`, or it starts two shells.
+#[test]
+fn one_shell_exit_is_one_exited_event_with_its_code() {
+    let mut session = Session::new(80, 24, 1000);
+    #[cfg(unix)]
+    let shell = Shell::new("sh".into(), vec!["-c".into(), "exit 3".into()]);
+    #[cfg(windows)]
+    let shell = Shell::new("cmd.exe".into(), vec!["/c".into(), "exit 3".into()]);
+    let options = |shell| SpawnOptions {
+        shell: Some(shell),
+        working_directory: None,
+        env: Vec::new(),
+        cols: 80,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    session.spawn(options(shell)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut exits = Vec::new();
+    while Instant::now() < deadline && exits.is_empty() {
+        exits.extend(session.drain_events().into_iter().filter_map(|e| match e {
+            SessionEvent::Exited(code) => Some(code),
+            _ => None,
+        }));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Anything still queued would be the duplicate.
+    std::thread::sleep(Duration::from_millis(300));
+    exits.extend(session.drain_events().into_iter().filter_map(|e| match e {
+        SessionEvent::Exited(code) => Some(code),
+        _ => None,
+    }));
+    assert_eq!(exits, vec![Some(3)]);
+}

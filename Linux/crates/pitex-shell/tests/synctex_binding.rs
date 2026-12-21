@@ -54,3 +54,39 @@ fn the_binding_reads_the_file_synctex_reads() {
     assert!(binding.index.is_some());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// R9L-02: TeX records `\\input{../chapters/x}` as `manuscript/../chapters/x.tex`.
+/// The parser does not resolve `..`, so a forward query must pass that
+/// recorded spelling, not the normalized path.
+#[test]
+fn forward_search_finds_an_input_reached_through_dot_dot() {
+    let on_path = |tool: &str| {
+        std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()))
+    };
+    if !on_path("pdflatex") {
+        return eprintln!("skipped: pdflatex is not installed");
+    }
+    let root = std::env::temp_dir().join(format!("pitex-synctex-dotdot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("manuscript")).unwrap();
+    std::fs::create_dir_all(root.join("chapters")).unwrap();
+    std::fs::write(
+        root.join("manuscript/main.tex"),
+        "\\documentclass{article}\n\\begin{document}\nMain.\n\n\\input{../chapters/unique}\n\\end{document}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("chapters/unique.tex"), "Unique chapter text.\n").unwrap();
+    let status = std::process::Command::new("pdflatex")
+        .args(["-synctex=1", "-interaction=nonstopmode", "main.tex"])
+        .current_dir(root.join("manuscript"))
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let pdf = root.join("manuscript/main.pdf");
+    let runner = SyncTeXRunner::new();
+    let binding = runner.refresh_binding(&root, &pdf, None, "dotdot", "manuscript/main.tex").unwrap();
+    let hit = runner.forward(&binding, &root.join("chapters/unique.tex"), 1, 0);
+    assert!(hit.is_ok(), "{hit:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}

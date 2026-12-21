@@ -100,8 +100,11 @@ pub struct SyncTeXBinding {
     /// `.pitex-live` output this is the source's directory, never the
     /// PDF's directory.
     pub source_root: PathBuf,
-    /// Raw `Input:` path → relocated file under the project root.
+    /// Normalized `Input:` path → relocated file under the project root.
     pub source_paths: HashMap<String, PathBuf>,
+    /// Normalized `Input:` path → the spelling the engine recorded. The
+    /// SyncTeX parser does not resolve `..`, so queries pass this one.
+    pub recorded_inputs: HashMap<String, String>,
     /// The `.synctex` parsed once for this build; queries answer from it.
     /// `None` when the in-process parse failed: queries run the CLI.
     pub index: Option<Arc<SyncTeXIndex>>,
@@ -206,14 +209,17 @@ impl SyncTeXRunner {
         // rather than discarding the whole metadata file.
         let mut inputs: Vec<SyncTeXInput> = Vec::new();
         let mut seen_tags = std::collections::HashSet::new();
+        let mut recorded_inputs = HashMap::new();
         for line in text.lines().filter(|l| l.starts_with("Input:")) {
             let body = &line["Input:".len()..];
             let parsed = body.find(':').and_then(|separator| {
                 let tag = body[..separator].trim().parse::<i64>().ok()?;
-                let path = NormalizedSourcePath::new(body[separator + 1..].trim()).ok()?;
-                seen_tags.insert(tag).then(|| SyncTeXInput { tag, path })
+                let raw = body[separator + 1..].trim();
+                let path = NormalizedSourcePath::new(raw).ok()?;
+                seen_tags.insert(tag).then(|| (SyncTeXInput { tag, path }, raw.to_string()))
             });
-            if let Some(input) = parsed {
+            if let Some((input, raw)) = parsed {
+                recorded_inputs.entry(input.path.value.clone()).or_insert(raw);
                 inputs.push(input);
             }
         }
@@ -241,6 +247,7 @@ impl SyncTeXRunner {
             project_root: root,
             source_root,
             source_paths,
+            recorded_inputs,
             index,
         })
     }
@@ -258,7 +265,7 @@ impl SyncTeXRunner {
             .source_paths
             .iter()
             .find(|(_, v)| **v == resolved_source)
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| binding.recorded_inputs.get(k).unwrap_or(k).clone())
             .map_or_else(|| native_text(&resolved_source), Ok)?;
         let stdout = match &binding.index {
             Some(index) => {
@@ -1090,6 +1097,7 @@ mod binding_tests {
             project_root: root.clone(),
             source_root: root.clone(),
             source_paths: HashMap::new(),
+            recorded_inputs: HashMap::new(),
             index: None,
         };
         let runner = SyncTeXRunner::new();
@@ -1135,6 +1143,7 @@ mod binding_tests {
             project_root: root.clone(),
             source_root: root,
             source_paths: HashMap::from([(main.to_string_lossy().into_owned(), main.clone())]),
+            recorded_inputs: HashMap::new(),
             index: None,
         };
         let stdout = format!(

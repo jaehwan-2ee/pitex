@@ -1999,10 +1999,68 @@ fn prepare_session_directory(root: &Path) -> PathBuf {
                 let _ = std::fs::rename(entry.path(), target);
             }
         }
+        merge_legacy_index(&legacy, &sessions);
         let _ = std::fs::remove_dir(&legacy);
     }
     let _ = std::fs::create_dir_all(&sessions);
     sessions
+}
+
+/// The bridge's map from a chat file to its CLI conversation (Claude, agy).
+const SESSION_INDEX_NAME: &str = "codex-session-index.json";
+
+/// R9M-04: adds the legacy index entries the current index lacks, so moved
+/// chats keep their CLI conversation. 1.2.11 and 1.2.12 mirrored every CLI
+/// conversation as `<prefix>-<threadId>.jsonl`; such a mirror of a thread a
+/// legacy chat holds is removed with its entry, so History lists it once.
+/// An index that cannot be read or parsed stays as it is.
+fn merge_legacy_index(legacy: &Path, sessions: &Path) {
+    fn load(path: &Path) -> Option<Map<String, Value>> {
+        let index: Map<String, Value> = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        (index.get("version") == Some(&Value::from(1)) && index.get("sessions").is_some_and(Value::is_object)).then_some(index)
+    }
+    fn name(key: &str) -> &str {
+        Path::new(key).file_name().and_then(|n| n.to_str()).unwrap_or(key)
+    }
+    let legacy_file = legacy.join(SESSION_INDEX_NAME);
+    let current_file = sessions.join(SESSION_INDEX_NAME);
+    let Some(old) = load(&legacy_file) else { return };
+    let mut index = if current_file.exists() {
+        let Some(current) = load(&current_file) else { return };
+        current
+    } else {
+        serde_json::from_str(r#"{"version":1,"sessions":{}}"#).expect("empty index")
+    };
+    let Some(current) = index.get_mut("sessions").and_then(Value::as_object_mut) else { return };
+    let mut changed = false;
+    for (key, record) in old.get("sessions").and_then(Value::as_object).into_iter().flatten() {
+        if current.keys().any(|known| name(known) == name(key)) {
+            continue;
+        }
+        if let Some(thread) = record.get("threadId").and_then(Value::as_str) {
+            let mirror = format!("-{thread}.jsonl");
+            let mirrors: Vec<String> = current
+                .iter()
+                .filter(|(k, r)| r.get("threadId").and_then(Value::as_str) == Some(thread) && name(k).ends_with(&mirror))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for mirror_key in mirrors {
+                let _ = std::fs::remove_file(sessions.join(name(&mirror_key)));
+                current.remove(&mirror_key);
+            }
+        }
+        current.insert(key.clone(), record.clone());
+        changed = true;
+    }
+    if changed {
+        let Ok(text) = serde_json::to_string_pretty(&index) else { return };
+        let temporary = sessions.join(format!("{SESSION_INDEX_NAME}.{}.tmp", std::process::id()));
+        if std::fs::write(&temporary, format!("{text}\n")).and_then(|_| std::fs::rename(&temporary, &current_file)).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(&legacy_file);
 }
 
 /// `/compact` with its optional instructions (None when there are none); None for any other text.
@@ -9841,6 +9899,49 @@ mod wave2d_tests {
         std::fs::remove_file(legacy.join("same.jsonl")).unwrap();
         prepare_session_directory(project);
         assert!(!legacy.exists(), "an emptied legacy folder is removed");
+
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R9M-04 (Rust twin): the legacy index merges in, and a bare mirror
+    /// `<prefix>-<threadId>.jsonl` of a thread a legacy chat holds goes, so
+    /// History lists that conversation once.
+    #[test]
+    fn legacy_index_merges_and_drops_the_mirror_of_a_legacy_chat() {
+        let _env = wave2d_env_lock();
+        let root = temp_dir("session-index-merge");
+        std::env::set_var("PI_CODING_AGENT_DIR", root.join("pi"));
+        let project = Path::new("/work/My Paper");
+        let sessions = session_directory(project);
+        std::fs::create_dir_all(&sessions).unwrap();
+        // 1.2.12 mirrored thread T1 (a Pitex chat) and T2 (a terminal chat).
+        std::fs::write(sessions.join("claude-T1.jsonl"), "mirror\n").unwrap();
+        std::fs::write(sessions.join("claude-T2.jsonl"), "terminal\n").unwrap();
+        std::fs::write(
+            sessions.join(SESSION_INDEX_NAME),
+            r#"{"version":1,"sessions":{"claude-T1.jsonl":{"threadId":"T1","updatedAt":"b"},"claude-T2.jsonl":{"threadId":"T2","updatedAt":"b"}}}"#,
+        )
+        .unwrap();
+        let legacy = root.join("pi").join("pitex-sessions").join("-work-My-Paper");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("claude-U1.jsonl"), "saved transcript\n").unwrap();
+        std::fs::write(
+            legacy.join(SESSION_INDEX_NAME),
+            r#"{"version":1,"sessions":{"claude-U1.jsonl":{"threadId":"T1","model":"m","updatedAt":"a"}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(prepare_session_directory(project), sessions);
+        let index: Value = serde_json::from_slice(&std::fs::read(sessions.join(SESSION_INDEX_NAME)).unwrap()).unwrap();
+        let mut keys: Vec<&str> = index["sessions"].as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["claude-T2.jsonl", "claude-U1.jsonl"]);
+        assert_eq!(index["sessions"]["claude-U1.jsonl"]["model"], "m");
+        assert!(!sessions.join("claude-T1.jsonl").exists(), "the mirror of the legacy chat goes");
+        assert!(sessions.join("claude-T2.jsonl").exists());
+        assert_eq!(std::fs::read_to_string(sessions.join("claude-U1.jsonl")).unwrap(), "saved transcript\n");
+        assert!(!legacy.exists());
 
         std::env::remove_var("PI_CODING_AGENT_DIR");
         let _ = std::fs::remove_dir_all(&root);

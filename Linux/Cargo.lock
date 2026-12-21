@@ -1003,6 +1003,7 @@ dependencies = [
  "synctex-core",
  "terminal-core",
  "tex-domain",
+ "unicode-segmentation",
  "vte4",
  "webkit6",
  "webview2-com",
