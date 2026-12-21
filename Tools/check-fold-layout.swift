@@ -292,15 +292,33 @@ func check(_ ok: Bool, _ message: String, line: Int = #line) {
             la.ensureLayout(for: before.textContainer!)
             lb.ensureLayout(for: after.textContainer!)
             check(la.numberOfGlyphs == lb.numberOfGlyphs, "\(label): glyph count differs")
+            let starts = FoldEngine.computeLineStarts(before.string as NSString)
             for glyph in 0..<la.numberOfGlyphs {
                 check(la.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
                       == lb.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil),
                       "\(label): line fragment rect differs at glyph \(glyph)")
-                check(la.notShownAttribute(forGlyphAt: glyph)
-                      == lb.notShownAttribute(forGlyphAt: glyph),
-                      "\(label): not-shown flag differs at glyph \(glyph)")
+                if la.cgGlyph(at: glyph) == lb.cgGlyph(at: glyph)
+                    && la.propertyForGlyph(at: glyph) == lb.propertyForGlyph(at: glyph) {
+                    check(la.notShownAttribute(forGlyphAt: glyph)
+                          == lb.notShownAttribute(forGlyphAt: glyph),
+                          "\(label): not-shown flag differs at glyph \(glyph)")
+                } else {
+                    // TextKit shapes a ZWJ emoji cluster into other glyphs
+                    // depending on which paragraphs it typesets again, and the
+                    // baseline typesets the whole text on every pass. Where
+                    // the glyphs differ, each view hides its glyph exactly when
+                    // the line is folded or TextKit made it a null glyph.
+                    let character = la.characterIndexForGlyph(at: glyph)
+                    let line = starts.partitioningIndex { $0 > character } - 1
+                    let folded = old.isLineHidden(line)
+                    for manager in [la, lb] {
+                        check(manager.notShownAttribute(forGlyphAt: glyph)
+                              == (folded || manager.propertyForGlyph(at: glyph) == .null),
+                              "\(label): not-shown flag of a reshaped glyph is wrong at glyph \(glyph)")
+                    }
+                }
             }
-            let lines = FoldEngine.computeLineStarts(before.string as NSString).count
+            let lines = starts.count
             for line in 0..<lines {
                 check(old.isLineHidden(line) == new.isLineHidden(line),
                       "\(label): hidden state differs at line \(line)")
@@ -391,6 +409,17 @@ func check(_ ok: Bool, _ message: String, line: Int = #line) {
         // invalidation must repair layout produced under the stale delegate.
         scenario(1)
         scenario(2)
+        // With the last region open, typing below every fold lays out nothing
+        // and marks nothing; with or without layout in between.
+        if let last = headers.max(), new.regions.first(where: { $0.headerLine == last })?.folded == true {
+            old.toggle(atLine: last)
+            new.toggle(atLine: last)
+            compare("last region unfolded")
+            for between in [false, true] {
+                layOutBetweenEdits = between
+                edit(min(afterLastFold() + 40, length()), 0, " tail", "edit below the last fold (layout between: \(between))")
+            }
+        }
         // Seeded random edits, the regions compared after each recompute.
         var seed: UInt64 = 0x5EED
         func random(_ bound: Int) -> Int {

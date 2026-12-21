@@ -472,17 +472,22 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         if lines == hiddenLines && lines.isEmpty { return }
         hiddenLines = lines
         layoutState = LayoutState(lineStarts: lineStarts, hiddenLines: lines)
-        // Typing below the last fold, with every fold where it was: the hidden
-        // glyphs and the layout above the edit are untouched, and a stale line
-        // start below the folds still names a line after every hidden one, so
-        // nothing needs laying out or marking. Any other change lays out the
-        // whole text before the hidden glyphs are marked: TextKit shapes some
-        // clusters (ZWJ emoji) differently when it typesets only part of the
-        // text again, and the fold-layout check holds layout to the full pass.
-        let lastHiddenEnd = hiddenCharRanges.map(NSMaxRange).max() ?? 0
+        // Every fold where it was: layout and glyphs before the edit's line
+        // are untouched. From there through the last hidden line (old or new
+        // offsets, since layout may have run under the stale line starts) is
+        // laid out again before the hidden glyphs there are marked; nothing
+        // below it hides, so the rest lays out lazily. Typing below the last
+        // fold lays out and marks nothing.
         if let edited, Self.foldsOnlyShifted(from: appliedHiddenRanges, to: hiddenCharRanges, lengthDelta: length - appliedLength) {
             let at = NSRange(location: min(max(edited.location, 0), length), length: 0)
-            if (textView.string as NSString).lineRange(for: at).location >= lastHiddenEnd { return }
+            let start = (textView.string as NSString).lineRange(for: at).location
+            let end = min(length, (hiddenCharRanges + appliedHiddenRanges).map(NSMaxRange).max() ?? 0)
+            if start < end {
+                layoutManager.invalidateLayout(forCharacterRange: NSRange(location: start, length: end - start),
+                                               actualCharacterRange: nil)
+                layoutManager.ensureLayout(forCharacterRange: NSRange(location: 0, length: end))
+            }
+            return markHidden(hiddenCharRanges.filter { NSMaxRange($0) > start }, in: layoutManager, textView)
         }
         // Rebuild layout so the delegate's zero-height fragments apply.
         layoutManager.invalidateLayout(

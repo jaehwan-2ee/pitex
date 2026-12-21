@@ -1091,7 +1091,7 @@ final class EquationPreviewController {
 
     /// The body rendered for `showToken`, shown again when its anchor
     /// scrolls back into view instead of rendering it again.
-    private var rendered: (token: Int, body: EquationPreviewPopover.Body, label: String, background: NSColor)?
+    private var rendered: (token: UInt64, body: EquationPreviewPopover.Body, label: String, background: NSColor)?
 
     private func present(_ body: EquationPreviewPopover.Body, label: String, background: NSColor) {
         rendered = (showToken, body, label, background)
