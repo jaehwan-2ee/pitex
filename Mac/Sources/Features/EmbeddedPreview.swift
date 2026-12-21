@@ -644,6 +644,8 @@ extension WorkspaceModel {
             ))
             return
         }
+        // The helper typesets with the engine the manual build runs; its format is fixed at launch.
+        let program = await previewEngineProfile()?.engine.rawValue
         guard let captured = await collectEmbeddedSources(root: root),
               (embeddedPreviewEnabled || synctexRecoveryArmed), projectGeneration == context, projectURL == root,
               buildSourceRelativePath() == main else { return }
@@ -651,10 +653,6 @@ extension WorkspaceModel {
         if let session = state.session, session.mainRelative != main || session.root != root {
             stopEmbeddedPreview(resetContext: true)
         }
-        // The helper typesets with the engine the manual build runs; its format is fixed at launch.
-        let program = ExactEquationProfile.resolve(
-            buildCommand: settings.settings.build.buildCommand(field: buildCommandText)
-        )?.engine.rawValue
         if let session = state.session, session.program != program {
             stopEmbeddedPreview(resetContext: false)
         }

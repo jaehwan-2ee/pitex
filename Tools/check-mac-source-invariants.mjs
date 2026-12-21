@@ -246,7 +246,52 @@ function multiCaretStaleRule() {
     fail('multi-caret-not-stale', file, 'insertCommitted does not call clearIfDiverged() and check every caret against the text length before it edits', reason);
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, noTodoRule];
+function occurrenceKeyWindowRule() {
+  const file = 'Mac/Sources/Features/EditorContainerView.swift';
+  const reason = 'R10M-03: a window keeps its first responder while it is not key, so Add Next / Select All Occurrences also changed the editors of the other windows';
+  const src = code(file);
+  for (const name of ['pitexAddNextOccurrence', 'pitexSelectAllOccurrences']) {
+    const at = src.search(new RegExp(`forName\\s*:\\s*\\.${name}\\b`));
+    const body = at < 0 ? '' : src.slice(at, blockEnd(src, at));
+    if (!/\.isKeyWindow\b/.test(body)) fail('occurrence-commands-key-window', file, `the .${name} observer does not check isKeyWindow`, reason);
+  }
+}
+
+function restorePreviewRecheckRule() {
+  const file = 'Mac/Sources/AppShell/PitexApp.swift';
+  const reason = 'R10M-05: a target switch during the off-main PDF read let the old target\'s PDF publish as the succeeded build with SyncTeX bound to it';
+  const body = functionBody(code(file), 'restoreBuiltPreview') ?? '';
+  const read = body.search(/RegularFile\.read\s*\(/);
+  const recheck = body.search(/guard\s+projectGeneration\s*==\s*context\s*,\s*projectURL\s*==\s*root\s*,\s*syncTeXEpoch\s*==\s*epoch\s*,\s*!\s*isBuilding\s*,\s*buildSourceURL\s*\(\s*\)\s*==\s*source\s+else\s*\{\s*return\s*\}/);
+  const publish = body.search(/retainedPDF\s*=\s*RetainedPDF\s*\(/);
+  if (read < 0 || recheck < 0 || publish < 0 || recheck < read || recheck > publish)
+    fail('restore-preview-rechecks-after-read', file, 'restoreBuiltPreview does not re-check project, SyncTeX epoch, build state and target between the PDF read and publishing it', reason);
+}
+
+function bibliographySplitRefreshRule() {
+  const file = 'Mac/Sources/AppShell/PitexApp.swift';
+  const reason = 'R10M-06: a reference import into an unsaved .bib shown in the other split pane did not appear there';
+  const src = code(file);
+  const at = src.search(/func\s+mutateBibliography\s*</);
+  const body = at < 0 ? '' : src.slice(at, blockEnd(src, at));
+  const apply = body.search(/\.replaceText\s*\(\s*updated\s*\)/);
+  const refresh = body.search(/await\s+refreshEditors\s*\(\s*showing\s*:\s*url\s*\)/);
+  if (apply < 0 || refresh < apply)
+    fail('bibliography-import-refreshes-editors', file, 'mutateBibliography does not refreshEditors(showing: url) after applying to a background session', reason);
+}
+
+function failedResumeRedrawsRule() {
+  const file = 'Mac/Sources/Features/AgentCoordinator.swift';
+  const reason = 'R10L-06: a History row that failed to open left the chat blank while the next message went on in the previous conversation';
+  const src = code(file);
+  const silent = src.search(/let\s+silent\s*=\s*event\.responseCommand\s*==\s*"switch_session"/);
+  const guardAt = silent < 0 ? -1 : src.lastIndexOf('guard event.responseSucceeded else', silent);
+  const block = guardAt < 0 ? '' : src.slice(guardAt, blockEnd(src, guardAt));
+  if (!/if\s*!\s*silent\s*\{\s*requestMessages\s*\(\s*\)\s*\}/.test(block))
+    fail('failed-resume-redraws-chat', file, 'a failed switch_session that the user asked for does not requestMessages() to redraw the active chat', reason);
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, noTodoRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }

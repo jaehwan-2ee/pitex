@@ -199,7 +199,8 @@ public enum WorkspaceDropSnippet {
             }
             return "\\input{\(rel)}"
         }
-        return lines.joined(separator: "\n")
+        // R10M-08: the document's own line break, not LF into a CRLF file.
+        return lines.joined(separator: TeXSourceScan.lineBreak(in: activeDocumentText))
     }
 
     private static func stripExtension(_ path: String, expected: String) -> String {

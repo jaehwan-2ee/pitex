@@ -953,14 +953,51 @@ struct TeXProjectResolver {
 }
 
 extension WorkspaceModel {
-    /// Maps a console build-command preset onto the direct engine stage so
-    /// standard builds don't need a login shell.
-    static func engineStage(forCommandPreset command: String) -> BuildToolStage? {
-        switch command {
-        case "xelatex -interaction=nonstopmode -synctex=1 {file}": .latexmkXeLaTeX
-        case "pdflatex -interaction=nonstopmode -synctex=1 {file}", "latexmk -pdf -interaction=nonstopmode -synctex=1 {file}": .latexmk
-        case "lualatex -interaction=nonstopmode -synctex=1 {file}": .latexmkLuaLaTeX
-        default: nil
+    /// The latexmk stage of Settings → Compile → engine, used when the
+    /// console command and its Settings fallback are blank.
+    var engineSettingStage: BuildToolStage {
+        switch settings.settings.build.engine {
+        case .pdfLaTeX: .latexmk
+        case .xeLaTeX: .latexmkXeLaTeX
+        case .luaLaTeX: .latexmkLuaLaTeX
+        }
+    }
+
+    /// R10M-04: the engine the build runs for the current target, for the
+    /// exact equation preview and the editing preview — the main file's
+    /// `% !TEX program` counts as it does in runBuild.
+    func previewEngineProfile() async -> ExactEquationProfile? {
+        var header = ""
+        if let main = buildSourceURL() {
+            if let text = await openDocumentText(main) {
+                header = text
+            } else {
+                header = await Task.detached(priority: .utility) {
+                    // parseHeader reads the first 20 lines only.
+                    guard let handle = try? FileHandle(forReadingFrom: main) else { return "" }
+                    defer { try? handle.close() }
+                    let data = (try? handle.read(upToCount: 16_384)) ?? Data()
+                    return String(decoding: data, as: UTF8.self)
+                }.value
+            }
+        }
+        return ExactEquationProfile.resolve(
+            buildCommand: settings.settings.build.buildCommand(field: buildCommandText),
+            documentEngine: TeXMagicComments.parseHeader(header).engine,
+            engineSetting: engineSettingStage
+        )
+    }
+
+    /// Hands the exact equation preview the build's engine; the latest call wins.
+    func refreshEquationPreviewProfile() {
+        guard let preview = equationPreview else { return }
+        equationProfileRequest &+= 1
+        let request = equationProfileRequest
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let profile = await previewEngineProfile()
+            guard equationProfileRequest == request, equationPreview === preview else { return }
+            preview.setExactProfile(profile)
         }
     }
 
@@ -1371,7 +1408,7 @@ extension WorkspaceModel {
         // (which requires the custom-shell acknowledgement).
         let commandText = buildPreferences.buildCommand(field: buildCommandText)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let stage = Self.engineStage(forCommandPreset: commandText) {
+        if let stage = BuildToolStage.forCommandPreset(commandText) {
             pipeline = .singlePass(magic.engine ?? stage, options: engineOptions)
         } else if !commandText.isEmpty {
             guard buildPreferences.customShellAcknowledged else {
@@ -1430,12 +1467,7 @@ extension WorkspaceModel {
             }
             pipeline = .custom(plan)
         } else {
-            let stage: BuildToolStage = switch buildPreferences.engine {
-            case .pdfLaTeX: .latexmk
-            case .xeLaTeX: .latexmkXeLaTeX
-            case .luaLaTeX: .latexmkLuaLaTeX
-            }
-            pipeline = .singlePass(magic.engine ?? stage, options: engineOptions)
+            pipeline = .singlePass(magic.engine ?? engineSettingStage, options: engineOptions)
         }
 
         do {

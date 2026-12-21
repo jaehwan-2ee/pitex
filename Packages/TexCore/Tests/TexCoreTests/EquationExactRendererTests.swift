@@ -22,6 +22,28 @@ final class EquationExactRendererTests: XCTestCase {
         }
     }
 
+    /// R10M-04: the previews take the engine the build runs, so the main
+    /// file's `% !TEX program` wins over a preset and the engine setting.
+    func testProfileFollowsTheMagicCommentLikeTheBuild() {
+        let xelatexPreset = "xelatex -interaction=nonstopmode -synctex=1 {file}"
+        let pdflatexPreset = "pdflatex -interaction=nonstopmode -synctex=1 {file}"
+        func engine(_ command: String, _ header: String, setting: BuildToolStage = .latexmk) -> ExactEquationEngine? {
+            ExactEquationProfile.resolve(buildCommand: command,
+                                         documentEngine: TeXMagicComments.parseHeader(header).engine,
+                                         engineSetting: setting)?.engine
+        }
+        XCTAssertEqual(engine(xelatexPreset, "% !TEX program = pdflatex\n"), .pdfLaTeX)
+        XCTAssertEqual(engine(pdflatexPreset, "% !TEX program = xelatex\n"), .xeLaTeX)
+        XCTAssertEqual(engine(xelatexPreset, "% !TEX TS-program = lualatex\n"), .luaLaTeX)
+        XCTAssertEqual(engine(xelatexPreset, "\\documentclass{article}\n"), .xeLaTeX)
+        // A blank command builds with the engine setting, which the comment overrides too.
+        XCTAssertEqual(engine("  ", "", setting: .latexmkLuaLaTeX), .luaLaTeX)
+        XCTAssertEqual(engine("", "% !TEX program = xelatex\n", setting: .latexmk), .xeLaTeX)
+        // A custom command is the user's: the build ignores the comment, so does the preview.
+        XCTAssertEqual(engine("pdflatex -shell-escape {file}", "% !TEX program = xelatex\n"), .pdfLaTeX)
+        XCTAssertNil(engine("make pdf", "% !TEX program = xelatex\n"))
+    }
+
     func testArgumentsCarryTheShellEscapePolicyAndNothingFromTheDocument() {
         let disabled = ExactEquationProfile(engine: .pdfLaTeX, shellEscape: .disabled).arguments(outputDirectory: "/tmp/x")
         XCTAssertEqual(disabled, ["-interaction=batchmode", "-halt-on-error", "-output-directory=/tmp/x",

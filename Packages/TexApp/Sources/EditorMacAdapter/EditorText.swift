@@ -59,14 +59,30 @@ enum EditorText {
     /// Wraps the selection in `prefix`/`suffix` and keeps it selected; an
     /// empty selection leaves the caret between them. A selection already
     /// wrapped (from outside or inside) is unwrapped.
-    static func surroundEdit(text: String, selection: NSRange, prefix: String, suffix: String) -> SelectionEdit {
-        let prefix = TeXSourceScan.matchingLineBreaks(prefix, in: text)
-        let suffix = TeXSourceScan.matchingLineBreaks(suffix, in: text)
+    static func surroundEdit(text: String, selection: NSRange, prefix rawPrefix: String, suffix rawSuffix: String) -> SelectionEdit {
+        let prefix = TeXSourceScan.matchingLineBreaks(rawPrefix, in: text)
+        let suffix = TeXSourceScan.matchingLineBreaks(rawSuffix, in: text)
         let nsText = text as NSString
         let start = min(max(selection.location, 0), nsText.length)
         let end = min(max(NSMaxRange(selection), start), nsText.length)
-        let (prefixLength, suffixLength) = ((prefix as NSString).length, (suffix as NSString).length)
         let inner = nsText.substring(with: NSRange(location: start, length: end - start))
+        // R10M-02: a block may use LF in a CRLF document (1.2.13 and earlier
+        // inserted LF), so unwrap either spelling; a new wrap uses the document's.
+        var spellings = [(prefix, suffix)]
+        if prefix != rawPrefix || suffix != rawSuffix { spellings.append((rawPrefix, rawSuffix)) }
+        for (p, s) in spellings {
+            if let edit = unwrapEdit(nsText, start: start, end: end, inner: inner, prefix: p, suffix: s) {
+                return edit
+            }
+        }
+        let prefixLength = (prefix as NSString).length
+        return SelectionEdit(range: NSRange(location: start, length: end - start), replacement: prefix + inner + suffix,
+                             selection: NSRange(location: start + prefixLength, length: end - start))
+    }
+
+    private static func unwrapEdit(_ nsText: NSString, start: Int, end: Int, inner: String,
+                                   prefix: String, suffix: String) -> SelectionEdit? {
+        let (prefixLength, suffixLength) = ((prefix as NSString).length, (suffix as NSString).length)
         if start >= prefixLength, end + suffixLength <= nsText.length,
            nsText.substring(with: NSRange(location: start - prefixLength, length: prefixLength)) == prefix,
            nsText.substring(with: NSRange(location: end, length: suffixLength)) == suffix,
@@ -84,8 +100,7 @@ enum EditorText {
                                      selection: NSRange(location: start, length: (body as NSString).length))
             }
         }
-        return SelectionEdit(range: NSRange(location: start, length: end - start), replacement: prefix + inner + suffix,
-                             selection: NSRange(location: start + prefixLength, length: end - start))
+        return nil
     }
 
     /// Unwrapping `\textbf{a} and \textbf{b}`, `$a$ and $b$`, or `\[\na\n\] and \[\nb\n\]` would break both groups.

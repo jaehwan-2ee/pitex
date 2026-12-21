@@ -227,8 +227,9 @@ struct EditorContainerView: NSViewRepresentable {
                 queue: .main
             ) { [weak coordinator = context.coordinator] _ in
                 MainActor.assumeIsolated {
-                    guard let textView = coordinator?.textView,
-                          textView.window?.firstResponder === textView else { return }
+                    // R10M-03: only the key window's editor; other windows keep their first responder.
+                    guard let textView = coordinator?.textView, let window = textView.window,
+                          window.isKeyWindow, window.firstResponder === textView else { return }
                     coordinator?.multiCursor?.addNextOccurrence()
                 }
             },
@@ -238,8 +239,9 @@ struct EditorContainerView: NSViewRepresentable {
                 queue: .main
             ) { [weak coordinator = context.coordinator] _ in
                 MainActor.assumeIsolated {
-                    guard let textView = coordinator?.textView,
-                          textView.window?.firstResponder === textView else { return }
+                    // R10M-03: only the key window's editor; other windows keep their first responder.
+                    guard let textView = coordinator?.textView, let window = textView.window,
+                          window.isKeyWindow, window.firstResponder === textView else { return }
                     coordinator?.multiCursor?.selectAllOccurrences()
                 }
             },

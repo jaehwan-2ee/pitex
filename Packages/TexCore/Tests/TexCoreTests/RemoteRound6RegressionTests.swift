@@ -256,6 +256,26 @@ final class RemoteRound6RegressionTests: XCTestCase {
         XCTAssertEqual(readText("\(nfd)/one.tex", in: fixture.mirror.root), "device v3\n")
     }
 
+    /// R10M-01: after a folder rename, new and renamed files under the new
+    /// name stay there instead of landing in a re-created old folder.
+    func testFolderRenameKeepsLaterFilesUnderTheNewName() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        try put("alpha", "chapters/a.tex", in: fixture.remote)
+        _ = try await fixture.sync.pull()
+
+        try await fixture.sync.moveRemoteItem(from: "chapters", to: "parts")
+        try await fixture.sync.moveRemoteItem(from: "parts/a.tex", to: "parts/a2.tex")
+        try await fixture.sync.createRemoteFile("parts/b.tex", content: Data("new".utf8))
+
+        let fm = FileManager.default
+        for root in [fixture.remote, fixture.mirror.root] {
+            XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("chapters").path))
+            XCTAssertEqual(readText("parts/a2.tex", in: root), "alpha")
+            XCTAssertEqual(readText("parts/b.tex", in: root), "new")
+        }
+    }
+
     /// R6BM-57: Oversized drops (>= 50 MB) are rejected before upload, and
     /// streaming SHA-256 matches one-shot hashing across block boundaries.
     func testOversizedDropRejectedBeforeUploadAndStreamingSHA256Matches() async throws {

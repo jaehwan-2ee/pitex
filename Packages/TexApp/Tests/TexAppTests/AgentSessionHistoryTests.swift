@@ -235,6 +235,40 @@ final class AgentSessionHistoryTests: XCTestCase {
         XCTAssertFalse(fileManager.fileExists(atPath: legacy.path))
     }
 
+    /// R10M-07: duplicates 1.2.13 already merged (no legacy folder left) are removed too;
+    /// R10L-03: a mirror stays when the chat file of its thread is not on disk.
+    func testADuplicateMirrorAlreadyMergedIsRemovedOnlyWhenItsChatIsOnDisk() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-sessions-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fileManager = FileManager.default
+        let project = "/Users/me/Paper"
+        let current = base.appendingPathComponent(AgentSessionHistory.sessionDirectoryName(for: project), isDirectory: true)
+        try fileManager.createDirectory(at: current, withIntermediateDirectories: true)
+        for name in ["claude-u1.jsonl", "claude-t1.jsonl", "agy-t2.jsonl", "claude-t3.jsonl"] {
+            try Data(name.utf8).write(to: current.appendingPathComponent(name))
+        }
+        let threads = ["claude-u1.jsonl": "t1", "claude-t1.jsonl": "t1", "agy-t2.jsonl": "t2",
+                       "claude-u3.jsonl": "t3", "claude-t3.jsonl": "t3"]
+        try JSONSerialization.data(withJSONObject: [
+            "version": 1,
+            "sessions": threads.mapValues { ["threadId": $0, "updatedAt": "2026-01-01T00:00:00Z"] },
+        ]).write(to: current.appendingPathComponent("codex-session-index.json"))
+
+        XCTAssertEqual(AgentSessionHistory.sessionDirectory(for: project, in: base), current)
+
+        let data = try Data(contentsOf: current.appendingPathComponent("codex-session-index.json"))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let sessions = try XCTUnwrap(object["sessions"] as? [String: [String: Any]])
+        var expected = threads
+        expected["claude-t1.jsonl"] = nil
+        XCTAssertEqual(sessions.compactMapValues { $0["threadId"] as? String }, expected)
+        XCTAssertEqual(
+            Set(try fileManager.contentsOfDirectory(atPath: current.path)),
+            ["claude-u1.jsonl", "agy-t2.jsonl", "claude-t3.jsonl", "codex-session-index.json"]
+        )
+    }
+
     func testLegacyIndexWithoutACurrentOneIsCopiedAndAnUnreadableCurrentOneIsKept() throws {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("pitex-sessions-\(UUID().uuidString)", isDirectory: true)

@@ -11,6 +11,19 @@ public enum BuildToolStage: String, CaseIterable, Codable, Sendable {
     case makeindex
 }
 
+extension BuildToolStage {
+    /// The engine stage of a stock console build command, or nil for a
+    /// custom command.
+    public static func forCommandPreset(_ command: String) -> BuildToolStage? {
+        switch command {
+        case "xelatex -interaction=nonstopmode -synctex=1 {file}": .latexmkXeLaTeX
+        case "pdflatex -interaction=nonstopmode -synctex=1 {file}", "latexmk -pdf -interaction=nonstopmode -synctex=1 {file}": .latexmk
+        case "lualatex -interaction=nonstopmode -synctex=1 {file}": .latexmkLuaLaTeX
+        default: nil
+        }
+    }
+}
+
 /// The Settings → Compile switches that a preset build passes to its TeX run. Ported to
 /// `EngineOptions` in `Linux/crates/build-core/src/lib.rs`.
 public struct EngineOptions: Hashable, Codable, Sendable {

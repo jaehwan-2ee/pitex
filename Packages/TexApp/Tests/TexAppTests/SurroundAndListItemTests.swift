@@ -50,6 +50,22 @@ final class SurroundAndListItemTests: XCTestCase {
         }
     }
 
+    /// R10M-02: a block written with LF in a CRLF document still unwraps.
+    func testSurroundUnwrapsAnLFBlockInACRLFDocument() {
+        for (text, prefix, suffix) in [
+            ("a\r\n\\[\nx\n\\]\r\nb", "\\[\n", "\n\\]"),
+            ("a\r\n\\begin{center}\nx\n\\end{center}\r\nb", "\\begin{center}\n", "\n\\end{center}"),
+        ] {
+            let x = (text as NSString).range(of: "x")
+            let inside = EditorText.surroundEdit(text: text, selection: x, prefix: prefix, suffix: suffix)
+            XCTAssertEqual(apply(text, inside), "a\r\nx\r\nb")
+            let block = (text as NSString).range(of: prefix)
+            let whole = NSRange(location: block.location, length: NSMaxRange(x) + (suffix as NSString).length - block.location)
+            let outside = EditorText.surroundEdit(text: text, selection: whole, prefix: prefix, suffix: suffix)
+            XCTAssertEqual(apply(text, outside), "a\r\nx\r\nb")
+        }
+    }
+
     func testSurroundUnwrapsAnEnclosedOrWrappedSelection() {
         let text = "a \\textbf{word} here"
         let inner = EditorText.surroundEdit(text: text, selection: NSRange(location: 10, length: 4),
