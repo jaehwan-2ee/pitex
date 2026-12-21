@@ -148,10 +148,11 @@ struct EditorContainerView: NSViewRepresentable {
         scrollView.addSubview(multiCursor.overlay)
         multiCursor.foldEngine = foldEngine
         context.coordinator.multiCursor = multiCursor
-        foldEngine.onChange = { [weak gutter, weak chips, weak minimap, weak foldEngine, weak multiCursor] in
+        foldEngine.onChange = { [weak gutter, weak chips, weak minimap, weak foldEngine, weak multiCursor, weak adapter = self.adapter] in
             gutter?.needsDisplay = true
             chips?.needsDisplay = true
             minimap?.invalidateContent()
+            adapter?.fillVisibleFindHighlights()
             if let foldEngine {
                 multiCursor?.clearIfHidden(in: foldEngine)
             }
@@ -2040,7 +2041,14 @@ final class MultiCursorController {
     /// Text the view commits goes to every caret. An input method's commit
     /// replaces its marked text at the primary, which moved the carets after it.
     func insertCommitted(_ text: String) -> Bool {
+        // Type-ahead can land before the async clear of an outside edit: never fan out at stale offsets.
+        clearIfDiverged()
         guard let textView, var current = carets, current.isMulti else { return false }
+        let length = (textView.string as NSString).length
+        guard current.ranges.allSatisfy({ NSMaxRange($0) <= length }) else {
+            clear()
+            return false
+        }
         if textView.hasMarkedText() {
             current = current.replacingPrimary(with: textView.markedRange())
             textView.unmarkText()

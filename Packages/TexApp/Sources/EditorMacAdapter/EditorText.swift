@@ -60,6 +60,8 @@ enum EditorText {
     /// empty selection leaves the caret between them. A selection already
     /// wrapped (from outside or inside) is unwrapped.
     static func surroundEdit(text: String, selection: NSRange, prefix: String, suffix: String) -> SelectionEdit {
+        let prefix = TeXSourceScan.matchingLineBreaks(prefix, in: text)
+        let suffix = TeXSourceScan.matchingLineBreaks(suffix, in: text)
         let nsText = text as NSString
         let start = min(max(selection.location, 0), nsText.length)
         let end = min(max(NSMaxRange(selection), start), nsText.length)

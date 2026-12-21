@@ -65,6 +65,12 @@ public enum TeXSourceScan {
         return "\n"
     }
 
+    /// `text`, written with LF breaks, with the line break of `source` it goes into.
+    public static func matchingLineBreaks(_ text: String, in source: String) -> String {
+        let lineBreak = lineBreak(in: source)
+        return lineBreak == "\n" ? text : text.replacingOccurrences(of: "\n", with: lineBreak)
+    }
+
     /// The length of the line break at `i`: 2 for CRLF, 1 for a lone LF or
     /// a lone CR, 0 when `i` holds no line break.
     @inlinable

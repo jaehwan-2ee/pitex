@@ -127,8 +127,9 @@ public enum CompletionContextDetector {
         var indentEnd = lineStart
         while indentEnd < units.length, units.character(at: indentEnd) == 32 || units.character(at: indentEnd) == 9 { indentEnd += 1 }
         let indent = units.substring(with: NSRange(location: lineStart, length: indentEnd - lineStart))
-        let head = "}\n" + indent
-        let text = head + "\n" + indent + "\\end{" + context.prefix + "}"
+        let lineBreak = TeXSourceScan.lineBreak(in: source)
+        let head = "}" + lineBreak + indent
+        let text = head + lineBreak + indent + "\\end{" + context.prefix + "}"
         return (NSRange(location: caret, length: 0), text, caret + (head as NSString).length)
     }
 

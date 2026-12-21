@@ -2159,10 +2159,15 @@ final class AgentCoordinator: ObservableObject {
         if wasRunning || !transcript.isEmpty {
             appendTurnError(.crashed, text: message)
         }
+        // Settle the turn as agent_end and a get_messages reply would.
+        let activity = takeActivity()
+        Task { await agentActivityDidFinish(activity.written, activity.mayHaveChangedFiles) }
         if pendingDeferredConfigRestart {
             pendingDeferredConfigRestart = false
             restart()
+            return
         }
+        resendRetry()
     }
 
     private func handleResponse(_ event: PiRPCEvent) {

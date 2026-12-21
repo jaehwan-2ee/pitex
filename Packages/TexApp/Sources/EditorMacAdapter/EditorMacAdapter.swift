@@ -745,6 +745,11 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         sessionTextView.findController?.noteAppearanceChanged()
     }
 
+    /// Washes the find matches that came into view without a scroll (a fold or unfold).
+    public func fillVisibleFindHighlights() {
+        sessionTextView.findController?.fillVisibleHoles()
+    }
+
     /// Tab stops every `tabWidth` spaces of `font`, outdent by `tabWidth`
     /// spaces, and soft wrap at the view width or none with a horizontal
     /// scroller. Call after anything that resets `typingAttributes`.

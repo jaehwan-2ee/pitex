@@ -1,4 +1,5 @@
 @testable import EditorMacAdapter
+import LanguageCore
 import Foundation
 import XCTest
 
@@ -27,6 +28,26 @@ final class SurroundAndListItemTests: XCTestCase {
                                               prefix: "\\[\n", suffix: "\n\\]")
         XCTAssertEqual(apply("", display), "\\[\n\n\\]")
         XCTAssertEqual(display.selection, NSRange(location: 3, length: 0))
+    }
+
+    func testDisplayMathAndTheInsertSnippetsUseTheDocumentLineBreak() {
+        let text = "a\r\nx\r\nb"
+        let wrap = EditorText.surroundEdit(text: text, selection: NSRange(location: 3, length: 1),
+                                           prefix: "\\[\n", suffix: "\n\\]")
+        let wrapped = apply(text, wrap)
+        XCTAssertEqual(wrapped, "a\r\n\\[\r\nx\r\n\\]\r\nb")
+        XCTAssertEqual(selected(wrapped, wrap.selection), "x")
+        let unwrap = EditorText.surroundEdit(text: wrapped, selection: wrap.selection, prefix: "\\[\n", suffix: "\n\\]")
+        XCTAssertEqual(apply(wrapped, unwrap), text)
+
+        for snippet in [
+            InsertSnippet.table(rows: 2, columns: 2, alignment: "c", booktabs: true, caption: "C", label: "t"),
+            InsertSnippet.figure(path: "a.png", width: 0.8, caption: "C", label: "f", placement: "h"),
+        ] {
+            let inserted = TeXSourceScan.matchingLineBreaks(snippet, in: text)
+            XCTAssertEqual(inserted.components(separatedBy: "\r\n").count, snippet.components(separatedBy: "\n").count)
+            XCTAssertFalse(inserted.replacingOccurrences(of: "\r\n", with: "").contains("\n"))
+        }
     }
 
     func testSurroundUnwrapsAnEnclosedOrWrappedSelection() {
