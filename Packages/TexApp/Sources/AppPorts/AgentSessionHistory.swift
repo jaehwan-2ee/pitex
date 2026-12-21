@@ -80,6 +80,26 @@ public enum AgentSessionHistory {
         return "\(prefix)-\(digest)"
     }
 
+    /// The folder name releases up to 1.2.10 used (`-Users-me-Paper`), before `sessionDirectoryName`.
+    public static func legacySessionDirectoryName(for standardizedPath: String) -> String {
+        String(standardizedPath.map { $0.isLetter || $0.isNumber ? $0 : "-" })
+    }
+
+    /// The saved-sessions folder of the project at `standardizedPath` under `base`. A folder
+    /// still under the legacy name moves to the current one once, so earlier chats stay listed.
+    public static func sessionDirectory(
+        for standardizedPath: String, in base: URL, fileManager: FileManager = .default
+    ) -> URL {
+        let directory = base.appendingPathComponent(sessionDirectoryName(for: standardizedPath), isDirectory: true)
+        let legacy = base.appendingPathComponent(legacySessionDirectoryName(for: standardizedPath), isDirectory: true)
+        if legacy != directory,
+           !fileManager.fileExists(atPath: directory.path),
+           fileManager.fileExists(atPath: legacy.path) {
+            try? fileManager.moveItem(at: legacy, to: directory)
+        }
+        return directory
+    }
+
     /// Extracts a session's display title from the head of a `.jsonl` transcript.
     /// - Rejects sessions whose header `cwd` belongs to another project when `expectedProjectPath` is provided.
     /// - Continues scanning past image-only / empty user prompts for the first non-empty text,
@@ -88,29 +108,77 @@ public enum AgentSessionHistory {
         fromJSONLHead head: String,
         expectedProjectPath: String? = nil
     ) -> String? {
-        let expectedCanonical = expectedProjectPath.map(canonicalPath)
-        var sawUserMessage = false
+        var scan = TitleScan(expectedProjectPath: expectedProjectPath)
         for line in head.split(separator: "\n") {
-            guard let entry = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  let type = entry["type"] as? String else { continue }
+            if let verdict = scan.feed(Data(line.utf8)) { return verdict.title }
+        }
+        return scan.fallback
+    }
+
+    /// `sessionTitle(fromJSONLHead:)` for a file, reading `chunkSize` bytes at a time and
+    /// stopping at the first line that decides the title, so a long transcript is not loaded.
+    /// Only the first `limit` bytes count, as in the head the list used to read whole.
+    public static func sessionTitle(
+        reading handle: FileHandle,
+        expectedProjectPath: String? = nil,
+        limit: Int = 512 * 1024,
+        chunkSize: Int = 16 * 1024
+    ) -> String? {
+        var scan = TitleScan(expectedProjectPath: expectedProjectPath)
+        var buffer = Data()
+        var consumed = 0
+        while consumed < limit,
+              let chunk = try? handle.read(upToCount: min(chunkSize, limit - consumed)), !chunk.isEmpty {
+            consumed += chunk.count
+            buffer.append(chunk)
+            var start = buffer.startIndex
+            while let end = buffer[start...].firstIndex(of: 0x0A) {
+                if let verdict = scan.feed(Data(buffer[start..<end])) { return verdict.title }
+                start = end + 1
+            }
+            buffer.removeSubrange(buffer.startIndex..<start)
+        }
+        // A last line without a newline; a line cut by `limit` fails to parse and is skipped.
+        if let verdict = scan.feed(buffer) { return verdict.title }
+        return scan.fallback
+    }
+
+    /// Reads JSONL lines until one decides the title or shows another project's transcript.
+    private struct TitleScan {
+        enum Verdict {
+            case title(String)
+            case otherProject
+
+            var title: String? {
+                if case .title(let text) = self { text } else { nil }
+            }
+        }
+
+        let expectedCanonical: String?
+        var sawUserMessage = false
+
+        init(expectedProjectPath: String?) {
+            expectedCanonical = expectedProjectPath.map(AgentSessionHistory.canonicalPath)
+        }
+
+        var fallback: String? { sawUserMessage ? "Image message" : nil }
+
+        /// Set once `line` settles it; nil means keep reading.
+        mutating func feed(_ line: Data) -> Verdict? {
+            guard let entry = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  let type = entry["type"] as? String else { return nil }
             if type == "session",
                let expectedCanonical,
                let cwd = entry["cwd"] as? String, !cwd.isEmpty {
-                if canonicalPath(cwd) != expectedCanonical {
-                    return nil
-                }
-                continue
+                return AgentSessionHistory.canonicalPath(cwd) == expectedCanonical ? nil : .otherProject
             }
             guard type == "message",
                   let message = entry["message"] as? [String: Any],
-                  message["role"] as? String == "user" else { continue }
+                  message["role"] as? String == "user" else { return nil }
             sawUserMessage = true
-            let title = userPromptText(message)
-            if !title.isEmpty {
-                return String(title.prefix(120))
-            }
+            let title = AgentSessionHistory.userPromptText(message)
+            return title.isEmpty ? nil : .title(String(title.prefix(120)))
         }
-        return sawUserMessage ? "Image message" : nil
     }
 
     /// A user message as typed: prose prompts carry the `<editor-context>` envelope in front.

@@ -199,6 +199,22 @@ final class FeatureStateTests: XCTestCase {
         XCTAssertEqual(figures?.path, "4_journal/figures")
         XCTAssertEqual(figures?.children?.first?.path, "4_journal/figures/plot.pdf")
     }
+
+    /// R7M-28: a wide folder builds once per entry; a folder and a file may
+    /// share a name; explicit and implied folders merge; order is natural.
+    func testProjectTreeMergesFoldersAndOrdersAWideFolderNaturally() {
+        let wide = (0..<5_000).map { "figures/f\($0).pdf" }
+        let tree = buildProjectFileTree(relativePaths: wide + ["notes", "notes/a.tex", "main.tex"],
+                                        relativeDirectories: ["figures", "empty", "notes"])
+        XCTAssertEqual(tree.map(\.path), ["empty", "figures", "notes", "main.tex", "notes"])
+        XCTAssertEqual(tree.map(\.isDirectory), [true, true, true, false, false])
+        XCTAssertEqual(tree[0].children, [])
+        let leaves = tree[1].children ?? []
+        XCTAssertEqual(leaves.count, 5_000)
+        XCTAssertEqual(leaves.prefix(3).map(\.name), ["f0.pdf", "f1.pdf", "f2.pdf"])
+        XCTAssertEqual(leaves.last?.path, "figures/f4999.pdf")
+        XCTAssertEqual(tree[2].children?.map(\.path), ["notes/a.tex"])
+    }
     func testDocumentProjectScopesNestedDependenciesAndSeparatesOnlyItsPDF() {
         let paths = ["paper/main.tex", "paper/intro.tex", "paper/deep.tex", "paper/refs.bib",
                      "paper/chart.pdf", "paper/main.pdf", "other/main.tex", "other/main.pdf", "notes.md"]

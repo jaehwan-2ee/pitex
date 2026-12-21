@@ -113,6 +113,19 @@ final class RemoteCoreTests: XCTestCase {
                        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
     }
 
+    /// R7M-06: the hasher the app uses (the system's on Apple platforms)
+    /// agrees with the portable one however the bytes arrive.
+    func testSystemAndPortableHashersAgree() {
+        for size in [0, 1, 55, 56, 63, 64, 65, 1_000, 65_536, 131_079] {
+            let data = Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) })
+            var portable = SHA256.PortableHasher()
+            portable.update(data)
+            var system = SHA256.Hasher()
+            for start in stride(from: 0, to: size, by: 4_093) { system.update(data[start..<min(start + 4_093, size)]) }
+            XCTAssertEqual(system.finalize(), portable.finalize(), "size \(size)")
+        }
+    }
+
     func testHashAndListingParsersDropUnsafeEntries() {
         let hash = String(repeating: "a", count: 64)
         let output = """
@@ -174,6 +187,10 @@ final class RemoteCoreTests: XCTestCase {
 
     /// The scripts on this platform must be byte-identical to the ones the
     /// Rust port emits — `remote-core`'s tests read the same fixtures.
+    /// `hashPaths` and `probe` are the Rust `hash_readable_paths` and
+    /// `probe_regular_files` (the fixtures `hashPaths.sh` and `probe.sh`
+    /// stay for the older Rust variants); `commitUploadRegularFiles.sh` has
+    /// no Rust counterpart until its `commit_upload` also refuses a FIFO.
     func testRemoteScriptsMatchGoldenFixtures() throws {
         // This file is at Packages/TexCore/Tests/TexCoreTests/ — the
         // repository root is five levels up.
@@ -184,9 +201,9 @@ final class RemoteCoreTests: XCTestCase {
         let fixtures = root.appendingPathComponent("Fixtures/expected/remote-scripts")
         for (name, script) in [
             ("statTree.sh", RemoteScripts.statTree),
-            ("hashPaths.sh", RemoteScripts.hashPaths),
-            ("probe.sh", RemoteScripts.probe),
-            ("commitUpload.sh", RemoteScripts.commitUpload),
+            ("hashReadablePaths.sh", RemoteScripts.hashPaths),
+            ("probeRegularFiles.sh", RemoteScripts.probe),
+            ("commitUploadRegularFiles.sh", RemoteScripts.commitUpload),
             ("tarOut.sh", RemoteScripts.tarOut),
             ("listDirectory.sh", RemoteScripts.listDirectory),
             ("loginExec.sh", RemoteScripts.loginExec),
@@ -542,6 +559,213 @@ final class RemoteCoreTests: XCTestCase {
         _ = takeHashed(in: directory)
         try await sync.pull()
         XCTAssertEqual(takeHashed(in: directory), ["main.tex"])
+    }
+
+    /// R7M-02: a device file the SSH user cannot read is left out of the
+    /// listing; the rest of the pull still goes through.
+    func testUnreadableDeviceFileDoesNotFailThePull() async throws {
+        try XCTSkipIf(getuid() == 0, "root ignores file permissions")
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-unreadable-\(UUID().uuidString)")
+        let remote = directory.appendingPathComponent("remote")
+        try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        try "open".write(to: remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let secret = remote.appendingPathComponent("secret.tex")
+        try "secret".write(to: secret, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o000], ofItemAtPath: secret.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: secret.path) }
+        let client = try localShellClient(in: directory)
+        let mirror = try RemoteMirror.prepare(
+            for: RemoteProject(connection: client.connection, remoteRoot: remote.path),
+            store: directory.appendingPathComponent("store"))
+        // The script itself skips what it cannot read and still exits 0.
+        let hashed = try await client.run(RemoteScripts.hashPaths, arguments: [remote.path],
+                                          input: Data("./main.tex\n./secret.tex\n".utf8), timeout: 10)
+        XCTAssertEqual(hashed.status, 0, hashed.stderrText)
+        XCTAssertEqual(RemoteScripts.parseHashes(hashed.stdoutText).keys.sorted(), ["main.tex"])
+        let sync = RemoteSync(mirror: mirror, client: client)
+        let report = try await sync.pull()
+        XCTAssertEqual(report.downloaded, ["main.tex"])
+        XCTAssertFalse(manager.fileExists(atPath: mirror.root.appendingPathComponent("secret.tex").path))
+        // A second pull must not take the file's absence for a deletion either.
+        try "open v2".write(to: remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let again = try await sync.pull()
+        XCTAssertEqual(again.downloaded, ["main.tex"])
+    }
+
+    /// R7M-03: a FIFO where a synced file was is reported unavailable at
+    /// once, by the probe and by an upload; neither opens it.
+    func testFIFOAtASyncedPathNeverBlocksProbeOrUpload() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-fifo-\(UUID().uuidString)")
+        let remote = directory.appendingPathComponent("remote")
+        try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        XCTAssertEqual(mkfifo(remote.appendingPathComponent("pipe.tex").path, 0o600), 0)
+        try "plain".write(to: remote.appendingPathComponent("plain.tex"), atomically: true, encoding: .utf8)
+        let client = try localShellClient(in: directory)
+
+        let probed = try await client.run(RemoteScripts.probe, arguments: [remote.path],
+                                          input: Data("pipe.tex\nplain.tex\n".utf8), timeout: 10)
+        XCTAssertEqual(RemoteScripts.parseProbe(probed.stdoutText),
+                       ["pipe.tex": .unavailable, "plain.tex": .file(SHA256.hex(Data("plain".utf8)))])
+
+        let package = directory.appendingPathComponent("package")
+        try manager.createDirectory(at: package.appendingPathComponent("data"), withIntermediateDirectories: true)
+        let hash = SHA256.hex(Data("new".utf8))
+        try "- \(hash) pipe.tex\n".write(to: package.appendingPathComponent("expect"), atomically: true, encoding: .utf8)
+        try "new".write(to: package.appendingPathComponent("data/pipe.tex"), atomically: true, encoding: .utf8)
+        let archive = directory.appendingPathComponent("upload.tar")
+        let tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tar.arguments = ["-cf", archive.path, "-C", package.path, "expect", "data"]
+        try tar.run()
+        tar.waitUntilExit()
+        let committed = try await client.run(RemoteScripts.commitUpload, arguments: [remote.path], inputFile: archive, timeout: 10)
+        XCTAssertEqual(committed.stdoutText, "E/pipe.tex\n")
+    }
+
+    /// R7M-03: a synced file replaced by a FIFO on the device does not hold
+    /// up a pull, and the local copy is kept.
+    func testPullOverAFIFOReplacingASyncedFileCompletes() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-fifo-pull-\(UUID().uuidString)")
+        let remote = directory.appendingPathComponent("remote")
+        try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        try "chapter".write(to: remote.appendingPathComponent("chapter.tex"), atomically: true, encoding: .utf8)
+        try "other".write(to: remote.appendingPathComponent("other.tex"), atomically: true, encoding: .utf8)
+        let client = try localShellClient(in: directory)
+        let mirror = try RemoteMirror.prepare(
+            for: RemoteProject(connection: client.connection, remoteRoot: remote.path),
+            store: directory.appendingPathComponent("store"))
+        let sync = RemoteSync(mirror: mirror, client: client)
+        try await sync.pull()
+        try manager.removeItem(at: remote.appendingPathComponent("chapter.tex"))
+        XCTAssertEqual(mkfifo(remote.appendingPathComponent("chapter.tex").path, 0o600), 0)
+        try "other v2".write(to: remote.appendingPathComponent("other.tex"), atomically: true, encoding: .utf8)
+        let report = try await sync.pull()
+        XCTAssertEqual(report.downloaded, ["other.tex"], "the rest of the device's changes still arrive")
+        XCTAssertEqual(report.deleted, [])
+        XCTAssertEqual(try String(contentsOf: mirror.root.appendingPathComponent("chapter.tex"), encoding: .utf8), "chapter")
+    }
+
+    /// R7M-04: scanning the mirror takes a link at its word only as a link:
+    /// a symlinked folder is not entered and a symlinked file is not read.
+    func testPushNeverFollowsLinksInTheMirror() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-links-\(UUID().uuidString)")
+        let remote = directory.appendingPathComponent("remote")
+        let outside = directory.appendingPathComponent("outside")
+        try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+        try manager.createDirectory(at: outside.appendingPathComponent("folder"), withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        try "secret".write(to: outside.appendingPathComponent("folder/secret.tex"), atomically: true, encoding: .utf8)
+        try "secret".write(to: outside.appendingPathComponent("file.tex"), atomically: true, encoding: .utf8)
+        try "main".write(to: remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let client = try localShellClient(in: directory)
+        let mirror = try RemoteMirror.prepare(
+            for: RemoteProject(connection: client.connection, remoteRoot: remote.path),
+            store: directory.appendingPathComponent("store"))
+        let sync = RemoteSync(mirror: mirror, client: client)
+        try await sync.pull()
+        try manager.createSymbolicLink(at: mirror.root.appendingPathComponent("linked"),
+                                       withDestinationURL: outside.appendingPathComponent("folder"))
+        try manager.createSymbolicLink(at: mirror.root.appendingPathComponent("file.tex"),
+                                       withDestinationURL: outside.appendingPathComponent("file.tex"))
+        try "edited".write(to: mirror.root.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let report = try await sync.push()
+        XCTAssertEqual(report.uploaded, ["main.tex"])
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: remote.path).sorted(), ["main.tex"])
+    }
+
+    /// R7M-05: a new engine on the same mirror (the next launch) does not
+    /// make the device hash every file again, and still finds an edit made
+    /// while it was gone.
+    func testRelaunchedEngineReusesTheHashesOfTheLastPull() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-relaunch-\(UUID().uuidString)")
+        let remote = directory.appendingPathComponent("remote")
+        try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        let names = (0..<6).map { String(format: "sec%02d.tex", $0) }
+        for name in names {
+            try "base \(name)".write(to: remote.appendingPathComponent(name), atomically: false, encoding: .utf8)
+        }
+        let client = try hashLoggingClient(in: directory)
+        let mirror = try RemoteMirror.prepare(
+            for: RemoteProject(connection: client.connection, remoteRoot: remote.path),
+            store: directory.appendingPathComponent("store"))
+        // Past the racy window: a file changed within the last seconds is
+        // never trusted by its stat.
+        try await Task.sleep(for: .seconds(3))
+        let first = RemoteSync(mirror: mirror, client: client)
+        try await first.pull()
+        XCTAssertEqual(takeHashed(in: directory), names)
+        try await first.pull() // records the device stats the engine just saw
+
+        // `place` kept the hash of every file it stored.
+        let cacheData = try Data(contentsOf: mirror.hashCacheURL)
+        let cache = try XCTUnwrap(JSONSerialization.jsonObject(with: cacheData) as? [String: [String: [String: String]]])
+        for name in names {
+            XCTAssertEqual(cache["local"]?[name]?["hash"], SHA256.hex(Data("base \(name)".utf8)), name)
+            XCTAssertNotNil(cache["device"]?[name], name)
+        }
+
+        let relaunched = RemoteSync(mirror: mirror, client: client)
+        let report = try await relaunched.pull()
+        XCTAssertEqual(report.downloaded, [])
+        XCTAssertEqual(takeHashed(in: directory), [], "the relaunched engine rehashed device files")
+
+        // An edit made while the app was closed is still found.
+        let edited = mirror.root.appendingPathComponent("sec03.tex")
+        var info = stat()
+        XCTAssertEqual(lstat(edited.path, &info), 0)
+        try "mine 03".write(to: edited, atomically: false, encoding: .utf8)
+        let third = RemoteSync(mirror: mirror, client: client)
+        let pushed = try await third.push()
+        XCTAssertEqual(pushed.uploaded, ["sec03.tex"])
+        XCTAssertEqual(try String(contentsOf: remote.appendingPathComponent("sec03.tex"), encoding: .utf8), "mine 03")
+    }
+
+    /// R7M-05: a manifest written before the hash cache existed loads, and
+    /// a damaged cache only costs a rehash.
+    func testOldManifestAndDamagedHashCacheStillLoad() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-cache-damage-\(UUID().uuidString)")
+        let remote = directory.appendingPathComponent("remote")
+        try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        try "base".write(to: remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let client = try localShellClient(in: directory)
+        let mirror = try RemoteMirror.prepare(
+            for: RemoteProject(connection: client.connection, remoteRoot: remote.path),
+            store: directory.appendingPathComponent("store"))
+        try await RemoteSync(mirror: mirror, client: client).pull()
+        try Data("{ not json".utf8).write(to: mirror.hashCacheURL)
+        let report = try await RemoteSync(mirror: mirror, client: client).pull()
+        XCTAssertEqual(report.downloaded, [])
+        XCTAssertEqual(report.conflicts, [])
+        try manager.removeItem(at: mirror.hashCacheURL)
+        let again = try await RemoteSync(mirror: mirror, client: client).push()
+        XCTAssertEqual(again.uploaded, [])
+    }
+
+    /// R7M-10: `SSHClient.run` hands `maxStdoutBytes` through to the ssh process.
+    func testRunCutsStdoutAtMaxStdoutBytes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-cut-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // An "ssh" that is `yes` itself: a shell between would leave the
+        // flood running after ssh is ended.
+        let executable = directory.appendingPathComponent("ssh-flood")
+        try "#!/bin/sh\nexec yes\n".write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let client = SSHClient(connection: SSHConnection(name: "fixture", destination: "fixture"),
+                               sshExecutable: executable, controlDirectory: nil)
+        let result = try await client.run("ignored", timeout: 10, maxStdoutBytes: 4_096)
+        XCTAssertEqual(result.standardOutput.count, 4_096)
     }
 
     /// A local-shell "ssh" that rewrites `remote/main.tex` to `torn` right

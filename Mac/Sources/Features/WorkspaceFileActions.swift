@@ -590,11 +590,14 @@ extension WorkspaceModel {
             } else {
                 let destURL = root.appendingPathComponent(destRel).standardizedFileURL
                 await MirrorWrites.shared.enter()
-                let copied = Result {
-                    let parent = try Self.containedParent(destRel, in: root)
-                    // shortcut: copyItem acts by path; a swap inside the call window is not caught, upgrade if NSFileManager gains an fd form.
-                    try withExtendedLifetime(parent) { try FileManager.default.copyItem(at: sourceURL, to: destURL) }
-                }
+                // A large folder copies off the main actor so the window keeps responding.
+                let copied = await Task.detached { [destRel] in
+                    Result {
+                        let parent = try Self.containedParent(destRel, in: root)
+                        // shortcut: copyItem acts by path; a swap inside the call window is not caught, upgrade if NSFileManager gains an fd form.
+                        try withExtendedLifetime(parent) { try FileManager.default.copyItem(at: sourceURL, to: destURL) }
+                    }
+                }.value
                 MirrorWrites.shared.leave()
                 switch copied {
                 case .success:
@@ -1261,7 +1264,10 @@ extension WorkspaceModel {
         }
         // Before the rescan: a crash from here on must find each draft under its new path.
         BufferRecovery.record()
-        await rescanProjectNow()
+        // A successful move needs the new inventory here only for a carried draft
+        // or a tab to rebind; every caller rescans after its whole batch.
+        let rebindsTab = activeDocumentURL.map(isAffected) == true || migration.wasActiveOldURL != nil
+        if !moved || !carried.isEmpty || rebindsTab { await rescanProjectNow() }
         for (url, path) in carried where !(projectFiles.contains(url) && Self.isSourceFile(url)) {
             if let problem = await persistDirtySessions(onlyPaths: [path], insideFileOperation: true) {
                 workspaceOperationNotice = problem

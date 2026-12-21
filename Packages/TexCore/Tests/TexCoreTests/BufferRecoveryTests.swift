@@ -289,3 +289,28 @@ extension BufferRecoveryTests {
         _ = store
     }
 }
+
+extension BufferRecoveryTests {
+    /// R7M-25: after one project was handled the other projects are still
+    /// offered, and the handled project's copies stay on disk.
+    func testRemovingAHandledRootKeepsTheOtherProjectsOffered() async throws {
+        let base = try temporaryDirectory("two-roots")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let other = URL(fileURLWithPath: "/projects/thesis")
+        let paper = try session("main.tex", "saved"), thesis = try session("intro.tex", "saved")
+        try await edit(paper, "paper draft")
+        try await edit(thesis, "thesis draft")
+        var store: RecoveryStore? = try RecoveryStore(base: base)
+        try await store?.record(await unsaved([paper], in: root) + unsaved([thesis], in: other))
+        store = nil
+
+        var orphans: RecoveryOrphans? = RecoveryOrphans(base: base)
+        XCTAssertEqual(orphans?.buffersByRoot.map(\.root), [root.path, other.path])
+        orphans?.removeRoot(root.path)
+        XCTAssertEqual(orphans?.buffersByRoot.map(\.root), [other.path])
+        XCTAssertEqual(orphans?.buffers.map(\.text), ["thesis draft"])
+        orphans = nil
+        XCTAssertEqual(RecoveryOrphans(base: base).buffers.count, 2)
+        _ = store
+    }
+}

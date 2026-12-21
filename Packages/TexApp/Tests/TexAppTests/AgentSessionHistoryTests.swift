@@ -88,6 +88,59 @@ final class AgentSessionHistoryTests: XCTestCase {
         )
     }
 
+    func testSessionTitleReadsAFileInChunksAndStopsAtTheFirstPrompt() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-title-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func title(of lines: [String], project: String? = "/tmp/project-a", chunkSize: Int = 7) throws -> String? {
+            let url = directory.appendingPathComponent("\(UUID().uuidString).jsonl")
+            try Data(lines.joined(separator: "\n").utf8).write(to: url)
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            return AgentSessionHistory.sessionTitle(reading: handle, expectedProjectPath: project, chunkSize: chunkSize)
+        }
+        let header = #"{"type":"session","cwd":"/tmp/project-a"}"#
+        let image = #"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"<editor-context>\nx\n</editor-context>\n"}]}}"#
+        let prompt = #"{"type":"message","message":{"role":"user","content":"Fix équation 2"}}"#
+        // Lines longer than a chunk, a multi-byte title across chunk edges, and no final newline.
+        XCTAssertEqual(try title(of: [header, image, prompt]), "Fix équation 2")
+        XCTAssertEqual(try title(of: [header, image]), "Image message")
+        XCTAssertNil(try title(of: [header, prompt], project: "/tmp/project-b"))
+        // The first prompt decides: later lines, even broken ones, are never reached.
+        XCTAssertEqual(try title(of: [header, prompt, "{not json"]), "Fix équation 2")
+        // Nothing past `limit` counts.
+        let url = directory.appendingPathComponent("long.jsonl")
+        try Data(([header] + Array(repeating: #"{"type":"note"}"#, count: 50) + [prompt]).joined(separator: "\n").utf8).write(to: url)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        XCTAssertNil(AgentSessionHistory.sessionTitle(reading: handle, expectedProjectPath: nil, limit: 100))
+    }
+
+    func testAChatFolderUnderTheLegacyNameMovesToTheCurrentOneOnce() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-sessions-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fileManager = FileManager.default
+        let project = "/Users/me/My Paper"
+        XCTAssertEqual(AgentSessionHistory.legacySessionDirectoryName(for: project), "-Users-me-My-Paper")
+
+        let legacy = base.appendingPathComponent("-Users-me-My-Paper", isDirectory: true)
+        try fileManager.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("chat".utf8).write(to: legacy.appendingPathComponent("a.jsonl"))
+        let current = AgentSessionHistory.sessionDirectory(for: project, in: base)
+        XCTAssertEqual(current.lastPathComponent, AgentSessionHistory.sessionDirectoryName(for: project))
+        XCTAssertEqual(try String(contentsOf: current.appendingPathComponent("a.jsonl"), encoding: .utf8), "chat")
+        XCTAssertFalse(fileManager.fileExists(atPath: legacy.path))
+
+        // A folder that already exists wins; a leftover legacy folder is not merged or removed.
+        try fileManager.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: legacy.appendingPathComponent("b.jsonl"))
+        XCTAssertEqual(AgentSessionHistory.sessionDirectory(for: project, in: base), current)
+        XCTAssertTrue(fileManager.fileExists(atPath: legacy.appendingPathComponent("b.jsonl").path))
+        XCTAssertFalse(fileManager.fileExists(atPath: current.appendingPathComponent("b.jsonl").path))
+    }
+
     func testAuthConfigFingerprintIgnoresOAuthTokenRefreshButDetectsLoginChanges() {
         let before = Data(#"{"anthropic":{"type":"oauth","access":"tok1","refresh":"ref1","expires":100}}"#.utf8)
         let refreshed = Data(#"{"anthropic":{"type":"oauth","access":"tok2","refresh":"ref2","expires":999}}"#.utf8)

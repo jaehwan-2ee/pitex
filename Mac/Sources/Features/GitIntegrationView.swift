@@ -32,13 +32,7 @@ enum GitRunner {
     ) async -> Result {
         guard !Task.isCancelled else { return Result(code: -1, stdout: "", stderr: "Git request cancelled") }
         if let remote {
-            do {
-                let deviceDir = remote.remotePath(for: directory) ?? directory.path
-                let result = try await remote.runGit(arguments, in: deviceDir)
-                return Result(code: result.status, stdout: result.stdoutText, stderr: result.stderrText)
-            } catch {
-                return Result(code: -1, stdout: "", stderr: error.localizedDescription)
-            }
+            return await runOnDevice(arguments, in: directory, remote: remote, timeout: timeout)
         }
         guard let binary = binaryURL() else {
             return Result(code: -1, stdout: "", stderr: "git is not installed")
@@ -56,7 +50,7 @@ enum GitRunner {
                 timeout: timeout
             )
             if result.stopReason == .timedOut {
-                return Result(code: -1, stdout: "", stderr: "Git operation timed out.")
+                return Result(code: -1, stdout: "", stderr: timedOutMessage)
             }
             if result.stopReason == .cancelled {
                 return Result(code: -1, stdout: "", stderr: "Git request cancelled")
@@ -68,6 +62,35 @@ enum GitRunner {
             }
             return Result(code: code, stdout: String(decoding: result.standardOutput, as: UTF8.self),
                           stderr: String(decoding: result.standardError, as: UTF8.self))
+        } catch {
+            return Result(code: -1, stdout: "", stderr: error.localizedDescription)
+        }
+    }
+
+    /// What the pane shows when git was stopped by its deadline. The device's
+    /// git may still be running then, so the pane must not pull its worktree.
+    static let timedOutMessage = "Git operation timed out."
+
+    /// A command on the device. `timeout` nil means no deadline (the Cancel
+    /// button is the bound); any other value keeps ssh's own 120 s of
+    /// silence, which a quick command should never reach. `maxStdoutBytes`
+    /// ends ssh once that much output arrived.
+    private static func runOnDevice(
+        _ arguments: [String],
+        in directory: URL,
+        remote: RemoteSync,
+        timeout: Duration?,
+        maxStdoutBytes: Int? = nil
+    ) async -> Result {
+        do {
+            let deviceDir = remote.remotePath(for: directory) ?? directory.path
+            let result = try await remote.runGit(
+                arguments, in: deviceDir,
+                timeout: timeout == nil ? nil : SSHClient.defaultCommandTimeout,
+                maxStdoutBytes: maxStdoutBytes)
+            return Result(code: result.status, stdout: result.stdoutText, stderr: result.stderrText)
+        } catch SSHError.timedOut {
+            return Result(code: -1, stdout: "", stderr: timedOutMessage)
         } catch {
             return Result(code: -1, stdout: "", stderr: error.localizedDescription)
         }
@@ -139,9 +162,12 @@ enum GitRunner {
             return (Result(code: -1, stdout: "", stderr: "Git request cancelled"), false)
         }
         if let remote {
-            let res = await run(arguments, in: directory, remote: remote, timeout: timeout)
+            // One byte more than the cap tells a cut-off diff from one that fits.
+            let res = await runOnDevice(arguments, in: directory, remote: remote, timeout: timeout,
+                                        maxStdoutBytes: maxStdoutBytes + 1)
             let (text, truncated) = GitSupport.truncateUTF8ToLineBoundary(Data(res.stdout.utf8), maxBytes: maxStdoutBytes)
-            return (Result(code: res.code, stdout: text, stderr: res.stderr), truncated)
+            // ssh was ended on purpose when the output was cut: not a failure.
+            return (Result(code: truncated ? 0 : res.code, stdout: text, stderr: res.stderr), truncated)
         }
         guard let binary = binaryURL() else {
             return (Result(code: -1, stdout: "", stderr: "git is not installed"), false)
@@ -171,7 +197,7 @@ enum GitRunner {
                 return (Result(code: 0, stdout: text, stderr: stderrText), true)
             }
             if result.stopReason == .timedOut {
-                return (Result(code: -1, stdout: "", stderr: "Git operation timed out."), false)
+                return (Result(code: -1, stdout: "", stderr: timedOutMessage), false)
             }
             if result.stopReason == .cancelled {
                 return (Result(code: -1, stdout: "", stderr: "Git request cancelled"), false)
@@ -226,11 +252,12 @@ extension GitRunner {
     }
 
     /// Sequential steps; the first failure wins and runs `rollback` when an
-    /// earlier step already succeeded.
+    /// earlier step already succeeded. A step may talk to a remote or run a
+    /// hook for as long as it takes, so none has a deadline: Cancel is the bound.
     static func runSteps(_ steps: [[String]], rollback: [String]?, in root: URL, remote: RemoteSync?) async -> String? {
         for (index, args) in steps.enumerated() {
             guard !Task.isCancelled else { return "Git request cancelled" }
-            let result = await run(args, in: root, remote: remote)
+            let result = await run(args, in: root, remote: remote, timeout: nil)
             if result.code != 0 {
                 if index > 0, let rollback {
                     _ = await run(rollback, in: root, remote: remote)
@@ -270,6 +297,12 @@ final class GitPanelRuntime {
     var diffID = UUID()
     var headTask: Task<Void, Never>?
     var headID = UUID()
+    /// What `activeGitHeadText` was last fetched for.
+    var headSource: HeadSource?
+    struct HeadSource: Equatable {
+        let document: URL
+        let commit: String?
+    }
     var blameTask: Task<Void, Never>?
     var blameID = UUID()
     var fileTasks: [String: Task<Void, Never>] = [:]
@@ -414,7 +447,7 @@ extension WorkspaceModel {
                 if gitStatus != snapshot.status { gitStatus = snapshot.status }
                 if gitBranches != snapshot.branches { gitBranches = snapshot.branches }
                 if gitCommits != snapshot.commits { gitCommits = snapshot.commits }
-                refreshActiveGitHead()
+                refreshActiveGitHead(onlyIfHeadChanged: true)
                 let stashOut = await GitRunner.run(GitSupport.stashListArgs(), in: URL(fileURLWithPath: snapshot.status.root), remote: remoteSync)
                 guard !Task.isCancelled, projectGeneration == generation, gitRuntime.refreshID == request else { return }
                 let stashes = stashOut.code == 0 ? GitSupport.parseStashList(stashOut.stdout) : []
@@ -458,6 +491,7 @@ extension WorkspaceModel {
         gitRuntime.headTask?.cancel()
         gitRuntime.headTask = nil
         gitRuntime.headID = UUID()
+        gitRuntime.headSource = nil
         activeGitHeadText = nil
         gitRuntime.blameTask?.cancel()
         gitRuntime.blameTask = nil
@@ -467,11 +501,24 @@ extension WorkspaceModel {
 
     /// Loads `HEAD` text for the active document so the editor gutter
     /// can show live added/modified/deleted bars even before the Git panel opens.
-    func refreshActiveGitHead() {
+    /// The text is cleared only when the document changes, so a refetch of the
+    /// same document never blinks the gutter. The Git poll passes
+    /// `onlyIfHeadChanged` and skips the `git show` while neither the document
+    /// nor HEAD's commit moved.
+    func refreshActiveGitHead(onlyIfHeadChanged: Bool = false) {
+        guard let docURL = activeDocumentURL else {
+            gitRuntime.headTask?.cancel()
+            gitRuntime.headTask = nil
+            gitRuntime.headSource = nil
+            activeGitHeadText = nil
+            return
+        }
+        let source = GitPanelRuntime.HeadSource(document: docURL, commit: gitCommits.first(where: \.isHead)?.fullHash)
+        if onlyIfHeadChanged, gitRuntime.headSource == source { return }
         gitRuntime.headTask?.cancel()
         gitRuntime.headTask = nil
-        activeGitHeadText = nil
-        guard let docURL = activeDocumentURL else { return }
+        if gitRuntime.headSource?.document != docURL { activeGitHeadText = nil }
+        gitRuntime.headSource = source
         let dir = docURL.deletingLastPathComponent()
         let relPath = "./" + docURL.lastPathComponent
         let id = UUID()
@@ -650,7 +697,8 @@ extension WorkspaceModel {
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.operationID == request else { return }
             gitError = error
             if error == nil { onSuccess?() }
-            if remoteSync != nil, pullRemoteChanges { await pullRemote() }
+            // A killed ssh leaves the device's git running: its worktree is not settled to pull.
+            if remoteSync != nil, pullRemoteChanges, error != GitRunner.timedOutMessage { await pullRemote() }
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.operationID == request else { return }
             if pullRemoteChanges { noteWorktreeChanged() }
             gitRuntime.operationTask = nil
@@ -967,7 +1015,7 @@ extension WorkspaceModel {
                 } else {
                     sections = GitSupport.parseCommitDiffSections(result.stdout)
                 }
-                var items = sections.map { GitSupport.displayItems($0.rows) }
+                var items = sections.map { GitSupport.markChangedWords(GitSupport.displayItems($0.rows)) }
                 if truncated {
                     let notice = GitDiffItem.note(
                         "Diff truncated at \(GitSupport.maxDiffBytes / (1024 * 1024)) MB. Open the file to view full contents."
@@ -2155,18 +2203,12 @@ struct CommitDiffView: View {
     /// A paired removed+added line gets its changed character range
     /// shaded darker — VSCode's intra-line highlight.
     private func pairRow(left: GitDiffLine?, right: GitDiffLine?, columnWidth: CGFloat) -> some View {
-        let ranges: (old: [Range<Int>], new: [Range<Int>])
-        if let left, let right, left.kind == .removed, right.kind == .added {
-            ranges = GitSupport.changedWordRanges(left.text, right.text)
-        } else {
-            ranges = ([], [])
-        }
-        return HStack(spacing: 0) {
-            diffCell(left, ranges: ranges.old, width: columnWidth)
+        HStack(spacing: 0) {
+            diffCell(left, ranges: left?.changedWords ?? [], width: columnWidth)
             Rectangle()
                 .fill(Color.secondary.opacity(0.25))
                 .frame(width: 1)
-            diffCell(right, ranges: ranges.new, width: columnWidth)
+            diffCell(right, ranges: right?.changedWords ?? [], width: columnWidth)
         }
     }
 

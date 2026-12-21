@@ -547,6 +547,7 @@ export class ClaudeAdapter implements CliAdapter {
   private stats: Json = { tokens: { total: 0 }, cost: 0, contextUsage: {} };
   /** A rewound conversation resumes at this message until the next prompt branches from it. */
   private resumeAt: string | null = null;
+  private rememberedRecord: string | null = null;
   private readonly deps: ClaudeAdapterDeps;
 
   constructor(deps: ClaudeAdapterDeps = {}) {
@@ -1149,9 +1150,13 @@ export class ClaudeAdapter implements CliAdapter {
     }
   }
 
+  /** Every streamed message calls this; the index is read only when what it stores changes. */
   private remember(): void {
     if (!this.sessionPath || !this.sessionId) return;
+    const record = JSON.stringify([this.sessionDir, this.sessionPath, this.sessionId, this.modelId, this.mode, this.stream.todos, this.resumeAt]);
+    if (record === this.rememberedRecord) return;
     rememberSession(this.sessionDir, this.sessionPath, this.sessionId, this.modelId ?? undefined, this.mode, this.stream.todos, this.resumeAt);
+    this.rememberedRecord = record;
   }
 
   /** The replayed transcript without todo tool rows, and the last todo list for the checklist. */

@@ -647,10 +647,13 @@ import SyncTeXCore
                 require(names.isSuperset(of: ["A/plot.png", "B/plot.png", "current.png", "figs/logo.png"]),
                         "\(order).tex bundle must hold both plots, the linked name and the main graphicspath figure, got \(names.sorted())")
                 let stage = root.appendingPathComponent("staged-\(order)-\(flattened == nil ? "plain" : "flat")")
-                for (path, data) in entries {
+                for (path, content) in entries {
                     let target = stage.appendingPathComponent(path)
                     try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try data.write(to: target)
+                    switch content {
+                    case let .data(data): try data.write(to: target)
+                    case let .file(source): try FileManager.default.copyItem(at: source, to: target)
+                    }
                 }
                 require(try compiles(stage, main.lastPathComponent),
                         "The \(flattened == nil ? "plain" : "flattened") \(order).tex bundle must compile on its own")

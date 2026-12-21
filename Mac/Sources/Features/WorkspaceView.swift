@@ -1394,7 +1394,8 @@ struct NavigationSheet: View {
         }
         .onChange(of: query) {
             problem = nil
-            selection = workspace.navigationItems(prompt, query: query).first?.id
+            // The action runs with this body's `items`, already filtered by the new query.
+            selection = items.first?.id
         }
         .onExitCommand { dismiss() }
         // Cancel, Escape or any other close stops a rename still scanning.

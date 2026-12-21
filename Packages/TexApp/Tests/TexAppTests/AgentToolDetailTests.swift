@@ -99,4 +99,21 @@ final class AgentToolDetailTests: XCTestCase {
         XCTAssertNil(AgentToolDetail.writtenPath(toolName: "bash", args: ["command": "sed -i s/a/b/ x.tex"], detail: detail("shell")))
         XCTAssertNil(AgentToolDetail.writtenPath(toolName: "write", args: ["path": ""], detail: nil))
     }
+
+    /// A turn of reads leaves the project and its preview alone; a shell or unknown tool may not.
+    func testOnlyKnownReadOnlyToolsLeaveFilesAlone() {
+        func detail(_ kind: String) -> AgentToolDetail? { AgentToolDetail(["kind": kind]) }
+        for kind in ["read", "search", "fetch", "think"] {
+            XCTAssertFalse(AgentToolDetail.mayChangeFiles(toolName: "x", detail: detail(kind)), kind)
+        }
+        for kind in ["shell", "edit", "write", "other", "sub_agent"] {
+            XCTAssertTrue(AgentToolDetail.mayChangeFiles(toolName: "x", detail: detail(kind)), kind)
+        }
+        for name in ["read", "grep", "find", "ls"] {
+            XCTAssertFalse(AgentToolDetail.mayChangeFiles(toolName: name, detail: nil), name)
+        }
+        for name in ["bash", "edit", "write", "mcp__host__sync"] {
+            XCTAssertTrue(AgentToolDetail.mayChangeFiles(toolName: name, detail: nil), name)
+        }
+    }
 }

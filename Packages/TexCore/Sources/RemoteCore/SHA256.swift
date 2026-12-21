@@ -1,9 +1,14 @@
 import Foundation
+#if canImport(CommonCrypto)
+import CommonCrypto
+#endif
 
-/// Portable SHA-256 (FIPS 180-4) — CryptoKit is Apple-only and this module
-/// also builds on Linux. Used to compare local mirror files with the
-/// remote `sha256sum`/`shasum -a 256` output, so it must match them bit
-/// for bit.
+/// SHA-256 (FIPS 180-4) to compare local mirror files with the remote
+/// `sha256sum`/`shasum -a 256` output, so it must match them bit for bit.
+/// Apple platforms hash with the system's CommonCrypto, several times
+/// faster than the portable code (CryptoKit would do too, but the target
+/// graph keeps it out of this module). The portable code below is what
+/// Linux runs, and stays compiled everywhere so tests can compare the two.
 enum SHA256 {
     private static let k: [UInt32] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -16,7 +21,7 @@ enum SHA256 {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ]
 
-    struct Hasher {
+    struct PortableHasher {
         private var h: [UInt32] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
         private var buffer: [UInt8] = []
@@ -102,6 +107,41 @@ enum SHA256 {
             h[4] &+= e; h[5] &+= f; h[6] &+= g; h[7] &+= hh
         }
     }
+
+    #if canImport(CommonCrypto)
+    struct Hasher {
+        private var context = CC_SHA256_CTX()
+
+        init() {
+            CC_SHA256_Init(&context)
+        }
+
+        mutating func update(_ data: Data) {
+            data.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                update(base, count: raw.count)
+            }
+        }
+
+        mutating func update(_ bytes: UnsafePointer<UInt8>, count: Int) {
+            // CC_LONG is 32 bits.
+            var offset = 0
+            while offset < count {
+                let take = min(count - offset, 1 << 30)
+                CC_SHA256_Update(&context, bytes + offset, CC_LONG(take))
+                offset += take
+            }
+        }
+
+        mutating func finalize() -> String {
+            var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+            CC_SHA256_Final(&digest, &context)
+            return digest.map { ($0 < 16 ? "0" : "") + String($0, radix: 16) }.joined()
+        }
+    }
+    #else
+    typealias Hasher = PortableHasher
+    #endif
 
     static func hex(_ data: Data) -> String {
         var hasher = Hasher()

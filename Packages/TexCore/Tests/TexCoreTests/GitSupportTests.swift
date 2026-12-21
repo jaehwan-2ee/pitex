@@ -461,6 +461,26 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(try repo.status(), "")
     }
 
+    func testUnstagedRenameRowDiscardDeletesNewNameAndRestoresOld() throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        try repo.write("old.tex", "one\ntwo\nthree\n")
+        try repo.commit()
+        try repo.git(["mv", "old.tex", "new.tex"])
+        try repo.git(["reset", "-q"])
+        try repo.write("new.tex", "one\ntwo\nthree\nedited\n")
+        try repo.git(["add", "-N", "new.tex"])
+
+        let rename = try XCTUnwrap(repo.rows().unstaged.first)
+        XCTAssertEqual(rename.kind, .renamed)
+        XCTAssertEqual(rename.originalPath, "old.tex")
+        XCTAssertTrue(GitSupport.discardDeletesFile(rename))
+        try repo.discard(rename)
+        XCTAssertEqual(repo.read("old.tex"), "one\ntwo\nthree\n")
+        XCTAssertNil(repo.read("new.tex"))
+        XCTAssertEqual(try repo.status(), "")
+    }
+
     func testDeletedRowsRestoreOnlyAPathNothingReuses() throws {
         let repo = try Repository()
         defer { try? FileManager.default.removeItem(at: repo.root) }
@@ -866,6 +886,26 @@ final class GitSupportTests: XCTestCase {
         r = GitSupport.changedWordRanges("a b", "a  b")
         XCTAssertEqual(r.old, [1 ..< 2])
         XCTAssertEqual(r.new, [1 ..< 3])
+    }
+
+    func testMarkChangedWordsStoresRangesOnPairedLinesOnly() {
+        let removed = GitDiffLine(number: 1, text: "the cat sat", kind: .removed)
+        let added = GitDiffLine(number: 1, text: "the dog sat", kind: .added)
+        let context = GitDiffLine(number: 2, text: "same", kind: .context)
+        let items = GitSupport.markChangedWords([
+            .pair(left: removed, right: added),
+            .pair(left: removed, right: nil),
+            .pair(left: context, right: context),
+        ])
+        guard case let .pair(left?, right?) = items[0] else { return XCTFail("pair expected") }
+        let expected = GitSupport.changedWordRanges(removed.text, added.text)
+        XCTAssertEqual(left.changedWords, expected.old)
+        XCTAssertEqual(right.changedWords, expected.new)
+        XCTAssertFalse(left.changedWords.isEmpty)
+        XCTAssertEqual(Array(items.dropFirst()), [
+            .pair(left: removed, right: nil),
+            .pair(left: context, right: context),
+        ])
     }
 
     func testDiffMatchesFindsALongestCommonSubsequence() {

@@ -159,4 +159,78 @@ final class RemoteProcessPipeTests: XCTestCase {
             XCTFail("a missing executable must fail")
         } catch SSHError.connection { }
     }
+
+    // MARK: - Inactivity timeout
+
+    private let steady = "for i in 1 2 3 4 5 6 7 8 9 10; do printf x; sleep 0.1; done"
+
+    /// R7M-01: the deadline is for silence, not for the whole run. A
+    /// command that outlasts it while output keeps arriving finishes; one
+    /// that goes quiet is ended.
+    func testTimeoutBoundsSilenceNotTheWholeRun() async throws {
+        let sh = URL(fileURLWithPath: "/bin/sh")
+        let started = ContinuousClock.now
+        let steadyRun = try await ProcessPipe.run(executable: sh, arguments: ["-c", steady], input: nil,
+                                                  outputFile: nil, timeout: 0.6)
+        XCTAssertEqual(steadyRun.standardOutput, Data(repeating: UInt8(ascii: "x"), count: 10))
+        XCTAssertGreaterThan(started.duration(to: .now), .milliseconds(900), "the run outlasted the timeout")
+
+        let quietStarted = ContinuousClock.now
+        do {
+            _ = try await ProcessPipe.run(executable: sh, arguments: ["-c", "printf x; exec sleep 30"], input: nil,
+                                          outputFile: nil, timeout: 0.4)
+            XCTFail("a silent command must time out")
+        } catch SSHError.timedOut {}
+        XCTAssertLessThan(quietStarted.duration(to: .now), .seconds(3))
+    }
+
+    /// R7M-01: bytes the child streams into `outputFile` or reads from
+    /// `inputFile` never pass through our pipes, yet they are progress too.
+    func testFileTransfersCountAsActivity() async throws {
+        let sh = URL(fileURLWithPath: "/bin/sh")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-pipe-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let output = directory.appendingPathComponent("out")
+        _ = try await ProcessPipe.run(executable: sh, arguments: ["-c", steady], input: nil, outputFile: output, timeout: 0.6)
+        XCTAssertEqual(try Data(contentsOf: output).count, 10)
+
+        let input = directory.appendingPathComponent("in")
+        try Data(repeating: UInt8(ascii: "y"), count: 64).write(to: input)
+        // One byte per round, so the shared file offset moves only a little at a time.
+        let slowReader = "for i in 1 2 3 4 5 6 7 8 9 10; do dd bs=1 count=1 of=/dev/null 2>/dev/null; sleep 0.1; done"
+        let result = try await ProcessPipe.run(executable: sh, arguments: ["-c", slowReader], input: nil,
+                                               inputFile: input, outputFile: nil, timeout: 0.6)
+        XCTAssertEqual(result.status, 0)
+
+        let stalled = ContinuousClock.now
+        do {
+            _ = try await ProcessPipe.run(executable: sh, arguments: ["-c", "exec sleep 30"], input: nil,
+                                          inputFile: input, outputFile: output, timeout: 0.4)
+            XCTFail("a command that moves no byte must time out")
+        } catch SSHError.timedOut {}
+        XCTAssertLessThan(stalled.duration(to: .now), .seconds(3))
+    }
+
+    /// R7M-10: a run that only needs the first bytes stops reading and ends
+    /// the child once it has them.
+    func testMaxStdoutBytesCutsOutputAndEndsTheChild() async throws {
+        let sh = URL(fileURLWithPath: "/bin/sh")
+        let started = ContinuousClock.now
+        let flood = try await ProcessPipe.run(executable: sh, arguments: ["-c", "exec yes"], input: nil,
+                                              outputFile: nil, maxStdoutBytes: 1_000)
+        XCTAssertEqual(flood.standardOutput.count, 1_000)
+        XCTAssertNotEqual(flood.status, 0, "the child was terminated")
+
+        let stalled = try await ProcessPipe.run(executable: sh, arguments: ["-c", "printf abcd; exec sleep 30"], input: nil,
+                                                outputFile: nil, maxStdoutBytes: 4)
+        XCTAssertEqual(stalled.standardOutput, Data("abcd".utf8))
+        XCTAssertLessThan(started.duration(to: .now), .seconds(5))
+
+        let small = try await ProcessPipe.run(executable: sh, arguments: ["-c", "printf abc; exit 3"], input: nil,
+                                              outputFile: nil, maxStdoutBytes: 100)
+        XCTAssertEqual(small.standardOutput, Data("abc".utf8))
+        XCTAssertEqual(small.status, 3, "output under the cap is untouched")
+    }
 }

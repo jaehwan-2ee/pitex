@@ -161,6 +161,20 @@ public enum TeXSourceScan {
             while i < b.endIndex, !closes(i), lineBreakLength(b, at: i) == 0 { i += 1 }
             return i < b.endIndex && closes(i) ? i + width : i
         }
+        /// TikZ's `\path` starts with options, a coordinate, a step, an overlay spec, a
+        /// keyword or a comment; url's takes a delimiter. A `%` is url's `\path%abc%` only
+        /// with a closing `%` on the line, and not a spaced comment (`\path % note`).
+        func isUrlPathDelimiter() -> Bool {
+            let delimiter = b[i]
+            if delimiter == 37 {
+                var end = i + 1
+                while end < b.endIndex, lineBreakLength(b, at: end) == 0, b[end] != 37 { end += 1 }
+                guard end < b.endIndex, lineBreakLength(b, at: end) == 0 else { return false }
+                let spaced = i > name.upperBound && i + 1 < b.endIndex && (b[i + 1] == 32 || b[i + 1] == 9)
+                return !spaced
+            }
+            return ![91, 40, 45, 43, 60, 92, 59].contains(delimiter) && !(48...57).contains(delimiter)
+        }
         func scanBracedOrDelimited(allowLetterDelimiter: Bool) -> Int? {
             guard i < b.endIndex, lineBreakLength(b, at: i) == 0 else { return nil }
             if b[i] == 123 { return scanBracedGroup() }
@@ -196,6 +210,9 @@ public enum TeXSourceScan {
         } else if matches(b, name, "url") || matches(b, name, "path")
                     || matches(b, name, "nolinkurl") || matches(b, name, "doi") {
             skipBlanks()
+            if matches(b, name, "path"), i < b.endIndex, lineBreakLength(b, at: i) == 0, !isUrlPathDelimiter() {
+                return nil
+            }
             return scanBracedOrDelimited(allowLetterDelimiter: false)
         } else if matches(b, name, "href") {
             skipBlanks()

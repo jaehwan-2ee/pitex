@@ -32,6 +32,7 @@ public struct RemoteProject: Codable, Hashable, Sendable {
 ///
 ///     <store>/<slug>/remote.json              — which device/folder this mirrors
 ///     <store>/<slug>/manifest.json            — content hashes at the last sync
+///     <store>/<slug>/hash-cache.json          — stamps those hashes were read under
 ///     <store>/<slug>/work/                    — transfer staging
 ///     <store>/<slug>/project/<folder name>/   — the project root the editor opens
 public struct RemoteMirror: Sendable, Hashable {
@@ -44,6 +45,7 @@ public struct RemoteMirror: Sendable, Hashable {
     }
     var metadataURL: URL { directory.appendingPathComponent("remote.json") }
     var manifestURL: URL { directory.appendingPathComponent("manifest.json") }
+    var hashCacheURL: URL { directory.appendingPathComponent("hash-cache.json") }
     var workURL: URL { directory.appendingPathComponent("work", isDirectory: true) }
     var stagingURL: URL { workURL.appendingPathComponent("staging", isDirectory: true) }
 
@@ -295,19 +297,22 @@ enum RemoteScripts {
     }
 
     /// `hash  ./path` for each newline-separated `./path` on stdin that is
-    /// still a readable regular file: one deleted since `statTree`, unreadable
-    /// for the SSH user, or a non-UTF-8 name that came back lossy, is left out
-    /// rather than failing the pull.
+    /// still a readable regular file: one deleted since `statTree`,
+    /// unreadable for the SSH user, or a non-UTF-8 name that came back
+    /// lossy, is left out rather than failing the pull. `xargs` still exits
+    /// non-zero when a file vanishes between the test and the hash, so
+    /// callers read what arrived instead of trusting the status.
     static var hashPaths: String {
-        #"cd -- "$1" || exit 3; "# + hashCommand + #"; while IFS= read -r p; do [ -f "$p" ] && printf '%s\n' "$p"; done | tr '\n' '\0' | xargs -0 $h"#
+        #"cd -- "$1" || exit 3; "# + hashCommand + #"; while IFS= read -r p; do [ -f "$p" ] && [ -r "$p" ] && printf '%s\n' "$p"; done | tr '\n' '\0' | xargs -0 $h"#
     }
 
     /// For each newline-separated relative path on stdin: `H<hash>/path`,
     /// `A/path` (confirmed absent) or `E/path` (not a plain file below real
-    /// directories, unreadable, or absence not confirmable).
+    /// directories, unreadable, or absence not confirmable). Only a regular
+    /// file is opened: a FIFO would block the read forever.
     static var probe: String {
         #"cd -- "$1" || exit 3; "# + hashCommand + "; " + ancestry
-            + #"; while IFS= read -r p; do a "$p"; v=$?; if [ $v = 2 ]; then printf 'A/%s\n' "$p"; elif [ $v = 1 ] || [ -L "$p" ] || [ -d "$p" ]; then printf 'E/%s\n' "$p"; elif [ -e "$p" ]; then if c=$($h < "$p"); then printf 'H%s/%s\n' "${c%% *}" "$p"; else printf 'E/%s\n' "$p"; fi; else printf 'A/%s\n' "$p"; fi; done"#
+            + #"; while IFS= read -r p; do a "$p"; v=$?; if [ $v = 2 ]; then printf 'A/%s\n' "$p"; elif [ $v = 1 ] || [ -L "$p" ] || [ -d "$p" ]; then printf 'E/%s\n' "$p"; elif [ -f "$p" ]; then if c=$($h < "$p"); then printf 'H%s/%s\n' "${c%% *}" "$p"; else printf 'E/%s\n' "$p"; fi; elif [ -e "$p" ]; then printf 'E/%s\n' "$p"; else printf 'A/%s\n' "$p"; fi; done"#
     }
 
     /// Commits an upload: the archive on stdin holds `expect` (lines of
@@ -350,6 +355,8 @@ enum RemoteScripts {
             #"a "$p"; v=$?"#,
             #"if [ $v = 1 ]; then printf 'E/%s\n' "$p"; continue; fi"#,
             #"if [ -L "$p" ] || [ -d "$p" ]; then printf 'C/%s\n' "$p"; continue; fi"#,
+            // A FIFO or device is never opened: hashing it would block forever.
+            #"if [ -e "$p" ] && [ ! -f "$p" ]; then printf 'E/%s\n' "$p"; continue; fi"#,
             #"case $p in */*) d=${p%/*} ;; *) d=. ;; esac"#,
             #"if [ $v = 2 ]; then mkdir -p -- "$d" || { printf 'E/%s\n' "$p"; continue; }; fi"#,
             // Beside the target, so the final rename stays on one filesystem.
@@ -576,10 +583,13 @@ public actor RemoteSync {
     private var conflicts: [String: RemoteFileState] = [:]
     /// Local hash cache keyed by the file's stamp (inode, size, mtime,
     /// ctime) so a push does not re-hash every file in the mirror.
-    private var localCache: [String: (stamp: FileStamp, hash: String)] = [:]
+    private var localCache: [String: (stamp: String, hash: String)] = [:] { didSet { cachesChanged = true } }
     /// Device path → (stat key, hash) from the last pull, trusted only
     /// while size, mtime, ctime and inode all still match.
-    private var remoteStats: [String: (key: String, hash: String)] = [:]
+    private var remoteStats: [String: (key: String, hash: String)] = [:] { didSet { cachesChanged = true } }
+    /// Both caches live in `hash-cache.json` beside the manifest, so a new
+    /// engine (the next app launch) does not read and hash every file again.
+    private var cachesChanged = false
     /// Canonical directory prefix → exact UTF-8 spelling on the device, so
     /// a normalized mirror name (e.g. NFD on macOS) translates back to the
     /// byte-exact folder on a byte-sensitive device before any remote call.
@@ -615,6 +625,23 @@ public actor RemoteSync {
         for path in manifest.keys {
             Self.recordDeviceDirs(of: path, into: &knownDeviceDirs)
         }
+        if let cache = (try? Data(contentsOf: mirror.hashCacheURL)).flatMap({ try? JSONDecoder().decode(HashCache.self, from: $0) }) {
+            localCache = cache.local.mapValues { ($0.stamp, $0.hash) }
+            remoteStats = cache.device.mapValues { ($0.stamp, $0.hash) }
+        }
+    }
+
+    /// `hash-cache.json`: the hashes of `localCache` and `remoteStats` with
+    /// the stamps they were read under. Each entry proves itself — it is
+    /// used only while the file still shows that stamp — so the file needs
+    /// no consistency with the manifest.
+    private struct HashCache: Codable {
+        struct Entry: Codable {
+            var stamp: String
+            var hash: String
+        }
+        var local: [String: Entry]
+        var device: [String: Entry]
     }
 
     private static func recordDeviceDirs(of path: String, into map: inout [String: String]) {
@@ -673,12 +700,17 @@ public actor RemoteSync {
     /// resolution. The queue is shared by windows using the same engine.
     /// External Git processes and separate commands in a transaction need
     /// the additional coordination described in GIT_WORKFLOW.md.
-    public func runGit(_ arguments: [String], in remoteDirectory: String) async throws -> SSHCommandResult {
+    public func runGit(
+        _ arguments: [String],
+        in remoteDirectory: String,
+        timeout: TimeInterval? = SSHClient.defaultCommandTimeout,
+        maxStdoutBytes: Int? = nil
+    ) async throws -> SSHCommandResult {
         guard !Task.isCancelled else { throw SSHError.cancelled }
         await acquire()
         defer { release() }
         guard !Task.isCancelled else { throw SSHError.cancelled }
-        return try await client.runGit(arguments, in: remoteDirectory)
+        return try await client.runGit(arguments, in: remoteDirectory, timeout: timeout, maxStdoutBytes: maxStdoutBytes)
     }
 
     /// `SSHClient.readGitState` in the same order as `runGit`: one queue
@@ -771,7 +803,7 @@ public actor RemoteSync {
                         }
                     }
                 }
-                do { try place(file.url, at: path) } catch { failed.append(path); continue }
+                do { try place(file.url, at: path, hash: file.hash) } catch { failed.append(path); continue }
                 manifest[path] = file.hash
                 conflicts[path] = nil
                 report.downloaded.append(path)
@@ -815,7 +847,8 @@ public actor RemoteSync {
         manifest = manifest.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         let filterPaths = paths.map { Set($0.map(devicePath(for:))) }
-        let changed = localHashes().filter { (filterPaths?.contains($0.key) ?? true) && manifest[$0.key] != $0.value }.keys.sorted()
+        let current = filterPaths.map(localHashes(only:)) ?? localHashes()
+        let changed = current.filter { manifest[$0.key] != $0.value }.keys.sorted()
         var report = SyncReport()
         report.conflicts = conflicts.keys.sorted()
         guard !changed.isEmpty else { return report }
@@ -925,7 +958,7 @@ public actor RemoteSync {
         try await commitLocally {
             for path in safe {
                 guard let file = staged[path] else { continue }
-                fetched[path] = try place(file.url, at: path)
+                fetched[path] = try place(file.url, at: path, hash: file.hash)
                 // Excluded outputs (`.pitex-live/…`) are mirrored and
                 // returned but never recorded — ordinary sync must not
                 // track them as synced files.
@@ -1016,7 +1049,7 @@ public actor RemoteSync {
             try await commitLocally {
                 localCache[path] = nil
                 guard localHash(path) == mine else { throw changedHere }
-                try place(file.url, at: path)
+                try place(file.url, at: path, hash: file.hash)
                 manifest[path] = file.hash
                 conflicts[path] = nil
                 try saveManifest()
@@ -1526,7 +1559,12 @@ public actor RemoteSync {
             }
         }
         if !stale.isEmpty {
-            let hashed = try await client.runChecked(RemoteScripts.hashPaths, arguments: [remoteRoot], input: Data(stale.utf8))
+            // 123 is xargs reporting a file that could not be hashed (deleted
+            // or made unreadable since the test): the other hashes still count.
+            let hashed = try await client.run(RemoteScripts.hashPaths, arguments: [remoteRoot], input: Data(stale.utf8))
+            guard hashed.status == 0 || hashed.status == 123 else {
+                throw SSHError.remote(status: hashed.status, message: SSHClient.firstLine(hashed.stderrText) ?? "")
+            }
             remote.merge(RemoteScripts.parseHashes(hashed.stdoutText)) { $1 }
         }
         remoteStats = [:]
@@ -1605,31 +1643,36 @@ public actor RemoteSync {
     /// `create` makes missing directories; otherwise a missing one is nil.
     private func containedURL(_ path: String, create: Bool) -> URL? {
         guard RemoteSyncRules.isSafeRelativePath(path) else { return nil }
-        let fileManager = FileManager.default
         let components = path.split(separator: "/").map(String.init)
         var url = mirror.root
         for component in components.dropLast() {
             var next = url.appendingPathComponent(component, isDirectory: true)
-            // attributesOfItem does not follow a symlink.
-            var attributes = try? fileManager.attributesOfItem(atPath: next.path)
-            if attributes == nil, let existing = Self.canonicallyMatchingEntry(named: component, in: url) {
+            // lstat does not follow a symlink.
+            var type = Self.entryType(next)
+            if type == nil, let existing = Self.canonicallyMatchingEntry(named: component, in: url) {
                 next = url.appendingPathComponent(existing, isDirectory: true)
-                attributes = try? fileManager.attributesOfItem(atPath: next.path)
+                type = Self.entryType(next)
             }
-            if let type = attributes?[.type] as? FileAttributeType {
-                guard type == .typeDirectory else { return nil }
-            } else if !create || (try? fileManager.createDirectory(at: next, withIntermediateDirectories: false)) == nil {
+            if let type {
+                guard type == S_IFDIR else { return nil }
+            } else if !create || (try? FileManager.default.createDirectory(at: next, withIntermediateDirectories: false)) == nil {
                 return nil
             }
             url = next
         }
         let leaf = components[components.count - 1]
         let exact = url.appendingPathComponent(leaf)
-        if (try? fileManager.attributesOfItem(atPath: exact.path)) == nil,
-           let existing = Self.canonicallyMatchingEntry(named: leaf, in: url) {
+        if Self.entryType(exact) == nil, let existing = Self.canonicallyMatchingEntry(named: leaf, in: url) {
             return url.appendingPathComponent(existing)
         }
         return exact
+    }
+
+    /// The file type bits (`S_IFREG`, `S_IFDIR`, `S_IFLNK`…) of the entry
+    /// at `url` itself, a link not followed; nil when nothing is there.
+    private static func entryType(_ url: URL) -> mode_t? {
+        var info = stat()
+        return lstat(url.path, &info) == 0 ? info.st_mode & S_IFMT : nil
     }
 
     private static func canonicallyMatchingEntry(named component: String, in directory: URL) -> String? {
@@ -1646,7 +1689,7 @@ public actor RemoteSync {
     }
 
     private func itemExists(_ url: URL) -> Bool {
-        (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
+        Self.entryType(url) != nil
     }
 
     private func isSameFile(_ first: URL, _ second: URL) -> Bool {
@@ -1656,55 +1699,78 @@ public actor RemoteSync {
 
     /// A regular file itself, not a symlink to one.
     private func isRegularFile(_ url: URL) -> Bool {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType == .typeRegular
+        Self.entryType(url) == S_IFREG
     }
 
     private func localHash(_ path: String) -> String? {
-        guard let url = containedURL(path, create: false),
-              let stamp = try? FileStamp.of(url), stamp.isRegularFile else { return nil }
-        if let cached = localCache[path], cached.stamp == stamp { return cached.hash }
+        guard let url = containedURL(path, create: false), let stamp = try? FileStamp.of(url) else { return nil }
+        return localHash(path, at: url, stamp: stamp)
+    }
+
+    /// The hash of the regular file at `url`, read only when its stamp is
+    /// not the cached one. `stamp` is taken from `url` just before.
+    private func localHash(_ path: String, at url: URL, stamp: FileStamp) -> String? {
+        guard stamp.isRegularFile else { return nil }
+        if let cached = localCache[path], cached.stamp == stamp.cacheKey { return cached.hash }
         // Keyed by the stamp of the bytes read: a write during the read moves the ctime.
         guard let (data, read) = FileStamp.readRegularFile(url) else { return nil }
         let hash = SHA256.hex(data)
-        localCache[path] = (read, hash)
+        localCache[path] = (read.cacheKey, hash)
         return hash
     }
 
     /// Every mirrored local file (same exclusions as the remote listing).
+    /// The enumerator walks real directories only and each file's stamp is
+    /// an lstat of the file itself, so no per-file containment check is
+    /// needed: a link is never read, and one met on the way is not entered.
     private func localHashes() -> [String: String] {
         var hashes: [String: String] = [:]
         let root = mirror.root
         guard let enumerator = FileManager.default.enumerator(
-            at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
-            options: [], errorHandler: nil) else { return [:] }
+            at: root, includingPropertiesForKeys: nil, options: [], errorHandler: nil) else { return [:] }
         let rootPath = root.standardizedFileURL.path
         while let url = enumerator.nextObject() as? URL {
-            let name = url.lastPathComponent
-            if RemoteSyncRules.isExcluded(name: name) {
+            if RemoteSyncRules.isExcluded(name: url.lastPathComponent) {
                 enumerator.skipDescendants()
                 continue
             }
-            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-                  values.isRegularFile == true, values.isSymbolicLink != true,
-                  (values.fileSize ?? 0) < RemoteSyncRules.maximumFileSize else { continue }
-            let rawPath = String(url.standardizedFileURL.path.dropFirst(rootPath.count + 1))
-            let path = devicePath(for: rawPath)
-            if let hash = localHash(path) { hashes[path] = hash }
+            guard let stamp = try? FileStamp.of(url), stamp.isRegularFile else {
+                if Self.entryType(url) == S_IFLNK { enumerator.skipDescendants() }
+                continue
+            }
+            guard stamp.size < Int64(RemoteSyncRules.maximumFileSize) else { continue }
+            let path = devicePath(for: String(url.standardizedFileURL.path.dropFirst(rootPath.count + 1)))
+            guard RemoteSyncRules.isSafeRelativePath(path),
+                  let hash = localHash(path, at: url, stamp: stamp) else { continue }
+            hashes[path] = hash
+        }
+        return hashes
+    }
+
+    /// `localHashes()` for just `paths`, which a single edit wrote.
+    private func localHashes(only paths: Set<String>) -> [String: String] {
+        var hashes: [String: String] = [:]
+        for path in paths where !RemoteSyncRules.isExcludedPath(path) {
+            guard let url = containedURL(path, create: false), let stamp = try? FileStamp.of(url),
+                  stamp.isRegularFile, stamp.size < Int64(RemoteSyncRules.maximumFileSize),
+                  let hash = localHash(path, at: url, stamp: stamp) else { continue }
+            hashes[path] = hash
         }
         return hashes
     }
 
     /// Moves a staged regular file into the mirror, replacing the old one.
-    /// Returns which file now sits there: the staged one, renamed.
+    /// `hash` is that of the staged bytes. Returns which file now sits
+    /// there: the staged one, renamed.
     @discardableResult
-    private func place(_ staged: URL, at path: String) throws -> FileIdentity {
+    private func place(_ staged: URL, at path: String, hash: String) throws -> FileIdentity {
         guard let destination = containedURL(path, create: true) else {
             throw SSHError.remote(status: -1, message: "\(path) is not inside the project folder.")
         }
         // Taken from the staged file, which only this engine touches: a
         // stat of the destination after the rename could see another
         // program's file saved there meanwhile.
-        guard let identity = (try? FileStamp.of(staged))?.identity else {
+        guard let before = try? FileStamp.of(staged) else {
             throw SSHError.remote(status: -1, message: "Could not update \(path): the download is gone.")
         }
         // rename(2) replaces atomically (a symlink at the final component
@@ -1713,11 +1779,37 @@ public actor RemoteSync {
         guard rename(staged.path, destination.path) == 0 else {
             throw SSHError.remote(status: -1, message: "Could not update \(path): \(String(cString: strerror(errno)))")
         }
-        localCache[path] = nil
-        return identity
+        // The rename moves the ctime but not the bytes: remember the hash
+        // for the file now there, unless something else got in meanwhile.
+        if let after = try? FileStamp.of(destination), after.identity == before.identity,
+           after.size == before.size, after.modified == before.modified {
+            localCache[path] = (after.cacheKey, hash)
+        } else {
+            localCache[path] = nil
+        }
+        return before.identity
     }
 
     private func saveManifest() throws {
         try JSONEncoder().encode(manifest).write(to: mirror.manifestURL, options: .atomic)
+        saveHashCache()
     }
+
+    /// Only hashes that are the synced baseline are kept: those are the
+    /// ones the next launch asks for again. A failed write costs a rehash.
+    private func saveHashCache() {
+        guard cachesChanged else { return }
+        let cache = HashCache(
+            local: localCache.filter { manifest[$0.key] == $0.value.hash }.mapValues { .init(stamp: $0.stamp, hash: $0.hash) },
+            device: remoteStats.filter { manifest[$0.key] == $0.value.hash }.mapValues { .init(stamp: $0.key, hash: $0.hash) })
+        if (try? JSONEncoder().encode(cache).write(to: mirror.hashCacheURL, options: .atomic)) != nil {
+            cachesChanged = false
+        }
+    }
+}
+
+private extension FileStamp {
+    /// What a cached hash is good for: the same file, size and times, as
+    /// `FileStamp` compares them.
+    var cacheKey: String { "\(identity.device) \(identity.inode) \(size) \(modified) \(changed)" }
 }

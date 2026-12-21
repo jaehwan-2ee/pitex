@@ -826,7 +826,9 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// UTF-16 range the chosen candidate replaces plus the candidates in
     /// display order. A nil result (or empty list) keeps the popup closed —
     /// the data source stays outside this adapter.
-    public var completionSource: (@MainActor (_ text: String, _ caretUTF16Offset: Int) -> (range: NSRange, candidates: [CompletionCandidate])?)?
+    public var completionSource: (@MainActor (_ text: String, _ caretUTF16Offset: Int) -> (range: NSRange, candidates: [CompletionCandidate])?)? {
+        didSet { completionMemo = nil }
+    }
     /// Optional gate consulted before scheduling or presenting the native
     /// completion popup (e.g. false in Vim normal/visual mode or multi-cursor).
     public var isCompletionAllowed: (@MainActor () -> Bool)?
@@ -905,7 +907,7 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         nativeView.userCompletionRange = { [weak self, weak nativeView] in
             guard let self, let nativeView, let completionSource = self.completionSource
             else { return nil }
-            return completionSource(nativeView.string, nativeView.selectedRange().location)?.range
+            return self.completionResult(at: nativeView.selectedRange().location)?.range
         }
         nativeView.hasCustomCompletionSource = { [weak self] in self?.completionSource != nil }
         nativeView.completionWillStart = { [weak self] in
@@ -919,6 +921,7 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
                 queue: nil
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.storageEdits &+= 1
                     self?.recordStorageEdit()
                 }
             })
@@ -1276,8 +1279,8 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
             textView.selectedRange().location + textView.selectedRange().length,
             (textView.string as NSString).length
         )
-        guard let completionSource else { return words }
-        let candidates = completionSource(textView.string, caret)?.candidates ?? []
+        guard completionSource != nil else { return words }
+        let candidates = completionResult(at: caret)?.candidates ?? []
         if !candidates.isEmpty { index?.pointee = 0 }
         let rows = candidates.map { candidate in
             (candidate.detail.map { "\(candidate.text) — \($0)" } ?? candidate.text, candidate.text)
@@ -1292,6 +1295,21 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// NSTextView's own key bindings.
     public func requestCompletion() {
         presentCompletionIfContextual()
+    }
+
+    /// Storage edits so far, of any origin; keys `completionMemo`.
+    private var storageEdits: UInt64 = 0
+    private var completionMemo: (edits: UInt64, caret: Int, result: (range: NSRange, candidates: [CompletionCandidate])?)?
+
+    /// `completionSource` for the current text at `caret`. The popup asks
+    /// for the range, the rows and whether any exist at one position; the
+    /// candidate list is built once per text edit and caret.
+    private func completionResult(at caret: Int) -> (range: NSRange, candidates: [CompletionCandidate])? {
+        guard let completionSource else { return nil }
+        if let memo = completionMemo, memo.edits == storageEdits, memo.caret == caret { return memo.result }
+        let result = completionSource(textView.string, caret)
+        completionMemo = (storageEdits, caret, result)
+        return result
     }
 
     /// Debounced so the popup follows typing without re-evaluating the
@@ -1318,10 +1336,10 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     }
 
     private func presentCompletionIfContextual() {
-        guard let completionSource, isCompletionAllowed?() ?? true, !textView.hasMarkedText() else { return }
+        guard completionSource != nil, isCompletionAllowed?() ?? true, !textView.hasMarkedText() else { return }
         let selection = textView.selectedRange()
         guard selection.length == 0,
-              let result = completionSource(textView.string, selection.location),
+              let result = completionResult(at: selection.location),
               !result.candidates.isEmpty else { return }
         textView.complete(nil)
     }

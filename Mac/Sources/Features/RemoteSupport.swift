@@ -325,7 +325,11 @@ extension WorkspaceModel {
             let snapshot = await session.snapshot()
             sources.append((snapshot.path.rawValue, snapshot.saveState == .clean))
         }
-        return try RemoteSyncRules.savedSourceHashes(root: root, openSources: sources)
+        // Reads and hashes every open source: off the main actor.
+        let openSources = sources
+        return try await Task.detached(priority: .userInitiated) {
+            try RemoteSyncRules.savedSourceHashes(root: root, openSources: openSources)
+        }.value
     }
 
     /// Keep the workspace/editor alive so a failed save can be retried.
