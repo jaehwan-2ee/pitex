@@ -129,7 +129,7 @@ fn pump(
             }
             WorkspaceMessage::RemotePullFinished { root, result } => {
                 if model.apply_remote_pull(root, result.clone()) {
-                    model.refresh_after_agent_activity(false);
+                    model.refresh_after_agent_activity();
                 }
             }
             WorkspaceMessage::GitRefreshed { result, .. } => {
@@ -403,7 +403,7 @@ fn live_workspace_explicit_save_boundary() {
 
     // Assistant/filesystem changes remain local until explicit Save.
     write(&mirror.root().join("notes.md"), "local Assistant change\n");
-    model.refresh_after_agent_activity(false);
+    model.refresh_after_agent_activity();
     assert!(!remote.join("notes.md").exists());
     assert_eq!(read(&remote.join("main.tex")), initial);
 
@@ -438,7 +438,7 @@ fn live_workspace_explicit_save_boundary() {
 
     // A build cannot upload newer mirror bytes or persist the later draft.
     write(&mirror.root().join("notes.md"), "new local change\n");
-    model.refresh_after_agent_activity(false);
+    model.refresh_after_agent_activity();
     model.start_build(&store, "en");
     assert!(
         model.save_remote_sources().is_err(),

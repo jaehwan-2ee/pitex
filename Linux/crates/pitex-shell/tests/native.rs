@@ -127,6 +127,11 @@ fn native_edits_highlighting_and_pdf_worker() {
         }
         other => panic!("{other:?}"),
     };
+    // A page's links follow its first render.
+    match receiver.recv_timeout(Duration::from_secs(10)).unwrap() {
+        WorkspaceMessage::PdfPageLinks { hash: 1, page: 0, links } => assert!(links.is_empty()),
+        other => panic!("{other:?}"),
+    }
     renderer.render(1, 10, 0, 1.0, false);
     match receiver.recv_timeout(Duration::from_secs(10)).unwrap() {
         WorkspaceMessage::PdfRendered { raster, .. } => assert!(Arc::ptr_eq(&pixels, &raster.pixels)),

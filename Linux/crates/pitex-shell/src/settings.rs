@@ -601,12 +601,6 @@ impl SettingsStore {
     pub fn set_auto_save_delay(&mut self, v: i64) {
         self.prefs.set("pitex.pref.editor.autoSaveDelay", v);
     }
-    pub fn confirm_overwrite(&self) -> bool {
-        self.prefs.bool("pitex.pref.editor.confirmOverwrite").unwrap_or(true)
-    }
-    pub fn set_confirm_overwrite(&mut self, v: bool) {
-        self.prefs.set("pitex.pref.editor.confirmOverwrite", v);
-    }
     pub fn chat_history_limit(&self) -> i64 {
         self.prefs.int("ai.chatHistoryLimit").unwrap_or(50)
     }

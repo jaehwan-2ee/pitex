@@ -1051,6 +1051,24 @@ fn saving_preserves_hard_links() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// The in-place write replaces the whole text: a shorter save leaves no tail
+/// of the longer one behind.
+#[cfg(unix)]
+#[test]
+fn saving_shorter_text_over_a_hard_link_leaves_no_old_tail() {
+    let root = temp_root();
+    let main = root.join("main.tex");
+    let alias = root.join("alias.tex");
+    std::fs::write(&main, "a much longer first version").unwrap();
+    std::fs::hard_link(&main, &alias).unwrap();
+
+    let store = AtomicDocumentStore::new();
+    let outcome = store.save("short", &main, Some(DiskContentHash::hashing("a much longer first version")));
+    assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(&alias).unwrap(), "short");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// R6-59: crash recovery records and reloads buffers whose project root
 /// contains non-UTF-8 bytes.
 #[cfg(unix)]
@@ -1079,4 +1097,14 @@ fn recovery_store_round_trips_non_utf8_project_root() {
     assert_eq!(orphans.buffers[0].text, "unsaved draft\n");
     drop(orphans);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn session_content_hash_follows_every_edit() {
+    let session = make_session("abc");
+    assert_eq!(session.content_hash(), session.snapshot().content_hash());
+    session.apply(DocumentMutation::ReplaceRange { utf16_offset: 1, utf16_length: 1, text: "X".into() }, 0).unwrap();
+    assert_eq!(session.content_hash(), session.snapshot().content_hash());
+    session.apply(DocumentMutation::ReplaceText("new".into()), 1).unwrap();
+    assert_eq!(session.content_hash(), DiskContentHash::hashing("new"));
 }

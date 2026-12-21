@@ -4,7 +4,7 @@
 //! channel and are dispatched here.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -473,6 +473,8 @@ pub struct AppState {
     /// `refresh_sidebar` — the list/tree rebuilds are skipped while they
     /// match (this ran on every keystroke).
     pub rendered_structure_revision: Cell<u64>,
+    /// `structure_revision` the equation preview last synced at.
+    equation_synced_structure: Cell<Option<u64>>,
     pub rendered_files_revision: Cell<u64>,
     /// Last `refresh_tabs` identity key — tab chips rebuild only on a bump.
     pub rendered_tabs_key: Cell<u64>,
@@ -488,8 +490,9 @@ pub struct AppState {
     /// scrolling evicts off-screen bitmaps in O(window) time.
     pdf_pinned_pages: RefCell<Vec<usize>>,
     pending_pdf_highlight: Option<(i64, f64, f64, f64, f64)>,
-    /// Debounce for external-change coalescing (0.35s).
-    pub disk_pending: RefCell<HashMap<PathBuf, glib::SourceId>>,
+    /// External changes waiting for the 0.35 s quiet period, and its timer:
+    /// a burst of changed files is applied together, with one refresh.
+    pub disk_pending: RefCell<(HashSet<PathBuf>, Option<glib::SourceId>)>,
     pub watchers: Vec<gio::FileMonitor>,
     pub pdf: Option<PdfInfo>,
     pdf_renderer: PdfRenderer,
@@ -655,7 +658,7 @@ fn low_power_probe() -> std::rc::Rc<dyn Fn() -> bool> {
 }
 
 impl AppState {
-    fn new(store: SettingsStore, tx: Sender<WorkspaceMessage>, app_version: String) -> Self {
+    pub(crate) fn new(store: SettingsStore, tx: Sender<WorkspaceMessage>, app_version: String) -> Self {
         let mut model = WorkspaceModel::new();
         model.set_event_sink(tx.clone());
         model.set_live_clock(std::rc::Rc::new(|| {
@@ -719,6 +722,7 @@ impl AppState {
             zotero_pick_pending: false,
             active_session: None,
             rendered_structure_revision: Cell::new(0),
+            equation_synced_structure: Cell::new(None),
             rendered_pdf_key: Cell::new(0),
             displayed_pdf_key: Cell::new(0),
             pdf_page_keys: RefCell::new(Vec::new()),
@@ -728,7 +732,7 @@ impl AppState {
             rendered_files_revision: Cell::new(0),
             rendered_tabs_key: Cell::new(0),
             closed_documents: Vec::new(),
-            disk_pending: RefCell::new(HashMap::new()),
+            disk_pending: RefCell::new((HashSet::new(), None)),
             watchers: Vec::new(),
             pdf: None,
             pdf_renderer: PdfRenderer::new(tx.clone()),
@@ -2097,7 +2101,7 @@ impl AppState {
         );
         let git_marks: Rc<RefCell<std::collections::BTreeMap<usize, git_core::GitGutterMark>>> =
             Rc::new(RefCell::new(std::collections::BTreeMap::new()));
-        let git_renderer = sourceview5::GutterRendererText::new();
+        let git_renderer = crate::fold::text_renderer();
         git_renderer.set_xalign(1.0);
         git_renderer.set_width_request(6);
         {
@@ -2231,11 +2235,20 @@ impl AppState {
                 // renderers (line numbers, fold triangles) once it is
                 // unparented — the gutter keeps a reference to its view —
                 // so every replaced editor pinned its whole buffer (text,
-                // one tag per token, undo history), ~28 MB per switch for a
-                // 600 KB document. Detach the buffer; only the empty view
-                // shell stays behind.
+                // one tag per token, undo history). Detach the buffer and
+                // take the renderers out so the view itself is freed.
                 if let Some(old) = previous {
                     old.set_buffer(Some(&sourceview5::Buffer::new(None)));
+                    old.set_show_line_numbers(false);
+                    old.set_show_line_marks(false);
+                    for side in [gtk4::TextWindowType::Left, gtk4::TextWindowType::Right] {
+                        let gutter = sourceview5::prelude::ViewExt::gutter(&old, side);
+                        while let Some(renderer) =
+                            gutter.first_child().and_then(|c| c.downcast::<sourceview5::GutterRenderer>().ok())
+                        {
+                            gutter.remove(&renderer);
+                        }
+                    }
                 }
             }
             if let Some(map) = &map {
@@ -2496,8 +2509,13 @@ impl AppState {
 
     /// After any text-affecting change: footer, save button, structure lists.
     pub fn refresh_after_document_change(&mut self) {
-        // The resolved main document may have changed with the edit.
-        self.sync_equation_preview();
+        // The resolved main document and its `% !TeX program` line change
+        // only through a structure refresh (the typing pause, a disk change,
+        // a switch), so a keystroke does not read the main file again.
+        let structure = Some(self.model.structure_revision);
+        if self.equation_synced_structure.replace(structure) != structure {
+            self.sync_equation_preview();
+        }
         let clean = self
             .model
             .document_snapshot
@@ -3387,8 +3405,7 @@ impl AppState {
     }
 
     pub fn reload_active(&mut self) {
-        let confirm = self.store.confirm_overwrite();
-        self.model.reload_active_document_from_disk(confirm);
+        self.model.reload_active_document_from_disk();
         self.refresh_editor_from_session();
         self.refresh_after_document_change();
     }
@@ -7542,10 +7559,11 @@ impl AppState {
         let Some(change) = self.git_pending_discard.clone() else {
             return;
         };
-        self.git_pending_discard_snapshot = self.model.git_row_snapshot(&change);
+        self.git_pending_discard_snapshot = None;
+        let snapshot_job = self.model.git_row_snapshot(&change);
         let lang = self.language;
         let window = UI.with(|ui| ui.window.borrow().clone());
-        let key = if change.kind == git_core::GitChangeKind::Untracked {
+        let key = if git_core::discard_deletes_file(&change) {
             "git.discard_confirm_untracked"
         } else {
             "git.discard_confirm"
@@ -7558,9 +7576,23 @@ impl AppState {
             &tr1(lang, key, &change.path),
         );
         dialog.add_button(&tr(lang, "git.cancel"), gtk4::ResponseType::Cancel);
-        dialog
-            .add_button(&tr(lang, "git.discard"), gtk4::ResponseType::Accept)
-            .add_css_class("destructive-action");
+        let discard = dialog.add_button(&tr(lang, "git.discard"), gtk4::ResponseType::Accept);
+        discard.add_css_class("destructive-action");
+        // Discard waits for the baseline so the prompt can never be confirmed
+        // against a row that was not read yet.
+        if let Some(job) = snapshot_job {
+            discard.set_sensitive(false);
+            glib::spawn_future_local(async move {
+                if let Ok(snapshot) = gio::spawn_blocking(job).await {
+                    with_app_state_mut(move |st| {
+                        if st.git_pending_discard.as_ref() == Some(&change) {
+                            st.git_pending_discard_snapshot = Some(snapshot);
+                            discard.set_sensitive(true);
+                        }
+                    });
+                }
+            });
+        }
         dialog.connect_response(|d, response| {
             if response == gtk4::ResponseType::Accept {
                 with_app_state_mut(|st| {
@@ -8366,8 +8398,7 @@ impl AppState {
             agent.process_did_exit();
         }
         if self.agent_activity_pending.replace(false) {
-            let confirm = self.store.confirm_overwrite();
-            self.model.refresh_after_agent_activity(confirm);
+            self.model.refresh_after_agent_activity();
             self.refresh_editor_from_session();
             self.refresh_after_document_change();
         }
@@ -8445,41 +8476,52 @@ impl AppState {
                     return;
                 }
                 let path = path.clone();
-                // Coalesce: one process_disk_change per file per 350ms.
                 with_app_state_mut(move |st| {
-                    if let Some(old) = st.disk_pending.borrow_mut().remove(&path) {
+                    let origin = st.callback_origin();
+                    let mut pending = st.disk_pending.borrow_mut();
+                    pending.0.insert(path);
+                    if let Some(old) = pending.1.take() {
                         old.remove();
                     }
-                    let p = path.clone();
-                    let origin = st.callback_origin();
-                    let id = glib::timeout_add_local_once(Duration::from_millis(350), move || {
+                    pending.1 = Some(glib::timeout_add_local_once(Duration::from_millis(350), move || {
                         with_app_state_mut(move |st| {
-                            st.disk_pending.borrow_mut().remove(&p);
+                            let paths = {
+                                let mut pending = st.disk_pending.borrow_mut();
+                                pending.1 = None;
+                                std::mem::take(&mut pending.0)
+                            };
                             // The watched project closed (or was reopened) meanwhile.
-                            if !st.origin_workspace_is_open(&origin) {
-                                return;
+                            if st.origin_workspace_is_open(&origin) {
+                                st.apply_disk_changes(&paths);
                             }
-                            let confirm = st.store.confirm_overwrite();
-                            st.model.process_disk_change(&p, confirm);
-                            // An unopened \input or .bib has no session to adopt the change.
-                            if WorkspaceModel::is_source_file(&p) {
-                                st.model.refresh_structure();
-                            }
-                            if p == *st.model.active_document_url.as_ref().unwrap_or(&PathBuf::new()) {
-                                st.refresh_editor_from_session();
-                            }
-                            st.refresh_after_document_change();
-                            // TeX may have read it (an unopened \input, a
-                            // figure, a .bib): the helper rescans what it read.
-                            st.model.request_embedded_refresh_for_disk_change(&p, &st.store);
-                            st.arm_embedded_timer();
                         });
-                    });
-                    st.disk_pending.borrow_mut().insert(path, id);
+                    }));
                 });
             });
             self.watchers.push(monitor);
         }
+    }
+
+    /// Adopts files changed on disk, then refreshes the structure and the UI
+    /// once for all of them.
+    fn apply_disk_changes(&mut self, paths: &HashSet<PathBuf>) {
+        for path in paths {
+            self.model.process_disk_change(path);
+        }
+        // An unopened \input or .bib has no session to adopt the change.
+        if paths.iter().any(|p| WorkspaceModel::is_source_file(p)) {
+            self.model.refresh_structure();
+        }
+        if self.model.active_document_url.as_ref().is_some_and(|a| paths.contains(a)) {
+            self.refresh_editor_from_session();
+        }
+        self.refresh_after_document_change();
+        // TeX may have read them (an unopened \input, a figure, a .bib): the
+        // helper rescans what it read.
+        for path in paths {
+            self.model.request_embedded_refresh_for_disk_change(path, &self.store);
+        }
+        self.arm_embedded_timer();
     }
 
     /// Watch the pi agent dir: edits to `auth.json`, `models.json`, or
@@ -8634,6 +8676,13 @@ impl AppState {
                     // A rebuild moves the hits; search the new document again.
                     self.refresh_pdf_find();
                     self.refresh_pdf_sidebar();
+                }
+            }
+            WorkspaceMessage::PdfPageLinks { hash, page, links } => {
+                if self.pdf_hash == hash {
+                    if let Some(info) = &mut self.pdf {
+                        info.set_links(page, links);
+                    }
                 }
             }
             WorkspaceMessage::PdfFound { id, matches } => {
@@ -8800,18 +8849,10 @@ impl AppState {
                 self.refresh_synctex_status();
             }
             WorkspaceMessage::DiskChanged(path) => {
-                let confirm = self.store.confirm_overwrite();
-                self.model.process_disk_change(&path, confirm);
-                if WorkspaceModel::is_source_file(&path) {
-                    self.model.refresh_structure();
-                }
-                self.refresh_after_document_change();
+                self.apply_disk_changes(&HashSet::from([path]));
                 // External edits also move git status — refresh keeps the
                 // panel live like VSCode's filesystem watcher.
                 self.refresh_git();
-                // TeX may have read the changed file.
-                self.model.request_embedded_refresh_for_disk_change(&path, &self.store);
-                self.arm_embedded_timer();
             }
             WorkspaceMessage::SaveFinished { path, result } => {
                 self.model.apply_save_finished(&path, result);
@@ -8823,8 +8864,7 @@ impl AppState {
                 self.arm_embedded_timer();
             }
             WorkspaceMessage::AgentActivityFinished => {
-                let confirm = self.store.confirm_overwrite();
-                self.model.refresh_after_agent_activity(confirm);
+                self.model.refresh_after_agent_activity();
                 self.refresh_editor_from_session();
                 self.refresh_after_document_change();
                 self.arm_embedded_timer();
@@ -8856,8 +8896,7 @@ impl AppState {
                 if self.model.apply_remote_pull(&root, result) {
                     // `pullRemote` — adopt the downloaded bytes like a disk
                     // change in every open session.
-                    let confirm = self.store.confirm_overwrite();
-                    self.model.refresh_after_agent_activity(confirm);
+                    self.model.refresh_after_agent_activity();
                     self.install_watchers();
                     self.refresh_editor_from_session();
                     self.refresh_after_document_change();
@@ -8871,8 +8910,7 @@ impl AppState {
                 result,
             } => {
                 if self.model.apply_remote_resolve(&root, keep_local, result) {
-                    let confirm = self.store.confirm_overwrite();
-                    self.model.refresh_after_agent_activity(confirm);
+                    self.model.refresh_after_agent_activity();
                     self.install_watchers();
                     self.refresh_editor_from_session();
                     self.refresh_after_document_change();
@@ -8910,6 +8948,7 @@ impl AppState {
                     self.refresh_git();
                     return;
                 }
+                let history_changed = matches!(&result, Ok(Some(refresh)) if refresh.commits.is_some());
                 if self.model.apply_git_refreshed(&result) {
                     // Repo state cleared — an open diff refers to a repo
                     // that may be gone (`clearGitHistoryState`).
@@ -8917,9 +8956,10 @@ impl AppState {
                 }
                 self.refresh_git_panel();
                 if self.model.git_status.is_some() {
-                    self.model.refresh_active_git_head();
+                    self.model.refresh_active_git_head_if_changed(history_changed);
                 } else {
                     self.model.git_head_text = None;
+                    self.model.git_head_doc = None;
                     self.refresh_git_gutter_marks();
                 }
             }
@@ -8959,8 +8999,7 @@ impl AppState {
                 if self.model.git_error.is_none() && self.model.remote.is_none() {
                     self.model.rescan_project();
                     self.install_watchers();
-                    let confirm = self.store.confirm_overwrite();
-                    self.model.refresh_after_agent_activity(confirm);
+                    self.model.refresh_after_agent_activity();
                     self.refresh_editor_from_session();
                     self.refresh_after_document_change();
                 }
@@ -15126,7 +15165,7 @@ impl AppState {
         for url in &written {
             let Ok(relative) = WorkspaceModel::relative_path(url, &root) else { continue };
             if self.model.registered_sessions.iter().any(|session| session.path() == &relative) {
-                self.model.process_disk_change(url, true);
+                self.model.process_disk_change(url);
             }
         }
         report(self, done);
@@ -15973,6 +16012,42 @@ mod editor_image_paste_tests {
 mod state_borrow_tests {
     use super::*;
 
+    /// Many files changed outside the app at once (a branch switch, a pull)
+    /// are adopted together with one structure refresh, not one per file.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn files_changed_on_disk_together_refresh_the_structure_once() {
+        let root = std::env::temp_dir().join(format!("pitex-disk-burst-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+        adw::init().unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let main = root.join("main.tex");
+        let chapters: Vec<PathBuf> = (0..5).map(|i| root.join(format!("ch{i}.tex"))).collect();
+        let inputs: String = (0..5).map(|i| format!("\\input{{ch{i}}}\n")).collect();
+        std::fs::write(&main, format!("\\documentclass{{article}}\n\\begin{{document}}\n{inputs}\\end{{document}}\n")).unwrap();
+        for chapter in &chapters {
+            std::fs::write(chapter, "Old.\n").unwrap();
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new(
+            crate::settings::SettingsStore::new(crate::settings::Preferences::standard()),
+            tx,
+            "test".into(),
+        );
+        st.model.project_url = Some(root.clone());
+        st.model.project_files = std::iter::once(main.clone()).chain(chapters.iter().cloned()).collect();
+        st.model.refresh_structure();
+        for chapter in &chapters {
+            std::fs::write(chapter, "\\section{New}\n").unwrap();
+        }
+        let before = st.model.structure_revision;
+        st.apply_disk_changes(&chapters.iter().cloned().collect());
+        assert_eq!(st.model.structure_revision, before + 1);
+        st.shutdown_agent();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn pump(context: &glib::MainContext) {
         for _ in 0..20 {
             while context.pending() { context.iteration(false); }
@@ -16350,10 +16425,16 @@ mod editor_release_tests {
         let first = session("first", &text);
         state.borrow_mut().model.document_snapshot = Some(first.snapshot());
         state.borrow_mut().attach_session(first);
-        let (adapter, shared, fold, buffer) = {
+        let (adapter, shared, fold, buffer, view) = {
             let st = state.borrow();
             let editor = st.editor.as_ref().unwrap();
-            (Rc::downgrade(editor), editor.lifetime_probe(), Rc::downgrade(st.fold.as_ref().unwrap()), editor.buffer().downgrade())
+            (
+                Rc::downgrade(editor),
+                editor.lifetime_probe(),
+                Rc::downgrade(st.fold.as_ref().unwrap()),
+                editor.buffer().downgrade(),
+                editor.view().downgrade(),
+            )
         };
         state.borrow_mut().attach_session(session("second", &text));
         let context = glib::MainContext::default();
@@ -16365,9 +16446,8 @@ mod editor_release_tests {
         assert!(adapter.upgrade().is_none(), "old editor adapter still alive");
         assert!(shared.upgrade().is_none(), "old editor state (text copies, decorations) still alive");
         assert!(fold.upgrade().is_none(), "old fold engine still alive");
-        // The view shell itself is pinned by GtkSourceView's gutter (see
-        // `rebind_editor_widget`); its buffer must not be.
         assert!(buffer.upgrade().is_none(), "old editor buffer still alive");
+        assert!(view.upgrade().is_none(), "old editor view still alive");
     }
 }
 

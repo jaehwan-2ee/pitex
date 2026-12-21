@@ -2432,6 +2432,26 @@ fn failed_build_restores_synctex_companion_with_pdf() {
     assert_eq!(std::fs::read(&synctex).unwrap(), b"synctex-build-1");
 }
 
+/// A SyncTeX file too large to snapshot is not one the build created: a
+/// failed build leaves it where the previous good build wrote it.
+#[test]
+fn failed_build_keeps_a_synctex_companion_it_could_not_snapshot() {
+    let fixture = Fixture::new(&[]);
+    let synctex = fixture.output_url.with_extension("synctex");
+    std::fs::write(&fixture.output_url, b"%PDF-build-1").unwrap();
+    write_oversized(&synctex, b"synctex-build-1");
+
+    let fake = Arc::new(FakeExecutor::new(vec![Behavior::Failure {
+        exit_code: 1,
+        chunks: vec![],
+        partial_pdf: Some(b"%PDF-build-2-broken".to_vec()),
+    }]));
+    let err = run_build(&fixture, &fake, pdflatex(), false, || {}).unwrap_err();
+    assert_eq!(err, BuildOrchestratorError::ProcessFailed { stage: 0, exit_code: 1 });
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-build-1");
+    assert_eq!(std::fs::metadata(&synctex).unwrap().len(), MAX_BUILD_PDF_BYTES + 1);
+}
+
 /// R6-14: with `.latexmkrc` setting `$aux_dir`, latexmk moves the PDF into
 /// place (new inode); a failed build must restore the previous PDF cleanly
 /// without blaming another program or creating `(before failed build)` copies.
@@ -2514,6 +2534,21 @@ fn wrapped_79_column_file_line_diagnostic_rejoins_long_path() {
     assert_eq!(issues[0].file.as_deref(), Some(long_rel));
     assert_eq!(issues[0].line, Some(3));
     assert_eq!(issues[0].message, "Undefined control sequence.");
+}
+
+/// A 79-column line of ordinary output is not the start of the next
+/// diagnostic: the error keeps its own file.
+#[test]
+fn a_79_column_line_of_output_is_not_glued_to_the_next_error() {
+    let fixture = Fixture::new(&[]);
+    let prose = format!("{:<79}", "Running the custom build step with a long description of what it does");
+    assert_eq!(prose.len(), 79);
+    let log = format!("{prose}\n./main.tex:12: Undefined control sequence.\n");
+    let mut parser = BuildLogParser::new(&fixture.target.project_root);
+    let issues = parser.consume(&log, BuildLogChannel::StandardOutput);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].file.as_deref(), Some("main.tex"));
+    assert_eq!(issues[0].line, Some(12));
 }
 
 /// R6-61: LaTeX warnings with `on input line <n>` must extract the line number.

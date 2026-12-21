@@ -205,7 +205,7 @@ fn citation_completions_match_key_prefixes_then_entry_words_with_details() {
             &citation_keys,
             &CompletionVocabulary::default(),
             &[],
-            &bibliography,
+            &bibliography.iter().collect::<Vec<_>>(),
             &BTreeMap::new(),
         )
     };
@@ -524,4 +524,27 @@ fn package_and_class_arguments_complete_catalogue_names() {
     assert!(argument("\\usepackage{amsa").3.is_empty(), "classes are not packages");
     assert_eq!(argument("\\documentclass[11pt]{ams"), (DocumentClass, "ams".into(), 21, names(&["amsart", "amsbook", "amsproc"])));
     assert_eq!(argument("\\documentclass{art").3, names(&["article"]));
+}
+
+#[test]
+fn a_large_bibliography_offers_a_bounded_list_that_narrows_as_the_key_is_typed() {
+    let all: Vec<String> = (0..5000).map(|i| format!("key{i:04}")).collect();
+    let citation_keys: BTreeSet<String> = all.iter().cloned().collect();
+    let complete = |prefix: &str| {
+        LanguageIndex::completions(
+            &CompletionContext { kind: CompletionContextKind::Citation, prefix: prefix.to_string(), prefix_utf16_offset: 0 },
+            &keys(&[]),
+            &citation_keys,
+            &CompletionVocabulary::default(),
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+    };
+    let open = complete("");
+    assert!(!open.is_empty() && open.len() < 1000, "{} candidates", open.len());
+    assert_eq!(open[0].text, "key0000");
+    let narrowed: Vec<String> = complete("key499").into_iter().map(|c| c.text).collect();
+    assert_eq!(narrowed.len(), 10);
+    assert_eq!(narrowed.last().map(String::as_str), Some("key4999"));
 }

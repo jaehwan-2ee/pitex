@@ -624,7 +624,7 @@ jobs:
       - name: Actions that hit a busy state are queued, not dropped
         # GTK initialises once per process, so each window test runs alone.
         run: |
-          for test in open_via_ssh_menu_item_opens_the_sheet autosave_held_off_by_a_borrow_still_saves panes_settings_switch_flipped_under_a_borrow_is_saved autosave_saves_the_tab_that_armed_it; do
+          for test in open_via_ssh_menu_item_opens_the_sheet autosave_held_off_by_a_borrow_still_saves panes_settings_switch_flipped_under_a_borrow_is_saved autosave_saves_the_tab_that_armed_it files_changed_on_disk_together_refresh_the_structure_once; do
             GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "app_ui::state_borrow_tests::$test" -- --ignored --exact --nocapture
           done
         working-directory: Linux
@@ -637,7 +637,7 @@ jobs:
       - name: Workspace sidebar file operations (local, and SSH off the GTK thread)
         run: |
           # Each test owns its GTK application, so they run in separate processes.
-          for test in workspace_tree_end_to_end_local_operations_dnd_keyboard_and_context_menu workspace_tree_remote_ssh_operations_and_unavailable_actions; do
+          for test in workspace_tree_end_to_end_local_operations_dnd_keyboard_and_context_menu workspace_tree_remote_ssh_operations_and_unavailable_actions a_changed_file_set_keeps_the_other_rows; do
             GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "workspace_tree::gtk_tests::$test" -- --ignored --exact --nocapture
           done
         working-directory: Linux
@@ -788,7 +788,9 @@ jobs:
         run: cargo test -p terminal-core
         working-directory: Linux
       - name: Terminal application mouse and focus input on GTK 4.6
-        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview application_input_tests -- --ignored --nocapture --test-threads=1
+        run: |
+          GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview application_input_tests -- --ignored --nocapture --test-threads=1
+          GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview hidden_terminal_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
 
 

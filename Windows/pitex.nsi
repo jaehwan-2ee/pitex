@@ -76,6 +76,16 @@ Section "Install"
     SetErrorLevel 1
     Quit
   ${EndIf}
+  ; Delete the files the installed bundle listed and this one dropped, so a
+  ; module an older release shipped is not loaded by this one. Names that
+  ; leave $INSTDIR are ignored; paths reach PowerShell through the environment.
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\installed-files.txt" "dist\${ZIPROOT}\installed-files.txt"
+  System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_INSTALL_DIR", t "$INSTDIR")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_NEW_LIST", t "$PLUGINSDIR\installed-files.txt")'
+  nsExec::ExecToStack 'powershell -NoProfile -Command "$$old = Join-Path $$env:PITEX_INSTALL_DIR installed-files.txt; if (-not (Test-Path -LiteralPath $$old)) { exit 0 }; $$keep = @{}; foreach ($$n in Get-Content -LiteralPath $$env:PITEX_NEW_LIST) { $$keep[$$n.ToLowerInvariant()] = $$true }; foreach ($$n in Get-Content -LiteralPath $$old) { if (-not $$n -or $$keep.ContainsKey($$n.ToLowerInvariant()) -or [IO.Path]::IsPathRooted($$n) -or ($$n -split [char]92 -split [char]47 -contains [string]::new([char]46, 2))) { continue }; Remove-Item -LiteralPath (Join-Path $$env:PITEX_INSTALL_DIR $$n) -Force -ErrorAction SilentlyContinue }"'
+  Pop $0
+  Pop $1
   SetOutPath "$INSTDIR"
   ; A locked file must fail the install instead of relaunching a partial copy.
   ClearErrors

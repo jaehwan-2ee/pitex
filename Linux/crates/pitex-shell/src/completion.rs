@@ -113,11 +113,8 @@ mod provider_imp {
         }
 
         fn fill(&self, store: &gio::ListStore, items: &[LanguageCompletion]) {
-            for item in items {
-                store.append(
-                    TexProposal::new(item).upcast_ref::<sourceview5::CompletionProposal>(),
-                );
-            }
+            let proposals: Vec<glib::Object> = items.iter().map(|item| TexProposal::new(item).upcast()).collect();
+            store.splice(store.n_items(), 0, &proposals);
         }
     }
 

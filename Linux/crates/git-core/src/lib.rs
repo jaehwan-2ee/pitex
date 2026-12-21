@@ -48,7 +48,8 @@ pub struct GitCommit {
     pub hash: String,
     pub subject: String,
     pub author: String,
-    pub relative_date: String,
+    /// Author date in Unix seconds; the panel formats its age with `relative_age`.
+    pub committed_at: i64,
     /// Branch/tag decorations (`main`, `origin/main`, `tag: v1.2.0`, …).
     pub refs: Vec<String>,
     pub is_head: bool,
@@ -232,9 +233,9 @@ pub fn changes_worktree(args: &[String]) -> bool {
         _ => false,
     }
 }
-/// `hash | author | relative | decorations | subject`, records separated
+/// `hash | author | unix time | decorations | subject`, records separated
 /// by \x1e — parsing survives spaces/newlines inside subjects.
-pub fn log_args(limit: usize) -> [String; 8] {
+pub fn log_args(limit: usize) -> [String; 7] {
     [
         "log".into(),
         // `git-ai` authorship notes live under refs/notes — not user
@@ -245,9 +246,23 @@ pub fn log_args(limit: usize) -> [String; 8] {
         "--topo-order".into(),
         "-n".into(),
         limit.to_string(),
-        "--date=relative".into(),
-        "--pretty=tformat:%h%x1f%an%x1f%ar%x1f%D%x1f%s%x1f%H%x1f%B%x1e".into(),
+        "--pretty=tformat:%h%x1f%an%x1f%at%x1f%D%x1f%s%x1f%H%x1f%B%x1e".into(),
     ]
+}
+
+/// "3 hours ago", with Git's thresholds for `--date=relative`.
+pub fn relative_age(then: i64, now: i64) -> String {
+    let seconds = (now - then).max(0);
+    let (count, unit) = match seconds {
+        0..=89 => (seconds, "second"),
+        90..=5399 => ((seconds + 30) / 60, "minute"),
+        5400..=129_599 => ((seconds + 1800) / 3600, "hour"),
+        129_600..=1_209_599 => ((seconds + 43_200) / 86_400, "day"),
+        1_209_600..=6_047_999 => ((seconds + 302_400) / 604_800, "week"),
+        6_048_000..=31_535_999 => ((seconds + 1_296_000) / 2_592_000, "month"),
+        _ => ((seconds + 15_768_000) / 31_536_000, "year"),
+    };
+    format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
 }
 
 /// Encodes `path` as a Git literal pathspec so glob characters (`[1]`, `*`, `?`)
@@ -425,9 +440,13 @@ pub fn hash_object_args(files: &[String]) -> Vec<String> {
     args.extend(files.iter().cloned());
     args
 }
-/// No-HEAD repos can only unstage by dropping the index entry.
+/// No-HEAD repos can only unstage by dropping the index entry; run it only
+/// when `head_exists_args` fails.
 pub fn unstage_no_head_args(path: &str) -> [String; 4] {
     ["rm".into(), "--cached".into(), "--".into(), literal_pathspec(path)]
+}
+pub fn head_exists_args() -> [&'static str; 4] {
+    ["rev-parse", "-q", "--verify", "HEAD"]
 }
 pub fn stage_all_args() -> [&'static str; 2] {
     ["add", "--all"]
@@ -441,15 +460,25 @@ pub fn unstage_all_args() -> [&'static str; 4] {
 /// unmerged conflict entries (`UU`, etc.) during a conflicted merge.
 /// Returns `None` when nothing is staged.
 pub fn unstage_all_staged_args(status: &GitStatus) -> Option<Vec<String>> {
+    unstage_all_with(status, ["restore", "--staged", "--"])
+}
+/// `reset` exists in git older than 2.23 and never drops `MERGE_HEAD` when
+/// given paths.
+pub fn unstage_all_fallback_args(status: &GitStatus) -> Option<Vec<String>> {
+    unstage_all_with(status, ["reset", "-q", "--"])
+}
+fn unstage_all_with(status: &GitStatus, command: [&str; 3]) -> Option<Vec<String>> {
     if status.staged.is_empty() {
         return None;
     }
-    let mut args = vec!["restore".into(), "--staged".into(), "--".into()];
+    let mut args: Vec<String> = command.map(String::from).to_vec();
     for change in &status.staged {
         args.extend(unstage_pathspecs(change));
     }
     Some(args)
 }
+/// Empties the index. Only for a repository with no commit yet: with a HEAD
+/// it would stage the deletion of every tracked file.
 pub fn unstage_all_no_head_args() -> [&'static str; 4] {
     ["rm", "-r", "--cached", "."]
 }
@@ -640,6 +669,15 @@ pub fn discard_steps(change: &GitChange) -> Vec<Vec<String>> {
         if change.kind == GitChangeKind::Deleted {
             return vec![checkout_index_args(path)];
         }
+        // An intent-to-add file (` A`, or the new name of ` R`) has an empty
+        // index blob that a plain checkout would write over the file.
+        if matches!(change.kind, GitChangeKind::Added | GitChangeKind::Renamed) {
+            let mut steps = vec![unstage_no_head_args(path).to_vec(), clean_args(path)];
+            if let (GitChangeKind::Renamed, Some(original)) = (change.kind, &change.original_path) {
+                steps.push(checkout_index_args(original));
+            }
+            return steps;
+        }
         return vec![discard_args(path).to_vec()];
     }
     let restore_deleted = |deleted: &str| {
@@ -658,6 +696,12 @@ pub fn discard_steps(change: &GitChange) -> Vec<Vec<String>> {
         (GitChangeKind::Added | GitChangeKind::Copied, _) => vec![remove_file_args(path).to_vec()],
         _ => vec![discard_staged_args(path).to_vec()],
     }
+}
+/// True when Discard deletes a never-committed file from disk (untracked or
+/// intent-to-add), so the confirmation uses the delete wording.
+pub fn discard_deletes_file(change: &GitChange) -> bool {
+    change.kind == GitChangeKind::Untracked
+        || (!change.staged && matches!(change.kind, GitChangeKind::Added | GitChangeKind::Renamed))
 }
 fn checkout_index_args(path: &str) -> Vec<String> {
     vec!["checkout-index".into(), "-u".into(), "--".into(), path.into()]
@@ -829,6 +873,37 @@ pub fn parse_commit_files(raw: &str) -> Vec<GitCommitFile> {
 /// a hunk count as removed/added/context. Within each change block the
 /// removed lines pair with the added lines in order; uneven tails
 /// leave the opposite side empty.
+/// What `git diff --no-index /dev/null <path>` prints for a new file, built
+/// from the file's bytes so a whole folder needs no process per file. Binary
+/// is Git's own rule: a NUL byte in the first 8000 bytes.
+pub fn untracked_file_diff(path: &str, content: &[u8]) -> String {
+    let mut diff = format!("diff --git a/{path} b/{path}\nnew file mode 100644\n");
+    if content.iter().take(8000).any(|&byte| byte == 0) {
+        diff.push_str(&format!("Binary files /dev/null and b/{path} differ\n"));
+        return diff;
+    }
+    if content.is_empty() {
+        return diff;
+    }
+    let text = String::from_utf8_lossy(content);
+    let (body, newline) = match text.strip_suffix('\n') {
+        Some(body) => (body, true),
+        None => (&*text, false),
+    };
+    let lines: Vec<&str> = body.split('\n').collect();
+    let count = if lines.len() == 1 { String::new() } else { format!(",{}", lines.len()) };
+    diff.push_str(&format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1{count} @@\n"));
+    for line in lines {
+        diff.push('+');
+        diff.push_str(line);
+        diff.push('\n');
+    }
+    if !newline {
+        diff.push_str("\\ No newline at end of file\n");
+    }
+    diff
+}
+
 pub fn parse_file_diff(raw: &str) -> Vec<GitDiffRow> {
     let mut rows = Vec::new();
     let mut removed: Vec<GitDiffLine> = Vec::new();
@@ -1546,7 +1621,7 @@ pub fn parse_log(raw: &str) -> Vec<GitCommit> {
                 hash: hash.to_string(),
                 subject: fields[4].to_string(),
                 author: fields[1].to_string(),
-                relative_date: fields[2].to_string(),
+                committed_at: fields[2].trim().parse().unwrap_or(0),
                 refs,
                 is_head,
                 full_hash: fields
@@ -1731,6 +1806,13 @@ pub fn stash_pop_args(reference: &str) -> [String; 3] {
 
 pub fn stash_drop_args(reference: &str) -> [String; 3] {
     ["stash".into(), "drop".into(), reference.into()]
+}
+
+/// Drops `reference` only if it still names `oid`, checked and dropped by one
+/// git process so a device needs a single round trip and no local file edit.
+pub fn verified_stash_drop_args(reference: &str, oid: &str) -> Vec<String> {
+    let alias = r#"alias.pitex-verified-drop=!f() { [ "$(git rev-parse -q --verify "$1")" = "$2" ] && git stash drop -q "$1"; }; f"#;
+    ["-c", alias, "pitex-verified-drop", reference, oid].map(String::from).to_vec()
 }
 
 pub fn parse_stash_list(raw: &str) -> Vec<GitStashEntry> {
@@ -2201,10 +2283,11 @@ mod tests {
 
     #[test]
     fn log_parses_refs_and_head() {
-        // %h %an %ar %D %s %H %B — %B repeats the subject and adds the body.
-        let raw = "abc1234\x1fJane\x1f2 days ago\x1fHEAD -> main, origin/main, tag: v1.2.0\x1fRelease v1.2.0\x1fabc1234fullhash00\x1fRelease v1.2.0\n\nBody line.\n\x1edef5678\x1fBob\x1f3 days ago\x1f\x1fAdd feature\x1fdef5678fullhash00\x1fAdd feature\n\x1e";
+        // %h %an %at %D %s %H %B — %B repeats the subject and adds the body.
+        let raw = "abc1234\x1fJane\x1f1700000000\x1fHEAD -> main, origin/main, tag: v1.2.0\x1fRelease v1.2.0\x1fabc1234fullhash00\x1fRelease v1.2.0\n\nBody line.\n\x1edef5678\x1fBob\x1f1699900000\x1f\x1fAdd feature\x1fdef5678fullhash00\x1fAdd feature\n\x1e";
         let commits = parse_log(raw);
         assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].committed_at, 1_700_000_000);
         assert!(commits[0].is_head);
         assert_eq!(commits[0].refs, ["main", "origin/main", "tag: v1.2.0"]);
         assert_eq!(commits[0].subject, "Release v1.2.0");
@@ -2213,6 +2296,19 @@ mod tests {
         assert!(!commits[1].is_head);
         assert!(commits[1].refs.is_empty());
         assert_eq!(commits[1].message, "Add feature");
+    }
+
+    #[test]
+    fn relative_age_follows_gits_thresholds() {
+        let ago = |seconds: i64| relative_age(1_000_000 - seconds, 1_000_000);
+        assert_eq!(ago(1), "1 second ago");
+        assert_eq!(ago(120), "2 minutes ago");
+        assert_eq!(ago(2 * 3600), "2 hours ago");
+        assert_eq!(ago(3 * 86_400), "3 days ago");
+        assert_eq!(ago(21 * 86_400), "3 weeks ago");
+        assert_eq!(ago(90 * 86_400), "3 months ago");
+        assert_eq!(ago(800 * 86_400), "2 years ago");
+        assert_eq!(relative_age(2_000_000, 1_000_000), "0 seconds ago");
     }
 
     #[test]
@@ -2749,5 +2845,72 @@ mod tests {
                 commit_args("rename", true),
             ])
         );
+    }
+
+    #[test]
+    fn verified_stash_drop_removes_only_the_stash_that_still_has_the_oid() {
+        let dir = std::env::temp_dir().join(format!("pitex-git-core-stash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |a: &[String]| {
+            std::process::Command::new("git")
+                .args(a)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap()
+        };
+        let run = |a: &[&str]| assert!(git(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.tex"), "base\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        for text in ["one\n", "two\n", "three\n"] {
+            std::fs::write(dir.join("a.tex"), text).unwrap();
+            run(&["stash", "push", "-q", "-m", text.trim()]);
+        }
+        let oids = |_: ()| {
+            String::from_utf8(git(&["stash".into(), "list".into(), "--format=%H".into()]).stdout).unwrap().lines().map(String::from).collect::<Vec<_>>()
+        };
+        let before = oids(());
+        assert_eq!(before.len(), 3);
+
+        let stale = git(&verified_stash_drop_args("stash@{1}", &before[2]));
+        assert!(!stale.status.success());
+        assert_eq!(oids(()), before, "a stash that moved must stay");
+
+        assert!(git(&verified_stash_drop_args("stash@{1}", &before[1])).status.success());
+        assert_eq!(oids(()), [before[0].clone(), before[2].clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untracked_file_diff_matches_git_for_text_empty_and_binary_files() {
+        let dir = std::env::temp_dir().join(format!("pitex-git-core-untracked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases: [(&str, &[u8]); 4] = [
+            ("two.tex", b"one\ntwo\n"),
+            ("loose.tex", b"no newline"),
+            ("empty.tex", b""),
+            ("blob.bin", b"\0\x01\x02"),
+        ];
+        for (name, content) in cases {
+            std::fs::write(dir.join(name), content).unwrap();
+            let git = std::process::Command::new("git")
+                .args(["diff", "--no-index", "--unified=3", "--", "/dev/null", name])
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            let git = String::from_utf8(git.stdout).unwrap();
+            let ours = untracked_file_diff(name, content);
+            // The index line carries hashes, and Git also records the file mode.
+            let essential = |text: &str| text.lines().filter(|l| !l.starts_with("index ") && !l.starts_with("new file mode")).collect::<Vec<_>>().join("\n");
+            assert_eq!(essential(&ours), essential(&git), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

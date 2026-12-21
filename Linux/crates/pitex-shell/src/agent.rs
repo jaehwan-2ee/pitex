@@ -1973,6 +1973,31 @@ pub fn session_directory(root: &Path) -> PathBuf {
     pi_paths::agent_directory().join("pitex-sessions").join(name)
 }
 
+/// The folder name Pitex 1.2.10 and earlier used: the whole path with every
+/// non-alphanumeric character replaced by `-`.
+fn legacy_session_directory(root: &Path) -> PathBuf {
+    let name: String = root
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    pi_paths::agent_directory().join("pitex-sessions").join(name)
+}
+
+/// `session_directory`, created, after moving a pre-1.2.11 folder of this
+/// project to the new name once so earlier chats stay in History.
+fn prepare_session_directory(root: &Path) -> PathBuf {
+    let sessions = session_directory(root);
+    if !sessions.exists() {
+        let legacy = legacy_session_directory(root);
+        if legacy.is_dir() {
+            let _ = std::fs::rename(&legacy, &sessions);
+        }
+    }
+    let _ = std::fs::create_dir_all(&sessions);
+    sessions
+}
+
 /// `/compact` with its optional instructions (None when there are none); None for any other text.
 fn compact_instructions(text: &str) -> Option<Option<String>> {
     let rest = text.strip_prefix("/compact")?;
@@ -2542,8 +2567,7 @@ impl AgentCoordinator {
         self.connection = Connection::Connecting;
         // Every launch starts a new saved session in this project's folder,
         // so past conversations can be resumed after a restart.
-        let sessions = session_directory(root);
-        let _ = std::fs::create_dir_all(&sessions);
+        let sessions = prepare_session_directory(root);
         self.session_directory = Some(sessions.clone());
         let plan = match Self::plan_launch(&self.agent_provider, executable, &sessions, &tools) {
             Ok(plan) => plan,
@@ -9747,6 +9771,32 @@ mod wave2d_tests {
         let name_len = cjk_dir.file_name().unwrap().as_encoded_bytes().len();
         assert!(name_len <= 128, "folder name too long ({name_len} bytes)");
         std::fs::create_dir_all(&cjk_dir).expect("long CJK session directory must be creatable");
+
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_1_2_11_session_folder_moves_to_the_new_name_once() {
+        let _env = wave2d_env_lock();
+        let root = temp_dir("session-dir-legacy");
+        std::env::set_var("PI_CODING_AGENT_DIR", root.join("pi"));
+        let project = Path::new("/work/My Paper");
+        let legacy = root.join("pi").join("pitex-sessions").join("-work-My-Paper");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("chat.jsonl"), "old chat\n").unwrap();
+
+        let sessions = prepare_session_directory(project);
+        assert_eq!(sessions, session_directory(project));
+        assert_eq!(std::fs::read_to_string(sessions.join("chat.jsonl")).unwrap(), "old chat\n");
+        assert!(!legacy.exists());
+
+        // A legacy folder that reappears later never replaces the current one.
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("other.jsonl"), "x").unwrap();
+        assert_eq!(prepare_session_directory(project), sessions);
+        assert!(sessions.join("chat.jsonl").exists());
+        assert!(!sessions.join("other.jsonl").exists());
 
         std::env::remove_var("PI_CODING_AGENT_DIR");
         let _ = std::fs::remove_dir_all(&root);

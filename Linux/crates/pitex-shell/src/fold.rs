@@ -55,6 +55,21 @@ pub struct FoldEngine {
     buffer_handlers: RefCell<Vec<glib::SignalHandlerId>>,
 }
 
+/// A gutter text renderer this code owns a reference to. The binding takes
+/// the constructor's floating reference as its own, and the gutter sinks the
+/// same reference when the renderer is inserted, so both would release it.
+pub(crate) fn text_renderer() -> sourceview5::GutterRendererText {
+    use gtk4::glib::gobject_ffi;
+    let renderer = sourceview5::GutterRendererText::new();
+    let object = gtk4::glib::object::ObjectType::as_ptr(&renderer) as *mut gobject_ffi::GObject;
+    unsafe {
+        if gobject_ffi::g_object_is_floating(object.cast()) != 0 {
+            gobject_ffi::g_object_ref_sink(object.cast());
+        }
+    }
+    renderer
+}
+
 impl Drop for FoldEngine {
     fn drop(&mut self) {
         for id in self.buffer_handlers.borrow_mut().drain(..) {
@@ -107,7 +122,7 @@ impl FoldEngine {
         chip_area.set_can_target(false);
 
         // Gutter disclosure triangles, inserted leftmost in the gutter.
-        let renderer = sourceview5::GutterRendererText::new();
+        let renderer = text_renderer();
         renderer.set_xalign(1.0);
         let gutter = sourceview5::prelude::ViewExt::gutter(view, gtk4::TextWindowType::Left);
         gutter.insert(&renderer, 0);

@@ -523,6 +523,8 @@ pub enum WorkspaceMessage {
     SaveFinished { path: NormalizedRelativePath, result: SaveResult },
     PdfLoaded { hash: u64, info: Option<crate::pdf::PdfInfo> },
     PdfRendered { key: u64, raster: crate::pdf::RenderedPage },
+    /// The links of one page of the document `hash`, found when it was first rendered.
+    PdfPageLinks { hash: u64, page: usize, links: Vec<crate::pdf::PdfLink> },
     PdfSelected { key: u64, id: u64, selection: crate::pdf::SelectedText },
     PdfFound { id: u64, matches: Vec<crate::pdf::PdfMatch> },
     /// Streamed log/issue output — stamped with the owning build so a
@@ -924,6 +926,7 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::SaveFinished { path, result } => write!(f, "SaveFinished({}, {result:?})", path.raw_value()),
             Self::PdfLoaded { .. } => write!(f, "PdfLoaded"),
             Self::PdfRendered { .. } => write!(f, "PdfRendered"),
+            Self::PdfPageLinks { .. } => write!(f, "PdfPageLinks"),
             Self::PdfSelected { .. } => write!(f, "PdfSelected"),
             Self::PdfFound { .. } => write!(f, "PdfFound"),
             Self::BuildEvent { .. } => write!(f, "BuildEvent"),
@@ -1302,6 +1305,10 @@ pub struct SubmissionInputs {
     /// `\lstinputlisting`, `\inputminted`): they ship byte for byte,
     /// whatever their suffix, and flattening never drops them.
     pub listings: Vec<PathBuf>,
+    /// `.tex` files of `files` only the build's recorder names (a macro-built
+    /// `\input` path): flattening cannot inline them, so they ship as
+    /// members of their own, still without comments.
+    pub unflattened: Vec<PathBuf>,
     pub missing_figures: Vec<String>,
     /// Inputs no project directory has, as written, except those an
     /// `\IfFileExists` lets be absent; TeX may still find them in its tree.
@@ -1368,7 +1375,7 @@ impl TeXProjectResolver {
     }
 
     fn canonical(url: &Path) -> PathBuf {
-        standardize(url.to_path_buf())
+        DiskProbes::canonical(url, || standardize(url.to_path_buf()))
     }
 
     fn dialect_for(url: &Path) -> TeXDialect {
@@ -1430,17 +1437,21 @@ impl TeXProjectResolver {
     }
 
     fn build_snapshot_scan(source: &str) -> SnapshotScan {
-        let need_docclass = source.contains("\\documentclass");
         let need_subfile = source.contains("\\subfile");
         let need_bib = source.contains("\\bibliography");
         let need_addbib = source.contains("\\addbibresource");
         let need_graphicspath = source.contains("\\graphicspath");
         let need_graphics = source.contains("\\includegraphics");
-        let need_import = source.contains("import") || source.contains("includefrom") || source.contains("inputfrom");
+        let need_import = ["\\import", "\\subimport", "includefrom", "inputfrom"]
+            .iter()
+            .any(|command| source.contains(command));
         let need_input_if = source.contains("\\InputIfFileExists");
-        let need_plain_input = source.contains("\\input");
-        let need_stripped = need_docclass
-            || need_subfile
+        // Only the brace-less `\input name` form is scanned here; the parser
+        // reads `\input{name}`.
+        let need_plain_input = source
+            .match_indices("\\input")
+            .any(|(at, m)| matches!(source.as_bytes().get(at + m.len()), Some(b' ' | b'\t')));
+        let need_stripped = need_subfile
             || need_bib
             || need_addbib
             || need_graphicspath
@@ -1449,18 +1460,15 @@ impl TeXProjectResolver {
             || need_input_if
             || need_plain_input;
         if !need_stripped {
-            return SnapshotScan::default();
+            return SnapshotScan {
+                has_documentclass: Self::declares_documentclass(source),
+                ..Default::default()
+            };
         }
-        // Printed text runs nothing: `\begin{lstlisting}\documentclass{article}\end{lstlisting}`
-        // and `\lstinline|\subfile{a}|` declare no main document or include.
+        // Printed text runs nothing: `\lstinline|\subfile{a}|` names no file.
         let stripped = language_core::blank_inert(source);
-        let has_documentclass = if need_docclass {
-            scan_tex_directives(&stripped, false).0
-        } else {
-            false
-        };
         let mut scan = SnapshotScan {
-            has_documentclass,
+            has_documentclass: source.contains("\\documentclass") && scan_tex_directives(&stripped, false).0,
             ..Default::default()
         };
         if need_subfile {
@@ -1519,6 +1527,19 @@ impl TeXProjectResolver {
             .collect();
         }
         scan
+    }
+
+    /// Whether TeX runs a `\documentclass` of `source`: printed text such as
+    /// `\begin{lstlisting}\documentclass{article}\end{lstlisting}` declares
+    /// nothing. The first occurrence decides it with a lexer pass over the
+    /// lines up to it, so a main file does not pay for the whole text.
+    fn declares_documentclass(source: &str) -> bool {
+        let Some(at) = source.find("\\documentclass") else {
+            return false;
+        };
+        let line_end = source[at..].find('\n').map_or(source.len(), |n| at + n);
+        scan_tex_directives(&language_core::blank_inert(&source[..line_end]), false).0
+            || scan_tex_directives(&language_core::blank_inert(source), false).0
     }
 
     /// Captures `(start_offset, trimmed_group_body)` for every command matching
@@ -2032,59 +2053,11 @@ impl TeXProjectResolver {
             }
         }
 
-        // If a `.fls` recorder file from the last build sits beside `main`,
-        // include any project-local non-generated files it recorded as INPUT
-        // that static command patterns did not already pick up.
-        let fls_path = main.with_extension("fls");
-        if let Some(fls) = read_text_capped(&fls_path) {
-            let canon_base = Self::canonical(&base);
-            for line in fls.lines() {
-                let Some(raw) = line.strip_prefix("INPUT ") else { continue };
-                let rel = raw.trim();
-                if rel.is_empty() {
-                    continue;
-                }
-                let candidate = if Path::new(rel).is_absolute() {
-                    PathBuf::from(rel)
-                } else {
-                    base.join(rel)
-                };
-                if !is_readable_file(&candidate) {
-                    continue;
-                }
-                let canon = Self::canonical(&candidate);
-                if !canon.starts_with(&canon_base) {
-                    continue;
-                }
-                let ext = canon
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_default();
-                let is_generated = WorkspaceModel::GENERATED_OUTPUT_EXTENSIONS
-                    .iter()
-                    .chain(&CLEAN_AUXILIARY_EXTENSIONS)
-                    .any(|g| *g == ext)
-                    || canon
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.ends_with(".synctex.gz") || n.ends_with(".run.xml"));
-                if is_generated {
-                    continue;
-                }
-                let read = Self::read_as(&candidate);
-                if !files.iter().any(|existing| Self::canonical(existing) == canon)
-                    && file_set.insert(read.clone())
-                {
-                    files.push(read);
-                }
-            }
-        }
-
         SubmissionInputs {
             files,
             sources: source_names,
             listings,
+            unflattened: Vec::new(),
             missing_figures,
             missing_inputs,
             unreadable_sources,
@@ -2579,8 +2552,86 @@ impl TeXProjectResolver {
     }
 }
 
+/// The identity the PDF viewer keys a document by.
+pub(crate) fn pdf_identity(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
 fn is_readable_file(path: &Path) -> bool {
-    open_regular_file(path).is_ok()
+    DiskProbes::readable(path, || open_regular_file(path).is_ok())
+}
+
+/// Which paths exist and what they resolve to, kept while a project's file
+/// list stays the same. Inside `DiskProbes::reuse`, the project resolver
+/// answers from here, so a typing pause that changes no include resolves
+/// every link without touching the disk. Outside it every probe goes to disk.
+#[derive(Default)]
+struct DiskProbes {
+    key: Option<(PathBuf, u64)>,
+    active: bool,
+    readable: HashMap<PathBuf, bool>,
+    canonical: HashMap<PathBuf, PathBuf>,
+}
+
+thread_local! {
+    static DISK_PROBES: RefCell<DiskProbes> = RefCell::new(DiskProbes::default());
+}
+
+impl DiskProbes {
+    /// Runs `work` with the probes of `root` at `files_revision`; a new key
+    /// forgets every earlier answer.
+    fn reuse<R>(root: &Path, files_revision: u64, work: impl FnOnce() -> R) -> R {
+        let was_active = DISK_PROBES.with(|probes| {
+            let mut probes = probes.borrow_mut();
+            let key = (root.to_path_buf(), files_revision);
+            if probes.key.as_ref() != Some(&key) {
+                probes.readable.clear();
+                probes.canonical.clear();
+                probes.key = Some(key);
+            }
+            std::mem::replace(&mut probes.active, true)
+        });
+        let result = work();
+        DISK_PROBES.with(|probes| probes.borrow_mut().active = was_active);
+        result
+    }
+
+    fn readable(path: &Path, probe: impl FnOnce() -> bool) -> bool {
+        Self::remembered(path, |p| &mut p.readable, probe)
+    }
+
+    fn canonical(path: &Path, probe: impl FnOnce() -> PathBuf) -> PathBuf {
+        Self::remembered(path, |p| &mut p.canonical, probe)
+    }
+
+    fn remembered<V: Clone>(
+        path: &Path,
+        map: impl Fn(&mut DiskProbes) -> &mut HashMap<PathBuf, V>,
+        probe: impl FnOnce() -> V,
+    ) -> V {
+        let known = DISK_PROBES.with(|probes| {
+            let mut probes = probes.borrow_mut();
+            if !probes.active {
+                return Err(false);
+            }
+            map(&mut probes).get(path).cloned().ok_or(true)
+        });
+        match known {
+            Ok(value) => value,
+            Err(remember) => {
+                let value = probe();
+                if remember {
+                    DISK_PROBES.with(|probes| {
+                        map(&mut probes.borrow_mut()).insert(path.to_path_buf(), value.clone());
+                    });
+                }
+                value
+            }
+        }
+    }
 }
 
 pub(crate) use document_session_core::open_regular_file;
@@ -2752,7 +2803,7 @@ pub struct WorkspaceModel {
     /// Stamps issued `refreshBinding` calls — a build start or context
     /// switch bumps it, so a late `BindingRefreshed` for an old
     /// artifact/workspace is dropped instead of rebinding.
-    binding_refresh_seq: Cell<u64>,
+    binding_refresh_seq: Arc<std::sync::atomic::AtomicU64>,
     /// The `binding_refresh_seq` a post-build jump to the cursor waits for.
     /// A newer stamp retires the jump along with the refresh.
     jump_after_binding: Option<u64>,
@@ -2807,6 +2858,8 @@ pub struct WorkspaceModel {
     pub git_diff: Option<GitDiff>,
     /// Committed HEAD text for the active document (for editor gutter markers).
     pub git_head_text: Option<String>,
+    /// The document `git_head_text` was loaded for.
+    pub git_head_doc: Option<PathBuf>,
     pub git_head_request: std::cell::Cell<u64>,
     /// `gitExpandedCommits`/`gitCommitFiles`/`gitCommitFilesBusy` — graph
     /// rows expanded to list their changed files, and the lazy per-commit
@@ -2970,7 +3023,7 @@ impl WorkspaceModel {
             built_pdf_over_cap: Arc::default(),
             latest_built_pdf_name: None,
             synctex_binding: None,
-            binding_refresh_seq: Cell::new(0),
+            binding_refresh_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             jump_after_binding: None,
             synctex_query_seq: Cell::new(0),
             console_section: ConsoleSection::Assistant,
@@ -3004,6 +3057,7 @@ impl WorkspaceModel {
             save_failure: None,
             git_diff: None,
             git_head_text: None,
+            git_head_doc: None,
             git_head_request: std::cell::Cell::new(0),
             git_expanded_commits: std::collections::HashSet::new(),
             git_commit_files: HashMap::new(),
@@ -3495,7 +3549,7 @@ impl WorkspaceModel {
             // A disk change that landed while the first activation was in
             // flight had no registered session to update; check once now.
             if !was_open {
-                self.process_disk_change(&url, true);
+                self.process_disk_change(&url);
             }
             session
         }))
@@ -3727,13 +3781,6 @@ impl WorkspaceModel {
             return true;
         }
         let Some(root) = &self.project_url else { return false };
-        let Ok(data) = std::fs::read(remote.sync.mirror.manifest_path()) else {
-            return true;
-        };
-        let Ok(manifest) = serde_json::from_slice::<HashMap<String, String>>(&data) else {
-            return true;
-        };
-        let mut checked = HashSet::new();
         let candidates = self
             .registered_sessions
             .iter()
@@ -3742,26 +3789,9 @@ impl WorkspaceModel {
                 Self::relative_path(url, root)
                     .ok()
                     .map(|rel| rel.raw_value().to_string())
-            }));
-        for path in candidates {
-            if !checked.insert(path.clone()) || remote_core::RemoteSyncRules::is_excluded_path(&path) {
-                continue;
-            }
-            let url = root.join(&path);
-            let Ok(meta) = std::fs::symlink_metadata(&url) else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() >= remote_core::RemoteSyncRules::MAXIMUM_FILE_SIZE {
-                continue;
-            }
-            let Ok(bytes) = document_session_core::read_regular_file(&url, remote_core::RemoteSyncRules::MAXIMUM_FILE_SIZE) else {
-                return true;
-            };
-            if manifest.get(&path).map(String::as_str) != Some(remote_core::sha256_hex(&bytes).as_str()) {
-                return true;
-            }
-        }
-        false
+            }))
+            .collect::<Vec<_>>();
+        remote.sync.has_unsynced_changes(candidates.iter().map(String::as_str))
     }
 
     /// Remote Save uploads, then builds only when it commits a TeX build
@@ -3921,11 +3951,14 @@ impl WorkspaceModel {
     /// Window came forward: pull when the last pull is over a minute old
     /// (`pullRemoteIfStale`).
     pub fn pull_remote_if_stale(&mut self) {
+        // A pull during a remote build would download the outputs the build
+        // is still writing and make its own placement see them as an edit.
         let stale = self
             .remote
             .as_ref()
             .map(|r| {
-                !matches!(r.status, crate::remote::RemoteStatus::Syncing)
+                !self.is_building()
+                    && !matches!(r.status, crate::remote::RemoteStatus::Syncing)
                     && r.last_pull
                         .map(|t| t.elapsed() > std::time::Duration::from_secs(60))
                         .unwrap_or(true)
@@ -4060,6 +4093,7 @@ impl WorkspaceModel {
                     self.git_commit_files.clear();
                     self.git_commit_files_busy.clear();
         self.git_head_text = None;
+        self.git_head_doc = None;
         self.git_head_request.set(self.git_head_request.get().wrapping_add(1));
         self.git_stashes.clear();
         self.active_line_blame = None;
@@ -4410,7 +4444,7 @@ impl WorkspaceModel {
                 // held before: a clean one takes the saved text, one with
                 // unsaved edits gets a conflict to resolve.
                 if Self::relative_path(&url, &root).is_ok_and(|rel| rel != snapshot.path) {
-                    self.process_disk_change(&url, true);
+                    self.process_disk_change(&url);
                 }
                 self.activate_document(url, sink);
             }
@@ -4461,7 +4495,7 @@ impl WorkspaceModel {
     /// `processDiskChange` — clean sessions adopt disk content; dirty
     /// sessions always flag a conflict so unsaved typing is never silently
     /// overwritten. Explicitly changed paths also evict sidebar caches.
-    pub fn process_disk_change(&mut self, url: &Path, _confirm_overwrite: bool) {
+    pub fn process_disk_change(&mut self, url: &Path) {
         let Some(root) = self.project_url.clone() else { return };
         let norm_url = standardize(url.to_path_buf());
         // Evict caches for an explicitly changed path even when the file is
@@ -4700,7 +4734,7 @@ impl WorkspaceModel {
     /// `refreshAfterAgentActivity` — adopt agent edits and rescan the tree.
     /// Runs on the GTK thread after every agent turn and pull, so it reads
     /// only open files whose stamp moved and walks the tree on a worker.
-    pub fn refresh_after_agent_activity(&mut self, confirm_overwrite: bool) {
+    pub fn refresh_after_agent_activity(&mut self) {
         let Some(root) = self.project_url.clone() else { return };
         let open: HashSet<PathBuf> =
             self.registered_sessions.iter().map(|s| root.join(s.path().raw_value())).collect();
@@ -4710,7 +4744,7 @@ impl WorkspaceModel {
             if stamp.is_some() && self.agent_refresh_stamps.get(&url) == stamp.as_ref() {
                 continue;
             }
-            self.process_disk_change(&url, confirm_overwrite);
+            self.process_disk_change(&url);
             match stamp {
                 Some(stamp) => self.agent_refresh_stamps.insert(url, stamp),
                 None => self.agent_refresh_stamps.remove(&url),
@@ -4798,6 +4832,17 @@ impl WorkspaceModel {
         if let (Some(url), Some(snapshot)) = (&self.active_document_url, &self.document_snapshot) {
             open_texts.insert(standardize(url.clone()), snapshot.text.to_string());
         }
+        match self.project_url.clone() {
+            Some(root) => DiskProbes::reuse(&root, self.files_revision, || self.refresh_project_structure(open_texts, bib)),
+            None => self.refresh_project_structure(open_texts, bib),
+        }
+        self.structure_revision += 1;
+        if let Some(cb) = &mut self.on_structure_changed {
+            cb();
+        }
+    }
+
+    fn refresh_project_structure(&mut self, open_texts: HashMap<PathBuf, String>, bib: BibliographyUpdate) {
         self.project_resolver.reuse_unchanged(open_texts);
         // One dependency walk feeds both the index and the bibliography.
         let main = self.build_source_url().or_else(|| self.active_document_url.clone()).map(standardize);
@@ -4823,10 +4868,6 @@ impl WorkspaceModel {
             .chain(self.indexed_bibitems.iter().cloned())
             .collect();
         self.refresh_project_labels();
-        self.structure_revision += 1;
-        if let Some(cb) = &mut self.on_structure_changed {
-            cb();
-        }
     }
 
     /// Mirrors Swift `TeXProjectResolver.projectWordCount`: `main` and the
@@ -5252,7 +5293,7 @@ impl WorkspaceModel {
                 continue;
             }
             seen.insert(url.clone());
-            let source = match live.get(&standardize(url.clone())) {
+            let source = match live.get(url) {
                 Some(text) => TodoSource::Live(text.clone()),
                 None => TodoSource::Disk(file_stamp(url)),
             };
@@ -5449,7 +5490,7 @@ impl WorkspaceModel {
         if self.remote.is_some() {
             self.pending_disk_uploads.insert(url.to_path_buf());
         }
-        self.process_disk_change(url, true);
+        self.process_disk_change(url);
         DiskTransform::Saved
     }
 
@@ -6340,9 +6381,9 @@ impl WorkspaceModel {
                     .collect()
             })
             .unwrap_or_default();
-        let bibliography: Vec<BibTeXEntry> = match context.kind {
+        let bibliography: Vec<&BibTeXEntry> = match context.kind {
             language_core::CompletionContextKind::Citation => {
-                self.bibliography_items.iter().map(|item| item.entry.clone()).collect()
+                self.bibliography_items.iter().map(|item| &item.entry).collect()
             }
             _ => Vec::new(),
         };
@@ -6535,7 +6576,9 @@ impl WorkspaceModel {
 
     // ── SyncTeX ──
 
-    pub fn refresh_synctex_binding(&mut self, pdf_url: PathBuf) {
+    /// Binds SyncTeX to `pdf_url`; `pdf_bytes` are its contents when the
+    /// caller already read them, so the worker need not read them again.
+    pub fn refresh_synctex_binding(&mut self, pdf_url: PathBuf, pdf_bytes: Option<Arc<[u8]>>) {
         let Some(root) = self.project_url.clone() else {
             self.synctex_state = WorkspaceSyncTeXState::Unavailable(
                 "SyncTeX is unavailable until a successful build produces matching metadata."
@@ -6554,12 +6597,18 @@ impl WorkspaceModel {
         let main_relative = self
             .build_source_relative_path()
             .unwrap_or_else(|| "main.tex".into());
-        let id = self.binding_refresh_seq.get().wrapping_add(1);
-        self.binding_refresh_seq.set(id);
+        let id = self.binding_refresh_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+        let latest = self.binding_refresh_seq.clone();
         if let Some(sink) = self.sink() {
             std::thread::spawn(move || {
+                // One refresh at a time; one a newer publication superseded
+                // while it waited never starts.
+                let _turn = runner.binding_turn();
+                if latest.load(std::sync::atomic::Ordering::Relaxed) != id {
+                    return;
+                }
                 let result = runner
-                    .refresh_binding(&root, &pdf_url, &build_id, &main_relative)
+                    .refresh_binding(&root, &pdf_url, pdf_bytes.as_deref(), &build_id, &main_relative)
                     .map_err(|e| e.to_string());
                 let _ = sink.send(WorkspaceMessage::BindingRefreshed {
                     id,
@@ -6586,7 +6635,7 @@ impl WorkspaceModel {
     /// bound pdf is always the published artifact — restore binds the
     /// same candidate it displays, never mixed pairs.
     fn binding_response_current(&self, id: u64, root: &Path, pdf: &Path) -> bool {
-        id == self.binding_refresh_seq.get()
+        id == self.binding_refresh_seq.load(std::sync::atomic::Ordering::Relaxed)
             && self.project_url.as_deref() == Some(root)
             && self.published_pdf_url().as_deref() == Some(pdf)
     }
@@ -6643,14 +6692,10 @@ impl WorkspaceModel {
     /// mirrors `retained.artifact` for compiler output — the fetch handle
     /// paired with `build_state` bytes. An editing preview leaves it
     /// (and `build_state`) on the last compiler artifact.
-    fn set_retained_pdf(&mut self, artifact: String, source: String, bytes: impl Into<Arc<[u8]>>) {
+    /// `hash` is `pdf_identity` of `bytes`, which the caller may have taken
+    /// off the GTK thread.
+    fn set_retained_pdf(&mut self, artifact: String, source: String, bytes: impl Into<Arc<[u8]>>, hash: u64) {
         let pdf: Arc<[u8]> = bytes.into();
-        let hash = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            pdf.hash(&mut h);
-            h.finish()
-        };
         if !crate::embedded_preview::is_preview_artifact(&artifact) {
             self.latest_built_pdf_name = Some(artifact.clone());
         }
@@ -6794,7 +6839,7 @@ impl WorkspaceModel {
                 let source = self
                     .build_source_relative_path()
                     .unwrap_or_else(|| "main.tex".into());
-                self.set_retained_pdf(resolved, source, data.clone());
+                self.set_retained_pdf(resolved, source, data.clone(), pdf_identity(&data));
                 // Status stays honest: a failed run keeps `Failed` while
                 // the viewer still shows the retained artifact — only a
                 // neutral state is upgraded to Succeeded.
@@ -6815,7 +6860,7 @@ impl WorkspaceModel {
                 if !matches!(self.build_state, WorkspaceBuildState::Failed(_)) {
                     let usable = crate::synctex::companion_usable(&pdf);
                     if usable || keep_retained {
-                        self.refresh_synctex_binding(pdf);
+                        self.refresh_synctex_binding(pdf, None);
                     }
                     if !usable && !keep_retained {
                         self.arm_synctex_recovery();
@@ -6844,7 +6889,7 @@ impl WorkspaceModel {
     /// response can't mutate the new run's binding or cursor.
     pub fn invalidate_synctex_for_build(&mut self) {
         self.synctex_binding = None;
-        self.binding_refresh_seq.set(self.binding_refresh_seq.get().wrapping_add(1));
+        self.binding_refresh_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.synctex_query_seq.set(self.synctex_query_seq.get().wrapping_add(1));
         self.synctex_state = WorkspaceSyncTeXState::Unavailable(
             "SyncTeX will be refreshed after the build completes.".into(),
@@ -7151,7 +7196,7 @@ impl WorkspaceModel {
                     && !agreed.iter().any(|(seen, revision)| *seen == url && *revision == s.revision)
             });
             if edited_since {
-                self.process_disk_change(&url, true);
+                self.process_disk_change(&url);
             } else {
                 self.close_document(&url);
             }
@@ -7341,21 +7386,24 @@ impl WorkspaceModel {
     }
 
     /// Reads every `.tex` file in the project, using open buffer text when open.
-    pub fn project_tex_texts(&self) -> Vec<(PathBuf, String)> {
-        let mut out = Vec::new();
-        for url in &self.project_files {
-            if !Self::is_tex(url) {
-                continue;
-            }
-            let text = self
-                .open_session_snapshot(url)
-                .map(|s| s.text.to_string())
-                .or_else(|| read_text_capped(url));
-            if let Some(text) = text {
-                out.push((url.clone(), text));
-            }
+    /// Every project `.tex` file with its open session's text; a closed
+    /// file's text is read by the returned closure, off the GTK thread.
+    pub fn project_tex_texts(&self) -> impl FnOnce() -> Vec<(PathBuf, String)> + Send + 'static {
+        let sources: Vec<(PathBuf, Option<String>)> = self
+            .project_files
+            .iter()
+            .filter(|url| Self::is_tex(url))
+            .map(|url| (url.clone(), self.open_session_snapshot(url).map(|s| s.text.to_string())))
+            .collect();
+        move || {
+            sources
+                .into_iter()
+                .filter_map(|(url, open)| {
+                    let text = open.or_else(|| read_text_capped(&url))?;
+                    Some((url, text))
+                })
+                .collect()
         }
-        out
     }
 
     /// Applies an automated reference-update text replacement to a non-active
@@ -7817,8 +7865,7 @@ impl WorkspaceModel {
         self.live_edit_signature = None;
         self.live_context_key = None;
         // In-flight binding/query responses belong to the old context.
-        self.binding_refresh_seq
-            .set(self.binding_refresh_seq.get().wrapping_add(1));
+        self.binding_refresh_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.synctex_query_seq
             .set(self.synctex_query_seq.get().wrapping_add(1));
         if let Some(run) = self.active_run.take() {
@@ -7838,7 +7885,9 @@ impl WorkspaceModel {
     /// Open TeX-like buffers of the project: (absolute path, content hash,
     /// text, modified). Modified ones are the unsaved sources streamed to
     /// the helper; all of them form the SyncTeX source identity.
-    fn embedded_sessions(&self) -> Vec<(PathBuf, u64, String, bool)> {
+    /// Every open build input with its memoized content hash, and the text
+    /// of the modified ones: the helper reads clean ones from disk.
+    fn embedded_sessions(&self) -> Vec<(PathBuf, u64, Option<String>)> {
         let Some(root) = self.project_url.as_ref() else {
             return Vec::new();
         };
@@ -7847,20 +7896,20 @@ impl WorkspaceModel {
             .filter(|session| Self::is_build_input(Path::new(session.path().raw_value())))
             .map(|session| {
                 let snap = session.snapshot();
-                (
-                    root.join(snap.path.raw_value()),
-                    snap.content_hash().raw_value,
-                    snap.text.into(),
-                    snap.save_state != DocumentSaveState::Clean,
-                )
+                let text = (snap.save_state != DocumentSaveState::Clean).then(|| snap.text.into());
+                (root.join(session.path().raw_value()), session.content_hash().raw_value, text)
             })
             .collect()
     }
 
     fn embedded_identity(&self) -> crate::embedded_preview::BufferSnapshot {
-        self.embedded_sessions()
-            .into_iter()
-            .map(|(path, hash, _, _)| (path, hash))
+        let Some(root) = self.project_url.as_ref() else {
+            return Default::default();
+        };
+        self.registered_sessions
+            .iter()
+            .filter(|session| Self::is_build_input(Path::new(session.path().raw_value())))
+            .map(|session| (root.join(session.path().raw_value()), session.content_hash().raw_value))
             .collect()
     }
 
@@ -7931,11 +7980,10 @@ impl WorkspaceModel {
         };
         let Some(sink) = self.sink() else { return };
         let sessions = self.embedded_sessions();
-        let identity = sessions.iter().map(|(p, h, _, _)| (p.clone(), *h)).collect();
+        let identity = sessions.iter().map(|(p, h, _)| (p.clone(), *h)).collect();
         let buffers = sessions
             .into_iter()
-            .filter(|(_, _, _, modified)| *modified)
-            .map(|(path, hash, text, _)| (path, hash, text))
+            .filter_map(|(path, hash, text)| Some((path, hash, text?)))
             .collect();
         let build_command = store.settings.build.build_command(&self.build_command_text);
         let outcome = self.embedded.flush(crate::embedded_preview::UpdateContext {
@@ -7987,7 +8035,7 @@ impl WorkspaceModel {
         let source = self
             .build_source_relative_path()
             .unwrap_or_else(|| "main.tex".into());
-        self.set_retained_pdf(p.pdf.to_string_lossy().into_owned(), source, bytes);
+        self.set_retained_pdf(p.pdf.to_string_lossy().into_owned(), source, bytes, p.bytes_hash);
         self.bind_editing_preview(&p);
     }
 
@@ -7998,7 +8046,7 @@ impl WorkspaceModel {
         let current = self.embedded_identity();
         if p.synctex.is_some() && p.coherent && snapshot.as_ref() == Some(&current) {
             self.embedded.bound_snapshot = snapshot;
-            self.refresh_synctex_binding(p.pdf.clone());
+            self.refresh_synctex_binding(p.pdf.clone(), p.bytes.clone());
         } else {
             self.drop_editing_preview_binding();
         }
@@ -8010,8 +8058,7 @@ impl WorkspaceModel {
         }
         self.embedded.bound_snapshot = None;
         self.synctex_binding = None;
-        self.binding_refresh_seq
-            .set(self.binding_refresh_seq.get().wrapping_add(1));
+        self.binding_refresh_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.synctex_state = WorkspaceSyncTeXState::Unavailable(
             "SyncTeX becomes available when the editing preview catches up with your edits."
                 .into(),
@@ -8527,6 +8574,7 @@ impl WorkspaceModel {
                             output_pdf.to_string(),
                             run.source.clone(),
                             pdf.clone(),
+                            pdf_identity(&pdf),
                         );
                         let hash = self.retained_pdf.as_ref().map(|r| r.hash).unwrap_or(0);
                         self.build_state = WorkspaceBuildState::Succeeded {
@@ -8536,7 +8584,7 @@ impl WorkspaceModel {
                         };
                         if let Some(root) = self.project_url.clone() {
                             let pdf_url = root.join(output_pdf);
-                            self.refresh_synctex_binding(pdf_url.clone());
+                            self.refresh_synctex_binding(pdf_url.clone(), None);
                             // A live run only produced hidden outputs —
                             // the project file set didn't change.
                             if run.live.is_none() {
@@ -8555,7 +8603,7 @@ impl WorkspaceModel {
                             // The query needs this PDF's binding, which the
                             // refresh above is still loading.
                             self.jump_after_binding =
-                                jump_to_cursor.then(|| self.binding_refresh_seq.get());
+                                jump_to_cursor.then(|| self.binding_refresh_seq.load(std::sync::atomic::Ordering::Relaxed));
                             return Some(pdf_url);
                         }
                     }
@@ -8768,6 +8816,10 @@ impl WorkspaceModel {
         let command_text = command_text.trim();
         let magic = self.main_magic_comments();
         if !command_text.is_empty() {
+            // The final build applies `% !TeX program` to a preset only.
+            if Self::engine_stage_for_preset(command_text).is_none() {
+                return build_core::equation_exact::ExactEquationProfile::resolve(command_text);
+            }
             return build_core::equation_exact::ExactEquationProfile::resolve_with_magic(
                 command_text,
                 &magic,
@@ -8818,9 +8870,9 @@ impl WorkspaceModel {
     }
 
     /// Re-reads the active document from disk (editor toolbar reload button).
-    pub fn reload_active_document_from_disk(&mut self, confirm_overwrite: bool) {
+    pub fn reload_active_document_from_disk(&mut self) {
         if let Some(url) = self.active_document_url.clone() {
-            self.process_disk_change(&url, confirm_overwrite);
+            self.process_disk_change(&url);
         }
     }
 
@@ -8905,8 +8957,20 @@ impl WorkspaceModel {
     pub fn active_document_relative_path(&self) -> Option<String> {
         let url = self.active_document_url.as_ref()?;
         let root = self.project_url.as_ref()?;
-        Self::relative_path(url, root)
-            .ok()
+        // The footer asks on every keystroke and caret move; a document
+        // opened under the root names its path without a disk lookup.
+        let lexical = url.strip_prefix(root).ok().and_then(|relative| {
+            let parts = relative
+                .components()
+                .map(|c| match c {
+                    std::path::Component::Normal(part) => part.to_str(),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            NormalizedRelativePath::new(&parts.join("/")).ok()
+        });
+        lexical
+            .or_else(|| Self::relative_path(url, root).ok())
             .map(|p| p.raw_value().to_string())
     }
 
@@ -10398,8 +10462,8 @@ mod build_inputs {
         model.registered_sessions = vec![notes.clone(), figure];
         model.document_snapshot = Some(notes.snapshot());
         assert!(model.save_starts_build(), "a dirty .tikz saved with notes.md builds");
-        let streamed: Vec<_> = model.embedded_sessions().into_iter().map(|(path, _, text, dirty)| (path, text, dirty)).collect();
-        assert_eq!(streamed, [(root.join("figure.tikz"), "unsaved\n".to_string(), true)]);
+        let streamed: Vec<_> = model.embedded_sessions().into_iter().map(|(path, _, text)| (path, text)).collect();
+        assert_eq!(streamed, [(root.join("figure.tikz"), Some("unsaved\n".to_string()))]);
         assert!(model.is_embedded_key_source(&root.join("figure.tikz")));
         assert!(!model.is_embedded_key_source(&root.join("notes.md")));
 
@@ -10578,7 +10642,7 @@ mod wave2a_fixes {
         model.document_snapshot = Some(dirty);
 
         std::fs::write(&main, "saved line\n% formatted elsewhere\n").unwrap();
-        model.process_disk_change(&main, false);
+        model.process_disk_change(&main);
 
         let snap = model.document_snapshot.as_ref().unwrap();
         assert_eq!(snap.text.as_str(), "saved line\nUNSAVED TYPING\n");
@@ -10602,7 +10666,7 @@ mod wave2a_fixes {
 
         // Another program rewrites main.tex as Latin-1.
         std::fs::write(&main, b"caf\xe9\n").unwrap();
-        model.process_disk_change(&main, true);
+        model.process_disk_change(&main);
 
         let snap = model.document_snapshot.as_ref().unwrap();
         assert_eq!(snap.save_state, DocumentSaveState::Conflicted);
@@ -10682,6 +10746,18 @@ mod wave2a_fixes {
     }
 
     #[test]
+    fn disk_probes_are_reused_only_while_the_file_list_is_unchanged() {
+        let root = temp_dir("disk-probes");
+        let chapter = root.join("chapter.tex");
+        DiskProbes::reuse(&root, 1, || assert!(!is_readable_file(&chapter)));
+        std::fs::write(&chapter, "x").unwrap();
+        assert!(is_readable_file(&chapter), "outside a refresh every probe reads the disk");
+        DiskProbes::reuse(&root, 1, || assert!(!is_readable_file(&chapter)));
+        DiskProbes::reuse(&root, 2, || assert!(is_readable_file(&chapter)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn r6_28_r6_29_submission_inputs_handles_quoted_braced_uppercase_figures_and_extra_readers() {
         let root = temp_dir("r6-28-29");
         let main = root.join("main.tex");
@@ -10706,8 +10782,6 @@ mod wave2a_fixes {
         std::fs::write(root.join("terms.tex"), "% glossary\n").unwrap();
         std::fs::write(root.join("photo.JPG"), "JPG").unwrap();
         std::fs::write(root.join("data.csv"), "a,b\n1,2\n").unwrap();
-        std::fs::write(root.join("extra.dat"), "1 2\n").unwrap();
-        std::fs::write(root.join("main.fls"), "INPUT ./main.tex\nINPUT extra.dat\nINPUT main.aux\n").unwrap();
 
         let mut resolver = TeXProjectResolver::new();
         let bundle = resolver.submission_inputs(&main);
@@ -10717,10 +10791,9 @@ mod wave2a_fixes {
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .collect();
-        for expected in ["my fig.png", "fig.v1.png", "shot.PNG", "terms.tex", "photo.JPG", "data.csv", "extra.dat"] {
+        for expected in ["my fig.png", "fig.v1.png", "shot.PNG", "terms.tex", "photo.JPG", "data.csv"] {
             assert!(names.contains(expected), "bundle missing {expected}; got {names:?}");
         }
-        assert!(!names.contains("main.aux"), "generated .aux from .fls must not be bundled");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -10764,7 +10837,8 @@ mod wave2a_fixes {
     fn r6_33_has_pending_remote_uploads_is_false_when_clean_and_synced() {
         let root = temp_dir("r6-33");
         let mirror_dir = root.join("mirror");
-        let files_dir = mirror_dir.join("files");
+        let remote = make_remote_workspace(&mirror_dir);
+        let files_dir = remote.sync.mirror.root();
         std::fs::create_dir_all(&files_dir).unwrap();
         let main = files_dir.join("main.tex");
         std::fs::write(&main, "hello\n").unwrap();
@@ -10776,13 +10850,37 @@ mod wave2a_fixes {
         model.project_url = Some(files_dir.clone());
         model.project_files = vec![main.clone()];
         let session = open_session(&mut model, &files_dir, "main.tex", "hello\n");
-        model.remote = Some(make_remote_workspace(&mirror_dir));
+        model.remote = Some(remote);
 
         assert!(!model.has_pending_remote_uploads(), "clean synced project has no pending uploads");
+
+        std::fs::write(&main, "changed behind the editor\n").unwrap();
+        assert!(model.has_pending_remote_uploads(), "a file that differs from the manifest must require upload");
+        std::fs::write(&main, "hello\n").unwrap();
+        assert!(!model.has_pending_remote_uploads(), "back to the synced bytes");
 
         let _ = session.apply(DocumentMutation::ReplaceText("edited\n".into()), 0).unwrap();
         assert!(model.has_pending_remote_uploads(), "dirty session must require upload");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn focus_pull_waits_for_a_remote_build() {
+        let root = temp_dir("focus-pull");
+        let mut remote = make_remote_workspace(&root.join("mirror"));
+        remote.status = crate::remote::RemoteStatus::Synced;
+        let mut model = WorkspaceModel::new();
+        model.remote = Some(remote);
+        model.build_state = WorkspaceBuildState::Building;
+        model.pull_remote_if_stale();
+        assert!(
+            matches!(model.remote.as_ref().unwrap().status, crate::remote::RemoteStatus::Synced),
+            "a pull started while the device was building"
+        );
+        model.build_state = WorkspaceBuildState::Failed("stopped".into());
+        model.pull_remote_if_stale();
+        assert!(matches!(model.remote.as_ref().unwrap().status, crate::remote::RemoteStatus::Syncing));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -10949,8 +11047,8 @@ mod wave2a_fixes {
         // Same-length rewrite (even if mtime stays identical).
         std::fs::write(&ch, "% TODO: two\n").unwrap();
         std::fs::write(&refs, "@article{two, title={T}}\n").unwrap();
-        model.process_disk_change(&ch, true);
-        model.process_disk_change(&refs, true);
+        model.process_disk_change(&ch);
+        model.process_disk_change(&refs);
         model.refresh_structure();
 
         assert!(model.citation_keys.contains("two"), "bib cache should have evicted: {:?}", model.citation_keys);
@@ -11054,6 +11152,13 @@ mod wave2a_fixes {
         model.build_command_text = "latexmk -pdf -interaction=nonstopmode -synctex=1 {file}".into();
 
         let store = SettingsStore::new(crate::settings::Preferences::standard());
+        let profile = model.exact_equation_profile(&store).expect("profile");
+        assert_eq!(profile.engine, build_core::equation_exact::ExactEquationEngine::XeLaTeX);
+
+        // A custom command is built with the engine it names, whatever the
+        // leftover comment says.
+        std::fs::write(&main, "% !TeX program = pdflatex\n\\documentclass{article}\n").unwrap();
+        model.build_command_text = "xelatex -interaction=nonstopmode {file}".into();
         let profile = model.exact_equation_profile(&store).expect("profile");
         assert_eq!(profile.engine, build_core::equation_exact::ExactEquationEngine::XeLaTeX);
 

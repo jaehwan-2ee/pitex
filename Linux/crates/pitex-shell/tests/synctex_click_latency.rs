@@ -57,7 +57,7 @@ fn click_lookups_stay_under_budget_on_a_400_page_document() {
     let runner = SyncTeXRunner::new();
     let started = Instant::now();
     let binding = runner
-        .refresh_binding(&root, &root.join("main.pdf"), "latency", "main.tex")
+        .refresh_binding(&root, &root.join("main.pdf"), None, "latency", "main.tex")
         .unwrap();
     eprintln!("refresh_binding: {:?}", started.elapsed());
 

@@ -34,8 +34,6 @@ pub type SizeFormatter = Arc<dyn Fn(WindowSize) -> String + Sync + Send>;
 /// Everything the UI must run on its own thread. Queued by the proxy and
 /// drained via [`Session::drain_events`].
 pub enum SessionEvent {
-    /// Grid or cursor changed — repaint.
-    Wakeup,
     /// The shell process exited (`Some(code)`) or the event loop ended.
     Exited(Option<i32>),
     /// OSC 52: the shell wrote to a clipboard.
@@ -63,6 +61,11 @@ pub struct Proxy {
 
 impl EventListener for Proxy {
     fn send_event(&self, event: Event) {
+        let wake = || {
+            if let Some(wakeup) = self.wakeup.lock().unwrap().as_ref() {
+                wakeup();
+            }
+        };
         let event = match event {
             Event::PtyWrite(text) => {
                 if let Some(writer) = self.writer.lock().unwrap().as_ref() {
@@ -70,9 +73,8 @@ impl EventListener for Proxy {
                 }
                 return;
             }
-            Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => {
-                SessionEvent::Wakeup
-            }
+            // Grid or cursor changed: a repaint carries no data to queue.
+            Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => return wake(),
             Event::ChildExit(code) => SessionEvent::Exited(Some(code)),
             Event::Exit => SessionEvent::Exited(None),
             Event::ClipboardStore(ty, text) => SessionEvent::SetClipboard(ty, text),
@@ -84,9 +86,7 @@ impl EventListener for Proxy {
             Event::Bell => SessionEvent::Bell,
         };
         if self.events.send(event).is_ok() {
-            if let Some(wakeup) = self.wakeup.lock().unwrap().as_ref() {
-                wakeup();
-            }
+            wake();
         }
     }
 }

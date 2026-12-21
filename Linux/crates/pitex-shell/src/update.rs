@@ -600,14 +600,37 @@ fn install_zip(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, S
             reveal(downloaded);
             Err(e)
         })?;
+    let bundle = staging.join(crate::identity::current().windows_zip_root);
     let action = format!(
-        "& robocopy {} {} /E /IS /IT /NFL /NDL /NJH /NJS /NP /R:10 /W:1\nif ($LASTEXITCODE -ge 8) {{ throw \"Bundle copy failed: $LASTEXITCODE\" }}",
-        powershell_quote(&staging.join(crate::identity::current().windows_zip_root).to_string_lossy()),
+        "{}\n& robocopy {} {} /E /IS /IT /NFL /NDL /NJH /NJS /NP /R:10 /W:1\nif ($LASTEXITCODE -ge 8) {{ throw \"Bundle copy failed: $LASTEXITCODE\" }}",
+        windows_prune_script(&install_root, &bundle),
+        powershell_quote(&bundle.to_string_lossy()),
         powershell_quote(&install_root.to_string_lossy())
     );
     let exe = install_root.join("bin").join(crate::identity::current().windows_exe_name);
     let request = downloaded.parent().unwrap_or(staging.as_path());
     launch_windows_update(&staging, request, &exe, &current_exe, &action)
+}
+
+/// PowerShell that deletes the files `installed-files.txt` in `install_root`
+/// names and the new bundle's list does not: a copy over the old tree would
+/// leave modules the new release dropped, and plug-in folders load them.
+/// Names that leave the folder are ignored.
+#[cfg(any(windows, test))]
+fn windows_prune_script(install_root: &Path, bundle: &Path) -> String {
+    format!(
+        "$pitexOld = Join-Path {root} 'installed-files.txt'\n\
+         $pitexNew = Join-Path {bundle} 'installed-files.txt'\n\
+         if ((Test-Path -LiteralPath $pitexOld) -and (Test-Path -LiteralPath $pitexNew)) {{\n\
+         $pitexKeep = @{{}}; foreach ($name in Get-Content -LiteralPath $pitexNew) {{ $pitexKeep[$name.ToLowerInvariant()] = $true }}\n\
+         foreach ($name in Get-Content -LiteralPath $pitexOld) {{\n\
+         if (-not $name -or $pitexKeep.ContainsKey($name.ToLowerInvariant()) -or [IO.Path]::IsPathRooted($name) -or ($name -split '[\\\\/]' -contains '..')) {{ continue }}\n\
+         Remove-Item -LiteralPath (Join-Path {root} $name) -Force -ErrorAction SilentlyContinue\n\
+         }}\n\
+         }}",
+        root = powershell_quote(&install_root.to_string_lossy()),
+        bundle = powershell_quote(&bundle.to_string_lossy()),
+    )
 }
 
 #[cfg(any(windows, test))]
@@ -1036,6 +1059,34 @@ mod tests {
                 std::fs::remove_file(&launched).unwrap();
             } else { assert!(root.join("update.ps1.log").is_file()); }
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An upgrade deletes the files the old bundle listed and the new one
+    /// dropped, and nothing outside the install folder.
+    #[cfg(windows)]
+    #[test]
+    fn windows_upgrade_prunes_files_the_new_bundle_dropped() {
+        let root = scratch("prune");
+        let (install, bundle) = (root.join("install"), root.join("bundle"));
+        std::fs::create_dir_all(install.join("lib")).unwrap();
+        std::fs::create_dir_all(&bundle).unwrap();
+        for name in ["lib/old.dll", "lib/kept.dll", "user-notes.txt"] {
+            std::fs::write(install.join(name), "x").unwrap();
+        }
+        std::fs::write(root.join("outside.txt"), "x").unwrap();
+        std::fs::write(install.join("installed-files.txt"), "lib/old.dll\nlib/kept.dll\n../outside.txt\n").unwrap();
+        std::fs::write(bundle.join("installed-files.txt"), "lib/KEPT.dll\n").unwrap();
+        let status = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(windows_prune_script(&install, &bundle))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!install.join("lib/old.dll").exists());
+        assert!(install.join("lib/kept.dll").exists());
+        assert!(install.join("user-notes.txt").exists(), "a file no list names stays");
+        assert!(root.join("outside.txt").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

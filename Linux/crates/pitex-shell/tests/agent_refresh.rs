@@ -50,7 +50,7 @@ fn same_size_rewrites_in_one_tick_are_adopted() {
     let (mut p, main) = project("tick");
     for version in 1..=5 {
         std::fs::write(&main, format!("version {version}\n")).unwrap();
-        p.model.refresh_after_agent_activity(false);
+        p.model.refresh_after_agent_activity();
         assert_eq!(open_text(&p.model), format!("version {version}\n"));
     }
 }
@@ -64,15 +64,15 @@ fn a_settled_file_still_adopts_a_replace_that_keeps_size_and_mtime() {
     std::fs::write(&main, "version 1\n").unwrap();
     std::fs::File::options().write(true).open(&main).unwrap().set_modified(old).unwrap();
     std::thread::sleep(Duration::from_millis(2100));
-    p.model.refresh_after_agent_activity(false);
+    p.model.refresh_after_agent_activity();
     assert_eq!(open_text(&p.model), "version 1\n");
-    p.model.refresh_after_agent_activity(false);
+    p.model.refresh_after_agent_activity();
     // Like a pull: new bytes of the same size, the old mtime, renamed in.
     let incoming = p.root.join(".incoming");
     std::fs::write(&incoming, "version 2\n").unwrap();
     std::fs::File::options().write(true).open(&incoming).unwrap().set_modified(old).unwrap();
     std::fs::rename(&incoming, &main).unwrap();
-    p.model.refresh_after_agent_activity(false);
+    p.model.refresh_after_agent_activity();
     assert_eq!(open_text(&p.model), "version 2\n");
 }
 
@@ -82,7 +82,7 @@ fn files_an_agent_creates_join_the_project_after_the_walk() {
     let created = p.root.join("chapters/new.tex");
     std::fs::create_dir_all(created.parent().unwrap()).unwrap();
     std::fs::write(&created, "\\section{New}\n").unwrap();
-    p.model.refresh_after_agent_activity(false);
+    p.model.refresh_after_agent_activity();
     let revision = p.model.files_revision;
     loop {
         match p.rx.recv_timeout(Duration::from_secs(10)).expect("the walk reported back") {

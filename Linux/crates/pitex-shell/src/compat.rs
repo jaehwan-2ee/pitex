@@ -423,7 +423,6 @@ fn utf8_env_entries(
 /// Prefixes a Unix shell command with `cd -- <dir> &&` when a project directory
 /// is given so commands run in the active project even if the shell started in
 /// the app's launch directory or another project (R6-45).
-#[cfg(any(unix, test))]
 pub(crate) fn unix_command_in_dir(command: &str, dir: Option<&Path>) -> String {
     let Some(dir) = dir.and_then(|d| d.to_str()).filter(|s| !s.is_empty()) else {
         return command.to_string();
@@ -436,26 +435,59 @@ pub(crate) fn unix_command_in_dir(command: &str, dir: Option<&Path>) -> String {
     }
 }
 
-/// Windows counterpart of `unix_command_in_dir` for `cmd.exe` and PowerShell.
+/// The command language of a Windows terminal shell.
 #[cfg(any(windows, test))]
-pub(crate) fn windows_command_in_dir(command: &str, dir: Option<&Path>, powershell: bool) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsShell {
+    Cmd,
+    PowerShell,
+    /// Git Bash, MSYS2 shells: `cd -- '<dir>' && …`.
+    Posix,
+    /// WSL, Nushell, anything else: its own syntax, so commands go unprefixed.
+    Other,
+}
+
+/// Classifies the `customShellExecutable` setting by its file name; no
+/// setting means `%COMSPEC%`, cmd.exe.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_shell(program: Option<&str>) -> WindowsShell {
+    let Some(program) = program.map(str::trim).filter(|p| !p.is_empty()) else {
+        return WindowsShell::Cmd;
+    };
+    let name = program.rsplit(['\\', '/']).next().unwrap_or(program).to_ascii_lowercase();
+    match name.strip_suffix(".exe").unwrap_or(&name) {
+        "cmd" => WindowsShell::Cmd,
+        "powershell" | "pwsh" => WindowsShell::PowerShell,
+        "bash" | "sh" | "zsh" | "dash" | "ksh" | "mksh" | "fish" => WindowsShell::Posix,
+        _ => WindowsShell::Other,
+    }
+}
+
+/// Windows counterpart of `unix_command_in_dir`, in the language of `shell`.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_command_in_dir(command: &str, dir: Option<&Path>, shell: WindowsShell) -> String {
     let Some(dir) = dir.and_then(|d| d.to_str()).filter(|s| !s.is_empty()) else {
         return command.to_string();
     };
-    if powershell {
-        let quoted = format!("'{}'", dir.replace('\'', "''"));
-        if command.trim().is_empty() {
-            format!("Set-Location -LiteralPath {quoted}")
-        } else {
-            format!("Set-Location -LiteralPath {quoted}; {command}")
+    match shell {
+        WindowsShell::PowerShell => {
+            let quoted = format!("'{}'", dir.replace('\'', "''"));
+            if command.trim().is_empty() {
+                format!("Set-Location -LiteralPath {quoted}")
+            } else {
+                format!("Set-Location -LiteralPath {quoted}; {command}")
+            }
         }
-    } else {
-        let escaped = dir.replace('"', "\"\"");
-        if command.trim().is_empty() {
-            format!("cd /d \"{escaped}\"")
-        } else {
-            format!("cd /d \"{escaped}\" && {command}")
+        WindowsShell::Cmd => {
+            let escaped = dir.replace('"', "\"\"");
+            if command.trim().is_empty() {
+                format!("cd /d \"{escaped}\"")
+            } else {
+                format!("cd /d \"{escaped}\" && {command}")
+            }
         }
+        WindowsShell::Posix => unix_command_in_dir(command, Some(Path::new(dir))),
+        WindowsShell::Other => command.to_string(),
     }
 }
 
@@ -896,15 +928,20 @@ mod tests {
     }
 
     #[test]
-    fn windows_command_in_dir_formats_cmd_and_powershell() {
+    fn windows_command_in_dir_speaks_the_language_of_the_shell() {
+        let dir = Some(Path::new(r"C:\o'brien"));
+        let run = |program: Option<&str>| windows_command_in_dir("pdflatex main.tex", dir, windows_shell(program));
         assert_eq!(
-            windows_command_in_dir("pdflatex main.tex", Some(Path::new(r"C:\my paper")), false),
+            windows_command_in_dir("pdflatex main.tex", Some(Path::new(r"C:\my paper")), windows_shell(None)),
             r#"cd /d "C:\my paper" && pdflatex main.tex"#
         );
-        assert_eq!(
-            windows_command_in_dir("pdflatex main.tex", Some(Path::new(r"C:\o'brien")), true),
-            r"Set-Location -LiteralPath 'C:\o''brien'; pdflatex main.tex"
-        );
+        assert_eq!(run(Some(r"C:\Windows\System32\cmd.exe")), r#"cd /d "C:\o'brien" && pdflatex main.tex"#);
+        assert_eq!(run(Some("pwsh.exe")), r"Set-Location -LiteralPath 'C:\o''brien'; pdflatex main.tex");
+        assert_eq!(run(Some(r"C:\Program Files\PowerShell\7\pwsh.exe")), run(Some("powershell")));
+        assert_eq!(run(Some(r"C:\Program Files\Git\bin\bash.exe")), r"cd -- 'C:\o'\''brien' && pdflatex main.tex");
+        assert_eq!(run(Some(r"C:\msys64\usr\bin\zsh.exe")), run(Some("bash")));
+        assert_eq!(run(Some("wsl.exe")), "pdflatex main.tex");
+        assert_eq!(run(Some(r"C:\tools\nu.exe")), "pdflatex main.tex");
     }
 
     #[test]

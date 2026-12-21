@@ -92,29 +92,26 @@ impl WorkspaceTreeCache {
         self.focused_path = None;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn matches_key(
+    /// Whether the rendered tree had the same root, scan limit, build
+    /// targets and language: only then can its rows be kept.
+    fn matches_frame(
         &self,
         root: &Option<PathBuf>,
-        files: &[PathBuf],
-        dirs: &[PathBuf],
         scan_limited: bool,
         pinned_rel: &Option<String>,
         auto_rel: &Option<String>,
         lang: &str,
     ) -> bool {
-        let Some((k_root, k_files, k_dirs, k_limited, k_pinned, k_auto, k_lang)) =
-            self.tree_key.as_ref()
-        else {
+        let Some((k_root, _, _, k_limited, k_pinned, k_auto, k_lang)) = self.tree_key.as_ref() else {
             return false;
         };
-        k_root == root
-            && k_limited == &scan_limited
-            && k_pinned == pinned_rel
-            && k_auto == auto_rel
-            && k_lang == lang
-            && k_files.as_slice() == files
-            && k_dirs.as_slice() == dirs
+        k_root == root && k_limited == &scan_limited && k_pinned == pinned_rel && k_auto == auto_rel && k_lang == lang
+    }
+
+    fn matches_files(&self, files: &[PathBuf], dirs: &[PathBuf]) -> bool {
+        self.tree_key
+            .as_ref()
+            .is_some_and(|(_, k_files, k_dirs, ..)| k_files.as_slice() == files && k_dirs.as_slice() == dirs)
     }
 }
 
@@ -317,83 +314,14 @@ pub(crate) fn render_workspace_tree(
     let mut cache_ref = state.workspace_tree_cache.borrow_mut();
     let cache = &mut *cache_ref;
     let same_list = cache.list.upgrade().as_ref() == Some(list);
-    if same_list
-        && cache.matches_key(
-            &root,
-            &state.model.project_files,
-            &state.model.project_dirs,
-            state.model.project_scan_limited,
-            &pinned_rel,
-            &auto_rel,
-            lang,
-        )
-    {
+    let keeps_rows = same_list
+        && cache.matches_frame(&root, state.model.project_scan_limited, &pinned_rel, &auto_rel, lang);
+    let same_files = keeps_rows && cache.matches_files(&state.model.project_files, &state.model.project_dirs);
+    if same_files && cache.collapsed == state.model.collapsed_project_dirs {
+        // Fast path: file switch, selection, or focus move — update CSS
+        // classes on the changed rows in place without rebuilding the tree.
         state.workspace_selection.prune(&cache.all_paths);
-        if cache.collapsed == state.model.collapsed_project_dirs {
-            // Fast path: file switch, selection, or focus move — update CSS
-            // classes on the changed rows in place without rebuilding the tree.
-            sync_workspace_row_classes(cache, active_rel, &state.workspace_selection);
-            return;
-        }
-        // Only folder collapse state changed: remove hidden descendants,
-        // flip disclosure arrows, and insert newly expanded descendants in place.
-        let mut flat = Vec::new();
-        flatten_visible_nodes(&cache.tree, 0, &state.model.collapsed_project_dirs, &mut flat);
-        let new_visible_set: HashSet<&str> = flat.iter().map(|(n, _)| n.path.as_str()).collect();
-        let removed: Vec<String> = cache
-            .rows
-            .keys()
-            .filter(|p| !new_visible_set.contains(p.as_str()))
-            .cloned()
-            .collect();
-        for path in removed {
-            if let Some((lbr, _)) = cache.rows.remove(&path) {
-                list.remove(&lbr);
-            }
-        }
-        let mut visible_order = Vec::with_capacity(flat.len());
-        let mut dir_set = HashSet::new();
-        let offset = i32::from(state.model.project_scan_limited);
-        for (idx, (node, depth)) in flat.iter().enumerate() {
-            visible_order.push(node.path.clone());
-            if node.is_directory {
-                dir_set.insert(node.path.clone());
-            }
-            if let Some((_, row)) = cache.rows.get(&node.path) {
-                if node.is_directory {
-                    let is_collapsed = state.model.collapsed_project_dirs.contains(&node.path);
-                    let was_collapsed = cache.collapsed.contains(&node.path);
-                    if is_collapsed != was_collapsed {
-                        if let Some(disclosure) = row.first_child().and_downcast::<gtk4::Image>() {
-                            disclosure.set_icon_name(Some(if is_collapsed {
-                                "pan-end-symbolic"
-                            } else {
-                                "pan-down-symbolic"
-                            }));
-                        }
-                    }
-                }
-            } else {
-                let is_collapsed =
-                    node.is_directory && state.model.collapsed_project_dirs.contains(&node.path);
-                let (lbr, row) = build_workspace_row(
-                    node,
-                    *depth,
-                    &root,
-                    is_collapsed,
-                    pinned_rel.as_deref(),
-                    auto_rel.as_deref(),
-                    active_rel.as_deref(),
-                    &state.workspace_selection,
-                );
-                list.insert(&lbr, offset + idx as i32);
-                cache.rows.insert(node.path.clone(), (lbr, row));
-            }
-        }
-        cache.collapsed = state.model.collapsed_project_dirs.clone();
         sync_workspace_row_classes(cache, active_rel, &state.workspace_selection);
-        state.workspace_visible_order = visible_order;
-        state.workspace_dir_set = dir_set;
         return;
     }
 
@@ -406,82 +334,119 @@ pub(crate) fn render_workspace_tree(
         auto_rel.clone(),
         lang.to_string(),
     );
-
-    while let Some(row) = list.row_at_index(0) {
-        list.remove(&row);
+    if !same_files {
+        let mut seen_files = HashSet::new();
+        let rel_files: Vec<String> = state
+            .model
+            .project_files
+            .iter()
+            .filter_map(|url| root.as_deref().and_then(|r| fast_relative_posix(url, r)))
+            .filter(|rel| seen_files.insert(rel.clone()))
+            .collect();
+        let mut seen_dirs = HashSet::new();
+        let rel_dirs: Vec<String> = state
+            .model
+            .project_dirs
+            .iter()
+            .filter_map(|url| root.as_deref().and_then(|r| fast_relative_posix(url, r)))
+            .filter(|rel| seen_dirs.insert(rel.clone()))
+            .collect();
+        let tree = project_feature::build_project_file_tree_with_dirs(&rel_files, &rel_dirs);
+        if keeps_rows {
+            // A path that turned from a file into a folder (or back) needs a new row.
+            let mut old_kinds = HashMap::new();
+            collect_kinds(&cache.tree, &mut old_kinds);
+            let mut new_kinds = HashMap::new();
+            collect_kinds(&tree, &mut new_kinds);
+            cache.rows.retain(|path, (lbr, _)| {
+                let keep = new_kinds.get(path) == old_kinds.get(path);
+                if !keep {
+                    list.remove(lbr);
+                }
+                keep
+            });
+        } else {
+            while let Some(row) = list.row_at_index(0) {
+                list.remove(&row);
+            }
+            cache.rows.clear();
+            cache.collapsed.clear();
+            if state.model.project_scan_limited {
+                let note = gtk4::Label::new(Some(&crate::l10n::tr(lang, "sidebar.scan_limited")));
+                note.add_css_class("dim-label");
+                note.set_wrap(true);
+                note.set_xalign(0.0);
+                note.set_margin_start(8);
+                note.set_margin_end(8);
+                note.set_margin_top(6);
+                note.set_margin_bottom(6);
+                list.append(&note);
+            }
+        }
+        let mut existing = HashSet::new();
+        collect_all_paths(&tree, &mut existing);
+        cache.tree = tree;
+        cache.all_paths = existing;
+        cache.tree_key = Some(tree_key);
+        cache.list.set(Some(list));
     }
-    cache.rows.clear();
-    state.workspace_visible_order.clear();
-    state.workspace_dir_set.clear();
+    state.workspace_selection.prune(&cache.all_paths);
 
-    let mut seen_files = HashSet::new();
-    let rel_files: Vec<String> = state
-        .model
-        .project_files
-        .iter()
-        .filter_map(|url| root.as_deref().and_then(|r| fast_relative_posix(url, r)))
-        .filter(|rel| seen_files.insert(rel.clone()))
-        .collect();
-    let mut seen_dirs = HashSet::new();
-    let rel_dirs: Vec<String> = state
-        .model
-        .project_dirs
-        .iter()
-        .filter_map(|url| root.as_deref().and_then(|r| fast_relative_posix(url, r)))
-        .filter(|rel| seen_dirs.insert(rel.clone()))
-        .collect();
-
-    if state.model.project_scan_limited {
-        let note = gtk4::Label::new(Some(&crate::l10n::tr(lang, "sidebar.scan_limited")));
-        note.add_css_class("dim-label");
-        note.set_wrap(true);
-        note.set_xalign(0.0);
-        note.set_margin_start(8);
-        note.set_margin_end(8);
-        note.set_margin_top(6);
-        note.set_margin_bottom(6);
-        list.append(&note);
-    }
-
-    let tree = project_feature::build_project_file_tree_with_dirs(&rel_files, &rel_dirs);
-    let mut existing = HashSet::new();
-    collect_all_paths(&tree, &mut existing);
-    state.workspace_selection.prune(&existing);
-
+    // Keep the rows of paths still visible, remove the others, flip
+    // disclosure arrows, and insert only the rows that are new.
     let mut flat = Vec::new();
-    flatten_visible_nodes(&tree, 0, &state.model.collapsed_project_dirs, &mut flat);
+    flatten_visible_nodes(&cache.tree, 0, &state.model.collapsed_project_dirs, &mut flat);
+    let new_visible_set: HashSet<&str> = flat.iter().map(|(n, _)| n.path.as_str()).collect();
+    cache.rows.retain(|path, (lbr, _)| {
+        let keep = new_visible_set.contains(path.as_str());
+        if !keep {
+            list.remove(lbr);
+        }
+        keep
+    });
     let mut visible_order = Vec::with_capacity(flat.len());
     let mut dir_set = HashSet::new();
-    for (node, depth) in flat {
+    let offset = i32::from(state.model.project_scan_limited);
+    for (idx, (node, depth)) in flat.iter().enumerate() {
         visible_order.push(node.path.clone());
         if node.is_directory {
             dir_set.insert(node.path.clone());
         }
-        let is_collapsed =
-            node.is_directory && state.model.collapsed_project_dirs.contains(&node.path);
-        let (lbr, row) = build_workspace_row(
-            node,
-            depth,
-            &root,
-            is_collapsed,
-            pinned_rel.as_deref(),
-            auto_rel.as_deref(),
-            active_rel.as_deref(),
-            &state.workspace_selection,
-        );
-        list.append(&lbr);
-        cache.rows.insert(node.path.clone(), (lbr, row));
+        let is_collapsed = node.is_directory && state.model.collapsed_project_dirs.contains(&node.path);
+        if let Some((_, row)) = cache.rows.get(&node.path) {
+            if node.is_directory && is_collapsed != cache.collapsed.contains(&node.path) {
+                if let Some(disclosure) = row.first_child().and_downcast::<gtk4::Image>() {
+                    disclosure.set_icon_name(Some(if is_collapsed { "pan-end-symbolic" } else { "pan-down-symbolic" }));
+                }
+            }
+        } else {
+            let (lbr, row) = build_workspace_row(
+                node,
+                *depth,
+                &root,
+                is_collapsed,
+                pinned_rel.as_deref(),
+                auto_rel.as_deref(),
+                active_rel.as_deref(),
+                &state.workspace_selection,
+            );
+            list.insert(&lbr, offset + idx as i32);
+            cache.rows.insert(node.path.clone(), (lbr, row));
+        }
     }
+    cache.collapsed = state.model.collapsed_project_dirs.clone();
+    sync_workspace_row_classes(cache, active_rel, &state.workspace_selection);
     state.workspace_visible_order = visible_order;
     state.workspace_dir_set = dir_set;
-    cache.list.set(Some(list));
-    cache.tree_key = Some(tree_key);
-    cache.tree = tree;
-    cache.all_paths = existing;
-    cache.collapsed = state.model.collapsed_project_dirs.clone();
-    cache.active_path = active_rel;
-    cache.selected_paths = state.workspace_selection.selected_paths().into_iter().collect();
-    cache.focused_path = state.workspace_selection.focus().map(str::to_string);
+}
+
+fn collect_kinds(nodes: &[project_feature::ProjectFileNode], out: &mut HashMap<String, bool>) {
+    for node in nodes {
+        out.insert(node.path.clone(), node.is_directory);
+        if let Some(children) = &node.children {
+            collect_kinds(children, out);
+        }
+    }
 }
 
 fn collect_all_paths(nodes: &[project_feature::ProjectFileNode], out: &mut HashSet<String>) {
@@ -1573,10 +1538,7 @@ impl AppState {
         self.install_watchers();
 
         if offer_ref_update {
-            let updates = self.compute_reference_updates(moves);
-            if !updates.is_empty() {
-                self.prompt_reference_updates(updates);
-            }
+            self.offer_reference_updates(moves.to_vec());
         }
     }
 
@@ -1602,20 +1564,35 @@ impl AppState {
         self.attach_session(session);
     }
 
-    pub fn compute_reference_updates(
-        &self,
-        moves: &[(PathBuf, PathBuf)],
-    ) -> Vec<FileReferenceUpdate> {
-        let Some(root) = self.model.project_url.as_ref() else {
-            return Vec::new();
+    /// Reads the closed `.tex` files and plans the reference updates on a
+    /// worker, then asks; the prompt re-checks each file before it writes.
+    fn offer_reference_updates(&self, moves: Vec<(PathBuf, PathBuf)>) {
+        let Some(root) = self.model.project_url.clone() else {
+            return;
         };
         let build_root_dir = self
             .model
             .build_source_url()
             .and_then(|u| u.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| root.clone());
-        let tex_files = self.model.project_tex_texts();
-        workspace_ops::plan_reference_updates(moves, &build_root_dir, &tex_files)
+        let read_texts = self.model.project_tex_texts();
+        glib::spawn_future_local(async move {
+            let Ok(updates) = gio::spawn_blocking(move || {
+                workspace_ops::plan_reference_updates(&moves, &build_root_dir, &read_texts())
+            })
+            .await
+            else {
+                return;
+            };
+            if updates.is_empty() {
+                return;
+            }
+            with_app_state_mut(move |st| {
+                if st.model.project_url.as_ref() == Some(&root) {
+                    st.prompt_reference_updates(updates);
+                }
+            });
+        });
     }
 
     #[allow(deprecated)]
@@ -1752,7 +1729,7 @@ impl AppState {
         let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
         let work_root = root.clone();
         let started = self.run_file_op(
-            remote.is_some(),
+            true,
             move || {
                 let root = work_root;
                 Ok(top
@@ -1910,7 +1887,7 @@ impl AppState {
         let agreed = self.model.open_revisions_under(&abs_paths);
         let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
         self.run_file_op(
-            remote.is_some(),
+            true,
             move || {
                 // One item at a time: a failed item must not hide the ones already trashed.
                 let mut trashed = Vec::new();
@@ -2343,7 +2320,7 @@ impl AppState {
         let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
         let (ops, work_root) = (ops.to_vec(), root.clone());
         self.run_file_op(
-            remote.is_some(),
+            true,
             move || {
                 let (moved, error) = match remote {
                     Some(sync) => {
@@ -2669,6 +2646,49 @@ mod gtk_tests {
         assert_eq!(fast_relative_posix(&real, root).as_deref(), Some("x\u{FFFD}.tex"));
     }
 
+    /// A file added to or removed from the project changes only its own
+    /// row: the others stay the same widgets, in the order a full build gives.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn a_changed_file_set_keeps_the_other_rows() {
+        adw::init().unwrap();
+        let root = PathBuf::from("/project");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new(
+            crate::settings::SettingsStore::new(crate::settings::Preferences::standard()),
+            tx,
+            "tree".into(),
+        );
+        st.model.project_url = Some(root.clone());
+        st.model.project_dirs = vec![root.join("ch")];
+        st.model.project_files = vec![root.join("main.tex"), root.join("ch/one.tex"), root.join("zeta.bib")];
+        let names = |list: &gtk4::ListBox| -> Vec<String> {
+            (0..)
+                .map_while(|i| list.row_at_index(i))
+                .filter_map(|row| row.child().map(|c| c.widget_name().to_string()))
+                .collect()
+        };
+        let list = gtk4::ListBox::new();
+        render_workspace_tree(&list, &mut st, "en");
+        let row_of = |list: &gtk4::ListBox, name: &str| {
+            (0..).map_while(|i| list.row_at_index(i)).find(|row| {
+                row.child().is_some_and(|c| c.widget_name() == format!("ws-row:{name}"))
+            })
+        };
+        let main_row = row_of(&list, "main.tex").unwrap();
+
+        st.model.project_files.push(root.join("ch/two.tex"));
+        st.model.project_files.retain(|f| !f.ends_with("zeta.bib"));
+        render_workspace_tree(&list, &mut st, "en");
+        assert_eq!(row_of(&list, "main.tex").unwrap(), main_row);
+        let fresh = gtk4::ListBox::new();
+        render_workspace_tree(&fresh, &mut st, "en");
+        assert_eq!(names(&list), names(&fresh));
+        assert!(names(&list).contains(&"ws-row:ch/two.tex".to_string()), "{:?}", names(&list));
+        assert!(!names(&list).contains(&"ws-row:zeta.bib".to_string()), "{:?}", names(&list));
+        st.shutdown_agent();
+    }
+
     fn isolate_xdg(root: &Path) -> PathBuf {
         let data_home = root.join("xdg-data");
         std::fs::create_dir_all(root).unwrap();
@@ -2917,6 +2937,7 @@ mod gtk_tests {
         state
             .borrow_mut()
             .handle_workspace_drop(vec![project.join("appendix/proof.tex")], project.join("chapters"));
+        drive("in-tree move settled", Duration::from_secs(5), &|| !file_op_running());
         assert!(!project.join("appendix/proof.tex").exists());
         assert!(project.join("chapters/proof.tex").is_file());
         assert!(state
@@ -2977,7 +2998,7 @@ mod gtk_tests {
         }
         // A buffer in conflict with an external change is resolved before it moves.
         std::fs::write(project.join("chapters/context.tex"), "\\section{Changed elsewhere}\n").unwrap();
-        state.borrow_mut().model.process_disk_change(&project.join("chapters/context.tex"), true);
+        state.borrow_mut().model.process_disk_change(&project.join("chapters/context.tex"));
         assert_eq!(
             state.borrow().model.document_snapshot.as_ref().unwrap().save_state,
             document_session_core::DocumentSaveState::Conflicted
@@ -2993,6 +3014,7 @@ mod gtk_tests {
         state
             .borrow_mut()
             .workspace_duplicate_entries(&["chapters/background.tex".to_string()]);
+        drive("duplicate settled", Duration::from_secs(5), &|| !file_op_running());
         assert!(project.join("chapters/background copy.tex").is_file());
         state
             .borrow_mut()
@@ -3074,6 +3096,7 @@ mod gtk_tests {
             is_dir: false,
             seen: None,
         };
+        crate::app_ui::LAST_TOAST.take();
         let moved = state.borrow_mut().apply_workspace_move(
             &[
                 op(project.join("chapters/vanished.tex"), project.join("appendix/vanished.tex")),
@@ -3082,7 +3105,9 @@ mod gtk_tests {
             ConflictChoice::Skip,
             false,
         );
-        assert!(moved.is_err(), "{moved:?}");
+        assert!(moved.is_ok(), "the move runs off the GTK thread: {moved:?}");
+        drive("half-failed move settled", Duration::from_secs(5), &|| !file_op_running());
+        assert!(!crate::app_ui::LAST_TOAST.take().is_empty(), "the failed item must be reported");
         assert!(project.join("appendix/proof.tex").is_file());
         let open = state.borrow().model.open_documents.clone();
         assert!(open.contains(&standardize(project.join("appendix/proof.tex"))), "{open:?}");
@@ -3107,10 +3132,13 @@ mod gtk_tests {
         let toast = crate::app_ui::LAST_TOAST.take();
         assert!(!toast.is_empty(), "the failed item must be reported");
 
+        crate::app_ui::LAST_TOAST.take();
         assert!(state
             .borrow_mut()
             .workspace_trash_entries(&["chapters/vanished.tex".to_string(), "appendix/proof.tex".to_string()])
-            .is_err());
+            .is_ok());
+        drive("half-failed trash settled", Duration::from_secs(5), &|| !file_op_running());
+        assert!(!crate::app_ui::LAST_TOAST.take().is_empty(), "the failed item must be reported");
         assert!(!project.join("appendix/proof.tex").exists());
         let open = state.borrow().model.open_documents.clone();
         assert!(!open.contains(&standardize(project.join("appendix/proof.tex"))), "{open:?}");

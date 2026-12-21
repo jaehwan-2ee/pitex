@@ -1198,6 +1198,7 @@ fn last_path_component(path: &str) -> String {
 /// ```text
 /// <store>/<slug>/remote.json              — which device/folder this mirrors
 /// <store>/<slug>/manifest.json            — content hashes at the last sync
+/// <store>/<slug>/remote-stats.json        — device stat → hash, to skip rehashing
 /// <store>/<slug>/work/                    — transfer staging
 /// <store>/<slug>/project/<folder name>/   — the project root the editor opens
 /// ```
@@ -1251,6 +1252,9 @@ impl RemoteMirror {
     }
     pub fn manifest_path(&self) -> PathBuf {
         self.directory.join("manifest.json")
+    }
+    pub fn remote_stats_path(&self) -> PathBuf {
+        self.directory.join("remote-stats.json")
     }
     pub fn work_dir(&self) -> PathBuf {
         self.directory.join("work")
@@ -1830,17 +1834,20 @@ pub mod remote_scripts {
     /// the `-ef` check and our rename (microseconds) is still replaced —
     /// closing that needs renameat2/renamex_np, which sh cannot reach.
     pub fn commit_upload() -> String {
-        commit_upload_script(false)
+        commit_upload_script(false, false)
     }
 
-    /// Like `commit_upload()`, but preserves the replaced regular file's
-    /// permission bits onto the staged temp file before renaming it over the
-    /// target so uploads do not reset remote modes (e.g. `0664`, `0755`).
+    /// The script uploads run: like `commit_upload()`, but it preserves the
+    /// replaced regular file's permission bits onto the staged temp file
+    /// before renaming it over the target, so uploads do not reset remote
+    /// modes (e.g. `0664`, `0755`), and it reports `E/` for anything at the
+    /// path that is not a regular file (a FIFO or device), which hashing
+    /// would block on forever.
     pub(super) fn commit_upload_preserving_mode() -> String {
-        commit_upload_script(true)
+        commit_upload_script(true, true)
     }
 
-    fn commit_upload_script(preserve_mode: bool) -> String {
+    pub(super) fn commit_upload_script(preserve_mode: bool, regular_files_only: bool) -> String {
         let setup = [
             r#"cd -- "$1" || exit 3"#.to_string(),
             HASH_COMMAND.to_string(),
@@ -1864,6 +1871,11 @@ pub mod remote_scripts {
             r#"a "$p"; v=$?"#.to_string(),
             r#"if [ $v = 1 ]; then printf 'E/%s\n' "$p"; continue; fi"#.to_string(),
             r#"if [ -L "$p" ] || [ -d "$p" ]; then printf 'C/%s\n' "$p"; continue; fi"#.to_string(),
+            if regular_files_only {
+                r#"if [ -e "$p" ] && [ ! -f "$p" ]; then printf 'E/%s\n' "$p"; continue; fi"#.to_string()
+            } else {
+                String::new()
+            },
             r#"case $p in */*) d=${p%/*} ;; *) d=. ;; esac"#.to_string(),
             r#"if [ $v = 2 ]; then mkdir -p -- "$d" || { printf 'E/%s\n' "$p"; continue; }; fi"#.to_string(),
             // Beside the target, so the final rename stays on one filesystem.
@@ -1876,6 +1888,7 @@ pub mod remote_scripts {
             r#"elif [ "$b" != - ]; then printf 'C/%s\n' "$p"; elif ln -- "$w" "$p" 2>/dev/null; then if [ "$p" -ef "$w" ]; then printf 'U/%s\n' "$p"; else rm -f -- "$p/${w##*/}"; printf 'C/%s\n' "$p"; fi; elif [ -e "$p" ] || [ -L "$p" ]; then printf 'C/%s\n' "$p"; else f; fi"#.to_string(),
             r#"rm -f -- ${w:+"$w"} ${o:+"$o"}; w=; o="#.to_string(),
         ];
+        let per_file: Vec<String> = per_file.into_iter().filter(|step| !step.is_empty()).collect();
         format!(
             "{}; while IFS= read -r l; do {}; done < \"$t/expect\"",
             setup.join("; "),
@@ -2164,8 +2177,15 @@ impl RemoteSync {
     pub fn new(mirror: RemoteMirror, client: SshClient, gate: Option<Arc<dyn MirrorWriteGate>>) -> Self {
         let manifest = std::fs::read(mirror.manifest_path())
             .ok()
-            .and_then(|data| serde_json::from_slice::<HashMap<String, String>>(&data).ok())
+            .and_then(|data| serde_json::from_slice::<HashMap<String, String>>(&data).ok());
+        // The device hashes were taken against that manifest's baseline: with
+        // no manifest the mirror starts over, so they start over too.
+        let remote_stats = manifest
+            .as_ref()
+            .and_then(|_| std::fs::read(mirror.remote_stats_path()).ok())
+            .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
+        let manifest = manifest.unwrap_or_default();
         Self {
             mirror,
             client,
@@ -2175,7 +2195,7 @@ impl RemoteSync {
                 conflicts: BTreeSet::new(),
                 #[cfg(windows)]
                 clashing: HashSet::new(),
-                remote_stats: HashMap::new(),
+                remote_stats,
             })),
             local_cache: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -2283,7 +2303,17 @@ impl RemoteSync {
                 local.insert(path, hash);
             }
         }
-        let plan = SyncPlanner::pull(&remote, &inner.manifest, &local);
+        let mut plan = SyncPlanner::pull(&remote, &inner.manifest, &local);
+        // `local` omits a path that is absent and one that is present but
+        // cannot be hashed (too large, unreadable, a symlink). Only the
+        // first may be filled from the device.
+        let (download, occupied): (Vec<String>, Vec<String>) = plan
+            .download
+            .drain(..)
+            .partition(|path| local.contains_key(path) || !self.local_unhashable(path));
+        plan.download = download;
+        plan.conflicts.extend(occupied);
+        plan.conflicts.sort();
         // Windows: remote paths the mirror cannot hold (reserved names,
         // trailing dots/spaces) are per-file failures, and paths colliding
         // under case folding are per-file failures too — never conflicts:
@@ -2427,7 +2457,10 @@ impl RemoteSync {
                 // ran makes this a conflict instead of a loss. The bytes are
                 // rehashed: an edit can keep the cached size and mtime.
                 sync.drop_local_cache(path);
-                if sync.local_hash(path).as_deref() != local.get(path).map(String::as_str) {
+                let current = sync.local_hash(path);
+                if current.as_deref() != local.get(path).map(String::as_str)
+                    || (current.is_none() && sync.local_unhashable(path))
+                {
                     inner.conflicts.insert(path.clone());
                     continue;
                 }
@@ -2443,6 +2476,7 @@ impl RemoteSync {
                     continue;
                 }
                 inner.manifest.insert(path.clone(), file.hash.clone());
+                sync.remember_local_hash(path, &file.hash);
                 inner.conflicts.remove(path);
                 report.downloaded.push(path.clone());
             }
@@ -2461,6 +2495,10 @@ impl RemoteSync {
             }
             sync.save_manifest(inner)
         })?;
+        // Best effort: a lost cache only costs the next launch a rehash.
+        if let Ok(bytes) = serde_json::to_vec(&inner.remote_stats) {
+            let _ = write_atomic(&self.mirror.remote_stats_path(), &bytes);
+        }
         report.conflicts = inner.conflicts.iter().cloned().collect();
         #[cfg(windows)]
         failed.extend(blocked);
@@ -3062,10 +3100,7 @@ impl RemoteSync {
             });
         }
         let mut inner = lock(&self.inner);
-        #[cfg(windows)]
-        let case_only = from.eq_ignore_ascii_case(to);
-        #[cfg(not(windows))]
-        let case_only = false;
+        let case_only = cfg!(windows) && names_fold_together(from, to);
         if !case_only {
             if !replace {
                 if self.contained_url(to, false).is_some_and(|local| item_exists(&local)) {
@@ -3426,6 +3461,17 @@ impl RemoteSync {
         Ok(())
     }
 
+    /// A regular file at `path` that differs from the manifest. One of 50 MB
+    /// or more can never be uploaded, so it is local-only and never counts.
+    fn has_unuploaded_content(&self, inner: &SyncInner, path: &str, meta: &std::fs::Metadata) -> bool {
+        if meta.len() >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
+            return false;
+        }
+        self.drop_local_cache(path);
+        let hash = self.local_hash(path);
+        hash.is_none() || hash.as_deref() != inner.manifest.get(path).map(String::as_str)
+    }
+
     /// Returns mirror paths at or under `path` that have unuploaded local
     /// content (absent from `manifest` or hashed differently from `manifest`).
     fn unuploaded_mirror_files(&self, inner: &SyncInner, path: &str) -> Vec<String> {
@@ -3437,9 +3483,7 @@ impl RemoteSync {
         };
         let mut dirty = Vec::new();
         if meta.is_file() {
-            self.drop_local_cache(path);
-            let hash = self.local_hash(path);
-            if hash.is_none() || hash.as_deref() != inner.manifest.get(path).map(String::as_str) {
+            if self.has_unuploaded_content(inner, path, &meta) {
                 dirty.push(path.to_string());
             }
             return dirty;
@@ -3474,9 +3518,7 @@ impl RemoteSync {
                     continue;
                 };
                 let rel_path = parts.join("/");
-                self.drop_local_cache(&rel_path);
-                let hash = self.local_hash(&rel_path);
-                if hash.is_none() || hash.as_deref() != inner.manifest.get(&rel_path).map(String::as_str) {
+                if self.has_unuploaded_content(inner, &rel_path, &meta) {
                     dirty.push(rel_path);
                 }
             }
@@ -3977,15 +4019,59 @@ impl RemoteSync {
             }
         }
         let hash = sha256_hex_file(&url)?;
-        lock(&self.local_cache).insert(
-            path.to_string(),
-            LocalCacheEntry {
-                size,
-                modified,
-                hash: hash.clone(),
-            },
-        );
+        // A write in the same clock tick as this read would keep size and
+        // mtime: remember only a stamp old enough to have settled.
+        let settled = std::time::SystemTime::now()
+            .duration_since(modified)
+            .is_ok_and(|age| age >= std::time::Duration::from_secs(1));
+        if settled {
+            lock(&self.local_cache).insert(
+                path.to_string(),
+                LocalCacheEntry {
+                    size,
+                    modified,
+                    hash: hash.clone(),
+                },
+            );
+        }
         Some(hash)
+    }
+
+    /// Whether any of `paths` (mirror-relative) differs from the saved
+    /// manifest, or the manifest cannot be read. Cheap enough for the UI
+    /// thread: it never waits for a transfer, and a file whose size and
+    /// modification time still match the stamp of the hash this engine took
+    /// is not read again.
+    pub fn has_unsynced_changes<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> bool {
+        let Some(manifest) = std::fs::read(self.mirror.manifest_path())
+            .ok()
+            .and_then(|data| serde_json::from_slice::<HashMap<String, String>>(&data).ok())
+        else {
+            return true;
+        };
+        let mut checked = HashSet::new();
+        for path in paths {
+            if !checked.insert(path) || RemoteSyncRules::is_excluded_path(path) {
+                continue;
+            }
+            let Some(url) = self.contained_url(path, false) else { continue };
+            let Ok(meta) = std::fs::symlink_metadata(&url) else { continue };
+            if !meta.is_file() || meta.len() >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
+                continue;
+            }
+            if self.local_hash(path).as_deref() != manifest.get(path).map(String::as_str) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A file or symlink sits at `path` although `local_hash` has no hash
+    /// for it: too large, unreadable or not regular.
+    fn local_unhashable(&self, path: &str) -> bool {
+        self.contained_url(path, false).is_some_and(|url| {
+            std::fs::symlink_metadata(&url).is_ok_and(|meta| !meta.is_dir() || is_reparse_point(&meta))
+        })
     }
 
     /// Every mirrored local file (same exclusions as the remote listing).
@@ -4061,6 +4147,22 @@ impl RemoteSync {
         Ok(())
     }
 
+    /// Records `hash` as the content of the file just placed at `path`, so
+    /// `has_unsynced_changes` need not read it back.
+    fn remember_local_hash(&self, path: &str, hash: &str) {
+        let Some(metadata) = self
+            .contained_url(path, false)
+            .and_then(|url| std::fs::metadata(url).ok())
+        else {
+            return;
+        };
+        let Ok(modified) = metadata.modified() else { return };
+        lock(&self.local_cache).insert(
+            path.to_string(),
+            LocalCacheEntry { size: metadata.len(), modified, hash: hash.to_string() },
+        );
+    }
+
     fn drop_local_cache(&self, path: &str) {
         lock(&self.local_cache).remove(path);
     }
@@ -4088,6 +4190,12 @@ fn remote_io_json(error: serde_json::Error) -> SshError {
         status: -1,
         message: error.to_string(),
     }
+}
+
+/// Whether two paths are one name once case is folded the way NTFS folds it
+/// (all of Unicode, as `pull` compares them).
+fn names_fold_together(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 fn item_exists(url: &Path) -> bool {
@@ -5095,6 +5203,13 @@ mod git_tests {
     }
 
     #[test]
+    fn case_only_renames_fold_non_ascii_names() {
+        assert!(names_fold_together("Übung.tex", "übung.tex"));
+        assert!(names_fold_together("Main.tex", "main.TEX"));
+        assert!(!names_fold_together("Übung.tex", "uebung.tex"));
+    }
+
+    #[test]
     fn local_path_maps_repo_at_remote_root() {
         let mirror = mirror("/srv/repo");
         assert_eq!(
@@ -5441,5 +5556,114 @@ mod git_tests {
         assert!(remote_root.join("chapters/intro.tex").is_file(), "file must never be permanently deleted");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod regular_file_script_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    /// Runs `script` with `root` as `$1` and `input` on stdin; `None` if it
+    /// is still running after five seconds (then it is killed).
+    fn run_bounded(script: &str, root: &Path, input: &[u8]) -> Option<String> {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script, "pitex"])
+            .arg(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(input).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Some(String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned())
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pitex-r7m03-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mkfifo(path: &Path) {
+        assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+    }
+
+    /// A FIFO that replaced a synced file on the device is refused by an
+    /// upload at once instead of blocking it on the hash read.
+    #[test]
+    fn an_upload_over_a_named_pipe_is_refused_without_blocking() {
+        let base = scratch("upload");
+        let (root, package) = (base.join("project"), base.join("package"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(package.join("data")).unwrap();
+        mkfifo(&root.join("chapter.tex"));
+        std::fs::write(root.join("plain.tex"), "old").unwrap();
+        std::fs::write(package.join("data/chapter.tex"), "new").unwrap();
+        std::fs::write(package.join("data/plain.tex"), "new").unwrap();
+        let new = sha256_hex(b"new");
+        std::fs::write(
+            package.join("expect"),
+            format!("{0} {new} chapter.tex\n{0} {new} plain.tex\n", sha256_hex(b"old")),
+        )
+        .unwrap();
+        let archive = base.join("upload.tar");
+        assert!(Command::new("tar")
+            .arg("-cf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&package)
+            .args(["expect", "data"])
+            .status()
+            .unwrap()
+            .success());
+        let output = run_bounded(&remote_scripts::commit_upload_preserving_mode(), &root, &std::fs::read(&archive).unwrap())
+            .expect("the upload blocked on a named pipe");
+        let mut lines: Vec<&str> = output.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["E/chapter.tex", "U/plain.tex"]);
+        use std::os::unix::fs::FileTypeExt;
+        assert!(std::fs::symlink_metadata(root.join("chapter.tex")).unwrap().file_type().is_fifo());
+        assert_eq!(std::fs::read_to_string(root.join("plain.tex")).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_probe_of_a_named_pipe_reports_it_unavailable_without_blocking() {
+        let root = scratch("probe");
+        mkfifo(&root.join("chapter.tex"));
+        let output = run_bounded(&remote_scripts::probe_regular_files(), &root, b"chapter.tex\n")
+            .expect("the probe blocked on a named pipe");
+        assert_eq!(output, "E/chapter.tex\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Once the Swift side ships its regular-file fixtures, both
+    /// platforms must emit them byte for byte.
+    #[test]
+    fn regular_file_scripts_match_the_swift_fixtures_when_present() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../Fixtures/expected/remote-scripts");
+        for (name, script) in [
+            ("probeRegularFiles.sh", remote_scripts::probe_regular_files()),
+            ("commitUploadRegularFiles.sh", remote_scripts::commit_upload_script(false, true)),
+        ] {
+            if let Ok(expected) = std::fs::read(dir.join(name)) {
+                assert_eq!(script.as_bytes(), expected.as_slice(), "{name}");
+            }
+        }
     }
 }

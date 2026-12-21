@@ -430,7 +430,7 @@ fn a_read_only_project_refuses_every_project_wide_write() {
     // Keep Mine of a conflicted tab is a session write too.
     activate(&mut model, &draft);
     std::fs::write(&draft, "external\n").unwrap();
-    model.process_disk_change(&draft, true);
+    model.process_disk_change(&draft);
     assert_eq!(model.document_snapshot.as_ref().unwrap().save_state, DocumentSaveState::Conflicted);
     model.resolve_conflict(false);
     assert_eq!(model.save_failure.take().as_deref(), Some(READ_ONLY_PROJECT));

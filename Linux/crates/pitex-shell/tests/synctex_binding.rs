@@ -37,7 +37,7 @@ fn the_binding_reads_the_file_synctex_reads() {
     gz.finish().unwrap();
 
     let binding = SyncTeXRunner::new()
-        .refresh_binding(&root, &root.join("main.pdf"), "open-order", "main.tex")
+        .refresh_binding(&root, &root.join("main.pdf"), None, "open-order", "main.tex")
         .unwrap();
     let mut sources: Vec<&str> = binding.source_paths.keys().map(String::as_str).collect();
     sources.sort_unstable();

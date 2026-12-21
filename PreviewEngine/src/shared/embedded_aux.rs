@@ -76,11 +76,34 @@ pub fn default_extension_for_kind(kind: u32) -> Option<&'static str> {
     }
 }
 
-static PROJECT_PATHS: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+/// The engine's project folders and the keys it has already resolved, so a
+/// file the engine opens on every pass costs one `realpath` walk per update.
+struct EngineKeys {
+    root: String,
+    main_dir: String,
+    keys: BTreeMap<String, String>,
+}
+
+static ENGINE_KEYS: std::sync::Mutex<EngineKeys> = std::sync::Mutex::new(EngineKeys {
+    root: String::new(),
+    main_dir: String::new(),
+    keys: BTreeMap::new(),
+});
 
 pub fn set_project_paths(root: &str, main_dir: &str) {
-    if let Ok(mut guard) = PROJECT_PATHS.lock() {
-        *guard = Some((root.to_string(), main_dir.to_string()));
+    if let Ok(mut guard) = ENGINE_KEYS.lock() {
+        *guard = EngineKeys {
+            root: root.to_string(),
+            main_dir: main_dir.to_string(),
+            keys: BTreeMap::new(),
+        };
+    }
+}
+
+/// Files and links may have changed on disk; resolve every key again.
+pub fn forget_engine_keys() {
+    if let Ok(mut guard) = ENGINE_KEYS.lock() {
+        guard.keys.clear();
     }
 }
 
@@ -151,27 +174,57 @@ pub fn canonical_vfs_key(root: &str, main_dir: &str, raw_path: &str) -> String {
 }
 
 pub fn canonical_vfs_key_for_engine(raw_path: &str) -> String {
-    let (root, main_dir) = PROJECT_PATHS
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .unwrap_or_default();
-    canonical_vfs_key(&root, &main_dir, raw_path)
+    let Ok(mut guard) = ENGINE_KEYS.lock() else {
+        return canonical_vfs_key("", "", raw_path);
+    };
+    if let Some(key) = guard.keys.get(raw_path) {
+        return key.clone();
+    }
+    let key = canonical_vfs_key(&guard.root, &guard.main_dir, raw_path);
+    guard.keys.insert(raw_path.to_string(), key.clone());
+    key
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GenerationBudgetExceeded {
     IdleTimeout,
-    WallTimeBudget,
+    NoNewPage,
     PageBudget,
+}
+
+/// When the running pass last shipped a new page. A long document keeps
+/// shipping pages; a loop that never ships one stalls.
+#[derive(Copy, Clone, Debug)]
+pub struct PageProgress {
+    pages: i32,
+    at_ms: i64,
+}
+
+impl PageProgress {
+    pub const fn new() -> Self {
+        Self { pages: 0, at_ms: 0 }
+    }
+
+    /// A restarted or rerun pass ships its pages again from the first.
+    pub fn restart(&mut self, now_ms: i64) {
+        *self = Self { pages: 0, at_ms: now_ms };
+    }
+
+    /// Milliseconds since the page count last grew.
+    pub fn stalled_ms(&mut self, pages: i32, now_ms: i64) -> i64 {
+        if pages > self.pages {
+            *self = Self { pages, at_ms: now_ms };
+        }
+        now_ms - self.at_ms
+    }
 }
 
 pub fn check_generation_budget(
     idle_ms: i64,
-    elapsed_ms: i64,
+    stalled_ms: i64,
     pages: i32,
     max_idle_ms: i64,
-    max_wall_ms: i64,
+    max_stalled_ms: i64,
     max_pages: i32,
 ) -> Option<GenerationBudgetExceeded> {
     if max_idle_ms > 0 && idle_ms > max_idle_ms {
@@ -180,10 +233,16 @@ pub fn check_generation_budget(
     if max_pages > 0 && pages > max_pages {
         return Some(GenerationBudgetExceeded::PageBudget);
     }
-    if max_wall_ms > 0 && elapsed_ms > max_wall_ms {
-        return Some(GenerationBudgetExceeded::WallTimeBudget);
+    if max_stalled_ms > 0 && stalled_ms > max_stalled_ms {
+        return Some(GenerationBudgetExceeded::NoNewPage);
     }
     None
+}
+
+/// Every intermediate publication converts the whole document again, so the
+/// wait before the next one grows with what the last conversion cost.
+pub fn intermediate_publish_interval_ms(min_interval_ms: i64, last_conversion_ms: i64) -> i64 {
+    min_interval_ms.max(4 * last_conversion_ms)
 }
 
 pub const MAX_AUX_READ_BYTES: usize = 16 * 1024 * 1024;
@@ -1248,29 +1307,7 @@ fn bibliography(
     if let Some((document, _)) = control {
         bibliography_control::sourcemap(&mut all, document, &mut result.warnings);
     }
-    // Resolve crossref/xdata without mutating the input database.
-    for _ in 0..8 {
-        let previous = all.clone();
-        for e in all.values_mut() {
-            for parent in ["xdata", "crossref"] {
-                for key in field(e, parent)
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-                {
-                    if let Some(p) = previous.get(&key) {
-                        for (k, v) in &p.fields {
-                            if k != "crossref" && k != "xdata" {
-                                e.fields.entry(k.clone()).or_insert(v.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    inherit_parent_fields(&mut all);
     let mut cited = Vec::new();
     let mut seen = BTreeSet::new();
     let mut all_cited = false;
@@ -1475,6 +1512,41 @@ fn bibliography(
     };
     result.files.insert(output, bbl);
 }
+/// Resolve crossref/xdata without mutating the input database. Chains are
+/// followed up to eight levels; a round that inherits nothing ends it.
+fn inherit_parent_fields(all: &mut BTreeMap<String, Entry>) {
+    let parents = |e: &Entry| {
+        ["xdata", "crossref"]
+            .into_iter()
+            .flat_map(|parent| field(e, parent).split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    if all.values().all(|e| parents(e).is_empty()) {
+        return;
+    }
+    for _ in 0..8 {
+        let previous = all.clone();
+        let mut inherited = false;
+        for e in all.values_mut() {
+            for key in parents(e) {
+                if let Some(p) = previous.get(&key) {
+                    for (k, v) in &p.fields {
+                        if k != "crossref" && k != "xdata" && !e.fields.contains_key(k) {
+                            e.fields.insert(k.clone(), v.clone());
+                            inherited = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !inherited {
+            break;
+        }
+    }
+}
 fn option_value(s: &str, key: &str) -> Option<String> {
     for (position, _) in s.match_indices(key) {
         if position > 0 && s.as_bytes()[position - 1].is_ascii_alphanumeric() {
@@ -1512,15 +1584,7 @@ fn bibtex_bbl(entries: &[Entry], style: &str, natbib: bool) -> String {
                 .filter(|c| c.is_alphabetic())
                 .take(3)
                 .collect::<String>();
-            let year = field(e, "year");
-            format!(
-                "[{letters}{}]",
-                if year.len() >= 2 {
-                    &year[year.len() - 2..]
-                } else {
-                    year
-                }
-            )
+            format!("[{letters}{}]", year_suffix(field(e, "year")))
         } else {
             String::new()
         };
@@ -1636,16 +1700,12 @@ fn alpha_label(e: &Entry) -> String {
             .take(3)
             .collect()
     };
-    let year = bib_year(e);
-    let suffix = year
-        .chars()
-        .rev()
-        .take(2)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<String>();
-    format!("{family}{suffix}")
+    format!("{family}{}", year_suffix(&bib_year(e)))
+}
+/// The last two characters of a year, as alpha labels show it.
+fn year_suffix(year: &str) -> &str {
+    let start = year.char_indices().rev().nth(1).map_or(0, |(i, _)| i);
+    &year[start..]
 }
 fn biblatex_bbl(
     entries: &[Entry],
@@ -2439,6 +2499,17 @@ mod tests {
         assert!(p.contains("\\{x\\}"));
     }
     #[test]
+    fn alpha_fallback_labels_keep_multibyte_years_whole() {
+        let map: BTreeMap<String, String> = BTreeMap::from([
+            ("main.tex".into(), r"\cite{a}\cite{b}\cite{c}\bibliographystyle{alpha}\bibliography{refs}".into()),
+            ("refs.bib".into(), "@book{a,author={Jane Doe},year={2020年}} @book{b,author={Max Roe},year={２０２１}} @book{c,author={Ann Poe},year={7}}".into()),
+        ]);
+        let bbl = &prepare("main.tex", |s| map.get(s).cloned()).files["main.bbl"];
+        assert!(bbl.contains("\\bibitem[Doe0年]{a}"), "{bbl}");
+        assert!(bbl.contains("\\bibitem[Roe２１]{b}"), "{bbl}");
+        assert!(bbl.contains("\\bibitem[Poe7]{c}"), "{bbl}");
+    }
+    #[test]
     fn source_citation_order_and_crossref() {
         let map:BTreeMap<String,String>=BTreeMap::from([
             ("main.tex".into(),r"\usepackage{natbib}\citet{second}\cite{first}\bibliographystyle{unsrtnat}\bibliography{refs}".into()),
@@ -2448,6 +2519,17 @@ mod tests {
         assert!(bbl.find("{second}").unwrap() < bbl.find("{first}").unwrap());
         assert!(bbl.contains("2025"));
         assert!(bbl.contains("Press"));
+    }
+    #[test]
+    fn crossref_chains_inherit_through_every_level() {
+        let map: BTreeMap<String, String> = BTreeMap::from([
+            ("main.tex".into(), r"\usepackage{natbib}\cite{paper}\bibliographystyle{unsrtnat}\bibliography{refs}".into()),
+            ("refs.bib".into(), r"@inproceedings{paper,title={Paper},crossref={proc}} @proceedings{proc,booktitle={Proceedings},crossref={series}} @book{series,year=2023,publisher={Series Press}}".into()),
+        ]);
+        let bbl = &prepare("main.tex", |s| map.get(s).cloned()).files["main.bbl"];
+        assert!(bbl.contains("Proceedings"), "{bbl}");
+        assert!(bbl.contains("Series Press"), "{bbl}");
+        assert!(bbl.contains("2023"), "{bbl}");
     }
     #[test]
     fn minted_aliases_options_and_inline() {
@@ -2853,6 +2935,37 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn engine_keys_follow_a_retargeted_link_after_a_rescan() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!(
+            "pitex-engine-keys-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for folder in ["draft", "final"] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+            fs::write(dir.join(folder).join("intro.tex"), folder).unwrap();
+        }
+        symlink(dir.join("draft"), dir.join("current")).unwrap();
+        let root = fs::canonicalize(&dir).unwrap().to_string_lossy().into_owned();
+        set_project_paths(&root, &root);
+        assert_eq!(canonical_vfs_key_for_engine("current/intro.tex"), "draft/intro.tex");
+
+        fs::remove_file(dir.join("current")).unwrap();
+        symlink(dir.join("final"), dir.join("current")).unwrap();
+        // Within one update the engine keeps the key it resolved.
+        assert_eq!(canonical_vfs_key_for_engine("current/intro.tex"), "draft/intro.tex");
+        forget_engine_keys();
+        assert_eq!(canonical_vfs_key_for_engine("current/intro.tex"), "final/intro.tex");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
     #[test]
     fn canonical_vfs_key_resolves_symlink_aliases_to_override_identity() {
         use std::fs;
@@ -2897,7 +3010,7 @@ mod tests {
     }
 
     #[test]
-    fn check_generation_budget_enforces_idle_wall_and_page_limits() {
+    fn check_generation_budget_enforces_idle_stall_and_page_limits() {
         assert_eq!(
             check_generation_budget(1_000, 5_000, 100, 20_000, 30_000, 5_000),
             None
@@ -2915,10 +3028,43 @@ mod tests {
             check_generation_budget(0, 2_500, 5_001, 20_000, 30_000, 5_000),
             Some(GenerationBudgetExceeded::PageBudget)
         );
-        // Infinite loop making forward progress without shipping pages still trips wall-time budget.
+        // A loop that keeps the engine busy without shipping a page stalls.
         assert_eq!(
             check_generation_budget(0, 30_001, 10, 20_000, 30_000, 5_000),
-            Some(GenerationBudgetExceeded::WallTimeBudget)
+            Some(GenerationBudgetExceeded::NoNewPage)
         );
+    }
+
+    #[test]
+    fn long_documents_that_keep_shipping_pages_never_stall() {
+        let mut progress = PageProgress::new();
+        progress.restart(0);
+        // 110 pages at 200 ms each, then a second pass after a rerun.
+        for page in 1..=110 {
+            let now = page as i64 * 200;
+            assert_eq!(progress.stalled_ms(page, now), 0);
+        }
+        assert_eq!(progress.stalled_ms(110, 22_000 + 29_000), 29_000);
+        progress.restart(51_000);
+        for page in 1..=110 {
+            let now = 51_000 + page as i64 * 200;
+            let stalled = progress.stalled_ms(page, now);
+            assert_eq!(
+                check_generation_budget(0, stalled, page, 20_000, 30_000, 5_000),
+                None
+            );
+        }
+        // Nothing new for longer than the limit is a stall.
+        let stalled = progress.stalled_ms(110, 51_000 + 22_000 + 30_001);
+        assert_eq!(
+            check_generation_budget(0, stalled, 110, 20_000, 30_000, 5_000),
+            Some(GenerationBudgetExceeded::NoNewPage)
+        );
+    }
+
+    #[test]
+    fn intermediate_publications_back_off_with_conversion_cost() {
+        assert_eq!(intermediate_publish_interval_ms(350, 6), 350);
+        assert_eq!(intermediate_publish_interval_ms(350, 254), 1_016);
     }
 }
