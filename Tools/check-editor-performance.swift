@@ -352,7 +352,9 @@ do {
     var old = try slice(read("Fixtures/baselines/v1.5.0/\(path).txt"), from: "final class MinimapOverlayView:", to: "/// Ghost-text layer")
     old = old.replacingOccurrences(of: "MinimapOverlayView", with: "BaselineMinimapOverlayView")
     path = "Packages/TexCore/Sources/LanguageCore/CompletionContext.swift"
+    // CompletionContext reads the document's line break from TeXSourceScan.
     let completion = try read(path).components(separatedBy: "extension LanguageIndex")[0]
+        + stripImports(try read("Packages/TexCore/Sources/LanguageCore/TeXSourceScan.swift")) + "\n"
     var prior = try slice(read("Fixtures/baselines/v1.5.0/\(path).txt"), from: "public enum CompletionContextDetector", to: "extension LanguageIndex")
     prior = prior.replacingOccurrences(of: "CompletionContextDetector", with: "BaselineCompletionContextDetector")
     try temporary("pitex-editor-check-") { root in
