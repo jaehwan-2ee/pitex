@@ -19,6 +19,11 @@ use linux_platform::LinuxWorkspaceOpener as PlatformWorkspaceOpener;
 use windows_platform::WindowsWorkspaceOpener as PlatformWorkspaceOpener;
 
 use app_ports::WorkspaceOpening;
+
+/// This computer's Trash, for what only an SSH project's mirror holds.
+fn trash_locally(urls: &[PathBuf]) -> Result<(), String> {
+    PlatformWorkspaceOpener.trash_items(urls).map_err(|e| e.to_string())
+}
 use crate::app_ui::{with_app_state_mut, with_state_mut, AppState, UiHandles, UI};
 use crate::model::{standardize, ConsoleSection, WorkspaceModel};
 use crate::workspace_ops::{
@@ -1468,7 +1473,7 @@ impl AppState {
             remote.is_some(),
             move || match remote {
                 Some(sync) => sync
-                    .move_entry(&work_old, &work_new, false)
+                    .move_entry(&work_old, &work_new, None)
                     .map(|_| join_rel(&root, &work_new))
                     .map_err(|e| e.to_string()),
                 None => workspace_ops::rename_entry(&work_old_abs, &valid, &root).map_err(|e| e.to_string()),
@@ -1894,7 +1899,7 @@ impl AppState {
                 let mut error = None;
                 for (rel, abs) in top.iter().zip(abs_paths) {
                     let result = match &remote {
-                        Some(sync) => sync.trash_entry(rel).map_err(|e| e.to_string()),
+                        Some(sync) => sync.trash_entry(rel, &trash_locally).map_err(|e| e.to_string()),
                         None => PlatformWorkspaceOpener
                             .trash_items(std::slice::from_ref(&abs))
                             .map_err(|e| e.to_string()),
@@ -2258,7 +2263,7 @@ impl AppState {
                     return Ok((created, error.map(|e| e.to_string())));
                 };
                 let ((created, error), pushed) =
-                    workspace_ops::execute_remote_copy_in(&sync, &work_root, &ops, policy);
+                    workspace_ops::execute_remote_copy_in(&sync, &work_root, &ops, policy, &trash_locally);
                 // The upload's conflicts and failure land like any other push.
                 if let (Some(result), Some(sink)) = (pushed, sink) {
                     let root = sync.mirror.directory.clone();
@@ -2324,7 +2329,7 @@ impl AppState {
             move || {
                 let (moved, error) = match remote {
                     Some(sync) => {
-                        workspace_ops::execute_remote_move(&sync, &work_root, &ops, policy)
+                        workspace_ops::execute_remote_move(&sync, &work_root, &ops, policy, &trash_locally)
                     }
                     None => workspace_ops::execute_move(&ops, policy, &mut |existing| {
                         PlatformWorkspaceOpener

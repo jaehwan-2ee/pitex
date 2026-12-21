@@ -2443,6 +2443,9 @@ unsafe extern "C" fn apply_update() {
         published_pages_this_pass = 0 as ::core::ffi::c_int;
         txp_engine_step(engine, true_0 != 0);
         generation_start_ms = now_ms();
+        // The last full conversion of the previous generation must not delay the
+        // first intermediate page of this one; the adaptive gap starts after it.
+        last_publish_cost_ms = 0;
         page_progress.restart(generation_start_ms as i64);
         was_running = txp_engine_get_status(engine) as ::core::ffi::c_uint
             == DOC_RUNNING as ::core::ffi::c_int as ::core::ffi::c_uint;

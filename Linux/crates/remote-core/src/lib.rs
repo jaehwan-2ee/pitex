@@ -2312,6 +2312,10 @@ impl RemoteSync {
             .drain(..)
             .partition(|path| local.contains_key(path) || !self.local_unhashable(path));
         plan.download = download;
+        // One the device did not change since the last sync is only a local
+        // change that sync cannot hold, not a conflict: "Keep mine" stays kept.
+        let (occupied, local_only): (Vec<String>, Vec<String>) =
+            occupied.into_iter().partition(|path| remote.get(path) != inner.manifest.get(path));
         plan.conflicts.extend(occupied);
         plan.conflicts.sort();
         // Windows: remote paths the mirror cannot hold (reserved names,
@@ -2363,8 +2367,8 @@ impl RemoteSync {
             .filter(|path| local.get(*path) == remote.get(*path))
             .cloned()
             .collect();
-        for path in settled {
-            inner.conflicts.remove(&path);
+        for path in settled.iter().chain(&local_only) {
+            inner.conflicts.remove(path);
         }
         inner.conflicts.extend(plan.conflicts.iter().cloned());
         for (path, hash) in &plan.adopt {
@@ -2784,7 +2788,14 @@ impl RemoteSync {
                             let hash = sha256_hex_file(&url);
                             Some((id, hash))
                         });
-                        if &current != expected {
+                        // What a sync wrote since (a pull from the Git panel
+                        // during the build) matches the manifest; it is not
+                        // the user's edit.
+                        let synced = current
+                            .as_ref()
+                            .and_then(|(_, hash)| hash.as_ref())
+                            .is_some_and(|hash| inner.manifest.get(path) == Some(hash));
+                        if &current != expected && !synced {
                             // External edit landed in the mirror during the
                             // remote build: keep it untouched and preserve the
                             // remote output beside it.
@@ -3085,11 +3096,15 @@ impl RemoteSync {
     }
 
     /// Moves or renames a file or directory on the device and updates the local
-    /// mirror and manifest keys. When `replace` is true and the destination
+    /// mirror and manifest keys. When `replace` is given and the destination
     /// exists, the existing remote entry is staged, verified against the
     /// manifest's recorded hashes, and moved to remote Trash (never permanently
-    /// deleted; restored if it changed on the device).
-    pub fn move_entry(&self, from: &str, to: &str, replace: bool) -> Result<(), SshError> {
+    /// deleted; restored if it changed on the device). Files of the replaced
+    /// entry that sync cannot hold were never on the device; they go to the
+    /// local Trash that `replace` holds.
+    pub fn move_entry(&self, from: &str, to: &str, replace: Option<&LocalTrash<'_>>) -> Result<(), SshError> {
+        let local_trash = replace;
+        let replace = local_trash.is_some();
         self.validate_workspace_path(from)?;
         self.validate_workspace_path(to)?;
         // A destination holding the source would go to the Trash with it.
@@ -3163,8 +3178,8 @@ impl RemoteSync {
             if let Some(parent) = local_to.parent() {
                 std::fs::create_dir_all(parent).map_err(remote_io)?;
             }
-            if replace && item_exists(&local_to) && !case_only {
-                remove_mirror_entry(&local_to)?;
+            if let Some(local_trash) = local_trash.filter(|_| item_exists(&local_to) && !case_only) {
+                discard_mirror_entry(&local_to, local_trash)?;
             }
             if let Some(local_from) = local_from {
                 if item_exists(&local_from) {
@@ -3241,18 +3256,20 @@ impl RemoteSync {
     /// Moves a file or directory on the device to the device's Trash (via
     /// `gio trash`, `trash-put`, or macOS Finder). Never permanently deletes:
     /// if the remote host has no Trash tool, returns an explicit error and
-    /// leaves both remote and local copies intact.
-    pub fn trash_entry(&self, path: &str) -> Result<(), SshError> {
-        self.trash(path, false)
+    /// leaves both remote and local copies intact. What exists only in the
+    /// mirror (an entry the device does not have, a file sync cannot hold)
+    /// goes to `local_trash`, this computer's Trash.
+    pub fn trash_entry(&self, path: &str, local_trash: &LocalTrash<'_>) -> Result<(), SshError> {
+        self.trash(path, false, local_trash)
     }
 
     /// `trash_entry` for an entry a Replace prompt showed: refused when the
     /// device no longer holds what the mirror last recorded there.
-    pub fn trash_replaced_entry(&self, path: &str) -> Result<(), SshError> {
-        self.trash(path, true)
+    pub fn trash_replaced_entry(&self, path: &str, local_trash: &LocalTrash<'_>) -> Result<(), SshError> {
+        self.trash(path, true, local_trash)
     }
 
-    fn trash(&self, path: &str, as_shown: bool) -> Result<(), SshError> {
+    fn trash(&self, path: &str, as_shown: bool, local_trash: &LocalTrash<'_>) -> Result<(), SshError> {
         self.validate_workspace_path(path)?;
         let mut inner = lock(&self.inner);
         let dirty = self.unuploaded_mirror_files(&inner, path);
@@ -3289,11 +3306,17 @@ impl RemoteSync {
                 None,
             )?
         };
-        self.check_workspace_status(&result, path, "move to Trash")?;
+        // Not on the device: the mirror holds the only copy.
+        let local_only = !as_shown && result.status == 14;
+        if !local_only {
+            self.check_workspace_status(&result, path, "move to Trash")?;
+        }
         self.commit_locally(&mut inner, |sync, inner| {
             if let Some(local) = sync.contained_url(path, false) {
-                if item_exists(&local) {
-                    remove_mirror_entry(&local)?;
+                if local_only && item_exists(&local) {
+                    local_trash(&[local]).map_err(local_trash_error)?;
+                } else if item_exists(&local) {
+                    discard_mirror_entry(&local, local_trash)?;
                 }
             }
             remove_prefix_from_map(&mut inner.manifest, path);
@@ -5074,6 +5097,43 @@ fn remove_prefix_from_set(set: &mut BTreeSet<String>, prefix: &str) {
     set.retain(|k| k != prefix && !is_descendant_rel(k, prefix));
 }
 
+/// Moves local files to this computer's Trash: the app's `trash_items`.
+pub type LocalTrash<'a> = dyn Fn(&[PathBuf]) -> Result<(), String> + 'a;
+
+fn local_trash_error(message: String) -> SshError {
+    SshError::Remote { status: -1, message }
+}
+
+/// Removes a mirror entry whose device copy just went to the device's Trash.
+/// A file of 50 MB or more was never uploaded, so the mirror holds its only
+/// copy: it goes to this computer's Trash first, and nothing is removed if
+/// that fails. Excluded names (build caches) are regenerated, not kept.
+fn discard_mirror_entry(local: &Path, local_trash: &LocalTrash<'_>) -> Result<(), SshError> {
+    let mut unsyncable = Vec::new();
+    let mut stack = vec![local.to_path_buf()];
+    while let Some(url) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&url) else { continue };
+        if meta.is_dir() && !is_reparse_point(&meta) {
+            let entries = std::fs::read_dir(&url).map_err(remote_io)?.flatten();
+            stack.extend(
+                entries
+                    .filter(|e| !RemoteSyncRules::is_excluded(&e.file_name().to_string_lossy()))
+                    .map(|e| e.path()),
+            );
+        } else if meta.is_file() && meta.len() >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
+            unsyncable.push(url);
+        }
+    }
+    if !unsyncable.is_empty() {
+        unsyncable.sort();
+        local_trash(&unsyncable).map_err(local_trash_error)?;
+    }
+    if item_exists(local) {
+        remove_mirror_entry(local)?;
+    }
+    Ok(())
+}
+
 fn remove_mirror_entry(path: &Path) -> Result<(), SshError> {
     let meta = std::fs::symlink_metadata(path).map_err(remote_io)?;
     if meta.file_type().is_dir() {
@@ -5171,6 +5231,11 @@ fn copy_mirror_recursive(from: &Path, to: &Path) -> Result<(), SshError> {
 #[cfg(test)]
 mod git_tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn no_local_trash(urls: &[PathBuf]) -> Result<(), String> {
+        panic!("unexpected local Trash: {urls:?}")
+    }
 
     fn mirror(remote_root: &str) -> RemoteMirror {
         RemoteMirror {
@@ -5515,26 +5580,26 @@ mod git_tests {
         assert_eq!(std::fs::read_to_string(remote_root.join("chapters/intro copy.tex")).unwrap(), "hello");
         assert_eq!(std::fs::read_to_string(mirror.root().join("chapters/intro copy.tex")).unwrap(), "hello");
 
-        sync.move_entry("chapters/intro copy.tex", "chapters/background.tex", false).unwrap();
+        sync.move_entry("chapters/intro copy.tex", "chapters/background.tex", None).unwrap();
         assert!(!remote_root.join("chapters/intro copy.tex").exists());
         assert!(remote_root.join("chapters/background.tex").is_file());
         assert!(!mirror.root().join("chapters/intro copy.tex").exists());
         assert!(mirror.root().join("chapters/background.tex").is_file());
 
         // Refuses moving into an existing file unless replace is explicitly requested.
-        assert!(sync.move_entry("chapters/background.tex", "chapters/intro.tex", false).is_err());
+        assert!(sync.move_entry("chapters/background.tex", "chapters/intro.tex", None).is_err());
         assert!(remote_root.join("chapters/background.tex").is_file());
 
         // Never replaces a folder that holds the source.
         sync.create_directory("docs/docs").unwrap();
         sync.create_file("docs/docs/draft.tex").unwrap();
-        assert!(sync.move_entry("docs/docs", "docs", true).is_err());
+        assert!(sync.move_entry("docs/docs", "docs", Some(&no_local_trash)).is_err());
         assert!(remote_root.join("docs/docs/draft.tex").is_file());
         assert!(mirror.root().join("docs/docs/draft.tex").is_file());
         assert!(!trash_dir.join("Trash/files").exists(), "nothing went to the Trash");
 
         // Trash moves to XDG Trash, never rm.
-        sync.trash_entry("chapters/background.tex").unwrap();
+        sync.trash_entry("chapters/background.tex", &no_local_trash).unwrap();
         assert!(!remote_root.join("chapters/background.tex").exists());
         assert!(!mirror.root().join("chapters/background.tex").exists());
         assert!(trash_dir.join("Trash/files").is_dir());
@@ -5551,7 +5616,7 @@ mod git_tests {
         client2.ssh_executable = fake_ssh_no_trash;
         client2.control_directory = None;
         let sync2 = RemoteSync::new(mirror, client2, None);
-        let err = sync2.trash_entry("chapters/intro.tex").unwrap_err();
+        let err = sync2.trash_entry("chapters/intro.tex", &no_local_trash).unwrap_err();
         assert!(err.to_string().contains("Move to Trash is unavailable"), "{err}");
         assert!(remote_root.join("chapters/intro.tex").is_file(), "file must never be permanently deleted");
 

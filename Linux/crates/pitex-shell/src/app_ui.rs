@@ -298,11 +298,16 @@ pub struct UiHandles {
     pub git_changes_list: RefCell<Option<gtk4::ListView>>,
     pub(crate) git_changes_model: RefCell<Option<crate::git_list::GitList>>,
     pub(crate) git_rendered_commits: RefCell<Vec<git_core::GitCommit>>,
-    /// `(expanded, file-list busy, file-list loaded)` — graph rebuild
-    /// state that `git_rendered_commits` alone doesn't capture.
+    /// `(expanded, file-list busy, file-list loaded, minute)` — graph rebuild
+    /// state that `git_rendered_commits` alone doesn't capture. The minute
+    /// keeps the rows' commit ages current.
     #[allow(clippy::type_complexity)]
-    pub(crate) git_rendered_graph_state:
-        RefCell<(std::collections::BTreeSet<String>, std::collections::BTreeSet<String>, std::collections::BTreeSet<String>)>,
+    pub(crate) git_rendered_graph_state: RefCell<(
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+        i64,
+    )>,
     pub git_graph_list: RefCell<Option<gtk4::ListBox>>,
     pub git_commit_view: RefCell<Option<gtk4::TextView>>,
     pub git_commit_button: RefCell<Option<gtk4::Button>>,
@@ -6203,11 +6208,7 @@ impl AppState {
     /// Project files for `@` mentions, relative to the root.
     pub fn mention_files(&self) -> Vec<String> {
         let Some(root) = self.model.project_url.as_ref() else { return Vec::new() };
-        self.model
-            .project_files
-            .iter()
-            .filter_map(|f| WorkspaceModel::relative_path(f, root).ok().map(|p| p.raw_value().to_string()))
-            .collect()
+        WorkspaceModel::relative_paths(&self.model.project_files, root)
     }
 
     /// A pasted, dropped or picked image: a chip, or a status line saying why not.
@@ -7466,7 +7467,10 @@ impl AppState {
                     self.model.git_commit_files_busy.iter().cloned().collect();
                 let loaded: std::collections::BTreeSet<String> =
                     self.model.git_commit_files.keys().cloned().collect();
-                let graph_state = (expanded, busy, loaded);
+                // Each row shows its commit's age, so the rows are rebuilt
+                // at most once a minute while the list is shown.
+                let minute = glib::real_time() / 60_000_000;
+                let graph_state = (expanded, busy, loaded, minute);
                 if *ui.git_rendered_commits.borrow() == self.model.git_commits
                     && *ui.git_rendered_graph_state.borrow() == graph_state
                     && list.first_child().is_some()
@@ -8115,7 +8119,7 @@ impl AppState {
                         install.set_widget_name("pitex.assistant.installRuntime");
                         install.connect_clicked(|button| {
                             button.set_sensitive(false);
-                            install_agent_runtime();
+                            install_agent_runtime(false);
                         });
                         empty.set_child(Some(&install));
                     }
@@ -13387,17 +13391,36 @@ fn build_chrome(
     // `applicationDidFinishLaunching` — the agent runtime self-installs on
     // first launch and refreshes its bundled skills every launch, then the
     // agent is prepared.
-    install_agent_runtime();
+    install_agent_runtime(false);
 }
 
 /// Installs the agent runtime off the main thread (or waits for the one
 /// already running), then reconnects an Assistant that was already opened;
 /// a failure is shown in that Assistant with the Install button.
-fn install_agent_runtime() {
-    std::thread::spawn(|| {
-        let result = crate::agent::pi_installer::ensure_installed();
+/// `reinstall` (the Settings row, with the agent already stopped) installs
+/// even over a current runtime, reports the outcome in a toast and restarts
+/// the agent on whichever runtime is then in place.
+pub(crate) fn install_agent_runtime(reinstall: bool) {
+    std::thread::spawn(move || {
+        let result = if reinstall {
+            crate::agent::pi_installer::reinstall().map(Some)
+        } else {
+            crate::agent::pi_installer::ensure_installed().map(|_| None)
+        };
         glib::idle_add_once(move || {
             with_app_state_mut(move |st| {
+                if reinstall {
+                    let lang = st.language;
+                    st.toast(&match &result {
+                        Ok(version) => tr1(lang, "settings.ai.agent_updated", version.as_deref().unwrap_or_default()),
+                        Err(error) => tr1(lang, "settings.ai.skill_failed", error),
+                    });
+                    if let Some(agent) = st.agent.as_mut() {
+                        agent.restart();
+                    }
+                    st.refresh_assistant();
+                    return;
+                }
                 if st.agent.is_some() {
                     if let Some(agent) = st.agent.as_mut().filter(|a| a.wants_connection) {
                         match result {

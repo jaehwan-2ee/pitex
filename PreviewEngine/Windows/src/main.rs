@@ -22,6 +22,9 @@ const MAX_PASSES: u8 = 3;
 // An update lets the running generation finish and publish unless it has
 // already taken this many times the last finished generation's time.
 const SUPERSEDE_FACTOR: u32 = 3;
+// The generation time assumed before one has succeeded, so the first and
+// slowest compile is not given up at the next keystroke.
+const FIRST_RUN_BASELINE: Duration = Duration::from_secs(10);
 // The app's walk caps (Mac/Sources/AppShell/FolderScanLimits.swift). A
 // bigger project is refused instead of copied into %TEMP% without a bound.
 const MAX_SCAN_ENTRIES: usize = 50_000;
@@ -252,7 +255,7 @@ struct Session {
     build: PathBuf,
     warm: Option<OsString>,
     warm_start: bool,
-    /// How long the last finished generation took, from its first pass.
+    /// How long the last successful generation took, from its first pass.
     last_duration: Option<Duration>,
 }
 
@@ -764,7 +767,11 @@ impl Session {
                     }
                 } else {
                     self.warm = status.success().then(|| self.engine());
-                    self.last_duration = Some(run.total_started.elapsed());
+                    // A run that fails at once says nothing about how long a
+                    // good one takes.
+                    if status.success() {
+                        self.last_duration = Some(run.total_started.elapsed());
+                    }
                     self.completed = Some((run.generation, run.total_started));
                 }
             }
@@ -843,10 +850,9 @@ impl Session {
     }
 }
 
-/// Whether a running generation should give way to a newer one. Without a
-/// finished generation to compare with, it always does.
+/// Whether a running generation should give way to a newer one.
 fn superseded(elapsed: Duration, last_duration: Option<Duration>) -> bool {
-    last_duration.map_or(true, |last| elapsed > last * SUPERSEDE_FACTOR)
+    elapsed > last_duration.unwrap_or(FIRST_RUN_BASELINE) * SUPERSEDE_FACTOR
 }
 
 fn page_count(pdf: &[u8], log: &str) -> usize {
@@ -940,7 +946,8 @@ mod tests {
         assert!(!super::superseded(Duration::from_secs(1), last));
         assert!(!super::superseded(Duration::from_secs(6), last));
         assert!(super::superseded(Duration::from_millis(6_001), last));
-        assert!(super::superseded(Duration::ZERO, None));
+        assert!(!super::superseded(Duration::from_secs(29), None));
+        assert!(super::superseded(Duration::from_secs(31), None));
     }
 
     #[test]

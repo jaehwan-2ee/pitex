@@ -9,7 +9,7 @@ mod bibtex_style;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Prepared {
     pub files: BTreeMap<String, String>,
     pub warnings: Vec<String>,
@@ -696,7 +696,46 @@ fn collect_sources(
     files
 }
 
+/// The last `prepare` result with every input it read, as `load` returned it.
+struct PreparedInputs {
+    main: String,
+    reads: BTreeMap<String, Option<String>>,
+    prepared: Prepared,
+}
+
+thread_local! {
+    static LAST_PREPARED: std::cell::RefCell<Option<PreparedInputs>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs at every update. Reading the inputs again is cheap; parsing the
+/// bibliography and running its style is not, so an unchanged set of inputs
+/// reuses the last result.
 pub fn prepare(main: &str, mut load: impl FnMut(&str) -> Option<String>) -> Prepared {
+    let cached = LAST_PREPARED.with_borrow(|last| {
+        let last = last.as_ref().filter(|last| last.main == main)?;
+        let unchanged = last.reads.iter().all(|(path, text)| load(path) == *text);
+        unchanged.then(|| last.prepared.clone())
+    });
+    let mut result = cached.unwrap_or_else(|| {
+        let mut reads = BTreeMap::new();
+        let prepared = prepare_uncached(main, |path| {
+            let text = load(path);
+            reads.entry(path.to_string()).or_insert_with(|| text.clone());
+            text
+        });
+        LAST_PREPARED.set(Some(PreparedInputs {
+            main: main.to_string(),
+            reads,
+            prepared: prepared.clone(),
+        }));
+        prepared
+    });
+    reuse_executed_bbl(main, &mut result.files);
+    result
+}
+
+fn prepare_uncached(main: &str, mut load: impl FnMut(&str) -> Option<String>) -> Prepared {
     let mut result = Prepared::default();
     let sources = collect_sources(main, &mut load);
     let combined = sources
@@ -705,7 +744,6 @@ pub fn prepare(main: &str, mut load: impl FnMut(&str) -> Option<String>) -> Prep
         .collect::<Vec<_>>()
         .join("\n");
     bibliography(main, &combined, &mut load, &mut result, None);
-    reuse_executed_bbl(main, &mut result.files);
     result.bibliography_warning_count = result.warnings.len();
     for command in command_args(&combined, "ShellEscape") {
         result.warnings.push(format!(
@@ -2408,6 +2446,37 @@ fn highlight_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prepare_reuses_its_result_only_while_every_input_is_unchanged() {
+        let mut map = BTreeMap::from([
+            (
+                "main.tex".to_string(),
+                "\\usepackage[backend=biber]{biblatex}\\addbibresource{refs.bib}\\autocite{doe}"
+                    .to_string(),
+            ),
+            (
+                "refs.bib".into(),
+                "@article{doe,author={Jane Doe},title={Paper},year=2025}".into(),
+            ),
+        ]);
+        let first = prepare("main.tex", |p| map.get(p).cloned());
+        let again = prepare("main.tex", |p| map.get(p).cloned());
+        assert_eq!(again.files, first.files);
+        map.insert(
+            "refs.bib".into(),
+            "@article{doe,author={Jane Doe},title={Paper},year=2026}".into(),
+        );
+        let edited = prepare("main.tex", |p| map.get(p).cloned());
+        assert!(edited.files["main.bbl"].contains("\\field{year}{2026}"));
+        map.insert("extra.bib".into(), "@book{other,title={Other}}".into());
+        map.insert(
+            "main.tex".into(),
+            "\\usepackage[backend=biber]{biblatex}\\addbibresource{refs.bib}\\addbibresource{extra.bib}\\autocite{other}"
+                .into(),
+        );
+        let cited = prepare("main.tex", |p| map.get(p).cloned());
+        assert!(cited.files["main.bbl"].contains("\\entry{other}{book}"));
+    }
     #[test]
     fn bib_macros_crossrefs_and_names() {
         let (mut es, ws) = parse_bib(

@@ -1867,9 +1867,11 @@ fn export_strips_comments_from_files_only_the_live_recorder_names() {
 }
 
 /// A recorder older than the sources describes an earlier build: a file
-/// the paper no longer reads stays out of the bundle.
+/// the paper no longer reads must not enter the bundle, and one only the
+/// recorder knew must not silently leave it. Export asks for a build, and
+/// the fresh recorder then decides.
 #[test]
-fn export_ignores_a_recorder_older_than_the_sources() {
+fn export_asks_for_a_build_when_the_recorder_is_older_than_the_sources() {
     let (dir, main) = project(
         "stale-recorder",
         &[
@@ -1887,7 +1889,42 @@ fn export_ignores_a_recorder_older_than_the_sources() {
     let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
     std::fs::File::options().write(true).open(&fls).unwrap().set_modified(day_ago).unwrap();
     let zip = dir.0.join("out.zip");
+    match export(&dir.0, &main, &zip) {
+        Err(ExportError::Failed(detail)) => assert!(detail.contains("old-notes.tex"), "{detail}"),
+        other => panic!("a stale recorder naming an extra input must refuse: {other:?}"),
+    }
+    assert!(!zip.exists());
+    // The build after the edit records what the paper reads now.
+    std::fs::write(&fls, format!("PWD {}\nINPUT ./main.tex\nINPUT ./ch1.tex\n", dir.0.display())).unwrap();
     export(&dir.0, &main, &zip).unwrap();
     let Some(read) = read_zip(&zip) else { return };
     assert!(!read.contains_key("old-notes.tex"), "{:?}", read.keys().collect::<Vec<_>>());
+}
+
+/// R8LW-12: an input built from a macro is known only to the recorder. A
+/// source saved after the build must not drop it from the bundle silently.
+#[test]
+fn export_never_drops_a_macro_input_silently_after_a_save() {
+    let (dir, main) = project(
+        "macro-input",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\newcommand{\\dir}{sections}\n\\begin{document}\n\\input{\\dir/intro}\n\\end{document}\n",
+            ),
+            ("sections/intro.tex", "Intro.\n"),
+        ],
+    );
+    let fls = dir.0.join("main.fls");
+    std::fs::write(&fls, format!("PWD {}\nINPUT ./main.tex\nINPUT ./sections/intro.tex\n", dir.0.display())).unwrap();
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert_eq!(report.files, 2, "a fresh recorder adds the macro input");
+    std::fs::remove_file(&zip).unwrap();
+    let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    std::fs::File::options().write(true).open(&fls).unwrap().set_modified(day_ago).unwrap();
+    match export(&dir.0, &main, &zip) {
+        Err(ExportError::Failed(detail)) => assert!(detail.contains("sections/intro.tex"), "{detail}"),
+        other => panic!("a saved source after the build must not export without the macro input: {other:?}"),
+    }
 }

@@ -834,6 +834,9 @@ jobs:
           node Tools/check-bundled-skills.mjs
           bun Tools/check-bundled-skills.mjs
           node --test Mac/Resources/PitexAgent/bridge/test.ts
+      # The PowerShell halves of these tests only run where powershell.exe is.
+      - name: Installer prune and uninstall lists
+        run: node --test Windows/uninstall-files.test.mjs
       # The orchestrator suite is the build scheduler's deterministic
       # tests — native coverage for the relative live-output path logic.
       - name: Build scheduler orchestration (relative live outputs)

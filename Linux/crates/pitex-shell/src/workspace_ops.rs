@@ -1148,6 +1148,7 @@ pub fn execute_remote_move(
     root: &Path,
     ops: &[TransferOp],
     policy: ConflictChoice,
+    local_trash: &remote_core::LocalTrash<'_>,
 ) -> BatchOutcome<(PathBuf, PathBuf)> {
     let mut moved = Vec::new();
     let mut first_error = None;
@@ -1162,7 +1163,7 @@ pub fn execute_remote_move(
             sync.move_entry(
                 &remote_rel(&op.source, root)?,
                 &remote_rel(&final_dest, root)?,
-                replace,
+                replace.then_some(local_trash),
             )
             .map_err(remote_error)?;
             Ok(Some(final_dest))
@@ -1188,6 +1189,7 @@ pub fn execute_remote_copy_in(
     root: &Path,
     ops: &[TransferOp],
     policy: ConflictChoice,
+    local_trash: &remote_core::LocalTrash<'_>,
 ) -> (BatchOutcome<PathBuf>, Option<Result<Vec<String>, String>>) {
     let mut created = Vec::new();
     let mut first_error = None;
@@ -1222,7 +1224,7 @@ pub fn execute_remote_copy_in(
                     drop(ticket);
                     copied
                 },
-                || sync.trash_replaced_entry(&rel).map_err(remote_error),
+                || sync.trash_replaced_entry(&rel, local_trash).map_err(remote_error),
                 remove_entry,
             )?;
             Ok(Some(final_dest))
@@ -2319,7 +2321,8 @@ pub fn local_cd_command(
                     "cmd.exe cannot safely open folders containing '%' or '\"'; switch the terminal shell to PowerShell.".into(),
                 ));
             }
-            Ok(format!("cd /d \"{text}\""))
+            // `cd` refuses a UNC path; `pushd` maps a drive letter for one.
+            Ok(format!("pushd \"{text}\""))
         }
     } else {
         let escaped = text.replace('\'', "'\\''");
@@ -2728,7 +2731,11 @@ mod tests {
         assert!(local_cd_command(Path::new("/tmp/bad\nrm -rf /"), false, None).is_err());
         assert_eq!(
             local_cd_command(Path::new(r"\\?\C:\Users\me\paper"), true, None).unwrap(),
-            r#"cd /d "C:\Users\me\paper""#
+            r#"pushd "C:\Users\me\paper""#
+        );
+        assert_eq!(
+            local_cd_command(Path::new(r"\\?\UNC\server\share\paper"), true, None).unwrap(),
+            r#"pushd "\\server\share\paper""#
         );
         assert!(local_cd_command(Path::new(r"C:\Users\100%\paper"), true, None).is_err());
         assert_eq!(
