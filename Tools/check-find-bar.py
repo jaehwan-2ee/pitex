@@ -146,6 +146,27 @@ private actor Doc: DocumentSessionPort {
                 && abs(minimap.frame.maxY - (content.maxY - 8)) < 0.5,
                 "minimap must cover the full viewport again")
         print("PASS find bar: overlays restored to the full viewport after hiding")
+
+        // A tab round trip mounts the same text view in a new scroll view,
+        // here with the bar left open when the tab is switched away.
+        adapter.textView.performTextFinderAction(action(.showFindInterface))
+        try await settle()
+        let other = try await EditorMacAdapter.make(session: Doc("other tab\n"))
+        host.rootView = EditorContainerView(adapter: other).id(ObjectIdentifier(other))
+        try await settle()
+        host.rootView = EditorContainerView(adapter: adapter).id(ObjectIdentifier(adapter))
+        try await settle()
+        guard let remounted = descendants(host).compactMap({ $0 as? NSScrollView }).first(where: {
+            $0.documentView === adapter.textView })
+        else { print("FAIL tab round trip: editor did not remount"); fflush(nil); exit(1) }
+        adapter.textView.performTextFinderAction(action(.showFindInterface))
+        try await settle()
+        require(remounted.isFindBarVisible && remounted.findBarView?.window === window,
+                "tab round trip: find bar must open in the remounted editor")
+        adapter.textView.performTextFinderAction(action(.hideFindInterface))
+        try await settle()
+        require(!remounted.isFindBarVisible, "tab round trip: find bar must hide again")
+        print("PASS find bar: opens and hides after a tab round trip")
     }
 }
 '''

@@ -620,10 +620,18 @@ final class PiAgentProcess: AgentSession, @unchecked Sendable {
         }
     }
 
-    private func emitStdoutLines(_ lines: [Data]) {
-        for line in lines {
-            guard let object = PiJSON.decode(line), let event = PiRPCEvent(object) else { continue }
-            continuation.yield(event)
+    private func emitStdoutLines(_ lines: [AgentStdoutLine]) {
+        for item in lines {
+            switch item {
+            case .line(let line):
+                guard let object = PiJSON.decode(line), let event = PiRPCEvent(object) else { continue }
+                continuation.yield(event)
+            case .tooLong:
+                let limit = stdoutAssembler.maxLineBytes
+                if let event = PiRPCEvent(["type": "line_too_long", "limitBytes": limit]) {
+                    continuation.yield(event)
+                }
+            }
         }
     }
 

@@ -1240,7 +1240,8 @@ public actor RemoteSync {
         }
         let result = try await client.run(
             RemoteScripts.moveItem,
-            arguments: [remoteRoot, oldPath, newPath, overwrite ? "1" : "0"]
+            arguments: [remoteRoot, oldPath, newPath, overwrite ? "1" : "0"],
+            timeout: nil
         )
         let tag = result.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
         if result.status == 2 || tag == "EXISTS" {
@@ -1295,7 +1296,11 @@ public actor RemoteSync {
         defer { release() }
         let sourcePath = devicePath(for: rawSourcePath)
         let destinationPath = devicePath(for: rawDestinationPath)
-        let result = try await client.run(RemoteScripts.copyItem, arguments: [remoteRoot, sourcePath, destinationPath])
+        let result = try await client.run(
+            RemoteScripts.copyItem,
+            arguments: [remoteRoot, sourcePath, destinationPath],
+            timeout: nil
+        )
         let tag = result.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
         if result.status == 2 || tag == "EXISTS" {
             throw SSHError.remote(status: 2, message: "“\(destinationPath)” already exists on \(deviceName).")
@@ -1567,13 +1572,17 @@ public actor RemoteSync {
             }
             remote.merge(RemoteScripts.parseHashes(hashed.stdoutText)) { $1 }
         }
-        remoteStats = [:]
+        var next: [String: (key: String, hash: String)] = [:]
         for (path, stat) in stats {
             recordDevicePath(path)
             if let now, stat.newest < now - Self.racySeconds, let hash = remote[path] {
-                remoteStats[path] = (stat.key, hash)
+                next[path] = (stat.key, hash)
             }
         }
+        let unchanged = next.count == remoteStats.count && next.allSatisfy { path, entry in
+            remoteStats[path].map { $0.key == entry.key && $0.hash == entry.hash } ?? false
+        }
+        if !unchanged { remoteStats = next }
         return remote
     }
 

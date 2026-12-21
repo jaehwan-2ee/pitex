@@ -98,32 +98,34 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
             }
         }
         recompute()
-        // A background tab's editor comes back with the folds it left with.
+        // A background tab's editor comes back with the folds it left with,
+        // matched by signature since its text may have changed meanwhile.
         if let parked = Self.parkedFolds.object(forKey: textView) {
             Self.parkedFolds.removeObject(forKey: textView)
-            var changed = false
-            for index in regions.indices where !regions[index].folded && parked.contains(regions[index].headerLine) {
-                regions[index].folded = true
-                regions[index].signature = signature(of: regions[index])
-                changed = true
-            }
-            if changed { applyFolds() }
+            Self.carryFoldState(previous: parked.regions, into: &regions,
+                                signatureOf: { [self] region in self.signature(of: region) })
+            if regions.contains(where: \.folded) { applyFolds() }
         }
     }
 
-    /// Folded header lines of text views that are not mounted, such as a
+    private final class ParkedFolds {
+        let regions: [FoldRegion]
+        init(_ regions: [FoldRegion]) { self.regions = regions }
+    }
+
+    /// Folded regions of text views that are not mounted, such as a
     /// background tab's editor; weak keys drop a closed tab's entry.
-    private static let parkedFolds = NSMapTable<NSTextView, NSIndexSet>.weakToStrongObjects()
+    private static let parkedFolds = NSMapTable<NSTextView, ParkedFolds>.weakToStrongObjects()
 
     func detach() {
         recomputeTask?.cancel()
         recomputeTask = nil
         if let textView {
-            let folded = IndexSet(regions.filter(\.folded).map(\.headerLine))
+            let folded = regions.filter(\.folded)
             if folded.isEmpty {
                 Self.parkedFolds.removeObject(forKey: textView)
             } else {
-                Self.parkedFolds.setObject(folded as NSIndexSet, forKey: textView)
+                Self.parkedFolds.setObject(ParkedFolds(folded), forKey: textView)
             }
         }
         if let observer { NotificationCenter.default.removeObserver(observer) }
@@ -473,14 +475,15 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         // Typing below the last fold, with every fold where it was: the hidden
         // glyphs and the layout above the edit are untouched, and a stale line
         // start below the folds still names a line after every hidden one, so
-        // nothing needs laying out. Any other change lays out the whole text
-        // before the hidden glyphs are marked.
+        // nothing needs laying out or marking. Any other change lays out the
+        // whole text before the hidden glyphs are marked. Laying out less
+        // typesets fewer paragraphs than a full pass, and TextKit shapes ZWJ
+        // emoji clusters anew on each pass: the glyphs differ, and on macOS 27
+        // so do the line fragments (fold-layout check).
         let lastHiddenEnd = hiddenCharRanges.map(NSMaxRange).max() ?? 0
         if let edited, Self.foldsOnlyShifted(from: appliedHiddenRanges, to: hiddenCharRanges, lengthDelta: length - appliedLength) {
             let at = NSRange(location: min(max(edited.location, 0), length), length: 0)
-            if (textView.string as NSString).lineRange(for: at).location >= lastHiddenEnd {
-                return markHidden(hiddenCharRanges, in: layoutManager, textView)
-            }
+            if (textView.string as NSString).lineRange(for: at).location >= lastHiddenEnd { return }
         }
         // Rebuild layout so the delegate's zero-height fragments apply.
         layoutManager.invalidateLayout(

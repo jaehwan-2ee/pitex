@@ -2,6 +2,7 @@ import AppKit
 import BuildCore
 import Combine
 import EditorFeature
+import EditorMacAdapter
 import LanguageCore
 import PDFKit
 import WebKit
@@ -922,7 +923,9 @@ final class EquationPreviewController {
         wakeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(Int(delay)))
             guard !Task.isCancelled, let self else { return }
-            let text = textView?.string ?? ""
+            // A native copy: the engine's UTF-8 scan of a bridged text-storage
+            // string would transcode it one unit at a time.
+            let text = (textView?.string as NSString?)?.nativeCopy() ?? ""
             apply(engine.poll(nowMs: max(nowMs, deadline), text: text))
         }
     }
@@ -1086,7 +1089,12 @@ final class EquationPreviewController {
         }
     }
 
+    /// The body rendered for `showToken`, shown again when its anchor
+    /// scrolls back into view instead of rendering it again.
+    private var rendered: (token: UInt64, body: EquationPreviewPopover.Body, label: String, background: NSColor)?
+
     private func present(_ body: EquationPreviewPopover.Body, label: String, background: NSColor) {
+        rendered = (showToken, body, label, background)
         guard let presentation, let textView, let rect = anchorRect(for: clampedRange(presentation)) else {
             popover.hide()
             return
@@ -1128,9 +1136,10 @@ final class EquationPreviewController {
         if let rect = anchorRect(for: clampedRange(presentation)) {
             if popover.isShown {
                 popover.reposition(rect)
-            } else {
-                show(presentation) // scrolled back into view
+            } else if let rendered, rendered.token == showToken {
+                present(rendered.body, label: rendered.label, background: rendered.background) // scrolled back into view
             }
+            // Otherwise its render is still running and presents it when done.
         } else {
             popover.hide()
         }

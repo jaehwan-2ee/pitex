@@ -155,6 +155,21 @@ public struct Keymap: Equatable, Sendable {
         KeyCommand("settings", "command.settings", "cmd+,"),
     ]
 
+    /// Menu shortcuts that are not in the table (title key, shortcut): the
+    /// Mac menu keeps them, so a binding may not take one.
+    public static let fixedShortcuts: [(titleKey: String, shortcut: KeyShortcut)] = [
+        ("command.toggle_fold", "cmd+opt+["), ("command.format_document", "opt+shift+f"),
+        ("command.go_to_line", "cmd+l"), ("command.go_to_definition", "f12"), ("command.rename_label", "f2"),
+        ("command.format_bold", "cmd+shift+b"), ("command.format_italic", "cmd+shift+i"),
+        ("command.format_emphasis", "cmd+shift+e"), ("command.format_inline_math", "cmd+shift+m"),
+        ("command.focus_next_pane", "f6"), ("command.focus_previous_pane", "shift+f6"),
+    ].map { ($0.0, KeyShortcut($0.1)!) }
+
+    /// The title key of the fixed menu command that owns `shortcut`.
+    public static func fixedCommand(holding shortcut: KeyShortcut) -> String? {
+        fixedShortcuts.first { $0.shortcut == shortcut }?.titleKey
+    }
+
     /// What to persist: only the commands that differ from their defaults.
     public private(set) var overrides: [String: String] = [:]
 

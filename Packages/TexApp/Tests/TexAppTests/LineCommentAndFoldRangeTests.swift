@@ -62,10 +62,11 @@ final class LineCommentAndFoldRangeTests: XCTestCase {
     }
 
     func testReturnKeepsTheLeadingWhitespaceBeforeTheCaret() {
-        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "    \\item one"), "\n    ")
-        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "\t  x"), "\n\t  ")
-        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "  "), "\n  ")
-        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "text"), "\n")
+        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "    \\item one", lineBreak: "\n"), "\n    ")
+        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "\t  x", lineBreak: "\n"), "\n\t  ")
+        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "  ", lineBreak: "\n"), "\n  ")
+        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "text", lineBreak: "\n"), "\n")
+        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "  x", lineBreak: "\r\n"), "\r\n  ")
     }
 
     func testIndentWithSpacesShiftsEachLineByTheTabWidth() {

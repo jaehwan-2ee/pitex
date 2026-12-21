@@ -105,6 +105,8 @@ public struct VimState: Sendable, Equatable {
             }
             return VimOutcome(selection: selection)
         }
+        // A click or another outside move starts a fresh vertical column.
+        if lastSelection != selection { preferredColumn = nil }
         if mode == .normal, selection.length > 0 {
             mode = .visual
         }

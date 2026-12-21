@@ -283,6 +283,14 @@ struct EditorContainerView: NSViewRepresentable {
         equationPreview?.attach(textView: textView, scrollView: scrollView)
         adapter.onFileDrop = onFileDrop
         adapter.onImagePaste = onImagePaste
+        adapter.onMultiCaretText = { [weak coordinator = context.coordinator] text in
+            guard let coordinator, coordinator.acceptsMultiCaretInput else { return false }
+            return coordinator.multiCursor?.insertCommitted(text) ?? false
+        }
+        adapter.onMultiCaretCommand = { [weak coordinator = context.coordinator] selector in
+            guard let coordinator, coordinator.acceptsMultiCaretInput else { return false }
+            return coordinator.multiCursor?.perform(selector) ?? false
+        }
 
         context.coordinator.lastAppearanceKey = appearanceKey
         applyAppearance(to: scrollView)
@@ -595,7 +603,14 @@ struct EditorContainerView: NSViewRepresentable {
                 return false
             }
             if outcome.refused { NSSound.beep() }
-            if let edit = outcome.edit {
+            if let edit = outcome.edit, vimState.mode == .insert {
+                // `c`, `o` and `O` start an insert: typing the edit puts it in
+                // the same undo group as the text typed after it, so one `u`
+                // takes back the whole change.
+                textView.insertText(edit.replacement, replacementRange: edit.range)
+                textView.setSelectedRange(outcome.selection)
+                textView.scrollRangeToVisible(outcome.selection)
+            } else if let edit = outcome.edit {
                 if textView.shouldChangeText(in: edit.range, replacementString: edit.replacement) {
                     textView.textStorage?.replaceCharacters(in: edit.range, with: edit.replacement)
                     textView.didChangeText()
@@ -628,13 +643,15 @@ struct EditorContainerView: NSViewRepresentable {
         }
 
         func handleMultiCursorKey(_ event: NSEvent) -> Bool {
-            guard let multiCursor, multiCursor.isMulti,
-                  (!vimEnabled || vimState.mode == .insert),
-                  let textView, !textView.hasMarkedText(),
+            guard acceptsMultiCaretInput, let multiCursor, let textView, !textView.hasMarkedText(),
                   event.window === textView.window,
-                  textView.window?.firstResponder === textView,
-                  completion?.suggestion == nil else { return false }
+                  textView.window?.firstResponder === textView else { return false }
             return multiCursor.handleKey(event)
+        }
+
+        /// Several carets take keys in insert mode and with no ghost suggestion up.
+        var acceptsMultiCaretInput: Bool {
+            (multiCursor?.isMulti ?? false) && (!vimEnabled || vimState.mode == .insert) && completion?.suggestion == nil
         }
 
         /// Returns `event`'s point in `textView` coordinates only when the
@@ -1913,7 +1930,12 @@ final class MultiCursorController {
                 guard edited else { return }
                 MainActor.assumeIsolated {
                     guard let self, !self.applyingEdit else { return }
-                    self.clear()
+                    // An input method composing at the primary edits the text
+                    // too; the carets wait for its commit (`insertCommitted`).
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.textView?.hasMarkedText() == false else { return }
+                        self.clear()
+                    }
                 }
             }
         }
@@ -1926,7 +1948,7 @@ final class MultiCursorController {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.applyingEdit else { return }
-                self.clearIfDiverged()
+                DispatchQueue.main.async { [weak self] in self?.clearIfDiverged() }
             }
         }
     }
@@ -1952,7 +1974,7 @@ final class MultiCursorController {
 
     /// Drops carets whose primary no longer matches the text view's selection.
     private func clearIfDiverged() {
-        guard let carets, let textView, textView.selectedRange() != carets.primary else { return }
+        guard let carets, let textView, !textView.hasMarkedText(), textView.selectedRange() != carets.primary else { return }
         clear()
     }
 
@@ -1988,6 +2010,8 @@ final class MultiCursorController {
         apply(current.togglingCaret(at: bounded))
     }
 
+    /// Escape and the arrows; typing, Return, Tab and the deletes come
+    /// through the text view (`insertCommitted`, `perform`), after the input method.
     func handleKey(_ event: NSEvent) -> Bool {
         clearIfDiverged()
         guard let textView, let current = carets, current.isMulti else { return false }
@@ -1999,42 +2023,53 @@ final class MultiCursorController {
         case 53: // Escape
             clear()
             return true
-        case 51: // Backspace
-            let (edits, next) = current.deletingBackward(in: textView.string as NSString)
-            applyEdits(edits, next: next, in: textView)
-            return true
-        case 117: // Forward Delete
-            let (edits, next) = current.deletingForward(in: textView.string as NSString)
-            applyEdits(edits, next: next, in: textView)
-            return true
         case 123 where flags.isEmpty: // Left
             apply(current.moving(.left, in: textView.string as NSString))
             return true
         case 124 where flags.isEmpty: // Right
             apply(current.moving(.right, in: textView.string as NSString))
             return true
-        case 36, 76: // Return / Enter
-            let (edits, next) = current.inserting(TeXSourceScan.lineBreak(in: textView.string))
-            applyEdits(edits, next: next, in: textView)
-            return true
-        case 48: // Tab
-            let indent = insertsSpaces ? String(repeating: " ", count: max(tabWidth, 1)) : "\t"
-            let (edits, next) = current.inserting(indent)
-            applyEdits(edits, next: next, in: textView)
-            return true
         case 125, 126, 115, 119, 116, 121: // Up/Down/Home/End/PgUp/PgDn
             clear()
             return false
         default:
-            guard let chars = event.characters, !chars.isEmpty,
-                  let scalar = chars.unicodeScalars.first,
-                  scalar.value >= 0x20 && scalar.value != 0x7F && !(0xF700...0xF8FF).contains(scalar.value) else {
-                return false
-            }
-            let (edits, next) = current.inserting(chars)
-            applyEdits(edits, next: next, in: textView)
-            return true
+            return false
         }
+    }
+
+    /// Text the view commits goes to every caret. An input method's commit
+    /// replaces its marked text at the primary, which moved the carets after it.
+    func insertCommitted(_ text: String) -> Bool {
+        guard let textView, var current = carets, current.isMulti else { return false }
+        if textView.hasMarkedText() {
+            current = current.replacingPrimary(with: textView.markedRange())
+            textView.unmarkText()
+        }
+        let (edits, next) = current.inserting(text)
+        applyEdits(edits, next: next, in: textView)
+        return true
+    }
+
+    /// Return, Tab and the deletes at every caret.
+    func perform(_ selector: Selector) -> Bool {
+        clearIfDiverged()
+        guard let textView, let current = carets, current.isMulti, !textView.hasMarkedText() else { return false }
+        let text = textView.string as NSString
+        let change: (edits: [CaretSet.Edit], carets: CaretSet)
+        switch selector {
+        case #selector(NSResponder.insertNewline(_:)):
+            change = current.inserting(TeXSourceScan.lineBreak(in: textView.string))
+        case #selector(NSResponder.insertTab(_:)):
+            change = current.inserting(insertsSpaces ? String(repeating: " ", count: max(tabWidth, 1)) : "\t")
+        case #selector(NSResponder.deleteBackward(_:)):
+            change = current.deletingBackward(in: text)
+        case #selector(NSResponder.deleteForward(_:)):
+            change = current.deletingForward(in: text)
+        default:
+            return false
+        }
+        applyEdits(change.edits, next: change.carets, in: textView)
+        return true
     }
 
     private func currentOrTextViewCarets(in textView: NSTextView) -> CaretSet {

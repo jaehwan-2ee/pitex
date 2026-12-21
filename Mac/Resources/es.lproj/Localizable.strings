@@ -731,6 +731,7 @@
 "settings.shortcuts.reset" = "Restablecer predeterminado";
 "settings.shortcuts.reset_all" = "Restablecer todo";
 "settings.shortcuts.moved" = "Tomado de %@, que ahora no tiene atajo";
+"settings.shortcuts.reserved" = "Lo usa %@ en el menú; elige otro atajo";
 "settings.ssh.connections" = "Conexiones SSH";
 "settings.ssh.empty" = "Aún no hay dispositivos. Añade un host de tu configuración SSH o introdúcelo manualmente.";
 "settings.ssh.add" = "Añadir conexión SSH…";

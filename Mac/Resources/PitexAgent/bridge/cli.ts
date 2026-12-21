@@ -30,6 +30,17 @@ const host: AdapterHost = {
 };
 
 const adapter = await createAdapter(process.env.PITEX_CLI_ADAPTER ?? "");
+
+let stopping = false;
+function shutdown(): void {
+  if (stopping) process.exit(0);
+  stopping = true;
+  void adapter.stop().finally(() => process.exit(0));
+}
+
+process.on("SIGTERM", shutdown);
+process.on("SIGHUP", shutdown);
+
 await adapter.start({
   cwd: process.cwd(),
   sessionDir: process.env.PITEX_SESSION_DIR || process.cwd(),
@@ -58,6 +69,4 @@ lines.on("line", (line) => {
   });
 });
 
-lines.on("close", () => {
-  void adapter.stop().finally(() => process.exit(0));
-});
+lines.on("close", shutdown);

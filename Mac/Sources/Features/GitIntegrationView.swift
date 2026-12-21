@@ -529,6 +529,10 @@ extension WorkspaceModel {
             guard let self, self.gitRuntime.headID == id, self.activeDocumentURL == docURL else { return }
             let text: String? = (output.code == 0) ? output.stdout : nil
             if self.activeGitHeadText != text { self.activeGitHeadText = text }
+            // Only git's own "path not in HEAD" answer is stable; any other
+            // failure (a dropped ssh, a timeout) is retried by the next poll.
+            let notInHead = output.code == 128 && output.stderr.contains("HEAD")
+            if output.code != 0, !notInHead { self.gitRuntime.headSource = nil }
         }
     }
 

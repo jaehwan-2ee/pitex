@@ -324,6 +324,9 @@ final class WorkspaceModel: ObservableObject {
     }
     /// Relative paths the Workspace outline should reveal and select after a file op.
     @Published var workspaceSelectRequest: [String]?
+    /// Folders renamed or moved since the outline last rebuilt, so it keeps
+    /// them expanded under their new paths.
+    var workspaceFolderMoves: [(from: String, to: String)] = []
     /// Dedicated UndoManager for Workspace sidebar file operations (separate from editor text undo).
     /// Explicit per-operation grouping prevents async file operations from coalescing into one undo step.
     let workspaceUndoManager: UndoManager = {
@@ -588,7 +591,12 @@ final class WorkspaceModel: ObservableObject {
     /// Each in-project file with its project-relative path, in `projectFiles`
     /// order. Built with the tree so mentions, the agent context and Quick
     /// Open do not standardize every URL again on each use.
-    private(set) var projectRelativeFiles: [(url: URL, path: String)] = []
+    private(set) var projectRelativeFiles: [(url: URL, path: String)] = [] {
+        didSet { quickOpenItems = nil }
+    }
+    /// Quick Open's rows for a query, kept while the file list stands so a
+    /// publish during a build or sync does not filter and sort again.
+    private var quickOpenItems: (query: String, items: [NavigationItem])?
     @Published internal(set) var buildTargetMessage: String?
 
     /// Parsed-file cache handed to each refreshBuildTarget resolver so a
@@ -5015,11 +5023,14 @@ final class WorkspaceModel: ObservableObject {
     func navigationItems(_ prompt: NavigationPrompt, query: String) -> [NavigationItem] {
         switch prompt {
         case .quickOpen:
+            if let quickOpenItems, quickOpenItems.query == query { return quickOpenItems.items }
             var files: [String: URL] = [:]
             for (url, path) in projectRelativeFiles where Self.isSourceFile(url) { files[path] = url }
-            return QuickOpen.filter(query: query, candidates: Array(files.keys)).map {
+            let items = QuickOpen.filter(query: query, candidates: Array(files.keys)).map {
                 NavigationItem(id: $0, title: $0, file: files[$0])
             }
+            quickOpenItems = (query, items)
+            return items
         case .goToSymbol:
             let activeName = activeDocumentURL?.lastPathComponent ?? ""
             let top = outlineItems.map(\.level).min() ?? 0

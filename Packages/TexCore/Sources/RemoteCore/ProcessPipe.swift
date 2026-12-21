@@ -31,6 +31,7 @@ enum ProcessPipe {
         var process: Process?
         var cancelled = false
         var timedOut = false
+        var cut = false
         var finished = false
         var lastActivity = DispatchTime.now()
         var filePositions: [Int64] = []
@@ -166,14 +167,17 @@ enum ProcessPipe {
                     }
                     try? outputHandle?.close()
                     try? inputHandle?.close()
-                    let (output, error, cancelled, timedOut) = box.withLock { ($0.output, $0.error, $0.cancelled, $0.timedOut) }
+                    let (output, error, cancelled, timedOut, cut) = box.withLock {
+                        ($0.output, $0.error, $0.cancelled, $0.timedOut, $0.cut)
+                    }
                     if cancelled {
                         continuation.resume(throwing: SSHError.cancelled)
                     } else if timedOut {
                         continuation.resume(throwing: SSHError.timedOut)
                     } else {
                         continuation.resume(returning: SSHCommandResult(
-                            status: process.terminationStatus, standardOutput: output, standardError: error))
+                            status: process.terminationStatus, standardOutput: output, standardError: error,
+                            truncated: cut))
                     }
                 }
             }
@@ -260,7 +264,10 @@ enum ProcessPipe {
             data.append(chunk)
             if let limit, data.count >= limit {
                 data.removeLast(data.count - limit)
-                box.withLock { terminate($0) }
+                box.withLock { box in
+                    box.cut = true
+                    terminate(box)
+                }
                 box.readers.stop()
                 break
             }

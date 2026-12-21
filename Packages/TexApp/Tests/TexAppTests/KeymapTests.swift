@@ -1,3 +1,4 @@
+import EditorMacAdapter
 import SettingsFeature
 import XCTest
 
@@ -105,6 +106,22 @@ final class KeymapTests: XCTestCase {
         let defaults = Keymap.commands.map(\.defaultShortcut)
         XCTAssertFalse(defaults.contains(nil))
         XCTAssertEqual(Set(defaults).count, defaults.count)
+    }
+
+    /// The fixed menu shortcuts parse, belong to no table command, and match
+    /// the Format menu's letters.
+    func testFixedMenuShortcutsAreFreeOfTheTable() {
+        let defaults = Set(Keymap.commands.compactMap(\.defaultShortcut))
+        for fixed in Keymap.fixedShortcuts {
+            XCTAssertFalse(defaults.contains(fixed.shortcut), fixed.titleKey)
+            XCTAssertEqual(Keymap.fixedCommand(holding: fixed.shortcut), fixed.titleKey)
+        }
+        XCTAssertEqual(Keymap.fixedCommand(holding: shortcut("cmd+l")), "command.go_to_line")
+        XCTAssertNil(Keymap.fixedCommand(holding: shortcut("cmd+b")))
+        for command in SurroundCommand.format {
+            guard let key = command.key else { continue }
+            XCTAssertEqual(Keymap.fixedCommand(holding: shortcut("cmd+shift+\(key)")), command.title)
+        }
     }
 
     /// Every E command with a default shortcut lives in `Keymap.commands`.

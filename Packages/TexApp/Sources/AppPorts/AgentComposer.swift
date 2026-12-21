@@ -18,6 +18,15 @@ public enum AgentComposer {
         }
     }
 
+    /// The image types attached with their own bytes when a paste or drop offers them (uniform type
+    /// identifiers), so a photo is not re-encoded to a larger PNG. Other image types convert to PNG.
+    public static let nativeImageTypes: [(identifier: String, mimeType: String, fileExtension: String)] = [
+        ("public.png", "image/png", "png"),
+        ("public.jpeg", "image/jpeg", "jpg"),
+        ("com.compuserve.gif", "image/gif", "gif"),
+        ("org.webmproject.webp", "image/webp", "webp"),
+    ]
+
     /// "12 KB", "1.5 MB" for the chip.
     public static func byteSize(_ bytes: Int) -> String {
         if bytes >= 1024 * 1024 {

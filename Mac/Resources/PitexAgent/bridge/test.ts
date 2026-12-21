@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -158,6 +158,22 @@ test("remembering a session that has not changed writes nothing", () => {
     assert.equal(statSync(join(dir, "codex-session-index.json")).ino, written);
     rememberSession(dir, session, "thread-1", "model-b", "plan");
     assert.equal(loadIndex(dir).sessions[sessionKey(session)]?.model, "model-b");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rememberSession reports whether the record was stored", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-stored-"));
+  try {
+    const session = join(dir, "chat.jsonl");
+    const index = join(dir, "codex-session-index.json");
+    mkdirSync(index);
+    assert.equal(rememberSession(dir, session, "thread-1"), false);
+    rmSync(index, { recursive: true });
+    assert.equal(rememberSession(dir, session, "thread-1"), true);
+    assert.equal(rememberSession(dir, session, "thread-1"), true);
+    assert.equal(threadIdFor(dir, session), "thread-1");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

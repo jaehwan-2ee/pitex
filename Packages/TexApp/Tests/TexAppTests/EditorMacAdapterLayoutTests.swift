@@ -153,6 +153,19 @@ final class EditorMacAdapterLayoutTests: XCTestCase {
         view.scrollRangeToVisible(last)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertNotNil(background(), "the cleared match is washed again once visible")
+        // An edit recounts and washes what is on screen; the rest is washed
+        // as it scrolls into view.
+        view.scrollRangeToVisible(NSRange(location: 0, length: 0))
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        view.insertText("x", replacementRange: NSRange(location: 0, length: 0))
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNotNil(manager.temporaryAttribute(.backgroundColor, atCharacterIndex: 1, effectiveRange: nil),
+                        "a visible match is washed after an edit")
+        let moved = (view.string as NSString).range(of: "cat", options: .backwards)
+        view.scrollRangeToVisible(moved)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNotNil(manager.temporaryAttribute(.backgroundColor, atCharacterIndex: moved.location, effectiveRange: nil),
+                        "an off-screen match is washed once it scrolls into view after an edit")
     }
 
     @MainActor

@@ -732,6 +732,7 @@
 "settings.shortcuts.reset" = "기본값으로 재설정";
 "settings.shortcuts.reset_all" = "모두 재설정";
 "settings.shortcuts.moved" = "%@에서 가져왔습니다(해당 명령은 이제 단축키가 없습니다)";
+"settings.shortcuts.reserved" = "메뉴의 %@에서 사용 중입니다. 다른 단축키를 고르세요";
 "settings.ssh.connections" = "SSH 연결";
 "settings.ssh.empty" = "아직 기기가 없습니다. SSH 설정에서 호스트를 추가하거나 직접 입력하세요.";
 "settings.ssh.add" = "SSH 연결 추가…";

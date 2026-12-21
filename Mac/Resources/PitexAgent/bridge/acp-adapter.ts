@@ -269,14 +269,19 @@ interface PendingRpc {
   timer: NodeJS.Timeout;
 }
 
+/** Matches the host's cap on one agent output line. */
+export const MAX_LINE_CHARS = 64 * 1024 * 1024;
+
 /**
  * Newline-delimited JSON-RPC for the ACP child.
  * Inbound messages go through the shared secret redaction before dispatch.
  * This class does not read credential files.
  */
-class AcpRpc {
+export class AcpRpc {
   private nextId = 1;
-  private buffer = "";
+  private parts: string[] = [];
+  private size = 0;
+  private discarding = false;
   private pending = new Map<number, PendingRpc>();
   private closed = false;
   private readonly child: ChildProcessWithoutNullStreams;
@@ -351,12 +356,25 @@ class AcpRpc {
   }
 
   private ingest(chunk: string): void {
-    this.buffer += chunk;
-    while (true) {
-      const newline = this.buffer.indexOf("\n");
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf("\n", start);
+      const end = newline < 0 ? chunk.length : newline;
+      if (!this.discarding) {
+        this.parts.push(chunk.slice(start, end));
+        this.size += end - start;
+        if (this.size > MAX_LINE_CHARS) {
+          this.parts = [];
+          this.size = 0;
+          this.discarding = true;
+        }
+      }
       if (newline < 0) return;
-      const line = this.buffer.slice(0, newline).replace(/\r$/, "");
-      this.buffer = this.buffer.slice(newline + 1);
+      start = newline + 1;
+      const line = this.discarding ? "" : this.parts.join("").replace(/\r$/, "");
+      this.parts = [];
+      this.size = 0;
+      this.discarding = false;
       if (!line.trim()) continue;
       const message = parseRecord(line);
       if (message) this.dispatch(message);
@@ -641,7 +659,8 @@ export class AcpAdapter implements CliAdapter {
     if (!this.acceptClose) return;
     this.acceptClose = false;
     this.unavailableReason = message;
-    this.running = false;
+    this.queue = [];
+    this.completeTurn("refusal", message);
     this.dropPending();
     this.host?.emit({ type: "extension_error", error: message });
   }

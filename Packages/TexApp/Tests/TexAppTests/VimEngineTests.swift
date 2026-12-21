@@ -93,6 +93,14 @@ final class VimEngineTests: XCTestCase {
         XCTAssertEqual(vim("a|bc\nlonger", "$j"), "abc\nlonge|r")
     }
 
+    func testAClickBetweenVerticalMotionsResetsTheColumn() {
+        var harness = Harness("abcdef|gh\nx\nabcdefgh\nabcdefgh")
+        harness.type("j")
+        harness.selection = NSRange(location: ("abcdefgh\nx\na" as NSString).length, length: 0)
+        harness.type("j")
+        XCTAssertEqual(harness.rendered, "abcdefgh\nx\nabcdefgh\na|bcdefgh")
+    }
+
     func testWordMotions() {
         XCTAssertEqual(vim("|foo.bar baz", "w"), "foo|.bar baz")
         XCTAssertEqual(vim("|foo.bar baz", "3w"), "foo.bar |baz")

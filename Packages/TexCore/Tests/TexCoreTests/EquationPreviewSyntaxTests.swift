@@ -114,6 +114,21 @@ final class EquationPreviewSyntaxTests: XCTestCase {
         XCTAssertNotEqual(original, key("$x \\in \\R$"))
     }
 
+    /// TikZ's `\path[...]` is a drawing command like `\draw`, not url's raw
+    /// `\path`: node math on the line is still found.
+    func testTikZPathKeepsNodeMath() {
+        func texts(_ source: String) -> [String] {
+            MathSourceScanner.scan(source).regions.filter(\.isComplete).map { $0.sourceText(in: source) }
+        }
+        let node = " (0,0) node {$a$} -- (1,0) node {$b$};\nThen $x+y$.\n"
+        XCTAssertEqual(texts("\\draw[->]" + node), ["$a$", "$b$", "$x+y$"])
+        XCTAssertEqual(texts("\\path[draw]" + node), ["$a$", "$b$", "$x+y$"])
+        let split = "\\path[draw] (0,0) node {$a\n+b$};\nThen $x+y$ and $z$.\n"
+        XCTAssertEqual(texts(split), ["$a\n+b$", "$x+y$", "$z$"])
+        XCTAssertEqual(texts("\\path{$a$} $b$"), ["$b$"])
+        XCTAssertEqual(texts("\\path|$a$| $b$"), ["$b$"])
+    }
+
     func testDefinitionBoundsTruncate() {
         let source = String(repeating: "\\newcommand{\\x}{y}\n", count: MathProjectContext.maximumDefinitions + 10) + "$x$"
         let scan = MathSourceScanner.scan(source)

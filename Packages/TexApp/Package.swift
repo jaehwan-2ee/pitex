@@ -58,6 +58,7 @@ let package = Package(
             dependencies: [
                 "EditorFeature",
                 .product(name: "DocumentSessionCore", package: "TexCore"),
+                .product(name: "LanguageCore", package: "TexCore"),
                 "AppPorts"
             ]
         ),
