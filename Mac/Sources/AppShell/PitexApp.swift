@@ -708,7 +708,12 @@ final class WorkspaceModel: ObservableObject {
         didSet {
             guard !backgroundEditors.isEmpty else { return }
             let live = Set(registeredSessions.map(ObjectIdentifier.init))
-            backgroundEditors = backgroundEditors.filter { live.contains($0.key) }
+            for (key, closed) in backgroundEditors where !live.contains(key) {
+                backgroundEditors[key] = nil
+                // Out of the scroll view it was last mounted in, which SwiftUI
+                // may release later than the tab: the text goes with the tab.
+                closed.editor.textView.removeFromSuperview()
+            }
         }
     }
     /// A rename, a move or its undo is under way. The editor takes no input and a save asked for

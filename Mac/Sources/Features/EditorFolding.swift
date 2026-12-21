@@ -471,20 +471,24 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         hiddenLines = lines
         layoutState = LayoutState(lineStarts: lineStarts, hiddenLines: lines)
         if Self.foldsOnlyShifted(from: appliedHiddenRanges, to: hiddenCharRanges, lengthDelta: length - appliedLength) {
-            // Typing with a fold elsewhere: the same text stays hidden. Lines
-            // from the edit on may have been laid out under the stale line
-            // starts; invalidate them and let layout run lazily, instead of a
-            // synchronous layout of the whole document per typing pause.
+            // Typing with a fold elsewhere: the same text stays hidden and the
+            // lines before the edit keep their layout. Lines from the edit on
+            // may have been laid out under the stale line starts, so they are
+            // laid out again before the hidden glyphs are marked below, as on
+            // the full path; only the text before the edit is spared. Below the
+            // last fold a stale line start still names a line after every
+            // hidden one, so an edit there needs no layout at all.
+            let lastHiddenEnd = hiddenCharRanges.map(NSMaxRange).max() ?? 0
             if let edited {
                 let at = NSRange(location: min(max(edited.location, 0), length), length: 0)
                 let start = (textView.string as NSString).lineRange(for: at).location
+                guard start < lastHiddenEnd else { return markHidden(hiddenCharRanges, in: layoutManager, textView) }
                 layoutManager.invalidateLayout(
                     forCharacterRange: NSRange(location: start, length: length - start),
                     actualCharacterRange: nil
                 )
+                layoutManager.ensureLayout(for: container)
             }
-            // The flag below is set after layout, as on the full path.
-            for range in hiddenCharRanges { layoutManager.ensureLayout(forCharacterRange: range) }
         } else {
             // A fold opened, closed or changed its extent: rebuild layout so the
             // delegate's zero-height fragments apply.
@@ -494,9 +498,13 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
             )
             layoutManager.ensureLayout(for: container)
         }
-        // Mark the hidden glyphs not-shown so they do not paint; an edit or a
-        // whole-storage attribute change regenerates glyphs without the flag.
-        for range in hiddenCharRanges {
+        markHidden(hiddenCharRanges, in: layoutManager, textView)
+    }
+
+    /// Marks the hidden glyphs not-shown so they do not paint; an edit or a
+    /// whole-storage attribute change regenerates glyphs without the flag.
+    private func markHidden(_ ranges: [NSRange], in layoutManager: NSLayoutManager, _ textView: NSTextView) {
+        for range in ranges {
             let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             for glyph in glyphs.location..<NSMaxRange(glyphs) {
                 layoutManager.setNotShownAttribute(true, forGlyphAt: glyph)

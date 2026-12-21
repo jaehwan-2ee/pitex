@@ -316,7 +316,10 @@ import SyncTeXCore
         if let closable {
             require(closedAdapter != nil, "A background tab must keep its editor")
             await workspace.closeDocument(closable)
-            try await settle()
+            // AppKit and SwiftUI let go of a dismantled editor on a later pass.
+            for _ in 0..<50 where closedAdapter != nil || closedStorage != nil {
+                try await settle()
+            }
             require(closedAdapter == nil && closedStorage == nil,
                     "Closing a background tab leaked its EditorMacAdapter or NSTextStorage")
         }
