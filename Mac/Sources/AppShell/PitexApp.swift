@@ -703,7 +703,14 @@ final class WorkspaceModel: ObservableObject {
 
     var capabilityBroker: (any FileCapabilityBroker)?
     var capabilityLease: FileAccessLease?
-    var registeredSessions: [DocumentSessionCore.DocumentSession] = []
+    var registeredSessions: [DocumentSessionCore.DocumentSession] = [] {
+        // A closed or moved session's background editor goes with it.
+        didSet {
+            guard !backgroundEditors.isEmpty else { return }
+            let live = Set(registeredSessions.map(ObjectIdentifier.init))
+            backgroundEditors = backgroundEditors.filter { live.contains($0.key) }
+        }
+    }
     /// A rename, a move or its undo is under way. The editor takes no input and a save asked for
     /// from outside waits, so nothing is typed into or written from a session that is about to move.
     @Published private(set) var fileOperationsInFlight = 0
@@ -1882,13 +1889,14 @@ final class WorkspaceModel: ObservableObject {
                     backgroundEditors[ObjectIdentifier(outgoingSession)] = outgoingEnvironment
                 }
             }
-            let live = Set(registeredSessions.map(ObjectIdentifier.init))
-            backgroundEditors = backgroundEditors.filter { live.contains($0.key) }
             // The tab commands replace the focused editor; typing continues in the new one.
             if let outgoing = environment?.editor.textView, outgoing.window?.firstResponder === outgoing {
                 appEnvironment.editor.focusWhenMounted()
             }
             environment = appEnvironment
+            // A file operation locks only the editor shown when it started; a
+            // background editor coming back takes the lock state of now.
+            appEnvironment.editor.textView.isEditable = fileOperationsInFlight == 0 && !isClosing
             activeDocumentURL = url
             refreshActiveGitHead()
             if !openDocuments.contains(url) { openDocuments.append(url) }

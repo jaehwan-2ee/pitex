@@ -291,20 +291,42 @@ import SyncTeXCore
             print("PASS independent inverse/forward highlights and temporary marker cleanup")
             fflush(nil)
         }
-        // Switching away from the initial tab must release its editor and text storage.
-        require(initialAdapter == nil && initialStorage == nil,
-                "Switching away from the initial tab leaked its EditorMacAdapter or NSTextStorage")
-        print("PASS tab switch releases outgoing editor adapter and text storage")
+        // A background tab keeps its editor and text storage, so its undo history
+        // and folds survive the return; closing the tab releases both.
+        require(initialAdapter != nil && initialStorage != nil,
+                "Switching away from the initial tab must keep its editor for the return")
+        let initialURL = workspace.openDocuments.first!
+        weak var closedAdapter: EditorMacAdapter?
+        weak var closedStorage: NSTextStorage?
+        let closable = workspace.openDocuments.first { $0 != initialURL && $0 != main && WorkspaceModel.isSourceFile($0) }
+        if let closable {
+            await workspace.activateDocument(closable)
+            try await settle()
+            closedAdapter = workspace.environment?.editor
+            closedStorage = workspace.environment?.editor.textView.textStorage
+        }
         // Ordinary sidebar/tab activation uses the same navigation path.
         let frames = split.arrangedSubviews.map(\.frame)
         await workspace.activateDocument(main)
         try await settle()
+        if workspace.activeDocumentURL == initialURL {
+            require(workspace.environment?.editor === initialAdapter,
+                    "Returning to the initial tab must reuse its editor")
+        }
+        if let closable {
+            require(closedAdapter != nil, "A background tab must keep its editor")
+            await workspace.closeDocument(closable)
+            try await settle()
+            require(closedAdapter == nil && closedStorage == nil,
+                    "Closing a background tab leaked its EditorMacAdapter or NSTextStorage")
+        }
+        print("PASS a background tab keeps its editor; closing the tab releases it")
         require(descendants(host).contains { $0 === pdf } && split.arrangedSubviews.map(\.frame) == frames,
                 "Manual tab changes must also preserve the preview and pane widths")
         print("PASS manual tab activation preserves workspace")
 
         // ── Per-document editor view state ───────────────────────────
-        // Each activation rebuilds the editor adapter; the model keeps a
+        // Each mount rebuilds the editor's scroll view; the model keeps a
         // caret + scroll snapshot per document. A caret far from the
         // viewport proves the restore is not just scrollRangeToVisible.
         // editorParts waits for the CURRENT adapter's textView to actually

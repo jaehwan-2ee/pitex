@@ -826,7 +826,9 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// UTF-16 range the chosen candidate replaces plus the candidates in
     /// display order. A nil result (or empty list) keeps the popup closed —
     /// the data source stays outside this adapter.
-    public var completionSource: (@MainActor (_ text: String, _ caretUTF16Offset: Int) -> (range: NSRange, candidates: [CompletionCandidate])?)?
+    public var completionSource: (@MainActor (_ text: String, _ caretUTF16Offset: Int) -> (range: NSRange, candidates: [CompletionCandidate])?)? {
+        didSet { completionMemo = nil }
+    }
     /// Optional gate consulted before scheduling or presenting the native
     /// completion popup (e.g. false in Vim normal/visual mode or multi-cursor).
     public var isCompletionAllowed: (@MainActor () -> Bool)?
