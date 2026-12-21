@@ -519,8 +519,9 @@ extension WorkspaceModel {
             }
         }
 
-        await restorePreparedOpenDocuments(migration, moved: true)
+        // Recorded before the restore, which can rescan and publish the renamed tree.
         if isDirectory { workspaceFolderMoves.append((relativePath, newRelativePath)) }
+        await restorePreparedOpenDocuments(migration, moved: true)
         await rescanProjectNow()
 
         var appliedRefUpdates: [String: (original: String, updated: String)] = [:]
@@ -795,6 +796,7 @@ extension WorkspaceModel {
                         to: item.destinationPath,
                         overwrite: item.replacesExisting
                     )
+                    if item.isDirectory { workspaceFolderMoves.append((item.sourcePath, item.destinationPath)) }
                     await restorePreparedOpenDocuments(migration, moved: true)
                     completedMoves.append((item.sourcePath, item.destinationPath, item.isDirectory))
                 } catch {
@@ -821,13 +823,13 @@ extension WorkspaceModel {
                     await restorePreparedOpenDocuments(migration, moved: false)
                     workspaceOperationNotice = failure.localizedDescription
                 } else {
+                    if item.isDirectory { workspaceFolderMoves.append((item.sourcePath, item.destinationPath)) }
                     await restorePreparedOpenDocuments(migration, moved: true)
                     completedMoves.append((item.sourcePath, item.destinationPath, item.isDirectory))
                 }
             }
         }
 
-        workspaceFolderMoves += completedMoves.filter { $0.isDirectory }.map { ($0.oldPath, $0.newPath) }
         await rescanProjectNow()
 
         var appliedRefUpdates: [String: (original: String, updated: String)] = [:]
@@ -1919,6 +1921,7 @@ extension WorkspaceModel {
             }
             MirrorWrites.shared.leave()
             if moved {
+                if step.isDirectory { workspaceFolderMoves.append((step.from, step.to)) }
                 await restorePreparedOpenDocuments(migration, moved: true)
                 executed.append((step.from, step.to, step.isDirectory))
             } else {

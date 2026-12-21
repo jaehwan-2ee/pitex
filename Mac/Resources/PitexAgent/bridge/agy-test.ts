@@ -1428,7 +1428,14 @@ test("an agy that exits mid-turn still ends the turn and reports the failure", {
 });
 
 test("the bridge stops its CLI and removes its temp folder on SIGTERM and SIGHUP", { skip: process.platform === "win32", timeout: 30_000 }, async () => {
-  for (const signal of ["SIGTERM", "SIGHUP"] as const) {
+  // The last case is an app quit: SIGTERM, then the host's exit closes stdin while
+  // stop() still waits for the CLI. The EOF must not cut the cleanup short.
+  const cases = [
+    { signal: "SIGTERM", closeStdin: false },
+    { signal: "SIGHUP", closeStdin: false },
+    { signal: "SIGTERM", closeStdin: true },
+  ] as const;
+  for (const { signal, closeStdin } of cases) {
     const prepared = prepare();
     const bridge = spawn(process.execPath, [fileURLToPath(new URL("./cli.ts", import.meta.url))], {
       cwd: prepared.project,
@@ -1444,8 +1451,9 @@ test("the bridge stops its CLI and removes its temp folder on SIGTERM and SIGHUP
       const cliDir = traffic(prepared.record).find((line) => line._spawn)?._spawn.cliDir as string;
       assert.ok(existsSync(cliDir));
       bridge.kill(signal);
+      if (closeStdin) bridge.stdin.end();
       assert.deepEqual(await exited, [0, null], signal);
-      assert.equal(existsSync(cliDir), false, `${signal} removes the per-process settings folder`);
+      assert.equal(existsSync(cliDir), false, `${signal}${closeStdin ? " then stdin EOF" : ""} removes the per-process settings folder`);
     } finally {
       bridge.kill("SIGKILL");
       rmSync(prepared.dir, { recursive: true, force: true });

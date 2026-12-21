@@ -77,6 +77,7 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
     var highlightPalette: (@MainActor () -> (NSColor, NSColor))?
     nonisolated(unsafe) private var selectionObserver: NSObjectProtocol?
     nonisolated(unsafe) private var scrollObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var resizeObserver: NSObjectProtocol?
 
     init(textView: NSTextView, scrollView: NSScrollView) {
         self.textView = textView
@@ -105,11 +106,15 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
         scrollObserver = NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.fillVisibleHoles() } }
+        // A taller window shows more text without a scroll.
+        resizeObserver = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification, object: scrollView.contentView, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.fillVisibleHoles() } }
     }
 
     deinit {
         countTask?.cancel()
-        for observer in [selectionObserver, scrollObserver].compactMap({ $0 }) {
+        for observer in [selectionObserver, scrollObserver, resizeObserver].compactMap({ $0 }) {
             NotificationCenter.default.removeObserver(observer)
         }
     }
@@ -283,7 +288,8 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
     /// background by range, off screen too, and a selection change re-washes
     /// only visible matches: a scroll gives back the wash of each match that
     /// comes into view with no background, leaving other backgrounds alone.
-    private func fillVisibleHoles() {
+    /// A fold brings text into view without a scroll, so its change calls this too.
+    func fillVisibleHoles() {
         guard isFindBarVisible, !needsFullPaint, let view = textView, let manager = view.layoutManager,
               let visible = visibleCharacterRanges.first?.rangeValue else { return }
         let colors = highlightColors()

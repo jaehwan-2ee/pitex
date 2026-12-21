@@ -110,6 +110,14 @@ final class CompletionVocabularyTests: XCTestCase {
         XCTAssertEqual(paired.caretUTF16Offset, 18)
         XCTAssertNil(CompletionContextDetector.environmentClosure(in: "$\\begin{aligned $) x", caretUTF16Offset: 15))
 
+        // A CRLF document gets CRLF breaks.
+        let crlfText = "x\r\n  \\begin{itemize\r\nnext"
+        let crlf = try XCTUnwrap(CompletionContextDetector.environmentClosure(in: crlfText, caretUTF16Offset: 19))
+        XCTAssertEqual(crlf.text, "}\r\n  \r\n  \\end{itemize}")
+        XCTAssertEqual(crlf.caretUTF16Offset, 19 + 5)
+        XCTAssertEqual(TeXSourceScan.matchingLineBreaks("a\nb\n", in: crlfText), "a\r\nb\r\n")
+        XCTAssertEqual(TeXSourceScan.matchingLineBreaks("a\nb\n", in: "x\ny"), "a\nb\n")
+
         XCTAssertNil(CompletionContextDetector.environmentClosure(in: "\\begin{itemize} text", caretUTF16Offset: 14))
         XCTAssertNil(CompletionContextDetector.environmentClosure(in: "\\end{itemize", caretUTF16Offset: 12))
         XCTAssertNil(CompletionContextDetector.environmentClosure(in: "\\begin{", caretUTF16Offset: 7))

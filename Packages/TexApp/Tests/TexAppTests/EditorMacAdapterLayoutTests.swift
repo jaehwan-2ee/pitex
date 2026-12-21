@@ -161,6 +161,16 @@ final class EditorMacAdapterLayoutTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertNotNil(manager.temporaryAttribute(.backgroundColor, atCharacterIndex: 1, effectiveRange: nil),
                         "a visible match is washed after an edit")
+        // A taller window brings matches into view without a scroll.
+        window.setContentSize(NSSize(width: 500, height: 700))
+        try await Task.sleep(for: .milliseconds(100))
+        let container = try XCTUnwrap(view.textContainer)
+        let shown = manager.characterRange(forGlyphRange: manager.glyphRange(forBoundingRect: view.visibleRect, in: container),
+                                           actualGlyphRange: nil)
+        let revealed = (view.string as NSString).range(of: "cat", options: .backwards, range: shown)
+        XCTAssertNotEqual(revealed.location, NSNotFound)
+        XCTAssertNotNil(manager.temporaryAttribute(.backgroundColor, atCharacterIndex: revealed.location, effectiveRange: nil),
+                        "a match a taller window shows is washed")
         let moved = (view.string as NSString).range(of: "cat", options: .backwards)
         view.scrollRangeToVisible(moved)
         try await Task.sleep(for: .milliseconds(100))

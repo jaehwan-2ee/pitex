@@ -130,6 +130,17 @@ public final class TerminalSession: ObservableObject {
         }
     }
 
+    /// The workspace model reports project open and close here, so a command
+    /// sent before the Terminal tab mounts never reaches the previous
+    /// project's shell. Closing also drops the commands queued for it.
+    public func setProject(_ directory: URL?) {
+        if directory == nil {
+            pendingCommands.removeAll()
+            pendingDirectory = nil
+        }
+        adoptProjectDirectory(directory)
+    }
+
     /// A shell belongs to its project: closing the project ends it, and
     /// another project root starts a fresh one there, so a command sent next
     /// never runs in the old project or its SSH session.

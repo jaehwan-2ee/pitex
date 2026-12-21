@@ -142,6 +142,21 @@ public enum AgentSessionHistory {
         let known = Set(sessions.keys.map { URL(fileURLWithPath: $0).lastPathComponent })
         let missing = (old["sessions"] as? [String: Any] ?? [:])
             .filter { !known.contains(URL(fileURLWithPath: $0.key).lastPathComponent) }
+        // 1.2.11 and 1.2.12 mirrored chats Pitex had started as bare `<prefix>-<threadId>.jsonl`
+        // files. The legacy chat of the same thread replaces such a mirror, so it is listed once.
+        for (key, record) in missing {
+            let name = URL(fileURLWithPath: key).lastPathComponent
+            guard let thread = (record as? [String: Any])?["threadId"] as? String, !thread.isEmpty,
+                  fileManager.fileExists(atPath: directory.appendingPathComponent(name).path) else { continue }
+            let mirror = "\(source(fileName: name))-\(thread).jsonl"
+            guard mirror != name else { continue }
+            for (currentKey, currentRecord) in sessions
+            where URL(fileURLWithPath: currentKey).lastPathComponent == mirror
+                && (currentRecord as? [String: Any])?["threadId"] as? String == thread {
+                sessions[currentKey] = nil
+                try? fileManager.removeItem(at: directory.appendingPathComponent(mirror))
+            }
+        }
         if !missing.isEmpty {
             sessions.merge(missing) { current, _ in current }
             index["sessions"] = sessions

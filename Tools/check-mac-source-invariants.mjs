@@ -191,7 +191,62 @@ function noTodoRule() {
     raw(file).split('\n').forEach((line, i) => { if (/\/\/\s*TODO:/.test(line)) fail('no-todo-comment', `${file}:${i + 1}`, 'has a // TODO: comment', reason); });
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, noTodoRule];
+function terminalProjectRule() {
+  const app = 'Mac/Sources/AppShell/PitexApp.swift';
+  const reason = 'the terminal learned of a project change only from its view: after Close Project the next project\'s first command went into the old shell, which was then killed (R9M-01)';
+  const src = code(app);
+  if (!/projectURL\s*=\s*root\s*\n\s*terminalSession\.setProject\s*\(\s*root\s*\)/.test(src))
+    fail('terminal-follows-project', app, 'open does not call terminalSession.setProject(root) where it sets projectURL', reason);
+  const teardown = functionBody(src, 'tearDownWorkspace') ?? '';
+  if (!/terminalSession\.setProject\s*\(\s*nil\s*\)/.test(teardown))
+    fail('terminal-follows-project', app, 'tearDownWorkspace does not call terminalSession.setProject(nil)', reason);
+}
+
+function lineTooLongRule() {
+  const file = 'Mac/Sources/Features/AgentCoordinator.swift';
+  const reason = 'a dropped over-long line ends the turn: like agent_end it reports the file activity, then sends a pending Retry or the queue (R9M-03)';
+  const body = functionBody(code(file), 'handleLineTooLong') ?? '';
+  const activity = body.search(/agentActivityDidFinish\s*\(/);
+  const restart = body.search(/restart\s*\(\s*\)\s*\n\s*return\b/);
+  const resend = body.search(/resendRetry\s*\(\s*\)/);
+  if (body.search(/takeActivity\s*\(/) < 0 || activity < 0) fail('line-too-long-settles', file, 'handleLineTooLong does not take the activity and call agentActivityDidFinish', reason);
+  if (restart < 0 || resend < restart) fail('line-too-long-settles', file, 'handleLineTooLong does not call resendRetry() after the deferred-restart check returns', reason);
+}
+
+function foldFindRule() {
+  const file = 'Mac/Sources/Features/EditorContainerView.swift';
+  const reason = 'a fold brings matches into view without a scroll; after an edit only visible matches were washed, so they stayed bare (R9M-06)';
+  const src = code(file);
+  const at = src.search(/foldEngine\.onChange\s*=/);
+  if (at < 0 || !/\.fillVisibleFindHighlights\s*\(\s*\)/.test(src.slice(at, blockEnd(src, at))))
+    fail('fold-fills-find-wash', file, 'foldEngine.onChange does not call fillVisibleFindHighlights()', reason);
+}
+
+function folderMoveOrderRule() {
+  const file = 'Mac/Sources/Features/WorkspaceFileActions.swift';
+  const reason = 'a folder move is recorded before restorePreparedOpenDocuments(moved: true) can publish the new tree, and on Undo/Redo too, or the folder collapses (R9M-07)';
+  const src = code(file);
+  // Rename, local and remote move, and Undo/Redo: each finished move restores its documents once.
+  const restores = [...src.matchAll(/await\s+restorePreparedOpenDocuments\s*\(\s*migration\s*,\s*moved\s*:\s*true\s*\)/g)];
+  const late = restores.filter((m) => !/\{\s*workspaceFolderMoves\.append\s*\([^\n]*\)\s*\}\s*$/.test(src.slice(Math.max(0, m.index - 200), m.index)));
+  if (restores.length < 4 || late.length)
+    fail('folder-move-recorded-first', file, `${late.length} of ${restores.length} restorePreparedOpenDocuments(moved: true) calls do not follow a recorded folder move (expected at least 4)`, reason);
+  if (!/workspaceFolderMoves\.removeAll\s*\(\s*\)/.test(functionBody(code('Mac/Sources/AppShell/PitexApp.swift'), 'tearDownWorkspace') ?? ''))
+    fail('folder-move-recorded-first', 'Mac/Sources/AppShell/PitexApp.swift', 'tearDownWorkspace does not clear workspaceFolderMoves', reason);
+}
+
+function multiCaretStaleRule() {
+  const file = 'Mac/Sources/Features/EditorContainerView.swift';
+  const reason = 'the clear after an outside edit is async; type-ahead before it must not fan out at stale caret offsets';
+  const body = functionBody(code(file), 'insertCommitted') ?? '';
+  const diverged = body.search(/clearIfDiverged\s*\(\s*\)/);
+  const bounds = body.search(/NSMaxRange\s*\(\s*\$0\s*\)\s*<=\s*length/);
+  const edit = body.search(/\.inserting\s*\(/);
+  if (diverged < 0 || bounds < 0 || edit < 0 || diverged > bounds || bounds > edit)
+    fail('multi-caret-not-stale', file, 'insertCommitted does not call clearIfDiverged() and check every caret against the text length before it edits', reason);
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, noTodoRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }

@@ -33,13 +33,22 @@ const adapter = await createAdapter(process.env.PITEX_CLI_ADAPTER ?? "");
 
 let stopping = false;
 function shutdown(): void {
-  if (stopping) process.exit(0);
+  if (stopping) return;
   stopping = true;
   void adapter.stop().finally(() => process.exit(0));
 }
 
-process.on("SIGTERM", shutdown);
-process.on("SIGHUP", shutdown);
+// A quit sends SIGTERM and closes stdin, in either order: only a second
+// signal may cut the cleanup in stop() short.
+let signalled = false;
+function onSignal(): void {
+  if (signalled) process.exit(0);
+  signalled = true;
+  shutdown();
+}
+
+process.on("SIGTERM", onSignal);
+process.on("SIGHUP", onSignal);
 
 await adapter.start({
   cwd: process.cwd(),

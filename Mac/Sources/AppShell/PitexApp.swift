@@ -1737,6 +1737,7 @@ final class WorkspaceModel: ObservableObject {
 
             folderScanGeneration &+= 1
             projectURL = root
+            terminalSession.setProject(root)
             projectScanLimited = scanLimited
             setProjectInventory(files: files, directories: directories)
             resolverDiskCache = initialDiskCache
@@ -2781,6 +2782,8 @@ final class WorkspaceModel: ObservableObject {
         registeredSessions.removeAll()
         folderScanGeneration &+= 1
         projectURL = nil
+        terminalSession.setProject(nil)
+        workspaceFolderMoves.removeAll()
         projectScanLimited = false
         setProjectInventory(files: [], directories: [])
         workspaceOperationNotice = nil
@@ -4393,10 +4396,11 @@ final class WorkspaceModel: ObservableObject {
         let booktabsLoaded = InsertSnippet.loadsBooktabs(textView.string)
         guard Self.runInsertForm(title: "command.insert_table", InsertTableView(form: form, booktabsLoaded: booktabsLoaded))
         else { return }
-        insertAtCaret(InsertSnippet.table(rows: form.rows, columns: form.columns, alignment: form.alignment,
-                                          booktabs: form.booktabs,
-                                          caption: form.caption.trimmingCharacters(in: .whitespacesAndNewlines),
-                                          label: form.label.trimmingCharacters(in: .whitespacesAndNewlines)))
+        let table = InsertSnippet.table(rows: form.rows, columns: form.columns, alignment: form.alignment,
+                                        booktabs: form.booktabs,
+                                        caption: form.caption.trimmingCharacters(in: .whitespacesAndNewlines),
+                                        label: form.label.trimmingCharacters(in: .whitespacesAndNewlines))
+        insertAtCaret(TeXSourceScan.matchingLineBreaks(table, in: textView.string))
     }
 
     /// Insert → Figure…: an image chosen inside the project, linked
@@ -4434,11 +4438,8 @@ final class WorkspaceModel: ObservableObject {
             showNavigationNote("Figure path, label, or placement contains TeX-unsafe characters (%, #, {, }, \\, or newline).")
             return
         }
-        insertAtCaret(InsertSnippet.figure(path: path,
-                                           width: form.width,
-                                           caption: caption,
-                                           label: label,
-                                           placement: placement))
+        let figure = InsertSnippet.figure(path: path, width: form.width, caption: caption, label: label, placement: placement)
+        insertAtCaret(TeXSourceScan.matchingLineBreaks(figure, in: textView.string))
     }
 
     private static func runInsertForm(title: String, _ form: some View) -> Bool {
