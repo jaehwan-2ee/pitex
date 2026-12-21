@@ -18,11 +18,13 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 /// For tests that never reach a file only the mirror holds.
+#[cfg(unix)]
 fn no_local_trash(urls: &[PathBuf]) -> Result<(), String> {
     panic!("unexpected local Trash: {urls:?}")
 }
 
 /// A local Trash that moves each item into `bin` and records what it took.
+#[cfg(unix)]
 fn trash_into(bin: &Path, taken: &Mutex<Vec<PathBuf>>, urls: &[PathBuf]) -> Result<(), String> {
     std::fs::create_dir_all(bin).map_err(|e| e.to_string())?;
     for url in urls {

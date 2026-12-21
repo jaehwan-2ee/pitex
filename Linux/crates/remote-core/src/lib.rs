@@ -5232,6 +5232,7 @@ fn copy_mirror_recursive(from: &Path, to: &Path) -> Result<(), SshError> {
 mod git_tests {
     use super::*;
 
+    #[cfg(unix)]
     fn no_local_trash(urls: &[PathBuf]) -> Result<(), String> {
         panic!("unexpected local Trash: {urls:?}")
     }
