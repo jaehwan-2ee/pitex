@@ -68,6 +68,10 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
     /// A new match set or palette repaints every match; a selection change
     /// repaints only what `FindMatches.selectionRepaint` names.
     private var needsFullPaint = true
+    /// A new query, new options or a new palette wash every match; a count
+    /// after a document edit washes only the visible ones, and
+    /// `fillVisibleHoles` the rest as they scroll into view.
+    private var washesOffscreen = true
     /// Wash and current-match colors. The app supplies the theme accent;
     /// until it does, the fallback follows the editor background luminance.
     var highlightPalette: (@MainActor () -> (NSColor, NSColor))?
@@ -131,6 +135,7 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
         let query = searchField(in: findBarView)?.stringValue ?? ""
         let options = (NSPasteboard(name: .find).propertyList(forType: .textFinderOptions) as? NSDictionary) ?? [:]
         if query != countedQuery || contentRevision != countedRevision || countedOptions != options {
+            washesOffscreen = query != countedQuery || countedOptions != options
             countedQuery = query
             countedOptions = options
             countedRevision = contentRevision
@@ -179,6 +184,7 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
     func noteAppearanceChanged() {
         guard isFindBarVisible else { return }
         needsFullPaint = true
+        washesOffscreen = true
         applyHighlights()
     }
 
@@ -264,8 +270,7 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
             let isCurrent = selected.contains(range)
             next.append(range)
             if isCurrent { current.append(range) }
-            // Off-screen matches are painted by `fillVisibleHoles` on scroll.
-            guard isCurrent || NSIntersectionRange(range, visible).length > 0 else { continue }
+            guard washesOffscreen || isCurrent || NSIntersectionRange(range, visible).length > 0 else { continue }
             manager.addTemporaryAttribute(.backgroundColor, value: isCurrent ? colors.current : colors.wash, forCharacterRange: range)
             washed.insert(range)
         }
@@ -347,6 +352,7 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
                 countTask?.cancel()
                 counting = false
                 matches = []
+                countedQuery = ""
                 countedRevision = -1
                 findBarView?.removeFromSuperview()
                 scrollView?.findBarView = nil
