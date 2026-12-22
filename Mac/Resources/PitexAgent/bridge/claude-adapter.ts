@@ -51,7 +51,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { promptImages, SessionGate, statsFromUsage, type AdapterHost, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
+import { promptImages, RECONNECTING_COMMANDS, SessionGate, statsFromUsage, type AdapterHost, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
 import {
   allowKey,
   cancelOpenTools,
@@ -91,6 +91,7 @@ import {
   sessionResumeAtFor,
   sessionTodosFor,
   threadIdFor,
+  userMessage,
   writeSessionPrelude,
 } from "./session-index.ts";
 import { withoutTodoTools } from "./todos.ts";
@@ -587,6 +588,7 @@ export class ClaudeAdapter implements CliAdapter {
   private resumeAt: string | null = null;
   private rememberedRecord: string | null = null;
   private readonly sessionGate = new SessionGate();
+  private startOptions: AdapterStartOptions | null = null;
   private readonly deps: ClaudeAdapterDeps;
 
   constructor(deps: ClaudeAdapterDeps = {}) {
@@ -594,6 +596,7 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   async start(options: AdapterStartOptions): Promise<void> {
+    this.startOptions = options;
     this.catalogProbe = options.env.PITEX_CATALOG_PROBE === "1";
     this.cwd = options.cwd;
     this.sessionDir = options.sessionDir;
@@ -623,6 +626,7 @@ export class ClaudeAdapter implements CliAdapter {
   async handleCommand(command: PiCommand, host: AdapterHost): Promise<void> {
     this.host = host;
     this.deliverSignedOut();
+    if (this.unavailableReason && RECONNECTING_COMMANDS.has(command.type)) await this.sessionGate.reconnect(() => this.restart());
     if (this.unavailableReason && command.type !== "abort") {
       host.respond(command.type, false, undefined, this.unavailableReason, command.id);
       return;
@@ -708,6 +712,13 @@ export class ClaudeAdapter implements CliAdapter {
       const message = error instanceof Error ? error.message : "Claude Code request failed.";
       host.respond(command.type, false, undefined, publicClaudeError(message), command.id);
     }
+  }
+
+  /** The user may have signed in or installed Claude Code since it could not start. */
+  private async restart(): Promise<void> {
+    if (!this.startOptions) return;
+    await this.start(this.startOptions);
+    if (!this.unavailableReason) this.emitMode();
   }
 
   async stop(): Promise<void> {
@@ -882,7 +893,7 @@ export class ClaudeAdapter implements CliAdapter {
     if (opening) await opening;
     if (!this.query || !this.pump) await this.openQuery(this.sessionId);
     if (!this.pump) throw new Error(CLAUDE_MISSING);
-    this.noteUserMessage(message);
+    this.noteUserMessage(message, images);
     this.running = true;
     this.pump.push(message, images);
     // The CLI writes this prompt after the rewind point, so the conversation now resumes from its own end.
@@ -1154,16 +1165,15 @@ export class ClaudeAdapter implements CliAdapter {
     this.host?.emit({ type: "mode_changed", mode: this.modeState() });
   }
 
-  private noteUserMessage(text: string): void {
-    const userMessage: Json = { role: "user", content: [{ type: "text", text }] };
+  private noteUserMessage(text: string, images: PiImage[]): void {
     if (!this.sessionPath) {
       this.sessionPath = joinSession(this.sessionDir, `claude-${randomUUID()}.jsonl`);
-      writeSessionPrelude(this.sessionPath, text, this.cwd);
+      writeSessionPrelude(this.sessionPath, text, this.cwd, images);
       this.stream.transcript = readPiMessages(this.sessionPath);
       this.persistedTranscript = this.stream.transcript.length;
     } else {
-      appendUserMessage(this.sessionPath, text);
-      this.stream.transcript.push(userMessage);
+      appendUserMessage(this.sessionPath, text, images);
+      this.stream.transcript.push(userMessage(text, images));
       this.persistedTranscript = this.stream.transcript.length;
     }
     this.remember();
@@ -1444,8 +1454,10 @@ export function insideProject(root: string, path: string): boolean {
 /** A Pitex mirror holding `messages` (the first must be the opening prompt, as in every mirror). */
 function writeMirror(sessionPath: string, messages: Json[], cwd: string): void {
   const [first, ...rest] = messages;
-  const text = ((first?.content as Json[] | undefined) ?? []).map((block) => (typeof block.text === "string" ? block.text : "")).join("");
-  writeSessionPrelude(sessionPath, text || "Untitled conversation", cwd);
+  const blocks = (first?.content as Json[] | undefined) ?? [];
+  const text = blocks.map((block) => (typeof block.text === "string" ? block.text : "")).join("");
+  const images = blocks.filter((block) => block.type === "image").map((block) => ({ mimeType: String(block.mimeType) }));
+  writeSessionPrelude(sessionPath, text || (images.length > 0 ? "" : "Untitled conversation"), cwd, images);
   for (const message of rest) appendPiMessage(sessionPath, message);
 }
 

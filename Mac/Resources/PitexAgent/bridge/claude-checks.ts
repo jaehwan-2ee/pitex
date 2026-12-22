@@ -589,6 +589,66 @@ test("signed-out claude does not leak auth status fields", async () => {
   }
 });
 
+test("R11L-36: a Claude Code signed out at the start works once the user has signed in", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-late-login-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const started = async (sessions?: ClaudeSessionApi) => {
+    const login = { done: false, checks: 0 };
+    const opened: Opened[] = [];
+    const adapter = new ClaudeAdapter({
+      query: scriptedQuery(opened, "record"),
+      sessions,
+      authStatus: async () => {
+        login.checks += 1;
+        return { stdout: JSON.stringify({ loggedIn: login.done }), code: 0 };
+      },
+    });
+    const collected = collect();
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    assert.equal(adapter.unavailableReason, CLAUDE_SIGNED_OUT);
+    return { adapter, login, opened, ...collected };
+  };
+  const adapters: ClaudeAdapter[] = [];
+  try {
+    const chat = await started();
+    adapters.push(chat.adapter);
+    await chat.adapter.handleCommand({ type: "prompt", id: "p1", message: "Hi" }, chat.host);
+    assert.equal(response(chat.responses, "prompt").error, CLAUDE_SIGNED_OUT, "still signed out");
+    chat.login.done = true;
+    const checks = chat.login.checks;
+    // Reading state asks nothing; two prompts sent at once share one check and keep their order.
+    await chat.adapter.handleCommand({ type: "get_state", id: "s" }, chat.host);
+    assert.equal(chat.login.checks, checks);
+    await Promise.all(["one", "two"].map((message) => chat.adapter.handleCommand({ type: "prompt", id: message, message }, chat.host)));
+    assert.equal(chat.login.checks, checks + 1);
+    assert.deepEqual(chat.responses.slice(-2).map((item) => [item.id, item.success]), [["one", true], ["two", true]]);
+    await waitUntil(() => chat.opened[0].query.received.length === 2, "both prompts");
+    assert.equal(chat.opened.length, 1);
+    assert.deepEqual(chat.opened[0].query.received.map((message) => (message.message as Json).content), ["one", "two"]);
+
+    // New chat and a History row connect too.
+    const fresh = await started();
+    adapters.push(fresh.adapter);
+    fresh.login.done = true;
+    await fresh.adapter.handleCommand({ type: "new_session", id: "n" }, fresh.host);
+    assert.equal(response(fresh.responses, "new_session").success, true);
+
+    const reopened = await started(fakeSessions([sdkRow("sess-old", 5)], { "sess-old": SAVED_TRANSCRIPT }));
+    adapters.push(reopened.adapter);
+    reopened.login.done = true;
+    const mirror = join(dir, "claude-old.jsonl");
+    writeSessionPrelude(mirror, "Tidy main.tex", dir);
+    rememberSession(dir, mirror, "sess-old");
+    await reopened.adapter.handleCommand({ type: "switch_session", id: "sw", sessionPath: mirror }, reopened.host);
+    assert.equal(response(reopened.responses, "switch_session").success, true, String(response(reopened.responses, "switch_session").error));
+    assert.equal(reopened.opened.at(-1)?.options.resume, "sess-old");
+  } finally {
+    for (const adapter of adapters) await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("claude auth_status errors do not copy CLI output", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pitex-claude-auth-event-"));
   const binary = join(dir, "claude");

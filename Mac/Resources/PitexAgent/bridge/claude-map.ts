@@ -12,6 +12,7 @@
 
 import { markOutcome, mergeUsage, usageEvent, type ApprovalAction, type ErrorCode, type ModeState, type Usage } from "./adapter.ts";
 import { cleanDetail, newTurnId, patchDiff, stampTurn, unifiedDiff, type ToolDetail } from "./tool-detail.ts";
+import { userMessage } from "./session-index.ts";
 import { foldClaudeTodo, sameTodos, TODO_TOOLS, type TodoItem } from "./todos.ts";
 
 export type Json = Record<string, unknown>;
@@ -1043,15 +1044,25 @@ const HIDDEN_USER_TEXT = /^(\[Request interrupted|<command-|<local-command-)/;
 const COMMAND_NAME = /<command-name>([^<]*)<\/command-name>/;
 const COMMAND_ARGS = /<command-args>([\s\S]*?)<\/command-args>/;
 
-/** The text of a saved row that is a real prompt (what the transcript shows as a user message), else null. */
+/** The text of a saved row that is a real prompt (what the transcript shows as a user message; "" for an image alone), else null. */
 function promptText(row: Json): string | null {
   if (row.type !== "user" || row.is_meta === true || asString(row.parent_tool_use_id)) return null;
   if (contentBlocks(row).some((block) => block.type === "tool_result")) return null;
-  const text = blockText(asObject(row.message)?.content).trim();
+  const typed = blockText(asObject(row.message)?.content);
+  const text = typed.trim();
   // A slash command is a prompt too: the live chat shows the "/name args" the user typed.
   const command = COMMAND_NAME.exec(text)?.[1]?.trim();
   if (command) return `${command.startsWith("/") ? command : `/${command}`} ${COMMAND_ARGS.exec(text)?.[1]?.trim() ?? ""}`.trim();
-  return text && !HIDDEN_USER_TEXT.test(text) ? text : null;
+  // As sent: the hosts find the end of the editor context by the line break after it, and an
+  // image-only prompt has nothing but that context.
+  if (text) return HIDDEN_USER_TEXT.test(text) ? null : typed;
+  return promptImageTypes(row).length > 0 ? "" : null;
+}
+
+function promptImageTypes(row: Json): { mimeType: string }[] {
+  return contentBlocks(row)
+    .filter((block) => block.type === "image")
+    .map((block) => ({ mimeType: asString(asObject(block.source)?.media_type) ?? "" }));
 }
 
 /** Prompts in a saved Claude conversation (what `claudeTurnCut` counts as turns). */
@@ -1122,10 +1133,10 @@ export function replayClaudeMessages(messages: unknown[]): ClaudeStreamState {
       continue;
     }
     const text = promptText(row);
-    if (!text) continue;
+    if (text === null) continue;
     cancelOpen(state, none);
     flushDraft(state);
-    state.transcript.push({ role: "user", content: [{ type: "text", text }] });
+    state.transcript.push(userMessage(text, promptImageTypes(row)));
   }
   cancelOpen(state, none);
   flushDraft(state);
