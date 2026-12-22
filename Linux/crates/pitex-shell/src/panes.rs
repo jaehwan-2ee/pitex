@@ -2306,7 +2306,6 @@ fn build_pdf_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles, lang: &'stat
     switcher.set_halign(gtk4::Align::Center);
     sidebar.append(&switcher);
     sidebar.append(&stack);
-    ui.pdf_sidebar.replace(Some(sidebar.clone()));
     ui.pdf_sidebar_stack.replace(Some(stack.clone()));
     ui.pdf_outline_list.replace(Some(outline));
     ui.pdf_thumb_scroll.replace(Some(thumb_scroll));
@@ -2316,6 +2315,8 @@ fn build_pdf_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles, lang: &'stat
     wrapper.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
     // The separator hides with the sidebar.
     sidebar.bind_property("visible", &wrapper, "visible").sync_create().build();
+    // The toggle shows and hides the wrapper.
+    ui.pdf_sidebar.replace(Some(wrapper.clone()));
     wrapper
 }
 
@@ -2482,7 +2483,10 @@ pub(crate) fn mount_pdf_page(page: usize) -> (gtk4::Overlay, gtk4::Picture, gtk4
     overlay.set_halign(gtk4::Align::Center);
     overlay.set_valign(gtk4::Align::Start);
     let picture = gtk4::Picture::new();
-    picture.set_can_shrink(false);
+    // The size request sets the page's size. A raster from an earlier zoom
+    // stays on screen until the new one arrives and must not hold the page
+    // at that zoom's size.
+    picture.set_can_shrink(true);
     picture.set_halign(gtk4::Align::Center);
     picture.set_valign(gtk4::Align::Start);
     picture.set_focusable(true);

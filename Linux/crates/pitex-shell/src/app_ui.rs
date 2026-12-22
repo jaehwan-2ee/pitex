@@ -541,6 +541,8 @@ pub struct AppState {
     /// Scroll offset applied once the column's adjustment knows its new upper.
     pdf_scroll_anchor: Cell<Option<f64>>,
     pdf_scroll_anchor_retries: Cell<u8>,
+    /// Where the reader was when a rebuilt PDF replaced the one on screen.
+    pdf_reload_position: Option<crate::pdf::PdfPosition>,
     pub pdf_page: usize,
     pub pdf_scale: f64,
     /// `pi` config dir monitor — restarts the agent when auth/models/
@@ -778,6 +780,7 @@ impl AppState {
             pdf_built_layout: Cell::new(None),
             pdf_scroll_anchor: Cell::new(None),
             pdf_scroll_anchor_retries: Cell::new(0),
+            pdf_reload_position: None,
             pdf_page: 0,
             pdf_scale: 1.5,
             agent_config_monitor: None,
@@ -5461,7 +5464,9 @@ impl AppState {
                     self.retarget_pdf_scroll(&old, &spans);
                 }
             } else if count_changed && self.pdf_layout_pages.get() != 0 {
-                self.set_pdf_scroll_anchor(Some(spans[self.pdf_page].y));
+                let span = spans[self.pdf_page];
+                let offset = self.pdf_reload_position.map_or(0.0, |p| (p.top * scale).min(span.height));
+                self.set_pdf_scroll_anchor(Some(span.y + offset));
             }
             self.invalidate_pdf_page_rasters();
             if scale_changed {
@@ -7950,6 +7955,9 @@ impl AppState {
                 }
                 if self.pdf_hash != retained.hash {
                     self.clear_pdf_selection();
+                    // A new page count lays the pages out again; the place
+                    // inside the page is kept from here.
+                    self.pdf_reload_position = self.pdf_position();
                     self.pdf = None;
                     self.pdf_hash = retained.hash;
                     self.rendered_pdf_key.set(0);
@@ -7985,6 +7993,13 @@ impl AppState {
                     if let Some(name) = ui.pdf_name_label.borrow().as_ref() {
                         name.set_text(&self.preview_header_text());
                     }
+                    // The sidebar and the find bar come back as the user left them.
+                    if let (Some(sidebar), Some(toggle)) = (ui.pdf_sidebar.borrow().as_ref(), ui.pdf_sidebar_button.borrow().as_ref()) {
+                        sidebar.set_visible(toggle.is_active());
+                    }
+                    if let (Some(bar), Some(toggle)) = (ui.pdf_find_bar.borrow().as_ref(), ui.pdf_find_button.borrow().as_ref()) {
+                        bar.set_visible(toggle.is_active());
+                    }
                 });
                 self.render_pdf_page();
             }
@@ -7995,6 +8010,15 @@ impl AppState {
                     self.pdf_hash = 0;
                     self.pdf_renderer.load(0, std::sync::Arc::from([]));
                 }
+                // The old document's outline, thumbnails and hits go; the
+                // sidebar and the find bar hide below with the pages.
+                self.refresh_pdf_find();
+                self.update_pdf_find_status();
+                self.pdf_sidebar_outline.clear();
+                self.pdf_sidebar_hash.set(0);
+                self.pdf_thumb_keys.borrow_mut().clear();
+                crate::panes::fill_pdf_outline(&[]);
+                crate::panes::fill_pdf_thumbnails(0);
                 // No artifact on screen — viewport and identity reset so a
                 // later document starts from page 1 fit-to-width.
                 self.pdf_page = 0;
@@ -8023,6 +8047,12 @@ impl AppState {
                         .and_then(|l| l.ancestor(gtk4::FlowBox::static_type()))
                     {
                         nav.set_visible(false);
+                    }
+                    if let Some(sidebar) = ui.pdf_sidebar.borrow().as_ref() {
+                        sidebar.set_visible(false);
+                    }
+                    if let Some(bar) = ui.pdf_find_bar.borrow().as_ref() {
+                        bar.set_visible(false);
                     }
                 });
             }
