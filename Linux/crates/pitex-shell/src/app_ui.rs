@@ -290,6 +290,8 @@ pub struct UiHandles {
     pub git_stash_popover: RefCell<Option<gtk4::Popover>>,
     pub merge_conflict_banner: RefCell<Option<gtk4::Box>>,
     pub merge_conflict_label: RefCell<Option<gtk4::Label>>,
+    /// Find bar: the replacement entry and its two buttons.
+    pub replace_row: RefCell<Option<gtk4::Box>>,
     pub footer_blame_btn: RefCell<Option<gtk4::Button>>,
     pub footer_blame_text: RefCell<Option<gtk4::Button>>,
     /// The same `git_error` mirrored onto the "not a repository" page —
@@ -370,6 +372,15 @@ enum PdfPointerDrag {
     Pan,
 }
 
+/// What the editor of an open document holds on to while another tab is shown.
+struct KeptEditor {
+    /// Text, undo history and caret.
+    buffer: sourceview5::Buffer,
+    /// The first character on screen.
+    top: gtk4::TextMark,
+    folds: crate::fold::FoldMarks,
+}
+
 struct PendingSplitFocus {
     target: PathBuf,
     outgoing: PathBuf,
@@ -410,9 +421,10 @@ pub struct AppState {
     pub editor_split: Option<editor_feature::editor_split::EditorSplit>,
     /// Standardized path currently attached to `self.editor`.
     editor_path: Option<PathBuf>,
-    /// Retained `sourceview5::Buffer`s for mounted split panes so switching
-    /// focus between split panes preserves native undo/redo history.
-    split_buffers: HashMap<PathBuf, sourceview5::Buffer>,
+    /// The open documents that are not in the editor right now.
+    kept_editors: HashMap<PathBuf, KeptEditor>,
+    /// Where the editor scrolls at its first layout, which deletes the mark.
+    first_top: Option<gtk4::TextMark>,
     /// In-flight passive-pane click awaiting async document activation.
     pending_split_focus: Option<PendingSplitFocus>,
     /// Selection-tracking `mark-set` handler on the current buffer; disconnected
@@ -696,7 +708,8 @@ impl AppState {
             git_gutter_generation: Cell::new(0),
             editor_split: None,
             editor_path: None,
-            split_buffers: HashMap::new(),
+            kept_editors: HashMap::new(),
+            first_top: None,
             pending_split_focus: None,
             selection_mark_handler: RefCell::new((glib::WeakRef::new(), None)),
             highlight: RefCell::new(None),
@@ -983,7 +996,8 @@ impl AppState {
                 .editor
                 .as_ref()
                 .map(|e| e.view().is_editable() && !e.has_marked_text())
-                .unwrap_or(false),
+                .unwrap_or(false)
+                && !self.multi_cursor.as_ref().is_some_and(|mc| mc.is_multi()),
             ..Default::default()
         };
         context.file_name = self
@@ -1403,9 +1417,6 @@ impl AppState {
         for (old, new) in moves {
             let old_s = crate::model::standardize(old.clone());
             let new_s = crate::model::standardize(new.clone());
-            if let Some(buf) = self.split_buffers.remove(&old_s) {
-                self.split_buffers.insert(new_s.clone(), buf);
-            }
             if other == old_s {
                 split.other = new_s;
                 self.sync_split_pane();
@@ -1428,7 +1439,6 @@ impl AppState {
             other == s || other.starts_with(&s)
         }) {
             self.editor_split = None;
-            self.split_buffers.clear();
             self.cancel_pending_split_focus();
             self.sync_split_pane();
         }
@@ -1464,7 +1474,6 @@ impl AppState {
             self.model.active_document_url.as_deref(),
         );
         if self.editor_split.is_none() {
-            self.split_buffers.clear();
             self.cancel_pending_split_focus();
         }
         self.sync_split_pane();
@@ -1485,22 +1494,12 @@ impl AppState {
             self.pending_split_focus = None;
             self.editor_split = Some(split.swapped(&active));
             self.sync_split_pane();
-            if let Some(editor) = &self.editor {
-                if let Some(offset) = char_offset {
-                    let buf = editor.buffer();
-                    let clamped = (offset as i32).clamp(0, buf.char_count());
-                    let iter = buf.iter_at_offset(clamped);
-                    buf.place_cursor(&iter);
-                    editor.view().scroll_mark_onscreen(&buf.get_insert());
-                }
-                editor.view().grab_focus();
-            }
+            self.place_caret(char_offset);
             return;
         }
         // Suspend editing on the outgoing document while the clicked document
         // activates asynchronously, so typing before attachment cannot mutate it.
         if let Some(editor) = &self.editor {
-            self.split_buffers.insert(std_active.clone(), editor.buffer().clone());
             editor.view().set_editable(false);
         }
         self.pending_split_focus = Some(PendingSplitFocus {
@@ -1516,6 +1515,21 @@ impl AppState {
         }
         self.drain_side_effects();
         self.refresh_after_document_change();
+    }
+
+    /// Focuses the editor, with the caret at `char_offset` and no fold over it.
+    fn place_caret(&self, char_offset: Option<usize>) {
+        let Some(editor) = &self.editor else { return };
+        if let Some(offset) = char_offset {
+            let buffer = editor.buffer();
+            let offset = offset.min(buffer.char_count() as usize);
+            if let Some(fold) = &self.fold {
+                fold.reveal(&[offset..offset]);
+            }
+            buffer.place_cursor(&buffer.iter_at_offset(offset as i32));
+            editor.view().scroll_mark_onscreen(&buffer.get_insert());
+        }
+        editor.view().grab_focus();
     }
 
     /// Synchronizes the passive split pane's visibility, side placement, header
@@ -2048,27 +2062,12 @@ impl AppState {
             .active_document_url
             .as_ref()
             .map(|p| crate::model::standardize(p.clone()));
-        if self.editor_split.is_some() {
-            if let (Some(prev_path), Some(prev_editor)) = (self.editor_path.as_ref(), self.editor.as_ref()) {
-                if active_std.as_ref() != Some(prev_path) {
-                    self.split_buffers
-                        .insert(prev_path.clone(), prev_editor.buffer().clone());
-                }
-            }
-            let keep_other = self
-                .editor_split
-                .as_ref()
-                .map(|s| crate::model::standardize(s.other.clone()));
-            self.split_buffers
-                .retain(|path, _| active_std.as_ref() == Some(path) || keep_other.as_ref() == Some(path));
-        } else {
-            self.split_buffers.clear();
-        }
-        let retained_buffer = active_std
+        self.keep_editor();
+        let kept = active_std
             .as_ref()
-            .and_then(|path| self.split_buffers.remove(path));
-        let adapter = Rc::new(match retained_buffer {
-            Some(buffer) => GtkEditorAdapter::make_with_buffer(client, buffer),
+            .and_then(|path| self.kept_editors.remove(path));
+        let adapter = Rc::new(match &kept {
+            Some(kept) => GtkEditorAdapter::make_with_buffer(client, kept.buffer.clone()),
             None => GtkEditorAdapter::make(client),
         });
         self.editor_path = active_std;
@@ -2105,6 +2104,10 @@ impl AppState {
             dialect,
             self.store.code_folding(),
         );
+        let kept_top = kept.map(|kept| {
+            fold.adopt_folds(kept.folds);
+            kept.top
+        });
         let git_marks: Rc<RefCell<std::collections::BTreeMap<usize, git_core::GitGutterMark>>> =
             Rc::new(RefCell::new(std::collections::BTreeMap::new()));
         let git_renderer = crate::fold::text_renderer();
@@ -2137,7 +2140,7 @@ impl AppState {
             adapter.view().set_mark_attributes(category, &attributes, priority);
         }
         self.search = UI.with(|ui| ui.search_count.borrow().as_ref().map(|label| {
-            let search = crate::search::EditorSearch::new(adapter.view(), adapter.buffer(), label);
+            let search = crate::search::EditorSearch::new(adapter.view(), adapter.buffer(), label, &fold);
             if let Some([case, word, regex]) = ui.find_toggles.borrow().as_ref() {
                 search.set_options(case.is_active(), word.is_active(), regex.is_active());
             }
@@ -2146,7 +2149,6 @@ impl AppState {
             }
             search
         }));
-        self.detach_vim_mode();
         self.editor = Some(adapter.clone());
         let multi_cursor = crate::multi_cursor::MultiCursorController::new(
             adapter.view().clone(),
@@ -2189,20 +2191,14 @@ impl AppState {
         self.rehighlight();
         self.install_editor_controllers();
         self.sync_equation_preview();
+        let top = kept_top.unwrap_or_else(|| adapter.buffer().create_mark(None, &adapter.buffer().start_iter(), true));
+        scroll_at_first_layout(adapter.view(), top.clone());
+        self.first_top = Some(top);
         // Only for that document: a pick that failed to open must not pull
         // the keyboard to whatever attaches next.
         if let Some(pending) = self.pending_split_focus.take() {
             if self.model.is_active_document(&pending.target) {
-                if let Some(editor) = &self.editor {
-                    if let Some(offset) = pending.char_offset {
-                        let buf = editor.buffer();
-                        let clamped = (offset as i32).clamp(0, buf.char_count());
-                        let iter = buf.iter_at_offset(clamped);
-                        buf.place_cursor(&iter);
-                        editor.view().scroll_mark_onscreen(&buf.get_insert());
-                    }
-                    editor.view().grab_focus();
-                }
+                self.place_caret(pending.char_offset);
             }
         }
         if self.focus_next_editor.take().is_some_and(|url| self.model.is_active_document(&url)) {
@@ -2210,6 +2206,52 @@ impl AppState {
                 editor.view().grab_focus();
             }
         }
+    }
+
+    /// Takes the editor off its document, which keeps the buffer, folds and
+    /// scroll position for as long as its tab is open.
+    fn keep_editor(&mut self) {
+        self.detach_vim_mode();
+        // These listen to the buffer the next editor may show.
+        self.multi_cursor = None;
+        self.search = None;
+        let (editor, fold) = (self.editor.take(), self.fold.take());
+        if let (Some(path), Some(editor), Some(fold)) = (self.editor_path.take(), editor, fold) {
+            let buffer = editor.buffer().clone();
+            // Replaced before its first layout, a view shows no line yet.
+            let top = self.first_top.take().filter(|top| !top.is_deleted()).unwrap_or_else(|| {
+                let line = editor.view().line_at_y(editor.view().visible_rect().y()).0;
+                buffer.create_mark(None, &line, true)
+            });
+            self.kept_editors.insert(path, KeptEditor { buffer, top, folds: fold.take_folds() });
+        }
+        let open: HashSet<PathBuf> =
+            self.model.open_documents.iter().map(|url| crate::model::standardize(url.clone())).collect();
+        self.kept_editors.retain(|path, _| open.contains(path));
+    }
+
+    /// Renamed and moved documents keep their editors. One that stayed open
+    /// under its old name, because another tab holds the new one, is left alone.
+    pub fn move_kept_editors(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        let open: HashSet<PathBuf> =
+            self.model.open_documents.iter().map(|url| crate::model::standardize(url.clone())).collect();
+        let moved = |path: &Path| {
+            if open.contains(path) {
+                return None;
+            }
+            moves.iter().find_map(|(old, new)| {
+                let rest = path.strip_prefix(crate::model::standardize(old.clone())).ok()?;
+                let new = crate::model::standardize(new.clone());
+                Some(if rest.as_os_str().is_empty() { new } else { new.join(rest) })
+            })
+        };
+        if let Some(path) = self.editor_path.as_deref().and_then(&moved) {
+            self.editor_path = Some(path);
+        }
+        self.kept_editors = std::mem::take(&mut self.kept_editors)
+            .into_iter()
+            .map(|(path, kept)| (moved(&path).unwrap_or(path), kept))
+            .collect();
     }
 
     /// Swap the editor child inside the scroller and (re)wire the minimap.
@@ -2364,25 +2406,23 @@ impl AppState {
             });
             editor.view().add_controller(alt_click);
         }
-        // Capture-phase key controller for multi-cursor editing (stands aside
-        // during IME composition or while the completion popover is open).
+        // Capture-phase key controller for multi-cursor editing.
         if let Some(mc) = self.multi_cursor.as_ref().map(Rc::downgrade) {
             let editor_weak = Rc::downgrade(editor);
             let mc_keys = gtk4::EventControllerKey::new();
             mc_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
             mc_keys.connect_key_pressed(move |keys, key, _, mods| {
-                let Some(mc) = mc.upgrade() else { return glib::Propagation::Proceed };
-                if !mc.is_multi() {
+                let (Some(mc), Some(editor)) = (mc.upgrade(), editor_weak.upgrade()) else {
+                    return glib::Propagation::Proceed;
+                };
+                if !mc.is_multi() || (key != gdk::Key::Escape && vim_takes_keys(editor.view())) {
                     return glib::Propagation::Proceed;
                 }
-                if editor_weak.upgrade().is_some_and(|e| e.has_marked_text()) {
-                    return glib::Propagation::Proceed;
-                }
-                let completion_open = UI.with(|ui| {
-                    ui.ghost_label.borrow().as_ref().is_some_and(|l| l.is_visible())
-                });
-                if completion_open {
-                    return glib::Propagation::Proceed;
+                // A text key goes to the input method first, which commits to
+                // every caret; a composition it ends does so before the key acts.
+                let text = key.to_unicode().is_some_and(|ch| !ch.is_control());
+                if (text || editor.has_marked_text()) && input_method_takes(keys, editor.view()) {
+                    return glib::Propagation::Stop;
                 }
                 if mc.handle_key(key, without_altgr(mods, consumed_modifiers(keys))) {
                     glib::Propagation::Stop
@@ -2457,7 +2497,7 @@ impl AppState {
                 // which GTK runs after this one.
                 let mc = self.multi_cursor.as_ref().map(Rc::downgrade);
                 move || {
-                    editor.upgrade().is_some_and(|editor| !editor.has_marked_text())
+                    editor.upgrade().is_some_and(|editor| !editor.has_marked_text() && !vim_takes_keys(editor.view()))
                         && !mc.as_ref().and_then(|mc| mc.upgrade()).is_some_and(|mc| mc.is_multi())
                         && STATE.with(|s| {
                             s.borrow().as_ref().and_then(|state| {
@@ -2468,17 +2508,18 @@ impl AppState {
             }),
         );
 
+        // Weak for the same reason: the key controllers live on the
+        // adapter's own view.
+        let composing: Rc<dyn Fn() -> bool> = Rc::new({
+            let editor = Rc::downgrade(editor);
+            move || editor.upgrade().is_some_and(|editor| editor.has_marked_text())
+        });
         // ⇧↩ = `win.build` while the source editor has focus — an
         // EventControllerKey on the view so the composer, terminal, search
         // and settings keep their plain Shift+Return.
         install_build_key(
             editor.view(),
-            Rc::new({
-                // Weak for the same reason: the key controller lives on the
-                // adapter's own view.
-                let editor = Rc::downgrade(editor);
-                move || editor.upgrade().is_some_and(|editor| editor.has_marked_text())
-            }),
+            composing.clone(),
             Rc::new({
                 let view = editor.view().downgrade();
                 move || {
@@ -2489,19 +2530,20 @@ impl AppState {
             }),
         );
         // R9L-08: like auto-pairing, both yield to the multi-cursor
-        // controller when there are several carets.
+        // controller when there are several carets, and to Vim's commands.
         let yields = Rc::new({
-            let editor = Rc::downgrade(editor);
+            let view = editor.view().downgrade();
             let mc = self.multi_cursor.as_ref().map(Rc::downgrade);
             move || {
-                editor.upgrade().is_some_and(|editor| editor.has_marked_text())
+                view.upgrade().is_some_and(|view| vim_takes_keys(&view))
                     || mc.as_ref().and_then(|mc| mc.upgrade()).is_some_and(|mc| mc.is_multi())
             }
         });
-        install_list_item_key(editor.view(), yields.clone());
+        install_list_item_key(editor.view(), composing.clone(), yields.clone());
 
         install_snippet_key(
             editor.view(),
+            composing,
             yields,
             Rc::new(|| {
                 STATE.with(|s| {
@@ -2655,6 +2697,15 @@ impl AppState {
                     inspector
                         .set_visible(self.model.inspector_visible && self.model.git_diff.is_none());
                 }
+            }
+            // These change the document the diff covers.
+            for controls in [&ui.merge_conflict_banner, &ui.replace_row] {
+                if let Some(controls) = controls.borrow().as_ref() {
+                    controls.set_sensitive(self.model.git_diff.is_none());
+                }
+            }
+            if let Some(add) = ui.todo_add_button.borrow().as_ref() {
+                add.set_sensitive(self.model.can_add_todo());
             }
             let Some(diff) = self.model.git_diff.as_ref() else {
                 return;
@@ -2843,7 +2894,7 @@ impl AppState {
         self.shutdown_agent();
         self.editor_split = None;
         self.editor_path = None;
-        self.split_buffers.clear();
+        self.kept_editors.clear();
         self.pending_split_focus = None;
         self.sync_split_pane();
         self.reset_project_search();
@@ -3452,6 +3503,10 @@ impl AppState {
         if let Some(editor) = &self.editor {
             let text = editor.text();
             let utf16 = line_col_to_utf16(&text, line.saturating_sub(1), column);
+            if let Some(fold) = &self.fold {
+                let at = gtk_editor_adapter::utf16_offset_to_char_offset(&text, utf16);
+                fold.reveal(&[at..at]);
+            }
             editor.reveal_selection(
                 editor_feature::EditorTextRange {
                     location: utf16 as i64,
@@ -3884,12 +3939,11 @@ impl AppState {
             .map(|e| e.eq_ignore_ascii_case("tex"))
             .unwrap_or(false);
         if active_is_tex {
-            if let Some(editor) = &self.editor {
-                let buffer = editor.buffer().clone();
-                buffer.begin_user_action();
-                buffer.insert_at_cursor("% TODO: ");
-                buffer.end_user_action();
-            }
+            let Some(editor) = self.editable_editor() else { return };
+            let buffer = editor.buffer().clone();
+            buffer.begin_user_action();
+            buffer.insert_at_cursor("% TODO: ");
+            buffer.end_user_action();
             self.refresh_after_document_change();
         } else {
             let outcome = self.model.append_todo_to_target();
@@ -3919,7 +3973,7 @@ impl AppState {
 
     /// The visible editor when it may be edited: not covered by a diff,
     /// not read-only, no input-method preedit pending.
-    fn editable_editor(&self) -> Option<Rc<GtkEditorAdapter>> {
+    pub(crate) fn editable_editor(&self) -> Option<Rc<GtkEditorAdapter>> {
         if self.editor_stack_child() != "editor" {
             return None;
         }
@@ -4945,7 +4999,7 @@ impl AppState {
         self.multi_cursor = None;
         self.editor_split = None;
         self.editor_path = None;
-        self.split_buffers.clear();
+        self.kept_editors.clear();
         self.pending_split_focus = None;
         self.sync_split_pane();
         // `agent?.shutdown(); agent = nil` — terminate the agent process with
@@ -6970,22 +7024,15 @@ impl AppState {
     }
 
     pub fn resolve_editor_conflict_action(&mut self, choice: git_core::GitConflictChoice) {
-        let Some(editor) = self.editor.clone() else { return };
-        if !editor.view().is_editable() {
-            return;
-        }
+        let Some(editor) = self.editable_editor() else { return };
         let text = editor.text();
         let buf = editor.buffer().clone();
         let caret_line = buf.iter_at_mark(&buf.get_insert()).line().max(0) as usize;
         let Some(resolved) = git_core::resolve_conflict_at_line(&text, caret_line, choice) else {
             return;
         };
-        buf.begin_user_action();
-        let (mut start, mut end) = buf.bounds();
-        buf.delete(&mut start, &mut end);
-        let mut at = buf.start_iter();
-        buf.insert(&mut at, &resolved);
-        buf.end_user_action();
+        replace_changed_text(&buf, &resolved);
+        editor.view().scroll_mark_onscreen(&buf.get_insert());
         self.refresh_merge_conflict_banner(&resolved);
         self.refresh_after_document_change();
     }
@@ -10519,6 +10566,91 @@ fn consumed_modifiers(keys: &gtk4::EventControllerKey) -> gdk::ModifierType {
         .map_or(gdk::ModifierType::empty(), |event| event.consumed_modifiers())
 }
 
+/// Puts the line of `top` at the top of a `view` that has no size yet, or the
+/// caret in the middle when a jump moves it first. GtkTextView spends a scroll
+/// asked for before its first layout on the empty area, and one asked for later
+/// stops short while it measures the lines above. It measures them from the
+/// top down, so the value is right once the target line has a height and a
+/// page of lines follows it.
+fn scroll_at_first_layout(view: &sourceview5::View, top: gtk4::TextMark) {
+    let Some(adjustment) = view.vadjustment() else { return };
+    let caret = view.buffer().cursor_position();
+    let handler = Rc::new(Cell::new(None::<glib::SignalHandlerId>));
+    let finish = {
+        let (adjustment, handler, top) = (adjustment.downgrade(), handler.clone(), top.clone());
+        move || {
+            if let (Some(adjustment), Some(handler)) = (adjustment.upgrade(), handler.take()) {
+                adjustment.disconnect(handler);
+            }
+            if let Some(buffer) = top.buffer() {
+                buffer.delete_mark(&top);
+            }
+        }
+    };
+    let view = view.downgrade();
+    let short = Cell::new(false);
+    let scroll = move || {
+        let view = view.upgrade().filter(|view| top.buffer().as_ref() == Some(&view.buffer()));
+        let Some((view, adjustment)) = view.and_then(|view| Some((view.clone(), view.vadjustment()?))) else {
+            return finish();
+        };
+        let (buffer, page) = (view.buffer(), adjustment.page_size());
+        let jumped = buffer.cursor_position() != caret;
+        let target = buffer.iter_at_mark(&if jumped { buffer.get_insert() } else { top.clone() });
+        let (y, height) = view.line_yrange(&target);
+        if page <= 0.0 || height == 0 {
+            return;
+        }
+        let (y, height, shown) = (f64::from(y), f64::from(height), adjustment.value());
+        let wanted = match jumped {
+            false => y,
+            true if (shown..=shown + page - height).contains(&y) => shown,
+            true => (y - (page - height) / 2.0).max(0.0),
+        };
+        adjustment.set_value(wanted);
+        if adjustment.value() >= wanted {
+            finish();
+        } else if !short.replace(true) {
+            // Runs when every line is measured: that work has a higher priority.
+            glib::idle_add_local_once(finish.clone());
+        }
+    };
+    // Before the next frame, but not inside GtkTextView's own update, which
+    // would put back the value it had computed.
+    let scroll = Rc::new(scroll);
+    let queued = Rc::new(Cell::new(false));
+    handler.set(Some(adjustment.connect_changed(move |_| {
+        if !queued.replace(true) {
+            let (scroll, queued) = (scroll.clone(), queued.clone());
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                queued.set(false);
+                scroll();
+                glib::ControlFlow::Break
+            });
+        }
+    })));
+}
+
+/// The key controllers on `view`, GtkTextView's own included.
+pub(crate) fn key_controllers(view: &impl IsA<gtk4::Widget>) -> impl Iterator<Item = gtk4::EventControllerKey> {
+    let controllers = view.observe_controllers();
+    (0..controllers.n_items()).filter_map(move |i| controllers.item(i).and_downcast())
+}
+
+/// Vim is on and waits for a command. Its NORMAL, VISUAL and REPLACE modes
+/// draw the overwrite caret, INSERT does not.
+fn vim_takes_keys(view: &sourceview5::View) -> bool {
+    view.overwrites()
+        && key_controllers(view).any(|keys| keys.im_context().is_some_and(|im| im.is::<sourceview5::VimIMContext>()))
+}
+
+/// Offers the key press to the input method composing in `view`. False when it
+/// has no use for the key: the composed text is then in the buffer, and the
+/// caller goes on with what the key does in the app.
+pub(crate) fn input_method_takes(keys: &gtk4::EventControllerKey, view: &impl IsA<gtk4::TextView>) -> bool {
+    keys.current_event().is_some_and(|event| view.im_context_filter_keypress(&event))
+}
+
 /// Gives a character typed with Windows' AltGr to the focused widget before
 /// the app shortcuts see it. They ignore consumed modifiers, so AltGr+ß, the
 /// German `\`, was Ctrl+\ to them and split the editor. GTK runs the
@@ -10539,23 +10671,24 @@ fn install_altgr_keys(window: &impl IsA<gtk4::Widget>) {
 
 /// Shift+Return in the editor runs the build — an `EventControllerKey` on
 /// the source view, not an app accel, so it exists only while the editor
-/// has focus. `has_marked_text` skips while an IM is composing (the IM
-/// context also consumes its own keypresses first), and the completion
-/// popup keeps Return-accept while it is visible.
+/// has focus. An input method that is `composing` gets the key first, and the
+/// completion popup keeps Return-accept while it is visible.
 pub fn install_build_key(
     view: &sourceview5::View,
-    has_marked_text: Rc<dyn Fn() -> bool>,
+    composing: Rc<dyn Fn() -> bool>,
     build: Rc<dyn Fn()>,
 ) -> gtk4::EventControllerKey {
     let popup_visible = completion_popup_flag(view);
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
-    keys.connect_key_pressed(move |_, key, _code, state| {
-        if !shift_return_is_build(key, state)
-            || has_marked_text()
-            || popup_visible.get()
-        {
+    let weak = view.downgrade();
+    keys.connect_key_pressed(move |keys, key, _code, state| {
+        let Some(view) = weak.upgrade() else { return glib::Propagation::Proceed };
+        if !shift_return_is_build(key, state) || popup_visible.get() {
             return glib::Propagation::Proceed;
+        }
+        if composing() && input_method_takes(keys, &view) {
+            return glib::Propagation::Stop;
         }
         build();
         glib::Propagation::Stop
@@ -10572,7 +10705,8 @@ pub fn install_build_key(
 /// false while an IM is composing or the setting is off.
 pub fn install_auto_pair_key(view: &sourceview5::View, enabled: Rc<dyn Fn() -> bool>) -> gtk4::EventControllerKey {
     let typed = Rc::new(Cell::new(None));
-    connect_auto_pair_insert(view.buffer().upcast_ref(), typed.clone());
+    let buffer = view.buffer();
+    compat::disconnect_with_view(view, &buffer, connect_auto_pair_insert(&buffer, typed.clone()));
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let weak = view.downgrade();
@@ -10640,7 +10774,7 @@ pub(crate) fn document_line_break(buffer: &gtk4::TextBuffer) -> &'static str {
 /// Gives the newline a Return key types the document's own line break.
 /// GtkSourceView inserts LF, then indents. `typed` is set while such a key
 /// is handled; a paste or an undo inserts its newlines as they are.
-fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) {
+fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) -> glib::SignalHandlerId {
     buffer.connect_insert_text(move |buffer, at, text| {
         if text != "\n" || !typed.take() {
             return;
@@ -10650,7 +10784,7 @@ fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) {
             buffer.stop_signal_emission_by_name("insert-text");
             buffer.insert(at, line_break);
         }
-    });
+    })
 }
 
 /// Plain Return on an `\item` line continues (or, when empty, ends) the
@@ -10659,11 +10793,13 @@ fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) {
 /// in the document's line break (R11W-11).
 pub fn install_list_item_key(
     view: &sourceview5::View,
+    composing: Rc<dyn Fn() -> bool>,
     yields: Rc<dyn Fn() -> bool>,
 ) -> gtk4::EventControllerKey {
     let popup_visible = completion_popup_flag(view);
     let typed = Rc::new(Cell::new(false));
-    connect_newline_insert(view.buffer().upcast_ref(), typed.clone());
+    let buffer = view.buffer();
+    compat::disconnect_with_view(view, &buffer, connect_newline_insert(&buffer, typed.clone()));
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     keys.connect_key_pressed(move |keys, key, _code, state| {
@@ -10689,9 +10825,14 @@ pub fn install_list_item_key(
             || !chord.is_empty()
             || yields()
             || popup_visible.get()
-            || buffer.has_selection()
             || !view.is_editable()
         {
+            return glib::Propagation::Proceed;
+        }
+        if composing() && input_method_takes(keys, &view) {
+            return glib::Propagation::Stop;
+        }
+        if buffer.has_selection() {
             return glib::Propagation::Proceed;
         }
         let caret = buffer.iter_at_mark(&buffer.get_insert());
@@ -10745,6 +10886,7 @@ impl GtkSnippetSession {
 /// its default behaviour when no trigger or session applies.
 pub fn install_snippet_key(
     view: &sourceview5::View,
+    composing: Rc<dyn Fn() -> bool>,
     yields: Rc<dyn Fn() -> bool>,
     snippets_text: Rc<dyn Fn() -> String>,
 ) -> gtk4::EventControllerKey {
@@ -10762,7 +10904,8 @@ pub fn install_snippet_key(
     {
         let session = session.clone();
         let navigating = navigating.clone();
-        view.buffer().connect_mark_set(move |buffer, location, mark| {
+        let buffer = view.buffer();
+        let handler = buffer.connect_mark_set(move |buffer, location, mark| {
             if navigating.get() || mark != &buffer.get_insert() {
                 return;
             }
@@ -10778,11 +10921,12 @@ pub fn install_snippet_key(
                 }
             }
         });
+        compat::disconnect_with_view(view, &buffer, handler);
     }
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let weak = view.downgrade();
-    keys.connect_key_pressed(move |_, key, _code, state| {
+    keys.connect_key_pressed(move |keys, key, _code, state| {
         let forbidden = gdk::ModifierType::CONTROL_MASK
             | gdk::ModifierType::ALT_MASK
             | gdk::ModifierType::SUPER_MASK
@@ -10792,6 +10936,14 @@ pub fn install_snippet_key(
         let ghost_visible = UI.with(|ui| ui.ghost_label.borrow().as_ref().is_some_and(|l| l.is_visible()));
         if state.intersects(forbidden) || !view.is_editable() || yields() || popup_visible.get() || ghost_visible {
             return glib::Propagation::Proceed;
+        }
+        if composing() {
+            if !matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
+                return glib::Propagation::Proceed;
+            }
+            if input_method_takes(keys, &view) {
+                return glib::Propagation::Stop;
+            }
         }
         let buffer = view.buffer();
         if key == gdk::Key::Escape {
@@ -10901,7 +11053,7 @@ pub fn install_snippet_key(
 
 /// Pairs an opener as the view inserts it at the caret, when it is the
 /// character the key press announced in `typed`.
-pub fn connect_auto_pair_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<Option<char>>>) {
+pub fn connect_auto_pair_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<Option<char>>>) -> glib::SignalHandlerId {
     use editor_feature::auto_pair::{self, PairAction};
     buffer.connect_insert_text(move |buffer, at, text| {
         let Some(ch) = typed.get() else { return };
@@ -10926,7 +11078,7 @@ pub fn connect_auto_pair_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<Option
         buffer.insert(&mut buffer.iter_at_offset(caret), close);
         buffer.place_cursor(&buffer.iter_at_offset(caret));
         buffer.insert_at_cursor(text);
-    });
+    })
 }
 
 /// Backspace (`typed` is None), a delimiter typed over a selection, or a
@@ -13098,9 +13250,9 @@ fn build_chrome(
     // Right inspector: PDF preview.
     let preview = crate::panes::build_preview_pane(state, ui);
     inner.set_end_child(Some(&preview));
-    // GTK clamps these positions to the children's minimum sizes. Start
-    // both side panes at that minimum and give the editor the remaining space.
-    inner.set_position(i32::MAX);
+    // GTK clamps these positions to the children's minimum sizes: the sidebar
+    // starts at its own, and the preview gets what the editor leaves it.
+    inner.set_position(560);
     outer.set_position(0);
 
     outer.set_vexpand(true);
@@ -14029,10 +14181,16 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
 
     let project_stack = gtk4::Stack::new();
     project_stack.set_vexpand(true);
-    project_stack.add_titled(&workspace_page, Some("workspace"), &tr(lang, "sidebar.workspace"));
-    project_stack.add_titled(&project_page, Some("project"), &tr(lang, "sidebar.project"));
-    project_stack.add_titled(&todos_page, Some("todos"), &tr(lang, "sidebar.todos"));
-    project_stack.add_titled(&search_page, Some("search"), &tr(lang, "sidebar.search"));
+    // Icons, with the titles as tooltips: four words side by side would keep
+    // the sidebar over 500 px wide.
+    for (page, name, title, icon) in [
+        (workspace_page.upcast_ref::<gtk4::Widget>(), "workspace", "sidebar.workspace", "folder-symbolic"),
+        (project_page.upcast_ref(), "project", "sidebar.project", "view-list-symbolic"),
+        (todos_page.upcast_ref(), "todos", "sidebar.todos", "object-select-symbolic"),
+        (search_page.upcast_ref(), "search", "sidebar.search", "edit-find-symbolic"),
+    ] {
+        project_stack.add_titled(page, Some(name), &tr(lang, title)).set_icon_name(icon);
+    }
     project_stack.set_visible_child_name("workspace");
     ui.project_stack.replace(Some(project_stack.clone()));
     let project_switcher = gtk4::StackSwitcher::new();
@@ -14371,6 +14529,7 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     replace_row.append(&replace_btn);
     replace_row.append(&replace_all_btn);
     search_box.append(&replace_row);
+    ui.replace_row.replace(Some(replace_row));
     search_bar.set_child(Some(&search_box));
     search_bar.connect_entry(&entry);
     {
@@ -14730,14 +14889,28 @@ fn search_step(state: &Rc<RefCell<AppState>>, query: &str, forward: bool) {
 }
 
 fn search_replace(state: &Rc<RefCell<AppState>>, query: &str, replacement: &str) {
-    if let Some(search) = &state.borrow().search { search.replace(query, replacement); }
+    let state = state.borrow();
+    if state.editable_editor().is_none() {
+        return;
+    }
+    if let Some(search) = &state.search { search.replace(query, replacement); }
 }
 
 fn search_replace_all(state: &Rc<RefCell<AppState>>, query: &str, replacement: &str) {
-    if query.is_empty() {
+    let state = state.borrow();
+    if query.is_empty() || state.editable_editor().is_none() {
         return;
     }
-    if let Some(search) = &state.borrow().search { search.replace_all(query, replacement); }
+    if let Some(search) = &state.search { search.replace_all(query, replacement); }
+}
+
+/// Replaces the text of `buffer` as one undo step. Only the span that differs
+/// is touched, so the caret, folds and scroll position around it stay.
+pub(crate) fn replace_changed_text(buffer: &sourceview5::Buffer, updated: &str) {
+    let current = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+    let change = app_ports::DocumentMutation::between(&current, updated, 0);
+    let range = change.range.location..change.range.location + change.range.length;
+    crate::search::apply_utf16_edits(buffer, &[(range, change.replacement)]);
 }
 
 /// Formats a user-selected font family for GTK4 CSS `font-family:` so family
@@ -18286,7 +18459,7 @@ mod issue_navigation_tests {
 mod navigation_tests {
     use super::*;
 
-    fn drive_until(label: &str, condition: impl Fn() -> bool) {
+    pub(super) fn drive_until(label: &str, condition: impl Fn() -> bool) {
         let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while !condition() {
@@ -18363,8 +18536,20 @@ mod navigation_tests {
         drive_until(&format!("xdotool {arguments:?} settles"), || std::time::Instant::now() > settle);
     }
 
+    /// The X window of `window`, found by the title given to it.
+    pub(super) fn x_window(window: &gtk4::Window, title: &str) -> String {
+        window.set_title(Some(title));
+        let xid = std::cell::RefCell::new(String::new());
+        drive_until("X knows the window by its title", || {
+            let search = std::process::Command::new("xdotool").args(["search", "--name", &format!("^{title}$")]).output().unwrap();
+            *xid.borrow_mut() = String::from_utf8(search.stdout).unwrap().lines().next().unwrap_or_default().to_string();
+            !xid.borrow().is_empty()
+        });
+        xid.into_inner()
+    }
+
     /// A real key press on X window `window`, routed by GTK like a user's.
-    fn press(window: &str, key: &str) {
+    pub(super) fn press(window: &str, key: &str) {
         xdotool(&["windowfocus", "--sync", window]);
         xdotool(&["key", "--clearmodifiers", key]);
     }
@@ -18432,14 +18617,7 @@ mod navigation_tests {
                 .find(|d| d.is_visible())
         };
         let entry_text = |d: &gtk4::MessageDialog| descendant::<gtk4::Entry>(d.upcast_ref()).unwrap().text().to_string();
-        window.set_title(Some("PitexNavigationKeys"));
-        let xid = std::cell::RefCell::new(String::new());
-        drive_until("X knows the window by its title", || {
-            let search = std::process::Command::new("xdotool").args(["search", "--name", "^PitexNavigationKeys$"]).output().unwrap();
-            *xid.borrow_mut() = String::from_utf8(search.stdout).unwrap().lines().next().unwrap_or_default().to_string();
-            !xid.borrow().is_empty()
-        });
-        let xid = xid.into_inner();
+        let xid = x_window(window.upcast_ref(), "PitexNavigationKeys");
 
         // In the Workspace tree F2 renames the selected file, and F12 and
         // Ctrl+G do not move the editor, even with its caret on a reference.
@@ -18589,6 +18767,136 @@ mod navigation_tests {
         buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
         altgr(eight);
         assert_eq!(editor().text().as_str(), "[ab]");
+
+        state.borrow_mut().shutdown_agent();
+        window.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod editor_keys_tests {
+    use super::navigation_tests::{drive_until, press, x_window};
+    use super::*;
+
+    /// The keys Vim, an input method and several carets share with the app's
+    /// own editing help.
+    #[test]
+    #[ignore = "requires a GTK display and xdotool (use xvfb-run)"]
+    fn vim_input_methods_and_several_carets_get_their_keys() {
+        let root = std::env::temp_dir().join(format!("pitex-editor-keys-{}", std::process::id()));
+        for (name, directory) in [("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data")] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        std::env::set_var("PI_AGENT_PATH", "/usr/bin/false");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("main.tex"), "text\n").unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.EditorKeys").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "editor-keys-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        {
+            let mut st = state.borrow_mut();
+            st.store.settings.editor.completes_delimiters = true;
+            st.store.set_vim_mode(true);
+            st.open_selected(project.join("main.tex"));
+        }
+        drive_until("the project opens", || {
+            let s = state.borrow();
+            matches!(s.model.phase, WorkspacePhase::Ready) && s.editor.is_some()
+        });
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        let buffer = editor.buffer().clone();
+        let xid = x_window(window.upcast_ref(), "PitexEditorKeys");
+        let start = |text: &str, line: i32, column: i32| {
+            buffer.set_text(text);
+            buffer.place_cursor(&buffer.iter_at_line_offset(line, column).unwrap());
+            editor.view().grab_focus();
+        };
+
+        // Vim commands move and select; they never edit.
+        start("alpha beta gamma\n", 0, 0);
+        for key in ["v", "l", "l", "dollar", "Escape"] {
+            press(&xid, key);
+        }
+        assert_eq!(editor.text(), "alpha beta gamma\n", "$ in VISUAL goes to the end of the line");
+        start("\\begin{itemize}\n\\item alpha beta\n\\end{itemize}\n", 1, 8);
+        press(&xid, "Return");
+        assert_eq!(editor.text(), "\\begin{itemize}\n\\item alpha beta\n\\end{itemize}\n", "Return in NORMAL goes down a line");
+        assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).line(), 2);
+        start("\\textbf{}\n", 0, 8);
+        press(&xid, "BackSpace");
+        assert_eq!(editor.text(), "\\textbf{}\n", "Backspace in NORMAL goes left");
+        start("fig\n", 0, 3);
+        press(&xid, "Tab");
+        assert_eq!(editor.text(), "fig\n", "Tab in NORMAL expands no snippet");
+        start("aa aa\n", 0, 1);
+        state.borrow().multi_cursor.as_ref().unwrap().toggle_caret_at(4);
+        press(&xid, "x");
+        assert_eq!(editor.text(), "aa a\n", "x in NORMAL deletes at the newest caret");
+
+        // INSERT has the editing help again.
+        start("\\begin{itemize}\n\\item one\n\\end{itemize}\n", 1, 0);
+        for key in ["A", "Return", "braceleft", "Escape"] {
+            press(&xid, key);
+        }
+        assert_eq!(editor.text(), "\\begin{itemize}\n\\item one\n\\item {}\n\\end{itemize}\n");
+        {
+            let mut st = state.borrow_mut();
+            st.store.set_vim_mode(false);
+            st.apply_editor_preferences();
+        }
+
+        // GTK's own composition (Ctrl+Shift+U, hex digits, Space) lands at
+        // every caret as one undo step.
+        let carets = state.borrow().multi_cursor.as_ref().unwrap().clone();
+        start("a b\n", 0, 1);
+        carets.toggle_caret_at(3);
+        for key in ["ctrl+shift+u", "e", "9", "space"] {
+            press(&xid, key);
+        }
+        assert_eq!(editor.text(), "aé bé\n");
+        press(&xid, "x");
+        assert_eq!(editor.text(), "aéx béx\n");
+        press(&xid, "ctrl+z");
+        assert_eq!(editor.text(), "aé bé\n");
+
+        // With a suggestion on screen the next key still reaches every caret.
+        start("a b\n", 0, 1);
+        carets.toggle_caret_at(3);
+        UI.with(|ui| ui.ghost_label.borrow().as_ref().unwrap().set_visible(true));
+        press(&xid, "x");
+        UI.with(|ui| ui.ghost_label.borrow().as_ref().unwrap().set_visible(false));
+        assert_eq!(editor.text(), "ax bx\n");
+        assert!(carets.is_multi());
+        assert!(!state.borrow().completion_context().editable, "no suggestion is asked for with several carets");
+        carets.clear();
+        assert!(state.borrow().completion_context().editable);
+
+        // Return while the Assistant's composer holds a composition: sent
+        // when the input method leaves the key, kept when it uses it.
+        let composer = UI.with(|ui| ui.agent_composer.borrow().as_ref().unwrap().clone());
+        let drafted = || {
+            let draft = composer.buffer();
+            draft.text(&draft.start_iter(), &draft.end_iter(), true).to_string()
+        };
+        state.borrow_mut().toggle_assistant_action();
+        drive_until("the composer is on screen", || composer.is_mapped());
+        composer.buffer().set_text("caf");
+        composer.buffer().place_cursor(&composer.buffer().end_iter());
+        composer.grab_focus();
+        for key in ["ctrl+shift+u", "e", "9", "Return"] {
+            press(&xid, key);
+        }
+        assert_eq!(drafted(), "café", "Return ended the composition");
+        composer.emit_by_name::<()>("preedit-changed", &[&"안"]);
+        press(&xid, "Return");
+        assert_eq!(drafted(), "", "Return sent the message");
 
         state.borrow_mut().shutdown_agent();
         window.close();
@@ -20349,6 +20657,320 @@ mod fold_multi_cursor_tests {
         return_on_item_lines_with_several_carets_reaches_each_one();
         a_minute_tick_keeps_the_commit_rows();
         save_right_after_a_key_writes_that_key();
+        a_tab_switch_and_a_rename_keep_undo_caret_scroll_and_folds();
+        jumps_and_find_open_the_fold_they_land_in();
+        replace_all_reaches_folded_text();
+        a_block_typed_above_takes_no_fold_over();
+        a_diff_over_the_editor_blocks_edits_to_the_document_behind_it();
+        accepting_a_merge_side_keeps_the_place();
+        updated_references_keep_the_caret();
+        own_colors_show_as_custom_in_the_theme_row();
+        the_first_window_leaves_room_for_the_preview();
+    }
+
+    fn drive_until(label: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+            drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn editor(state: &Rc<RefCell<AppState>>) -> Rc<GtkEditorAdapter> {
+        state.borrow().editor.as_ref().unwrap().clone()
+    }
+
+    fn caret_line(state: &Rc<RefCell<AppState>>) -> usize {
+        let buffer = editor(state).buffer().clone();
+        let line = buffer.iter_at_mark(&buffer.get_insert()).line() as usize;
+        line
+    }
+
+    fn top_line(state: &Rc<RefCell<AppState>>) -> i32 {
+        let view = editor(state).view().clone();
+        view.line_at_y(view.visible_rect().y()).0.line()
+    }
+
+    /// The first visible line once a scroll and its animation have ended.
+    fn settled_top(state: &Rc<RefCell<AppState>>) -> i32 {
+        let (mut top, mut since) = (top_line(state), std::time::Instant::now());
+        drive_until("the view stops scrolling", || since.elapsed() > Duration::from_millis(400) || {
+            let now = top_line(state);
+            if now != top {
+                (top, since) = (now, std::time::Instant::now());
+            }
+            false
+        });
+        top
+    }
+
+    fn cover_with_diff(state: &Rc<RefCell<AppState>>, covered: bool) {
+        let mut st = state.borrow_mut();
+        st.model.git_diff = covered.then(|| crate::model::GitDiff {
+            id: 1,
+            source: crate::model::GitDiffSource::WorkingTree { staged: false },
+            file: None,
+            sections: None,
+            error: None,
+        });
+        st.refresh_git_diff();
+    }
+
+    fn a_tab_switch_and_a_rename_keep_undo_caret_scroll_and_folds() {
+        let lines: String = (0..400).map(|i| format!("line {i}\n")).collect();
+        let source = format!("\\section{{A}}\nhidden\n\\section{{B}}\n{lines}");
+        let (state, root) = open("TabSwitch", &source);
+        let other = root.join("other.tex");
+        std::fs::write(&other, "other\n").unwrap();
+        state.borrow_mut().model.rescan_project();
+        let fold = || state.borrow().fold.clone().unwrap();
+        fold().recompute();
+        fold().toggle(0);
+        state.borrow_mut().jump_to(300, 0, false);
+        editor(&state).buffer().insert_interactive_at_cursor("EDIT ", true);
+        let (edited, top) = (text(editor(&state).buffer()), Cell::new(settled_top(&state)));
+        assert!(top.get() > 200, "the edited line is on screen");
+
+        let show = |name: &str| {
+            let url = crate::model::standardize(root.join(name));
+            state.borrow_mut().activate_document(url.clone());
+            drive_until(name, || state.borrow().editor_path.as_ref() == Some(&url));
+        };
+        let check = |what: &str| {
+            assert_eq!(caret_line(&state), 299, "{what}: the caret");
+            drive_until(&format!("{what}: the scroll position"), || (top_line(&state) - top.get()).abs() <= 1);
+            assert!(fold().is_line_hidden(1), "{what}: the fold");
+            assert!(!fold().is_line_hidden(3), "{what}: an unfolded section");
+        };
+        show("other.tex");
+        assert_eq!(text(editor(&state).buffer()), "other\n");
+        show("main.tex");
+        check("tab switch");
+        show("other.tex");
+        state.borrow_mut().open_at(crate::model::standardize(root.join("main.tex")), 100, 0);
+        drive_until("a jump from another tab lands on screen", || {
+            state.borrow().editor_path.as_ref().is_some_and(|p| p.ends_with("main.tex")) && (60..=100).contains(&top_line(&state))
+        });
+        state.borrow_mut().jump_to(300, 0, false);
+        top.set(settled_top(&state));
+
+        // The open document moves in the sidebar.
+        let renamed = root.join("renamed.tex");
+        std::fs::rename(root.join("main.tex"), &renamed).unwrap();
+        state.borrow_mut().finish_after_moves(&[(root.join("main.tex"), renamed.clone())], false);
+        drive_until("the renamed document", || {
+            state.borrow().editor_path.as_ref() == Some(&crate::model::standardize(renamed.clone()))
+        });
+        check("rename");
+
+        // One editor listens to the kept buffer, so one Return adds one line.
+        let buffer = editor(&state).buffer().clone();
+        assert_eq!(text(&buffer), edited);
+        buffer.undo();
+        assert_eq!(text(&buffer), source, "Undo takes back the edit made before the switch");
+        assert_eq!(state.borrow().active_session.as_ref().unwrap().snapshot().text, source);
+
+        // A closed document lets go of its buffer.
+        show("other.tex");
+        let kept = buffer.downgrade();
+        drop(buffer);
+        let closed = crate::model::standardize(renamed);
+        state.borrow_mut().model.close_document(&closed);
+        std::fs::write(root.join("third.tex"), "third\n").unwrap();
+        state.borrow_mut().model.rescan_project();
+        show("third.tex");
+        drive_until("the closed document's buffer is freed", || kept.upgrade().is_none());
+        close(state, root);
+    }
+
+    fn jumps_and_find_open_the_fold_they_land_in() {
+        let source = "\\section{A}\nalpha\n\\subsection{Inner}\nbeta target\n\\section{B}\nlast\n";
+        let (state, root) = open("JumpIntoFold", source);
+        let fold = state.borrow().fold.clone().unwrap();
+        fold.recompute();
+        let jumps: [(&str, fn(&Rc<RefCell<AppState>>)); 3] = [
+            ("Go to Line", |state| state.borrow_mut().jump_to(4, 0, false)),
+            ("Find", |state| search_step(state, "target", true)),
+            ("a click in the split pane", |state| state.borrow().place_caret(Some(40))),
+        ];
+        for (name, jump) in jumps {
+            editor(&state).buffer().place_cursor(&editor(&state).buffer().start_iter());
+            fold.set_all_folded(true);
+            assert!(fold.is_line_hidden(3), "{name}");
+            jump(&state);
+            assert_eq!(caret_line(&state), 3, "{name}");
+            assert!(!fold.is_line_hidden(3), "{name} left the caret in hidden text");
+            assert!(fold.is_line_hidden(5), "{name}: another fold stays");
+        }
+        close(state, root);
+    }
+
+    fn replace_all_reaches_folded_text() {
+        let (state, root) = open("ReplaceInFold", "\\section{A}\nword one\nword two\n\\section{B}\nword three\n");
+        let fold = state.borrow().fold.clone().unwrap();
+        fold.recompute();
+        fold.toggle(0);
+        let count = || UI.with(|ui| ui.search_count.borrow().as_ref().unwrap().text().to_string());
+        state.borrow().search.as_ref().unwrap().set_query("word");
+        drive_until("the matches in the fold are counted", || count() == "0 / 3");
+        search_replace_all(&state, "word", "TERM");
+        assert_eq!(text(editor(&state).buffer()), "\\section{A}\nTERM one\nTERM two\n\\section{B}\nTERM three\n");
+        close(state, root);
+    }
+
+    fn a_block_typed_above_takes_no_fold_over() {
+        let block = |body: &str| format!("\\begin{{equation}}\n{body}\n\\end{{equation}}\n");
+        let (state, root) = open("FoldBelow", &format!("top\n{}{}{}", block("first"), block("second"), block("third")));
+        let fold = state.borrow().fold.clone().unwrap();
+        let buffer = editor(&state).buffer().clone();
+        fold.recompute();
+        fold.toggle(4);
+        let hidden = || -> Vec<String> {
+            text(&buffer).lines().enumerate().filter(|(i, l)| fold.is_line_hidden(*i) && !l.starts_with('\\')).map(|(_, l)| l.into()).collect()
+        };
+        assert_eq!(hidden(), ["second"]);
+        for at in [0, 1] {
+            buffer.place_cursor(&buffer.iter_at_line(at).unwrap());
+            buffer.insert_at_cursor(&block("new"));
+            fold.recompute();
+            assert_eq!(hidden(), ["second"], "typed at line {at}");
+        }
+        // Its own header line changes: the block opens.
+        let header = text(&buffer).lines().position(|l| l == "second").unwrap() as i32 - 1;
+        buffer.insert(&mut buffer.iter_at_line(header).unwrap(), "x");
+        fold.recompute();
+        assert!(hidden().is_empty());
+        close(state, root);
+    }
+
+    fn a_diff_over_the_editor_blocks_edits_to_the_document_behind_it() {
+        let source = "alpha one\n<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> branch\nalpha two\n";
+        let (state, root) = open("BehindDiff", source);
+        let figure = root.join("plot.png");
+        std::fs::write(&figure, b"png").unwrap();
+        let sensitive = || {
+            UI.with(|ui| {
+                [
+                    ui.replace_row.borrow().as_ref().unwrap().is_sensitive(),
+                    ui.merge_conflict_banner.borrow().as_ref().unwrap().is_sensitive(),
+                    ui.todo_add_button.borrow().as_ref().unwrap().is_sensitive(),
+                ]
+            })
+        };
+        let edits: [(&str, fn(&Rc<RefCell<AppState>>, &Path)); 5] = [
+            ("Replace", |state, _| search_replace(state, "alpha", "OMEGA")),
+            ("Replace All", |state, _| search_replace_all(state, "alpha", "OMEGA")),
+            ("a merge side", |state, _| state.borrow_mut().resolve_editor_conflict_action(git_core::GitConflictChoice::Current)),
+            ("TODO +", |state, _| state.borrow_mut().add_todo_action()),
+            ("an inserted file", |state, figure| {
+                state.borrow_mut().handle_editor_file_drop(&[figure.to_path_buf()], None);
+            }),
+        ];
+        let buffer = editor(&state).buffer().clone();
+        for (name, edit) in edits {
+            buffer.set_text(source);
+            buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(5));
+            cover_with_diff(&state, true);
+            assert_eq!(sensitive(), [false; 3], "{name}");
+            edit(&state, &figure);
+            assert_eq!(text(&buffer), source, "{name} changed the hidden document");
+            cover_with_diff(&state, false);
+            assert_eq!(sensitive(), [true; 3], "{name}");
+            edit(&state, &figure);
+            assert_ne!(text(&buffer), source, "{name} works again without the diff");
+        }
+        close(state, root);
+    }
+
+    fn accepting_a_merge_side_keeps_the_place() {
+        let lines = |range: std::ops::RangeInclusive<u32>| range.map(|i| format!("line {i}\n")).collect::<String>();
+        let conflict = "<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> branch\n";
+        let (state, root) = open("MergePlace", &format!("{}{conflict}{}", lines(1..=150), lines(151..=300)));
+        state.borrow_mut().jump_to(152, 0, false);
+        let top = settled_top(&state);
+        state.borrow_mut().resolve_editor_conflict_action(git_core::GitConflictChoice::Incoming);
+        assert_eq!(text(editor(&state).buffer()), format!("{}theirs\n{}", lines(1..=150), lines(151..=300)));
+        assert_eq!(caret_line(&state), 150, "the caret is on the accepted line");
+        let shown = settled_top(&state);
+        assert!((shown - top).abs() <= 5, "the view stayed near line {top}, not {shown}");
+        editor(&state).buffer().undo();
+        assert!(text(editor(&state).buffer()).contains(conflict), "one Undo brings the conflict back");
+        close(state, root);
+    }
+
+    fn updated_references_keep_the_caret() {
+        let source = "\\input{a}\nbetween\n\\input{a}\n";
+        let (state, root) = open("RefCaret", source);
+        let buffer = editor(&state).buffer().clone();
+        buffer.place_cursor(&buffer.iter_at_line_offset(1, 3).unwrap());
+        let updated = source.replace("{a}", "{chapters/a}");
+        let file = state.borrow().model.active_document_url.clone().unwrap();
+        state.borrow_mut().apply_reference_updates(vec![crate::workspace_ops::FileReferenceUpdate {
+            file,
+            original_text: source.into(),
+            updated_text: updated.clone(),
+            replacements: 2,
+        }]);
+        assert_eq!(text(&buffer), updated);
+        let caret = buffer.iter_at_mark(&buffer.get_insert());
+        assert_eq!((caret.line(), caret.line_offset()), (1, 3));
+        close(state, root);
+    }
+
+    fn own_colors_show_as_custom_in_the_theme_row() {
+        use crate::settings::{AppearanceColorRole, AppearanceThemePreset};
+        let (state, root) = open("ThemeRow", "x\n");
+        {
+            let mut st = state.borrow_mut();
+            let AppState { appearance, store, .. } = &mut *st;
+            appearance.apply_preset(store.prefs_mut(), AppearanceThemePreset::Dark);
+            appearance.set_color(store.prefs_mut(), AppearanceColorRole::ALL[4], "#FF0000");
+        }
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        crate::panes::show_settings(&state, window.upcast_ref());
+        let title = tr(state.borrow().language, "settings.appearance.theme");
+        let row = gtk4::Window::list_toplevels()
+            .into_iter()
+            .find_map(|top| {
+                let mut stack = vec![top];
+                while let Some(widget) = stack.pop() {
+                    if let Some(row) = widget.downcast_ref::<adw::ComboRow>().filter(|row| row.title() == title) {
+                        return Some(row.clone());
+                    }
+                    let mut child = widget.first_child();
+                    while let Some(c) = child {
+                        child = c.next_sibling();
+                        stack.push(c);
+                    }
+                }
+                None
+            })
+            .expect("the theme row");
+        let shown = || row.selected_item().and_downcast::<gtk4::StringObject>().map(|s| s.string().to_string());
+        let stored = || {
+            let st = state.borrow();
+            st.appearance.matching_preset(st.store.prefs())
+        };
+        assert_eq!((shown().as_deref(), stored()), (Some("Custom"), None));
+        row.set_selected(0);
+        assert_eq!(stored(), Some(AppearanceThemePreset::ALL[0]), "the first theme applies");
+        let presets = AppearanceThemePreset::ALL.len() as u32;
+        drive_until("Custom leaves the list", || row.model().unwrap().n_items() == presets);
+        assert_eq!(shown().as_deref(), Some(AppearanceThemePreset::ALL[0].title()));
+        close(state, root);
+    }
+
+    fn the_first_window_leaves_room_for_the_preview() {
+        let (state, root) = open("FirstWindow", "x\n");
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        window.present();
+        drive_until("the window has its default size", || window.width() >= 1200);
+        let (outer, inner) = UI.with(|ui| (ui.outer_paned.borrow().clone().unwrap(), ui.inner_paned.borrow().clone().unwrap()));
+        let widths = [outer.start_child().unwrap(), inner.start_child().unwrap(), inner.end_child().unwrap()].map(|w| w.width());
+        let [sidebar, editor, preview] = widths;
+        assert!(sidebar <= 320 && editor >= 500 && preview >= 380, "sidebar, editor, preview: {widths:?}");
+        close(state, root);
     }
 
     /// R9L-09: a new minute updates the commit ages in place; rebuilding the

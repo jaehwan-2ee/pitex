@@ -6159,7 +6159,8 @@ impl WorkspaceModel {
     }
 
     /// `canAddTodo` — the `+` button is live while the active document is a
-    /// .tex file or a build target exists to receive the fallback comment.
+    /// .tex file that no diff covers, or a build target exists to receive the
+    /// fallback comment.
     pub fn can_add_todo(&self) -> bool {
         let active_is_tex = self
             .active_document_url
@@ -6167,7 +6168,10 @@ impl WorkspaceModel {
             .and_then(|u| u.extension())
             .map(|e| e.eq_ignore_ascii_case("tex"))
             .unwrap_or(false);
-        active_is_tex || self.todo_append_target().is_some()
+        if active_is_tex {
+            return self.git_diff.is_none();
+        }
+        self.todo_append_target().is_some()
     }
 
     /// `isSourceFile` — TeX, BibTeX, Markdown, package/class/style/TikZ,

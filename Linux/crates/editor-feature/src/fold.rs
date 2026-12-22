@@ -3,8 +3,9 @@
 //! to a GtkSourceView; everything here is text-in/regions-out so the scan is
 //! verifiable without a display.
 
-use language_core::{marks_of, DeterministicTeXLexer, LanguageToken, Mark, TeXDialect};
 use std::collections::HashMap;
+
+use language_core::{marks_of, DeterministicTeXLexer, LanguageToken, Mark, TeXDialect};
 use tex_domain::line_end::ends_line;
 
 /// One foldable region (verbatim `FoldRegion`): `hidden_line_range` is the
@@ -185,12 +186,10 @@ pub fn regions_from_marks(
     }
     close_sections(&mut open_sections, &mut regions, -1, line_count);
     regions.sort_by_key(|r| r.header_line);
-    // Disambiguate identical header signatures in document order so folding
-    // one block (e.g. `\begin{itemize}`) never folds every other block with
-    // the same header line on recompute.
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    // A header line that opens the same environment twice.
+    let mut seen: HashMap<(usize, String), usize> = HashMap::new();
     for region in &mut regions {
-        let count = seen.entry(region.signature.clone()).or_insert(0);
+        let count = seen.entry((region.header_line, region.signature.clone())).or_insert(0);
         *count += 1;
         if *count > 1 {
             region.signature = format!("{}#{}", region.signature, *count);
@@ -313,13 +312,10 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_headers_get_distinct_signatures() {
-        let text = "\\begin{itemize}\n\\item a\n\\item b\n\\end{itemize}\n\n\\begin{itemize}\n\\item c\n\\item d\n\\end{itemize}\n";
-        let regions = regions_of(text);
-        assert_eq!(regions.len(), 2);
-        assert_eq!(regions[0].signature, "begin:itemize|\\begin{itemize}");
-        assert_eq!(regions[1].signature, "begin:itemize|\\begin{itemize}#2");
-        assert_ne!(regions[0].signature, regions[1].signature);
+    fn equal_headers_on_one_line_get_distinct_signatures() {
+        let regions = regions_of("\\begin{array}\\begin{array}\nx\n\\end{array}\ny\n\\end{array}\n\\begin{array}\nz\n\\end{array}\n");
+        let headers: Vec<_> = regions.iter().map(|r| (r.header_line, r.signature.rsplit_once('#').map(|(_, n)| n))).collect();
+        assert_eq!(headers, [(0, None), (0, Some("2")), (5, None)]);
     }
 
     #[test]

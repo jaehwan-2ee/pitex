@@ -238,8 +238,9 @@ impl GtkEditorAdapter {
         if current_text.as_str() != shown {
             // Not undoable — the initial fill must not land on the user's undo
             // stack (`disableUndoRegistration` around `textView.string` on Mac).
+            // Only the span that differs, so a kept buffer holds its caret.
             buffer.begin_irreversible_action();
-            buffer.set_text(shown);
+            Self::replace_span(&buffer, &current_text, &DocumentMutation::between(&current_text, shown, 0));
             buffer.end_irreversible_action();
         }
 
@@ -422,10 +423,10 @@ impl GtkEditorAdapter {
         let start_char = utf16_offset_to_char_offset(&text, location);
         let end_char = utf16_offset_to_char_offset(&text, location + length);
 
-        let mut start = self.buffer.iter_at_offset(start_char as i32);
+        let start = self.buffer.iter_at_offset(start_char as i32);
         let end = self.buffer.iter_at_offset(end_char as i32);
         self.buffer.select_range(&start, &end);
-        self.view.scroll_to_iter(&mut start, 0.0, false, 0.0, 0.0);
+        self.view.scroll_to_mark(&self.buffer.get_insert(), 0.0, false, 0.0, 0.0);
         self.view.grab_focus();
         self.show_find_indicator(&start, highlight);
     }
@@ -628,6 +629,19 @@ impl GtkEditorAdapter {
         Self::submit_pending_change(session, shared, buffer, view);
     }
 
+    /// Applies `change`, made against `current`, the buffer's whole text.
+    fn replace_span(buffer: &sourceview5::Buffer, current: &str, change: &DocumentMutation) {
+        let char_at = |utf16| utf16_offset_to_char_offset(current, utf16) as i32;
+        let start = char_at(change.range.location);
+        if change.range.length > 0 {
+            let end = char_at(change.range.location + change.range.length);
+            buffer.delete(&mut buffer.iter_at_offset(start), &mut buffer.iter_at_offset(end));
+        }
+        if !change.replacement.is_empty() {
+            buffer.insert(&mut buffer.iter_at_offset(start), &change.replacement);
+        }
+    }
+
     /// `apply(_:)` — push a snapshot into the buffer with the change hook
     /// suppressed. Only the differing middle range is replaced (common
     /// prefix/suffix survive), so the GTK selection marks shift themselves.
@@ -669,21 +683,7 @@ impl GtkEditorAdapter {
             shared.suppress_change.set(true);
             shared.painter.borrow_mut().take();
             buffer.begin_irreversible_action();
-            let start_char =
-                utf16_offset_to_char_offset(&current, mutation.range.location.max(0) as usize);
-            let end_char = utf16_offset_to_char_offset(
-                &current,
-                (mutation.range.location + mutation.range.length).max(0) as usize,
-            );
-            if mutation.range.length > 0 {
-                let mut start = buffer.iter_at_offset(start_char as i32);
-                let mut end = buffer.iter_at_offset(end_char as i32);
-                buffer.delete(&mut start, &mut end);
-            }
-            if !mutation.replacement.is_empty() {
-                let mut at = buffer.iter_at_offset(start_char as i32);
-                buffer.insert(&mut at, &mutation.replacement);
-            }
+            Self::replace_span(buffer, &current, &mutation);
             buffer.end_irreversible_action();
             shared.suppress_change.set(false);
         }

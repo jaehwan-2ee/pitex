@@ -1531,8 +1531,9 @@ impl AppState {
         Ok(())
     }
 
-    fn finish_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], offer_ref_update: bool) {
+    pub(crate) fn finish_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], offer_ref_update: bool) {
         let active_moved = self.model.adopt_moved_paths(moves);
+        self.move_kept_editors(moves);
         // A tab the model could not rebind (another tab holds the new name)
         // keeps its draft under the old name.
         let kept: Vec<PathBuf> = self
@@ -1698,12 +1699,15 @@ impl AppState {
                         continue;
                     }
                     let buffer = editor.buffer().clone();
-                    buffer.begin_user_action();
-                    let (mut start, mut end) = (buffer.start_iter(), buffer.end_iter());
-                    buffer.delete(&mut start, &mut end);
-                    let mut at = buffer.start_iter();
-                    buffer.insert(&mut at, &update.updated_text);
-                    buffer.end_user_action();
+                    // The caret can sit between two changed references.
+                    let caret = buffer.iter_at_mark(&buffer.get_insert());
+                    let caret = build_core::writing_tools::caret_offset(
+                        caret.line() as usize,
+                        caret.line_offset() as usize,
+                        &update.updated_text,
+                    );
+                    crate::app_ui::replace_changed_text(&buffer, &update.updated_text);
+                    buffer.place_cursor(&buffer.iter_at_offset(caret as i32));
                     applied_files += 1;
                     applied_refs += update.replacements;
                     continue;
@@ -2481,7 +2485,7 @@ impl AppState {
         paths: &[PathBuf],
         coords: Option<(f64, f64)>,
     ) -> bool {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.editable_editor() else {
             return false;
         };
         let Some(active_doc) = self.model.active_document_url.clone() else {

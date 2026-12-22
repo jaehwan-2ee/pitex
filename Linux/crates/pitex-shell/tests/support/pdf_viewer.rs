@@ -533,6 +533,8 @@ fn pdf_viewer_scenarios() {
     }
     window.set_default_size(1400, 900);
     window.present();
+    // A narrow column: a page is lower than the view, so several show at once.
+    UI.with(|ui| ui.inner_paned.borrow().as_ref().unwrap().set_position(i32::MAX));
     state.borrow_mut().open_selected(main);
     pump_until("project open with its PDF on screen", || {
         matches!(state.borrow().model.phase, WorkspacePhase::Ready) && shown(&state, 0)

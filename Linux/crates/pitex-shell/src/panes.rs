@@ -1615,18 +1615,25 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
         entry.connect_preedit_changed(move |_, text| preedit.set(!text.is_empty()));
     }
     {
-        // Capture phase, before the view inserts a newline. An IME composition keeps its keys.
+        // Capture phase, before the view inserts a newline. An IME composition
+        // keeps its keys, except a Return it has no use for.
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let state = state.clone();
         let popover = completion.clone();
         let list = completion_list.clone();
-        keys.connect_key_pressed(move |_, key, _, mods| {
+        let view = entry.downgrade();
+        keys.connect_key_pressed(move |keys, key, _, mods| {
             use gtk4::gdk::Key;
-            if preedit.get() {
-                return gtk4::glib::Propagation::Proceed;
-            }
             let enter = matches!(key, Key::Return | Key::KP_Enter | Key::ISO_Enter);
+            if preedit.get() {
+                if !enter {
+                    return gtk4::glib::Propagation::Proceed;
+                }
+                if view.upgrade().is_some_and(|view| crate::app_ui::input_method_takes(keys, &view)) {
+                    return gtk4::glib::Propagation::Stop;
+                }
+            }
             if popover.is_visible() {
                 let selected = list.selected_row().map(|row| row.index()).unwrap_or(-1);
                 let count = picks_len(&list);
@@ -3569,18 +3576,29 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     let preset_strs: Vec<&str> = preset_names.iter().map(String::as_str).collect();
     let preset_list = gtk4::StringList::new(&preset_strs);
     preset.set_model(Some(&preset_list));
-    let matching = {
-        let s = state.borrow();
-        s.appearance.matching_preset(s.store.prefs())
+    // The preset the palette equals. Colors of the user's own show as an extra
+    // "Custom" item, so that every preset can still be chosen.
+    let show_preset = {
+        let state = state.clone();
+        let preset = preset.clone();
+        Rc::new(move || {
+            let presets = crate::settings::AppearanceThemePreset::ALL;
+            let matching = {
+                let s = state.borrow();
+                s.appearance.matching_preset(s.store.prefs())
+            };
+            let shown = matching.and_then(|m| presets.iter().position(|p| *p == m)).unwrap_or(presets.len()) as u32;
+            let own = presets.len() as u32;
+            if shown == own && preset_list.n_items() == own {
+                preset_list.append("Custom");
+            }
+            preset.set_selected(shown);
+            if shown != own && preset_list.n_items() > own {
+                preset_list.remove(own);
+            }
+        })
     };
-    if let Some(match_idx) = matching {
-        preset.set_selected(
-            crate::settings::AppearanceThemePreset::ALL
-                .iter()
-                .position(|p| *p == match_idx)
-                .unwrap_or(0) as u32,
-        );
-    }
+    show_preset();
     // Widgets bound to the palette — populated by the colors/preview
     // sections below so a preset pick re-paints them like SwiftUI's
     // `@ObservedObject appearance` does.
@@ -3593,6 +3611,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         let color_wells = color_wells.clone();
         let preview_label_cell = preview_label_cell.clone();
         let palette_refreshing = palette_refreshing.clone();
+        let show_preset = Rc::downgrade(&show_preset);
         preset.connect_selected_notify(move |r| {
             if let Some(p) = crate::settings::AppearanceThemePreset::ALL.get(r.selected() as usize) {
                 let p = *p;
@@ -3617,6 +3636,13 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                     palette_refreshing.set(false);
                     if let Some(l) = preview_label_cell.borrow().as_ref() {
                         apply_syntax_preview(s, l);
+                    }
+                });
+                // Not from inside the selection change: it can drop "Custom".
+                let show_preset = show_preset.clone();
+                gtk4::glib::idle_add_local_once(move || {
+                    if let Some(show_preset) = show_preset.upgrade() {
+                        show_preset();
                     }
                 });
             }
@@ -3802,6 +3828,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
             let state = state.clone();
             let preview_label = preview_label.clone();
             let palette_refreshing = palette_refreshing.clone();
+            let show_preset = show_preset.clone();
             well.connect_changed(move |w| {
                 // Preset picks re-set every well — don't re-store the same
                 // hexes eleven times over.
@@ -3825,6 +3852,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                     s.rehighlight();
                     apply_syntax_preview(s, &preview_label);
                 });
+                show_preset();
             });
         }
         row.add_suffix(well.widget());
