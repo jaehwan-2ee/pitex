@@ -40,7 +40,9 @@ name = "pitex"
 section = "editors"
 priority = "optional"
 maintainer = "Pitex contributors <https://github.com/jaehwan-2ee/pitex>"
-depends = "$auto, libteckit0, libharfbuzz0b, libgraphite2-3, libicu74, libfreetype6, libfontconfig1, libpng16-16t64, zlib1g"
+# The app runs curl for updates, the Assistant install, reference import and the
+# grammar check; a stock Ubuntu desktop does not have it.
+depends = "$auto, curl, libteckit0, libharfbuzz0b, libgraphite2-3, libicu74, libfreetype6, libfontconfig1, libpng16-16t64, zlib1g"
 maintainer-scripts = "../../packaging/debian"
 # /etc/apparmor.d/pitex grants WebKitGTK's bubblewrap sandbox the user
 # namespace it needs on Ubuntu 24.04 (kernel.apparmor_restrict_unprivileged_
@@ -153,7 +155,7 @@ assets = [
 name = "pitex"
 default-features = false
 features = ["markdown-preview", "equation-preview", "embedded-preview"]
-depends = "$auto, libteckit0, libharfbuzz0b, libgraphite2-3, libicu70, libfreetype6, libfontconfig1, libpng16-16, zlib1g"
+depends = "$auto, curl, libteckit0, libharfbuzz0b, libgraphite2-3, libicu70, libfreetype6, libfontconfig1, libpng16-16, zlib1g"
 assets = [
     ["../../../Mac/Resources/PitexAgent/**/*", "usr/share/pitex/PitexAgent/", "644"],
     ["target/release/pitex", "usr/bin/pitex", "755"],
@@ -232,7 +234,7 @@ assets = [
 # calling `cargo deb`.
 [package.metadata.deb.variants.nightly]
 name = "pitex-nightly"
-depends = "$auto, libteckit0, libharfbuzz0b, libgraphite2-3, libicu74, libfreetype6, libfontconfig1, libpng16-16t64, zlib1g"
+depends = "$auto, curl, libteckit0, libharfbuzz0b, libgraphite2-3, libicu74, libfreetype6, libfontconfig1, libpng16-16t64, zlib1g"
 maintainer-scripts = "../../packaging/debian-nightly"
 assets = [
     ["../../../Mac/Resources/PitexAgent/**/*", "usr/share/pitex-nightly/PitexAgent/", "644"],
@@ -314,7 +316,7 @@ assets = [
 name = "pitex-nightly"
 default-features = false
 features = ["markdown-preview", "equation-preview", "embedded-preview"]
-depends = "$auto, libteckit0, libharfbuzz0b, libgraphite2-3, libicu70, libfreetype6, libfontconfig1, libpng16-16, zlib1g"
+depends = "$auto, curl, libteckit0, libharfbuzz0b, libgraphite2-3, libicu70, libfreetype6, libfontconfig1, libpng16-16, zlib1g"
 maintainer-scripts = "../../packaging/debian-nightly"
 assets = [
     ["../../../Mac/Resources/PitexAgent/**/*", "usr/share/pitex-nightly/PitexAgent/", "644"],

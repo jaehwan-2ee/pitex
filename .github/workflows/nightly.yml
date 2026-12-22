@@ -142,6 +142,38 @@ jobs:
             echo "Compare to previous nightly: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_SHA}...${SHA}" \
               >> "$NOTES_FILE"
           fi
+      - name: Create or update the nightly prerelease
+        run: |
+          set -euo pipefail
+          NOTES_FILE="${RUNNER_TEMP}/nightly-notes.md"
+          # Publishing a release creates its tag, so a new one stays a draft until its files are up.
+          if ! gh release view nightly >/dev/null 2>&1; then
+            gh release create nightly \
+              --draft \
+              --prerelease \
+              --target "$SHA" \
+              --title "Pitex Nightly ${VERSION}" \
+              --notes-file "$NOTES_FILE"
+          fi
+          # Upload first so the release is never empty, then remove stale assets.
+          # The manifest announces the version to installed apps, so it comes last.
+          find dist -type f ! -name nightly.json -exec gh release upload nightly --clobber {} +
+          NEW_NAMES=$(ls dist | sort)
+          if assets=$(gh release view nightly --json assets -q '.assets[].name' 2>/dev/null); then
+            for asset in $(printf '%s' "$assets" | sort); do
+              if ! grep -qx "$asset" <<<"$NEW_NAMES"; then
+                gh release delete-asset nightly "$asset" -y
+              fi
+            done
+          fi
+          gh release upload nightly dist/nightly.json --clobber
+          gh release edit nightly \
+            --draft=false \
+            --prerelease \
+            --title "Pitex Nightly ${VERSION}" \
+            --notes-file "$NOTES_FILE"
+      # The gate skips the commit this tag points at, so the tag moves only when
+      # every file is up: after a failed upload the next run publishes the commit again.
       - name: Move the nightly tag via API
         run: |
           set -euo pipefail
@@ -151,32 +183,6 @@ jobs:
           else
             gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
               -X POST -f ref="refs/tags/nightly" -f sha="$SHA"
-          fi
-      - name: Create or update the nightly prerelease
-        run: |
-          set -euo pipefail
-          NOTES_FILE="${RUNNER_TEMP}/nightly-notes.md"
-          if ! gh release view nightly >/dev/null 2>&1; then
-            gh release create nightly \
-              --prerelease \
-              --target "$SHA" \
-              --title "Pitex Nightly ${VERSION}" \
-              --notes-file "$NOTES_FILE"
-          else
-            gh release edit nightly \
-              --prerelease \
-              --title "Pitex Nightly ${VERSION}" \
-              --notes-file "$NOTES_FILE"
-          fi
-          # Upload first so the release is never empty, then remove stale assets.
-          gh release upload nightly dist/* --clobber
-          NEW_NAMES=$(ls dist | sort)
-          if assets=$(gh release view nightly --json assets -q '.assets[].name' 2>/dev/null); then
-            for asset in $(printf '%s' "$assets" | sort); do
-              if ! grep -qx "$asset" <<<"$NEW_NAMES"; then
-                gh release delete-asset nightly "$asset" -y
-              fi
-            done
           fi
       - name: Update Homebrew nightly cask
         if: env.HOMEBREW_TAP_TOKEN != ''
