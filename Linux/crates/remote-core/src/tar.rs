@@ -1,0 +1,371 @@
+//! The tar archives a transfer sends to and receives from the device, and
+//! the one `git archive` writes for a comparison. They are read and written
+//! here, not by a local `tar`: Windows' `tar.exe` takes
+//! a name without a charset mark in the system code page, so `논문.tex` came
+//! out under another name and could not be packed (R11W-02).
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+
+const BLOCK: usize = 512;
+/// The name field of a header; a longer name comes in an entry of its own.
+const NAME_FIELD: usize = 100;
+/// More than any extended header holds; a larger one is not an archive of ours.
+const MAXIMUM_EXTENSION: u64 = 1024 * 1024;
+
+/// Appends the regular file `name`, as GNU tar writes it: the name's UTF-8
+/// bytes, a long one in an `L` entry, which bsdtar and busybox read too.
+pub(crate) fn append_file(archive: &mut Vec<u8>, name: &str, mode: u32, modified: u64, data: &[u8]) {
+    let name = name.as_bytes();
+    if name.len() > NAME_FIELD {
+        append_entry(archive, b"././@LongLink", b'L', 0o644, 0, &[name, b"\0"].concat());
+    }
+    append_entry(archive, &name[..name.len().min(NAME_FIELD)], b'0', mode, modified, data);
+}
+
+/// The two zero blocks after the last entry.
+pub(crate) fn finish(archive: &mut Vec<u8>) {
+    archive.resize(archive.len() + 2 * BLOCK, 0);
+}
+
+fn append_entry(archive: &mut Vec<u8>, name: &[u8], kind: u8, mode: u32, modified: u64, data: &[u8]) {
+    let mut header = [0u8; BLOCK];
+    header[..name.len()].copy_from_slice(name);
+    header[100..107].copy_from_slice(format!("{:07o}", mode & 0o7777).as_bytes());
+    header[108..115].copy_from_slice(b"0000000"); // uid
+    header[116..123].copy_from_slice(b"0000000"); // gid
+    header[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+    header[136..147].copy_from_slice(format!("{modified:011o}").as_bytes());
+    header[156] = kind;
+    header[257..265].copy_from_slice(b"ustar  \0");
+    let sum = format!("{:06o}\0 ", checksum(&header));
+    header[148..156].copy_from_slice(sum.as_bytes());
+    archive.extend_from_slice(&header);
+    archive.extend_from_slice(data);
+    archive.resize(archive.len().next_multiple_of(BLOCK), 0);
+}
+
+/// The sum of the header's bytes, its own field read as spaces.
+fn checksum(header: &[u8; BLOCK]) -> u64 {
+    header.iter().enumerate().map(|(at, &byte)| if (148..156).contains(&at) { 32 } else { u64::from(byte) }).sum()
+}
+
+/// Writes the files whose name is `wanted` below `directory`. Any other
+/// entry is passed over, and only regular files are made, so an archive places
+/// nothing outside it. A file that cannot be written is left out; an
+/// archive that ends inside an entry is an error.
+pub(crate) fn unpack(archive: &mut impl Read, wanted: &dyn Fn(&str) -> bool, directory: &Path) -> io::Result<()> {
+    let place = |name: &[u8]| std::str::from_utf8(name).ok().filter(|name| wanted(name)).map(|name| directory.join(name));
+    let mut extended = HashMap::new();
+    while let Some(header) = next_header(archive)? {
+        let kind = header[156];
+        let mut size = number(&header[124..136]);
+        // Extension entries describe the file after them.
+        if matches!(kind, b'x' | b'g' | b'L' | b'K') {
+            if size > MAXIMUM_EXTENSION {
+                return Err(malformed());
+            }
+            let mut data = vec![0; size as usize];
+            archive.read_exact(&mut data)?;
+            skip_padding(archive, size)?;
+            match kind {
+                b'x' => extended.extend(pax_records(&data).ok_or_else(malformed)?),
+                b'L' => drop(extended.insert("path".into(), field(&data).to_vec())),
+                b'K' => drop(extended.insert("linkpath".into(), field(&data).to_vec())),
+                _ => {}
+            }
+            continue;
+        }
+        let extended = std::mem::take(&mut extended);
+        let text = |key: &str| extended.get(key).and_then(|value| std::str::from_utf8(value).ok());
+        if let Some(real) = text("size").and_then(|size| size.parse().ok()) {
+            size = real;
+        }
+        // bsdtar stores a file with holes under a made-up `path`.
+        let name = extended.get("GNU.sparse.name").or(extended.get("path")).cloned().unwrap_or_else(|| {
+            let name = field(&header[..NAME_FIELD]);
+            // Only the POSIX format splits a long name; GNU uses the field for times.
+            match field(&header[345..500]) {
+                prefix if &header[257..263] == b"ustar\0" && !prefix.is_empty() => [prefix, b"/", name].concat(),
+                _ => name.to_vec(),
+            }
+        });
+        let mut data = archive.by_ref().take(size);
+        if let Some(target) = place(&name) {
+            match kind {
+                // A second name of a file already in the archive.
+                b'1' if size == 0 => {
+                    let link = extended.get("linkpath").map_or(field(&header[157..257]), |link| link.as_slice());
+                    if let Some(first) = place(link) {
+                        let _ = File::open(first)
+                            .and_then(|mut first| write_file(&target, &header, &mut first, None));
+                    }
+                }
+                0 | b'0' | b'1' | b'7' => {
+                    let real_size = text("GNU.sparse.realsize").and_then(|size| size.parse().ok());
+                    let _ = write_file(&target, &header, &mut data, real_size);
+                }
+                _ => {}
+            }
+        }
+        let left = data.limit();
+        if io::copy(&mut data, &mut io::sink())? < left {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        skip_padding(archive, size)?;
+    }
+    Ok(())
+}
+
+/// Writes `data` to `target` with the entry's mode and time. With
+/// `sparse_size` the data is a map of the file's regions, then their bytes.
+fn write_file(target: &Path, header: &[u8; BLOCK], data: &mut impl Read, sparse_size: Option<u64>) -> io::Result<()> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, number(&header[100..108]) as u32 & 0o777);
+    let mut file = options.open(target)?;
+    match sparse_size {
+        None => drop(io::copy(data, &mut file)?),
+        Some(size) => {
+            file.set_len(size)?;
+            for (offset, length) in sparse_map(data)? {
+                file.seek(SeekFrom::Start(offset))?;
+                io::copy(&mut data.by_ref().take(length), &mut file)?;
+            }
+        }
+    }
+    let modified = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(number(&header[136..148])));
+    if let Some(modified) = modified {
+        let _ = file.set_modified(modified);
+    }
+    Ok(())
+}
+
+/// The next entry's header; None at the end of the archive.
+fn next_header(archive: &mut impl Read) -> io::Result<Option<[u8; BLOCK]>> {
+    let mut header = [0u8; BLOCK];
+    let mut filled = 0;
+    while filled < BLOCK {
+        match archive.read(&mut header[filled..])? {
+            0 if filled == 0 => return Ok(None),
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            count => filled += count,
+        }
+    }
+    if header.iter().all(|&byte| byte == 0) {
+        return Ok(None);
+    }
+    if number(&header[148..156]) != checksum(&header) {
+        return Err(malformed());
+    }
+    Ok(Some(header))
+}
+
+/// A field up to its NUL.
+fn field(bytes: &[u8]) -> &[u8] {
+    &bytes[..bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len())]
+}
+
+/// An octal field, or GNU's binary one (first bit set).
+fn number(bytes: &[u8]) -> u64 {
+    if bytes[0] & 0x80 != 0 {
+        return bytes[1..].iter().fold(0, |value, &byte| (value << 8) | u64::from(byte));
+    }
+    bytes
+        .iter()
+        .skip_while(|&&byte| byte == b' ')
+        .take_while(|byte| (b'0'..=b'7').contains(byte))
+        .fold(0, |value, &byte| (value << 3) | u64::from(byte - b'0'))
+}
+
+/// `LENGTH KEY=VALUE\n` records; None when they are not that.
+fn pax_records(mut data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut records = Vec::new();
+    while !data.is_empty() {
+        let space = data.iter().position(|&byte| byte == b' ')?;
+        let length: usize = std::str::from_utf8(&data[..space]).ok()?.parse().ok()?;
+        let record = data.get(space + 1..length)?.strip_suffix(b"\n")?;
+        let equals = record.iter().position(|&byte| byte == b'=')?;
+        records.push((String::from_utf8_lossy(&record[..equals]).into_owned(), record[equals + 1..].to_vec()));
+        data = &data[length..];
+    }
+    Some(records)
+}
+
+/// The regions (offset, length) of a GNU 1.0 sparse file: decimal lines
+/// with their count first, padded to a whole block.
+fn sparse_map(data: &mut impl Read) -> io::Result<Vec<(u64, u64)>> {
+    let mut read = 0;
+    let mut line = || -> io::Result<u64> {
+        let mut value = 0u64;
+        loop {
+            let mut byte = [0];
+            data.read_exact(&mut byte)?;
+            read += 1;
+            match byte[0] {
+                b'\n' => return Ok(value),
+                digit @ b'0'..=b'9' if value < u64::MAX / 100 => value = value * 10 + u64::from(digit - b'0'),
+                _ => return Err(malformed()),
+            }
+        }
+    };
+    let mut regions = Vec::new();
+    for _ in 0..line()? {
+        regions.push((line()?, line()?));
+    }
+    skip_padding(data, read)?;
+    Ok(regions)
+}
+
+fn skip_padding(archive: &mut impl Read, size: u64) -> io::Result<()> {
+    let padding = size.next_multiple_of(BLOCK as u64) - size;
+    archive.read_exact(&mut [0; BLOCK][..padding as usize])
+}
+
+fn malformed() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "The device sent a damaged archive.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("pitex-tar-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A Korean and an accented name, one past the 100-byte field, an empty
+    /// file and one that ends on a block.
+    fn project() -> Vec<(String, Vec<u8>)> {
+        vec![
+            ("논문.tex".into(), b"\\documentclass{article}\n".to_vec()),
+            ("chapters/café.tex".into(), vec![b'x'; BLOCK]),
+            (format!("{}/그림.pdf", "부록".repeat(20)), vec![7; 3 * BLOCK + 1]),
+            ("empty.bib".into(), Vec::new()),
+        ]
+    }
+
+    fn archive_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut archive = Vec::new();
+        for (name, data) in files {
+            append_file(&mut archive, name, 0o755, 1_000_000_000, data);
+        }
+        finish(&mut archive);
+        archive
+    }
+
+    fn assert_unpacks(mut archive: &[u8], files: &[(String, Vec<u8>)], into: &Path) {
+        unpack(&mut archive, &|name| files.iter().any(|(wanted, _)| wanted == name), into).unwrap();
+        for (name, data) in files {
+            assert_eq!(&std::fs::read(into.join(name)).unwrap_or_else(|e| panic!("{name}: {e}")), data, "{name}");
+        }
+    }
+
+    /// R11W-02: every name comes back byte for byte.
+    #[test]
+    fn names_outside_ascii_and_long_ones_survive_a_round_trip() {
+        let scratch = Scratch::new("round");
+        assert_unpacks(&archive_of(&project()), &project(), &scratch.0);
+        let written = std::fs::metadata(scratch.0.join("논문.tex")).unwrap();
+        let time = written.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(time.as_secs(), 1_000_000_000);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&written.permissions()) & 0o700, 0o700);
+    }
+
+    #[test]
+    fn only_wanted_regular_files_are_written() {
+        let scratch = Scratch::new("hostile");
+        let inside = scratch.0.join("staging");
+        std::fs::create_dir_all(&inside).unwrap();
+        let mut archive = Vec::new();
+        append_file(&mut archive, "../outside.tex", 0o644, 0, b"no");
+        append_file(&mut archive, "unasked.tex", 0o644, 0, b"no");
+        // `dir` is a link here and a folder in the next entry's name.
+        append_entry(&mut archive, b"dir", b'2', 0o777, 0, b"");
+        append_file(&mut archive, "dir/main.tex", 0o644, 0, b"yes");
+        finish(&mut archive);
+        unpack(&mut archive.as_slice(), &|name| ["dir", "dir/main.tex"].contains(&name), &inside).unwrap();
+        assert_eq!(std::fs::read(inside.join("dir/main.tex")).unwrap(), b"yes");
+        assert!(std::fs::symlink_metadata(inside.join("dir")).unwrap().is_dir());
+        assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_cut_or_damaged_archive_is_an_error() {
+        let scratch = Scratch::new("cut");
+        let archive = archive_of(&project());
+        for cut in [BLOCK / 2, BLOCK + 3] {
+            assert!(unpack(&mut &archive[..cut], &|_| true, &scratch.0).is_err(), "cut at {cut}");
+        }
+        let mut damaged = archive;
+        damaged[0] ^= 1;
+        assert!(unpack(&mut damaged.as_slice(), &|_| true, &scratch.0).is_err());
+    }
+
+    /// Both directions against the tar a Linux device runs, in each format
+    /// it can be configured for, with a hard link and a file with a hole.
+    #[cfg(unix)]
+    #[test]
+    fn the_devices_tar_agrees_in_both_directions() {
+        use std::io::Write;
+        use std::process::Command;
+        let scratch = Scratch::new("device");
+        let (sent, project_dir) = (scratch.0.join("sent"), scratch.0.join("project"));
+        std::fs::create_dir_all(&sent).unwrap();
+        let upload = scratch.0.join("upload.tar");
+        std::fs::write(&upload, archive_of(&project())).unwrap();
+        assert!(Command::new("tar").arg("-xf").arg(&upload).arg("-C").arg(&sent).status().unwrap().success());
+        let mut files = project();
+        for (name, data) in &files {
+            assert_eq!(&std::fs::read(sent.join(name)).unwrap(), data, "{name}");
+            let path = project_dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+        std::fs::hard_link(project_dir.join("논문.tex"), project_dir.join("같은 논문.tex")).unwrap();
+        files.push(("같은 논문.tex".into(), files[0].1.clone()));
+        let mut holes = vec![0; 1 << 20];
+        holes[600_000..600_005].copy_from_slice(b"tail\n");
+        let mut sparse = File::create(project_dir.join("구멍.dat")).unwrap();
+        sparse.set_len(holes.len() as u64).unwrap();
+        sparse.seek(SeekFrom::Start(600_000)).unwrap();
+        sparse.write_all(b"tail\n").unwrap();
+        files.push(("구멍.dat".into(), holes));
+        for format in [&["--format=gnu"][..], &["--format=posix"], &["--format=posix", "--sparse"], &["--format=ustar"]] {
+            let download = scratch.0.join("download.tar");
+            let packed = Command::new("tar")
+                .args(format)
+                .arg("-cf")
+                .arg(&download)
+                .arg("-C")
+                .arg(&project_dir)
+                .args(files.iter().map(|(name, _)| name))
+                .status()
+                .unwrap();
+            // ustar has no room for the long name; it is split at a `/`.
+            assert!(packed.success(), "{format:?}");
+            let received = scratch.0.join(format!("received{}", format.concat()));
+            std::fs::create_dir_all(&received).unwrap();
+            assert_unpacks(&std::fs::read(&download).unwrap(), &files, &received);
+        }
+    }
+}

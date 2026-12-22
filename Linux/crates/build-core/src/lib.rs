@@ -2455,6 +2455,68 @@ fn utf8_complete_prefix(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
+/// Length of the prefix of `bytes` the log can show now. On Windows a line
+/// that is not UTF-8 is held back until it is whole, for `output_text`.
+fn showable_prefix(bytes: &[u8]) -> usize {
+    let complete = utf8_complete_prefix(bytes);
+    #[cfg(windows)]
+    {
+        let line = bytes[..complete].iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+        if std::str::from_utf8(&bytes[line..complete]).is_err() {
+            return line;
+        }
+    }
+    complete
+}
+
+/// What a program printed, as text. `cmd.exe` and many Windows tools write
+/// to a pipe in the console's code page, so there a line that is not UTF-8
+/// is read in that one (R11W-14).
+fn output_text(bytes: &[u8]) -> String {
+    #[cfg(windows)]
+    {
+        let code_page = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
+        bytes
+            .split_inclusive(|&byte| byte == b'\n')
+            .map(|line| match std::str::from_utf8(line) {
+                Ok(text) => text.to_owned(),
+                // UTF-8 cut off where the output ended, or by TeX's line wrapping.
+                Err(error) if error.error_len().is_none() || is_wrapped_utf8(line) => {
+                    String::from_utf8_lossy(line).into_owned()
+                }
+                Err(_) => code_page_text(line, code_page),
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Whether `line` is UTF-8 but for a character cut at either end: pdfTeX
+/// breaks its lines at 79 bytes, also inside one.
+#[cfg(any(windows, test))]
+fn is_wrapped_utf8(line: &[u8]) -> bool {
+    let text = line.strip_suffix(b"\n").unwrap_or(line);
+    let text = text.strip_suffix(b"\r").unwrap_or(text);
+    let text = &text[..utf8_complete_prefix(text)];
+    let cut = text.iter().take(3).take_while(|&&byte| byte & 0xC0 == 0x80).count();
+    // Without another such character this could be any encoding.
+    std::str::from_utf8(&text[cut..]).is_ok_and(|text| !text.is_ascii())
+}
+
+#[cfg(windows)]
+fn code_page_text(bytes: &[u8], code_page: u32) -> String {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    // No code page needs more UTF-16 units than bytes.
+    let mut wide = vec![0u16; bytes.len()];
+    let size = bytes.len() as i32;
+    let written = unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), size, wide.as_mut_ptr(), size) };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&wide[..written as usize])
+}
+
 struct OrchestratorState {
     target: Option<BuildTarget>,
     pipeline: Option<BuildPipeline>,
@@ -2975,8 +3037,8 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             // used to show up as U+FFFD twice in the log view.
             let carry = active.log_carry.entry(output.channel).or_default();
             carry.extend_from_slice(&output.bytes);
-            let complete = utf8_complete_prefix(carry);
-            let text = String::from_utf8_lossy(&carry[..complete]).into_owned();
+            let complete = showable_prefix(carry);
+            let text = output_text(&carry[..complete]);
             carry.drain(..complete);
             let parsed = active.parser.consume_bytes(&output.bytes, output.channel);
             if !active.no_pages {
@@ -3027,7 +3089,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 .log_carry
                 .drain()
                 .filter(|(_, bytes)| !bytes.is_empty())
-                .map(|(channel, bytes)| (channel, String::from_utf8_lossy(&bytes).into_owned()))
+                .map(|(channel, bytes)| (channel, output_text(&bytes)))
                 .collect();
             tails.sort_by_key(|(channel, _)| *channel as u8);
             let logs: Vec<BuildLogEntry> = tails
@@ -3481,9 +3543,16 @@ fn prepare_build_directory(target: &BuildTarget) -> Result<(), BuildOrchestrator
 /// below the resolved project root — the output root or a mirrored
 /// child — redirects artifacts outside the live output tree or back
 /// into the source tree, and is rejected before anything is written.
+/// On Windows a folder an earlier build made may be spelled in another
+/// letter case than the source now is; that is the same folder (R11W-12).
 fn require_unredirected(candidate: &Path, relative_path: &str) -> Result<(), BuildOrchestratorError> {
     let lexical = standardized_path(candidate);
-    if resolving_symlinks_in_path(&lexical) != lexical {
+    let resolved = resolving_symlinks_in_path(&lexical);
+    #[cfg(windows)]
+    let same = resolved.to_string_lossy().to_lowercase() == lexical.to_string_lossy().to_lowercase();
+    #[cfg(not(windows))]
+    let same = resolved == lexical;
+    if !same {
         return Err(BuildOrchestratorError::PathTraversal(
             relative_path.to_string(),
         ));
@@ -4222,6 +4291,25 @@ impl BuildProcessExecuting for StreamingBuildExecutor {
 #[cfg(test)]
 mod windows_command_tests {
     use super::*;
+
+    #[test]
+    fn a_line_tex_wrapped_inside_a_character_is_still_utf8() {
+        let line = "가나다라".as_bytes();
+        for (from, to) in [(0, 10), (1, 12), (2, 11)] {
+            assert!(is_wrapped_utf8(&[&line[from..to], b"\r\n"].concat()), "{from}..{to}");
+        }
+        // The same word in code page 949, and one cut to nothing else.
+        assert!(!is_wrapped_utf8(b"\xb0\xa1\xb3\xaa\xb4\xd9\xb6\xf3\n"));
+        assert!(!is_wrapped_utf8(b"\xb0\xa1\n") && !is_wrapped_utf8(b"'x'\xc0\xba\n"));
+    }
+
+    /// R11W-14: what `cmd.exe` prints on a Korean Windows.
+    #[cfg(windows)]
+    #[test]
+    fn console_output_is_read_in_its_code_page() {
+        let korean = b"'latexmkk'\xc0\xba(\xb4\xc2) \xb3\xbb\xba\xce \xb6\xc7\xb4\xc2 \xbf\xdc\xba\xce \xb8\xed\xb7\xc9\r\n";
+        assert_eq!(code_page_text(korean, 949), "'latexmkk'은(는) 내부 또는 외부 명령\r\n");
+    }
 
     /// R9W-02: `Path` (Explorer's spelling) is found as `PATH`.
     #[test]

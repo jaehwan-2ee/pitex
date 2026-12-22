@@ -20,41 +20,63 @@ fn main() {
 }
 
 /// The bundled layout keeps DLLs in `bin/` beside the exe; GLib/GdkPixbuf
-/// resolve `../share` and `../lib` relative to their own DLL. Explicitly
-/// select the bundled schemas and loader cache so an inherited MSYS2 setting cannot hide
-/// the application's portable runtime. Fontconfig also needs a setting:
-/// MSYS2's stock
-/// `fonts.conf` names `/ucrt64/...` paths that do not exist off-MSYS2, so the
-/// bundle ships a minimal `etc/fonts/fonts.conf` and it is pointed at
-/// explicitly before GTK initializes.
+/// resolve `../share` and `../lib` relative to their own DLL, and Fontconfig
+/// its `../etc/fonts`. Explicitly select the bundled schemas and loader
+/// cache so an inherited MSYS2 setting cannot hide the application's
+/// portable runtime.
 #[cfg(windows)]
 fn configure_runtime_environment() {
+    use std::ffi::c_void;
+    #[link(name = "gdk_pixbuf-2.0")]
+    extern "C" {
+        fn gdk_pixbuf_get_formats() -> *mut c_void;
+    }
+    #[link(name = "gio-2.0")]
+    extern "C" {
+        fn g_settings_schema_source_get_default() -> *mut c_void;
+    }
+    #[link(name = "glib-2.0")]
+    extern "C" {
+        fn g_slist_free(list: *mut c_void);
+    }
+
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     let Some(prefix) = exe.parent().and_then(|bin| bin.parent()) else {
         return;
     };
-    for (variable, path) in
-        bundled_runtime_environment(prefix, |name| std::env::var_os(name).is_some())
-    {
-        std::env::set_var(variable, path);
-    }
+    // Each library reads its variable once, the first time it is used.
+    with_environment(bundled_runtime_environment(prefix), || unsafe {
+        g_slist_free(gdk_pixbuf_get_formats());
+        g_settings_schema_source_get_default();
+    });
 }
 
 #[cfg(not(windows))]
 fn configure_runtime_environment() {}
 
+/// Runs `load` with `settings` in the environment, then puts back what was
+/// there: a program Pitex starts gets the user's own environment. TeX Live
+/// reads some of these variables too (R11W-04).
 #[cfg(any(windows, test))]
-fn bundled_runtime_environment(
-    prefix: &std::path::Path,
-    variable_is_set: impl Fn(&str) -> bool,
-) -> Vec<(&'static str, std::path::PathBuf)> {
-    let mut settings = Vec::new();
-    let fonts_conf = prefix.join("etc/fonts/fonts.conf");
-    if fonts_conf.is_file() && !variable_is_set("FONTCONFIG_FILE") {
-        settings.push(("FONTCONFIG_FILE", fonts_conf));
+fn with_environment(settings: Vec<(&'static str, std::path::PathBuf)>, load: impl FnOnce()) {
+    let inherited: Vec<_> = settings.iter().map(|(name, _)| (*name, std::env::var_os(name))).collect();
+    for (name, path) in settings {
+        std::env::set_var(name, path);
     }
+    load();
+    for (name, value) in inherited {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn bundled_runtime_environment(prefix: &std::path::Path) -> Vec<(&'static str, std::path::PathBuf)> {
+    let mut settings = Vec::new();
     let schemas = prefix.join("share/glib-2.0/schemas");
     if schemas.join("gschemas.compiled").is_file() {
         settings.push(("GSETTINGS_SCHEMA_DIR", schemas));
@@ -119,7 +141,7 @@ fn decode_runtime_icon(path: &std::path::Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod runtime_tests {
-    use super::bundled_runtime_environment;
+    use super::{bundled_runtime_environment, with_environment};
     use std::path::PathBuf;
 
     struct RuntimeDirectory(PathBuf);
@@ -144,30 +166,34 @@ mod runtime_tests {
     }
 
     #[test]
-    fn portable_runtime_requires_resources_and_preserves_font_override() {
+    fn portable_runtime_requires_resources_and_leaves_fontconfig_alone() {
         let runtime = RuntimeDirectory::new();
-        assert!(bundled_runtime_environment(&runtime.0, |_| false).is_empty());
-        let font = runtime.0.join("etc/fonts/fonts.conf");
+        assert!(bundled_runtime_environment(&runtime.0).is_empty());
         let schemas = runtime.0.join("share/glib-2.0/schemas");
         let pixbuf_cache = runtime.0.join("lib/gdk-pixbuf-2.0/2.10.0/loaders.cache");
-        std::fs::write(&font, "<fontconfig/>").unwrap();
+        std::fs::write(runtime.0.join("etc/fonts/fonts.conf"), "<fontconfig/>").unwrap();
         std::fs::write(schemas.join("gschemas.compiled"), b"compiled").unwrap();
         std::fs::write(&pixbuf_cache, b"loaders").unwrap();
+        // R11W-04: Fontconfig finds the file beside its own DLL, and TeX
+        // Live's XeTeX would read a variable that names it.
         assert_eq!(
-            bundled_runtime_environment(&runtime.0, |_| false),
-            vec![
-                ("FONTCONFIG_FILE", font),
-                ("GSETTINGS_SCHEMA_DIR", schemas.clone()),
-                ("GDK_PIXBUF_MODULE_FILE", pixbuf_cache.clone()),
-            ]
+            bundled_runtime_environment(&runtime.0),
+            vec![("GSETTINGS_SCHEMA_DIR", schemas), ("GDK_PIXBUF_MODULE_FILE", pixbuf_cache)]
         );
-        assert_eq!(
-            bundled_runtime_environment(&runtime.0, |_| true),
-            vec![
-                ("GSETTINGS_SCHEMA_DIR", schemas),
-                ("GDK_PIXBUF_MODULE_FILE", pixbuf_cache)
-            ]
-        );
+    }
+
+    /// R11W-04: what a program started later inherits.
+    #[test]
+    fn runtime_settings_are_gone_once_the_libraries_read_them() {
+        const UNSET: &str = "PITEX_TEST_RUNTIME_UNSET";
+        const USERS: &str = "PITEX_TEST_RUNTIME_USERS";
+        std::env::set_var(USERS, "the user's own");
+        with_environment(vec![(UNSET, "bundled".into()), (USERS, "bundled".into())], || {
+            assert_eq!(std::env::var(UNSET).unwrap(), "bundled");
+            assert_eq!(std::env::var(USERS).unwrap(), "bundled");
+        });
+        assert_eq!(std::env::var_os(UNSET), None);
+        assert_eq!(std::env::var(USERS).unwrap(), "the user's own");
     }
 
     #[test]

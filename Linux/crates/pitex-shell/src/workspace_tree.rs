@@ -1276,19 +1276,29 @@ impl AppState {
     /// An error comes back when inline and shows as a toast otherwise.
     /// One operation per project at a time: a later one could act on a
     /// folder a copy still writes into.
+    ///
+    /// `moves` is set when a folder may leave its name. GLib watches a file
+    /// on Windows by holding its folder open, and Windows refuses to rename
+    /// a folder that has an open one below it, so the project is watched
+    /// again only once the operation ends, whatever came of it (R11W-07).
     fn run_file_op<T: Send + 'static>(
         &mut self,
         background: bool,
+        moves: bool,
         work: impl FnOnce() -> Result<T, String> + Send + 'static,
         finish: impl FnOnce(&mut AppState, T) -> Result<(), String> + 'static,
     ) -> Result<(), String> {
         let root = self.model.project_url.clone();
-        if FILE_OP_ROOTS.with_borrow(|roots| roots.contains(&root)) {
+        if self.file_op_running() {
             return Err("Wait for the current file operation to finish.".into());
         }
+        if moves {
+            self.watchers.clear();
+        }
         if !background {
-            let value = work()?;
-            return finish(self, value);
+            let result = work().and_then(|value| finish(self, value));
+            self.install_watchers();
+            return result;
         }
         FILE_OP_ROOTS.with_borrow_mut(|roots| roots.insert(root.clone()));
         glib::spawn_future_local(async move {
@@ -1300,12 +1310,25 @@ impl AppState {
                 if st.model.project_url != root {
                     return;
                 }
-                if let Err(msg) = result.and_then(|value| finish(st, value)) {
+                let Some(root) = root else { return };
+                let result = result.and_then(|value| finish(st, value));
+                st.install_watchers();
+                if moves {
+                    // What changed meanwhile was not watched.
+                    let open = st.model.registered_sessions.iter().map(|s| join_rel(&root, s.path().raw_value())).collect();
+                    st.apply_disk_changes(&open);
+                }
+                if let Err(msg) = result {
                     st.toast(&msg);
                 }
             });
         });
         Ok(())
+    }
+
+    /// A file operation of the open project runs on a worker.
+    pub(crate) fn file_op_running(&self) -> bool {
+        FILE_OP_ROOTS.with_borrow(|roots| roots.contains(&self.model.project_url))
     }
 
     pub fn workspace_create_file(&mut self, parent_rel: &str, name: &str) -> Result<(), String> {
@@ -1329,6 +1352,7 @@ impl AppState {
         let (parent_rel, work_rel) = (parent_rel.to_string(), rel.clone());
         self.run_file_op(
             remote.is_some(),
+            false,
             move || match remote {
                 Some(sync) => sync
                     .create_file(&work_rel)
@@ -1343,7 +1367,6 @@ impl AppState {
                 st.model.rescan_project();
                 st.workspace_selection.select_single(&rel);
                 st.refresh_sidebar();
-                st.install_watchers();
                 if WorkspaceModel::is_source_file(&created) {
                     st.activate_document(created);
                 }
@@ -1373,6 +1396,7 @@ impl AppState {
         let (parent_rel, work_rel) = (parent_rel.to_string(), rel.clone());
         self.run_file_op(
             remote.is_some(),
+            false,
             move || match remote {
                 Some(sync) => sync.create_directory(&work_rel).map_err(|e| e.to_string()),
                 None => workspace_ops::create_new_folder(&parent, &valid, &root)
@@ -1471,6 +1495,7 @@ impl AppState {
             (old_rel.to_string(), old_rel.to_string(), new_rel.clone(), old_abs.clone());
         self.run_file_op(
             remote.is_some(),
+            true,
             move || match remote {
                 Some(sync) => sync
                     .move_entry(&work_old, &work_new, None)
@@ -1540,7 +1565,6 @@ impl AppState {
         }
         self.restart_embedded_preview();
         self.refresh_after_document_change();
-        self.install_watchers();
         // R10L-07: a moved document is a new session; the timer armed for
         // the old one saves nothing.
         self.rearm_autosaves();
@@ -1738,6 +1762,7 @@ impl AppState {
         let work_root = root.clone();
         let started = self.run_file_op(
             true,
+            false,
             move || {
                 let root = work_root;
                 Ok(top
@@ -1782,7 +1807,6 @@ impl AppState {
                         st.workspace_selection.toggle(r);
                     }
                     st.refresh_sidebar();
-                    st.install_watchers();
                 }
                 Ok(())
             },
@@ -1896,6 +1920,7 @@ impl AppState {
         let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
         self.run_file_op(
             true,
+            true,
             move || {
                 // One item at a time: a failed item must not hide the ones already trashed.
                 let mut trashed = Vec::new();
@@ -1923,7 +1948,6 @@ impl AppState {
                     st.model.rescan_project();
                     st.restart_embedded_preview();
                     st.refresh_after_document_change();
-                    st.install_watchers();
                 }
                 error.map_or(Ok(()), Err)
             },
@@ -2247,6 +2271,8 @@ impl AppState {
         let (ops, work_root) = (ops.to_vec(), root.clone());
         self.run_file_op(
             true,
+            // A replaced folder goes to the Trash first.
+            replaced_dests.iter().any(|dest| dest.is_dir()),
             move || {
                 let Some(sync) = remote else {
                     let (created, error) = workspace_ops::execute_copy_in(&ops, policy, &mut |existing| {
@@ -2286,7 +2312,6 @@ impl AppState {
                         }
                     }
                     st.refresh_after_document_change();
-                    st.install_watchers();
                 }
                 then(st, &created);
                 error.map_or(Ok(()), Err)
@@ -2319,6 +2344,7 @@ impl AppState {
         let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
         let (ops, work_root) = (ops.to_vec(), root.clone());
         self.run_file_op(
+            true,
             true,
             move || {
                 let (moved, error) = match remote {
@@ -2397,6 +2423,7 @@ impl AppState {
         // On a worker like every copy-in: making figures/ on an SSH project is a remote call.
         let started = self.run_file_op(
             true,
+            false,
             move || {
                 std::fs::create_dir_all(&staging.0).map_err(|e| e.to_string())?;
                 let staged = staging.0.join(&name);
@@ -3136,7 +3163,19 @@ mod gtk_tests {
             .borrow_mut()
             .workspace_trash_entries(&["chapters/vanished.tex".to_string(), "appendix/proof.tex".to_string()])
             .is_ok());
+        // R11W-07: no watcher holds a folder open while one may be moved.
+        state.borrow_mut().install_watchers();
+        assert_eq!(state.borrow().watchers.len(), 0);
+        let kept = |s: &&document_session_core::DocumentSession| {
+            s.snapshot().save_state == document_session_core::DocumentSaveState::Clean && s.path().raw_value() != "appendix/proof.tex"
+        };
+        let open_session = state.borrow().model.registered_sessions.iter().find(kept).unwrap().clone();
+        let open_file = project.join(open_session.path().raw_value());
+        let outside = format!("{}% changed outside\n", std::fs::read_to_string(&open_file).unwrap());
+        std::fs::write(&open_file, &outside).unwrap();
         drive("half-failed trash settled", Duration::from_secs(5), &|| !file_op_running());
+        drive("the project is watched again", Duration::from_secs(5), &|| !state.borrow().watchers.is_empty());
+        assert_eq!(open_session.snapshot().text.to_string(), outside, "a change made meanwhile is not missed");
         assert!(!crate::app_ui::LAST_TOAST.take().is_empty(), "the failed item must be reported");
         assert!(!project.join("appendix/proof.tex").exists());
         let open = state.borrow().model.open_documents.clone();
@@ -3151,6 +3190,7 @@ mod gtk_tests {
             .borrow_mut()
             .run_file_op(
                 true,
+                false,
                 move || held.recv().map_err(|e| e.to_string()),
                 |_, ()| Ok(()),
             )

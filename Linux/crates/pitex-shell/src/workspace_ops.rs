@@ -1592,7 +1592,7 @@ pub fn latex_insertion_for_drop(
             lines.push(format!("\\input{{{rel}}}"));
         }
     }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    (!lines.is_empty()).then(|| lines.join(tex_domain::line_end::line_break(active_doc_text)))
 }
 
 fn strip_extension_ci<'a>(path: &'a str, ext: &str) -> &'a str {
@@ -2811,9 +2811,12 @@ mod tests {
         // Uppercase .TEX / .BIB drop strips extension case-insensitively.
         let upper_tex = project.0.join("chapters/INTRO.TEX");
         let upper_bib = project.0.join("REFS.BIB");
-        let snippet = latex_insertion_for_drop(&[upper_tex, upper_bib], &main, &project.0, "")
+        let snippet = latex_insertion_for_drop(&[upper_tex.clone(), upper_bib.clone()], &main, &project.0, "")
             .unwrap();
         assert_eq!(snippet, "\\input{chapters/INTRO}\n\\bibliography{REFS}");
+        // R11W-11: on lines that end as the document's do.
+        let snippet = latex_insertion_for_drop(&[upper_tex, upper_bib], &main, &project.0, "a\r\nb").unwrap();
+        assert_eq!(snippet, "\\input{chapters/INTRO}\r\n\\bibliography{REFS}");
     }
 
     fn write(path: &Path, text: &str) {

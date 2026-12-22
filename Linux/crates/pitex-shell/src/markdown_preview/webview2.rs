@@ -592,8 +592,8 @@ impl EngineInner {
         let _ = unsafe { webview.Navigate(&uri) };
     }
 
-    /// Child-HWND placement — the placeholder's allocation in toplevel
-    /// coords scaled to physical pixels (bounds are raw pixels), plus
+    /// Child-HWND placement — the placeholder's allocation in the pixels of
+    /// the toplevel's window (bounds are raw pixels), plus
     /// visibility: mapped and not covered by an in-surface overlay.
     fn sync(&self) {
         let live = self.live.borrow();
@@ -630,21 +630,10 @@ impl EngineInner {
         }
     }
 
-    /// Placeholder bounds in toplevel *physical* pixels — `compute_bounds`
-    /// reports logical units, `scale_factor` carries the monitor DPI.
+    /// Placeholder bounds in the toplevel's HWND.
     fn client_bounds(&self) -> Option<RECT> {
-        // `Root` is an interface — `downcast` to Widget doesn't satisfy its
-        // `IsA<Root>` bound; `Native` *is*-a Widget (GtkNative's required
-        // prerequisite), so `upcast` lands on the toplevel widget.
-        let toplevel = self.placeholder.native()?.upcast::<gtk4::Widget>();
-        let bounds = self.placeholder.compute_bounds(&toplevel)?;
-        let scale = f64::from(self.placeholder.scale_factor());
-        Some(RECT {
-            left: (f64::from(bounds.x()) * scale) as i32,
-            top: (f64::from(bounds.y()) * scale) as i32,
-            right: (f64::from(bounds.x() + bounds.width()) * scale) as i32,
-            bottom: (f64::from(bounds.y() + bounds.height()) * scale) as i32,
-        })
+        let [left, top, right, bottom] = crate::compat::window_edges(&self.placeholder)?;
+        Some(RECT { left, top, right, bottom })
     }
 
     fn open_link(&self, uri: String) {

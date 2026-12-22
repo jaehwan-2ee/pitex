@@ -1410,13 +1410,31 @@ fn gdk_key(key: gdk::Key) -> Option<Key> {
 mod scroll_range_tests {
     use super::*;
 
+    /// One test: GTK may be initialized from one thread only per process.
+    #[test]
+    #[ignore = "requires a GTK display; run alone"]
+    fn a_new_terminal_opens_and_ends_with_its_window() {
+        gtk4::init().unwrap();
+        a_new_terminal_starts_with_a_valid_scroll_range();
+        a_quit_ends_the_shell_while_its_thread_runs();
+    }
+
+    /// R11W-03: the exit that follows has no thread left to wait for.
+    fn a_quit_ends_the_shell_while_its_thread_runs() {
+        let terminal = crate::compat::ShellTerminal::new();
+        terminal.spawn_shell(None, |started| assert!(started));
+        let crate::compat::ShellTerminal::Embedded(embedded) = &terminal;
+        assert!(embedded.inner.session.borrow().is_spawned());
+        let inner = Rc::downgrade(&embedded.inner);
+        crate::app_ui::UI.with(|ui| ui.terminal.replace(Some(terminal)));
+        crate::app_ui::end_terminal();
+        assert!(inner.upgrade().is_none(), "something else still owns the session");
+    }
+
     /// GTK 4.24 returns NULL from `gtk_adjustment_new` when the page is
     /// larger than the range. A debug build panics on it while the window is
     /// built; a release build keeps a NULL adjustment and a dead scrollbar.
-    #[test]
-    #[ignore = "requires a GTK display; run alone"]
     fn a_new_terminal_starts_with_a_valid_scroll_range() {
-        gtk4::init().unwrap();
         let adjustment = EmbeddedTerminal::new().inner.adjustment.clone();
         assert!(
             adjustment.lower() + adjustment.page_size() <= adjustment.upper(),

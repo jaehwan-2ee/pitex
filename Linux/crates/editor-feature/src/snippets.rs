@@ -145,10 +145,10 @@ pub struct SnippetText {
     pub stops: Vec<Range<usize>>,
 }
 
-/// `SnippetText.parse`; `indent` follows every newline, so a block keeps
-/// the caret line's indentation.
-pub fn parse_body(body: &str, indent: &str) -> SnippetText {
-    let body = body.replace('\n', &format!("\n{indent}"));
+/// `SnippetText.parse`; each newline becomes the document's `line_break`
+/// and `indent`, so a block keeps the caret line's indentation.
+pub fn parse_body(body: &str, indent: &str, line_break: &str) -> SnippetText {
+    let body = body.replace('\n', &format!("{line_break}{indent}"));
     let bytes = body.as_bytes();
     let number = |start: usize| {
         let end = start + bytes[start.min(bytes.len())..].iter().take_while(|b| b.is_ascii_digit()).count();
@@ -283,7 +283,7 @@ mod tests {
 
     #[test]
     fn body_resolves_stops_in_order_then_zero() {
-        let parsed = parse_body("\\frac{$2}{${1:x}}$0 end", "");
+        let parsed = parse_body("\\frac{$2}{${1:x}}$0 end", "", "\n");
         assert_eq!(parsed.text, "\\frac{}{x} end");
         assert_eq!(parsed.stops, vec![8..9, 6..6, 10..10]);
         assert_eq!(stop_texts(&parsed), ["x", "", ""]);
@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn body_keeps_tex_dollars_literal() {
-        let parsed = parse_body("$x^2$ and ${a} costs $$ ${1:$y$}", "");
+        let parsed = parse_body("$x^2$ and ${a} costs $$ ${1:$y$}", "", "\n");
         assert_eq!(parsed.text, "$x^2$ and ${a} costs $$ $y$");
         assert_eq!(stop_texts(&parsed), ["$y$", ""]);
         // Without `$0` the last stop is the end of the text.
@@ -300,18 +300,22 @@ mod tests {
 
     #[test]
     fn body_defaults_may_hold_braces_and_repeat_stops_stay_text() {
-        let parsed = parse_body("${1:\\textbf{a}} $1 ${2}", "");
+        let parsed = parse_body("${1:\\textbf{a}} $1 ${2}", "", "\n");
         assert_eq!(parsed.text, "\\textbf{a} \\textbf{a} ");
         assert_eq!(stop_texts(&parsed), ["\\textbf{a}", "", ""]);
-        let unclosed = parse_body("${1:open", "");
+        let unclosed = parse_body("${1:open", "", "\n");
         assert_eq!(unclosed.text, "${1:open");
     }
 
     #[test]
     fn body_indents_continuation_lines() {
-        let parsed = parse_body("\\begin{x}\n\t$1\n\\end{x}", "  ");
+        let parsed = parse_body("\\begin{x}\n\t$1\n\\end{x}", "  ", "\n");
         assert_eq!(parsed.text, "\\begin{x}\n  \t\n  \\end{x}");
         assert_eq!(parsed.stops[0], 13..13);
+        // R11W-11: in the document's own line break.
+        let parsed = parse_body("\\begin{x}\n\t$1\n\\end{x}", "  ", "\r\n");
+        assert_eq!(parsed.text, "\\begin{x}\r\n  \t\r\n  \\end{x}");
+        assert_eq!(parsed.stops[0], 14..14);
     }
 
     #[test]

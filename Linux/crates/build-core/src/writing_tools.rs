@@ -9,7 +9,7 @@ use crate::{
     ProcessRunnerError, ProcessStopReason, ProcessTermination, WorkingDirectoryPolicy,
 };
 use std::path::Path;
-use tex_domain::line_end::{ends_line, lines_with_breaks};
+use tex_domain::line_end::{ends_line, line_break, lines_with_breaks, with_line_break};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -68,9 +68,11 @@ pub fn lint(
     }
 }
 
-/// `text`, the buffer of `document`, formatted by tex-fmt, else latexindent.
+/// `text`, the buffer of `document`, formatted by tex-fmt, else latexindent,
+/// with the line break `text` uses: Perl writes CRLF on Windows and LF
+/// elsewhere, whatever it read (R11W-10).
 pub fn format(text: &str, document: &Path, environment: &EnvironmentPolicy) -> Result<String, WritingToolFailure> {
-    run(&FORMATTERS, text, document, environment).map(|(output, _)| output)
+    run(&FORMATTERS, text, document, environment).map(|(output, _)| with_line_break(&output, line_break(text)))
 }
 
 /// `caretLocation` — the char offset in `formatted` on the caret's 0-based

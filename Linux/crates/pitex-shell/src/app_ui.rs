@@ -21,6 +21,7 @@ use document_session_core::{
 };
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
+use tex_domain::line_end::with_line_break;
 use libadwaita as adw;
 use adw::prelude::*;
 use sourceview5::prelude::*;
@@ -2369,7 +2370,7 @@ impl AppState {
             let editor_weak = Rc::downgrade(editor);
             let mc_keys = gtk4::EventControllerKey::new();
             mc_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            mc_keys.connect_key_pressed(move |_, key, _, mods| {
+            mc_keys.connect_key_pressed(move |keys, key, _, mods| {
                 let Some(mc) = mc.upgrade() else { return glib::Propagation::Proceed };
                 if !mc.is_multi() {
                     return glib::Propagation::Proceed;
@@ -2383,7 +2384,7 @@ impl AppState {
                 if completion_open {
                     return glib::Propagation::Proceed;
                 }
-                if mc.handle_key(key, mods) {
+                if mc.handle_key(key, without_altgr(mods, consumed_modifiers(keys))) {
                     glib::Propagation::Stop
                 } else {
                     glib::Propagation::Proceed
@@ -3374,7 +3375,7 @@ impl AppState {
     }
 
     fn try_exit_for_update(&mut self) {
-        if let Err(error) = crate::update::try_exit_for_update() {
+        if let Err(error) = crate::update::try_exit_for_update(end_terminal) {
             self.toast(&error);
         }
     }
@@ -4447,11 +4448,12 @@ impl AppState {
         }
         let range = editor.selected_range();
         let start = range.location.max(0) as usize;
+        let line_break = document_line_break(editor.buffer().upcast_ref());
         let edit = editor_feature::editor_text::surround_edit(
             &editor.text(),
             start..start + range.length.max(0) as usize,
-            prefix,
-            suffix,
+            &with_line_break(prefix, line_break),
+            &with_line_break(suffix, line_break),
         );
         apply_selection_edit(editor.buffer(), &edit);
         editor.view().scroll_mark_onscreen(&editor.buffer().get_insert());
@@ -4523,7 +4525,7 @@ impl AppState {
             buffer.delete(&mut start, &mut end);
         }
         let mut at = buffer.iter_at_mark(&buffer.get_insert());
-        buffer.insert(&mut at, text);
+        buffer.insert(&mut at, &with_line_break(text, document_line_break(buffer.upcast_ref())));
         buffer.end_user_action();
         editor.view().scroll_mark_onscreen(&buffer.get_insert());
         self.refresh_after_document_change();
@@ -8499,7 +8501,11 @@ impl AppState {
     // ── watchers ───────────────────────────────────────────────────────────
 
     /// `FileSystemWatcher` — monitor every project file, coalesced 0.35s.
+    /// `run_file_op` does it when a running file operation ends.
     pub(crate) fn install_watchers(&mut self) {
+        if self.file_op_running() {
+            return;
+        }
         self.watchers.clear();
         for url in &self.model.project_files {
             let file = gio::File::for_path(url);
@@ -8547,7 +8553,7 @@ impl AppState {
 
     /// Adopts files changed on disk, then refreshes the structure and the UI
     /// once for all of them.
-    fn apply_disk_changes(&mut self, paths: &HashSet<PathBuf>) {
+    pub(crate) fn apply_disk_changes(&mut self, paths: &HashSet<PathBuf>) {
         for path in paths {
             self.model.process_disk_change(path);
         }
@@ -9393,13 +9399,20 @@ pub(crate) fn drain_deferred() {
     }
 }
 
+/// Ends the terminal's shell while the thread that serves it still runs.
+/// Windows ends every other thread before the process drops `UI`, and
+/// waiting for that one then aborted each exit (R11W-03).
+pub(crate) fn end_terminal() {
+    drop(UI.with(|ui| ui.terminal.take()));
+}
+
 /// Updater exits pass through the same forced SSH Save as window close.
 pub(crate) fn request_exit_for_update() {
     glib::idle_add_local_once(|| {
         let retry = STATE.with(|slot| {
             let slot = slot.borrow();
             let Some(state) = slot.as_ref() else {
-                let _ = crate::update::try_exit_for_update();
+                let _ = crate::update::try_exit_for_update(end_terminal);
                 return false;
             };
             let Ok(mut st) = state.try_borrow_mut() else { return true };
@@ -10487,6 +10500,43 @@ pub fn shift_return_is_build(key: gdk::Key, state: gdk::ModifierType) -> bool {
         && mods == gdk::ModifierType::SHIFT_MASK
 }
 
+/// `state` without the Ctrl and Alt that picked the character. Windows sends
+/// AltGr as Ctrl+Alt, and GTK then reports both as `consumed`; for some keys
+/// it does so whatever is held (R11W-01).
+pub(crate) fn without_altgr(state: gdk::ModifierType, consumed: gdk::ModifierType) -> gdk::ModifierType {
+    let altgr = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+    if (state & consumed).contains(altgr) {
+        state.difference(altgr)
+    } else {
+        state
+    }
+}
+
+/// The modifiers the layout used for the key press `keys` is handling.
+fn consumed_modifiers(keys: &gtk4::EventControllerKey) -> gdk::ModifierType {
+    keys.current_event()
+        .and_then(|event| event.downcast::<gdk::KeyEvent>().ok())
+        .map_or(gdk::ModifierType::empty(), |event| event.consumed_modifiers())
+}
+
+/// Gives a character typed with Windows' AltGr to the focused widget before
+/// the app shortcuts see it. They ignore consumed modifiers, so AltGr+ß, the
+/// German `\`, was Ctrl+\ to them and split the editor. GTK runs the
+/// controller added last first.
+fn install_altgr_keys(window: &impl IsA<gtk4::Widget>) {
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    keys.connect_key_pressed(|keys, _, _, state| {
+        let typed = without_altgr(state, consumed_modifiers(keys)) != state;
+        let focus = keys.widget().root().and_then(|root| root.focus());
+        match focus {
+            Some(focus) if typed && keys.forward(&focus) => glib::Propagation::Stop,
+            _ => glib::Propagation::Proceed,
+        }
+    });
+    window.add_controller(keys);
+}
+
 /// Shift+Return in the editor runs the build — an `EventControllerKey` on
 /// the source view, not an app accel, so it exists only while the editor
 /// has focus. `has_marked_text` skips while an IM is composing (the IM
@@ -10526,7 +10576,8 @@ pub fn install_auto_pair_key(view: &sourceview5::View, enabled: Rc<dyn Fn() -> b
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let weak = view.downgrade();
-    keys.connect_key_pressed(move |_, key, _code, state| {
+    keys.connect_key_pressed(move |keys, key, _code, state| {
+        let state = without_altgr(state, consumed_modifiers(keys));
         let commands = gdk::ModifierType::CONTROL_MASK
             | gdk::ModifierType::ALT_MASK
             | gdk::ModifierType::SUPER_MASK
@@ -10574,17 +10625,53 @@ fn completion_popup_flag(view: &sourceview5::View) -> Rc<Cell<bool>> {
     popup_visible
 }
 
+/// The document's own line break (`tex_domain::line_end::line_break`), read
+/// where its first line ends.
+pub(crate) fn document_line_break(buffer: &gtk4::TextBuffer) -> &'static str {
+    let mut end = buffer.start_iter();
+    if !end.ends_line() {
+        end.forward_to_line_end();
+    }
+    let mut next = end;
+    next.forward_line();
+    tex_domain::line_end::line_break(&buffer.text(&end, &next, true))
+}
+
+/// Gives the newline a Return key types the document's own line break.
+/// GtkSourceView inserts LF, then indents. `typed` is set while such a key
+/// is handled; a paste or an undo inserts its newlines as they are.
+fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) {
+    buffer.connect_insert_text(move |buffer, at, text| {
+        if text != "\n" || !typed.take() {
+            return;
+        }
+        let line_break = document_line_break(buffer);
+        if line_break != "\n" {
+            buffer.stop_signal_emission_by_name("insert-text");
+            buffer.insert(at, line_break);
+        }
+    });
+}
+
 /// Plain Return on an `\item` line continues (or, when empty, ends) the
 /// list — `listItemNewline`, as one user action. Same guards as
-/// `install_build_key`; every other Return keeps GtkSourceView's newline.
+/// `install_build_key`; every other Return keeps GtkSourceView's newline,
+/// in the document's line break (R11W-11).
 pub fn install_list_item_key(
     view: &sourceview5::View,
     yields: Rc<dyn Fn() -> bool>,
 ) -> gtk4::EventControllerKey {
     let popup_visible = completion_popup_flag(view);
+    let typed = Rc::new(Cell::new(false));
+    connect_newline_insert(view.buffer().upcast_ref(), typed.clone());
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     keys.connect_key_pressed(move |keys, key, _code, state| {
+        if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter) {
+            typed.set(true);
+            let typed = typed.clone();
+            glib::idle_add_local_once(move || typed.set(false));
+        }
         let chord = state
             & (gdk::ModifierType::SHIFT_MASK
                 | gdk::ModifierType::CONTROL_MASK
@@ -10766,7 +10853,7 @@ pub fn install_snippet_key(
         };
         let indent_len = before.len() - before.trim_start_matches([' ', '\t']).len();
         let indent = &before[..indent_len];
-        let parsed = editor_feature::snippets::parse_body(&snippet.body, indent);
+        let parsed = editor_feature::snippets::parse_body(&snippet.body, indent, document_line_break(&buffer));
         let trigger_chars = snippet.trigger.chars().count() as i32;
         let insert_offset = caret.offset() - trigger_chars;
         buffer.begin_user_action();
@@ -11636,7 +11723,9 @@ fn approval_card(
         let tool = pending.tool.as_ref();
         match tool.map(|t| t.kind.as_str()) {
             Some("shell") if tool.and_then(|t| t.command.as_ref()).is_some() => {
-                card.append(&mono_label(&format!("$ {}", tool.and_then(|t| t.command.as_deref()).unwrap_or_default()), caption_size));
+                // The whole command, however long, with the buttons still in view (R11M-04).
+                let command = mono_label(&format!("$ {}", tool.and_then(|t| t.command.as_deref()).unwrap_or_default()), caption_size);
+                card.append(&scrolled(command.upcast_ref(), 220));
             }
             Some("edit" | "write") if tool.and_then(|t| t.diff.as_ref()).is_some() => {
                 let tool = tool.unwrap();
@@ -12551,29 +12640,33 @@ pub fn run(app_version: &str) -> i32 {
         .application_id(app_id())
         .flags(flags)
         .build();
-    app.connect_shutdown(|_| {
-        crate::window_ipc::stop();
-        // Quitting right after a save must not cut the write short; a save
-        // still queued behind a busy callback runs first.
-        drain_deferred();
-        STATE.with(|slot| {
-            if let Some(state) = slot.borrow().as_ref() {
-                if let Ok(mut st) = state.try_borrow_mut() {
-                    st.model.wait_for_pending_writes();
-                    // Quit skips `close_workspace`: drop the exact-preview temp tree too.
-                    #[cfg(feature = "equation-preview")]
-                    st.equation_preview.shutdown();
-                    // The editing-preview helper group and its temporary
-                    // directory go with the app.
-                    st.model.embedded.terminate_now();
-                    st.finish_recovery();
-
-                }
-            }
-        });
-    });
+    app.connect_shutdown(|_| shut_down());
     connect_workspace_open_events(&app, app_version);
     app.run_with_args(&args).value()
+}
+
+/// The last thing the application runs, once its window is gone.
+fn shut_down() {
+    crate::window_ipc::stop();
+    // Quitting right after a save must not cut the write short; a save
+    // still queued behind a busy callback runs first.
+    drain_deferred();
+    STATE.with(|slot| {
+        if let Some(state) = slot.borrow().as_ref() {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.model.wait_for_pending_writes();
+                // Quit skips `close_workspace`: drop the exact-preview temp tree too.
+                #[cfg(feature = "equation-preview")]
+                st.equation_preview.shutdown();
+                // The editing-preview helper group and its temporary
+                // directory go with the app.
+                st.model.embedded.terminate_now();
+                st.finish_recovery();
+
+            }
+        }
+    });
+    end_terminal();
 }
 
 /// Plain launches show Open; OS file requests explicitly select a project.
@@ -13061,6 +13154,9 @@ fn build_chrome(
         }
     }
     app.set_accels_for_action("win.formatdocument", &["<Shift><Alt>f"]);
+    if cfg!(windows) {
+        install_altgr_keys(&window);
+    }
 
     let save_action = gio::SimpleAction::new("save", None);
     {
@@ -15808,6 +15904,10 @@ for line in sys.stdin:
         state.borrow_mut().shutdown_agent();
         window.close();
         app.quit();
+        // R11W-03: no shell is left for the process exit to end.
+        assert!(UI.with(|ui| ui.terminal.borrow().is_some()));
+        shut_down();
+        assert!(UI.with(|ui| ui.terminal.borrow().is_none()));
         cleanup_startup_scratch(&root);
     }
 }
@@ -17196,6 +17296,42 @@ mod symbol_insert_tests {
         insert_at_cursor_refuses_without_an_editable_visible_editor();
         toggle_comment_refuses_a_hidden_or_read_only_editor();
         format_result_skips_a_hidden_editor();
+        what_the_editor_inserts_breaks_lines_as_the_document_does();
+    }
+
+    /// R11W-11: Return, Wrap in Environment and Insert Table in a CRLF file.
+    fn what_the_editor_inserts_breaks_lines_as_the_document_does() {
+        let (state, _column) = workspace("one\r\ntwo");
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        let buffer = editor.buffer().clone();
+        let text = || editor.text().to_string();
+        assert_eq!(document_line_break(buffer.upcast_ref()), "\r\n");
+        buffer.place_cursor(&buffer.iter_at_offset(3));
+        state.borrow_mut().insert_at_caret_action("\\begin{table}\n\\end{table}\n");
+        assert_eq!(text(), "one\\begin{table}\r\n\\end{table}\r\n\r\ntwo");
+        buffer.undo();
+        buffer.select_range(&buffer.iter_at_offset(5), &buffer.iter_at_offset(8));
+        state.borrow_mut().surround_action("\\[\n", "\n\\]");
+        assert_eq!(text(), "one\r\n\\[\r\ntwo\r\n\\]");
+        state.borrow_mut().surround_action("\\[\n", "\n\\]");
+        assert_eq!(text(), "one\r\ntwo", "the same command takes them off again");
+
+        // Only the newline a Return key announces is one the user typed.
+        let typed = Rc::new(Cell::new(false));
+        let source = sourceview5::Buffer::new(None);
+        connect_newline_insert(source.upcast_ref(), typed.clone());
+        let content = || source.text(&source.start_iter(), &source.end_iter(), true).to_string();
+        source.set_text("a\r\nb");
+        typed.set(true);
+        source.insert_at_cursor("\n");
+        assert_eq!(content(), "a\r\nb\r\n");
+        assert_eq!(source.iter_at_mark(&source.get_insert()).offset(), 6);
+        source.insert_at_cursor("\n");
+        assert_eq!(content(), "a\r\nb\r\n\n", "a paste stays as it is");
+        source.set_text("a\nb");
+        typed.set(true);
+        source.insert_at_cursor("\n");
+        assert_eq!(content(), "a\nb\n");
     }
 
     /// A glyph click puts the command into the document at the caret, not
@@ -17860,6 +17996,29 @@ mod approval_card_tests {
         gtk4::init().unwrap();
         question_card_submits_only_when_every_question_is_answered();
         plan_and_edit_cards_show_their_content_and_buttons();
+        a_long_command_scrolls_and_leaves_the_buttons_in_view();
+    }
+
+    /// R11M-04: the bridge sends the whole command, so the end of a long one is on the card.
+    fn a_long_command_scrolls_and_leaves_the_buttons_in_view() {
+        let command = format!("cat > notes.txt <<'EOF'\n{}EOF\nrm -rf chapters", "one more line\n".repeat(1000));
+        let card = approval_card(
+            &AgentApprovalRequest::decode(
+                serde_json::json!({"id": "s", "kind": "command", "title": "Run a command",
+                    "toolDetail": {"kind": "shell", "command": command}})
+                .as_object()
+                .unwrap(),
+            ),
+            13.0,
+            None,
+            &Default::default(),
+        );
+        let all = widgets(&card);
+        let label = all.iter().filter_map(|w| w.clone().downcast::<gtk4::Label>().ok()).find(|l| l.text().starts_with("$ cat")).unwrap();
+        assert!(label.text().ends_with("rm -rf chapters"));
+        assert!(all.iter().any(|w| w.widget_name() == "pitex.assistant.approve"));
+        let (_, natural, _, _) = card.measure(gtk4::Orientation::Vertical, 400);
+        assert!(natural < 400, "the card is {natural} px tall");
     }
 
     /// Submit stays off until every question has an answer; "Other" counts once text is typed.
@@ -18374,9 +18533,85 @@ mod navigation_tests {
         });
         assert_eq!(caret(), at("chapters/a.tex", 1, 29), "the caret stays between the renamed keys");
 
+        // R11W-09: a pane's place in a window that has a shadow around it.
+        let (left, top) = window.surface_transform();
+        assert!(left > 0.0 && top > 0.0, "no shadow to measure: {left}, {top}");
+        let view = editor().view().clone();
+        let corner = view.compute_point(&window, &gtk4::graphene::Point::zero()).unwrap();
+        let edges = compat::window_edges(&view).unwrap();
+        assert_eq!(edges[..2], [(f64::from(corner.x()) + left) as i32, (f64::from(corner.y()) + top) as i32]);
+        assert_eq!((edges[2] - edges[0], edges[3] - edges[1]), (view.width(), view.height()));
+
+        // R11W-11: Return in a CRLF file, with GtkSourceView's indentation.
+        let buffer = editor().buffer().clone();
+        buffer.set_text("  one\r\n");
+        place(0, 5);
+        editor().view().grab_focus();
+        press(&xid, "Return");
+        drive_until("Return breaks the line as the file does", || editor().text().as_str() == "  one\r\n  \r\n");
+
+        // R11W-01: a layout that types `\` with Ctrl and Alt, as Windows
+        // reports the German AltGr+ß.
+        let keymap = std::process::Command::new("sh")
+            .args(["-c", "xkbcomp -w0 - \"$DISPLAY\" <<'EOF'\nxkb_keymap {\nxkb_keycodes { include \"evdev+aliases(qwerty)\" };\n\
+                xkb_types { include \"complete\" virtual_modifiers Alt; type \"ALTGR\" { modifiers = Control+Alt; map[Control+Alt] = Level2; \
+                level_name[Level1] = \"Base\"; level_name[Level2] = \"AltGr\"; }; };\nxkb_compat { include \"complete\" };\n\
+                xkb_symbols { include \"pc+us+inet(evdev)\" key <AE11> { type = \"ALTGR\", [ ssharp, backslash ] }; \
+                key <AE08> { type = \"ALTGR\", [ 8, bracketleft ] }; };\n};\nEOF"])
+            .status()
+            .unwrap();
+        assert!(keymap.success());
+        let altgr = |keycode: &str| {
+            xdotool(&["windowfocus", "--sync", &xid]);
+            xdotool(&["keydown", "Control_L", "keydown", "Alt_L", "key", keycode, "keyup", "Alt_L", "keyup", "Control_L"]);
+        };
+        let (sharp_s, eight) = ("20", "17");
+        let split = || state.borrow().editor_split.is_some();
+        buffer.set_text("");
+        altgr(sharp_s);
+        assert!(split(), "to the app shortcuts it is Ctrl+\\");
+        run("win.spliteditor");
+        assert!(!split());
+        install_altgr_keys(&window);
+        editor().view().grab_focus();
+        altgr(sharp_s);
+        // GTK's input method types it only on Windows; several carets and a
+        // delimiter around a selection do without one.
+        assert!(!split(), "the editor gets the key");
+        buffer.set_text("ab");
+        place(0, 1);
+        let carets = state.borrow().multi_cursor.as_ref().unwrap().clone();
+        carets.toggle_caret_at(2);
+        altgr(sharp_s);
+        assert_eq!(editor().text().as_str(), "a\\b\\");
+        carets.clear();
+        buffer.set_text("ab");
+        buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+        altgr(eight);
+        assert_eq!(editor().text().as_str(), "[ab]");
+
         state.borrow_mut().shutdown_agent();
         window.close();
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod altgr_tests {
+    use super::*;
+
+    /// R11W-01: Windows' AltGr is Ctrl+Alt, both used up by the layout.
+    #[test]
+    fn only_a_ctrl_and_alt_the_layout_used_are_dropped() {
+        const CTRL: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK;
+        const SHIFT: gdk::ModifierType = gdk::ModifierType::SHIFT_MASK;
+        let altgr = CTRL | gdk::ModifierType::ALT_MASK;
+        assert_eq!(without_altgr(altgr, altgr), gdk::ModifierType::empty());
+        assert_eq!(without_altgr(altgr | SHIFT, altgr | SHIFT), SHIFT);
+        // Ctrl+Alt+P on a layout with nothing on it, and Ctrl+Backspace on
+        // one whose Backspace has a Ctrl+Alt level.
+        assert_eq!(without_altgr(altgr, gdk::ModifierType::empty()), altgr);
+        assert_eq!(without_altgr(CTRL, altgr), CTRL);
     }
 }
 
