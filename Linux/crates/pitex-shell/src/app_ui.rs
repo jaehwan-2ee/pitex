@@ -21290,7 +21290,7 @@ mod fold_multi_cursor_tests {
         open_at_width(name, source, None)
     }
 
-    /// `width`: what the window manager gives the window from the start.
+    /// `width`: the window's width from the start, instead of the default one.
     fn open_at_width(name: &str, source: &str, width: Option<i32>) -> (Rc<RefCell<AppState>>, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("pitex-fold-mc-test-{}", crate::model::uuid_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -21724,25 +21724,27 @@ mod fold_multi_cursor_tests {
     }
 
     fn the_first_window_leaves_room_for_the_preview() {
-        let (state, root) = open("FirstWindow", "x\n");
-        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
-        window.present();
-        drive_until("the window has its default size", || window.width() >= 1200);
-        let (outer, inner) = UI.with(|ui| (ui.outer_paned.borrow().clone().unwrap(), ui.inner_paned.borrow().clone().unwrap()));
-        let widths = [outer.start_child().unwrap(), inner.start_child().unwrap(), inner.end_child().unwrap()].map(|w| w.width());
-        let [sidebar, editor, preview] = widths;
-        assert!(sidebar <= 320 && editor >= 500 && preview >= 380, "sidebar, editor, preview: {widths:?}");
-        close(state, root);
+        // The widths of the window and of its sidebar, editor and preview.
+        let first_widths = |name: &str, width: Option<i32>| {
+            let (state, root) = open_at_width(name, "x\n", width);
+            let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+            window.present();
+            drive_until("the window is laid out", || window.width() > 1100);
+            let (outer, inner) = UI.with(|ui| (ui.outer_paned.borrow().clone().unwrap(), ui.inner_paned.borrow().clone().unwrap()));
+            let panes = [outer.start_child().unwrap(), inner.start_child().unwrap(), inner.end_child().unwrap()].map(|w| w.width());
+            let widths = (window.width(), panes);
+            close(state, root);
+            widths
+        };
+        let (default, [sidebar, editor, preview]) = first_widths("FirstWindow", None);
+        assert!(sidebar <= 320 && editor >= 500 && preview >= 380, "sidebar, editor, preview: {sidebar}, {editor}, {preview}");
 
-        // A window manager that gives the window more: the editor takes it.
-        let (state, root) = open_at_width("WideFirstWindow", "x\n", Some(1580));
-        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
-        window.present();
-        drive_until("the window has the width it was given", || window.width() >= 1500);
-        let inner = UI.with(|ui| ui.inner_paned.borrow().clone().unwrap());
-        let widths = [inner.start_child().unwrap(), inner.end_child().unwrap()].map(|w| w.width());
-        assert!(widths[0] >= 750 && widths[1] >= 380, "editor, preview: {widths:?}");
-        close(state, root);
+        // In a window of another width the preview keeps its own and the
+        // editor takes the rest. Narrower, because the default window
+        // already fills the 1280-pixel screen `xvfb-run` gives CI.
+        let (narrow, panes) = first_widths("NarrowFirstWindow", Some(1210));
+        assert!(narrow < default);
+        assert_eq!(panes, [sidebar, editor - (default - narrow), preview], "sidebar, editor, preview");
     }
 
     /// R9L-09: a new minute updates the commit ages in place; rebuilding the

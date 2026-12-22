@@ -1088,14 +1088,15 @@ mod browser_tests {
             .unwrap();
         let handles = SSH_BROWSERS.with(|m| m.borrow().values().next().cloned()).unwrap();
         let list = descendant::<gtk4::ListBox>(sheet.upcast_ref()).unwrap();
-        // Retires the listing the sheet asks for on its own.
-        handles.generation.set(handles.generation.get() + 1);
         let id = RefCell::new(String::new());
         drive_until("X knows the sheet", || {
             id.replace(xdotool(&["search", "--onlyvisible", "--name", &title]).lines().last().unwrap_or_default().to_string());
             !id.borrow().is_empty()
         });
         for (row, opens) in [(0, true), (1, true), (2, false)] {
+            // Retires the listing the sheet or the last click asked for: its
+            // failure would replace the rows below.
+            handles.generation.set(handles.generation.get() + 1);
             (handles.apply)(Ok(RemoteDirectoryListing {
                 path: "/home".into(),
                 folders: vec!["papers".into(), "thesis".into()],
