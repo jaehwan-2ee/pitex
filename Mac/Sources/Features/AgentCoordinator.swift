@@ -339,7 +339,7 @@ final class AgentCoordinator: ObservableObject {
     /// The file the chat on screen is saved in (`sessionFile` of `get_state`, or of a
     /// bridge's prompt reply): what a restart reopens so the chat keeps its context.
     private var sessionFile: String?
-    /// The `switch_session` under way. A reply to an earlier one no longer settles the panel.
+    /// The `switch_session` under way, until its chat is on screen. A reply to an earlier one no longer settles the panel.
     private var opening: (id: String, session: AgentSessionSummary)?
     /// The restart's own `switch_session` back to `sessionFile` is out; its failure stays silent.
     private var reopening = false
@@ -940,6 +940,7 @@ final class AgentCoordinator: ObservableObject {
     /// Otherwise what was typed while the agent started goes out; the queue follows a retried
     /// turn at its agent_end.
     private func resendRetry() {
+        opening = nil
         drainAfterReload = false
         if pendingRetry, let lastSent {
             pendingRetry = false
@@ -1676,6 +1677,7 @@ final class AgentCoordinator: ObservableObject {
     /// agent is still on the chat it had, which `resume` already blanked: draw that chat again (R10L-06),
     /// and leave what was typed for the row in the queue for the user.
     private func openingFailed() {
+        opening = nil
         if reopening {
             reopening = false
             resendRetry()
@@ -2262,7 +2264,6 @@ final class AgentCoordinator: ObservableObject {
         if event.responseCommand == "switch_session" {
             // Another row or New chat came after it, and that request's reply settles the panel.
             guard let request = opening, event.string("id") == request.id else { return }
-            opening = nil
         }
         guard event.responseSucceeded else {
             if isModelSettingsResponse {
@@ -2388,6 +2389,7 @@ final class AgentCoordinator: ObservableObject {
             sendModelSettings(.getState)
         case "get_messages":
             guard event.string("id") == messagesRequestID else { return }
+            opening = nil
             let messages = event.responseData?["messages"] as? [[String: Any]] ?? []
             droppedPrompts = 0
             transcript = transcriptEntries(from: messages)
