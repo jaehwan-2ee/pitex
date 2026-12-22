@@ -574,6 +574,14 @@ final class WorkspaceFileOperationsTests: XCTestCase {
                        main.replacingOccurrences(of: "figs/diagram}", with: "figs/chart}"))
     }
 
+    /// R11M-14: an environment the file declares as a listing prints its
+    /// body, so a rename leaves the `\\input` shown there alone.
+    func testReferenceUpdaterLeavesADeclaredListingAlone() {
+        let main = "\\lstnewenvironment{code}{}{}\n\\begin{code}\n\\input{old}\n\\end{code}\n\\input{old}\n"
+        XCTAssertEqual(plan(["main.tex": main], "old.tex", "new.tex", existing: ["main.tex", "old.tex"]).first?.updatedText,
+                       "\\lstnewenvironment{code}{}{}\n\\begin{code}\n\\input{old}\n\\end{code}\n\\input{new}\n")
+    }
+
     func testReferenceUpdaterRefusesTeXUnsafeNamesAndDropsDisplacedFiles() {
         XCTAssertEqual(
             plan(["main.tex": "\\input{results}\\input{other}\n"], "results.tex", "results 100%.tex", existing: ["main.tex", "results.tex", "other.tex"]),

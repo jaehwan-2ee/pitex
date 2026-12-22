@@ -742,6 +742,7 @@ public enum TeXReferenceUpdater {
         var edits: [TeXReferenceEdit] = []
         var index = 0
         var line = 1
+        var declaredVerbatim: Set<String> = []
 
         func advance(to target: Int) {
             while index < target {
@@ -800,12 +801,13 @@ public enum TeXReferenceUpdater {
                 continue
             }
             let command = String(decoding: bytes[nameStart..<index], as: UTF8.self)
+            declaredVerbatim.formUnion(TeXSourceScan.verbatimDeclaration(bytes, name: nameStart..<index))
             if command == "begin" {
                 if let group = parseGroup(after: index, bytes: bytes) {
                     let env = String(decoding: bytes[group.contentStart..<group.contentEnd], as: UTF8.self)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     advance(to: group.end)
-                    if verbatimEnvironments.contains(env) {
+                    if verbatimEnvironments.contains(env) || declaredVerbatim.contains(env) {
                         let endMarker = Array(("\\end{" + env + "}").utf8)
                         if let found = findSubsequence(endMarker, in: bytes, from: index) {
                             advance(to: found + endMarker.count)
