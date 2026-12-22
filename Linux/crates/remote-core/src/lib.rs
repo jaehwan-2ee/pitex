@@ -2,10 +2,11 @@
 //! mirror bookkeeping and the three-way sync engine, plus the remote build
 //! executor. Port of `Packages/TexCore/Sources/RemoteCore`. Portable —
 //! Windows uses the bundled OpenSSH `ssh.exe` (no ControlMaster, so a
-//! project keeps persistent sessions instead, see `session`) and the
-//! bundled bsdtar `tar.exe`; the device-side sh scripts are unchanged.
+//! project keeps persistent sessions instead, see `session`); the
+//! device-side sh scripts are unchanged.
 
 mod session;
+mod tar;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -554,28 +555,9 @@ fn default_ssh_executable() -> PathBuf {
     PathBuf::from("ssh.exe")
 }
 
-/// The local tar for (un)packing transfers: `/usr/bin/tar` on Unix;
-/// Windows 10+ ships bsdtar as `%SystemRoot%\System32\tar.exe` (else
-/// `tar.exe` on PATH).
-#[cfg(unix)]
-fn local_tar() -> PathBuf {
-    PathBuf::from("/usr/bin/tar")
-}
-
-#[cfg(windows)]
-fn local_tar() -> PathBuf {
-    if let Some(root) = std::env::var_os("SystemRoot") {
-        let bundled = Path::new(&root).join("System32").join("tar.exe");
-        if bundled.is_file() {
-            return bundled;
-        }
-    }
-    PathBuf::from("tar.exe")
-}
-
 /// `pitex` is a GUI-subsystem app on Windows — a console child spawned
 /// without `CREATE_NO_WINDOW` pops a console window per call (every ssh
-/// and tar invocation would). The child still gets a hidden console, so
+/// invocation would). The child still gets a hidden console, so
 /// `ssh -tt` keeps working. No-op elsewhere.
 fn hide_console_window(command: &mut Command) {
     #[cfg(windows)]
@@ -594,18 +576,10 @@ fn run_process(
     arguments: &[String],
     input: Option<&[u8]>,
     output_file: Option<&Path>,
-    current_directory: Option<&Path>,
-    environment: &[(&str, &str)],
 ) -> Result<SshCommandResult, SshError> {
     ignore_sigpipe();
     let mut command = Command::new(executable);
     command.args(arguments);
-    if let Some(directory) = current_directory {
-        command.current_dir(directory);
-    }
-    for (key, value) in environment {
-        command.env(key, value);
-    }
     command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut output_handle = None;
     if let Some(file) = output_file {
@@ -886,7 +860,7 @@ impl SshClient {
             Some(result) => result?,
             None => {
                 let argv = self.arguments(script, arguments, false)?;
-                run_process(&self.ssh_executable, &argv, input, output_file, None, &[])?
+                run_process(&self.ssh_executable, &argv, input, output_file)?
             }
         };
         if result.status == 255 {
@@ -3846,29 +3820,14 @@ impl RemoteSync {
                     .unwrap_or_else(|| "Download failed.".to_string()),
             });
         }
-        // GNU tar and Windows bsdtar both refuse absolute and `..` members
-        // by default; only regular files at expected paths are taken from
-        // staging.
-        let untar = run_process(
-            &local_tar(),
-            &[
-                "-xf".to_string(),
-                archive.to_string_lossy().into_owned(),
-                "-C".to_string(),
-                self.mirror.staging_dir().to_string_lossy().into_owned(),
-            ],
-            None,
-            None,
-            None,
-            &[],
-        )?;
-        if untar.status != 0 && untar.status != 1 {
-            return Err(SshError::Remote {
-                status: untar.status,
-                message: SshClient::first_line(&untar.stderr_text())
-                    .unwrap_or_else(|| "The download could not be unpacked.".to_string()),
-            });
-        }
+        let wanted = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| RemoteSyncRules::is_safe_relative_path(path))
+            .collect();
+        std::fs::File::open(&archive)
+            .and_then(|file| tar::unpack(&mut std::io::BufReader::new(file), &wanted, &self.mirror.staging_dir()))
+            .map_err(remote_io)?;
         let mut staged = HashMap::new();
         let staging_root = resolved(&self.mirror.staging_dir());
         for path in paths {
@@ -3898,19 +3857,10 @@ impl RemoteSync {
         paths: &[String],
         expected: &HashMap<String, String>,
     ) -> Result<HashMap<String, UploadOutcome>, SshError> {
-        // `upload/expect` + `upload/data/<path>`: the archive's metadata
-        // never shares a namespace with project paths.
-        let snapshot = self.mirror.work_dir().join("upload");
-        let data = snapshot.join("data");
-        let list = self.mirror.work_dir().join("upload.list");
-        let archive = self.mirror.work_dir().join("upload.tar");
-        let _cleanup = RemoveOnDrop3(
-            snapshot.clone(),
-            list.clone(),
-            archive.clone(),
-        );
-        let _ = std::fs::remove_dir_all(&snapshot);
-        std::fs::create_dir_all(&data).map_err(remote_io)?;
+        // `expect` + `data/<path>`: the archive's metadata never shares a
+        // namespace with project paths.
+        let mut archive = Vec::new();
+        let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_secs());
         // Copies are what travel and what the manifest records: a save
         // landing mid-upload changes the mirror, not these bytes.
         let mut sent: HashMap<String, String> = HashMap::new();
@@ -3933,16 +3883,13 @@ impl RemoteSync {
                 outcomes.insert(path.clone(), UploadOutcome::Oversized);
                 continue;
             }
-            let copy = join_relative(&data, path);
-            if let Some(parent) = copy.parent() {
-                std::fs::create_dir_all(parent).map_err(remote_io)?;
-            }
-            std::fs::write(&copy, &bytes).map_err(remote_io)?;
             // Permission bits travel on Unix; Windows has none to copy.
             #[cfg(unix)]
-            if let Ok(metadata) = std::fs::metadata(&source) {
-                let _ = std::fs::set_permissions(&copy, metadata.permissions());
-            }
+            let mode = std::fs::metadata(&source)
+                .map_or(0o644, |metadata| std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()));
+            #[cfg(not(unix))]
+            let mode = 0o644;
+            tar::append_file(&mut archive, &format!("data/{path}"), mode, now, &bytes);
             let hash = sha256_hex(&bytes);
             sent.insert(path.clone(), hash.clone());
             let base = expected.get(path).map(String::as_str).unwrap_or("-");
@@ -3951,38 +3898,12 @@ impl RemoteSync {
         if sent.is_empty() {
             return Ok(outcomes);
         }
-        std::fs::write(snapshot.join("expect"), expectations.as_bytes()).map_err(remote_io)?;
-        let mut members = vec!["expect".to_string()];
-        let mut sorted: Vec<&String> = sent.keys().collect();
-        sorted.sort();
-        members.extend(sorted.into_iter().map(|path| format!("data/{path}")));
-        std::fs::write(&list, members.join("\u{0}").as_bytes()).map_err(remote_io)?;
-        let pack = run_process(
-            &local_tar(),
-            &[
-                "-cf".to_string(),
-                archive.to_string_lossy().into_owned(),
-                "--null".to_string(),
-                "-T".to_string(),
-                list.to_string_lossy().into_owned(),
-            ],
-            None,
-            None,
-            Some(&snapshot),
-            &[("COPYFILE_DISABLE", "1")],
-        )?;
-        if pack.status != 0 {
-            return Err(SshError::Remote {
-                status: pack.status,
-                message: SshClient::first_line(&pack.stderr_text())
-                    .unwrap_or_else(|| "The upload could not be packed.".to_string()),
-            });
-        }
-        let archive_bytes = std::fs::read(&archive).map_err(remote_io)?;
+        tar::append_file(&mut archive, "expect", 0o644, now, expectations.as_bytes());
+        tar::finish(&mut archive);
         let result = self.client.run_checked(
             &remote_scripts::commit_upload_preserving_mode(),
             &[self.remote_root().to_string()],
-            Some(&archive_bytes),
+            Some(&archive),
             None,
         )?;
         for path in sent.keys() {
@@ -4416,15 +4337,6 @@ impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
         let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-struct RemoveOnDrop3(PathBuf, PathBuf, PathBuf);
-impl Drop for RemoveOnDrop3 {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-        let _ = std::fs::remove_file(&self.1);
-        let _ = std::fs::remove_file(&self.2);
     }
 }
 
