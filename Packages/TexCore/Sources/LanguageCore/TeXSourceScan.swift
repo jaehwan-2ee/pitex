@@ -48,6 +48,60 @@ public enum TeXSourceScan {
         }
     }
 
+    /// The verbatim environments the declaration whose control word letters
+    /// are `name` defines: `\lstnewenvironment{env}`,
+    /// `\DefineVerbatimEnvironment{env}`, `\RecustomVerbatimEnvironment{env}`,
+    /// `\newtcblisting[…]{env}`, `\DeclareTCBListing{env}`, and
+    /// `\newminted[env]{lang}` (`env` and `env*`, or `langcode` and
+    /// `langcode*` without the option). Empty for any other word.
+    /// shortcut: the arguments must be on the declaration's line.
+    public static func verbatimDeclaration<C: RandomAccessCollection>(_ b: C, name: Range<Int>) -> [String]
+    where C.Index == Int, C.Element: UnsignedInteger {
+        let optional: Bool
+        switch name.count {
+        case 9 where matches(b, name, "newminted"): optional = true
+        case 13 where matches(b, name, "newtcblisting"): optional = true
+        case 17 where matches(b, name, "DeclareTCBListing"): optional = true
+        case 17 where matches(b, name, "lstnewenvironment"): optional = false
+        case 25 where matches(b, name, "DefineVerbatimEnvironment"): optional = false
+        case 27 where matches(b, name, "RecustomVerbatimEnvironment"): optional = false
+        default: return []
+        }
+        let end = contentEnd(b, from: name.upperBound)
+        var i = name.upperBound
+        func skipBlanks() { while i < end, b[i] == 32 || b[i] == 9 { i += 1 } }
+        /// The trimmed text of the group `open … close` at `i`, moving past it.
+        func group(_ open: UInt8, _ close: UInt8) -> String? {
+            guard i < end, b[i] == open else { return nil }
+            var depth = 0
+            var j = i + 1
+            while j < end, depth > 0 || b[j] != close {
+                if open == 91, b[j] == 123 { depth += 1 } else if open == 91, b[j] == 125, depth > 0 { depth -= 1 }
+                j += 1
+            }
+            guard j < end else { return nil }
+            var lower = i + 1, upper = j
+            while lower < upper, b[lower] == 32 || b[lower] == 9 { lower += 1 }
+            while upper > lower, b[upper - 1] == 32 || b[upper - 1] == 9 { upper -= 1 }
+            i = j + 1
+            return MemoryLayout<C.Element>.size == 1
+                ? String(decoding: b[lower..<upper].map { UInt8(truncatingIfNeeded: $0) }, as: UTF8.self)
+                : String(decoding: b[lower..<upper].map { UInt16(truncatingIfNeeded: $0) }, as: UTF16.self)
+        }
+        skipBlanks()
+        if matches(b, name, "newminted") {
+            if let base = group(91, 93) { return base.isEmpty ? [] : [base, base + "*"] }
+            guard let language = group(123, 125), !language.isEmpty else { return [] }
+            return [language + "code", language + "code*"]
+        }
+        if optional {
+            _ = group(91, 93)
+            skipBlanks()
+        }
+        guard let env = group(123, 125), !env.isEmpty else { return [] }
+        return [env]
+    }
+
     /// The document's first line break (`"\r\n"`, `"\r"`, or `"\n"`),
     /// defaulting to `"\n"` when the text has none.
     public static func lineBreak(in source: String) -> String {

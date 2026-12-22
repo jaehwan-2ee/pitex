@@ -11,13 +11,15 @@ public enum HighlightRole: UInt8, Sendable {
 /// An anchor is a lexing step that follows a step containing a line break.
 /// No step reads past the start of the next one except an unmatched math
 /// opener, which reads on to the end of the text, and a `\verb` or
-/// `\lstinline` delimiter search, which reads on to its line's end.
+/// `\lstinline` delimiter search or a listing declaration, which reads on to
+/// its line's end. A verbatim environment's body is one step with its `\end`.
 /// So lexing restarts at the last anchor before the edit (not after the
 /// first unmatched opener when the edit could close it, nor inside a literal
 /// whose delimiter search the edit could change), and stops at an anchor
 /// past the edit where the old lex had an anchor with the same prose state.
-/// The lexer's own state, the closers known to be missing, never changes a
-/// token: a failed closer search covers every later search for that closer.
+/// The closers known to be missing never change a token: a failed closer
+/// search covers every later search for that closer. The other lexer state,
+/// the declared verbatim environments, is part of the prose state.
 /// Anchors always start a run, so every list is the same as a full lex of
 /// the new text produces.
 /// shortcut: text without line breaks has one anchor, its start, so every
@@ -244,13 +246,14 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
         var anchor = true
         var scanned = 0
         var beginOrEnd: (start: Int, isBegin: Bool)?
-        DeterministicTeXLexer.scan(units, dialect: dialect, step: { index in
+        DeterministicTeXLexer.scan(units, dialect: dialect, declared: initial.declared, step: { index, declared in
             beginOrEnd = nil
             if index > 0 {
                 while scanned < index, units[scanned] != 10, units[scanned] != 13 { scanned += 1 }
                 anchor = scanned < index
                 scanned = index
                 if anchor {
+                    prose.state.declared = declared
                     if converged(base + index, prose.state) { return false }
                     out.anchors.append(Anchor(start: base + index, state: prose.state.stored(at: base + index)))
                 }
@@ -423,6 +426,8 @@ struct ProseState: Equatable, Sendable {
     /// Live: absolute end of a literal skip, `Int.max` when the lex window
     /// ended before it did. Stored at an anchor: distance past it, or `Int.max`.
     var skipUntil = 0
+    /// The verbatim environments the text before declares: the lexer's state.
+    var declared: [String] = []
 
     struct Group: Equatable, Sendable {
         var open: UInt16

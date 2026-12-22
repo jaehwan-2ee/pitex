@@ -513,7 +513,7 @@ private enum LanguageParser {
         let bytes = Array(source.utf8)
         var result = Parsed()
         var index = 0
-        let verbatimNames = TeXSourceScan.verbatimEnvironments
+        var verbatimNames = TeXSourceScan.verbatimEnvironments
         // Macro definitions: their bodies are not document content.
         let definitionCommands: Set<String> = [
             "newcommand", "renewcommand", "providecommand", "DeclareRobustCommand",
@@ -545,6 +545,7 @@ private enum LanguageParser {
                 index = end
                 continue
             }
+            verbatimNames.formUnion(TeXSourceScan.verbatimDeclaration(bytes, name: nameStart..<index))
             if definitionCommands.contains(command) {
                 index = skipDefinition(after: index, bytes: bytes)
                 continue

@@ -39,6 +39,16 @@ final class ProseTextTests: XCTestCase {
         XCTAssertEqual(prose(source), ["Before", "middle", "after"])
     }
 
+    /// R11M-14: a listing prints its `$`, so it pairs with no `$` in the prose after it.
+    func testADollarInsideAListingLeavesTheProseAfterIt() {
+        let plain = "\\begin{document}\nBefore listing words.\n\\begin{lstlisting}\necho HOME\n\\end{lstlisting}\n"
+            + "After listing words with $x = 1$ and more text.\n\\end{document}\n"
+        let dollar = plain.replacingOccurrences(of: "echo HOME", with: "echo $HOME")
+        XCTAssertEqual(prose(dollar), prose(plain))
+        XCTAssertEqual(ProseText.wordCount(dollar), ProseText.wordCount(plain))
+        XCTAssertGreaterThanOrEqual(ProseText.wordCount(dollar), 10)
+    }
+
     func testInlineListingsAreNotProseAndAnUnclosedVerbEndsAtItsLine() {
         for terminator in ["\n", "\r", "\r\n"] {
             let source = "Before \\lstinline|code tpyo| \\lstinline[x]{more code} middle \\verb|unclosed"

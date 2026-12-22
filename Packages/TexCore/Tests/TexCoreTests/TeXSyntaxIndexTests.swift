@@ -143,6 +143,7 @@ final class TeXSyntaxIndexTests: XCTestCase {
                         "%", "% note\n", "\n", "\r\n", "\n\n  ", "\t", "\\begin{itemize}", "\\end{x}", "\\begin  {a b}\n",
                         "\\", "\\$", "\\\\", "@article{k,", "=", "\"", "(", ")", "#", ",\n", "\\section{T}\n", "",
                         "\\verb|x|", "\\verb", "|", "\\verb*!a", "\\verb§a°%§", "\\verb😀%😁", "😀", "\\lstinline|y", "\\lstinline[k]{z}", "\r", "\\begin{verbatim}", "\\end{verbatim}", "\\begin{document}",
+                        "\\begin{lstlisting}", "\\end{lstlisting}", "\\lstnewenvironment{x}{}{}\n", "\\begin{x}", "\\newminted[a b]{c}",
                         "\\end{document}", "\\label{", "\\cite[p]{k}", "*", "\\\\[2pt]", "\\begin{table}[h]", "\\subsection{S}"]
         var rng = SeededRNG(state: 0x5EED)
         var checkedRounds = 0
@@ -258,6 +259,25 @@ final class TeXSyntaxIndexTests: XCTestCase {
             let runs = lexed(Array(text.utf16), .latex)
             XCTAssertTrue(roles(runs) == stringLexerRoles(text, .latex), text)
             XCTAssertEqual(runs.proseRanges, stringProse(text), text)
+        }
+    }
+
+    /// R11M-14: a listing's body is printed text, so a `$` there opens no
+    /// math and the folds and prose after it stand, also in an environment
+    /// the file declares as a listing.
+    func testADollarInsideAListingLeavesTheFoldsAndProseAfterIt() {
+        for (declaration, env) in [("", "lstlisting"), ("\\lstnewenvironment{code}{}{}\n", "code"),
+                                   ("\\newminted[py]{python}{}\n", "py*")] {
+            let text = declaration + "\\begin{document}\n\\section{Intro}\n\\begin{figure}\n\\begin{\(env)}[label=x]\n"
+                + "echo $HOME % kept\n\\end{\(env)}\n\\end{figure}\nAfter $x + y$ prose words.\n\\end{document}\n"
+            let index = lexed(Array(text.utf16), .latex)
+            XCTAssertEqual(index.outline.map(\.kind), [.begin("document"), .section(2), .begin("figure"), .begin(env), .end(env),
+                                                     .end("figure"), .end("document")], env)
+            XCTAssertEqual(index.outline, stringLexerOutline(text), env)
+            XCTAssertTrue(roles(index) == stringLexerRoles(text, .latex), env)
+            let units = Array(text.utf16)
+            XCTAssertEqual(index.proseRanges.suffix(3).map { String(decoding: units[$0], as: UTF16.self) },
+                           ["After", "prose", "words."], env)
         }
     }
 

@@ -172,6 +172,15 @@ final class LanguageIndexTests: XCTestCase {
 
         XCTAssertEqual(snapshot.outline.map { $0.title }, ["real"])
         XCTAssertTrue(snapshot.references.isEmpty)
+        // An environment the file declares as a listing prints its body too.
+        let declared = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: """
+        \\lstnewenvironment{code}{}{}
+        \\begin{code}
+        \\section{listed}\\label{fake}
+        \\end{code}
+        """)
+        XCTAssertTrue(declared.outline.isEmpty)
+        XCTAssertTrue(declared.references.isEmpty)
     }
 
     func testInlineListingsAreLiteralAndAnUnclosedVerbEndsAtItsLine() throws {
