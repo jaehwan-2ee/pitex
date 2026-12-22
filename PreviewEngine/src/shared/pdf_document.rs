@@ -1400,10 +1400,87 @@ pub unsafe fn substitute_pdftex(
     let value = pdftex_references(&text(s, len));
     subst_names(c, value.as_ptr().cast(), value.len(), x, y)
 }
+/// The `pdf:` command name this driver handles for a dvipdfmx synonym
+/// (dvipdfmx's `pdfm_handlers` table), so `pdf:object` works like `pdf:obj`.
+pub fn special_command(name: &[u8]) -> &[u8] {
+    match name {
+        b"annotation" | b"annotate" | b"annot" => b"ann",
+        b"bannot" | b"beginann" => b"bann",
+        b"eannot" | b"endann" => b"eann",
+        b"destination" => b"dest",
+        b"object" => b"obj",
+        b"art" => b"article",
+        b"img" | b"epdf" => b"image",
+        b"begincolor" => b"bcolor",
+        b"setcolor" => b"scolor",
+        b"endcolor" => b"ecolor",
+        b"begintransform" | b"begintrans" => b"btrans",
+        b"endtransform" | b"endtrans" => b"etrans",
+        b"bform" => b"bxobj",
+        b"eform" => b"exobj",
+        _ => name,
+    }
+}
+/// For a `pdf:obj` value `<< ... >> stream ... endstream`, the length of the
+/// dictionary text and the stream data. Like dvipdfmx, the data is `/Length`
+/// bytes after the end of line that follows `stream`.
+pub unsafe fn object_stream(value: &[u8]) -> Option<(usize, &[u8])> {
+    let start = value.as_ptr().cast::<::core::ffi::c_char>();
+    let end = start.add(value.len());
+    let dict = skip_ws(start, end);
+    if end.offset_from(dict) < 2 || *dict != b'<' as _ || *dict.add(1) != b'<' as _ {
+        return None;
+    }
+    let dict_end = skip_value(dict, end).offset_from(start) as usize;
+    let mut at = skip_ws(start.add(dict_end), end).offset_from(start) as usize;
+    if !value[at..].starts_with(b"stream") {
+        return None;
+    }
+    at += 6;
+    if value[at..].starts_with(b"\n") {
+        at += 1;
+    } else if value[at..].starts_with(b"\r\n") {
+        at += 2;
+    }
+    let length = dictionary(&String::from_utf8_lossy(&value[..dict_end]))
+        .get("Length")?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+    let data = value.get(at..at.checked_add(length)?)?;
+    let rest = skip_ws(start.add(at + length), end).offset_from(start) as usize;
+    value[rest..].starts_with(b"endstream").then_some((dict_end, data))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dvipdfmx_synonyms_reach_the_short_command() {
+        for (long, short) in [
+            ("object", "obj"), ("annotation", "ann"), ("annotate", "ann"), ("annot", "ann"),
+            ("destination", "dest"), ("bannot", "bann"), ("endann", "eann"), ("epdf", "image"),
+            ("img", "image"), ("begincolor", "bcolor"), ("setcolor", "scolor"),
+            ("endcolor", "ecolor"), ("begintransform", "btrans"), ("endtrans", "etrans"),
+            ("bform", "bxobj"), ("eform", "exobj"), ("art", "article"),
+        ] {
+            assert_eq!(special_command(long.as_bytes()), short.as_bytes(), "{long}");
+        }
+        for name in ["obj", "ann", "out", "thread", "objects", ""] {
+            assert_eq!(special_command(name.as_bytes()), name.as_bytes());
+        }
+    }
+    #[test]
+    fn object_values_keep_their_stream_data() {
+        unsafe {
+            let value = b" << /ShadingType 5 /Length 6 >>\n\tstream\n\x00>>\nab\nendstream ";
+            let (dict, data) = object_stream(value).unwrap();
+            assert_eq!(&value[..dict], b" << /ShadingType 5 /Length 6 >>");
+            assert_eq!(data, b"\x00>>\nab");
+            assert!(object_stream(b"<< /Length 6 >> stream\nab endstream").is_none());
+            assert!(object_stream(b"<< /Type /Pattern >>").is_none());
+        }
+    }
     #[test]
     fn primitive_references_preserve_pdf_strings_and_names() {
         assert_eq!(
