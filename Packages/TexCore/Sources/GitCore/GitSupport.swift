@@ -339,6 +339,28 @@ public enum GitSupport {
     /// Path-limited reset so `MERGE_HEAD` / sequencer state is never dropped.
     public static func unstageAllArgs() -> [String] { ["reset", "-q", "HEAD", "--", "."] }
     public static func unstageAllNoHeadArgs() -> [String] { ["rm", "-r", "--cached", "."] }
+    /// R11M-23: tries `candidates` in order (`restore --staged`, then
+    /// `reset` for git older than 2.23) until one succeeds. `noHead`
+    /// (`rm --cached`) runs only in a repository with no commit yet, which
+    /// git itself answers with exit 1 to `rev-parse -q --verify HEAD`; with
+    /// a HEAD it would stage the deletion of every file it names, so the
+    /// failure is returned instead. `run` runs git locally or on the device.
+    /// Nil on success.
+    public static func unstage(
+        _ candidates: [[String]], noHead: [String], run: (_ arguments: [String]) async -> GitCommandResult
+    ) async -> String? {
+        var lastError: String?
+        for arguments in candidates {
+            guard !Task.isCancelled else { return "Git request cancelled" }
+            let result = await run(arguments)
+            if result.code == 0 { return nil }
+            lastError = result.errorText
+        }
+        guard !Task.isCancelled else { return "Git request cancelled" }
+        guard await run(verifyRefArgs("HEAD")).code == 1 else { return lastError }
+        let result = await run(noHead)
+        return result.code == 0 ? nil : result.errorText
+    }
     /// Pseudo-refs present while a merge, cherry-pick, revert, or rebase is in progress.
     public static let inProgressHeadRefs = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"]
     public static func verifyRefArgs(_ ref: String) -> [String] { ["rev-parse", "-q", "--verify", ref] }

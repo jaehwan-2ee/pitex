@@ -645,31 +645,11 @@ extension WorkspaceModel {
         }
     }
 
-    /// Tries argv candidates in order until one exits 0 (e.g. `restore
-    /// --staged` → `reset HEAD` → `rm --cached` on a no-commit repo).
-    func gitOperationAny(_ candidates: [[String]]) {
-        let remoteSync = remote?.sync
-        runGit(pullRemoteChanges: candidates.contains(where: GitSupport.changesWorktree)) { root in
-            await Self.firstSuccess(candidates, in: root, remote: remoteSync)
-        }
-    }
-
-    private nonisolated static func firstSuccess(_ candidates: [[String]], in root: URL, remote: RemoteSync?) async -> String? {
-        var lastError: String?
-        for args in candidates {
-            guard !Task.isCancelled else { return "Git request cancelled" }
-            let result = await GitRunner.run(args, in: root, remote: remote)
-            if result.code == 0 { return nil }
-            lastError = result.errorText
-        }
-        return lastError
-    }
-
     /// Every Changes row action: `GitSupport.rowRefusal` checks the row
     /// against the repository that runs it before any step, and a refusal
-    /// runs nothing else. `anyOf` tries the steps as alternatives instead
-    /// of in sequence.
-    private func gitRowOperation(_ change: GitChange, _ steps: [[String]], rollback: [String]? = nil, anyOf: Bool = false) {
+    /// runs nothing else. With `noHead` the steps are alternatives, and
+    /// `noHead` runs only in a repository without a commit (`GitSupport.unstage`).
+    private func gitRowOperation(_ change: GitChange, _ steps: [[String]], rollback: [String]? = nil, noHead: [String]? = nil) {
         let remoteSync = remote?.sync
         let rewritesWorktree = steps.contains(where: GitSupport.changesWorktree)
         runGit(pullRemoteChanges: rewritesWorktree) { root in
@@ -678,7 +658,9 @@ extension WorkspaceModel {
             if let refusal = GitSupport.rowRefusal(change, probe: probe.stdout, rewritesWorktree: rewritesWorktree) {
                 return refusal
             }
-            if anyOf { return await Self.firstSuccess(steps, in: root, remote: remoteSync) }
+            if let noHead {
+                return await GitSupport.unstage(steps, noHead: noHead) { await GitRunner.run($0, in: root, remote: remoteSync) }
+            }
             return await GitRunner.runSteps(steps, rollback: rollback, in: root, remote: remoteSync)
         }
     }
@@ -723,8 +705,7 @@ extension WorkspaceModel {
         gitRowOperation(change, [
             GitSupport.unstageArgs(change),
             GitSupport.unstageFallbackArgs(change),
-            GitSupport.unstageNoHeadArgs(change.path),
-        ], anyOf: true)
+        ], noHead: GitSupport.unstageNoHeadArgs(change.path))
     }
 
     func stageAllGit() {
@@ -740,7 +721,9 @@ extension WorkspaceModel {
                     return GitSupport.unstageAllInProgressError
                 }
             }
-            return await Self.firstSuccess([GitSupport.unstageAllArgs(), GitSupport.unstageAllNoHeadArgs()], in: root, remote: remoteSync)
+            return await GitSupport.unstage([GitSupport.unstageAllArgs()], noHead: GitSupport.unstageAllNoHeadArgs()) {
+                await GitRunner.run($0, in: root, remote: remoteSync)
+            }
         }
     }
 

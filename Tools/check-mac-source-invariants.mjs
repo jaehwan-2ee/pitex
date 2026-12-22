@@ -401,7 +401,21 @@ function gitCLocaleRule() {
     fail('git-runs-in-c-locale', file, 'GitRunner.run does not run local git with LC_ALL=C', reason);
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, noTodoRule];
+function unstageNoHeadRule() {
+  const file = 'Mac/Sources/Features/GitIntegrationView.swift';
+  const reason = 'R11M-23: any failed git reset (an index.lock held for a moment) fell through to git rm --cached, which with a HEAD stages every tracked file as deleted';
+  const src = code(file);
+  const one = functionBody(src, 'unstageGit') ?? '';
+  const all = functionBody(src, 'unstageAllGit') ?? '';
+  const row = functionBody(src, 'gitRowOperation') ?? '';
+  if (count(one, /unstageNoHeadArgs/) !== 1 || !/noHead\s*:\s*GitSupport\.unstageNoHeadArgs\s*\(/.test(one)
+      || !/GitSupport\.unstage\s*\(\s*steps\s*,\s*noHead\s*:\s*noHead\s*\)/.test(row)
+      || count(all, /unstageAllNoHeadArgs/) !== 1
+      || !/GitSupport\.unstage\s*\(\s*\[\s*GitSupport\.unstageAllArgs\s*\(\s*\)\s*\]\s*,\s*noHead\s*:\s*GitSupport\.unstageAllNoHeadArgs\s*\(\s*\)\s*\)/.test(all))
+    fail('unstage-rm-cached-only-without-head', file, 'Unstage or Unstage All does not leave git rm --cached to GitSupport.unstage', reason);
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, noTodoRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }
