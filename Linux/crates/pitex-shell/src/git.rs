@@ -2012,9 +2012,8 @@ pub enum LatexdiffError {
     Failed(String),
 }
 
-/// `latexdiff-vc` writes the marked-up source into a fresh private temp folder
-/// (`--dir=<outdir>`) so the project directory is never written or deleted;
-/// latexmk typesets it with `dir` as working directory so project inputs resolve.
+/// The marked-up source is written into a fresh private temp folder, so the
+/// project directory is never written or deleted; latexmk typesets it with `dir` as working directory so project inputs resolve.
 /// A PDF counts as success even when latexmk reports errors, since latexdiff
 /// markup often trips harmless ones.
 pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &str) -> Result<PathBuf, LatexdiffError> {
@@ -2025,21 +2024,23 @@ pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &s
         return Err(LatexdiffError::Failed("The temporary folder path is not valid UTF-8.".into()));
     };
     let diff_file = git_core::latexdiff_output(main, rev);
-    let generated = outdir.join(main);
     let diff_path = outdir.join(&diff_file);
-    let result = run_tex_tool(dir, "latexdiff-vc", git_core::latexdiff_args(rev, main, &outdir_str))
-        .and_then(|()| {
-            std::fs::rename(&generated, &diff_path)
+    let marked_up = if cfg!(windows) {
+        mark_up_without_shell(dir, main, rev, &outdir_str, &diff_path)
+    } else {
+        run_tex_tool(dir, "latexdiff-vc", git_core::latexdiff_args(rev, main, &outdir_str)).and_then(|_| {
+            std::fs::rename(outdir.join(main), &diff_path)
                 .map_err(|e| LatexdiffError::Failed(format!("latexdiff-vc: {e}")))
         })
-        .and_then(|()| {
-            let compile = git_core::latexdiff_compile_args(
-                build_command,
-                &diff_path.to_string_lossy(),
-                &outdir_str,
-            );
-            run_tex_tool(dir, "latexmk", compile)
-        });
+    };
+    let result = marked_up.and_then(|()| {
+        let compile = git_core::latexdiff_compile_args(
+            build_command,
+            &diff_path.to_string_lossy(),
+            &outdir_str,
+        );
+        run_tex_tool(dir, "latexmk", compile)
+    });
     let pdf = outdir.join(Path::new(&diff_file).with_extension("pdf"));
     if pdf.is_file() {
         return Ok(pdf);
@@ -2047,8 +2048,25 @@ pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &s
     let _ = std::fs::remove_dir_all(&outdir);
     match result {
         Err(error) => Err(error),
-        Ok(()) => Err(LatexdiffError::Failed(format!("latexmk wrote no {}", pdf.display()))),
+        Ok(_) => Err(LatexdiffError::Failed(format!("latexmk wrote no {}", pdf.display()))),
     }
+}
+
+/// What `latexdiff-vc --git --flatten` does, a step at a time: it runs
+/// `git archive … | ( cd … ; tar … )`, which `cmd.exe` cannot (R11W-08).
+fn mark_up_without_shell(dir: &Path, main: &str, rev: &str, outdir: &str, diff_path: &Path) -> Result<(), LatexdiffError> {
+    let failed = |e: std::io::Error| LatexdiffError::Failed(format!("latexdiff: {e}"));
+    let archive = Path::new(outdir).join("old.tar");
+    let old = Path::new(outdir).join("old");
+    let archive_args = ["archive", "--format=tar", "-o", &archive.to_string_lossy(), rev].map(String::from);
+    run_tex_tool(dir, "git", archive_args.to_vec())?;
+    remote_core::unpack_archive(&archive, &old).map_err(failed)?;
+    let arguments = ["--flatten", &old.join(main).to_string_lossy(), main].map(String::from);
+    let marked_up = run_tex_tool(dir, "latexdiff", arguments.to_vec())?;
+    std::fs::write(diff_path, marked_up).map_err(failed)?;
+    let _ = std::fs::remove_file(&archive);
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
 }
 
 fn create_private_latexdiff_dir(rev: &str) -> Result<PathBuf, LatexdiffError> {
@@ -2076,7 +2094,8 @@ fn create_private_latexdiff_dir(rev: &str) -> Result<PathBuf, LatexdiffError> {
 /// A runaway TeX run (an endless rerun loop) must not hold the Git pane busy forever.
 const LATEXDIFF_TIMEOUT: Duration = Duration::from_secs(300);
 
-fn run_tex_tool(dir: &Path, tool: &'static str, args: Vec<String>) -> Result<(), LatexdiffError> {
+/// Runs `tool` in `dir`; what it wrote to standard output.
+fn run_tex_tool(dir: &Path, tool: &'static str, args: Vec<String>) -> Result<Vec<u8>, LatexdiffError> {
     let failed = |e: String| LatexdiffError::Failed(e);
     let plan = build_core::DirectCommandPlan::new(
         tool, args,
@@ -2091,7 +2110,7 @@ fn run_tex_tool(dir: &Path, tool: &'static str, args: Vec<String>) -> Result<(),
         other => other.map_err(|e| failed(e.to_string()))?,
     };
     if matches!(result.termination, build_core::ProcessTermination::Exited { code: 0 }) {
-        return Ok(());
+        return Ok(result.standard_output);
     }
     let mut output = String::from_utf8_lossy(&result.standard_output).into_owned();
     output.push_str(&String::from_utf8_lossy(&result.standard_error));
@@ -2325,6 +2344,44 @@ mod tests {
 
         assert!(matches!(run_latexdiff(&paper, "main.tex", "nosuchrev", "pdflatex"), Err(LatexdiffError::Failed(e)) if e.starts_with("latexdiff-vc:")));
         assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), " M paper/ch/one.tex\n M paper/main.tex\n");
+    }
+
+    /// R11W-08: the steps Windows takes mark up the same source as
+    /// `latexdiff-vc`. Perl there reads file names in the system code page,
+    /// so only other systems flatten a Korean one.
+    #[test]
+    fn latexdiff_without_a_shell_writes_what_latexdiff_vc_does() {
+        let (main, chapter) = if cfg!(windows) { ("main.tex", "ch/one") } else { ("논문.tex", "장/하나") };
+        let project = TestProject::new();
+        project.init();
+        let paper = project.0.join("paper");
+        let chapter_file = paper.join(format!("{chapter}.tex"));
+        std::fs::create_dir_all(chapter_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            paper.join(main),
+            format!("\\documentclass{{article}}\n\\begin{{document}}\nThe old text.\n\\input{{{chapter}}}\n\\end{{document}}\n"),
+        )
+        .unwrap();
+        std::fs::write(&chapter_file, "Cats are nice.\n").unwrap();
+        let rev = project.commit("first")[..8].to_string();
+        std::fs::write(&chapter_file, "Dogs are nice.\n").unwrap();
+        let outdir = project.0.join("out");
+        std::fs::create_dir(&outdir).unwrap();
+        let outdir_text = outdir.to_string_lossy().into_owned();
+        let diff = outdir.join("diff.tex");
+        match mark_up_without_shell(&paper, main, &rev, &outdir_text, &diff) {
+            Err(LatexdiffError::Missing(tool)) => return eprintln!("skipped: {tool} is not installed"),
+            other => other.unwrap(),
+        }
+        let marked_up = std::fs::read_to_string(&diff).unwrap();
+        assert!(marked_up.contains("\\DIFdel{Cats") && marked_up.contains("\\DIFadd{Dogs"), "{marked_up}");
+        assert_eq!(std::fs::read_dir(&outdir).unwrap().count(), 1, "only the marked-up source stays");
+        if !cfg!(windows) {
+            run_tex_tool(&paper, "latexdiff-vc", git_core::latexdiff_args(&rev, main, &outdir_text)).unwrap();
+            let body = |text: &str| text.split_once("\\begin{document}").unwrap().1.to_string();
+            assert_eq!(body(&marked_up), body(&std::fs::read_to_string(outdir.join(main)).unwrap()));
+        }
+        assert!(matches!(mark_up_without_shell(&paper, main, "nosuchrev", &outdir_text, &diff), Err(LatexdiffError::Failed(e)) if e.starts_with("git:")));
     }
 
     #[test]

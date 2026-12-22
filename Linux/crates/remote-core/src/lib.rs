@@ -3820,11 +3820,12 @@ impl RemoteSync {
                     .unwrap_or_else(|| "Download failed.".to_string()),
             });
         }
-        let wanted = paths
+        let wanted: HashSet<&str> = paths
             .iter()
             .map(String::as_str)
             .filter(|path| RemoteSyncRules::is_safe_relative_path(path))
             .collect();
+        let wanted = |name: &str| wanted.contains(name);
         std::fs::File::open(&archive)
             .and_then(|file| tar::unpack(&mut std::io::BufReader::new(file), &wanted, &self.mirror.staging_dir()))
             .map_err(remote_io)?;
@@ -4330,6 +4331,19 @@ fn is_free_of_symlinks(url: &Path) -> bool {
     std::fs::canonicalize(url)
         .map(|c| deverbatim(c) == deverbatim(standardize(url)))
         .unwrap_or(false)
+}
+
+/// Unpacks the files of the tar `archive` below `directory`, without those
+/// whose names would leave it or that this computer cannot hold.
+pub fn unpack_archive(archive: &Path, directory: &Path) -> std::io::Result<()> {
+    let wanted = |name: &str| {
+        #[cfg(windows)]
+        if !RemoteSyncRules::is_supported_local_path(name) {
+            return false;
+        }
+        RemoteSyncRules::is_safe_relative_path(name)
+    };
+    tar::unpack(&mut std::io::BufReader::new(std::fs::File::open(archive)?), &wanted, directory)
 }
 
 struct RemoveOnDrop(PathBuf);

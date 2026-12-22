@@ -1,9 +1,10 @@
-//! The tar archives a transfer sends to and receives from the device. They
-//! are read and written here, not by a local `tar`: Windows' `tar.exe` takes
+//! The tar archives a transfer sends to and receives from the device, and
+//! the one `git archive` writes for a comparison. They are read and written
+//! here, not by a local `tar`: Windows' `tar.exe` takes
 //! a name without a charset mark in the system code page, so `논문.tex` came
 //! out under another name and could not be packed (R11W-02).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -51,11 +52,12 @@ fn checksum(header: &[u8; BLOCK]) -> u64 {
     header.iter().enumerate().map(|(at, &byte)| if (148..156).contains(&at) { 32 } else { u64::from(byte) }).sum()
 }
 
-/// Writes the files `wanted` names below `directory`. Any other entry is
-/// passed over, and only regular files are made, so an archive places
+/// Writes the files whose name is `wanted` below `directory`. Any other
+/// entry is passed over, and only regular files are made, so an archive places
 /// nothing outside it. A file that cannot be written is left out; an
 /// archive that ends inside an entry is an error.
-pub(crate) fn unpack(archive: &mut impl Read, wanted: &HashSet<&str>, directory: &Path) -> io::Result<()> {
+pub(crate) fn unpack(archive: &mut impl Read, wanted: &dyn Fn(&str) -> bool, directory: &Path) -> io::Result<()> {
+    let place = |name: &[u8]| std::str::from_utf8(name).ok().filter(|name| wanted(name)).map(|name| directory.join(name));
     let mut extended = HashMap::new();
     while let Some(header) = next_header(archive)? {
         let kind = header[156];
@@ -91,14 +93,13 @@ pub(crate) fn unpack(archive: &mut impl Read, wanted: &HashSet<&str>, directory:
             }
         });
         let mut data = archive.by_ref().take(size);
-        if let Some(name) = std::str::from_utf8(&name).ok().and_then(|name| wanted.get(name)) {
-            let target = directory.join(name);
+        if let Some(target) = place(&name) {
             match kind {
                 // A second name of a file already in the archive.
                 b'1' if size == 0 => {
                     let link = extended.get("linkpath").map_or(field(&header[157..257]), |link| link.as_slice());
-                    if let Some(first) = std::str::from_utf8(link).ok().and_then(|link| wanted.get(link)) {
-                        let _ = File::open(directory.join(first))
+                    if let Some(first) = place(link) {
+                        let _ = File::open(first)
                             .and_then(|mut first| write_file(&target, &header, &mut first, None));
                     }
                 }
@@ -271,8 +272,7 @@ mod tests {
     }
 
     fn assert_unpacks(mut archive: &[u8], files: &[(String, Vec<u8>)], into: &Path) {
-        let wanted = files.iter().map(|(name, _)| name.as_str()).collect();
-        unpack(&mut archive, &wanted, into).unwrap();
+        unpack(&mut archive, &|name| files.iter().any(|(wanted, _)| wanted == name), into).unwrap();
         for (name, data) in files {
             assert_eq!(&std::fs::read(into.join(name)).unwrap_or_else(|e| panic!("{name}: {e}")), data, "{name}");
         }
@@ -302,7 +302,7 @@ mod tests {
         append_entry(&mut archive, b"dir", b'2', 0o777, 0, b"");
         append_file(&mut archive, "dir/main.tex", 0o644, 0, b"yes");
         finish(&mut archive);
-        unpack(&mut archive.as_slice(), &HashSet::from(["dir", "dir/main.tex"]), &inside).unwrap();
+        unpack(&mut archive.as_slice(), &|name| ["dir", "dir/main.tex"].contains(&name), &inside).unwrap();
         assert_eq!(std::fs::read(inside.join("dir/main.tex")).unwrap(), b"yes");
         assert!(std::fs::symlink_metadata(inside.join("dir")).unwrap().is_dir());
         assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 1);
@@ -313,13 +313,12 @@ mod tests {
     fn a_cut_or_damaged_archive_is_an_error() {
         let scratch = Scratch::new("cut");
         let archive = archive_of(&project());
-        let wanted = HashSet::from(["논문.tex"]);
         for cut in [BLOCK / 2, BLOCK + 3] {
-            assert!(unpack(&mut &archive[..cut], &wanted, &scratch.0).is_err(), "cut at {cut}");
+            assert!(unpack(&mut &archive[..cut], &|_| true, &scratch.0).is_err(), "cut at {cut}");
         }
         let mut damaged = archive;
         damaged[0] ^= 1;
-        assert!(unpack(&mut damaged.as_slice(), &wanted, &scratch.0).is_err());
+        assert!(unpack(&mut damaged.as_slice(), &|_| true, &scratch.0).is_err());
     }
 
     /// Both directions against the tar a Linux device runs, in each format

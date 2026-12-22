@@ -472,6 +472,10 @@ impl PiToolchain {
             }
         }
         result.bun = Self::find("bun", &result.environment);
+        #[cfg(windows)]
+        if let Some(bun) = &mut result.bun {
+            follow_npm_bun(bun);
+        }
         // A Node older than pi's minimum fails the install's smoke check:
         // put the pinned Node first instead, or report none so the
         // installer downloads it.
@@ -596,6 +600,16 @@ impl PiToolchain {
             return Ok((node.clone(), args));
         }
         Err(pi_installer::RUNTIME_MISSING.into())
+    }
+}
+
+/// npm installs Bun as `bun.cmd`, and Rust passes no argument with a line
+/// break to a `.cmd`; the program that one starts takes any (R11W-15).
+#[cfg(any(windows, test))]
+fn follow_npm_bun(bun: &mut PathBuf) {
+    let program = bun.with_file_name("node_modules/bun/bin/bun.exe");
+    if bun.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd")) && program.is_file() {
+        *bun = program;
     }
 }
 
@@ -6687,6 +6701,27 @@ mod toolchain_tests {
             .get("PATH")
             .unwrap()
             .contains(home.join(".bun/bin").to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// R11W-15: `bun.cmd` stands for the program npm put beside it.
+    #[test]
+    fn an_npm_bun_launcher_is_followed_to_its_program() {
+        let home = home("npm-bun");
+        let npm = home.join("npm");
+        let program = npm.join("node_modules/bun/bin/bun.exe");
+        for file in [&npm.join("bun.cmd"), &npm.join("bun.exe"), &program] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let followed = |mut bun: PathBuf| {
+            follow_npm_bun(&mut bun);
+            bun
+        };
+        assert_eq!(followed(npm.join("bun.cmd")), program);
+        assert_eq!(followed(npm.join("bun.exe")), npm.join("bun.exe"));
+        std::fs::remove_file(&program).unwrap();
+        assert_eq!(followed(npm.join("bun.cmd")), npm.join("bun.cmd"));
         let _ = std::fs::remove_dir_all(&home);
     }
 
