@@ -6,8 +6,8 @@ on Linux or macOS against the TexApp and TexCore packages, without AppKit:
 the struct is copied out of the source file into a throwaway SwiftPM package.
 It checks which files a submission takes for figures, linked sources,
 bibliographies, conditional and absent inputs and non-UTF-8 sources, Go to
-Definition's figure, that an unchanged unsaved tab is not parsed again, and
-that a same-size rewrite with its old timestamp is parsed again. Pass a scratch directory to reuse the package build.
+Definition's figure, the build target of an imported chapter, that an
+unchanged unsaved tab is not parsed again, and that a same-size rewrite with its old timestamp is parsed again. Pass a scratch directory to reuse the package build.
 """
 import re
 import subprocess
@@ -281,6 +281,25 @@ enum WorkspaceModel {
         require((try? trusted.resolve(active: chapterFile, files: staleFiles))?.lastPathComponent == "a.tex",
                 "MAC-28 a settled stamp reuses the parse")
 
+        // R11M-22: with two mains, a chapter read by \import, \subimport or
+        // \InputIfFileExists, or a nested \subimport, has its main as the target.
+        for (name, line, chapter) in [
+            ("import", "\\import{chapters/}{intro}", "chapters/intro.tex"),
+            ("subimport", "\\subimport{chapters/}{intro}", "chapters/intro.tex"),
+            ("inputif", "\\InputIfFileExists{chapters/intro}{}{}", "chapters/intro.tex"),
+            ("nested", "\\import{chapters/}{intro}", "chapters/sec/part.tex"),
+        ] {
+            let owned = try project("owner-" + name, [
+                "a.tex": "\\documentclass{article}\n\\usepackage{import}\n\\begin{document}\n\(line)\n\\end{document}\n",
+                "b.tex": "\\documentclass{article}\n\\begin{document}\nB\n\\end{document}\n",
+                "chapters/intro.tex": "Intro\n\\subimport{sec/}{part}\n", "chapters/sec/part.tex": "Part\n",
+            ])
+            var resolver = TeXProjectResolver()
+            let target = try? resolver.resolve(active: owned.appendingPathComponent(chapter),
+                                               files: ["a.tex", "b.tex", "chapters/intro.tex", "chapters/sec/part.tex"].map { owned.appendingPathComponent($0) })
+            require(target?.lastPathComponent == "a.tex", "R11M-22 \(name): \(chapter) builds a.tex: \(String(describing: target))")
+        }
+
         // R5M-10: a .bib rewritten in place with its size and old time is parsed again;
         // an unchanged one is taken from the cache.
         let bibProject = try project("bib-stamp", [
@@ -312,7 +331,8 @@ enum WorkspaceModel {
 
         if failed { exit(1) }
         print("PASS submission resolver: lookup order, graphicspath per figure and group, linked names, draft parse cache, "
-              + "conditional and absent inputs gated on the build recorder, non-UTF-8 sources, stamped disk and .bib caches")
+              + "conditional and absent inputs gated on the build recorder, non-UTF-8 sources, stamped disk and .bib caches, "
+              + "build targets through imports")
     }
 }
 '''

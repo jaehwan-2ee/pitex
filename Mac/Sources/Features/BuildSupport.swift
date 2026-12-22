@@ -158,6 +158,9 @@ struct TeXProjectResolver {
         let graphicsPaths: [[String]]
         /// The list in force where the file ends, outside its groups.
         var graphicsPathAtEnd: SubmissionBundle.GraphicsPathInForce = .unknown
+        /// What `\import`, `\subimport` and `\InputIfFileExists` read: they own a
+        /// chapter as `\input` does (R11M-22). The submission reads them itself.
+        var importLinks: [RawLink] = []
     }
 
     /// A parse of a file on disk, or, with `source`, of an open tab's
@@ -221,6 +224,8 @@ struct TeXProjectResolver {
         }
         rawLinks += captures(addbibresourceRegex, in: commentFree).map { RawLink(name: $0, ext: "bib") }
         let graphics = SubmissionBundle.graphics(in: commentFree)
+        let importLinks = SubmissionBundle.references(in: text).imports.map { RawLink(name: $0.name, ext: "tex") }
+            + captures(inputIfFileExistsRegex, in: commentFree).map { RawLink(name: $0, ext: "tex") }
         return FileInfo(
             snapshot: parsed,
             isMain: hasDocumentClass,
@@ -228,7 +233,8 @@ struct TeXProjectResolver {
             rawLinks: rawLinks,
             graphics: graphics.references,
             graphicsPaths: graphics.graphicsPaths,
-            graphicsPathAtEnd: graphics.atEnd
+            graphicsPathAtEnd: graphics.atEnd,
+            importLinks: importLinks
         )
     }
 
@@ -310,6 +316,9 @@ struct TeXProjectResolver {
     )
     private static let subfileRegex = try? NSRegularExpression(
         pattern: #"\\subfile\s*\{([^}]+)\}"#
+    )
+    private static let inputIfFileExistsRegex = try? NSRegularExpression(
+        pattern: #"\\InputIfFileExists\*?\s*\{([^}]+)\}"#
     )
     private static let bibliographyRegex = try? NSRegularExpression(
         pattern: #"\\bibliography\s*\{([^}]+)\}"#
@@ -405,7 +414,9 @@ struct TeXProjectResolver {
         guard let info = fileInfo(file) else { return [] }
         var targets: [URL] = []
         var seenTargets = Set<URL>()
-        for link in info.rawLinks {
+        // shortcut: an import's name is looked up from main's and the file's folder, not
+        // the import path; a `\subimport` whose name has folders of its own may be missed.
+        for link in info.rawLinks + info.importLinks {
             if let target = linkTarget(of: link.name, ext: link.ext, in: file, base: base),
                seenTargets.insert(target).inserted { targets.append(target) }
         }
