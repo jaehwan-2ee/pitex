@@ -707,16 +707,26 @@ unsafe extern "C" fn exec_xelatex_generic(
     *fd = sockets[0 as ::core::ffi::c_int as usize];
     return pid;
 }
+/// The main file as the engine's command line takes it: a name that starts with
+/// a hyphen would be an option.
+unsafe fn file_argument(filename: *const ::core::ffi::c_char) -> std::ffi::CString {
+    let name = std::ffi::CStr::from_ptr(filename);
+    if *filename == b'-' as ::core::ffi::c_char {
+        return std::ffi::CString::new([b"./", name.to_bytes()].concat()).unwrap();
+    }
+    name.to_owned()
+}
 unsafe extern "C" fn exec_xelatex(
     mut engine_path: *mut ::core::ffi::c_char,
     mut filename: *const ::core::ffi::c_char,
     mut fd: *mut ::core::ffi::c_int,
 ) -> pid_t {
+    let filename = file_argument(filename);
     let mut args: [*mut ::core::ffi::c_char; 4] = [
         engine_path,
         b"-texpresso\0" as *const u8 as *const ::core::ffi::c_char
             as *mut ::core::ffi::c_char,
-        filename as *mut ::core::ffi::c_char,
+        filename.as_ptr() as *mut ::core::ffi::c_char,
         ::core::ptr::null_mut::<::core::ffi::c_char>(),
     ];
     let mut pid: pid_t = exec_xelatex_generic(
@@ -2934,6 +2944,21 @@ mod checkpoint_tests {
             assert_eq!(eng.fence_pos, 1);
             assert_eq!(eng.fences[0].entry, &raw mut entries[4]);
             assert_eq!(eng.fences[1].entry, &raw mut entries[3]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod command_line_tests {
+    use super::*;
+
+    #[test]
+    fn a_main_file_that_starts_with_a_hyphen_is_not_an_option() {
+        let argument = |name: &std::ffi::CStr| unsafe { file_argument(name.as_ptr()) };
+        assert_eq!(argument(c"-draft.tex").as_c_str(), c"./-draft.tex");
+        assert_eq!(argument(c"-texpresso").as_c_str(), c"./-texpresso");
+        for name in [c"main.tex", c"a-b.tex", c"./-draft.tex"] {
+            assert_eq!(argument(name).as_c_str(), name);
         }
     }
 }
