@@ -57,29 +57,68 @@ pub fn endpoint_url(server_url: &str) -> Result<String, LanguageToolFailure> {
 }
 
 /// Builds LanguageTool's `data` JSON annotation partitioning `source` into
-/// `{"text": ...}` for each UTF-8 byte range in `prose_ranges` and
-/// `{"markup": ...}` for everything else. Concatenating every fragment
-/// reproduces `source` byte-for-byte, so match UTF-16 offsets map directly
-/// back to `source`.
+/// `{"text": ...}` for the UTF-8 byte ranges in `prose_ranges`, with the
+/// whitespace between two of them, and `{"markup": ...}` for everything
+/// else. Markup after text reads as a space when it starts or ends with
+/// one, and as a paragraph break when it holds a blank line. Concatenating
+/// every fragment reproduces `source` byte-for-byte, so match UTF-16
+/// offsets map directly back to `source`.
 pub fn annotation_json(source: &str, prose_ranges: &[Range<usize>]) -> String {
     let total = source.len();
+    let is_space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
     let mut items: Vec<serde_json::Value> = Vec::new();
+    // Where the text item being built starts; it runs to `cursor`.
+    let mut text_from: Option<usize> = None;
     let mut cursor = 0usize;
     for range in prose_ranges {
         let start = range.start.clamp(cursor, total);
         let end = range.end.clamp(start, total);
-        if start > cursor {
-            items.push(serde_json::json!({ "markup": &source[cursor..start] }));
+        if end == start {
+            continue;
         }
-        if end > start {
-            items.push(serde_json::json!({ "text": &source[start..end] }));
+        let gap = &source.as_bytes()[cursor..start];
+        if text_from.is_none() || !gap.iter().all(|&b| is_space(b)) {
+            if let Some(from) = text_from.take() {
+                items.push(serde_json::json!({ "text": &source[from..cursor] }));
+                if !gap.is_empty() {
+                    let mut markup = serde_json::json!({ "markup": &source[cursor..start] });
+                    if has_blank_line(gap) {
+                        markup["interpretAs"] = "\n\n".into();
+                    } else if is_space(gap[0]) || is_space(gap[gap.len() - 1]) {
+                        markup["interpretAs"] = " ".into();
+                    }
+                    items.push(markup);
+                }
+            } else if !gap.is_empty() {
+                items.push(serde_json::json!({ "markup": &source[cursor..start] }));
+            }
+            text_from = Some(start);
         }
         cursor = end;
+    }
+    if let Some(from) = text_from {
+        items.push(serde_json::json!({ "text": &source[from..cursor] }));
     }
     if cursor < total {
         items.push(serde_json::json!({ "markup": &source[cursor..total] }));
     }
     serde_json::json!({ "annotation": items }).to_string()
+}
+
+/// Whether two line ends in `gap` have only spaces and tabs between them.
+fn has_blank_line(gap: &[u8]) -> bool {
+    let mut breaks = 0;
+    for (i, &b) in gap.iter().enumerate() {
+        if ends_line(gap, i) {
+            breaks += 1;
+            if breaks == 2 {
+                return true;
+            }
+        } else if !matches!(b, b' ' | b'\t' | b'\r') {
+            breaks = 0;
+        }
+    }
+    false
 }
 
 /// Builds the `application/x-www-form-urlencoded` POST body.

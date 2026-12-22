@@ -1147,6 +1147,10 @@ struct SnapshotScan {
     extra_links: Vec<(String, &'static str)>,
     /// `(is_sub, dir, name)` from `\import`/`\subimport`/`\includefrom`/`\inputfrom`.
     import_links: Vec<(bool, String, String)>,
+    /// The `.tex` inputs the parser does not record (brace-less `\input`,
+    /// `\InputIfFileExists`, the `\import` family as `dir/name`): offset,
+    /// name, and whether it is relative to the reading file's folder.
+    tex_inputs: Vec<(usize, String, bool)>,
     /// Every `\graphicspath` directory, from all declarations.
     graphics_paths: Vec<String>,
     /// Each `\graphicspath` declaration in source order, at its offset.
@@ -1479,22 +1483,20 @@ impl TeXProjectResolver {
                     .map(|m| (m, "tex")),
             );
         }
+        let mut inputs = Vec::new();
         if need_input_if {
-            scan.extra_links.extend(
-                Self::captures(r"\\InputIfFileExists\s*\{([^}]+)\}", &stripped)
-                    .into_iter()
-                    .map(|m| (m, "tex")),
-            );
+            inputs.extend(Self::captures_at(r"\\InputIfFileExists\s*\{([^}]+)\}", &stripped));
         }
         if need_plain_input {
-            scan.extra_links.extend(
-                Self::captures(r#"\\input[ \t]+((?:"[^"\r\n]*"|[^\s{}%\\"])+)"#, &stripped)
-                    .into_iter()
-                    .map(|m| (m, "tex")),
-            );
+            inputs.extend(Self::captures_at(r#"\\input[ \t]+((?:"[^"\r\n]*"|[^\s{}%\\"])+)"#, &stripped));
+        }
+        for (at, name) in inputs {
+            scan.tex_inputs.push((at, name.clone(), false));
+            scan.extra_links.push((name, "tex"));
         }
         if need_import {
-            for (is_sub, dir, name) in Self::import_captures(&stripped) {
+            for (at, is_sub, dir, name) in Self::import_captures(&stripped) {
+                scan.tex_inputs.push((at, Path::new(&dir).join(&name).to_string_lossy().into_owned(), is_sub));
                 scan.import_links.push((is_sub, dir, name));
             }
         }
@@ -1565,7 +1567,7 @@ impl TeXProjectResolver {
         })
     }
 
-    fn import_captures(text: &str) -> Vec<(bool, String, String)> {
+    fn import_captures(text: &str) -> Vec<(usize, bool, String, String)> {
         thread_local! {
             static IMPORT_RE: regex::Regex = regex::Regex::new(
                 r"\\(sub)?(?:import|includefrom|inputfrom)\b\*?\s*\{([^}]*)\}\s*\{([^}]+)\}"
@@ -1573,7 +1575,10 @@ impl TeXProjectResolver {
         }
         IMPORT_RE.with(|re| {
             re.captures_iter(text)
-                .map(|c| (c.get(1).is_some(), c[2].trim().to_string(), c[3].trim().to_string()))
+                .map(|c| {
+                    let at = c.get(0).map_or(0, |m| m.start());
+                    (at, c.get(1).is_some(), c[2].trim().to_string(), c[3].trim().to_string())
+                })
                 .collect()
         })
     }
@@ -4992,13 +4997,22 @@ impl WorkspaceModel {
         let mut paths = HashMap::new();
         let mut snapshots = Vec::new();
         for file in files {
-            let Some(mut snapshot) = self.project_resolver.snapshot(&file).cloned() else { continue };
+            let Some((_, snapshot, scan)) = self.project_resolver.snapshot_entry(&file) else { continue };
+            let (mut snapshot, scan) = (snapshot.as_ref().clone(), scan.clone());
             // The index joins targets as written; name the file each one
             // resolves to, which a symlink or a case variant would miss.
             for include in &mut snapshot.includes {
                 if let Some(target) = TeXProjectResolver::link_target(&file, &base, &include.target, "tex") {
                     include.target = index_source_id(&target);
                 }
+            }
+            let own = file.parent().unwrap_or(&base);
+            for (at, name, from_own) in &scan.tex_inputs {
+                let dirs = if *from_own { [own, &base] } else { [&base, own] };
+                let include = TeXProjectResolver::named_target(&dirs, name, "tex").and_then(|target| {
+                    language_core::IncludeRecord::new(index_source_id(&target), language_core::SourceRange::new(*at as i64, 0).ok()?).ok()
+                });
+                snapshot.includes.extend(include);
             }
             for resource in &mut snapshot.bibliography_resources {
                 if let Some(target) = TeXProjectResolver::link_target(&file, &base, resource, "bib") {
@@ -5936,13 +5950,30 @@ impl WorkspaceModel {
     }
 
     /// Rename Label, second step, which reads and parses every file and so
-    /// runs off the main thread: the `inputs` that use label `old`.
+    /// runs off the main thread: the `inputs` that use label `old`, and
+    /// those not UTF-8 whose bytes hold it, which the rewrite then names as
+    /// files it could not read.
     pub fn files_using_label(inputs: Vec<(PathBuf, Option<String>)>, old: &str) -> Vec<PathBuf> {
+        if old.is_empty() {
+            return Vec::new();
+        }
         inputs
             .into_iter()
             .filter(|(url, live)| {
-                let text = live.clone().or_else(|| read_text_capped(url));
-                text.is_some_and(|text| !ProjectLanguageIndex::label_key_ranges(&text, old).is_empty())
+                let disk;
+                let bytes = match live {
+                    Some(text) => text.as_bytes(),
+                    None => match read_bytes_capped(url, MAX_TEXT_BYTES) {
+                        Some(read) => {
+                            disk = read;
+                            &disk
+                        }
+                        None => return false,
+                    },
+                };
+                bytes.windows(old.len()).any(|window| window == old.as_bytes())
+                    && std::str::from_utf8(bytes)
+                        .map_or(true, |text| !ProjectLanguageIndex::label_key_ranges(text, old).is_empty())
             })
             .map(|(url, _)| url)
             .collect()

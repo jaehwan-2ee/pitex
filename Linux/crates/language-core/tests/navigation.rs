@@ -381,6 +381,38 @@ fn rename_label_covers_hyperref_and_both_crefrange_arguments() {
     );
 }
 
+#[test]
+fn keys_in_the_option_of_a_begin_are_indexed_and_renamed() {
+    let source = "\\begin{theorem}\\label{thm:1}T\\end{theorem}\n\
+                  \\begin{proof}[Proof of \\ref{thm:1}, see \\cite{k}]P\\end{proof}\n\
+                  \\begin{figure}[h]\\caption{C}\\label{fig:a}\\end{figure}\n\
+                  \\begin{lstlisting}[label=lst:a, caption={After \\ref{thm:1}}]\n\
+                  \\ref{thm:1} \\section{Code}\n\
+                  \\end{lstlisting}\n\
+                  \\begin{lstlisting}\n[label=lst:b, caption={\\ref{thm:1}}]\n\\end{lstlisting}\n";
+    let (text, count) = ProjectLanguageIndex::rename_label(source, "thm:1", "thm:main");
+    assert_eq!(count, 3);
+    assert!(text.contains("[Proof of \\ref{thm:main}, see \\cite{k}]"), "{text}");
+    assert!(text.contains("caption={After \\ref{thm:main}}]\n\\ref{thm:1} "), "{text}");
+    // A verbatim environment's option is on its `\begin` line; the next line is printed.
+    assert!(text.ends_with("\\begin{lstlisting}\n[label=lst:b, caption={\\ref{thm:1}}]\n\\end{lstlisting}\n"), "{text}");
+    let snapshot = LanguageFileSnapshot::parse_structure("a.tex", 0, source, TeXDialect::Latex).unwrap();
+    let keys: Vec<(ReferenceKind, &str)> = snapshot.references.iter().map(|r| (r.kind, r.key.as_str())).collect();
+    assert_eq!(
+        keys,
+        [
+            (ReferenceKind::Label, "thm:1"),
+            (ReferenceKind::Reference, "thm:1"),
+            (ReferenceKind::Citation, "k"),
+            (ReferenceKind::Label, "fig:a"),
+            (ReferenceKind::Label, "lst:a"),
+            (ReferenceKind::Reference, "thm:1"),
+        ]
+    );
+    // The listing's body stays printed text.
+    assert!(snapshot.outline.is_empty());
+}
+
 /// One span per key, so an editor can replace each key on its own.
 #[test]
 fn label_key_ranges_are_the_keys_a_rename_replaces() {

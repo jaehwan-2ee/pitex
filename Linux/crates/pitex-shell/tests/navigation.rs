@@ -282,6 +282,28 @@ fn rename_label_names_a_file_it_could_not_write() {
 }
 
 #[test]
+fn rename_label_names_a_chapter_that_is_not_utf8_and_leaves_it_alone() {
+    let dir = temp_dir("rename-latin1");
+    let main = write(&dir.0.join("main.tex"), "\\section{A}\\label{sec:old}\n");
+    let other = write(&dir.0.join("other.tex"), "\\ref{sec:old}\n");
+    let latin1 = b"Caf\xe9 \\ref{sec:old}\n";
+    let chapter = write(&dir.0.join("chapter.tex"), "");
+    std::fs::write(&chapter, latin1).unwrap();
+    let unrelated = write(&dir.0.join("unrelated.tex"), "");
+    std::fs::write(&unrelated, b"Caf\xe9 \\ref{sec:other}\n").unwrap();
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(dir.0.clone());
+    model.project_files = vec![main.clone(), chapter.clone(), other.clone(), unrelated.clone()];
+    activate(&mut model, &main);
+
+    let done = model.rename_label("sec:old", "sec:new", None).unwrap();
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "\\ref{sec:new}\n");
+    assert_eq!(done.failed, [chapter.clone()], "the chapter that may use the label must be named");
+    assert_eq!(std::fs::read(&chapter).unwrap(), latin1, "a file that is not UTF-8 is never rewritten");
+    assert_eq!((done.files, done.matches), (2, 2));
+}
+
+#[test]
 fn quick_open_lists_project_source_files_by_relative_path() {
     let dir = temp_dir("quickopen");
     let main = write(&dir.0.join("main.tex"), "");
