@@ -573,7 +573,9 @@ private enum LanguageParser {
                     || ["include", "input", "subfile", "label", "bibitem", "begin", "bibliography", "addbibresource"]
                         .contains(command) else {
                 // `\lstinputlisting[label=lst:a]{…}`: a `label=` option defines a label.
-                _ = try collectOptionLabels(bytes, from: index < bytes.count && bytes[index] == 42 ? index + 1 : index, into: &result)
+                if !printedLabelOptions.contains(command) {
+                    try collectOptionLabels(bytes, from: index < bytes.count && bytes[index] == 42 ? index + 1 : index, to: bytes.count, into: &result)
+                }
                 continue
             }
             if index < bytes.count, bytes[index] == 42 { index += 1 }
@@ -649,10 +651,13 @@ private enum LanguageParser {
             case "bibliography", "addbibresource":
                 result.bibliographyResources += keys
             case "begin":
-                index = try collectOptionLabels(bytes, from: index, into: &result)
-                guard verbatimNames.contains(value) else { break }
                 let marker = Array(("\\end{" + value + "}").utf8)
-                if let end = find(marker, in: bytes, from: index) { index = end + marker.count }
+                let end = verbatimNames.contains(value) ? find(marker, in: bytes, from: index) : nil
+                // The options are scanned on: they may hold a `\ref`, and an equation may start with a lone `[`.
+                if !printedLabelOptions.contains(value) {
+                    try collectOptionLabels(bytes, from: index, to: end ?? bytes.count, into: &result)
+                }
+                if let end { index = end + marker.count }
             default: break
             }
         }
@@ -775,20 +780,28 @@ private enum LanguageParser {
         return result
     }
 
+    /// Where a `label=` option is text to print, not a `\label`: enumitem's item marks
+    /// (`\begin{itemize}[label=--]`) and the frame titles of fancyvrb and minted.
+    private static let printedLabelOptions: Set<String> = [
+        "itemize", "itemize*", "enumerate", "enumerate*", "description", "description*",
+        "Verbatim", "Verbatim*", "BVerbatim", "LVerbatim", "VerbatimInput", "BVerbatimInput", "LVerbatimInput",
+        "minted", "inputminted",
+    ]
+
     /// Records the `label=key` (or `label={key}`) entry of each `[…]` group
-    /// from `start` (`\begin{lstlisting}[label=lst:a]`) as a label whose
-    /// range is the key, and returns the offset after the last group.
-    private static func collectOptionLabels(_ bytes: [UInt8], from start: Int, into result: inout Parsed) throws -> Int {
+    /// in `start..<limit` (`\begin{lstlisting}[label=lst:a]`) as a label whose
+    /// range is the key.
+    private static func collectOptionLabels(_ bytes: [UInt8], from start: Int, to limit: Int, into result: inout Parsed) throws {
         var cursor = start
         while true {
             var open = cursor
-            while open < bytes.count, isWhitespace(bytes[open]) { open += 1 }
-            guard open < bytes.count, bytes[open] == 91 else { break }
+            while open < limit, isWhitespace(bytes[open]) { open += 1 }
+            guard open < limit, bytes[open] == 91 else { break }
             var p = open + 1, brackets = 1, braces = 0
             var close: Int?
-            while p < bytes.count {
+            while p < limit {
                 switch bytes[p] {
-                case 92 where p + 1 < bytes.count: p += 2; continue
+                case 92 where p + 1 < limit: p += 2; continue
                 case 37: p = TeXSourceScan.contentEnd(bytes, from: p); continue
                 case 123: braces += 1
                 case 125: braces = max(braces - 1, 0)
@@ -837,7 +850,7 @@ private enum LanguageParser {
                             trim()
                         }
                         let key = text(bytes, lower, upper)
-                        if !key.isEmpty, !key.contains(where: { "#\\,".contains($0) || $0.isWhitespace }) {
+                        if key.contains(where: { $0.isLetter || $0.isNumber }), !key.contains(where: { "#\\,$".contains($0) || $0.isWhitespace }) {
                             let range = try SourceRange(utf8Offset: lower, utf8Length: upper - lower)
                             result.references.append(try ReferenceRecord(kind: .label, key: key, range: range))
                             result.minimap.append(MinimapRange(kind: .definition, range: range))
@@ -849,7 +862,6 @@ private enum LanguageParser {
             }
             cursor = close + 1
         }
-        return cursor
     }
 
     /// Skips `[…]` optional arguments (and whitespace before each), so
