@@ -314,6 +314,12 @@ pub unsafe extern "C" fn print_char(mut s: int32_t) {
             return;
         }
     }
+    // pdfTeX writes each byte unchanged. A byte that does not count towards the
+    // line length keeps a UTF-8 sequence on one line of the log.
+    if s >= 128 && s < 256 && crate::xetex_main_main::byte_characters {
+        print_raw_char(s as UTF16_code, false);
+        return;
+    }
     if s < 32 as int32_t && !doing_special {
         print_raw_char('^' as i32 as UTF16_code, true_0 != 0);
         print_raw_char('^' as i32 as UTF16_code, true_0 != 0);

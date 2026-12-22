@@ -536,21 +536,30 @@ impl Interpreter {
             })
             .find(|a| a.len() == 4)
             .unwrap_or(vec![0., 0., 100., 100.]);
-        let l = *opts.get("llx").unwrap_or(&bbox[0]);
-        let b = *opts.get("lly").unwrap_or(&bbox[1]);
-        let r = *opts.get("urx").unwrap_or(&bbox[2]);
-        let t = *opts.get("ury").unwrap_or(&bbox[3]);
+        // Like xdvipdfmx, which converts with Ghostscript's -dEPSCrop, the
+        // given box is relative to the lower left of the file's BoundingBox.
+        // Ghostscript does not see a box at the end of the file.
+        let at_end = text
+            .lines()
+            .find_map(|l| l.strip_prefix("%%BoundingBox:"))
+            .is_some_and(|l| l.trim() == "(atend)");
+        let (left, bottom) = if at_end { (0., 0.) } else { (bbox[0], bbox[1]) };
+        let l = left + opts.get("llx").copied().unwrap_or(0.);
+        let b = bottom + opts.get("lly").copied().unwrap_or(0.);
+        let r = left + opts.get("urx").copied().unwrap_or(bbox[2] - bbox[0]);
+        let t = bottom + opts.get("ury").copied().unwrap_or(bbox[3] - bbox[1]);
         if r <= l || t <= b {
             return Err("rangecheck: EPS bounding box".into());
         }
-        let sx = opts
-            .get("rwi")
-            .map(|v| v / 10. / (r - l))
+        // Either of rwi and rhi alone scales both directions.
+        let rw = opts.get("rwi").map(|v| v / 10. / (r - l));
+        let rh = opts.get("rhi").map(|v| v / 10. / (t - b));
+        let sx = rw
+            .or(rh)
             .or_else(|| opts.get("hscale").map(|v| v / 100.))
             .unwrap_or(1.);
-        let sy = opts
-            .get("rhi")
-            .map(|v| v / 10. / (t - b))
+        let sy = rh
+            .or(rw)
             .or_else(|| opts.get("vscale").map(|v| v / 100.))
             .unwrap_or(sx);
         let angle = opts.get("angle").copied().unwrap_or(0.).to_radians();
@@ -2188,6 +2197,24 @@ mod tests {
         let result = i.special("pst: 0 0 20 20 rectfill mystery", 0., 0., |_| None);
         assert!(result.unwrap_err().contains("mystery"));
         assert!(i.output.is_empty());
+    }
+    #[test]
+    fn eps_box_is_relative_to_bounding_box_origin() {
+        let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 50 40 410 302\n%%EndComments\n50 40 180 262 rectfill\n";
+        for (special, corner) in [
+            ("PSfile=\"g.eps\" llx=0 lly=0 urx=360 ury=262", "10.000000 20.000000 m"),
+            ("PSfile=\"g.eps\" urx=360 ury=262", "10.000000 20.000000 m"),
+            ("PSfile=\"g.eps\" llx=30 lly=10 urx=200 ury=200 clip", "-20.000000 10.000000 m"),
+            ("PSfile=\"g.eps\" llx=0 lly=0 urx=360 ury=262 rhi=5240", "370.000000 544.000000 l"),
+        ] {
+            let mut i = Interpreter::new();
+            let p = i.special(special, 10., 20., |_| Some(eps.to_vec())).unwrap().unwrap();
+            assert!(p.contains(corner), "{special}: {p}");
+        }
+        let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: (atend)\n50 40 180 262 rectfill\n%%BoundingBox: 50 40 410 302\n";
+        let mut i = Interpreter::new();
+        let p = i.special("PSfile=\"g.eps\" llx=0 lly=0 urx=360 ury=262", 10., 20., |_| Some(eps.to_vec())).unwrap().unwrap();
+        assert!(p.contains("60.000000 60.000000 m"), "{p}");
     }
     #[test]
     fn bounded_execution() {

@@ -202,7 +202,7 @@ driver/main.rs	fn readlink	03e42908a1
 driver/main.rs	fn release	b2098013f6 b2098013f6 b2098013f6 b2098013f6
 driver/main.rs	fn resolve	0817594aec 1685576077 2f000a4484 3fbc1e61bc 44debf643f 4ac4e55149 6442a5ca4f 92ef039aa9 96ed520f59 99086ff9f7 b2098013f6 b2098013f6 bbe5ba2968 be843810dc f6fc370274
 driver/main.rs	fn signal	661d093239 dc641fc402
-driver/main.rs	fn stat_equal	efa50b2ab3 efa50b2ab3
+driver/main.rs	fn stat_equal	efa50b2ab3 efa50b2ab3 efa50b2ab3 efa50b2ab3
 driver/main.rs	fn write_file	b2098013f6 b2098013f6 b2098013f6
 driver/main.rs	static cfg	b2098013f6 b2098013f6 b2098013f6 b2098013f6 ed0c7bc683 ed0c7bc683
 driver/main.rs	struct C2RustUnnamed	60ed390eb3

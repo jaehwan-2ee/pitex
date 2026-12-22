@@ -259,3 +259,86 @@ pub unsafe fn fonts(
         pdfw_import_redirect(imp, (*reference).u.ref_0.num, output_font);
     }
 }
+/// Where `pdf:image` draws an XObject, as dvipdfmx's `scale_to_fit`: the part
+/// that `bbox` selects (in the image's bp, or the page's user space) fills the
+/// width and height. Returns the matrix applied before the reference point and
+/// that part as a rectangle in the XObject's space, for `clip`.
+pub unsafe fn image_placement(
+    pdf: bool,
+    natural: [f64; 4],
+    bbox: Option<[f64; 4]>,
+    width: f64,
+    height: f64,
+    matrix: Option<mat>,
+) -> (mat, [f64; 4]) {
+    let bbox = bbox.filter(|b| b[2] > b[0] && b[3] > b[1]);
+    let part = bbox.unwrap_or(natural);
+    let (pw, ph) = (part[2] - part[0], part[3] - part[1]);
+    let (sx, sy) = if matrix.is_none() && width > 0. && height > 0. {
+        (width / pw, height / ph)
+    } else if matrix.is_none() && width > 0. {
+        (width / pw, width / pw)
+    } else if matrix.is_none() && height > 0. {
+        (height / ph, height / ph)
+    } else if !pdf && bbox.is_some() {
+        // Without a size, dvipdfmx draws the whole raster at the bbox's size.
+        (pw / natural[2], ph / natural[3])
+    } else {
+        (1., 1.)
+    };
+    // With a matrix and no bbox, a PDF page keeps its own origin.
+    let origin = if matrix.is_some() && bbox.is_none() { [0., 0.] } else { [part[0], part[1]] };
+    let mut place = mat_mul(
+        mat_translate(-origin[0], -origin[1]),
+        mat { a: sx, b: 0., c: 0., d: sy, e: 0., f: 0. },
+    );
+    if let Some(m) = matrix {
+        place = mat_mul(place, m);
+    }
+    if pdf {
+        return (place, part);
+    }
+    // A raster image is drawn in the unit square.
+    let (w, h) = (natural[2], natural[3]);
+    (
+        mat_mul(mat { a: w, b: 0., c: 0., d: h, e: 0., f: 0. }, place),
+        [part[0] / w, part[1] / h, part[2] / w, part[3] / h],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn point(m: mat, x: f64, y: f64) -> [f64; 2] {
+        [x * m.a + y * m.c + m.e, x * m.b + y * m.d + m.f]
+    }
+    fn near(a: [f64; 2], b: [f64; 2]) -> bool {
+        (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9
+    }
+    #[test]
+    fn image_bbox_selects_the_part_that_fills_the_size() {
+        unsafe {
+            // A 120 x 80 bp raster trimmed to 20 15 115 70, then 190 bp wide.
+            let (m, r) = image_placement(false, [0., 0., 120., 80.], Some([20., 15., 115., 70.]), 190., 0., None);
+            assert!(near(point(m, r[0], r[1]), [0., 0.]));
+            assert!(near(point(m, r[2], r[3]), [190., 110.]));
+            assert!(near(point(m, 0., 0.), [-40., -30.]));
+            // No size: like dvipdfmx, the whole raster gets the part's size.
+            let (m, r) = image_placement(false, [0., 0., 120., 80.], Some([20., 15., 115., 70.]), 0., 0., None);
+            assert!(near(point(m, r[0], r[1]), [0., 0.]));
+            assert!(near(point(m, 1., 1.), [95. * 100. / 120., 55. * 65. / 80.]));
+            // A PDF page with its box at 100 100 and a bbox in its user space.
+            let (m, r) = image_placement(true, [100., 100., 300., 200.], Some([150., 120., 250., 170.]), 50., 0., None);
+            assert_eq!(r, [150., 120., 250., 170.]);
+            assert!(near(point(m, 150., 120.), [0., 0.]));
+            assert!(near(point(m, 250., 170.), [50., 25.]));
+            // Without a bbox the whole image fills the size, as before.
+            let (m, r) = image_placement(false, [0., 0., 120., 80.], None, 60., 0., None);
+            assert_eq!(r, [0., 0., 1., 1.]);
+            assert!(near(point(m, 1., 1.), [60., 40.]));
+            let (m, _) = image_placement(true, [100., 100., 300., 200.], None, 0., 50., None);
+            assert!(near(point(m, 100., 100.), [0., 0.]));
+            assert!(near(point(m, 300., 200.), [100., 50.]));
+        }
+    }
+}

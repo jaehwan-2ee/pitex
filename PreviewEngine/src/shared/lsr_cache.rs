@@ -1,10 +1,12 @@
 // Original Pitex ls-R hash-table cache: persists the parsed TeX Live file
 // index under PITEX_PREVIEW_CACHE and maps it read-only across helper and
 // engine processes so warm-cache sessions skip kpsewhich and ls-R parsing.
+// Also finds files in the directories kpathsea searches without an ls-R.
 // Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
 
 #[cfg(unix)]
 mod unix {
+    use std::collections::{HashMap, HashSet};
     use std::ffi::{CString, OsStr};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
@@ -15,12 +17,15 @@ mod unix {
     use std::ptr;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    const CACHE_FILENAME: &str = "lsr-index-v1.bin";
-    const MAGIC: [u8; 8] = *b"PITXLSR1";
+    const CACHE_FILENAME: &str = "lsr-index-v2.bin";
+    const MAGIC: [u8; 8] = *b"PITXLSR2";
     const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
     const MAX_POW: u32 = 26;
+    /// shortcut: a TEXINPUTS or TEXMFHOME tree is read up to this many directories;
+    /// raise it if a real tree is larger.
+    const MAX_TREE_DIRS: usize = 20_000;
     const CELL_BYTES: usize = 16;
-    const HEADER_BYTES: usize = 8 + 8 + 4 + 4 + 8 + 8 + 8 + 8 + (8 * 5 + 4 + 4);
+    const HEADER_BYTES: usize = 8 + 8 + 4 + 4 + 8 + 8 + 8 + 8 + (8 * 5 + 4 + 4 + 4);
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -42,6 +47,8 @@ mod unix {
         pub entries_ptr: *const u8,
         pub entries_len: i32,
         pub lsr_env: Vec<u8>,
+        /// kpsewhich's expansion of `$TEXMF:!!:$TEXINPUTS`, for `UserTrees`.
+        pub search: Vec<u8>,
     }
 
     impl Drop for MappedLsrCache {
@@ -175,7 +182,7 @@ mod unix {
         (v + 15) & !15
     }
 
-    /// Maps `<cache_dir>/lsr-index-v1.bin` read-only if it is intact and every
+    /// Maps `<cache_dir>/lsr-index-v2.bin` read-only if it is intact and every
     /// recorded input (`kpsewhich`, environment, and all `ls-R` files) matches.
     pub fn try_load(cache_dir: &Path, expected_lsr_env: Option<&[u8]>) -> Option<MappedLsrCache> {
         let path = cache_dir.join(CACHE_FILENAME);
@@ -211,6 +218,7 @@ mod unix {
             entries_ptr: ptr::null(),
             entries_len: 0,
             lsr_env: Vec::new(),
+            search: Vec::new(),
         };
         let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, file_len) };
         if bytes.get(0..8)? != MAGIC {
@@ -229,6 +237,7 @@ mod unix {
         let kpse_stamp = read_stamp(bytes, &mut off)?;
         let kpse_path_len = read_u32(bytes, &mut off)? as usize;
         let lsr_count = read_u32(bytes, &mut off)? as usize;
+        let search_len = read_u32(bytes, &mut off)? as usize;
 
         if pow < 1
             || pow > MAX_POW
@@ -251,6 +260,8 @@ mod unix {
         }
         let kpse_path_bytes = bytes.get(off..off.checked_add(kpse_path_len)?)?;
         off += kpse_path_len;
+        mapped.search = bytes.get(off..off.checked_add(search_len)?)?.to_vec();
+        off += search_len;
 
         let expected_list: Option<Vec<&[u8]>> = expected_lsr_env.map(|raw| {
             raw.split(|&b| b == b'\n')
@@ -306,12 +317,13 @@ mod unix {
         Some(mapped)
     }
 
-    /// Atomically writes the parsed `ls-R` hash table to `<cache_dir>/lsr-index-v1.bin`.
+    /// Atomically writes the parsed `ls-R` hash table to `<cache_dir>/lsr-index-v2.bin`.
     /// Each entry in `lsr_inputs` carries the file stamp observed *before* parsing;
     /// if any file changed during parsing, the write is skipped to avoid caching stale data.
     pub fn save(
         cache_dir: &Path,
         lsr_inputs: &[(Vec<u8>, FileStamp)],
+        search: &[u8],
         pow: i32,
         count: i32,
         cells: &[u8],
@@ -349,9 +361,13 @@ mod unix {
         let Ok(kpse_path_len) = u32::try_from(kpse_bytes.len()) else {
             return false;
         };
+        let Ok(search_len) = u32::try_from(search.len()) else {
+            return false;
+        };
 
         let mut meta_buf = Vec::new();
         meta_buf.extend_from_slice(kpse_bytes);
+        meta_buf.extend_from_slice(search);
         for (pbytes, pre_stamp) in lsr_inputs {
             let Some(post_stamp) = stamp_of(Path::new(OsStr::from_bytes(pbytes))) else {
                 return false;
@@ -397,13 +413,14 @@ mod unix {
         write_stamp(&mut header, kpse_stamp);
         header.extend_from_slice(&kpse_path_len.to_le_bytes());
         header.extend_from_slice(&(lsr_inputs.len() as u32).to_le_bytes());
+        header.extend_from_slice(&search_len.to_le_bytes());
         debug_assert_eq!(header.len(), HEADER_BYTES);
 
         if fs::create_dir_all(cache_dir).is_err() {
             return false;
         }
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = cache_dir.join(format!("lsr-index-v1.{}.{}.tmp", std::process::id(), seq));
+        let tmp = cache_dir.join(format!("lsr-index-v2.{}.{}.tmp", std::process::id(), seq));
         let zeros = [0u8; 16];
         let write_ok = (|| -> std::io::Result<()> {
             let mut f = OpenOptions::new()
@@ -428,7 +445,173 @@ mod unix {
             let _ = fs::remove_file(&tmp);
             return false;
         }
+        let _ = fs::remove_file(cache_dir.join("lsr-index-v1.bin"));
         true
+    }
+
+    /// One searched directory. `//` reads the whole tree below it once; without it
+    /// a name is looked up in place.
+    struct UserTree {
+        root: PathBuf,
+        recursive: bool,
+        /// File name to every path with that name, in search order.
+        files: HashMap<Vec<u8>, Vec<PathBuf>>,
+        /// Directories read, with their times, to notice a later change.
+        directories: Vec<(PathBuf, Option<(i64, i64)>)>,
+    }
+
+    fn directory_time(path: &Path) -> Option<(i64, i64)> {
+        let meta = fs::metadata(path).ok()?;
+        meta.is_dir().then(|| (meta.mtime(), meta.mtime_nsec()))
+    }
+
+    /// kpathsea looks in tex/{xelatex,latex,xetex,generic} before the rest of tex/.
+    fn format_rank(root: &Path, file: &Path) -> usize {
+        let Ok(path) = file.strip_prefix(root) else { return 4 };
+        let mut parts = path.components().map(|part| part.as_os_str().as_bytes());
+        if parts.next() != Some(b"tex") { return 4; }
+        let format = parts.next().unwrap_or_default();
+        [b"xelatex" as &[u8], b"latex", b"xetex", b"generic"].iter().position(|name| *name == format).unwrap_or(4)
+    }
+
+    impl UserTree {
+        fn read(root: PathBuf, recursive: bool, texmf: bool) -> Self {
+            let mut tree = Self { root, recursive, files: HashMap::new(), directories: Vec::new() };
+            if !recursive { return tree; }
+            let mut visited = HashSet::new();
+            let mut pending = vec![tree.root.clone()];
+            while let Some(directory) = pending.pop() {
+                if tree.directories.len() >= MAX_TREE_DIRS { break; }
+                tree.directories.push((directory.clone(), directory_time(&directory)));
+                let Ok(meta) = fs::metadata(&directory) else { continue };
+                if !visited.insert((meta.dev(), meta.ino())) { continue; }
+                let Ok(entries) = fs::read_dir(&directory) else { continue };
+                let mut entries: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+                entries.sort();
+                let mut children = Vec::new();
+                for path in entries {
+                    let Some(name) = path.file_name().map(OsStrExt::as_bytes) else { continue };
+                    // kpathsea never enters a hidden directory.
+                    if name.starts_with(b".") { continue; }
+                    let Ok(meta) = fs::metadata(&path) else { continue };
+                    if meta.is_dir() {
+                        if !(texmf && directory == tree.root && matches!(name, b"doc" | b"source")) { children.push(path); }
+                    } else if meta.is_file() {
+                        tree.files.entry(name.to_vec()).or_default().push(path);
+                    }
+                }
+                pending.extend(children.into_iter().rev());
+            }
+            if texmf {
+                for paths in tree.files.values_mut() { paths.sort_by_key(|path| format_rank(&tree.root, path)); }
+            }
+            tree
+        }
+
+        fn find(&self, name: &[u8]) -> Option<PathBuf> {
+            if !self.recursive {
+                let path = self.root.join(OsStr::from_bytes(name));
+                return path.is_file().then_some(path);
+            }
+            let base = name.rsplit(|&byte| byte == b'/').next()?;
+            // Path::ends_with compares whole components, so `sub/a.sty` needs that folder.
+            self.files.get(base)?.iter().find(|path| path.ends_with(OsStr::from_bytes(name)) && path.is_file()).cloned()
+        }
+
+        /// kpathsea's second search, without regard to case in the file name.
+        fn find_ignoring_case(&self, name: &[u8]) -> Option<PathBuf> {
+            let at = name.iter().rposition(|&byte| byte == b'/').map_or(0, |slash| slash + 1);
+            let (folder, base) = (Path::new(OsStr::from_bytes(&name[..at])), &name[at..]);
+            let matches = |path: &Path| {
+                path.file_name().is_some_and(|found| found.as_bytes().eq_ignore_ascii_case(base))
+                    && path.parent().is_some_and(|parent| parent.ends_with(folder))
+                    && path.is_file()
+            };
+            if !self.recursive {
+                let entries = fs::read_dir(self.root.join(folder)).ok()?;
+                return entries.flatten().map(|entry| entry.path()).filter(|path| matches(path)).min();
+            }
+            self.files.iter().filter(|(found, _)| found.eq_ignore_ascii_case(base))
+                .flat_map(|(_, paths)| paths).filter(|path| matches(path)).min().cloned()
+        }
+    }
+
+    /// The directories kpathsea searches on disk: the TEXMF trees without an `ls-R`
+    /// (`~/texmf`) and the TEXINPUTS entries, before or after the system trees.
+    pub struct UserTrees {
+        before: Vec<UserTree>,
+        texmf: Vec<UserTree>,
+        after: Vec<UserTree>,
+        search: Vec<u8>,
+        system: Vec<u8>,
+    }
+
+    fn trimmed(path: &[u8]) -> &[u8] {
+        let mut path = path.strip_prefix(b"!!").unwrap_or(path);
+        while path.len() > 1 && path.ends_with(b"/") { path = &path[..path.len() - 1]; }
+        path
+    }
+
+    impl UserTrees {
+        /// `search` holds kpsewhich's expansion of `$TEXMF:!!:$TEXINPUTS`; `system`
+        /// lists the `ls-R` files the index was read from.
+        pub fn read(search: &[u8], system: &[u8]) -> Self {
+            let mut texmf: Vec<&[u8]> = search.split(|&byte| byte == b':').collect();
+            let inputs = match texmf.iter().position(|path| *path == b"!!") {
+                Some(at) => texmf.split_off(at).split_off(1),
+                None => Vec::new(),
+            };
+            texmf.retain(|path| !path.is_empty());
+            let indexed: Vec<&[u8]> = system.split(|&byte| byte == b'\n').filter_map(|path| path.strip_suffix(b"/ls-R")).collect();
+            let own = |path: &[u8]| !path.starts_with(b"!!") && !indexed.contains(&trimmed(path));
+            let path = |path: &[u8]| PathBuf::from(OsStr::from_bytes(trimmed(path)));
+            let (mut before, mut after) = (Vec::new(), Vec::new());
+            let mut past_system = false;
+            for entry in inputs {
+                let name = trimmed(entry);
+                // An empty entry stands for the default path.
+                if name.is_empty() || texmf.iter().any(|tree| Path::new(OsStr::from_bytes(name)).starts_with(OsStr::from_bytes(trimmed(tree)))) {
+                    past_system = true;
+                } else if name != b"." || entry.ends_with(b"//") {
+                    let list = if past_system { &mut after } else { &mut before };
+                    list.push(UserTree::read(path(entry), entry.ends_with(b"//"), false));
+                }
+            }
+            let texmf = texmf.iter().filter(|tree| own(tree)).map(|tree| UserTree::read(path(tree), true, true)).collect();
+            Self { before, texmf, after, search: search.to_vec(), system: system.to_vec() }
+        }
+
+        /// The path of `name`, or None when the file `system` returns comes first.
+        pub fn find(&self, name: &[u8], system: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+            if name.is_empty() || [b"/" as &[u8], b"./", b"../"].iter().any(|start| name.starts_with(start)) { return None; }
+            let first = |trees: &[UserTree]| trees.iter().find_map(|tree| tree.find(name));
+            if let Some(path) = first(&self.before) { return Some(path); }
+            // tex/latex of any TEXMF tree comes before tex/generic of every other.
+            let own = self.texmf.iter().filter_map(|tree| tree.find(name).map(|path| (format_rank(&tree.root, &path), path)))
+                .min_by_key(|(rank, _)| *rank);
+            match (own, system()) {
+                (Some((rank, _)), Some(path)) if self.system_rank(&path) < rank => None,
+                (Some((_, path)), _) => Some(path),
+                (None, Some(_)) => None,
+                (None, None) => first(&self.after).or_else(|| {
+                    [&self.before, &self.texmf, &self.after].into_iter().flatten().find_map(|tree| tree.find_ignoring_case(name))
+                }),
+            }
+        }
+
+        fn system_rank(&self, path: &Path) -> usize {
+            self.system.split(|&byte| byte == b'\n').filter_map(|list| list.strip_suffix(b"/ls-R"))
+                .map(|root| Path::new(OsStr::from_bytes(root)))
+                .find(|root| path.starts_with(root))
+                .map_or(4, |root| format_rank(root, path))
+        }
+
+        /// Reads the trees again when a directory in them changed.
+        pub fn refresh(&mut self) {
+            let changed = self.before.iter().chain(&self.texmf).chain(&self.after).flat_map(|tree| &tree.directories)
+                .any(|(path, time)| directory_time(path) != *time);
+            if changed { *self = Self::read(&self.search, &self.system); }
+        }
     }
 
     #[cfg(test)]
@@ -467,7 +650,7 @@ mod unix {
             cells[8..16].copy_from_slice(&32u64.to_le_bytes());
             let entries = b"\0/usr/share/texmf/tex/latex/base/article.cls\0".to_vec();
             let inputs = vec![(lsr_bytes.clone(), pre_stamp)];
-            assert!(save(&cache, &inputs, pow, 1, &cells, &entries));
+            assert!(save(&cache, &inputs, b"/home/a/texmf:!!:.", pow, 1, &cells, &entries));
 
             let mapped = try_load(&cache, None).expect("warm cache hit");
             assert_eq!(mapped.pow, pow);
@@ -482,6 +665,7 @@ mod unix {
             let mut expected_env = lsr_bytes.clone();
             expected_env.push(b'\n');
             assert_eq!(mapped.lsr_env, expected_env);
+            assert_eq!(mapped.search, b"/home/a/texmf:!!:.");
             assert!(try_load(&cache, Some(&expected_env)).is_some());
             assert!(try_load(&cache, Some(b"/other/ls-R\n")).is_none());
             drop(mapped);
@@ -490,13 +674,13 @@ mod unix {
             fs::write(&lsr, b"./tex/latex/base:\narticle.cls\nbook.cls\n").unwrap();
             assert!(try_load(&cache, None).is_none());
             assert!(try_load(&cache, Some(&expected_env)).is_none());
-            assert!(!save(&cache, &inputs, pow, 1, &cells, &entries));
+            assert!(!save(&cache, &inputs, b"", pow, 1, &cells, &entries));
 
             // Full hash table (count == 1 << pow) is refused by both save and try_load.
             let fresh_stamp = stamp_path(&lsr_bytes).unwrap();
             let fresh_inputs = vec![(lsr_bytes, fresh_stamp)];
-            assert!(!save(&cache, &fresh_inputs, pow, 1 << pow, &cells, &entries));
-            assert!(save(&cache, &fresh_inputs, pow, 1, &cells, &entries));
+            assert!(!save(&cache, &fresh_inputs, b"", pow, 1 << pow, &cells, &entries));
+            assert!(save(&cache, &fresh_inputs, b"", pow, 1, &cells, &entries));
             let bin_path = cache.join(CACHE_FILENAME);
             let good = fs::read(&bin_path).unwrap();
 
@@ -524,4 +708,4 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{save, stamp_path, try_load, FileStamp, MappedLsrCache};
+pub use unix::{save, stamp_path, try_load, FileStamp, MappedLsrCache, UserTrees};

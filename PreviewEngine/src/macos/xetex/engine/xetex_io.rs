@@ -1300,7 +1300,8 @@ pub unsafe extern "C" fn make_utf16_name() {
         let fresh7 = s;
         s = s.offset(1);
         rval = *fresh7 as uint32_t;
-        extraBytes = bytesFromUTF8[rval as usize] as uint16_t;
+        extraBytes = if crate::xetex_main_main::byte_characters { 0 }
+            else { bytesFromUTF8[rval as usize] as uint16_t };
         let mut current_block_23: u64;
         match extraBytes as ::core::ffi::c_int {
             5 => {

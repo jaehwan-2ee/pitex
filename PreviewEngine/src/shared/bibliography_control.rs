@@ -292,19 +292,9 @@ pub(super) fn read(
             }));
         }
     }
-    let mut pending = vec![format!("{job}.aux")];
     let mut seen = std::collections::BTreeSet::new();
     let mut text = String::new();
-    while let Some(path) = pending.pop() {
-        if !seen.insert(path.clone()) || seen.len() > 256 {
-            continue;
-        }
-        if let Some(source) = load(&path) {
-            pending.extend(command_args(&source, "@input"));
-            text.push_str(&source);
-            text.push('\n');
-        }
-    }
+    read_aux(&format!("{job}.aux"), load, &mut seen, &mut text);
     let resources = command_args(&text, "bibdata");
     if resources.is_empty() {
         return Ok(None);
@@ -333,6 +323,38 @@ pub(super) fn read(
         }],
         ..Control::default()
     }))
+}
+// Like BibTeX, read an \@input file where it is met, so citations from
+// \include'd chapters keep document order.
+fn read_aux(
+    path: &str,
+    load: &mut impl FnMut(&str) -> Option<String>,
+    seen: &mut std::collections::BTreeSet<String>,
+    text: &mut String,
+) {
+    if !seen.insert(path.to_string()) || seen.len() > 256 {
+        return;
+    }
+    let Some(source) = load(path) else {
+        return;
+    };
+    let needle = "\\@input";
+    let mut start = 0;
+    while let Some(position) = source[start..].find(needle) {
+        let command = start + position;
+        let after = command + needle.len();
+        if let Some((child, end)) = super::group(&source, after, b'{', b'}') {
+            text.push_str(&source[start..command]);
+            text.push('\n');
+            read_aux(&child, load, seen, text);
+            start = end;
+        } else {
+            text.push_str(&source[start..after]);
+            start = after;
+        }
+    }
+    text.push_str(&source[start..]);
+    text.push('\n');
 }
 // Read actual emitted option scopes; per-entry data options take precedence.
 fn option(root: &Xml, component: &str, name: &str, entry: Option<&Entry>) -> Option<String> {
@@ -968,11 +990,25 @@ pub(super) fn alpha_label(entry: &Entry, root: &Xml, warnings: &mut Vec<String>)
     else {
         return super::alpha_label(entry);
     };
-    let authors = super::names(if super::field(entry, "author").is_empty() {
+    let mut authors = super::names(if super::field(entry, "author").is_empty() {
         super::field(entry, "editor")
     } else {
         super::field(entry, "author")
     });
+    // Biber cuts a list longer than maxalphanames to minalphanames names and
+    // appends alphaothers; ifnames counts the names that are left.
+    let max = option(root, "biblatex", "maxalphanames", Some(entry))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(3);
+    let others = if authors.len() > max {
+        let min = option(root, "biblatex", "minalphanames", Some(entry))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1);
+        authors.truncate(min);
+        option(root, "biblatex", "alphaothers", None).unwrap_or_else(|| "+".into())
+    } else {
+        String::new()
+    };
     let mut elements = template.children("labelelement").collect::<Vec<_>>();
     elements.sort_by_key(|n| n.attr("order").parse::<usize>().unwrap_or(0));
     let mut result = String::new();
@@ -1011,13 +1047,14 @@ pub(super) fn alpha_label(entry: &Entry, root: &Xml, warnings: &mut Vec<String>)
             {
                 field.into()
             } else if field == "labelname" {
+                let useprefix = boolean(option(root, "biblatex", "useprefix", Some(entry)), false);
                 authors
                     .iter()
-                    .take(3)
                     .map(|name| {
                         let prefix = name
                             .prefix
                             .split_whitespace()
+                            .filter(|_| useprefix)
                             .filter_map(|token| token.chars().find(|c| c.is_alphabetic()))
                             .collect::<String>();
                         let family = name
@@ -1028,6 +1065,7 @@ pub(super) fn alpha_label(entry: &Entry, root: &Xml, warnings: &mut Vec<String>)
                         format!("{prefix}{}", substring(&family, part))
                     })
                     .collect::<String>()
+                    + &others
             } else if field == "year" || field == "labelyear" {
                 substring(&super::bib_year(entry), part)
             } else {

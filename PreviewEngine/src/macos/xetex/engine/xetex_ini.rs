@@ -10248,7 +10248,7 @@ pub unsafe extern "C" fn tt_run_engine(
     nest_size = 500 as ::core::ffi::c_int as int32_t;
     max_in_open = 15 as ::core::ffi::c_int as int32_t;
     param_size = 10000 as ::core::ffi::c_int as int32_t;
-    save_size = 80000 as int32_t;
+    save_size = 200000 as int32_t;
     stack_size = 5000 as ::core::ffi::c_int as int32_t;
     error_line = 79 as ::core::ffi::c_int as int32_t;
     half_error_line = 50 as ::core::ffi::c_int as int32_t;

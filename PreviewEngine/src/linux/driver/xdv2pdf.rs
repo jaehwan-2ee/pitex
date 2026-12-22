@@ -2898,6 +2898,8 @@ unsafe extern "C" fn do_image(
         as ::core::ffi::c_double;
     let mut page: ::core::ffi::c_int = 1 as ::core::ffi::c_int;
     let mut box_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+    let mut bbox: Option<[::core::ffi::c_double; 4]> = None;
+    let mut clip: bool = false;
     let mut file: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<
         ::core::ffi::c_char,
     >();
@@ -3025,6 +3027,36 @@ unsafe extern "C" fn do_image(
             height = parse_dimen(&raw mut p, end, &raw mut ok);
         } else if strncmp(
             p,
+            b"bbox\0" as *const u8 as *const ::core::ffi::c_char,
+            4 as size_t,
+        ) == 0
+        {
+            p = p.offset(4 as ::core::ffi::c_int as isize);
+            let mut v: [::core::ffi::c_double; 4] = [0.; 4];
+            let mut i_1: usize = 0;
+            while i_1 < 4 {
+                let mut q_2: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
+                v[i_1] = strtod(p, &raw mut q_2);
+                if q_2 as *const ::core::ffi::c_char == p {
+                    break;
+                }
+                p = q_2;
+                i_1 += 1;
+            }
+            if i_1 == 4 {
+                bbox = Some(v);
+            }
+        } else if strncmp(
+            p,
+            b"clip\0" as *const u8 as *const ::core::ffi::c_char,
+            4 as size_t,
+        ) == 0
+        {
+            let mut q_3: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
+            clip = strtod(p.offset(4 as ::core::ffi::c_int as isize), &raw mut q_3) != 0.;
+            p = q_3;
+        } else if strncmp(
+            p,
             b"hide\0" as *const u8 as *const ::core::ffi::c_char,
             4 as size_t,
         ) == 0
@@ -3059,79 +3091,26 @@ unsafe extern "C" fn do_image(
     }
     pdf_inclusion::used(c,ci,page,box_0);
     free(file as *mut ::core::ffi::c_void);
-    let mut place: mat = mat {
-        a: 0.,
-        b: 0.,
-        c: 0.,
-        d: 0.,
-        e: 0.,
-        f: 0.,
-    };
-    let mut bw: ::core::ffi::c_double = if (*ci).pdf as ::core::ffi::c_int != 0 {
-        (*u).bbox[2 as ::core::ffi::c_int as usize]
-            - (*u).bbox[0 as ::core::ffi::c_int as usize]
-    } else {
-        (*u).w
-    };
-    let mut bh: ::core::ffi::c_double = if (*ci).pdf as ::core::ffi::c_int != 0 {
-        (*u).bbox[3 as ::core::ffi::c_int as usize]
-            - (*u).bbox[1 as ::core::ffi::c_int as usize]
-    } else {
-        (*u).h
-    };
-    if have_matrix {
-        place = m;
-    } else {
-        let mut sx: ::core::ffi::c_double = 1 as ::core::ffi::c_int
-            as ::core::ffi::c_double;
-        let mut sy: ::core::ffi::c_double = 1 as ::core::ffi::c_int
-            as ::core::ffi::c_double;
-        if width > 0 as ::core::ffi::c_int as ::core::ffi::c_double
-            && height > 0 as ::core::ffi::c_int as ::core::ffi::c_double
-        {
-            sx = width / bw;
-            sy = height / bh;
-        } else if width > 0 as ::core::ffi::c_int as ::core::ffi::c_double {
-            sy = width / bw;
-            sx = sy;
-        } else if height > 0 as ::core::ffi::c_int as ::core::ffi::c_double {
-            sy = height / bh;
-            sx = sy;
-        }
-        place = mat {
-            a: sx,
-            b: 0 as ::core::ffi::c_int as ::core::ffi::c_double,
-            c: 0 as ::core::ffi::c_int as ::core::ffi::c_double,
-            d: sy,
-            e: 0 as ::core::ffi::c_int as ::core::ffi::c_double,
-            f: 0 as ::core::ffi::c_int as ::core::ffi::c_double,
-        };
-        if (*ci).pdf {
-            place = mat_mul(
-                mat_translate(
-                    -(*u).bbox[0 as ::core::ffi::c_int as usize],
-                    -(*u).bbox[1 as ::core::ffi::c_int as usize],
-                ),
-                place,
-            );
-        }
-    }
-    if !(*ci).pdf {
-        place = mat_mul(
-            mat {
-                a: (*u).w,
-                b: 0 as ::core::ffi::c_int as ::core::ffi::c_double,
-                c: 0 as ::core::ffi::c_int as ::core::ffi::c_double,
-                d: (*u).h,
-                e: 0 as ::core::ffi::c_int as ::core::ffi::c_double,
-                f: 0 as ::core::ffi::c_int as ::core::ffi::c_double,
-            },
-            place,
-        );
-    }
+    let natural = if (*ci).pdf { (*u).bbox } else { [0., 0., (*u).w, (*u).h] };
+    let (place, part) = pdf_inclusion::image_placement(
+        (*ci).pdf,
+        natural,
+        bbox,
+        width,
+        height,
+        if have_matrix { Some(m) } else { None },
+    );
     emit_q(c);
     emit_cm(c, mat_mul(place, mat_translate(cx, cy)));
-    let bbox=if (*ci).pdf {(*u).bbox}else{[0.,0.,1.,1.]};
+    if clip {
+        let mut o: *mut pbuf = &raw mut (*cur(c)).content;
+        emit_num(o, part[0]);
+        emit_num(o, part[1]);
+        emit_num(o, part[2] - part[0]);
+        emit_num(o, part[3] - part[1]);
+        pbuf_puts(o, b"re W n\n\0" as *const u8 as *const ::core::ffi::c_char);
+    }
+    let bbox=if clip {part} else if (*ci).pdf {(*u).bbox} else {[0.,0.,1.,1.]};
     let rectangle=pdf_document::Document::rectangle(c,bbox);
     pdf_document::Document::touch_rectangle(c,rectangle);
     pbuf_printf(
@@ -3666,6 +3645,8 @@ unsafe extern "C" fn do_special(
         }
         let mut cl: size_t = p.offset_from(cmd) as ::core::ffi::c_long as size_t;
         let mut arg: *const ::core::ffi::c_char = skip_ws(p, end);
+        let command = pdf_document::special_command(std::slice::from_raw_parts(cmd.cast::<u8>(), cl as usize));
+        let (cmd, cl): (*const ::core::ffi::c_char, size_t) = (command.as_ptr().cast(), command.len() as size_t);
         if pdf_document::Document::special(c,cmd,cl,arg,end,cx,cy) { return; }
 
         if !(cl
@@ -3890,9 +3871,11 @@ unsafe extern "C" fn do_special(
                         if b"()<>[]{}/%".contains(&(*ne as u8)) { break; }
                     ne = ne.offset(1);
                     }
+                    let stream = pdf_document::object_stream(std::slice::from_raw_parts(ne.cast::<u8>(), end.offset_from(ne) as usize));
+                    let tail = stream.map_or(end.offset_from(ne) as usize, |(dict, _)| dict);
                     let mut val: *mut ::core::ffi::c_char = if std::slice::from_raw_parts(q_0.cast::<u8>(),ne.offset_from(q_0) as usize).starts_with(b"@pitexobj") {
-                        pdf_document::substitute_pdftex(c,ne,end.offset_from(ne) as usize,cx,cy)
-                    } else { subst_names(c,ne,end.offset_from(ne) as usize,cx,cy) };
+                        pdf_document::substitute_pdftex(c,ne,tail,cx,cy)
+                    } else { subst_names(c,ne,tail,cx,cy) };
                     // Resolve references before retaining a named-object pointer.
                     let mut o: *mut named_obj = named_get(
                         c,
@@ -3904,7 +3887,13 @@ unsafe extern "C" fn do_special(
                         val,
                         val.offset(strlen(val) as isize),
                     );
-                    if *vs.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_int
+                    if let Some((_, data)) = stream {
+                        kv_free(&raw mut (*o).dict);
+                        (*o).kind = NO_STREAM;
+                        merge_dict(&raw mut (*o).dict, vs);
+                        pbuf_clear(&raw mut (*o).array);
+                        pbuf_append(&raw mut (*o).array, data.as_ptr().cast(), data.len() as size_t);
+                    } else if *vs.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_int
                         == '<' as i32
                         && *vs.offset(1 as ::core::ffi::c_int as isize)
                             as ::core::ffi::c_int == '<' as i32
@@ -6191,13 +6180,16 @@ pub unsafe extern "C" fn xdv2pdf_write(
                 }
                 pg += 1;
             }
-            // Objects written after the last page (pgf's resource objects at \end{document}).
+            // Objects and outlines written after the last page (pgf's resource objects
+            // and the bookmark package's entries at \end{document}).
             let (mut trailer_begin, mut trailer_end) = (0 as size_t, 0 as size_t);
             if last == xdv_index_page_count((*rg).index)
                 && xdv_index_trailer((*rg).index, &raw mut trailer_begin, &raw mut trailer_end)
             {
                 (*c).render = false;
+                (*(*c).document).after_last_page = true;
                 interpret(c, st, (*rg).data.offset(trailer_begin as isize), (*rg).data.offset(trailer_end as isize), 0);
+                (*(*c).document).after_last_page = false;
             }
             let mut i_2: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
             while i_2 < NCAT as ::core::ffi::c_int {
