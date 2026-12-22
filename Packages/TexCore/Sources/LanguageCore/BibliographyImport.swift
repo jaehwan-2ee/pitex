@@ -240,13 +240,19 @@ public enum BibliographyImport {
         guard !fresh.isEmpty else { return (NSRange(location: caret, length: 0), "") }
         let joined = fresh.joined(separator: ",")
         func isSpace(_ unit: unichar) -> Bool { unit == 32 || unit == 9 || unit == 10 || unit == 13 }
-        var before = caret
+        func isKeyEnd(_ unit: unichar) -> Bool { isSpace(unit) || unit == 123 || unit == 125 || unit == 44 }
+        // Never split a key in half: add after the key the caret is in.
+        var insertAt = caret
+        if insertAt > open, insertAt < close, !isKeyEnd(units.character(at: insertAt - 1)) {
+            while insertAt < close, !isKeyEnd(units.character(at: insertAt)) { insertAt += 1 }
+        }
+        var before = insertAt
         while before > 0, isSpace(units.character(at: before - 1)) { before -= 1 }
-        var after = caret
+        var after = insertAt
         while after < units.length, isSpace(units.character(at: after)) { after += 1 }
         let lead = before > 0 && ![123, 44].contains(units.character(at: before - 1)) ? "," : ""
         let trail = after < units.length && ![125, 44].contains(units.character(at: after)) ? "," : ""
-        return (NSRange(location: caret, length: 0), lead + joined + trail)
+        return (NSRange(location: insertAt, length: 0), lead + joined + trail)
     }
 
     // MARK: - Parsing
