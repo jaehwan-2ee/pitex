@@ -34,6 +34,15 @@ const BLINK_MS: u64 = 530;
 /// measure the real font.
 const DEFAULT_CELL: (f64, f64) = (9.0, 17.0);
 
+/// Where wheel turns go: mouse reports to the application, arrow keys to a
+/// full-screen program, or the scrollback.
+#[derive(Clone, Copy, PartialEq)]
+enum WheelTarget {
+    Reports,
+    Arrows,
+    Scrollback,
+}
+
 /// Theme-dependent 16-color palette plus defaults.
 #[derive(Clone, Copy)]
 struct Palette {
@@ -139,13 +148,14 @@ struct Inner {
     blink_source: RefCell<Option<glib::SourceId>>,
     /// This terminal's key in `WAKE_TARGETS`.
     wake_id: Cell<Option<u64>>,
-    /// Anchor of the in-progress drag selection (grid point).
-    sel_anchor: Cell<Point>,
+    /// Anchor of the in-progress drag selection: grid point and cell half.
+    sel_anchor: Cell<(Point, Side)>,
     /// Widget-relative pointer position for scroll reports, and the last
     /// reported cell so motion within one cell does not flood the PTY.
     pointer: Cell<(f64, f64)>,
     last_mouse_cell: Cell<Option<(usize, usize)>>,
-    wheel_remainder: Cell<(f64, f64)>,
+    /// The last wheel target and the (x, y) lines it has not moved yet.
+    wheel_remainder: Cell<(WheelTarget, f64, f64)>,
     /// Scrollbar writes re-enter via value-changed — guard the feedback.
     syncing_scroll: Cell<bool>,
     exited: RefCell<Vec<Box<dyn Fn(&EmbeddedTerminal) + Send>>>,
@@ -195,10 +205,10 @@ impl EmbeddedTerminal {
             cursor_on: Cell::new(true),
             blink_source: RefCell::new(None),
             wake_id: Cell::new(None),
-            sel_anchor: Cell::new(Point::new(Line(0), Column(0))),
+            sel_anchor: Cell::new((Point::new(Line(0), Column(0)), Side::Left)),
             pointer: Cell::new((0.0, 0.0)),
             last_mouse_cell: Cell::new(None),
-            wheel_remainder: Cell::new((0.0, 0.0)),
+            wheel_remainder: Cell::new((WheelTarget::Scrollback, 0.0, 0.0)),
             syncing_scroll: Cell::new(false),
             exited: RefCell::new(Vec::new()),
         });
@@ -925,17 +935,17 @@ impl Inner {
     }
 
     fn selection_pressed(&self, n_press: i32, x: f64, y: f64) {
-        let point = self.cell_point(x, y);
+        let (point, side) = self.cell_point(x, y);
         let session = self.session.borrow();
         let mut term = session.term.lock();
         match n_press {
             // Double/triple click: word/line selection.
-            2 => term.selection = Some(Selection::new(SelectionType::Semantic, point, Side::Right)),
-            3 => term.selection = Some(Selection::new(SelectionType::Lines, point, Side::Right)),
+            2 => term.selection = Some(Selection::new(SelectionType::Semantic, point, side)),
+            3 => term.selection = Some(Selection::new(SelectionType::Lines, point, side)),
             _ => {
                 // Plain click clears the selection; the drag creates it.
                 term.selection = None;
-                self.sel_anchor.set(point);
+                self.sel_anchor.set((point, side));
             }
         }
         drop(term);
@@ -944,18 +954,14 @@ impl Inner {
     }
 
     fn selection_dragged(&self, x: f64, y: f64) {
-        let point = self.cell_point(x, y);
+        let (point, side) = self.cell_point(x, y);
         let session = self.session.borrow();
         let mut term = session.term.lock();
         if term.selection.is_none() {
-            term.selection = Some(Selection::new(
-                SelectionType::Simple,
-                self.sel_anchor.get(),
-                Side::Right,
-            ));
+            let (anchor, anchor_side) = self.sel_anchor.get();
+            term.selection = Some(Selection::new(SelectionType::Simple, anchor, anchor_side));
         }
         if let Some(selection) = term.selection.as_mut() {
-            let side = if point < self.sel_anchor.get() { Side::Left } else { Side::Right };
             selection.update(point, side);
         }
         drop(term);
@@ -975,8 +981,10 @@ impl Inner {
         }
     }
 
-    /// Pixel → grid point (scrollback-aware via `display_offset`).
-    fn cell_point(&self, x: f64, y: f64) -> Point {
+    /// Pixel → grid point (scrollback-aware via `display_offset`) and the
+    /// half of the cell the pixel is in, as a selection side. A wide
+    /// character's two cells are its two halves.
+    fn cell_point(&self, x: f64, y: f64) -> (Point, Side) {
         let (cw, ch) = self.cell.get();
         let session = self.session.borrow();
         let term = session.term.lock();
@@ -985,47 +993,59 @@ impl Inner {
         let offset = term.grid().display_offset();
         let col = (x / cw).clamp(0.0, cols - 1.0) as usize;
         let row = (y / ch).clamp(0.0, rows - 1.0) as usize;
-        term::viewport_to_point(offset, Point::new(row, Column(col)))
+        let point = term::viewport_to_point(offset, Point::new(row, Column(col)));
+        let flags = term.grid()[point].flags;
+        let right = if flags.contains(Flags::WIDE_CHAR) {
+            false
+        } else {
+            flags.contains(Flags::WIDE_CHAR_SPACER) || x - col as f64 * cw > cw / 2.0
+        };
+        (point, if right { Side::Right } else { Side::Left })
     }
 
     // ── scrolling ──────────────────────────────────────────────────────
 
+    /// A wheel click is three lines. A touchpad's fraction of a line waits
+    /// until the turns add up to a whole one; turning the other way, or the
+    /// wheel going elsewhere, starts the count afresh.
     fn wheel(&self, dx: f64, dy: f64, state: gdk::ModifierType) {
-        if self.mouse_tracking(state) {
-            let (x, y) = self.pointer.get();
-            let (rx, ry) = self.wheel_remainder.get();
-            let deltas = (rx + dx * 3.0, ry + dy * 3.0);
-            for (delta, negative, positive) in [(deltas.0, 66, 67), (deltas.1, 64, 65)] {
-                for _ in 0..delta.abs().floor() as usize {
-                    self.report_mouse(if delta < 0.0 { negative } else { positive }, x, y, state, false);
-                }
-            }
-            self.wheel_remainder.set((deltas.0.fract(), deltas.1.fract()));
-            return;
-        }
-        self.wheel_remainder.set((0.0, 0.0));
-        if dy == 0.0 {
-            return;
-        }
-        let session = self.session.borrow();
-        let mut term = session.term.lock();
-        let mode = *term.mode();
-        if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL)
+        let mode = *self.session.borrow().term.lock().mode();
+        let target = if self.mouse_tracking(state) {
+            WheelTarget::Reports
+        } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL)
             && !state.contains(gdk::ModifierType::SHIFT_MASK)
         {
-            // VTE sends arrow keys to full-screen apps instead of scrolling.
-            let key: &[u8] = if dy < 0.0 { b"\x1bOA" } else { b"\x1bOB" };
-            drop(term);
-            drop(session);
-            for _ in 0..3 {
-                self.session.borrow().write(key.to_vec());
+            WheelTarget::Arrows
+        } else {
+            WheelTarget::Scrollback
+        };
+        let (last, rx, ry) = self.wheel_remainder.get();
+        let kept = |rest: f64, delta: f64| if last == target && rest * delta >= 0.0 { rest } else { 0.0 };
+        let (lines_x, lines_y) = (kept(rx, dx) + dx * 3.0, kept(ry, dy) + dy * 3.0);
+        let (whole_x, whole_y) = (lines_x.trunc(), lines_y.trunc());
+        self.wheel_remainder.set((target, lines_x - whole_x, lines_y - whole_y));
+        match target {
+            WheelTarget::Reports => {
+                let (x, y) = self.pointer.get();
+                for (whole, negative, positive) in [(whole_x, 66, 67), (whole_y, 64, 65)] {
+                    for _ in 0..whole.abs() as usize {
+                        self.report_mouse(if whole < 0.0 { negative } else { positive }, x, y, state, false);
+                    }
+                }
             }
-            return;
+            // VTE sends arrow keys to full-screen apps instead of scrolling.
+            WheelTarget::Arrows => {
+                let key: &[u8] = if whole_y < 0.0 { b"\x1bOA" } else { b"\x1bOB" };
+                for _ in 0..whole_y.abs() as usize {
+                    self.session.borrow().write(key.to_vec());
+                }
+            }
+            WheelTarget::Scrollback if whole_y != 0.0 => {
+                self.session.borrow().term.lock().scroll_display(Scroll::Delta(-whole_y as i32));
+                self.area.queue_draw();
+            }
+            WheelTarget::Scrollback => {}
         }
-        term.scroll_display(Scroll::Delta(-(dy * 3.0) as i32));
-        drop(term);
-        drop(session);
-        self.area.queue_draw();
     }
 
     fn scrollbar_moved(&self, adj: &gtk4::Adjustment) {
@@ -1036,7 +1056,8 @@ impl Inner {
         let mut term = session.term.lock();
         let history = term.grid().history_size() as f64;
         let target = (history - adj.value()) as i32;
-        let delta = term.grid().display_offset() as i32 - target;
+        // A positive delta scrolls up, into the history.
+        let delta = target - term.grid().display_offset() as i32;
         term.scroll_display(Scroll::Delta(delta));
         drop(term);
         drop(session);
@@ -1176,12 +1197,15 @@ impl Inner {
                 text.extend(extra.iter());
             }
             let col = indexed.point.column.0;
+            // A wide character is drawn on its own, at its own cells: its
+            // glyph is seldom exactly two cells wide.
             match line_runs[row].last_mut() {
                 Some(run)
                     if run.fg == fg
                         && run.bg == bg
                         && run.flags == cell.flags
-                        && run.col_start + run.span == col =>
+                        && run.col_start + run.span == col
+                        && !cell.flags.contains(Flags::WIDE_CHAR) =>
                 {
                     run.text.push_str(&text);
                     run.span += 1;
@@ -1602,6 +1626,190 @@ mod application_input_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         eprintln!("PASS terminal mouse/focus/keypad, scroll/copy, UTF-8 CRLF paste and extended palette queries through GTK/PTY");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pointer_and_wide_text_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn screen(inner: &Inner, text: &str) {
+        inner.session.borrow().feed(format!("\x1b[2J\x1b[H{text}").as_bytes());
+    }
+
+    fn offset(inner: &Inner) -> usize {
+        inner.session.borrow().term.lock().grid().display_offset()
+    }
+
+    /// Presses at `from` and drags to `to`, both (column, row) in cells.
+    fn drag(inner: &Inner, from: (f64, f64), to: (f64, f64)) -> Option<String> {
+        let (cw, ch) = inner.cell.get();
+        inner.selection_pressed(1, from.0 * cw, from.1 * ch);
+        inner.selection_dragged(to.0 * cw, to.1 * ch);
+        inner.session.borrow().term.lock().selection_to_string()
+    }
+
+    /// One test: GTK may be initialized from one thread only per process.
+    #[test]
+    #[ignore = "requires a GTK display; run alone"]
+    fn selection_scrolling_and_wide_text_follow_the_pointer_and_the_cells() {
+        adw::init().unwrap();
+        a_drag_selects_the_cell_halves_it_crosses();
+        the_scrollbar_and_the_wheel_move_the_view_their_way();
+        a_smooth_scroll_keeps_its_fraction_until_it_makes_a_line();
+        text_after_wide_characters_is_drawn_in_its_own_cells();
+    }
+
+    fn a_drag_selects_the_cell_halves_it_crosses() {
+        let terminal = EmbeddedTerminal::new();
+        let inner = &terminal.inner;
+        screen(inner, "hello world\r\nsecond line");
+        assert_eq!(drag(inner, (0.25, 0.5), (4.75, 0.5)).as_deref(), Some("hello"));
+        assert_eq!(drag(inner, (0.75, 0.5), (4.75, 0.5)).as_deref(), Some("ello"));
+        assert_eq!(drag(inner, (4.75, 0.5), (0.25, 0.5)).as_deref(), Some("hello"));
+        assert_eq!(drag(inner, (4.25, 0.5), (0.25, 0.5)).as_deref(), Some("hell"));
+        assert_eq!(drag(inner, (6.25, 0.5), (10.75, 0.5)).as_deref(), Some("world"));
+        assert_eq!(drag(inner, (0.25, 0.5), (0.75, 0.5)).as_deref(), Some("h"));
+        assert_eq!(drag(inner, (0.25, 0.5), (0.4, 0.5)), None);
+        assert_eq!(drag(inner, (6.25, 0.5), (5.75, 1.5)).as_deref(), Some("world\nsecond"));
+        let (cw, ch) = inner.cell.get();
+        inner.selection_pressed(2, 7.5 * cw, 0.5 * ch);
+        assert_eq!(inner.session.borrow().term.lock().selection_to_string().as_deref(), Some("world"));
+        inner.selection_pressed(3, 7.5 * cw, 0.5 * ch);
+        let line = inner.session.borrow().term.lock().selection_to_string().unwrap();
+        assert_eq!(line.trim_end(), "hello world");
+        // A wide character's two cells are its two halves.
+        screen(inner, "한글X");
+        assert_eq!(drag(inner, (0.25, 0.5), (4.75, 0.5)).as_deref(), Some("한글X"));
+        assert_eq!(drag(inner, (0.75, 0.5), (4.75, 0.5)).as_deref(), Some("한글X"));
+        assert_eq!(drag(inner, (1.25, 0.5), (4.75, 0.5)).as_deref(), Some("글X"));
+        assert_eq!(drag(inner, (0.25, 0.5), (2.75, 0.5)).as_deref(), Some("한"));
+        assert_eq!(drag(inner, (0.25, 0.5), (3.25, 0.5)).as_deref(), Some("한글"));
+    }
+
+    fn the_scrollbar_and_the_wheel_move_the_view_their_way() {
+        let terminal = EmbeddedTerminal::new();
+        let inner = &terminal.inner;
+        for i in 0..124 {
+            inner.session.borrow().feed(format!("line {i}\r\n").as_bytes());
+        }
+        inner.sync_scrollbar();
+        let history = inner.adjustment.upper() - inner.adjustment.page_size();
+        assert!(history > 60.0, "{history}");
+        inner.adjustment.set_value(history - 40.0);
+        assert_eq!(offset(inner), 40, "dragged up 40 lines");
+        inner.adjustment.set_value(history - 10.0);
+        assert_eq!(offset(inner), 10, "dragged back down to 10 lines up");
+        inner.wheel(0.0, -1.0, gdk::ModifierType::empty());
+        assert_eq!(offset(inner), 13, "a wheel click is three lines");
+        inner.sync_scrollbar();
+        assert_eq!(inner.adjustment.value(), history - 13.0);
+        inner.adjustment.set_value(history);
+        assert_eq!(offset(inner), 0, "dragged to the bottom");
+        for i in 0..5 {
+            inner.session.borrow().feed(format!("more {i}\r\n").as_bytes());
+        }
+        inner.sync_scrollbar();
+        assert_eq!(offset(inner), 0);
+        assert_eq!(inner.adjustment.value(), inner.adjustment.upper() - inner.adjustment.page_size(), "stays at the bottom");
+    }
+
+    fn a_smooth_scroll_keeps_its_fraction_until_it_makes_a_line() {
+        let terminal = EmbeddedTerminal::new();
+        let inner = &terminal.inner;
+        let none = gdk::ModifierType::empty();
+        for i in 0..124 {
+            inner.session.borrow().feed(format!("line {i}\r\n").as_bytes());
+        }
+        // A quarter of a click is three quarters of a line.
+        for _ in 0..12 {
+            inner.wheel(0.0, -0.25, none);
+        }
+        assert_eq!(offset(inner), 9);
+        // Turning the other way drops what was left over.
+        inner.wheel(0.0, -0.25, none);
+        inner.wheel(0.0, 0.25, none);
+        assert_eq!(offset(inner), 9);
+        inner.wheel(0.0, 0.25, none);
+        assert_eq!(offset(inner), 8);
+        // A full-screen program gets one arrow key per line.
+        let root = std::env::temp_dir().join(format!("pitex-terminal-wheel-{}", crate::model::uuid_v4()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let capture = root.join("input");
+        let pager = EmbeddedTerminal::new();
+        pager.inner.session.borrow_mut().spawn(terminal_core::SpawnOptions {
+            shell: Some(terminal_core::Shell::new("/bin/bash".into(), vec!["-c".into(),
+                format!("stty raw -echo; printf '\\033[?1049h'; cat > '{}'", capture.display())])),
+            working_directory: Some(root.clone()), env: Vec::new(),
+            cols: 80, rows: 24, cell_width: 9, cell_height: 17,
+        }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !capture.exists() || !pager.inner.session.borrow().term.lock().mode().contains(TermMode::ALT_SCREEN) {
+            assert!(Instant::now() < deadline, "the program did not switch to the alternate screen");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..4 {
+            pager.inner.wheel(0.0, 0.25, none);
+        }
+        pager.inner.wheel(0.0, -1.0, none);
+        let expected = b"\x1bOB\x1bOB\x1bOB\x1bOA\x1bOA\x1bOA";
+        while std::fs::read(&capture).unwrap() != expected {
+            assert!(Instant::now() < deadline, "arrow keys: {:?}", String::from_utf8_lossy(&std::fs::read(&capture).unwrap()));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Paints `text` and returns, per cell column of row 0, whether any of
+    /// its pixels differs from the background. Two columns more are painted:
+    /// the cursor's, and an empty one the background is read from.
+    fn inked_columns(inner: &Inner, text: &str, columns: usize) -> Vec<bool> {
+        screen(inner, text);
+        let (cw, ch) = inner.cell.get();
+        let width = ((columns + 2) as f64 * cw).ceil() as i32;
+        let mut surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, width, ch.ceil() as i32).unwrap();
+        let cr = gtk4::cairo::Context::new(&surface).unwrap();
+        inner.paint(&cr);
+        drop(cr);
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let pixel = |x: usize, y: usize| &data[y * stride + x * 4..y * stride + x * 4 + 4];
+        let background = pixel(width as usize - 1, 0).to_vec();
+        (0..columns)
+            .map(|column| {
+                let xs = (column as f64 * cw).ceil() as usize..((column + 1) as f64 * cw).floor() as usize;
+                xs.into_iter().any(|x| (0..ch as usize).any(|y| pixel(x, y) != background.as_slice()))
+            })
+            .collect()
+    }
+
+    fn text_after_wide_characters_is_drawn_in_its_own_cells() {
+        let window = gtk4::Window::new();
+        let terminal = EmbeddedTerminal::new();
+        window.set_child(Some(&terminal.widget()));
+        window.set_default_size(900, 400);
+        window.present();
+        let inner = &terminal.inner;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !inner.measure() && inner.area.width() <= 0 {
+            assert!(Instant::now() < deadline, "the terminal was never laid out");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        // Six wide characters fill columns 0-11, X column 12.
+        let inked = inked_columns(inner, "한글폴더이름X", 13);
+        let empty: Vec<usize> = (0..13).filter(|&column| !inked[column]).collect();
+        let wide_cells_without_ink: Vec<usize> = (0..6).filter(|k| !inked[2 * k] && !inked[2 * k + 1]).collect();
+        assert!(wide_cells_without_ink.is_empty() && inked[12], "columns left blank: {empty:?}");
+        // Plain text still lands in its cells.
+        let inked = inked_columns(inner, "abcdefghijkl", 12);
+        assert!(inked.iter().all(|&ink| ink), "{inked:?}");
+        window.close();
     }
 }
 

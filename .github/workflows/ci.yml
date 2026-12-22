@@ -794,6 +794,7 @@ jobs:
         run: |
           GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview application_input_tests -- --ignored --nocapture --test-threads=1
           GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview hidden_terminal_tests -- --ignored --nocapture --test-threads=1
+          GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview pointer_and_wide_text_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
 
 
