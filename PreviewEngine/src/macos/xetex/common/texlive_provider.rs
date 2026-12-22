@@ -679,7 +679,8 @@ pub unsafe fn texlive_refresh() -> bool {
         std::env::set_var(LS_R_ENV, <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&list));
         return false;
     }
-    lsr_stamps = Some(stamps);
+    // The new list can name other trees.
+    lsr_stamps = Some(current_lsr_stamps());
     user_trees = None;
     true
 }
