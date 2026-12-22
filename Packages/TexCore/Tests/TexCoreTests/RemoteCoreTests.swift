@@ -1270,6 +1270,43 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertEqual(try text(remote.appendingPathComponent("main.tex")), "mine")
     }
 
+    /// R11M-34: a pull brings back a synced file whose local copy is gone,
+    /// folder and all, but never replaces a link that took its place.
+    func testPullRestoresASyncedFileWhoseLocalCopyIsGone() async throws {
+        XCTAssertEqual(SyncPlanner.pull(remote: ["a": "1"], manifest: ["a": "1"], local: [:]).download, ["a"])
+        let (directory, _, mirror, sync) = try await localFixture(
+            "restore", files: ["main.tex": "main", "chapters/one.tex": "one", "linked.tex": "linked"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manager = FileManager.default
+        try manager.removeItem(at: mirror.root.appendingPathComponent("chapters"))
+        let link = mirror.root.appendingPathComponent("linked.tex")
+        try manager.removeItem(at: link)
+        try manager.createSymbolicLink(atPath: link.path, withDestinationPath: "main.tex")
+        let report = try await sync.pull()
+        XCTAssertEqual(report.downloaded, ["chapters/one.tex"])
+        XCTAssertEqual(try text(mirror.root.appendingPathComponent("chapters/one.tex")), "one")
+        XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: link.path), "main.tex")
+    }
+
+    /// R11M-34: Keep Mine on a file deleted here keeps it deleted; the
+    /// device keeps its copy, and a pull does not bring it back.
+    func testKeepMineOnAFileDeletedHereKeepsItDeleted() async throws {
+        let (directory, remote, mirror, sync) = try await localFixture("keep-deleted", files: ["main.tex": "base"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = mirror.root.appendingPathComponent("main.tex")
+        try "device".write(to: remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        try "mine".write(to: local, atomically: true, encoding: .utf8)
+        let clash = try await sync.pull()
+        XCTAssertEqual(clash.conflicts, ["main.tex"])
+        try FileManager.default.removeItem(at: local)
+        let remaining = try await sync.acceptLocalConflict("main.tex")
+        XCTAssertEqual(remaining, [])
+        let report = try await sync.pull()
+        XCTAssertEqual(report.downloaded, [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: local.path))
+        XCTAssertEqual(try text(remote.appendingPathComponent("main.tex")), "device")
+    }
+
     /// R5M-02: `fetch` reports which file it renamed in at each output, so
     /// a failed build can tell its own PDF from one another program saved.
     func testFetchReportsTheFileItPlaced() async throws {

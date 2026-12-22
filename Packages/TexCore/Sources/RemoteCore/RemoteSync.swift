@@ -182,7 +182,7 @@ public enum RemoteSyncRules {
 /// replacement (`RemoteScripts.commitUpload`).
 public enum SyncPlanner {
     public struct PullPlan: Equatable, Sendable {
-        /// Remote changed, local untouched → download.
+        /// Remote changed, local untouched, or local copy gone → download.
         public var download: [String] = []
         /// Both sides already equal → record in the manifest only.
         public var adopt: [String: String] = [:]
@@ -197,7 +197,11 @@ public enum SyncPlanner {
         var plan = PullPlan()
         for (path, remoteHash) in remote {
             let base = manifest[path], mine = local[path]
-            if remoteHash == base { continue }
+            if remoteHash == base {
+                // Synced, and the local copy is gone: restore it.
+                if mine == nil { plan.download.append(path) }
+                continue
+            }
             if mine == remoteHash {
                 plan.adopt[path] = remoteHash
             } else if mine == base {
@@ -607,6 +611,12 @@ public actor RemoteSync {
     /// a normalized mirror name (e.g. NFD on macOS) translates back to the
     /// byte-exact folder on a byte-sensitive device before any remote call.
     private var knownDeviceDirs: [String: String] = [:]
+    /// R11M-34: files deleted here that Keep Mine kept deleted, with the
+    /// device copy taken as the baseline then; pull leaves them deleted
+    /// while the device still holds that copy.
+    /// shortcut: held for this run of the app; a relaunch restores them.
+    /// Save it beside the manifest if users report it.
+    private var keptDeletions: [String: String] = [:]
     /// A device file changed less than this many seconds before the pull
     /// read the device clock can change again within the same timestamp
     /// tick, so its stat is not trusted to stand for its bytes (the
@@ -768,7 +778,14 @@ public actor RemoteSync {
         for path in Set(remote.keys).union(manifest.keys).union(conflicts.keys) {
             if let hash = localHash(path) { local[path] = hash }
         }
-        let plan = SyncPlanner.pull(remote: remote, manifest: manifest, local: local)
+        var plan = SyncPlanner.pull(remote: remote, manifest: manifest, local: local)
+        keptDeletions = keptDeletions.filter { local[$0.key] == nil && manifest[$0.key] == $0.value }
+        // `local` also leaves out what sync cannot hash (a link, a folder):
+        // a missing copy is restored only where nothing took its place.
+        plan.download.removeAll { path in
+            local[path] == nil && remote[path] == manifest[path]
+                && (keptDeletions[path] != nil || !isMissingLocally(path))
+        }
         var report = SyncReport()
         // Sides that agree again (even back on the old baseline) are settled.
         for path in conflicts.keys where local[path] == remote[path] { conflicts[path] = nil }
@@ -962,7 +979,9 @@ public actor RemoteSync {
         let path = devicePath(for: rawPath)
         let state = try await deviceStateAsReported(path)
         switch state {
-        case let .file(hash): manifest[path] = hash
+        case let .file(hash):
+            manifest[path] = hash
+            if isMissingLocally(path) { keptDeletions[path] = hash }
         case .absent: manifest[path] = nil
         case .unavailable:
             throw SSHError.remote(status: -1, message: "\(path) cannot be read on \(deviceName).")
@@ -1026,8 +1045,14 @@ public actor RemoteSync {
         if keepLocal {
             if mine == nil {
                 // Deleted here. Deletions are not sent to the device, so
-                // the device's copy becomes the baseline and stays put.
-                if case let .file(hash) = state { manifest[path] = hash } else { manifest[path] = nil }
+                // the device's copy becomes the baseline and stays put;
+                // pull keeps it deleted here (`keptDeletions`).
+                if case let .file(hash) = state {
+                    manifest[path] = hash
+                    if isMissingLocally(path) { keptDeletions[path] = hash }
+                } else {
+                    manifest[path] = nil
+                }
             } else {
                 var expected: [String: String] = [:]
                 if case let .file(hash) = state { expected[path] = hash }
@@ -1731,6 +1756,19 @@ public actor RemoteSync {
 
     private func itemExists(_ url: URL) -> Bool {
         Self.entryType(url) != nil
+    }
+
+    /// Nothing at `path` in the mirror, or a folder on the way is missing;
+    /// false when anything else (a link, a file) is in the way.
+    private func isMissingLocally(_ path: String) -> Bool {
+        var prefix = ""
+        for component in path.split(separator: "/") {
+            prefix = prefix.isEmpty ? String(component) : prefix + "/" + component
+            guard let url = containedURL(prefix, create: false) else { return false }
+            guard let type = Self.entryType(url) else { return true }
+            if prefix != path, type != S_IFDIR { return false }
+        }
+        return false
     }
 
     private func isSameFile(_ first: URL, _ second: URL) -> Bool {
