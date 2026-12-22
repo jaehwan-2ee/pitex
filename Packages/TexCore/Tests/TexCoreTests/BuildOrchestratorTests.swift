@@ -544,6 +544,16 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertNil(TeXMagicComments.parseHeader(String(repeating: "x\r\n", count: 20) + "% !TEX spellcheck = de\r\n").spellcheck)
     }
 
+    /// R11M-37: a lone CR ends a line, as TeX reads it, so a file saved
+    /// with CR line breaks picks its engine too.
+    func testMagicCommentsReadAFileWithCarriageReturnLineBreaks() {
+        let header = "% !TeX program = lualatex\r% !BIB program = biber\r\\documentclass{article}\r"
+        XCTAssertEqual(TeXMagicComments.parse(header), TeXMagicComments(engine: .latexmkLuaLaTeX, bibProgram: "biber"))
+        XCTAssertEqual(TeXMagicComments.parseHeader(header).engine, .latexmkLuaLaTeX)
+        XCTAssertEqual(TeXMagicComments.parseHeader(String(repeating: "x\r", count: 19) + "% !TEX spellcheck = de\r").spellcheck, "de")
+        XCTAssertNil(TeXMagicComments.parseHeader(String(repeating: "x\r", count: 20) + "% !TEX spellcheck = de\r").spellcheck)
+    }
+
     /// GAP-10: shell escape and the BibTeX program reach latexmk as argv words.
     func testShellEscapeAndBibProgramReachLatexmkAsArgvWords() async throws {
         let fixture = try Fixture()

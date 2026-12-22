@@ -68,7 +68,7 @@ public struct TeXMagicComments: Equatable, Sendable {
         self.shellEscape = shellEscape
     }
 
-    // Only a newline ends a line, as in the Rust port's `lines()`.
+    // Only LF ends a line here; `parse` turns a lone CR into one first.
     private static let line = try! NSRegularExpression(
         pattern: #"(?im)^[ \t]*%[ \t]*![ \t]*(tex[ \t]+ts-program|tex[ \t]+program|bib[ \t]+program|tex[ \t]+spellcheck|tex[ \t]+options)[ \t]*=[ \t]*(.*?)[ \t\r]*$"#,
         options: .useUnixLineSeparators
@@ -78,9 +78,12 @@ public struct TeXMagicComments: Equatable, Sendable {
     /// `% !TEX spellcheck` on every update without reading a whole book.
     public static func parseHeader(_ text: String) -> TeXMagicComments {
         // Counted in UTF-8: a CRLF is one Character and would never equal "\n".
-        var end = text.utf8.endIndex
+        // LF, CRLF and a lone CR each end a line, as in the Rust port's `lines_with_breaks`.
+        let utf8 = text.utf8
+        var end = utf8.endIndex
         var lines = 0
-        for index in text.utf8.indices where text.utf8[index] == 0x0A {
+        for index in utf8.indices where utf8[index] == 0x0A
+            || (utf8[index] == 0x0D && (utf8.index(after: index) == utf8.endIndex || utf8[utf8.index(after: index)] != 0x0A)) {
             lines += 1
             if lines == 20 { end = index; break }
         }
@@ -91,6 +94,7 @@ public struct TeXMagicComments: Equatable, Sendable {
     public static func parse(_ text: String) -> TeXMagicComments {
         var result = TeXMagicComments()
         var seen: Set<String> = []
+        let text = text.replacingOccurrences(of: "\r", with: "\n")
         let source = text as NSString
         for match in line.matches(in: text, range: NSRange(location: 0, length: source.length)) {
             let key = source.substring(with: match.range(at: 1)).lowercased()
