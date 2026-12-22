@@ -121,7 +121,7 @@ impl Engine {
         };
         let printed = dir.join("print.pdf");
         let settings = gtk4::PrintSettings::new();
-        settings.set_printer("Print to File");
+        settings.set_printer(&super::gtk_file_printer_name());
         settings.set(&gtk4::PRINT_SETTINGS_OUTPUT_FILE_FORMAT, Some("pdf"));
         settings.set(
             &gtk4::PRINT_SETTINGS_OUTPUT_URI,
