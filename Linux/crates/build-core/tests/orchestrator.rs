@@ -448,6 +448,18 @@ fn log_text_survives_utf8_sequences_split_across_chunks() {
         stdout
     };
     let raw = |channel, bytes: &[u8]| BuildProcessOutput { channel, bytes: bytes.to_vec() };
+    // R11W-14: a line in the console's code page is text there, wherever a
+    // chunk cuts it; every OEM code page has these two bytes.
+    #[cfg(windows)]
+    for split in 1..8 {
+        let line = b"log\n\xb0\xa1\r\nend\n";
+        let stdout = stdout_of(vec![
+            raw(BuildLogChannel::StandardOutput, &line[..split]),
+            raw(BuildLogChannel::StandardOutput, &line[split..]),
+        ]);
+        assert!(stdout.starts_with("log\n") && stdout.ends_with("\r\nend\n"), "split at {split}: {stdout:?}");
+        assert!(!stdout.contains('\u{FFFD}'), "split at {split}: {stdout:?}");
+    }
     for split in 1..bytes.len() {
         // A stderr chunk in between must not disturb stdout's carry.
         let stdout = stdout_of(vec![
@@ -1152,6 +1164,36 @@ fn output_root_symlink_redirect_is_rejected_and_manual_pdf_survives() {
     );
     assert_eq!(fake.request_count(), 0);
     assert_eq!(std::fs::read(&manual_pdf).unwrap(), b"manual".to_vec());
+}
+
+/// R11W-12: the folders an earlier build made keep their spelling when a
+/// source folder or the main file is renamed only in letter case.
+#[cfg(windows)]
+#[test]
+fn a_rename_in_letter_case_only_keeps_live_builds_working() {
+    let fixture = Fixture::live("main.tex");
+    std::fs::create_dir_all(fixture.resolved("Chapters")).unwrap();
+    std::fs::write(fixture.resolved("Chapters/one.tex"), "chapter").unwrap();
+    let build = |target: BuildTarget| {
+        let pdf_path = target.output_pdf_path.clone();
+        let fake = Arc::new(FakeExecutor::with_pdf_path(
+            vec![Behavior::Success { chunks: vec![], pdf: Some(b"live-pdf".to_vec()) }],
+            &pdf_path,
+        ));
+        let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+        orchestrator
+            .select(target, BuildPipeline::single_pass(BuildToolStage::Latexmk, EngineOptions::default()))
+            .unwrap();
+        orchestrator
+            .build(BuildID::new("case").unwrap(), EventRecorder::new().handler())
+            .unwrap()
+            .artifact_disposition
+    };
+    assert_eq!(build(fixture.target.clone()), BuildArtifactDisposition::ReplacedWithSuccessfulPDF);
+    std::fs::rename(fixture.resolved("Chapters"), fixture.resolved("chapters")).unwrap();
+    std::fs::rename(fixture.resolved("main.tex"), fixture.resolved("Main.tex")).unwrap();
+    let renamed = BuildTarget::live(&fixture.root, "Main.tex").unwrap();
+    assert_eq!(build(renamed), BuildArtifactDisposition::ReplacedWithSuccessfulPDF);
 }
 
 #[test]
