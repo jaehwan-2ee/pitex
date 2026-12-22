@@ -419,44 +419,92 @@ impl Vm {
         Ok(())
     }
 }
+// BibTeX's change.case$: only ASCII letters change; "t" keeps the first
+// character and the one after ": "; a top-level {\...} group is a special
+// character whose text changes case too.
 fn change_case(s: &str, mode: &str) -> String {
-    let mut depth = 0;
+    let (title, upper) = match mode {
+        "t" | "T" => (true, false),
+        "l" | "L" => (false, false),
+        "u" | "U" => (false, true),
+        _ => return s.into(),
+    };
+    let convert = |c: char| {
+        if upper {
+            c.to_ascii_uppercase()
+        } else {
+            c.to_ascii_lowercase()
+        }
+    };
+    let chars = s.chars().collect::<Vec<_>>();
     let mut out = String::new();
-    let mut first = true;
-    let mut after_colon = false;
-    for c in s.chars() {
+    let mut depth = 0;
+    let mut prev_colon = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let kept = title && (i == 0 || (prev_colon && chars[i - 1].is_ascii_whitespace()));
         if c == '{' {
             depth += 1;
+            prev_colon = false;
             out.push(c);
+            i += 1;
+            if depth == 1 && chars.get(i) == Some(&'\\') && i + 3 <= chars.len() && !kept {
+                while i < chars.len() && depth > 0 {
+                    // chars[i] is a backslash.
+                    i += 1;
+                    let start = i;
+                    while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    let name = chars[start..i].iter().collect::<String>();
+                    if upper && ["i", "j", "ss"].contains(&name.as_str()) {
+                        out.push_str(&name.to_ascii_uppercase());
+                        while i < chars.len() && chars[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                    } else {
+                        out.push('\\');
+                        if upper && ["l", "o", "oe", "ae", "aa"].contains(&name.as_str()) {
+                            out.push_str(&name.to_ascii_uppercase());
+                        } else if !upper && ["L", "O", "OE", "AE", "AA"].contains(&name.as_str()) {
+                            out.push_str(&name.to_ascii_lowercase());
+                        } else {
+                            out.push_str(&name);
+                        }
+                    }
+                    while i < chars.len() && depth > 0 && chars[i] != '\\' {
+                        if chars[i] == '}' {
+                            depth -= 1;
+                        } else if chars[i] == '{' {
+                            depth += 1;
+                        }
+                        out.push(convert(chars[i]));
+                        i += 1;
+                    }
+                }
+            }
             continue;
         }
         if c == '}' {
-            depth -= 1;
+            if depth > 0 {
+                depth -= 1;
+            }
+            prev_colon = false;
             out.push(c);
-            continue;
-        }
-        if depth > 0 {
+        } else if depth > 0 {
             out.push(c);
-            continue;
-        }
-        if mode == "u" {
-            out.extend(c.to_uppercase());
-        } else if mode == "l" {
-            out.extend(c.to_lowercase());
-        } else if mode == "t" && first || after_colon {
-            out.push(c);
-        } else if mode == "t" {
-            out.extend(c.to_lowercase());
+        } else if title {
+            out.push(if kept { c } else { convert(c) });
+            if c == ':' {
+                prev_colon = true;
+            } else if !c.is_ascii_whitespace() {
+                prev_colon = false;
+            }
         } else {
-            out.push(c);
+            out.push(convert(c));
         }
-        if c.is_alphabetic() {
-            first = false;
-            after_colon = false;
-        }
-        if c == ':' {
-            after_colon = true;
-        }
+        i += 1;
     }
     out
 }
@@ -590,11 +638,14 @@ fn width(s: &str) -> i64 {
     total
 }
 
-fn name_tokens(s: &str) -> Vec<String> {
+// Each token of a name part with the hyphen or tie written before it;
+// BibTeX keeps those between tokens and chooses any other separator itself.
+fn name_tokens(s: &str) -> Vec<(String, Option<char>)> {
     let mut out = Vec::new();
     let mut i = 0;
     let mut start = 0;
     let mut depth = 0;
+    let mut separator = None;
     while i < s.len() {
         let c = s[i..].chars().next().unwrap();
         if c == '{' {
@@ -603,9 +654,12 @@ fn name_tokens(s: &str) -> Vec<String> {
         if c == '}' {
             depth -= 1;
         }
-        if depth == 0 && (c.is_whitespace() || c == '~') {
+        if depth == 0 && (c.is_whitespace() || c == '~' || c == '-') {
             if start < i {
-                out.push(s[start..i].into());
+                out.push((s[start..i].into(), separator.take()));
+            }
+            if c == '~' || c == '-' {
+                separator = Some(c);
             }
             i += c.len_utf8();
             start = i;
@@ -614,7 +668,7 @@ fn name_tokens(s: &str) -> Vec<String> {
         }
     }
     if start < i {
-        out.push(s[start..].into());
+        out.push((s[start..].into(), separator));
     }
     out
 }
@@ -678,7 +732,7 @@ fn format_name(s: &str, n: i64, format: &str) -> Result<String, String> {
             let abbreviation = !repeated;
             let rendered = ts
                 .iter()
-                .map(|t| {
+                .map(|(t, _)| {
                     if abbreviation {
                         if t.starts_with("{\\") {
                             t.clone()
@@ -702,6 +756,11 @@ fn format_name(s: &str, n: i64, format: &str) -> Result<String, String> {
                     } else {
                         if abbreviation {
                             joined.push('.');
+                        }
+                        if let Some(written) = ts[index].1 {
+                            joined.push(written);
+                            joined.push_str(token);
+                            continue;
                         }
                         let force_spaces = suffix.contains(' ') && !suffix.contains('~');
                         let tied = !force_spaces
@@ -914,5 +973,30 @@ mod tests {
         ];
         let program = r#"ENTRY {} {} {} INTEGERS {n} FUNCTION {key} {cite$ 'sort.key$ :=} FUNCTION {out} { cite$ write$ } READ ITERATE {key} SORT ITERATE {out} REVERSE {out} EXECUTE { #0 'n := { n #3 < } { n #1 + 'n := } while$ n int.to.str$ write$ }"#;
         assert_eq!(render(program, &entries).unwrap().0, "abba3");
+    }
+
+    #[test]
+    fn change_case_follows_bibtex() {
+        for (input, mode, expected) in [
+            ("3D Reconstruction of Things", "t", "3d reconstruction of things"),
+            ("Zur {\\\"U}bung Macht", "t", "Zur {\\\"u}bung macht"),
+            ("{\\\"U}ber Alles: {\\\"U}ber", "t", "{\\\"U}ber alles: {\\\"U}ber"),
+            ("Foo:Bar Baz: Qux", "t", "Foo:bar baz: Qux"),
+            ("Zur Übung {\\AA}ngstr{\\\"O}m {\\O}l", "t", "Zur Übung {\\aa}ngstr{\\\"o}m {\\o}l"),
+            ("{\\ss} and {\\o} {BERT}", "u", "{SS} AND {\\O} {BERT}"),
+        ] {
+            assert_eq!(change_case(input, mode), expected, "{input}");
+        }
+    }
+    #[test]
+    fn abbreviated_names_keep_hyphens_and_ties() {
+        let names = "Chang, Ming-Wei and Jean-Paul Sartre and Kim, Hyun~Woo";
+        let abbrv = "{f.~}{vv~}{ll}{, jj}";
+        let plain = "{ff~}{vv~}{ll}{, jj}";
+        assert_eq!(format_name(names, 1, abbrv).unwrap(), "M.-W. Chang");
+        assert_eq!(format_name(names, 2, abbrv).unwrap(), "J.-P. Sartre");
+        assert_eq!(format_name(names, 3, abbrv).unwrap(), "H.~W. Kim");
+        assert_eq!(format_name(names, 1, plain).unwrap(), "Ming-Wei Chang");
+        assert_eq!(format_name(names, 3, plain).unwrap(), "Hyun~Woo Kim");
     }
 }

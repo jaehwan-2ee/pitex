@@ -247,6 +247,43 @@ pub fn intermediate_publish_interval_ms(min_interval_ms: i64, last_conversion_ms
 
 pub const MAX_AUX_READ_BYTES: usize = 16 * 1024 * 1024;
 
+/// Inputs the preview looks up in the TeX tree when the project lacks them:
+/// biblatex metadata, BibTeX styles and, as BibTeX does, databases such as
+/// IEEEabrv.bib.
+pub fn searched_in_tex_tree(path: &str) -> bool {
+    path == "biblatex.sty"
+        || path.ends_with(".bbx")
+        || path.ends_with(".bst")
+        || path.ends_with(".bib")
+}
+
+/// BibTeX copies .bib bytes to the .bbl as they are. A byte that is not UTF-8
+/// passes through the bibliography as this private character plus the byte.
+const RAW_BYTE: u32 = 0x10_FF00;
+
+fn bib_text(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(chunk.invalid().iter().filter_map(|&byte| char::from_u32(RAW_BYTE + byte as u32)));
+    }
+    text
+}
+fn raw_byte(c: char) -> Option<u8> {
+    (c as u32).checked_sub(RAW_BYTE).map(|byte| byte as u8)
+}
+/// The bytes TeX reads from a generated file.
+pub fn file_bytes(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match raw_byte(c) {
+            Some(byte) => bytes.push(byte),
+            None => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    bytes
+}
+
 pub fn read_regular_file_bounded(
     path: &Path,
     nonblock_flag: i32,
@@ -274,6 +311,9 @@ pub fn read_regular_file_bounded(
         .ok()?;
     if buf.len() > max_bytes {
         return None;
+    }
+    if path.extension().is_some_and(|extension| extension == "bib") {
+        return Some(bib_text(&buf));
     }
     String::from_utf8(buf).ok()
 }
@@ -887,6 +927,7 @@ fn prepare_from_controls_uncached(
             section.lists.clone()
         };
         let mut blocks = Vec::new();
+        let mut aliases = Vec::new();
         for list in lists {
             let source = format!(
                 "\\usepackage[sorting={}]{{biblatex}}{}\\nocite{{{}}}",
@@ -923,13 +964,19 @@ fn prepare_from_controls_uncached(
                         blocks.push(block);
                     }
                 }
+                for line in bbl.lines().filter(|line| line.starts_with("\\keyalias")) {
+                    if !aliases.iter().any(|alias| alias == line) {
+                        aliases.push(line.to_string());
+                    }
+                }
             }
         }
         if !blocks.is_empty() {
             assembled.push_str(&format!(
-                "\\refsection{{{}}}\n{}\n\\endrefsection\n",
+                "\\refsection{{{}}}\n{}\n{}\\endrefsection\n",
                 section.number,
-                blocks.join("\n")
+                blocks.join("\n"),
+                aliases.iter().map(|alias| format!("{alias}\n")).collect::<String>()
             ));
         }
     }
@@ -1026,7 +1073,23 @@ impl<'a> BibParser<'a> {
             }
             self.i += 1;
         }
-        output
+        // BibTeX and Biber reduce every run of white space in a value, line
+        // breaks included, to one space and drop it at both ends.
+        output.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    // BibTeX ends an entry key only at white space, a comma or the closing
+    // brace, so keys such as DOIs keep their parentheses.
+    fn key(&mut self, close: u8) -> String {
+        self.skip();
+        let start = self.i;
+        while self.i < self.s.len() {
+            let b = self.s.as_bytes()[self.i];
+            if b.is_ascii_whitespace() || b == b',' || (close == b'}' && b == close) {
+                break;
+            }
+            self.i += 1;
+        }
+        self.s[start..self.i].into()
     }
     fn parse(&mut self) -> Vec<Entry> {
         let mut entries = Vec::new();
@@ -1075,7 +1138,7 @@ impl<'a> BibParser<'a> {
                 self.i += usize::from(self.i < self.s.len());
                 continue;
             }
-            let key = self.token();
+            let key = self.key(close);
             self.skip();
             if self.s.as_bytes().get(self.i) == Some(&b',') {
                 self.i += 1;
@@ -1334,18 +1397,32 @@ fn bibliography(
             }
         }
     }
+    if biblatex {
+        // Biber writes UTF-8; a file it can read with other bytes declares a
+        // Latin encoding in bibencoding.
+        database = database.chars().map(|c| raw_byte(c).map_or(c, char::from)).collect();
+    }
     let (parsed, warnings, preamble) = parse_bib_with_macros(&database, &style_macros);
     result.warnings.extend(warnings);
-    for entry in parsed {
-        if !all.contains_key(&entry.key) {
-            database_order.push(entry.key.clone());
+    // BibTeX matches keys without regard to case, Biber exactly. Both keep
+    // the first entry of a repeated key.
+    let lookup = |key: &str| {
+        if biblatex {
+            key.to_string()
+        } else {
+            key.to_lowercase()
         }
-        all.insert(entry.key.clone(), entry);
+    };
+    for entry in parsed {
+        if let std::collections::btree_map::Entry::Vacant(slot) = all.entry(lookup(&entry.key)) {
+            database_order.push(entry.key.clone());
+            slot.insert(entry);
+        }
     }
     if let Some((document, _)) = control {
         bibliography_control::sourcemap(&mut all, document, &mut result.warnings);
     }
-    inherit_parent_fields(&mut all);
+    inherit_parent_fields(&mut all, biblatex);
     let mut cited = Vec::new();
     let mut seen = BTreeSet::new();
     let mut all_cited = false;
@@ -1398,50 +1475,94 @@ fn bibliography(
         }
     }
     occurrences.sort_by_key(|(p, _)| *p);
+    // Biber resolves a citation of a key listed in an entry's ids field to
+    // that entry and records the alias with \keyalias.
+    let mut aliases = BTreeMap::new();
+    if biblatex {
+        for e in all.values() {
+            for alias in field(e, "ids").split(',').map(str::trim) {
+                if !alias.is_empty() && !all.contains_key(alias) {
+                    aliases.entry(alias.to_string()).or_insert_with(|| e.key.clone());
+                }
+            }
+        }
+    }
+    let mut cited_aliases = Vec::new();
     for (_, keys) in occurrences {
         for key in keys.split(',').map(str::trim).filter(|key| !key.is_empty()) {
             if key == "*" {
                 all_cited = true;
-            } else if seen.insert(key.to_string()) {
+                continue;
+            }
+            let key = match aliases.get(key) {
+                Some(target) => {
+                    let alias = (key.to_string(), target.clone());
+                    if !cited_aliases.contains(&alias) {
+                        cited_aliases.push(alias);
+                    }
+                    target.as_str()
+                }
+                None => key,
+            };
+            if seen.insert(lookup(key)) {
                 cited.push(key.to_string());
             }
         }
     }
     if all_cited {
         for key in &database_order {
-            if seen.insert(key.clone()) {
+            if seen.insert(lookup(key)) {
                 cited.push(key.clone());
             }
         }
     }
     if !biblatex {
-        let mut referenced = BTreeMap::<String, usize>::new();
+        let mut referenced = BTreeMap::<String, (String, usize)>::new();
         for key in &cited {
-            if let Some(entry) = all.get(key) {
+            if let Some(entry) = all.get(&lookup(key)) {
                 let parent = field(entry, "crossref");
                 if !parent.is_empty() {
-                    *referenced.entry(parent.to_string()).or_default() += 1;
+                    // A parent BibTeX adds itself is named by its database key.
+                    let spelling = all.get(&lookup(parent)).map_or(parent, |p| p.key.as_str());
+                    referenced
+                        .entry(lookup(parent))
+                        .or_insert_with(|| (spelling.to_string(), 0))
+                        .1 += 1;
                 }
             }
         }
-        for (parent, count) in referenced {
-            if count >= 2 && seen.insert(parent.clone()) && all.contains_key(&parent) {
+        for (parent_key, (parent, count)) in referenced {
+            if count >= 2 && seen.insert(parent_key.clone()) && all.contains_key(&parent_key) {
                 cited.push(parent);
             }
         }
         for key in &cited {
-            if let Some(entry) = all.get_mut(key) {
+            if let Some(entry) = all.get_mut(&lookup(key)) {
                 let parent = field(entry, "crossref").to_string();
-                if !parent.is_empty() && !seen.contains(&parent) {
+                if !parent.is_empty() && !seen.contains(&lookup(&parent)) {
                     entry.fields.remove("crossref");
                 }
             }
         }
     }
     let mut entries = Vec::new();
+    let spelling = cited
+        .iter()
+        .map(|key| (lookup(key), key.clone()))
+        .collect::<BTreeMap<_, _>>();
     for key in cited {
-        if let Some(e) = all.get(&key) {
-            entries.push(e.clone());
+        if let Some(e) = all.get(&lookup(&key)) {
+            // cite$ gives the key as the document wrote it, so \bibitem
+            // matches the \cite even when the database spells it otherwise;
+            // a crossref names its parent the same way.
+            let mut e = e.clone();
+            e.key = key;
+            if let Some(parent) = e.fields.get_mut("crossref") {
+                if let Some(spelled) = spelling.get(&lookup(parent)) {
+                    *parent = spelled.clone();
+                }
+            }
+            entries.push(e);
         } else {
             result
                 .warnings
@@ -1524,6 +1645,7 @@ fn bibliography(
     let bbl = if biblatex {
         biblatex_bbl(
             &entries,
+            &cited_aliases,
             &sorting,
             load,
             control.map(|(document, _)| document),
@@ -1552,14 +1674,23 @@ fn bibliography(
 }
 /// Resolve crossref/xdata without mutating the input database. Chains are
 /// followed up to eight levels; a round that inherits nothing ends it.
-fn inherit_parent_fields(all: &mut BTreeMap<String, Entry>) {
+fn inherit_parent_fields(all: &mut BTreeMap<String, Entry>, biblatex: bool) {
     let parents = |e: &Entry| {
         ["xdata", "crossref"]
             .into_iter()
-            .flat_map(|parent| field(e, parent).split(','))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+            .flat_map(|parent| field(e, parent).split(',').map(move |key| (parent, key)))
+            .map(|(parent, key)| (parent, key.trim()))
+            .filter(|(_, key)| !key.is_empty())
+            .map(|(parent, key)| {
+                (
+                    parent,
+                    if biblatex {
+                        key.to_string()
+                    } else {
+                        key.to_lowercase()
+                    },
+                )
+            })
             .collect::<Vec<_>>()
     };
     if all.values().all(|e| parents(e).is_empty()) {
@@ -1569,12 +1700,22 @@ fn inherit_parent_fields(all: &mut BTreeMap<String, Entry>) {
         let previous = all.clone();
         let mut inherited = false;
         for e in all.values_mut() {
-            for key in parents(e) {
+            for (relation, key) in parents(e) {
                 if let Some(p) = previous.get(&key) {
                     for (k, v) in &p.fields {
-                        if k != "crossref" && k != "xdata" && !e.fields.contains_key(k) {
-                            e.fields.insert(k.clone(), v.clone());
-                            inherited = true;
+                        if k == "crossref" || k == "xdata" {
+                            continue;
+                        }
+                        let targets = if biblatex && relation == "crossref" {
+                            biblatex_inherited_fields(&p.kind, &e.kind, k)
+                        } else {
+                            vec![k.clone()]
+                        };
+                        for target in targets {
+                            if !e.fields.contains_key(&target) {
+                                e.fields.insert(target, v.clone());
+                                inherited = true;
+                            }
                         }
                     }
                 }
@@ -1583,6 +1724,57 @@ fn inherit_parent_fields(all: &mut BTreeMap<String, Entry>) {
         if !inherited {
             break;
         }
+    }
+}
+/// The fields a crossref child receives a parent field as, by the default
+/// \DeclareDataInheritance rules of biblatex.def.
+fn biblatex_inherited_fields(parent: &str, child: &str, field: &str) -> Vec<String> {
+    let child = if child == "conference" { "inproceedings" } else { child };
+    if [
+        "ids",
+        "crossref",
+        "xref",
+        "entryset",
+        "entrysubtype",
+        "execute",
+        "label",
+        "options",
+        "presort",
+        "related",
+        "relatedoptions",
+        "relatedstring",
+        "relatedtype",
+        "shorthand",
+        "shorthandintro",
+        "sortkey",
+    ]
+    .contains(&field)
+    {
+        return Vec::new();
+    }
+    let book_parts = ["inbook", "bookinbook", "suppbook"];
+    if field == "author" && ["mvbook", "book"].contains(&parent) && book_parts.contains(&child) {
+        return vec!["author".into(), "bookauthor".into()];
+    }
+    let collection_parts = ["incollection", "inreference", "suppcollection"];
+    let title_prefix = match parent {
+        "mvbook" if child == "book" || book_parts.contains(&child) => "main",
+        "mvcollection" | "mvreference"
+            if ["collection", "reference"].contains(&child) || collection_parts.contains(&child) =>
+        {
+            "main"
+        }
+        "mvproceedings" if ["proceedings", "inproceedings"].contains(&child) => "main",
+        "book" if book_parts.contains(&child) => "book",
+        "collection" | "reference" if collection_parts.contains(&child) => "book",
+        "proceedings" if child == "inproceedings" => "book",
+        "periodical" if ["article", "suppperiodical"].contains(&child) => "journal",
+        _ => return vec![field.into()],
+    };
+    match field {
+        "title" | "subtitle" | "titleaddon" => vec![format!("{title_prefix}{field}")],
+        "shorttitle" | "sorttitle" | "indextitle" | "indexsorttitle" => Vec::new(),
+        _ => vec![field.into()],
     }
 }
 fn option_value(s: &str, key: &str) -> Option<String> {
@@ -1694,10 +1886,18 @@ fn stable_hash(s: &str) -> String {
     }
     format!("{h:016x}")
 }
+// Biber joins the initials of a hyphenated name with \bibinithyphendelim,
+// which prints "M.-W.".
 fn initials(s: &str) -> String {
-    s.split(|c: char| c.is_whitespace() || c == '-')
-        .filter_map(|w| w.chars().find(|c| c.is_alphabetic()))
-        .map(|c| format!("{c}\\bibinitperiod"))
+    s.split_whitespace()
+        .filter_map(|word| {
+            let parts = word
+                .split('-')
+                .filter_map(|part| part.chars().find(|c| c.is_alphabetic()))
+                .map(String::from)
+                .collect::<Vec<_>>();
+            (!parts.is_empty()).then(|| format!("{}\\bibinitperiod", parts.join("\\bibinithyphendelim ")))
+        })
         .collect::<Vec<_>>()
         .join("\\bibinitdelim ")
 }
@@ -1705,7 +1905,7 @@ fn bib_year(e: &Entry) -> String {
     if !field(e, "year").is_empty() {
         field(e, "year").to_string()
     } else {
-        field(e, "date").split('-').next().unwrap_or("").to_string()
+        field(e, "date").split(['-', '/']).next().unwrap_or("").to_string()
     }
 }
 fn alpha_label(e: &Entry) -> String {
@@ -1714,23 +1914,23 @@ fn alpha_label(e: &Entry) -> String {
     } else {
         field(e, "author")
     });
-    let family = if ns.len() == 1 {
-        ns[0]
+    // Past three names biblatex keeps only the first (maxalphanames=3,
+    // minalphanames=1) and marks the cut with "+".
+    let family = if ns.len() == 1 || ns.len() > 3 {
+        let mut family = ns[0]
             .family
             .chars()
             .filter(|c| c.is_alphabetic())
             .take(3)
-            .collect::<String>()
-    } else if !ns.is_empty() {
-        let mut initials = ns
-            .iter()
-            .take(3)
-            .filter_map(|n| n.family.chars().find(|c| c.is_alphabetic()))
             .collect::<String>();
         if ns.len() > 3 {
-            initials.push('+');
+            family.push('+');
         }
-        initials
+        family
+    } else if !ns.is_empty() {
+        ns.iter()
+            .filter_map(|n| n.family.chars().find(|c| c.is_alphabetic()))
+            .collect::<String>()
     } else {
         field(e, "title")
             .chars()
@@ -1747,6 +1947,7 @@ fn year_suffix(year: &str) -> &str {
 }
 fn biblatex_bbl(
     entries: &[Entry],
+    aliases: &[(String, String)],
     sorting: &str,
     load: &mut impl FnMut(&str) -> Option<String>,
     document: Option<&bibliography_control::Xml>,
@@ -1895,10 +2096,17 @@ fn biblatex_bbl(
                     value
                 ));
             } else if ["date", "urldate", "eventdate", "origdate"].contains(&target) {
-                let date = value.split('-').collect::<Vec<_>>();
                 let prefix = target.trim_end_matches("date");
-                for (k, v) in ["year", "month", "day"].iter().zip(date) {
+                // A range "start/end" gives endyear, endmonth and endday too.
+                let (start, end) = match value.split_once('/') {
+                    Some((start, end)) => (start, Some(end)),
+                    None => (value.as_str(), None),
+                };
+                for (k, v) in ["year", "month", "day"].iter().zip(start.split('-')) {
                     s.push_str(&format!("\\field{{{prefix}{k}}}{{{v}}}\n"));
+                }
+                for (k, v) in ["year", "month", "day"].iter().zip(end.into_iter().flat_map(|end| end.split('-'))) {
+                    s.push_str(&format!("\\field{{{prefix}end{k}}}{{{v}}}\n"));
                 }
             } else {
                 let numeric_month = if target == "month" {
@@ -1933,7 +2141,11 @@ fn biblatex_bbl(
         }
         s.push_str("\\endentry\n");
     }
-    s.push_str("\\enddatalist\n\\endrefsection\n\\endinput\n");
+    s.push_str("\\enddatalist\n");
+    for (alias, key) in aliases {
+        s.push_str(&format!("\\keyalias{{{alias}}}{{{key}}}\n"));
+    }
+    s.push_str("\\endrefsection\n\\endinput\n");
     s
 }
 fn tex_escape(s: &str) -> String {
@@ -3135,5 +3347,214 @@ mod tests {
     fn intermediate_publications_back_off_with_conversion_cost() {
         assert_eq!(intermediate_publish_interval_ms(350, 6), 350);
         assert_eq!(intermediate_publish_interval_ms(350, 254), 1_016);
+    }
+
+    const KEYS_BST: &str = r#"ENTRY {title} {} {} FUNCTION {out} { cite$ " " * title * write$ newline$ } READ ITERATE {out}"#;
+
+    #[test]
+    fn bib_values_collapse_white_space_like_bibtex() {
+        let (entries, warnings) = parse_bib(
+            "@string{j = \"Journal\n  of  Things\"}\n@inproceedings{bert,\n  author = \"Devlin, Jacob  and\n      Chang, Ming-Wei\",\n  title = \"  Lead  \" # { trail } # \"x\",\n  journal = j,\n}",
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let authors = names(field(&entries[0], "author"));
+        assert_eq!(authors.len(), 2);
+        assert_eq!(authors[1].family, "Chang");
+        assert_eq!(authors[1].given, "Ming-Wei");
+        assert_eq!(field(&entries[0], "title"), "Lead trail x");
+        assert_eq!(field(&entries[0], "journal"), "Journal of Things");
+    }
+
+    #[test]
+    fn included_aux_files_are_read_where_they_are_met() {
+        let data: BTreeMap<&str, &str> = BTreeMap::from([
+            (
+                "main.aux",
+                r"\citation{front}\@input{one.aux}\@input{two.aux}\citation{back}\bibdata{refs}\bibstyle{keys}",
+            ),
+            ("one.aux", r"\citation{aaa}\@input{nested.aux}"),
+            ("nested.aux", r"\citation{ccc}\@input{main.aux}"),
+            ("two.aux", r"\citation{bbb}"),
+            (
+                "refs.bib",
+                "@misc{aaa,title={A}} @misc{bbb,title={B}} @misc{ccc,title={C}} @misc{front,title={F}} @misc{back,title={Z}}",
+            ),
+            ("keys.bst", KEYS_BST),
+        ]);
+        let prepared =
+            prepare_from_controls("main.tex", |path| data.get(path).map(|s| s.to_string()));
+        assert_eq!(
+            prepared.files["main.bbl"],
+            "front F\naaa A\nccc C\nbbb B\nback Z\n"
+        );
+    }
+
+    #[test]
+    fn bibtex_databases_are_searched_in_the_tex_tree() {
+        assert!(searched_in_tex_tree("IEEEabrv.bib"));
+        assert!(searched_in_tex_tree("IEEEtran.bst"));
+        assert!(searched_in_tex_tree("biblatex.sty"));
+        assert!(!searched_in_tex_tree("main.aux"));
+        assert!(!searched_in_tex_tree("chapter.tex"));
+    }
+
+    #[test]
+    fn bibtex_keys_keep_parentheses_ignore_case_and_keep_the_first_entry() {
+        let data: BTreeMap<&str, &str> = BTreeMap::from([
+            (
+                "main.aux",
+                r"\citation{10.1016/S0022-0000(05)80063-7}\citation{Smith2001}\citation{x}\bibdata{refs}\bibstyle{keys}",
+            ),
+            (
+                "refs.bib",
+                "@article{10.1016/S0022-0000(05)80063-7, title={Doi}}\n@article{smith2001, title={Smith}}\n@article{x, title={First}}\n@article{X, title={Second}}\n",
+            ),
+            ("keys.bst", KEYS_BST),
+        ]);
+        let prepared =
+            prepare_from_controls("main.tex", |path| data.get(path).map(|s| s.to_string()));
+        assert_eq!(
+            prepared.files["main.bbl"],
+            "10.1016/S0022-0000(05)80063-7 Doi\nSmith2001 Smith\nx First\n"
+        );
+        assert!(prepared.warnings.is_empty(), "{:?}", prepared.warnings);
+    }
+
+    #[test]
+    fn bibtex_crossref_names_the_parent_by_its_database_key() {
+        let data: BTreeMap<&str, &str> = BTreeMap::from([
+            ("main.aux", r"\citation{p}\citation{q}\bibdata{refs}\bibstyle{parents}"),
+            (
+                "refs.bib",
+                "@inproceedings{p, crossref={Conf}} @inproceedings{q, crossref={conf}} @proceedings{conf, title={Proc}}",
+            ),
+            (
+                "parents.bst",
+                r#"ENTRY {crossref title} {} {} FUNCTION {out} { cite$ write$ crossref empty$ 'skip$ { " " write$ crossref write$ } if$ " " write$ title write$ newline$ } READ ITERATE {out}"#,
+            ),
+        ]);
+        let prepared =
+            prepare_from_controls("main.tex", |path| data.get(path).map(|s| s.to_string()));
+        assert_eq!(prepared.files["main.bbl"], "p conf Proc\nq conf Proc\nconf Proc\n");
+    }
+
+    #[test]
+    fn biber_keys_are_exact_and_keep_the_first_entry() {
+        let source = r"\usepackage{biblatex}\addbibresource{refs.bib}\cite{x,smith2001}";
+        let bib = "@article{x,title={First}} @article{x,title={Second}} @article{Smith2001,title={S}}";
+        let p = prepare("main.tex", |path| match path {
+            "main.tex" => Some(source.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let bbl = &p.files["main.bbl"];
+        assert!(bbl.contains("\\field{title}{First}"), "{bbl}");
+        assert!(!bbl.contains("Second"), "{bbl}");
+        assert!(!bbl.contains("\\entry{Smith2001}"), "{bbl}");
+        assert!(p
+            .warnings
+            .contains(&"Citation 'smith2001' has no bibliography entry".to_string()));
+    }
+
+    #[test]
+    fn biblatex_initials_of_hyphenated_names() {
+        assert_eq!(initials("Ming-Wei"), "M\\bibinithyphendelim W\\bibinitperiod");
+        assert_eq!(
+            initials("Jean-Paul Pierre"),
+            "J\\bibinithyphendelim P\\bibinitperiod\\bibinitdelim P\\bibinitperiod"
+        );
+    }
+
+    #[test]
+    fn a_bib_file_that_is_not_utf8_keeps_its_bytes() {
+        let dir = std::env::temp_dir().join(format!("pitex-aux-latin1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bib = dir.join("refs.bib");
+        let tex = dir.join("refs.tex");
+        std::fs::write(&bib, b"@misc{a, title={Caf\xe9 \xc3\xa9}}").unwrap();
+        std::fs::write(&tex, b"Caf\xe9").unwrap();
+        let database = read_regular_file_bounded(&bib, 0, 1024).unwrap();
+        assert_eq!(read_regular_file_bounded(&tex, 0, 1024), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let bibtex = BTreeMap::from([
+            ("main.aux", r"\citation{a}\bibdata{refs}\bibstyle{keys}".to_string()),
+            ("refs.bib", database.clone()),
+            ("keys.bst", KEYS_BST.to_string()),
+        ]);
+        let p = prepare_from_controls("main.tex", |path| bibtex.get(path).cloned());
+        assert_eq!(file_bytes(&p.files["main.bbl"]), b"a Caf\xe9 \xc3\xa9\n");
+        let p = prepare("main.tex", |path| match path {
+            "main.tex" => Some(r"\usepackage{biblatex}\addbibresource{refs.bib}\cite{a}".into()),
+            "refs.bib" => Some(database.clone()),
+            _ => None,
+        });
+        assert!(p.files["main.bbl"].contains("\\field{title}{Café é}"), "{}", p.files["main.bbl"]);
+    }
+
+    #[test]
+    fn biblatex_crossref_inherits_titles_by_entry_type() {
+        let source = r"\usepackage{biblatex}\addbibresource{refs.bib}\cite{p}";
+        let bib = "@inproceedings{p, title={Paper}, crossref={conf}} @proceedings{conf, title={Proceedings}, shorttitle={Pr}, year=2010}";
+        let p = prepare("main.tex", |path| match path {
+            "main.tex" => Some(source.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let bbl = &p.files["main.bbl"];
+        assert!(bbl.contains("\\field{booktitle}{Proceedings}"), "{bbl}");
+        assert!(bbl.contains("\\field{title}{Paper}"), "{bbl}");
+        assert!(bbl.contains("\\field{year}{2010}"), "{bbl}");
+        assert!(!bbl.contains("shorttitle"), "{bbl}");
+    }
+
+    #[test]
+    fn biblatex_alpha_labels_date_ranges_and_id_aliases_follow_biber() {
+        let source = r"\usepackage[style=alphabetic]{biblatex}\addbibresource{refs.bib}\cite{four,oldkey,range}";
+        let bib = "@article{four, author={Ann Alpha and Bob Beta and Carl Gamma and Dan Delta}, title={Four}, year=2001}\n@article{newkey, ids={oldkey}, author={A Author}, title={Aliased}, date={2001}}\n@article{range, author={B Author}, title={Range}, date={2019/2020-05}}";
+        let p = prepare("main.tex", |path| match path {
+            "main.tex" => Some(source.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let bbl = &p.files["main.bbl"];
+        assert!(bbl.contains("\\field{labelalpha}{Alp+01}"), "{bbl}");
+        assert!(bbl.contains("\\entry{newkey}"), "{bbl}");
+        assert!(bbl.contains("\\keyalias{oldkey}{newkey}\n\\endrefsection"), "{bbl}");
+        assert!(bbl.contains("\\field{year}{2019}\n\\field{endyear}{2020}\n\\field{endmonth}{05}"), "{bbl}");
+        assert!(bbl.contains("\\field{labelalpha}{Aut19}"), "{bbl}");
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn controlled_alpha_labels_cut_long_name_lists() {
+        let root = bibliography_control::xml(r#"<bcf:controlfile><bcf:options component="biblatex" type="global"><bcf:option type="singlevalued"><bcf:key>maxalphanames</bcf:key><bcf:value>3</bcf:value></bcf:option><bcf:option type="singlevalued"><bcf:key>minalphanames</bcf:key><bcf:value>1</bcf:value></bcf:option><bcf:option type="singlevalued"><bcf:key>alphaothers</bcf:key><bcf:value>+</bcf:value></bcf:option></bcf:options><bcf:datamodel><bcf:fields><bcf:field>shorthand</bcf:field><bcf:field>label</bcf:field></bcf:fields></bcf:datamodel><bcf:labelalphatemplate type="global"><bcf:labelelement order="1"><bcf:labelpart final="1">shorthand</bcf:labelpart><bcf:labelpart>label</bcf:labelpart><bcf:labelpart substring_width="3" substring_side="left" ifnames="1">labelname</bcf:labelpart><bcf:labelpart substring_width="1" substring_side="left">labelname</bcf:labelpart></bcf:labelelement><bcf:labelelement order="2"><bcf:labelpart substring_width="2" substring_side="right">year</bcf:labelpart></bcf:labelelement></bcf:labelalphatemplate></bcf:controlfile>"#).unwrap();
+        let entry = |authors: &str, year: &str| Entry {
+            kind: "article".into(),
+            key: "k".into(),
+            fields: BTreeMap::from([
+                ("author".to_string(), authors.to_string()),
+                ("year".to_string(), year.to_string()),
+            ]),
+        };
+        let mut warnings = Vec::new();
+        assert_eq!(
+            bibliography_control::alpha_label(
+                &entry("Ann Alpha and Bob Beta and Carl Gamma and Dan Delta", "2001"),
+                &root,
+                &mut warnings
+            ),
+            "Alp+01"
+        );
+        assert_eq!(
+            bibliography_control::alpha_label(&entry("Ann Alpha and Bob Beta", "2003"), &root, &mut warnings),
+            "AB03"
+        );
+        // Without useprefix the "de la" prefix stays out of the label.
+        assert_eq!(
+            bibliography_control::alpha_label(&entry("de la Fontaine, Jean", "2003"), &root, &mut warnings),
+            "Fon03"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }

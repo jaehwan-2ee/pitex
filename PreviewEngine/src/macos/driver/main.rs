@@ -2119,7 +2119,7 @@ unsafe fn aux_load_original(path: &str) -> Option<String> {
     }
     // Read package metadata through the same in-process TeX Live provider used
     // by the engine, so BBL version tags match the installed biblatex version.
-    if path == "biblatex.sty" || path.ends_with(".bbx") || path.ends_with(".bst") {
+    if crate::embedded_aux::searched_in_tex_tree(path) {
         if let Ok(name) = std::ffi::CString::new(path) {
             if let Some(found) = crate::xetex_common_texlive_provider::texlive_search(&name) {
                 return crate::embedded_aux::read_regular_file_bounded(
@@ -2146,6 +2146,7 @@ unsafe fn prepare_embedded_auxiliary_files() {
         }
     }
     for (path,text) in prepared.files {
+        let text = crate::embedded_aux::file_bytes(&text);
         if let Ok(key) = std::ffi::CString::new(path) { interpret_open(key.as_ptr(), text.as_ptr().cast(), text.len()); }
     }
     AUX_GENERATED_FILES = new_files;
@@ -2184,7 +2185,7 @@ unsafe fn refresh_embedded_bibliography() -> bool {
         let entry=filesystem_lookup(txp_engine_fs(engine),key.as_ptr());
         if entry.is_null(){return true;}
         let data=if !(*entry).edit_data.is_null(){(*entry).edit_data}else{(*entry).fs_data};
-        data.is_null()||std::slice::from_raw_parts((*data).data,(*data).len)!=text.as_bytes()
+        data.is_null()||std::slice::from_raw_parts((*data).data,(*data).len)!=crate::embedded_aux::file_bytes(text)
     });
     if !changed{return false;}
     // Carry the actual AUX/BCF and other TeX-generated files into the next
@@ -2194,6 +2195,7 @@ unsafe fn refresh_embedded_bibliography() -> bool {
     let converging=txp_engine_finish_convergence(engine);
     txp_engine_begin_changes(engine);
     for (path,text) in prepared.files {
+        let text=crate::embedded_aux::file_bytes(&text);
         if let Ok(key)=std::ffi::CString::new(path.as_str()){interpret_open(key.as_ptr(),text.as_ptr().cast(),text.len());AUX_GENERATED_FILES.insert(path);}
     }
     let rolled_back=txp_engine_end_changes(engine);
