@@ -231,9 +231,11 @@ public struct SyncReport: Equatable, Sendable {
     /// Every path of this mirror currently changed on both sides (not just
     /// those found by this operation).
     public var conflicts: [String] = []
+    /// Empty device folders this pull created in the mirror (R11M-32).
+    public var createdDirectories: [String] = []
 
     public init() {}
-    public var changedLocally: Bool { !downloaded.isEmpty || !deleted.isEmpty }
+    public var changedLocally: Bool { !downloaded.isEmpty || !deleted.isEmpty || !createdDirectories.isEmpty }
 }
 
 /// What the device holds at a path, as `RemoteScripts.probe` reports it.
@@ -298,6 +300,23 @@ enum RemoteScripts {
     static var statTree: String {
         #"cd -- "$1" || exit 3; date +%s; if stat -c %s . >/dev/null 2>&1; then o=-c; m='%s %Y %Z %i %n'; else o=-f; m='%z %m %c %i %N'; fi; n=$(printf '\nx'); n=${n%x}; find . "#
             + prune + #" -o -path "*$n*" -o -type f -size -\#(RemoteSyncRules.maximumFileSize)c -print0 | xargs -0 stat "$o" "$m" /dev/null"#
+    }
+
+    /// `statTree` plus `D/./dir` lines for the real directories under $1,
+    /// so empty folders on the device are mirrored too (R11M-32). Same text
+    /// as the Rust `stat_tree_with_dirs`.
+    static var statTreeWithDirs: String {
+        statTree + #" && (find . "# + prune + #" -o -path "*$n*" -o -type d ! -path . -exec printf 'D/%s\n' {} + 2>/dev/null || true)"#
+    }
+
+    /// The `D/./dir` lines of `statTreeWithDirs`: safe, mirrored folders.
+    static func parseDirectories(_ output: String) -> [String] {
+        let dirs = output.split(separator: "\n").compactMap { line -> String? in
+            guard line.hasPrefix("D/./") else { return nil }
+            let path = String(line.dropFirst(4))
+            return RemoteSyncRules.isSafeRelativePath(path) && !RemoteSyncRules.isExcludedPath(path) ? path : nil
+        }
+        return Array(Set(dirs)).sorted()
     }
 
     /// `hash  ./path` for each newline-separated `./path` on stdin that is
@@ -773,7 +792,7 @@ public actor RemoteSync {
         // not delete, upload or conflict with them.
         manifest = manifest.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0.key) }
-        let remote = try await remoteHashes()
+        let (remote, remoteDirectories) = try await remoteHashes()
         var local: [String: String] = [:]
         for path in Set(remote.keys).union(manifest.keys).union(conflicts.keys) {
             if let hash = localHash(path) { local[path] = hash }
@@ -872,6 +891,12 @@ public actor RemoteSync {
                 localCache[path] = nil
                 conflicts[path] = nil
                 report.deleted.append(path)
+            }
+            // R11M-32: an empty device folder shows in the workspace too.
+            for directory in remoteDirectories {
+                guard let url = containedURL(directory, create: true), !itemExists(url),
+                      (try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)) != nil else { continue }
+                report.createdDirectories.append(directory)
             }
             try saveManifest()
         }
@@ -1606,11 +1631,13 @@ public actor RemoteSync {
         return outcomes
     }
 
-    /// Path → hash of every mirrored device file. Only files whose stat
-    /// moved since the last pull are read again on the device.
-    private func remoteHashes() async throws -> [String: String] {
-        let listing = try await client.runChecked(RemoteScripts.statTree, arguments: [remoteRoot])
+    /// Path → hash of every mirrored device file, and the device's mirrored
+    /// folders. Only files whose stat moved since the last pull are read
+    /// again on the device.
+    private func remoteHashes() async throws -> (files: [String: String], directories: [String]) {
+        let listing = try await client.runChecked(RemoteScripts.statTreeWithDirs, arguments: [remoteRoot])
         let (now, stats) = RemoteScripts.parseStats(listing.stdoutText)
+        let directories = RemoteScripts.parseDirectories(listing.stdoutText)
         var remote: [String: String] = [:]
         var stale = ""
         for (path, stat) in stats {
@@ -1640,7 +1667,8 @@ public actor RemoteSync {
             remoteStats[path].map { $0.key == entry.key && $0.hash == entry.hash } ?? false
         }
         if !unchanged { remoteStats = next }
-        return remote
+        for directory in directories { recordDevicePath(directory + "/.") }
+        return (remote, directories)
     }
 
     /// Streams `source` to `destination` in 64 KiB chunks while computing

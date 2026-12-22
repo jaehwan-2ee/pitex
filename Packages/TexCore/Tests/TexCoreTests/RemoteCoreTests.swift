@@ -172,7 +172,7 @@ final class RemoteCoreTests: XCTestCase {
     }
 
     func testRemoteScriptsAreValidSingleLineSh() throws {
-        for script in [RemoteScripts.statTree, RemoteScripts.hashPaths, RemoteScripts.probe, RemoteScripts.commitUpload,
+        for script in [RemoteScripts.statTree, RemoteScripts.statTreeWithDirs, RemoteScripts.hashPaths, RemoteScripts.probe, RemoteScripts.commitUpload,
                        RemoteScripts.tarOut, RemoteScripts.listDirectory, RemoteScripts.loginExec,
                        RemoteScripts.makeDirectories, RemoteScripts.gitState] {
             XCTAssertFalse(script.contains("\n"), "csh login shells need single-line scripts")
@@ -1286,6 +1286,28 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertEqual(report.downloaded, ["chapters/one.tex"])
         XCTAssertEqual(try text(mirror.root.appendingPathComponent("chapters/one.tex")), "one")
         XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: link.path), "main.tex")
+    }
+
+    /// R11M-32: an empty folder on the device appears in the mirror (so the
+    /// workspace shows it), except in trees sync leaves out.
+    func testPullCreatesEmptyDeviceFolders() async throws {
+        let (directory, remote, mirror, sync) = try await localFixture("empty-dirs", files: ["main.tex": "main"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manager = FileManager.default
+        for folder in ["figures/plots", "notes", ".git/objects", "node_modules/pkg"] {
+            try manager.createDirectory(at: remote.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        let report = try await sync.pull()
+        XCTAssertEqual(report.createdDirectories, ["figures", "figures/plots", "notes"])
+        XCTAssertTrue(report.changedLocally)
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(manager.fileExists(atPath: mirror.root.appendingPathComponent("figures/plots").path, isDirectory: &isDirectory))
+        XCTAssertTrue(isDirectory.boolValue)
+        XCTAssertFalse(manager.fileExists(atPath: mirror.root.appendingPathComponent(".git").path))
+        XCTAssertFalse(manager.fileExists(atPath: mirror.root.appendingPathComponent("node_modules").path))
+        let again = try await sync.pull()
+        XCTAssertEqual(again.createdDirectories, [])
+        XCTAssertFalse(again.changedLocally)
     }
 
     /// R11M-34: Keep Mine on a file deleted here keeps it deleted; the
