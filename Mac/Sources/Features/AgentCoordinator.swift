@@ -471,6 +471,8 @@ final class AgentCoordinator: ObservableObject {
         opening = nil
         reopening = false
         drainAfterReload = false
+        // The messages of a chat left behind may still be on their way.
+        messagesRequestID = nil
     }
 
     /// A cross-backend choice shuts the turn down before the next session starts.

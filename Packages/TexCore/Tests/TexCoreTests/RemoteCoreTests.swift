@@ -1187,7 +1187,7 @@ final class RemoteCoreTests: XCTestCase {
     /// R11M-11: device folders that differ only in letter case cannot both
     /// live in a case-folding mirror. Their files are reported as conflicts
     /// that cannot be settled here, and a save uploads nothing into either.
-    func testDeviceFoldersDifferingOnlyInCaseAreConflictsNeverUploads() async throws {
+    func testDeviceFoldersDifferingOnlyInCaseAreLeftAloneAndBlockNothingElse() async throws {
         let fixture = try caseFoldingMirrorFixture("case-twins")
         defer { fixture.cleanup() }
         let manager = FileManager.default
@@ -1204,12 +1204,22 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertEqual(rename(fixture.remote.appendingPathComponent("Chapters/two.tex").path,
                               fixture.remote.appendingPathComponent("chapters/two.tex").path), 0)
         let pulled = try await sync.pull()
-        XCTAssertEqual(pulled.conflicts, ["Chapters/one.tex", "chapters/two.tex"])
+        XCTAssertEqual(pulled.caseClashes, ["Chapters/one.tex", "chapters/two.tex"])
+        // A conflict would refuse every save and build, and neither side can settle this one.
+        XCTAssertEqual(pulled.conflicts, [])
+        try "MAIN EDIT".write(to: mirror.root.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let untouched = try await sync.push()
+        XCTAssertEqual(untouched.uploaded, ["main.tex"])
+        XCTAssertEqual(untouched.conflicts, [])
+        // An edit of a clashing file is refused aloud, after the others went up.
+        try "MAIN AGAIN".write(to: mirror.root.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
         try "MY EDIT".write(to: mirror.root.appendingPathComponent("Chapters/two.tex"), atomically: true, encoding: .utf8)
         try "NEW".write(to: mirror.root.appendingPathComponent("Chapters/three.tex"), atomically: true, encoding: .utf8)
-        let pushed = try await sync.push()
-        XCTAssertEqual(pushed.uploaded, [])
-        XCTAssertEqual(pushed.conflicts, ["Chapters/one.tex", "chapters/two.tex"])
+        do {
+            try await sync.push()
+            XCTFail("the edit did not reach the device and nothing said so")
+        } catch {}
+        XCTAssertEqual(try text(fixture.remote.appendingPathComponent("main.tex")), "MAIN AGAIN")
         do {
             try await sync.resolve("chapters/two.tex", keepLocal: false)
             XCTFail("Take Remote would write one device folder's file over the other's")
@@ -1222,9 +1232,32 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertEqual(rmdir(fixture.remote.appendingPathComponent("chapters").path), 0)
         let settled = try await sync.pull()
         XCTAssertEqual(settled.conflicts, [])
+        XCTAssertEqual(settled.caseClashes, [])
         let saved = try await sync.push()
         XCTAssertEqual(saved.uploaded, ["Chapters/three.tex", "Chapters/two.tex"])
         XCTAssertEqual(try text(fixture.remote.appendingPathComponent("Chapters/two.tex")), "MY EDIT")
+    }
+
+    /// R11M-08: Export compares the build's recorder with the sources' dates, which this Mac's clock sets;
+    /// a device clock that is behind would make every recorder look older than the sources.
+    func testAFetchedRecorderIsDatedByThisMac() async throws {
+        let fixture = try await localFixture("recorder-date", files: ["main.tex": "main", "main.fls": "PWD /x\n", "main.log": "log"])
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let behind = Date(timeIntervalSinceNow: -7200)
+        for name in ["main.fls", "main.log"] {
+            try FileManager.default.setAttributes([.modificationDate: behind], ofItemAtPath: fixture.remote.appendingPathComponent(name).path)
+        }
+        _ = try await fixture.sync.fetch(["main.fls", "main.log"])
+        func age(_ name: String) throws -> TimeInterval {
+            let attributes = try FileManager.default.attributesOfItem(atPath: fixture.mirror.root.appendingPathComponent(name).path)
+            return -(try XCTUnwrap(attributes[.modificationDate] as? Date)).timeIntervalSinceNow
+        }
+        XCTAssertLessThan(try age("main.fls"), 60)
+        XCTAssertGreaterThan(try age("main.log"), 7000)
+        let pulled = try await fixture.sync.pull()
+        XCTAssertEqual(pulled.conflicts, [])
+        let pushed = try await fixture.sync.push()
+        XCTAssertEqual(pushed.uploaded, [])
     }
 
     // MARK: - Round-5 macOS review: workspace writes over SSH

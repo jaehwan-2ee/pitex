@@ -1437,14 +1437,27 @@ final class BuildOrchestratorTests: XCTestCase {
     /// saved again with the same text does not make Export call it stale;
     /// with `$aux_dir` the one beside the PDF is a leftover and stays as it is.
     func testLatexmkWithNothingToDoDatesTheRecorder() async throws {
-        for auxDir in [false, true] {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-home-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let previous = ["HOME", "XDG_CONFIG_HOME"].map { ($0, ProcessInfo.processInfo.environment[$0]) }
+        setenv("HOME", home.path, 1)
+        unsetenv("XDG_CONFIG_HOME")
+        defer {
+            for (name, value) in previous { if let value { setenv(name, value, 1) } else { unsetenv(name) } }
+            try? FileManager.default.removeItem(at: home)
+        }
+        for settings in [nil, "project", "home"] as [String?] {
             let fixture = try Fixture()
             defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let auxDir = settings != nil
             let recorder = fixture.root.appendingPathComponent("main.fls")
             let old = Date(timeIntervalSinceNow: -3600)
             try Data("PWD /x\n".utf8).write(to: recorder)
             try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: recorder.path)
-            if auxDir { try Data("$aux_dir = 'aux'; # build files\n".utf8).write(to: fixture.root.appendingPathComponent(".latexmkrc")) }
+            if auxDir {
+                try Data("$aux_dir = 'aux'; # build files\n".utf8)
+                    .write(to: (settings == "home" ? home : fixture.root).appendingPathComponent(".latexmkrc"))
+            }
             try Data("%PDF-old".utf8).write(to: fixture.outputURL)
             let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
                 .success(chunks: [chunk("Latexmk: Nothing to do for 'main.tex'.\n")], pdf: nil),
@@ -1452,7 +1465,7 @@ final class BuildOrchestratorTests: XCTestCase {
             try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.latexmk))
             _ = try await orchestrator.build(id: try BuildID(rawValue: "up-to-date"))
             let dated = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: recorder.path)[.modificationDate] as? Date)
-            XCTAssertEqual(dated > Date(timeIntervalSinceNow: -60), !auxDir, "aux_dir \(auxDir)")
+            XCTAssertEqual(dated > Date(timeIntervalSinceNow: -60), !auxDir, "aux_dir in \(settings ?? "no settings file")")
         }
     }
 
@@ -1476,6 +1489,24 @@ final class BuildOrchestratorTests: XCTestCase {
                                .processError("Build succeeded, but output was written to build/main.pdf instead of main.pdf."), "old PDF \(hasOldPDF)")
             }
             XCTAssertEqual(try? Data(contentsOf: fixture.outputURL), hasOldPDF ? Data("%PDF-old".utf8) : nil)
+        }
+        // XeLaTeX reports its `.xdv`: beside the output it is this build's, in another folder it is not.
+        for (reported, elsewhere) in [("main.xdv", false), ("build/main.xdv", true)] {
+            let fixture = try Fixture()
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            try Data("%PDF-same".utf8).write(to: fixture.outputURL)
+            let xdv = fixture.resolved(reported)
+            try FileManager.default.createDirectory(at: xdv.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("xdv".utf8).write(to: xdv)
+            if elsewhere { try Data("%PDF-new".utf8).write(to: xdv.deletingPathExtension().appendingPathExtension("pdf")) }
+            let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+                .success(chunks: [chunk("Output written on \(reported) (1 page, 8 bytes).\n")], pdf: elsewhere ? nil : Data("%PDF-same".utf8)),
+            ]))
+            try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.latexmkXeLaTeX))
+            let failure: BuildOrchestratorError?
+            do { _ = try await orchestrator.build(id: try BuildID(rawValue: "xdv")); failure = nil } catch { failure = error as? BuildOrchestratorError }
+            XCTAssertEqual(failure, elsewhere
+                ? .processError("Build succeeded, but output was written to build/main.pdf instead of main.pdf.") : nil, reported)
         }
     }
 
@@ -1529,16 +1560,19 @@ final class BuildOrchestratorTests: XCTestCase {
         try handle.truncate(atOffset: size)
         try handle.close()
 
-        let orchestrator = BuildOrchestrator(executor: FakeExecutor(
-            behaviors: [.failure(exitCode: 12, chunks: [], partialPDF: Data("%PDF-bad".utf8))]
-        ))
-        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
-        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "synctex-large"))) {
-            XCTAssertEqual($0 as? BuildOrchestratorError, .processFailed(stage: 0, exitCode: 12))
+        // The second run leaves the file alone; the first replaces it, and the old PDF needs the old one.
+        for behavior in [FakeExecutor.Behavior.failureWritingSyncTeX(Data("bad".utf8)),
+                         .failure(exitCode: 12, chunks: [], partialPDF: Data("%PDF-bad".utf8))] {
+            let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [behavior]))
+            try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+            await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "synctex-large"))) {
+                XCTAssertEqual($0 as? BuildOrchestratorError, .processFailed(stage: 0, exitCode: 12))
+            }
+            XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-good".utf8))
+            let attributes = try FileManager.default.attributesOfItem(atPath: synctexURL.path)
+            XCTAssertEqual((attributes[.size] as? NSNumber)?.uint64Value, size)
         }
-        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-good".utf8))
-        let attributes = try FileManager.default.attributesOfItem(atPath: synctexURL.path)
-        XCTAssertEqual((attributes[.size] as? NSNumber)?.uint64Value, size)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.root.path).filter { $0.hasPrefix(".pitex-") }, [])
     }
 
     /// R6M-84: a non-empty file without a %PDF header is rejected as missingPDF
@@ -1720,6 +1754,8 @@ private actor FakeExecutor: BuildProcessExecuting {
     enum Behavior: Sendable {
         case success(chunks: [BuildProcessOutput], pdf: Data?)
         case failure(exitCode: Int32, chunks: [BuildProcessOutput], partialPDF: Data?)
+        /// A failed run that also replaces `main.synctex.gz`, as TeX does.
+        case failureWritingSyncTeX(Data)
         case toolMissing(String)
         case waitForCancellation(partialPDF: Data?)
     }
@@ -1761,6 +1797,9 @@ private actor FakeExecutor: BuildProcessExecuting {
         case let .failure(exitCode, chunks, partialPDF):
             for chunk in chunks { await output(chunk) }
             return result(exitCode, wrote: try write(partialPDF, for: request))
+        case let .failureWritingSyncTeX(data):
+            try data.write(to: request.projectRoot.appendingPathComponent("main.synctex.gz"), options: .atomic)
+            return result(12, wrote: try write(Data("%PDF-bad".utf8), for: request))
         case let .toolMissing(tool):
             throw BuildProcessExecutorError.toolNotFound(tool)
         case let .waitForCancellation(partialPDF):

@@ -109,6 +109,8 @@ struct RemoteWorkspace {
     var status: Status = .syncing
     /// Files changed both here and on the device since the last sync.
     var conflicts: [String] = []
+    /// Device files left out of the mirror (`SyncReport.caseClashes`).
+    var caseClashes: [String] = []
     var lastPull = Date.distantPast
 
     @MainActor
@@ -168,6 +170,7 @@ extension WorkspaceModel {
         do {
             let pulled = try await workspace.sync.pull()
             workspace.conflicts = pulled.conflicts
+            workspace.caseClashes = pulled.caseClashes
             workspace.lastPull = Date()
             workspace.status = .synced
         } catch {
@@ -189,8 +192,16 @@ extension WorkspaceModel {
             return false
         }
         remote = workspace
+        showCaseClashes(workspace.caseClashes)
         await buildExecutor.use(workspace.executor)
         return projectGeneration == generation
+    }
+
+    /// Says which device files stay out of the mirror and why (R11M-11).
+    private func showCaseClashes(_ paths: [String]) {
+        guard !paths.isEmpty, let deviceName = remote?.deviceName else { return }
+        let shown = paths.prefix(5).joined(separator: ", ") + (paths.count > 5 ? ", …" : "")
+        workspaceOperationNotice = String(format: String(localized: "remote.case_clashes"), deviceName, shown)
     }
 
     /// Uploads the mirror from an explicit manual save or forced close;
@@ -349,6 +360,10 @@ extension WorkspaceModel {
             let report = try await current.sync.pull()
             guard remote?.instanceID == current.instanceID else { return }
             remote?.conflicts = report.conflicts
+            if remote?.caseClashes != report.caseClashes {
+                remote?.caseClashes = report.caseClashes
+                showCaseClashes(report.caseClashes)
+            }
             remote?.lastPull = Date()
             remote?.status = .synced
             if report.changedLocally { await refreshAfterAgentActivity(changed: report.downloaded + report.deleted) }

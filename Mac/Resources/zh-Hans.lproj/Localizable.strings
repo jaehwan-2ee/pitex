@@ -776,6 +776,7 @@
 "remote.status.conflicts" = "%1$@ · %2$ld 个文件需要处理";
 "remote.error.open" = "无法打开 %1$@ 上的文件夹:%2$@";
 "remote.build.conflicts" = "构建前请先处理在本机和设备上都有改动的文件:%@";
+"remote.case_clashes" = "%@ 上有仅大小写不同的名称,此 Mac 的文件夹无法同时保存两者。在设备上重命名其中一个之前,以下文件不会同步:%@";
 "remote.build.upload_failed" = "无法上传编辑内容,设备将构建旧版本,已停止构建:%@";
 "remote.recent_title" = "%1$@(%2$@)";
 "remote.conflict.title" = "这些文件在本机和 %@ 上都有改动";

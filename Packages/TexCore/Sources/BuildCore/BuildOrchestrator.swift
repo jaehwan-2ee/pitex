@@ -527,6 +527,7 @@ public actor BuildOrchestrator {
         defer {
             // Gone already when a restore moved it back into place.
             if let backup = preexistingPDF.backup { unlink(backup.path) }
+            for case let kept? in preexistingSyncTeX.map(\.kept) { unlink(kept.copy.path) }
         }
         var stageFailure: BuildOrchestratorError?
         // R6BM-03: custom commands no longer claim unrelated new inodes;
@@ -639,7 +640,7 @@ public actor BuildOrchestrator {
         // file from before the build still at the output is the old paper,
         // not this run's; a latexmk run with nothing to do keeps its PDF.
         let noPages = active?.noPages == true
-        let reportedElsewhere = active?.reportedOutputPDF.flatMap { reported -> URL? in
+        let reportedElsewhere = active?.reportedOutput.flatMap { reported -> URL? in
             let resolved = reported.standardizedFileURL.resolvingSymlinksInPath()
             return resolved != outputURL.standardizedFileURL.resolvingSymlinksInPath()
                 && FileStamp.regularFile(resolved) != nil ? resolved : nil
@@ -698,8 +699,7 @@ public actor BuildOrchestrator {
         // still describes these sources; date it now so a source saved again
         // with the same text does not look newer to Export. With `$aux_dir`
         // the recorder is elsewhere, and the one beside the PDF is a leftover.
-        if active?.latexmkUpToDate == true,
-           !Self.latexmkrcUsesAuxDir([target.projectRoot] + [try? sourceDirectory(for: target)].compactMap { $0 }) {
+        if active?.latexmkUpToDate == true, !Self.latexmkrcUsesAuxDir([target.projectRoot, try? sourceDirectory(for: target)]) {
             let recorder = outputURL.deletingPathExtension().appendingPathExtension("fls")
             if FileStamp.regularFile(recorder) != nil {
                 try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: recorder.path)
@@ -874,7 +874,9 @@ public actor BuildOrchestrator {
             if !path.contains(" ") { reported = path }
         }
         if let raw = reported?.trimmingCharacters(in: CharacterSet(charactersIn: "\" ")), !raw.isEmpty, let directory = active?.logDirectory {
-            active?.reportedOutputPDF = raw.hasPrefix("/") ? URL(fileURLWithPath: raw) : directory.appendingPathComponent(raw)
+            // XeTeX names its `main.xdv`; the PDF made from it lies beside it.
+            active?.reportedOutput = (raw.hasPrefix("/") ? URL(fileURLWithPath: raw) : directory.appendingPathComponent(raw))
+                .deletingPathExtension().appendingPathExtension("pdf")
         }
         guard let outputName = active?.outputPDFName, !outputName.isEmpty else { return }
         func matchesOutput(_ raw: Substring) -> Bool {
@@ -1182,9 +1184,12 @@ public actor BuildOrchestrator {
         return tail.range(of: Self.pdfEOF) != nil
     }
 
-    /// Whether a `.latexmkrc` in `directories` sets `$aux_dir`.
-    private static func latexmkrcUsesAuxDir(_ directories: [URL]) -> Bool {
-        directories.contains { directory in
+    /// Whether a latexmk settings file in `directories`, or one of the user's own, sets `$aux_dir`.
+    private static func latexmkrcUsesAuxDir(_ directories: [URL?]) -> Bool {
+        let environment = ProcessInfo.processInfo.environment
+        let home = URL(fileURLWithPath: environment["HOME"] ?? NSHomeDirectory(), isDirectory: true)
+        let config = environment["XDG_CONFIG_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) } ?? home.appendingPathComponent(".config")
+        return (directories.compactMap { $0 } + [home, config.appendingPathComponent("latexmk")]).contains { directory in
             [".latexmkrc", "latexmkrc"].contains { name in
                 guard let text = try? String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8) else { return false }
                 return text.split(whereSeparator: \.isNewline).contains { line in
@@ -1199,9 +1204,11 @@ public actor BuildOrchestrator {
     /// PDF (R6M-68).
     private struct CompanionSnapshot: Sendable {
         let url: URL
-        let bytes: Data?
-        /// Nothing was there. A file over the cap or unreadable was there
-        /// without `bytes`: a rollback leaves it alone (R11M-38).
+        var bytes: Data? = nil
+        /// A file over the cap: a copy beside it, as for the PDF, and its
+        /// stamp, which tells whether the build wrote it (R11M-38).
+        var kept: (copy: URL, stamp: FileStamp)? = nil
+        /// Nothing was there. A file that could not be read is left alone.
         var wasAbsent = false
     }
 
@@ -1209,13 +1216,17 @@ public actor BuildOrchestrator {
         let base = outputURL.deletingPathExtension()
         return ["synctex.gz", "synctex"].map { ext in
             let url = base.appendingPathExtension(ext)
+            removeAbandonedKeptPDFBackups(url)
             if let read = FileStamp.readRegularFile(url), read.data.count <= Self.maxBuildPDFBytes {
                 return CompanionSnapshot(url: url, bytes: read.data)
             }
-            guard case .success(nil) = Result(catching: { try FileStamp.of(url) }) else {
-                return CompanionSnapshot(url: url, bytes: nil)
-            }
-            return CompanionSnapshot(url: url, bytes: nil, wasAbsent: true)
+            let found: FileStamp?
+            do { found = try FileStamp.of(url) } catch { return CompanionSnapshot(url: url) }
+            guard let stamp = found else { return CompanionSnapshot(url: url, wasAbsent: true) }
+            let copy = Self.keptPDFBackup(url)
+            unlink(copy.path)
+            guard stamp.isRegularFile, (try? fileManager.copyItem(at: url, to: copy)) != nil else { return CompanionSnapshot(url: url) }
+            return CompanionSnapshot(url: url, kept: (copy, stamp))
         }
     }
 
@@ -1226,6 +1237,10 @@ public actor BuildOrchestrator {
                     continue
                 }
                 if (try? bytes.write(to: snapshot.url, options: .atomic)) == nil {
+                    _ = unlink(snapshot.url.path)
+                }
+            } else if let kept = snapshot.kept {
+                if (try? FileStamp.of(snapshot.url)) != kept.stamp, rename(kept.copy.path, snapshot.url.path) != 0 {
                     _ = unlink(snapshot.url.path)
                 }
             } else if snapshot.wasAbsent, let current = try? FileStamp.of(snapshot.url), current.isRegularFile {
@@ -1474,8 +1489,8 @@ public actor BuildOrchestrator {
         var logDirectory: URL?
         /// TeX said it wrote no pages.
         var noPages = false
-        /// The last PDF TeX or latexmk named in the log.
-        var reportedOutputPDF: URL?
+        /// The PDF of the last output TeX or latexmk named in the log.
+        var reportedOutput: URL?
         /// latexmk said "Nothing to do", so it ran no pass.
         var latexmkUpToDate = false
     }

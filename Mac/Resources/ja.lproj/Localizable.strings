@@ -777,6 +777,7 @@
 "remote.status.conflicts" = "%1$@ · 確認が必要なファイル %2$ld 件";
 "remote.error.open" = "%1$@のフォルダを開けませんでした: %2$@";
 "remote.build.conflicts" = "ビルドする前に、このコンピュータとデバイスの両方で変更されたファイルを解決してください: %@";
+"remote.case_clashes" = "%@に大文字と小文字だけが異なる名前があり、このMacのフォルダには両方を置けません。デバイス側で一方の名前を変更するまで、次のファイルは同期されません: %@";
 "remote.build.upload_failed" = "編集内容をアップロードできず、デバイスで古い版がビルドされるため中止しました: %@";
 "remote.recent_title" = "%1$@ (%2$@)";
 "remote.conflict.title" = "このコンピュータと%@の両方で変更されたファイル";

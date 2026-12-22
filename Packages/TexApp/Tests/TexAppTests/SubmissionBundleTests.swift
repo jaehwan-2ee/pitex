@@ -994,6 +994,9 @@ final class SubmissionBundleTests: XCTestCase {
         let bundled = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: nil, listings: listings))
         XCTAssertEqual(bundled.keys.sorted(), ["main.tex", "pitexdemo.tex"])
         XCTAssertEqual(bundled["pitexdemo.tex"], demo)
+        // A paper that prints its own source: the flattened main ships, since `body.tex` is only in it.
+        let itself = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: nil, listings: [main]))
+        XCTAssertEqual(itself, ["main.tex": SubmissionBundle.stripComments(flattened)])
     }
 
     /// R11M-07: listing environments the project declares keep their `%`

@@ -1329,8 +1329,10 @@ public enum SubmissionBundle {
 
         for std in inRoot {
             guard let rel = relativePath(for: std) else { continue }
-            // A listing is printed as written, so it is no TeX source here (R11M-06).
-            let isTeX = std.pathExtension.lowercased() == "tex" && !printed.contains(std)
+            // A listing is printed as written, so it is no TeX source here (R11M-06). A flattened
+            // paper that prints itself still ships the flattened main: only that one has the chapters.
+            let isTeX = std.pathExtension.lowercased() == "tex"
+                && (!printed.contains(std) || (flattened != nil && std == mainStd))
             if flattened != nil && isTeX {
                 continue
             }

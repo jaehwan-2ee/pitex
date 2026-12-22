@@ -777,6 +777,7 @@
 "remote.status.conflicts" = "%1$@ · 확인이 필요한 파일 %2$ld개";
 "remote.error.open" = "%1$@의 폴더를 열 수 없습니다: %2$@";
 "remote.build.conflicts" = "빌드하기 전에 이 컴퓨터와 기기 양쪽에서 변경된 파일을 정리하세요: %@";
+"remote.case_clashes" = "%@에는 대소문자만 다른 이름이 있고, 이 Mac의 폴더에는 둘을 함께 둘 수 없습니다. 기기에서 한쪽의 이름을 바꿀 때까지 다음 파일은 동기화하지 않습니다: %@";
 "remote.build.upload_failed" = "편집 내용을 올리지 못해 기기에서 이전 버전이 빌드됩니다. 빌드를 중단했습니다: %@";
 "remote.recent_title" = "%1$@ (%2$@)";
 "remote.conflict.title" = "이 컴퓨터와 %@에서 모두 변경된 파일";

@@ -776,6 +776,7 @@
 "remote.status.conflicts" = "%1$@ · %2$ld tệp cần xử lý";
 "remote.error.open" = "Không thể mở thư mục trên %1$@: %2$@";
 "remote.build.conflicts" = "Hãy xử lý các tệp đã thay đổi ở cả máy này và thiết bị trước khi biên dịch: %@";
+"remote.case_clashes" = "Trên %@ có những tên chỉ khác nhau ở chữ hoa và chữ thường, và thư mục trên máy Mac này không thể chứa cả hai. Các tệp sau không được đồng bộ cho đến khi bạn đổi tên một trong số đó trên thiết bị: %@";
 "remote.build.upload_failed" = "Không tải được các chỉnh sửa lên nên thiết bị sẽ biên dịch bản cũ: %@";
 "remote.recent_title" = "%1$@ (%2$@)";
 "remote.conflict.title" = "Các tệp này đã thay đổi cả ở đây và trên %@";

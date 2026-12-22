@@ -269,6 +269,10 @@ public struct SyncReport: Equatable, Sendable {
     public var conflicts: [String] = []
     /// Empty device folders this pull created in the mirror (R11M-32).
     public var createdDirectories: [String] = []
+    /// Device files left out of the mirror, whose volume cannot hold them
+    /// apart from another one (R11M-11). They are no conflicts: neither side
+    /// settles them, and a conflict would refuse every save and build.
+    public var caseClashes: [String] = []
 
     public init() {}
     public var changedLocally: Bool { !downloaded.isEmpty || !deleted.isEmpty || !createdDirectories.isEmpty }
@@ -674,7 +678,7 @@ public actor RemoteSync {
     private var keptDeletions: [String: String] = [:]
     /// R11M-11: the mirror's volume folds letter case (APFS by default),
     /// and the device paths it cannot hold apart (`caseClashes`), refreshed
-    /// by each pull. Those are conflicts that neither side settles.
+    /// by each pull. Sync leaves both sides of those as they are.
     private let foldsCase: Bool
     private var caseClashes: Set<String> = []
     /// A device file changed less than this many seconds before the pull
@@ -835,9 +839,8 @@ public actor RemoteSync {
         manifest = manifest.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         let (remote, remoteDirectories) = try await remoteHashes()
-        let staleClashes = caseClashes
         caseClashes = foldsCase ? RemoteSyncRules.caseClashes(remote.keys) : []
-        conflicts = conflicts.filter { !RemoteSyncRules.isCaseClash($0.key, staleClashes) }
+        conflicts = conflicts.filter { !RemoteSyncRules.isCaseClash($0.key, caseClashes) }
         var local: [String: String] = [:]
         for path in Set(remote.keys).union(manifest.keys).union(conflicts.keys) {
             if let hash = localHash(path) { local[path] = hash }
@@ -851,7 +854,7 @@ public actor RemoteSync {
                 && (keptDeletions[path] != nil || !isMissingLocally(path))
         }
         // R11M-11: neither of two device paths that share one local name is
-        // written here, deleted or settled; both stay conflicts.
+        // written here or deleted.
         let clashes = caseClashes
         let clashing: (String) -> Bool = { RemoteSyncRules.isCaseClash($0, clashes) }
         plan.download.removeAll(where: clashing)
@@ -868,7 +871,7 @@ public actor RemoteSync {
             manifest[path] = hash
             conflicts[path] = nil
         }
-        for (path, hash) in remote where clashing(path) { conflicts[path] = .file(hash) }
+        report.caseClashes = remote.keys.filter(clashing).sorted()
         defer { try? FileManager.default.removeItem(at: mirror.stagingURL) }
         let staged = plan.download.isEmpty ? [:] : try await download(plan.download)
         // Missing from the listing is not proof of deletion (too large,
@@ -975,11 +978,15 @@ public actor RemoteSync {
         conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         let filterPaths = paths.map { Set($0.map(devicePath(for:))) }
         let current = filterPaths.map(localHashes(only:)) ?? localHashes()
-        let changed = current.filter { manifest[$0.key] != $0.value && !RemoteSyncRules.isCaseClash($0.key, caseClashes) }
-            .keys.sorted()
+        let edited = current.filter { manifest[$0.key] != $0.value }.keys.sorted()
+        let changed = edited.filter { !RemoteSyncRules.isCaseClash($0, caseClashes) }
+        let clashed = edited.filter { RemoteSyncRules.isCaseClash($0, caseClashes) }
         var report = SyncReport()
         report.conflicts = conflicts.keys.sorted()
-        guard !changed.isEmpty else { return report }
+        guard !changed.isEmpty else {
+            if let path = clashed.first { throw caseClashError(path) }
+            return report
+        }
         let outcomes = try await upload(changed, expected: manifest)
         var failed: [String] = [], unsupported: [String] = [], found: [String] = []
         for path in changed {
@@ -1020,6 +1027,7 @@ public actor RemoteSync {
         if !failed.isEmpty {
             throw SSHError.remote(status: -1, message: "Could not upload \(failed.joined(separator: ", ")) to \(deviceName).")
         }
+        if let path = clashed.first { throw caseClashError(path) }
         return report
     }
 
@@ -1089,6 +1097,8 @@ public actor RemoteSync {
         try await commitLocally {
             for path in safe {
                 guard let file = staged[path] else { continue }
+                // Export compares the build's recorder with sources dated by this Mac's clock, not the device's.
+                if path.hasSuffix(".fls") { try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.url.path) }
                 fetched[path] = try place(file.url, at: path, hash: file.hash)
                 // Excluded outputs (`.pitex-live/…`) are mirrored and
                 // returned but never recorded — ordinary sync must not
@@ -1772,8 +1782,11 @@ public actor RemoteSync {
     /// R11M-11: picking a side would write one device path's file over the
     /// other's, which this mirror holds as one.
     private func refuseCaseClash(_ path: String) throws {
-        guard RemoteSyncRules.isCaseClash(path, caseClashes) else { return }
-        throw SSHError.remote(status: -1, message: "\(path) differs only in letter case from another file or folder on \(deviceName), and this Mac's folder cannot hold both. Rename one of them on \(deviceName).")
+        if RemoteSyncRules.isCaseClash(path, caseClashes) { throw caseClashError(path) }
+    }
+
+    private func caseClashError(_ path: String) -> SSHError {
+        .remote(status: -1, message: "\(path) differs only in letter case from another file or folder on \(deviceName), and this Mac's folder cannot hold both. Rename one of them on \(deviceName).")
     }
 
     /// True when the mirror's volume folds letter case (APFS does by
