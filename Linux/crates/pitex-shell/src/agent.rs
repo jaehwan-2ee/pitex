@@ -6820,10 +6820,12 @@ pub mod pi_installer {
             drop(other_window);
             // A process another test spawns meanwhile shares the lock until its exec closes it.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while claim_runtime().unwrap().is_none() && std::time::Instant::now() < deadline {
+            let mut claimed = claim_runtime().unwrap();
+            while claimed.is_none() && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(10));
+                claimed = claim_runtime().unwrap();
             }
-            assert!(claim_runtime().unwrap().is_some());
+            assert!(claimed.is_some());
             leave_sandbox(&dir);
         }
 
