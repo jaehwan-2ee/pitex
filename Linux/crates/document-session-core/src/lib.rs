@@ -1142,10 +1142,16 @@ fn has_multiple_hard_links(url: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(url).is_ok_and(|meta| meta.is_file() && meta.nlink() > 1)
     }
-    #[cfg(not(unix))]
+    // `MetadataExt::number_of_links` is unstable (rust-lang/rust#63010).
+    #[cfg(windows)]
     {
-        let _ = url;
-        false
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        std::fs::File::open(url).is_ok_and(|file| {
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            let read = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+            read != 0 && info.nNumberOfLinks > 1
+        })
     }
 }
 

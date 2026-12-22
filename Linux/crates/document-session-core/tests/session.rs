@@ -1032,9 +1032,8 @@ fn writable_file_in_readonly_directory_saves_in_place() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-/// R6-58: saving a hard-linked file preserves the link so sibling names see
-/// the updated bytes.
-#[cfg(unix)]
+/// R6-58, R11W-13: saving a hard-linked file preserves the link so sibling
+/// names see the updated bytes.
 #[test]
 fn saving_preserves_hard_links() {
     let root = temp_root();
@@ -1053,7 +1052,6 @@ fn saving_preserves_hard_links() {
 
 /// The in-place write replaces the whole text: a shorter save leaves no tail
 /// of the longer one behind.
-#[cfg(unix)]
 #[test]
 fn saving_shorter_text_over_a_hard_link_leaves_no_old_tail() {
     let root = temp_root();
