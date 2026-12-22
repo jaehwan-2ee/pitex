@@ -951,6 +951,8 @@
 "submission.failed" = "Xuất thất bại: %@";
 "submission.stale_bibliography" = "%@ cũ hơn tệp tài liệu tham khảo và không thể cập nhật. Hãy chọn “Xóa tệp đã tạo”, biên dịch dự án rồi xuất lại.";
 "submission.unreadable_input" = "Không thể đọc %@. Hãy kiểm tra tệp vẫn còn, rồi xuất lại.";
+"submission.recorder_stale" = "Một tệp nguồn đã thay đổi sau lần biên dịch trước, nên gói chỉ chứa các tệp được nêu trong mã nguồn. Hãy biên dịch dự án rồi xuất lại để có mọi tệp mà bản biên dịch đọc.";
+"submission.recorder_absent" = "Không tìm thấy danh sách tệp của bản biên dịch (.fls), nên gói chỉ chứa các tệp được nêu trong mã nguồn. Hãy biên dịch dự án rồi xuất lại để có mọi tệp mà bản biên dịch đọc.";
 "submission.unsaved_title" = "Lưu thay đổi trước khi xuất?";
 "submission.unsaved_detail" = "Một số tài liệu đang mở có chỉnh sửa chưa lưu. Hãy lưu chúng để gói nộp bài bao gồm các thay đổi mới nhất.";
 "submission.save_and_export" = "Lưu và xuất";

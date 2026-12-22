@@ -951,6 +951,8 @@
 "submission.failed" = "Export failed: %@";
 "submission.stale_bibliography" = "%@ is older than the bibliography and could not be updated. Choose “Clean Generated Files”, build the project, then export again.";
 "submission.unreadable_input" = "%@ could not be read. Check that it still exists, then export again.";
+"submission.recorder_stale" = "A source changed after the last build, so the bundle holds only the files the sources name. Build the project, then export again to include every file the build reads.";
+"submission.recorder_absent" = "No file list from a build (.fls) was found, so the bundle holds only the files the sources name. Build the project, then export again to include every file the build reads.";
 "submission.unsaved_title" = "Save changes before exporting?";
 "submission.unsaved_detail" = "Some open documents have unsaved edits. Save them so the submission bundle includes your latest changes.";
 "submission.save_and_export" = "Save and Export";

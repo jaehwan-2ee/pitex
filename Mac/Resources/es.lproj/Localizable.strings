@@ -951,6 +951,8 @@
 "submission.failed" = "Error al exportar: %@";
 "submission.stale_bibliography" = "%@ es anterior a la bibliografía y no se pudo actualizar. Elige «Limpiar archivos generados», compila el proyecto y vuelve a exportar.";
 "submission.unreadable_input" = "No se pudo leer %@. Comprueba que todavía existe y vuelve a exportar.";
+"submission.recorder_stale" = "Una fuente cambió después de la última compilación, así que el paquete solo incluye los archivos que nombran las fuentes. Compila el proyecto y vuelve a exportar para incluir todos los archivos que lee la compilación.";
+"submission.recorder_absent" = "No se encontró la lista de archivos de una compilación (.fls), así que el paquete solo incluye los archivos que nombran las fuentes. Compila el proyecto y vuelve a exportar para incluir todos los archivos que lee la compilación.";
 "submission.unsaved_title" = "¿Guardar cambios antes de exportar?";
 "submission.unsaved_detail" = "Algunos documentos abiertos tienen cambios sin guardar. Guárdalos para que el paquete de envío incluya tus últimos cambios.";
 "submission.save_and_export" = "Guardar y exportar";

@@ -952,6 +952,8 @@
 "submission.failed" = "내보내기 실패: %@";
 "submission.stale_bibliography" = "%@ 파일이 참고문헌보다 오래되었고 자동으로 갱신하지 못했습니다. ‘생성된 파일 정리’를 실행하고 프로젝트를 빌드한 다음 다시 내보내세요.";
 "submission.unreadable_input" = "%@ 파일을 읽을 수 없습니다. 파일이 아직 있는지 확인한 다음 다시 내보내세요.";
+"submission.recorder_stale" = "마지막 빌드 뒤에 소스가 바뀌어 묶음에는 소스에 적힌 파일만 들어 있습니다. 빌드가 읽는 파일을 모두 넣으려면 프로젝트를 빌드한 다음 다시 내보내세요.";
+"submission.recorder_absent" = "빌드가 남긴 파일 목록(.fls)이 없어 묶음에는 소스에 적힌 파일만 들어 있습니다. 빌드가 읽는 파일을 모두 넣으려면 프로젝트를 빌드한 다음 다시 내보내세요.";
 "submission.unsaved_title" = "내보내기 전에 변경 사항을 저장할까요?";
 "submission.unsaved_detail" = "저장되지 않은 편집 내용이 있는 열린 문서가 있습니다. 최신 변경 사항이 제출 번들에 포함되도록 저장하세요.";
 "submission.save_and_export" = "저장 후 내보내기";

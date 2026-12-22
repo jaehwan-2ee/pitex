@@ -1433,6 +1433,29 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(outcome.lifecycle.exitCode, 0)
     }
 
+    /// R11M-05: latexmk with nothing to do dates the recorder, so a source
+    /// saved again with the same text does not make Export call it stale;
+    /// with `$aux_dir` the one beside the PDF is a leftover and stays as it is.
+    func testLatexmkWithNothingToDoDatesTheRecorder() async throws {
+        for auxDir in [false, true] {
+            let fixture = try Fixture()
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let recorder = fixture.root.appendingPathComponent("main.fls")
+            let old = Date(timeIntervalSinceNow: -3600)
+            try Data("PWD /x\n".utf8).write(to: recorder)
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: recorder.path)
+            if auxDir { try Data("$aux_dir = 'aux'; # build files\n".utf8).write(to: fixture.root.appendingPathComponent(".latexmkrc")) }
+            try Data("%PDF-old".utf8).write(to: fixture.outputURL)
+            let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+                .success(chunks: [chunk("Latexmk: Nothing to do for 'main.tex'.\n")], pdf: nil),
+            ]))
+            try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.latexmk))
+            _ = try await orchestrator.build(id: try BuildID(rawValue: "up-to-date"))
+            let dated = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: recorder.path)[.modificationDate] as? Date)
+            XCTAssertEqual(dated > Date(timeIntervalSinceNow: -60), !auxDir, "aux_dir \(auxDir)")
+        }
+    }
+
     /// R11M-09: a PDF written to another folder (`$out_dir`) is not this
     /// build's output: the build fails naming where it went, whether or not
     /// an old PDF is at the output.

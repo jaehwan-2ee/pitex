@@ -6049,32 +6049,42 @@ final class WorkspaceModel: ObservableObject {
                 root.appendingPathComponent(Self.livePDFPath(forSourcePath: $0.rawValue)).deletingPathExtension().appendingPathExtension("fls")
             }
             do {
-                let report = try await Task.detached(priority: .userInitiated) {
+                let (report, recorder) = try await Task.detached(priority: .userInitiated) {
                     var resolver = TeXProjectResolver()
-                    let (files, missing) = resolver.submissionInputs(for: main, recorders: liveRecorder.map { [$0] } ?? [])
-                    return try SubmissionBundle.export(
+                    let found = resolver.submissionInputs(for: main, recorders: liveRecorder.map { [$0] } ?? [])
+                    let report = try SubmissionBundle.export(
                         root: root,
                         main: main,
-                        files: files,
-                        missingFigures: missing,
+                        files: found.files,
+                        missingFigures: found.missingFigures,
                         destination: destination,
-                        path: pathEnv
+                        path: pathEnv,
+                        listings: found.listings
                     )
+                    return (report, found.recorder)
                 }.value
                 let alert = NSAlert()
-                alert.alertStyle = report.missingFigures.isEmpty ? .informational : .warning
                 let key = report.latexpand ? "submission.exported_flattened" : "submission.exported"
                 alert.messageText = String(
                     format: Bundle.main.localizedString(forKey: key, value: nil, table: nil),
                     String(report.files),
                     destination.lastPathComponent
                 )
+                var notes: [String] = []
                 if !report.missingFigures.isEmpty {
-                    alert.informativeText = String(
+                    notes.append(String(
                         format: String(localized: "submission.missing_figures"),
                         report.missingFigures.joined(separator: ", ")
-                    )
+                    ))
                 }
+                // R11M-05, R11M-08: say when the build's file list could not help.
+                switch recorder {
+                case .stale: notes.append(String(localized: "submission.recorder_stale"))
+                case .absent: notes.append(String(localized: "submission.recorder_absent"))
+                case .used: break
+                }
+                alert.alertStyle = notes.isEmpty ? .informational : .warning
+                if !notes.isEmpty { alert.informativeText = notes.joined(separator: "\n\n") }
                 alert.runModal()
             } catch {
                 let alert = NSAlert()

@@ -694,6 +694,17 @@ public actor BuildOrchestrator {
             throw BuildOrchestratorError.missingPDF
         }
 
+        // R11M-05: latexmk compared contents and ran nothing, so the recorder
+        // still describes these sources; date it now so a source saved again
+        // with the same text does not look newer to Export. With `$aux_dir`
+        // the recorder is elsewhere, and the one beside the PDF is a leftover.
+        if active?.latexmkUpToDate == true,
+           !Self.latexmkrcUsesAuxDir([target.projectRoot] + [try? sourceDirectory(for: target)].compactMap { $0 }) {
+            let recorder = outputURL.deletingPathExtension().appendingPathExtension("fls")
+            if FileStamp.regularFile(recorder) != nil {
+                try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: recorder.path)
+            }
+        }
         lastSuccessfulPDF = result.bytes
         lastSuccessfulPDFPath = outputURL
         let lifecycle = BuildLifecycle.succeeded(exitCode: 0, finishedAtMilliseconds: nowMilliseconds())
@@ -852,6 +863,7 @@ public actor BuildOrchestrator {
     private func scanProvenanceLine(_ line: String) {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.lowercased().contains("no pages of output.") { active?.noPages = true }
+        if trimmed.hasPrefix("Latexmk: Nothing to do for ") { active?.latexmkUpToDate = true }
         // Where TeX, or latexmk finding nothing to do, says the PDF is (R11M-09).
         var reported: Substring?
         let written = "Output written on ", upToDate = "Latexmk: All targets ("
@@ -1170,6 +1182,18 @@ public actor BuildOrchestrator {
         return tail.range(of: Self.pdfEOF) != nil
     }
 
+    /// Whether a `.latexmkrc` in `directories` sets `$aux_dir`.
+    private static func latexmkrcUsesAuxDir(_ directories: [URL]) -> Bool {
+        directories.contains { directory in
+            [".latexmkrc", "latexmkrc"].contains { name in
+                guard let text = try? String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8) else { return false }
+                return text.split(whereSeparator: \.isNewline).contains { line in
+                    line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first?.contains("$aux_dir") == true
+                }
+            }
+        }
+    }
+
     /// Snapshot of a SyncTeX companion file (`.synctex.gz` / `.synctex`) taken
     /// before a build so a failed or cancelled build restores it alongside the
     /// PDF (R6M-68).
@@ -1452,6 +1476,8 @@ public actor BuildOrchestrator {
         var noPages = false
         /// The last PDF TeX or latexmk named in the log.
         var reportedOutputPDF: URL?
+        /// latexmk said "Nothing to do", so it ran no pass.
+        var latexmkUpToDate = false
     }
 
     private struct IssueKey: Hashable, Sendable {

@@ -354,7 +354,27 @@ function propertyRule() {
   for (const [file, re, reason] of checks) if (!re.test(code(file))) fail('property', file, `no match for ${re}`, reason);
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, noTodoRule];
+function staleLiveRecorderCleanRule() {
+  const file = 'Mac/Sources/Features/BuildSupport.swift';
+  const reason = 'R11M-05: a final build removed the old live PDF and SyncTeX but kept the live .fls, so Export kept reading a renamed chapter and failed';
+  const src = code(file);
+  const at = src.search(/let\s+staleStem\s*=/);
+  const clean = at < 0 ? '' : src.slice(at, src.indexOf('\n', src.indexOf('BuildOutputCleaner.clean', at)));
+  if (!/BuildOutputCleaner\.clean\s*\(\s*\[[^\]]*"\\\(staleStem\)\.fls"/.test(clean))
+    fail('final-build-cleans-stale-live-recorder', file, 'the final build does not clean the stale live "\\(staleStem).fls"', reason);
+}
+
+function exportRecorderWiringRule() {
+  const file = 'Mac/Sources/AppShell/PitexApp.swift';
+  const reason = 'R11M-05, R11M-06, R11M-08: Export must ship listings as written and say when the build\'s .fls was stale or absent, or a bundle silently lacks files';
+  const body = functionBody(code(file), 'exportSubmissionBundle') ?? '';
+  if (!/listings\s*:\s*found\.listings/.test(body))
+    fail('export-passes-listings', file, 'exportSubmissionBundle does not pass the resolver\'s listings to SubmissionBundle.export', reason);
+  if (!/case\s+\.stale\s*:[^\n]*"submission\.recorder_stale"/.test(body) || !/case\s+\.absent\s*:[^\n]*"submission\.recorder_absent"/.test(body))
+    fail('export-reports-recorder-state', file, 'exportSubmissionBundle does not report a stale or absent recorder', reason);
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, noTodoRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }

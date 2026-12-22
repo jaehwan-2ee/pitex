@@ -388,9 +388,16 @@ struct TeXProjectResolver {
         namedTarget(name, ext: ext, in: [base, file.deletingLastPathComponent()]).map { canonical($0) }
     }
 
+    /// The file a name written in the source opens: TeX drops the quotes of
+    /// `"my fig"` and the braces of `{fig.v1}.png` (R11M-08).
+    private static func fileName(_ name: String) -> String {
+        name.filter { $0 != "\"" && $0 != "{" && $0 != "}" }
+    }
+
     /// The first `name` in `directories`, under the name TeX opens it by: a
     /// link keeps its own name, which a submission must ship it under.
     private mutating func namedTarget(_ name: String, ext: String, in directories: [URL]) -> URL? {
+        let name = Self.fileName(name)
         guard !name.isEmpty, !(name as NSString).isAbsolutePath else { return nil }
         let pathExt = (name as NSString).pathExtension.lowercased()
         let hasExt = ext.lowercased() == "tex" ? Self.texSuffixes.contains(pathExt) : pathExt == ext.lowercased()
@@ -438,7 +445,11 @@ struct TeXProjectResolver {
     /// found neither in the project nor by TeX's own search fails the export
     /// by name when a build's `recorders` (`.fls`) show TeX read it there; one
     /// only the text names (`\iffalse`, a false `\ifdraft`) is reported missing.
-    mutating func submissionInputs(for main: URL, recorders: [URL] = []) -> (files: [URL], missingFigures: [String]) {
+    /// Only the newest recorder counts, and none older than a source (R11M-05);
+    /// `recorder` says which. `listings` are the files the build prints.
+    mutating func submissionInputs(for main: URL, recorders: [URL] = []) -> (
+        files: [URL], missingFigures: [String], listings: [URL], recorder: SubmissionBundle.RecorderState
+    ) {
         struct Visit: Hashable { let file: URL, path: URL }
         let main = canonical(main)
         let base = main.deletingLastPathComponent()
@@ -451,11 +462,13 @@ struct TeXProjectResolver {
         var sources: [(file: URL, directories: [URL])] = []
         var bibStyles: [URL] = []
         var tested: [URL] = []
+        var listings: [URL] = []
         var absent: [URL] = []
         // The export ships the build's own `.bbl` beside main.
         let bbl = main.deletingPathExtension().lastPathComponent + ".bbl"
         func require(_ name: String, in directory: URL) {
-            guard !name.contains("#"), !name.contains("\\") else { return }
+            let name = Self.fileName(name)
+            guard !name.isEmpty, !name.contains("#"), !name.contains("\\") else { return }
             let named = (name as NSString).pathExtension.isEmpty ? name + ".tex" : name
             let file = directory.appendingPathComponent(named).standardizedFileURL
             // A file of the TeX installation (`glyphtounicode`) is not the project's.
@@ -513,6 +526,25 @@ struct TeXProjectResolver {
                 guard let target = namedTarget(style.name, ext: style.ext, in: lookup) else { continue }
                 if style.ext == "bst" { bibStyles.append(target) } else { push(target, directories) }
             }
+            // R11M-06, R11M-08: what the build prints as written, glossary sources and data files.
+            for name in references.listings {
+                if let target = namedTarget(name, ext: "tex", in: lookup) {
+                    listings.append(target)
+                    tested.append(target)
+                } else if !optional.contains(stem(name)) {
+                    require(name, in: directories[0])
+                }
+            }
+            for name in references.glossaries {
+                if let target = namedTarget(name, ext: "tex", in: lookup) {
+                    push(target, directories)
+                } else if !optional.contains(stem(name)) {
+                    require(name, in: directories[0])
+                }
+            }
+            for name in references.data {
+                if let target = namedTarget(name, ext: (name as NSString).pathExtension, in: lookup) { tested.append(target) }
+            }
         }
 
         var files: [URL] = []
@@ -527,13 +559,17 @@ struct TeXProjectResolver {
         tested.forEach(push)
         // What a build read fails the export when it is gone; a name only the
         // text holds may sit in a branch TeX skips, so it is only reported.
-        let allRecorders = [main.deletingPathExtension().appendingPathExtension("fls")] + recorders
-        let read = recordedInputs(allRecorders)
-        for recorder in allRecorders {
-            guard let data = try? RegularFile.read(recorder, maxBytes: WorkspaceModel.maxTextBytes) else { continue }
+        // An older recorder than a source may name a file the paper no longer
+        // reads, or miss one it now reads (R11M-05).
+        let recorder = SubmissionBundle.newestRecorder(
+            [main.deletingPathExtension().appendingPathExtension("fls")] + recorders, sources: sources.map { $0.file }
+        )
+        let read = recordedInputs(recorder.recorder.map { [$0] } ?? [], root: base)
+        if let url = recorder.recorder, let data = try? RegularFile.read(url, maxBytes: WorkspaceModel.maxTextBytes) {
             let recorded = SubmissionBundle.recordedProjectInputs(String(decoding: data, as: UTF8.self), root: base)
             recorded.inputs.forEach(push)
-            recorded.missing.forEach(push)
+            // A file only the recorder names that is gone now is no longer read.
+            recorded.missing.filter { FileManager.default.fileExists(atPath: $0.path) }.forEach(push)
         }
         for file in absent {
             if read.contains(file.path) {
@@ -569,15 +605,15 @@ struct TeXProjectResolver {
                 }
             }
         }
-        return (files, missing)
+        return (files, missing, listings, recorder.state)
     }
 
     /// The files the runs behind `recorders` read, as canonical paths.
-    private mutating func recordedInputs(_ recorders: [URL]) -> Set<String> {
+    private mutating func recordedInputs(_ recorders: [URL], root: URL) -> Set<String> {
         var read = Set<String>()
         for recorder in recorders {
             guard let data = try? RegularFile.read(recorder, maxBytes: WorkspaceModel.maxTextBytes) else { continue }
-            for path in SubmissionBundle.recordedInputs(String(decoding: data, as: UTF8.self)) {
+            for path in SubmissionBundle.recordedInputs(String(decoding: data, as: UTF8.self), root: root) {
                 let file = URL(fileURLWithPath: path)
                 read.insert(canonical(file.deletingLastPathComponent()).appendingPathComponent(file.lastPathComponent).path)
             }
@@ -628,7 +664,7 @@ struct TeXProjectResolver {
         let unique = prefixes.filter { seen.insert($0).inserted }
         // Paths relative to `/`, the root TeXLookupOrder keeps candidates under.
         return SubmissionBundle.graphicFiles(
-            name,
+            Self.fileName(name),
             mainDirectory: String(base.standardizedFileURL.path.dropFirst()),
             graphicsPaths: graphicsPaths,
             searchPrefixes: unique,
@@ -1556,7 +1592,8 @@ extension WorkspaceModel {
                 if !live {
                     let staleLive = Self.livePDFPath(forSourcePath: relativeSource)
                     let staleStem = (staleLive as NSString).deletingPathExtension
-                    BuildOutputCleaner.clean([staleLive, "\(staleStem).synctex.gz", "\(staleStem).synctex"], in: root)
+                    // Its recorder too, or Export reads files the paper no longer has (R11M-05).
+                    BuildOutputCleaner.clean([staleLive, "\(staleStem).synctex.gz", "\(staleStem).synctex", "\(staleStem).fls"], in: root)
                 }
                 // nil above the in-memory cap: the PDF stays on disk, unread.
                 guard let pdfData = kept else {

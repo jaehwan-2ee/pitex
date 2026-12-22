@@ -47,21 +47,68 @@ public enum SubmissionBundle {
         "synctex", "xdv", "dvi",
     ]
 
+    /// What the export took from the last build's recorder (`.fls`).
+    public enum RecorderState: Equatable, Sendable {
+        /// The newest recorder is not older than any source: what it read ships.
+        case used
+        /// A source changed after the newest recorder, which may name a file
+        /// the paper no longer reads or miss one it now reads: only the files
+        /// the sources name ship (R11M-05).
+        case stale
+        /// No recorder: never built, cleaned, or a build command that writes
+        /// none. Only the files the sources name ship (R11M-08).
+        case absent
+    }
+
+    /// The newest of `recorders` there is, unless a file of `sources`
+    /// changed after it.
+    public static func newestRecorder(_ recorders: [URL], sources: [URL]) -> (recorder: URL?, state: RecorderState) {
+        let dated = recorders.compactMap { url in modified(url).map { (url: url, date: $0) } }
+        guard let newest = dated.max(by: { $0.date < $1.date }) else { return (nil, .absent) }
+        if let newestSource = sources.compactMap(modified).max(), newestSource > newest.date { return (nil, .stale) }
+        return (newest.url, .used)
+    }
+
+    /// The `INPUT` and `OUTPUT` paths of a recorder, absolute and
+    /// standardized, relative ones resolved against the `PWD` line before
+    /// them. A `PWD` that is no folder here is the build device's (an SSH
+    /// project), where the build ran in the folder `root` mirrors: its paths
+    /// move onto `root` (R11M-08).
+    private static func recorderPaths(_ fls: String, root: URL) -> (inputs: [String], outputs: Set<String>) {
+        let local = URL(fileURLWithPath: root.path, isDirectory: true)
+        var directory = URL(fileURLWithPath: "/", isDirectory: true)
+        var device: String?
+        var inputs: [String] = []
+        var outputs = Set<String>()
+        func resolve(_ raw: Substring) -> String {
+            let path = String(raw)
+            if let device, path.hasPrefix(device + "/") {
+                return local.appendingPathComponent(String(path.dropFirst(device.count + 1))).standardizedFileURL.path
+            }
+            return URL(fileURLWithPath: path, relativeTo: directory).standardizedFileURL.path
+        }
+        for line in fls.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("PWD ") {
+                let pwd = URL(fileURLWithPath: String(line.dropFirst(4)), isDirectory: true).standardizedFileURL
+                var isDirectory: ObjCBool = false
+                if FileManager.default.fileExists(atPath: pwd.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                    (directory, device) = (pwd, nil)
+                } else {
+                    (directory, device) = (local, pwd.path)
+                }
+            } else if line.hasPrefix("INPUT ") {
+                inputs.append(resolve(line.dropFirst(6)))
+            } else if line.hasPrefix("OUTPUT ") {
+                outputs.insert(resolve(line.dropFirst(7)))
+            }
+        }
+        return (inputs, outputs)
+    }
+
     /// The project files under `root` that a TeX recorder (`.fls`) lists as `INPUT`,
     /// excluding files written as `OUTPUT` and standard generated auxiliary files.
     public static func recordedProjectInputs(_ fls: String, root: URL) -> (inputs: [URL], missing: [URL]) {
-        var directory = URL(fileURLWithPath: "/", isDirectory: true)
-        var rawInputs: [String] = []
-        var outputs = Set<String>()
-        for line in fls.split(whereSeparator: \.isNewline) {
-            if line.hasPrefix("PWD ") {
-                directory = URL(fileURLWithPath: String(line.dropFirst(4)), isDirectory: true)
-            } else if line.hasPrefix("INPUT ") {
-                rawInputs.append(URL(fileURLWithPath: String(line.dropFirst(6)), relativeTo: directory).standardizedFileURL.path)
-            } else if line.hasPrefix("OUTPUT ") {
-                outputs.insert(URL(fileURLWithPath: String(line.dropFirst(7)), relativeTo: directory).standardizedFileURL.path)
-            }
-        }
+        let (rawInputs, outputs) = recorderPaths(fls, root: root)
         let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
         var seen = Set<String>()
@@ -89,18 +136,10 @@ public enum SubmissionBundle {
 
     /// The files a TeX run read, as absolute standardized paths, from its
     /// recorder file (`.fls`, which latexmk writes by default): each
-    /// `INPUT` line, relative ones resolved against the `PWD` line before it.
-    public static func recordedInputs(_ fls: String) -> Set<String> {
-        var directory = URL(fileURLWithPath: "/", isDirectory: true)
-        var inputs = Set<String>()
-        for line in fls.split(whereSeparator: \.isNewline) {
-            if line.hasPrefix("PWD ") {
-                directory = URL(fileURLWithPath: String(line.dropFirst(4)), isDirectory: true)
-            } else if line.hasPrefix("INPUT ") {
-                inputs.insert(URL(fileURLWithPath: String(line.dropFirst(6)), relativeTo: directory).standardizedFileURL.path)
-            }
-        }
-        return inputs
+    /// `INPUT` line, relative ones resolved against the `PWD` line before
+    /// it, a device's moved onto `root` (see `recorderPaths`).
+    public static func recordedInputs(_ fls: String, root: URL) -> Set<String> {
+        Set(recorderPaths(fls, root: root).inputs)
     }
 
     /// The `\graphicspath` list in force where a figure is included, as far
@@ -126,7 +165,12 @@ public enum SubmissionBundle {
         }
     }
 
-    private static let includegraphicsRegex = try? NSRegularExpression(pattern: #"\\includegraphics\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#)
+    /// `\includegraphics` (with a beamer overlay `<2->`), `\includepdf` and
+    /// an `overpic` environment read a figure; a name may hold a braced
+    /// part (`{fig.v1}.png`).
+    private static let includegraphicsRegex = try? NSRegularExpression(
+        pattern: #"(?:\\includegraphics\*?(?:\s*<[^>]*>)?|\\includepdf|\\begin\s*\{overpic\})(?:\s*\[[^\]]*\])?\s*\{((?:[^{}]|\{[^{}]*\})+)\}"#
+    )
     private static let graphicspathRegex = try? NSRegularExpression(pattern: #"\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}"#)
     private static let bracedPathRegex = try? NSRegularExpression(pattern: #"\{([^}]+)\}"#)
     /// A class or package read here may set a list too (a thesis class often does).
@@ -354,10 +398,25 @@ public enum SubmissionBundle {
         pattern: #"\\(?:InputIfFileExists|IfFileExists)\*?\s*\{([^}]+)\}"#
     )
 
-    /// The imports, the `.sty`/`.cls`/`.bst` names, and the literal names a
-    /// conditional input tests, written in `source`.
+    /// Files the build prints as written: listings and verbatim inputs.
+    private static let listingRegex = try? NSRegularExpression(
+        pattern: #"\\(?:lstinputlisting|verbatiminput\*?|[BL]?VerbatimInput\*?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}|\\inputminted(?:\s*\[[^\]]*\])?\s*\{[^}]*\}\s*\{([^}]+)\}"#
+    )
+    /// A glossary file glossaries reads as TeX input.
+    private static let glossaryRegex = try? NSRegularExpression(
+        pattern: #"\\loadglsentries(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#
+    )
+    /// Data files pgfplotstable and csvsimple read.
+    private static let dataRegex = try? NSRegularExpression(
+        pattern: #"\\(?:pgfplotstable(?:typeset|read)|csv(?:autotabular|reader))\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#
+    )
+
+    /// The imports, the `.sty`/`.cls`/`.bst` names, the literal names a
+    /// conditional input tests, the listings, glossary files and data files
+    /// written in `source`.
     public static func references(in source: String) -> (
-        imports: [Import], styles: [(name: String, ext: String)], conditionals: [String]
+        imports: [Import], styles: [(name: String, ext: String)], conditionals: [String],
+        listings: [String], glossaries: [String], data: [String]
     ) {
         // A list may break its lines with `%`, which `stripComments` keeps.
         let stripped = blankingLiterals(stripComments(source))
@@ -382,7 +441,12 @@ public enum SubmissionBundle {
         // `#1` or `\jobname` is only known after expansion.
         let conditionals = (conditionalRegex?.matches(in: stripped, range: full) ?? []).map { group($0, 1) }
             .filter { !$0.isEmpty && !$0.contains("#") && !$0.contains("\\") }
-        return (imports, styles, conditionals)
+        let listings = (listingRegex?.matches(in: stripped, range: full) ?? []).map { match in
+            group(match, match.range(at: 1).location == NSNotFound ? 2 : 1)
+        }
+        let glossaries = (glossaryRegex?.matches(in: stripped, range: full) ?? []).map { group($0, 1) }
+        let data = (dataRegex?.matches(in: stripped, range: full) ?? []).map { group($0, 1) }
+        return (imports, styles, conditionals, listings, glossaries, data)
     }
 
     static let verbatimEnvs: Set<String> = [
@@ -391,14 +455,50 @@ public enum SubmissionBundle {
         "luacode", "luacode*", "filecontents", "filecontents*", "tcblisting", "tcblisting*", "alltt",
     ]
 
+    private static let verbatimDeclarationRegex = try? NSRegularExpression(
+        pattern: #"\\(?:lstnewenvironment|DefineVerbatimEnvironment|RecustomVerbatimEnvironment|newtcblisting|DeclareTCBListing)\s*(?:\[[^\]]*\])?\s*\{\s*([^{}\s]+)\s*\}"#
+    )
+    private static let newmintedRegex = try? NSRegularExpression(
+        pattern: #"\\newminted\s*(?:\[\s*([^\]]*?)\s*\])?\s*\{\s*([^{}\s]+)\s*\}"#
+    )
+
+    /// The verbatim environments `text` declares, as the Rust port's
+    /// `verbatim_declaration` reads them: `\lstnewenvironment{name}`,
+    /// fancyvrb's and tcolorbox's, and `\newminted[name]{lang}` (`name`, or
+    /// `langcode`, each with its starred form).
+    static func declaredVerbatimEnvironments(in text: String) -> Set<String> {
+        let full = NSRange(location: 0, length: (text as NSString).length)
+        func group(_ match: NSTextCheckingResult, _ index: Int) -> String? {
+            match.range(at: index).location == NSNotFound ? nil : (text as NSString).substring(with: match.range(at: index))
+        }
+        var names = Set((verbatimDeclarationRegex?.matches(in: text, range: full) ?? []).compactMap { group($0, 1) })
+        for match in newmintedRegex?.matches(in: text, range: full) ?? [] {
+            let name = group(match, 1).flatMap { $0.isEmpty ? nil : $0 } ?? (group(match, 2) ?? "") + "code"
+            names.formUnion([name, name + "*"])
+        }
+        return names
+    }
+
+    /// The verbatim environments the project's sources and local styles
+    /// declare, so a body in another file keeps its `%` lines (R11M-07).
+    private static func declaredVerbatimEnvironments(in files: [URL]) -> Set<String> {
+        var names = Set<String>()
+        for url in files where ["tex", "sty", "cls"].contains(url.pathExtension.lowercased()) {
+            guard let data = try? Data(contentsOf: url.resolvingSymlinksInPath()) else { continue }
+            names.formUnion(declaredVerbatimEnvironments(in: String(decoding: data, as: UTF8.self)))
+        }
+        return names
+    }
+
     /// TeX-aware, idempotent comment stripper:
     /// - Keeps `%!TEX` / `% !TeX` magic comments at the top of the file.
     /// - Drops whole-line comments (including their line ending).
     /// - Replaces trailing `% text` with `%` (preserving end-of-line space suppression).
     /// - Honours odd/even backslashes before `%`.
-    /// - Leaves verbatim/Verbatim/lstlisting/minted/comment environments, `\verb`, `\lstinline`,
-    ///   and the URL argument of `\url`/`\href` untouched.
-    public static func stripComments(_ source: String) -> String {
+    /// - Leaves verbatim/Verbatim/lstlisting/minted/comment environments and
+    ///   `verbatimEnvironments`, `\verb`, `\lstinline`, and the URL argument
+    ///   of `\url`/`\href`, also where its braces run on to later lines, untouched.
+    public static func stripComments(_ source: String, verbatimEnvironments: Set<String> = []) -> String {
         let bytes = Array(source.utf8)
         let n = bytes.count
         var out: [UInt8] = []
@@ -407,6 +507,23 @@ public enum SubmissionBundle {
         var i = 0
         var atTop = true
         var verbatimEnd: [UInt8]? = nil
+        // The `{` a URL-like argument left open at the end of an earlier line.
+        var braceDepth = 0
+
+        /// The braces a `\url{`-like argument from `name` leaves open at `end`.
+        func openBraces(name: Range<Int>, end: Int) -> Int {
+            guard ["url", "nolinkurl", "path", "href", "doi"].contains(String(decoding: bytes[name], as: UTF8.self)) else { return 0 }
+            var k = name.upperBound
+            while k < end, bytes[k] == 0x20 || bytes[k] == 0x09 { k += 1 }
+            guard k < end, bytes[k] == 0x7B else { return 0 }
+            var depth = 0
+            while k < end {
+                if bytes[k] == 0x5C { k += 2; continue }
+                if bytes[k] == 0x7B { depth += 1 } else if bytes[k] == 0x7D { depth -= 1 }
+                k += 1
+            }
+            return max(depth, 0)
+        }
 
         func matchEnvCommand(at pos: Int, keyword: [UInt8]) -> (name: String, end: Int)? {
             var p = pos
@@ -464,6 +581,20 @@ public enum SubmissionBundle {
             var onlyWhitespaceBeforeComment = true
             var dropWholeLine = false
 
+            if braceDepth > 0, verbatimEnd == nil {
+                while p < contentEnd, braceDepth > 0 {
+                    if bytes[p] == 0x5C, p + 1 < contentEnd {
+                        lineOut.append(contentsOf: bytes[p...(p + 1)])
+                        p += 2
+                        continue
+                    }
+                    if bytes[p] == 0x7B { braceDepth += 1 } else if bytes[p] == 0x7D { braceDepth -= 1 }
+                    lineOut.append(bytes[p])
+                    p += 1
+                }
+                onlyWhitespaceBeforeComment = false
+            }
+
             while p < contentEnd {
                 if let targetEnd = verbatimEnd {
                     if let (name, nextPos) = matchEnvCommand(at: p, keyword: endBytes),
@@ -484,7 +615,7 @@ public enum SubmissionBundle {
                 if b == 0x5C { // '\'
                     // Check \begin{verbatim...}
                     if let (name, nextPos) = matchEnvCommand(at: p, keyword: beginBytes),
-                       verbatimEnvs.contains(name) {
+                       verbatimEnvs.contains(name) || verbatimEnvironments.contains(name) {
                         lineOut.append(contentsOf: bytes[p..<nextPos])
                         p = nextPos
                         verbatimEnd = Array(name.utf8)
@@ -499,6 +630,7 @@ public enum SubmissionBundle {
                     }
                     if let q = literalSpanEnd(bytes, name: (p + 1)..<nameEnd, lineEnd: contentEnd) {
                         lineOut.append(contentsOf: bytes[p..<q])
+                        if q == contentEnd { braceDepth = openBraces(name: (p + 1)..<nameEnd, end: q) }
                         p = q
                         onlyWhitespaceBeforeComment = false
                         atTop = false
@@ -735,7 +867,7 @@ public enum SubmissionBundle {
     /// (lowercased file names). Matching by file name alone errs towards true,
     /// which only costs the flattening.
     private static func includesAny(_ text: String, sources: Set<String>) -> Bool {
-        let pattern = #"\\(?:(?:sub)?(?:import|includefrom|inputfrom)\*?\s*\{[^}]*\}|(?:input|include|subfile|InputIfFileExists|IfFileExists)\b)\s*(?:\{([^}]*)\}|([^\s{}%\\]+))"#
+        let pattern = #"\\(?:(?:sub)?(?:import|includefrom|inputfrom)\*?\s*\{[^}]*\}|loadglsentries(?:\s*\[[^\]]*\])?|(?:input|include|subfile|InputIfFileExists|IfFileExists)\b)\s*(?:\{([^}]*)\}|([^\s{}%\\]+))"#
         guard let directive = try? NSRegularExpression(pattern: pattern) else { return true }
         let stripped = stripComments(text) as NSString
         return directive.matches(in: stripped as String, range: NSRange(location: 0, length: stripped.length)).contains { match in
@@ -756,7 +888,7 @@ public enum SubmissionBundle {
     /// True when `text` contains an inclusion or bibliography directive inside a
     /// verbatim environment or inline literal span, where `latexpand` would
     /// erroneously expand it.
-    private static func hasDirectiveInLiteralSpan(_ text: String) -> Bool {
+    private static func hasDirectiveInLiteralSpan(_ text: String, verbatimEnvironments: Set<String>) -> Bool {
         let bytes = Array(text.utf8)
         let n = bytes.count
         var i = 0
@@ -808,7 +940,8 @@ public enum SubmissionBundle {
                 }
                 if bytes[p] == 0x25 { break } // comment
                 if bytes[p] == 0x5C {
-                    if let (name, nextPos) = matchEnv(at: p, keyword: beginBytes), verbatimEnvs.contains(name) {
+                    if let (name, nextPos) = matchEnv(at: p, keyword: beginBytes),
+                       verbatimEnvs.contains(name) || verbatimEnvironments.contains(name) {
                         verbatimEnd = Array(name.utf8)
                         p = nextPos
                         continue
@@ -1030,6 +1163,7 @@ public enum SubmissionBundle {
         let mainRel = String(mainStd.path.dropFirst(basePrefix.count))
         let mainRelDir = (mainRel as NSString).deletingLastPathComponent
         let mainName = mainStd.lastPathComponent
+        let environments = declaredVerbatimEnvironments(in: inRoot)
 
         var stagedTex: [(rel: String, text: String, data: Data)] = []
         for url in inRoot where url.pathExtension.lowercased() == "tex" {
@@ -1040,7 +1174,7 @@ public enum SubmissionBundle {
             guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) else { return nil }
             let relDir = (rel as NSString).deletingLastPathComponent
             guard includesStayWithinBase(text, mainRelativeDir: mainRelDir, fileRelativeDir: relDir) else { return nil }
-            guard !hasDirectiveInLiteralSpan(text) else { return nil }
+            guard !hasDirectiveInLiteralSpan(text, verbatimEnvironments: environments) else { return nil }
             stagedTex.append((rel, text, data))
         }
 
@@ -1077,7 +1211,7 @@ public enum SubmissionBundle {
         for (rel, text, rawData) in stagedTex {
             let target = stage.appendingPathComponent(rel)
             var stagedData = (stagedBBL != nil && hasCommentedBibliography(text))
-                ? Data(stripComments(text).utf8)
+                ? Data(stripComments(text, verbatimEnvironments: environments).utf8)
                 : rawData
             if rel != mainRel, !stagedData.isEmpty, stagedData.last != 0x0A, stagedData.last != 0x0D {
                 stagedData.append(0x0A)
@@ -1145,14 +1279,16 @@ public enum SubmissionBundle {
     /// the archive base widens to their common ancestor inside `root`. TeX
     /// files are comment-stripped, unless they are not UTF-8, which ship as
     /// they are; when `flattened` is provided, only `main` is emitted as
-    /// `.tex` (stripped). Throws `UnreadableInputError` when
+    /// `.tex` (stripped). A file of `listings`, which the build prints, ships
+    /// as written, whatever its suffix. Throws `UnreadableInputError` when
     /// `main`, a file or `bbl` cannot be read, so no bundle lacks one.
     public static func bundleEntries(
         root: URL,
         main: URL,
         files: [URL],
         flattened: String?,
-        bbl: URL?
+        bbl: URL?,
+        listings: [URL] = []
     ) throws -> [(path: String, content: BundleContent)] {
         let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
         let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
@@ -1184,26 +1320,29 @@ public enum SubmissionBundle {
             return rel
         }
 
+        let environments = declaredVerbatimEnvironments(in: inRoot)
+        let printed = Set(listings.map(\.standardizedFileURL))
         var map: [String: BundleContent] = [:]
         if let flattened, let rel = relativePath(for: mainStd) {
-            map[rel] = .data(Data(stripComments(flattened).utf8))
+            map[rel] = .data(Data(stripComments(flattened, verbatimEnvironments: environments).utf8))
         }
 
         for std in inRoot {
             guard let rel = relativePath(for: std) else { continue }
-            let ext = std.pathExtension.lowercased()
-            if flattened != nil && ext == "tex" {
+            // A listing is printed as written, so it is no TeX source here (R11M-06).
+            let isTeX = std.pathExtension.lowercased() == "tex" && !printed.contains(std)
+            if flattened != nil && isTeX {
                 continue
             }
             // A link ships under its own name with its target's bytes.
             let source = std.resolvingSymlinksInPath()
             guard (try? source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
                   FileManager.default.isReadableFile(atPath: source.path) else { throw UnreadableInputError(path: rel) }
-            if ext == "tex" {
+            if isTeX {
                 guard let raw = try? Data(contentsOf: source) else { throw UnreadableInputError(path: rel) }
                 // Text that is not UTF-8 (a Latin-1 chapter) ships unchanged.
                 if let text = String(data: raw, encoding: .utf8) {
-                    map[rel] = .data(Data(stripComments(text).utf8))
+                    map[rel] = .data(Data(stripComments(text, verbatimEnvironments: environments).utf8))
                 } else {
                     map[rel] = .data(raw)
                 }
@@ -1244,7 +1383,8 @@ public enum SubmissionBundle {
         files: [URL],
         missingFigures: [String],
         destination: URL,
-        path: String
+        path: String,
+        listings: [URL] = []
     ) throws -> Report {
         let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
@@ -1265,7 +1405,7 @@ public enum SubmissionBundle {
             }
         }
         let flattened = flatten(root: root, main: main, files: files, bbl: bbl, path: path)
-        let entries = try bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl)
+        let entries = try bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl, listings: listings)
         // A link inside the root to a file outside it is left out of the bundle.
         let leaving = files.map(\.standardizedFileURL).filter { $0.path.hasPrefix(rootPrefix) && leavesRoot($0, root) }
 
