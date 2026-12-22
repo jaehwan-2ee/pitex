@@ -251,7 +251,7 @@ fn parse_doi(input: &str) -> Option<String> {
 
 /// `text` with its `%XX` escapes decoded. None when an escape is malformed
 /// or the bytes are not UTF-8.
-fn percent_decoded(text: &str) -> Option<String> {
+pub fn percent_decoded(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

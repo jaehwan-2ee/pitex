@@ -12,7 +12,7 @@ mod symbols;
 mod vocabulary;
 pub mod equation_preview;
 
-pub use bibliography_import::{BibliographyImport, ReferenceIdentifier};
+pub use bibliography_import::{percent_decoded, BibliographyImport, ReferenceIdentifier};
 pub use completion::{
     CompletionContext, CompletionContextDetector, CompletionContextKind, EnvironmentClosure,
 };

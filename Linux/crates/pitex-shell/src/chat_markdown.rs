@@ -296,21 +296,29 @@ fn split_cells(line: &str) -> Vec<&str> {
     let row = row.strip_prefix('|').unwrap_or(row);
     let row = if row.ends_with('|') && !row.ends_with("\\|") { &row[..row.len() - 1] } else { row };
     let mut cells = Vec::new();
-    let (mut start, mut in_code, mut escaped) = (0, false, false);
-    for (i, b) in row.bytes().enumerate() {
-        match b {
+    let (mut start, mut i, mut escaped) = (0, 0, false);
+    let bytes = row.as_bytes();
+    while i < bytes.len() {
+        match bytes[i] {
             b'\\' if !escaped => {
                 escaped = true;
+                i += 1;
                 continue;
             }
-            b'`' => in_code = !in_code,
-            b'|' if !escaped && !in_code => {
+            // A code span keeps its pipes; an unmatched run is text.
+            b'`' if !escaped => {
+                let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                i = code_span(row, i).map_or(i + run, |(_, end)| end);
+                continue;
+            }
+            b'|' if !escaped => {
                 cells.push(&row[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
         escaped = false;
+        i += 1;
     }
     cells.push(&row[start..]);
     cells
@@ -780,13 +788,22 @@ pub fn classify_link(url: &str, root: Option<&Path>) -> LinkTarget {
     if path.is_empty() || path.contains("://") || lower.starts_with("mailto:") || lower.starts_with("javascript:") || lower.starts_with("data:") {
         return LinkTarget::Unsupported;
     }
-    let joined = if Path::new(path).is_absolute() { PathBuf::from(path) } else { root.join(path) };
-    let normalized = normalize(&joined);
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    if normalized.starts_with(root) || canonical(&normalized).starts_with(canonical(root)) {
-        LinkTarget::File { path: normalized, line }
-    } else {
-        LinkTarget::Unsupported
+    let inside = |path: &str| {
+        let joined = if Path::new(path).is_absolute() { PathBuf::from(path) } else { root.join(path) };
+        let normalized = normalize(&joined);
+        (normalized.starts_with(root) || canonical(&normalized).starts_with(canonical(root))).then_some(normalized)
+    };
+    // Models percent-encode file names (`my%20file.tex`); a file really
+    // named so still comes first.
+    let decoded = language_core::percent_decoded(path).filter(|decoded| decoded != path).and_then(|decoded| inside(&decoded));
+    let target = match (inside(path), decoded) {
+        (Some(literal), Some(decoded)) => Some(if literal.exists() { literal } else { decoded }),
+        (literal, decoded) => literal.or(decoded),
+    };
+    match target {
+        Some(path) => LinkTarget::File { path, line },
+        None => LinkTarget::Unsupported,
     }
 }
 
@@ -980,6 +997,49 @@ mod tests {
         assert_eq!(classify_link("javascript:alert(1)", Some(root)), LinkTarget::Unsupported);
         assert_eq!(classify_link("main.tex", None), LinkTarget::Unsupported);
         assert_eq!(classify_link("README.md#usage", Some(root)), LinkTarget::File { path: "/proj/README.md".into(), line: None });
+    }
+
+    /// Models percent-encode file names (`my%20file.tex`, Korean names). A
+    /// file really named with the escape comes first; a decoded name stays
+    /// inside the project, and a broken escape stays as written.
+    #[test]
+    fn encoded_file_links_open_the_file_they_name() {
+        let dir = std::env::temp_dir().join(format!("pitex-encoded-links-{}", std::process::id()));
+        let root = dir.join("proj");
+        std::fs::create_dir_all(root.join("sections")).unwrap();
+        for name in ["my file.tex", "sections/\u{c11c}\u{b860}.tex", "a b.tex", "a%20b.tex", "escape.tex"] {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        std::fs::write(dir.join("escape.tex"), "").unwrap();
+        let file = |name: &str, line: Option<usize>| LinkTarget::File { path: root.join(name), line };
+        let classify = |url: &str| classify_link(url, Some(&root));
+        assert_eq!(classify("my%20file.tex"), file("my file.tex", None));
+        assert_eq!(classify("sections/%EC%84%9C%EB%A1%A0.tex:3"), file("sections/\u{c11c}\u{b860}.tex", Some(3)));
+        assert_eq!(classify(&format!("file://{}/my%20file.tex#L2", root.display())), file("my file.tex", Some(2)));
+        assert_eq!(classify("a%20b.tex"), file("a%20b.tex", None));
+        match classify("%2e%2e/escape.tex") {
+            LinkTarget::File { path, .. } => assert!(path.starts_with(&root), "{path:?}"),
+            other => assert_eq!(other, LinkTarget::Unsupported),
+        }
+        assert_eq!(classify("100%.tex"), file("100%.tex", None));
+        assert_eq!(classify("bad%ff.tex"), file("bad%ff.tex", None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A code span runs to the next run of as many backticks; a lone or
+    /// escaped backtick is text, so the pipes after it still split cells.
+    #[test]
+    fn table_cells_pair_backtick_runs_of_one_length() {
+        assert_eq!(
+            blocks("| Input | Meaning |\n|---|---|\n| `` ` `` | left quote |\n| ` | open quote |\n| `a|b` | code |\n| \\` | escaped |"),
+            vec![Block::Table(vec![
+                vec![vec![text("Input")], vec![text("Meaning")]],
+                vec![vec![Code("`".into())], vec![text("left quote")]],
+                vec![vec![text("`")], vec![text("open quote")]],
+                vec![vec![Code("a|b".into())], vec![text("code")]],
+                vec![vec![text("`")], vec![text("escaped")]],
+            ])]
+        );
     }
 
     #[test]
