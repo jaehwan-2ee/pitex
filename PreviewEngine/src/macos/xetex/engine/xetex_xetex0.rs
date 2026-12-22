@@ -14521,7 +14521,8 @@ pub unsafe extern "C" fn start_input(mut primary_input_name: *const ::core::ffi:
             if !(rval != 0 as UInt32) {
                 break;
             }
-            let mut extraBytes: UInt16 = bytesFromUTF8[rval as usize] as UInt16;
+            let mut extraBytes: UInt16 = if crate::xetex_main_main::byte_characters { 0 }
+                else { bytesFromUTF8[rval as usize] as UInt16 };
             let mut current_block_21: u64;
             match extraBytes as ::core::ffi::c_int {
                 5 => {
@@ -23395,6 +23396,7 @@ unsafe fn pitex_pdf_goto() -> String {
     } else { pitex_pdf_destination_name() };
     let window = if scan_keyword(b"newwindow\0".as_ptr().cast()) { "/NewWindow true " }
         else if scan_keyword(b"nonewwindow\0".as_ptr().cast()) { "/NewWindow false " } else { "" };
+    if !window.is_empty() { pitex_scan_optional_space(); }
     let kind = if thread { "Thread" } else if file.is_some() { "GoToR" } else { "GoTo" };
     let file = file.map(|file| format!("/F {} {}", file, window)).unwrap_or_default();
     format!("<< /S /{} {}/D {} >>", kind, file, target)

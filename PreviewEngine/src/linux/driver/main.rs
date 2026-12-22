@@ -1025,9 +1025,17 @@ unsafe extern "C" fn resolve_for_writer(
 ) -> *mut tbuf {
     let data = resolve(env, name, kind);
     if kind == RES_IMAGE {
-        (*(&raw mut PICTURES)).insert(std::ffi::CStr::from_ptr(name).to_owned(), data);
+        // Kept, so that a later file cannot reuse this one's address.
+        if let Some(previous) = (*(&raw mut PICTURES)).insert(std::ffi::CStr::from_ptr(name).to_owned(), tbuf_keep(data)) {
+            tbuf_drop(previous);
+        }
     }
     data
+}
+unsafe fn forget_pictures() {
+    for data in std::mem::take(&mut *(&raw mut PICTURES)).into_values() {
+        tbuf_drop(data);
+    }
 }
 unsafe fn pictures_changed() -> bool {
     (*(&raw const PICTURES)).iter().any(|(name, converted)| {
@@ -1536,6 +1544,7 @@ unsafe extern "C" fn publish(
         len: 0,
         cap: 0,
     };
+    forget_pictures();
     let mut err: ::core::ffi::c_int = xdv2pdf_write(
         writer,
         &raw mut ranges as *mut xdv_range,

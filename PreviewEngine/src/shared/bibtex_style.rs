@@ -734,14 +734,7 @@ fn format_name(s: &str, n: i64, format: &str) -> Result<String, String> {
                 .iter()
                 .map(|(t, _)| {
                     if abbreviation {
-                        if t.starts_with("{\\") {
-                            t.clone()
-                        } else {
-                            t.chars()
-                                .find(|c| c.is_alphabetic())
-                                .map(|c| c.to_string())
-                                .unwrap_or_default()
-                        }
+                        super::first_letter(t).unwrap_or_default()
                     } else {
                         t.clone()
                     }
@@ -990,12 +983,13 @@ mod tests {
     }
     #[test]
     fn abbreviated_names_keep_hyphens_and_ties() {
-        let names = "Chang, Ming-Wei and Jean-Paul Sartre and Kim, Hyun~Woo";
+        let names = "Chang, Ming-Wei and Jean-Paul Sartre and Kim, Hyun~Woo and Zola, {\\'{E}}mile";
         let abbrv = "{f.~}{vv~}{ll}{, jj}";
         let plain = "{ff~}{vv~}{ll}{, jj}";
         assert_eq!(format_name(names, 1, abbrv).unwrap(), "M.-W. Chang");
         assert_eq!(format_name(names, 2, abbrv).unwrap(), "J.-P. Sartre");
         assert_eq!(format_name(names, 3, abbrv).unwrap(), "H.~W. Kim");
+        assert_eq!(format_name(names, 4, abbrv).unwrap(), "{\\'{E}}.~Zola");
         assert_eq!(format_name(names, 1, plain).unwrap(), "Ming-Wei Chang");
         assert_eq!(format_name(names, 3, plain).unwrap(), "Hyun~Woo Kim");
     }

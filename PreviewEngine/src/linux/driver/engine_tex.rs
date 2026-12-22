@@ -2191,9 +2191,6 @@ unsafe extern "C" fn scan_entry(
     if buf.is_null() {
         return -(1 as ::core::ffi::c_int);
     }
-    // TeX took a picture's size from pic_cache, which `seen` does not show.
-    let measured = (*e).pic_cache.type_0 != -(1 as ::core::ffi::c_int);
-    (*e).pic_cache.type_0 = -(1 as ::core::ffi::c_int);
     let mut olen: ::core::ffi::c_int = if !(*e).fs_data.is_null() {
         (*(*e).fs_data).len as ::core::ffi::c_int
     } else {
@@ -2220,6 +2217,9 @@ unsafe extern "C" fn scan_entry(
     );
     tbuf_drop((*e).fs_data);
     (*e).fs_data = buf;
+    // TeX took a picture's size from pic_cache, which `seen` does not show.
+    let measured = (*e).pic_cache.type_0 != -(1 as ::core::ffi::c_int);
+    (*e).pic_cache.type_0 = -(1 as ::core::ffi::c_int);
     return if measured { 0 as ::core::ffi::c_int } else { i };
 }
 pub const NOT_IN_TRANSACTION: ::core::ffi::c_int = -(2 as ::core::ffi::c_int);
@@ -2967,6 +2967,9 @@ mod disk_change_tests {
             std::fs::write(&file, "one three").unwrap();
             assert_eq!(scan_entry(&raw mut eng, &raw mut entry), 5, "text changes at its first new byte");
             entry.pic_cache.type_0 = 0;
+            entry.fs_stat = std::mem::zeroed();
+            entry.fs_stat.st_ino = 1;
+            assert_eq!(scan_entry(&raw mut eng, &raw mut entry), -1, "the same bytes again");
             std::fs::write(&file, "one threads").unwrap();
             assert_eq!(scan_entry(&raw mut eng, &raw mut entry), 0, "TeX measured the whole picture");
             tbuf_drop(entry.fs_data);

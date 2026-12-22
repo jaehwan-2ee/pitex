@@ -657,7 +657,12 @@ pub unsafe fn texlive_user_file(name: &std::ffi::CStr) -> Option<std::ffi::CStri
     let trees = (*(&raw mut user_trees)).get_or_insert_with(|| {
         pitex_preview_engine::lsr_cache::UserTrees::read(&*(&raw const tree_search), &lsr_paths())
     });
-    let found = trees.find(name.to_bytes(), || !find(&raw mut table, name.as_ptr()).is_null())?;
+    let found = trees.find(name.to_bytes(), || {
+        let path = find(&raw mut table, name.as_ptr());
+        (!path.is_null()).then(|| {
+            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(std::ffi::CStr::from_ptr(path).to_bytes()).into()
+        })
+    })?;
     std::ffi::CString::new(std::os::unix::ffi::OsStringExt::into_vec(found.into_os_string())).ok()
 }
 /// The path of `name` in any TeX tree, in kpathsea's order.

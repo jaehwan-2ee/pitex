@@ -1886,6 +1886,18 @@ fn stable_hash(s: &str) -> String {
     }
     format!("{h:016x}")
 }
+/// The first letter of a name; {\'E}mile gives the special character {\'E}.
+fn first_letter(name: &str) -> Option<String> {
+    if !name.starts_with("{\\") {
+        return name.chars().find(|c| c.is_alphabetic()).map(String::from);
+    }
+    let mut depth = 0;
+    let end = name.find(|c| {
+        depth += i32::from(c == '{') - i32::from(c == '}');
+        depth == 0
+    });
+    Some(name[..end.map_or(name.len(), |end| end + 1)].to_string())
+}
 // Biber joins the initials of a hyphenated name with \bibinithyphendelim,
 // which prints "M.-W.".
 fn initials(s: &str) -> String {
@@ -1893,8 +1905,7 @@ fn initials(s: &str) -> String {
         .filter_map(|word| {
             let parts = word
                 .split('-')
-                .filter_map(|part| part.chars().find(|c| c.is_alphabetic()))
-                .map(String::from)
+                .filter_map(first_letter)
                 .collect::<Vec<_>>();
             (!parts.is_empty()).then(|| format!("{}\\bibinitperiod", parts.join("\\bibinithyphendelim ")))
         })
@@ -2098,14 +2109,16 @@ fn biblatex_bbl(
             } else if ["date", "urldate", "eventdate", "origdate"].contains(&target) {
                 let prefix = target.trim_end_matches("date");
                 // A range "start/end" gives endyear, endmonth and endday too.
+                // Biber writes an empty year for an open side.
+                let side = |date: &'_ str| if date == ".." { String::new() } else { date.to_string() };
                 let (start, end) = match value.split_once('/') {
-                    Some((start, end)) => (start, Some(end)),
-                    None => (value.as_str(), None),
+                    Some((start, end)) => (side(start), Some(side(end))),
+                    None => (value.clone(), None),
                 };
                 for (k, v) in ["year", "month", "day"].iter().zip(start.split('-')) {
                     s.push_str(&format!("\\field{{{prefix}{k}}}{{{v}}}\n"));
                 }
-                for (k, v) in ["year", "month", "day"].iter().zip(end.into_iter().flat_map(|end| end.split('-'))) {
+                for (k, v) in ["year", "month", "day"].iter().zip(end.iter().flat_map(|end| end.split('-'))) {
                     s.push_str(&format!("\\field{{{prefix}end{k}}}{{{v}}}\n"));
                 }
             } else {
@@ -3459,6 +3472,7 @@ mod tests {
     #[test]
     fn biblatex_initials_of_hyphenated_names() {
         assert_eq!(initials("Ming-Wei"), "M\\bibinithyphendelim W\\bibinitperiod");
+        assert_eq!(initials(r"{\'E}mile"), r"{\'E}\bibinitperiod");
         assert_eq!(
             initials("Jean-Paul Pierre"),
             "J\\bibinithyphendelim P\\bibinitperiod\\bibinitdelim P\\bibinitperiod"
@@ -3510,8 +3524,8 @@ mod tests {
 
     #[test]
     fn biblatex_alpha_labels_date_ranges_and_id_aliases_follow_biber() {
-        let source = r"\usepackage[style=alphabetic]{biblatex}\addbibresource{refs.bib}\cite{four,oldkey,range}";
-        let bib = "@article{four, author={Ann Alpha and Bob Beta and Carl Gamma and Dan Delta}, title={Four}, year=2001}\n@article{newkey, ids={oldkey}, author={A Author}, title={Aliased}, date={2001}}\n@article{range, author={B Author}, title={Range}, date={2019/2020-05}}";
+        let source = r"\usepackage[style=alphabetic]{biblatex}\addbibresource{refs.bib}\cite{four,oldkey,range,open}";
+        let bib = "@article{four, author={Ann Alpha and Bob Beta and Carl Gamma and Dan Delta}, title={Four}, year=2001}\n@article{newkey, ids={oldkey}, author={A Author}, title={Aliased}, date={2001}}\n@article{range, author={B Author}, title={Range}, date={2019/2020-05}}\n@article{open, author={C Author}, title={Open}, date={2015/..}}";
         let p = prepare("main.tex", |path| match path {
             "main.tex" => Some(source.into()),
             "refs.bib" => Some(bib.into()),
@@ -3523,6 +3537,7 @@ mod tests {
         assert!(bbl.contains("\\keyalias{oldkey}{newkey}\n\\endrefsection"), "{bbl}");
         assert!(bbl.contains("\\field{year}{2019}\n\\field{endyear}{2020}\n\\field{endmonth}{05}"), "{bbl}");
         assert!(bbl.contains("\\field{labelalpha}{Aut19}"), "{bbl}");
+        assert!(bbl.contains("\\field{year}{2015}\n\\field{endyear}{}\n"), "{bbl}");
         assert!(p.warnings.is_empty(), "{:?}", p.warnings);
     }
 

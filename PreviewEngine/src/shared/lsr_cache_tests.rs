@@ -144,6 +144,7 @@ fn user_trees_follow_kpathsea_order_and_notice_new_files() {
     for path in [
         "home/tex/plain/a.sty",
         "home/tex/latex/pkg/a.sty",
+        "home/tex/generic/g.sty",
         "home/doc/latex/only-doc.sty",
         "home/.git/hidden.sty",
         "home/fonts/tfm/f.tfm",
@@ -161,7 +162,7 @@ fn user_trees_follow_kpathsea_order_and_notice_new_files() {
     let system = format!("{r}/system/ls-R\n");
     let search = format!("{r}/home:!!{r}/system:!!:{r}/first//:.:{r}/flat::{r}/last//");
     let mut trees = UserTrees::read(search.as_bytes(), system.as_bytes());
-    let missing = || false;
+    let missing = || None;
     assert_eq!(trees.find(b"a.sty", missing), at("first/deep/er/a.sty"), "TEXINPUTS precedes TEXMFHOME");
     assert_eq!(trees.find(b"er/b.sty", missing), at("first/deep/er/b.sty"));
     assert_eq!(trees.find(b"other/b.sty", missing), None);
@@ -170,7 +171,13 @@ fn user_trees_follow_kpathsea_order_and_notice_new_files() {
     assert_eq!(trees.find(b"d.sty", missing), None, "without // a folder's subfolders are not searched");
     assert_eq!(trees.find(b"f.tfm", missing), at("home/fonts/tfm/f.tfm"));
     assert_eq!(trees.find(b"e.sty", missing), at("last/e.sty"));
-    assert_eq!(trees.find(b"e.sty", || true), None, "the system trees come before this entry");
+    let system_has = |path: &'static str| move || at(path);
+    assert_eq!(trees.find(b"e.sty", system_has("system/tex/plain/e.sty")), None, "the system trees come before this entry");
+    assert_eq!(trees.find(b"g.sty", system_has("system/tex/generic/g.sty")), at("home/tex/generic/g.sty"));
+    assert_eq!(trees.find(b"g.sty", system_has("system/tex/latex/g.sty")), None, "tex/latex precedes tex/generic in every tree");
+    assert_eq!(trees.find(b"G.sty", missing), at("home/tex/generic/g.sty"), "case is ignored when nothing else matches");
+    assert_eq!(trees.find(b"sub/D.STY", missing), at("flat/sub/d.sty"));
+    assert_eq!(trees.find(b"G.sty", system_has("system/tex/latex/G.sty")), None);
     for name in [b"only-doc.sty" as &[u8], b"hidden.sty", b"ls-R", b"./c.sty"] {
         assert_eq!(trees.find(name, missing), None);
     }

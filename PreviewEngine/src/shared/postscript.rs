@@ -538,10 +538,16 @@ impl Interpreter {
             .unwrap_or(vec![0., 0., 100., 100.]);
         // Like xdvipdfmx, which converts with Ghostscript's -dEPSCrop, the
         // given box is relative to the lower left of the file's BoundingBox.
-        let l = bbox[0] + opts.get("llx").copied().unwrap_or(0.);
-        let b = bbox[1] + opts.get("lly").copied().unwrap_or(0.);
-        let r = bbox[0] + opts.get("urx").copied().unwrap_or(bbox[2] - bbox[0]);
-        let t = bbox[1] + opts.get("ury").copied().unwrap_or(bbox[3] - bbox[1]);
+        // Ghostscript does not see a box at the end of the file.
+        let at_end = text
+            .lines()
+            .find_map(|l| l.strip_prefix("%%BoundingBox:"))
+            .is_some_and(|l| l.trim() == "(atend)");
+        let (left, bottom) = if at_end { (0., 0.) } else { (bbox[0], bbox[1]) };
+        let l = left + opts.get("llx").copied().unwrap_or(0.);
+        let b = bottom + opts.get("lly").copied().unwrap_or(0.);
+        let r = left + opts.get("urx").copied().unwrap_or(bbox[2] - bbox[0]);
+        let t = bottom + opts.get("ury").copied().unwrap_or(bbox[3] - bbox[1]);
         if r <= l || t <= b {
             return Err("rangecheck: EPS bounding box".into());
         }
@@ -2205,6 +2211,10 @@ mod tests {
             let p = i.special(special, 10., 20., |_| Some(eps.to_vec())).unwrap().unwrap();
             assert!(p.contains(corner), "{special}: {p}");
         }
+        let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: (atend)\n50 40 180 262 rectfill\n%%BoundingBox: 50 40 410 302\n";
+        let mut i = Interpreter::new();
+        let p = i.special("PSfile=\"g.eps\" llx=0 lly=0 urx=360 ury=262", 10., 20., |_| Some(eps.to_vec())).unwrap().unwrap();
+        assert!(p.contains("60.000000 60.000000 m"), "{p}");
     }
     #[test]
     fn bounded_execution() {

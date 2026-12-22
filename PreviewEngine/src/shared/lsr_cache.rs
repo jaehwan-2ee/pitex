@@ -517,12 +517,30 @@ mod unix {
             // Path::ends_with compares whole components, so `sub/a.sty` needs that folder.
             self.files.get(base)?.iter().find(|path| path.ends_with(OsStr::from_bytes(name)) && path.is_file()).cloned()
         }
+
+        /// kpathsea's second search, without regard to case in the file name.
+        fn find_ignoring_case(&self, name: &[u8]) -> Option<PathBuf> {
+            let at = name.iter().rposition(|&byte| byte == b'/').map_or(0, |slash| slash + 1);
+            let (folder, base) = (Path::new(OsStr::from_bytes(&name[..at])), &name[at..]);
+            let matches = |path: &Path| {
+                path.file_name().is_some_and(|found| found.as_bytes().eq_ignore_ascii_case(base))
+                    && path.parent().is_some_and(|parent| parent.ends_with(folder))
+                    && path.is_file()
+            };
+            if !self.recursive {
+                let entries = fs::read_dir(self.root.join(folder)).ok()?;
+                return entries.flatten().map(|entry| entry.path()).filter(|path| matches(path)).min();
+            }
+            self.files.iter().filter(|(found, _)| found.eq_ignore_ascii_case(base))
+                .flat_map(|(_, paths)| paths).filter(|path| matches(path)).min().cloned()
+        }
     }
 
     /// The directories kpathsea searches on disk: the TEXMF trees without an `ls-R`
     /// (`~/texmf`) and the TEXINPUTS entries, before or after the system trees.
     pub struct UserTrees {
         before: Vec<UserTree>,
+        texmf: Vec<UserTree>,
         after: Vec<UserTree>,
         search: Vec<u8>,
         system: Vec<u8>,
@@ -559,20 +577,38 @@ mod unix {
                     list.push(UserTree::read(path(entry), entry.ends_with(b"//"), false));
                 }
             }
-            before.extend(texmf.iter().filter(|tree| own(tree)).map(|tree| UserTree::read(path(tree), true, true)));
-            Self { before, after, search: search.to_vec(), system: system.to_vec() }
+            let texmf = texmf.iter().filter(|tree| own(tree)).map(|tree| UserTree::read(path(tree), true, true)).collect();
+            Self { before, texmf, after, search: search.to_vec(), system: system.to_vec() }
         }
 
-        /// The path of `name`; `in_system` tells whether the system trees have it.
-        pub fn find(&self, name: &[u8], in_system: impl FnOnce() -> bool) -> Option<PathBuf> {
+        /// The path of `name`, or None when the file `system` returns comes first.
+        pub fn find(&self, name: &[u8], system: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
             if name.is_empty() || [b"/" as &[u8], b"./", b"../"].iter().any(|start| name.starts_with(start)) { return None; }
             let first = |trees: &[UserTree]| trees.iter().find_map(|tree| tree.find(name));
-            first(&self.before).or_else(|| if self.after.is_empty() || in_system() { None } else { first(&self.after) })
+            if let Some(path) = first(&self.before) { return Some(path); }
+            // tex/latex of any TEXMF tree comes before tex/generic of every other.
+            let own = self.texmf.iter().filter_map(|tree| tree.find(name).map(|path| (format_rank(&tree.root, &path), path)))
+                .min_by_key(|(rank, _)| *rank);
+            match (own, system()) {
+                (Some((rank, _)), Some(path)) if self.system_rank(&path) < rank => None,
+                (Some((_, path)), _) => Some(path),
+                (None, Some(_)) => None,
+                (None, None) => first(&self.after).or_else(|| {
+                    [&self.before, &self.texmf, &self.after].into_iter().flatten().find_map(|tree| tree.find_ignoring_case(name))
+                }),
+            }
+        }
+
+        fn system_rank(&self, path: &Path) -> usize {
+            self.system.split(|&byte| byte == b'\n').filter_map(|list| list.strip_suffix(b"/ls-R"))
+                .map(|root| Path::new(OsStr::from_bytes(root)))
+                .find(|root| path.starts_with(root))
+                .map_or(4, |root| format_rank(root, path))
         }
 
         /// Reads the trees again when a directory in them changed.
         pub fn refresh(&mut self) {
-            let changed = self.before.iter().chain(&self.after).flat_map(|tree| &tree.directories)
+            let changed = self.before.iter().chain(&self.texmf).chain(&self.after).flat_map(|tree| &tree.directories)
                 .any(|(path, time)| directory_time(path) != *time);
             if changed { *self = Self::read(&self.search, &self.system); }
         }
