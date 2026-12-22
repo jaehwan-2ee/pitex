@@ -171,6 +171,13 @@ pub fn top_level_args() -> [&'static str; 2] {
     ["rev-parse", "--show-toplevel"]
 }
 
+/// True when the error `top_level_args` printed under `LC_ALL=C` says the
+/// folder is in no repository. Any other failure (dubious ownership, a
+/// broken `.git`) is a repository git refuses, not a missing one.
+pub fn is_not_repository(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("not a git repository")
+}
+
 /// The repository root printed by `top_level_args`. Only the one protocol
 /// newline is removed: a folder name may itself end in a space. A root that
 /// is not UTF-8 is refused, since every later command would run in a
@@ -400,12 +407,8 @@ impl RowGuard {
     }
 
     fn entry_inside(&self, raw: &str) -> Option<String> {
-        let mut fields = raw.split('\0');
-        while let Some(field) = fields.next() {
+        for field in porcelain_records(raw) {
             let (Some(&x), Some(path)) = (field.as_bytes().first(), field.get(3..)) else { continue };
-            if matches!(x, b'R' | b'C') {
-                fields.next();
-            }
             if self.indexed_only && matches!(x, b' ' | b'?' | b'!') {
                 continue;
             }
@@ -417,17 +420,26 @@ impl RowGuard {
         None
     }
 }
+/// The `XY path` records of `status --porcelain=v1 -z` output. A rename or
+/// copy, in the index (`R `) or in the worktree (` R`), is followed by its
+/// source name as a field of its own, which is skipped.
+fn porcelain_records(raw: &str) -> impl Iterator<Item = &str> {
+    let mut fields = raw.split('\0');
+    std::iter::from_fn(move || {
+        let field = fields.next()?;
+        if field.bytes().take(2).any(|status| matches!(status, b'R' | b'C')) {
+            fields.next();
+        }
+        Some(field)
+    })
+}
 /// The worktree files `RowGuard::snapshot_status_args` output lists; a
 /// deleted file has no content to read, and a nested repository's `dir/`
 /// line is not a file.
 pub fn snapshot_files(raw: &str) -> Vec<String> {
     let mut files = Vec::new();
-    let mut fields = raw.split('\0');
-    while let Some(field) = fields.next() {
+    for field in porcelain_records(raw) {
         let (Some(&[x, y, b' ']), Some(path)) = (field.as_bytes().get(..3), field.get(3..)) else { continue };
-        if matches!(x, b'R' | b'C') {
-            fields.next();
-        }
         let absent = (y == b'D' && x != b'U') || (x == b'D' && y == b' ');
         if !absent && !path.is_empty() && !path.ends_with('/') {
             files.push(path.to_owned());
@@ -766,15 +778,23 @@ pub fn clean_args(path: &str) -> Vec<String> {
     }
     args
 }
+/// Options for every diff and show whose patch Pitex reads: the user's
+/// `color.ui=always`, `diff.external`, `diff.noprefix` or
+/// `diff.mnemonicPrefix` would otherwise change the text the parsers expect.
+const PATCH_OPTIONS: [&str; 4] = ["--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"];
+
+/// `command` (`diff` or `show`) followed by `PATCH_OPTIONS`.
+fn patch_command(command: &str) -> Vec<String> {
+    std::iter::once(command).chain(PATCH_OPTIONS).map(String::from).collect()
+}
+
 /// `--staged` describes the pending commit; plain `diff` covers the
 /// commit-everything fallback (untracked files produce no diff — the
 /// caller names them in the prompt's file list).
-pub fn diff_args(staged: bool) -> [&'static str; 2] {
-    if staged {
-        ["diff", "--staged"]
-    } else {
-        ["diff", "--"]
-    }
+pub fn diff_args(staged: bool) -> Vec<String> {
+    let mut args = patch_command("diff");
+    args.push(if staged { "--staged" } else { "--" }.into());
+    args
 }
 
 /// `git show` file list for one commit: `STATUS<TAB>path` rows
@@ -799,63 +819,48 @@ pub const DIFF_CONTEXT_LINES: usize = 100_000;
 
 /// One file's patch inside a commit (`diff --git` header + hunks).
 pub fn file_diff_args(hash: &str, path: &str) -> Vec<String> {
-    vec![
-        "show".into(),
-        "--format=".into(),
-        "--diff-merges=first-parent".into(),
-        format!("--unified={DIFF_CONTEXT_LINES}"),
-        hash.into(),
-        "--".into(),
-        literal_pathspec(path),
-    ]
+    let mut args = commit_diff_args(hash);
+    args.extend(["--".into(), literal_pathspec(path)]);
+    args
 }
 
 /// Every file's patch inside a commit — the "Open Changes" payload.
 pub fn commit_diff_args(hash: &str) -> Vec<String> {
-    vec![
-        "show".into(),
+    let mut args = patch_command("show");
+    args.extend([
         "--format=".into(),
         "--diff-merges=first-parent".into(),
         format!("--unified={DIFF_CONTEXT_LINES}"),
         hash.into(),
-    ]
+    ]);
+    args
 }
 
 /// One Changes row's patch: index ↔ worktree normally, HEAD ↔ index
 /// when `staged` (rename rows list both paths so git pairs them
 /// instead of showing add+delete), and `--no-index` against
 /// `/dev/null` for untracked files — which exits 1 when the file
-/// differs, so callers treat codes 0 and 1 as success there.
+/// differs, so callers treat codes 0 and 1 as success there. A conflicted
+/// row compares the file with HEAD, our side: the index holds a combined
+/// diff there, and `--ours` prints nothing for a file our side deleted.
 pub fn working_file_diff_args(change: &GitChange) -> Vec<String> {
+    let mut args = patch_command("diff");
+    let unified = format!("--unified={DIFF_CONTEXT_LINES}");
     if change.kind == GitChangeKind::Untracked {
-        return vec![
-            "diff".into(),
-            "--no-index".into(),
-            format!("--unified={DIFF_CONTEXT_LINES}"),
-            "--".into(),
-            "/dev/null".into(),
-            change.path.clone(),
-        ];
-    }
-    if change.staged {
-        let mut args = vec![
-            "diff".into(),
-            "--staged".into(),
-            format!("--unified={DIFF_CONTEXT_LINES}"),
-            "--".into(),
-        ];
-        if let Some(original) = &change.original_path {
-            args.push(literal_pathspec(original));
-        }
-        args.push(literal_pathspec(&change.path));
+        args.extend(["--no-index".into(), unified, "--".into(), "/dev/null".into(), change.path.clone()]);
         return args;
     }
-    vec![
-        "diff".into(),
-        format!("--unified={DIFF_CONTEXT_LINES}"),
-        "--".into(),
-        literal_pathspec(&change.path),
-    ]
+    if change.kind == GitChangeKind::Conflicted {
+        args.push("HEAD".into());
+    } else if change.staged {
+        args.push("--staged".into());
+    }
+    args.extend([unified, "--".into()]);
+    if let Some(original) = change.original_path.as_ref().filter(|_| change.staged) {
+        args.push(literal_pathspec(original));
+    }
+    args.push(literal_pathspec(&change.path));
+    args
 }
 
 /// `commit_files_args` output → badge + path rows. Rename/copy rows end
@@ -1625,13 +1630,13 @@ pub fn parse_log(raw: &str) -> Vec<GitCommit> {
             let mut is_head = false;
             for decoration in fields[3].split(',') {
                 let mut d = decoration.trim();
-                if let Some(rest) = d.strip_prefix("HEAD") {
+                if d == "HEAD" {
                     is_head = true;
-                    if let Some(arrow) = rest.strip_prefix(" -> ") {
-                        d = arrow;
-                    } else {
-                        continue;
-                    }
+                    continue;
+                }
+                if let Some(branch) = d.strip_prefix("HEAD -> ") {
+                    is_head = true;
+                    d = branch;
                 }
                 if !d.is_empty() {
                     refs.push(d.to_string());
@@ -2463,55 +2468,41 @@ mod tests {
     #[test]
     fn working_file_diff_args_forms() {
         let unified = format!("--unified={DIFF_CONTEXT_LINES}");
+        let row = |path: &str, original_path: Option<&str>, kind, staged| GitChange {
+            path: path.into(),
+            original_path: original_path.map(String::from),
+            kind,
+            staged,
+        };
+        let diff = |rest: &[&str]| {
+            let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"];
+            args.extend(rest);
+            args.into_iter().map(String::from).collect::<Vec<_>>()
+        };
         // Unstaged tracked: index ↔ worktree.
         assert_eq!(
-            working_file_diff_args(&GitChange {
-                path: "a.tex".into(),
-                original_path: None,
-                kind: GitChangeKind::Modified,
-                staged: false,
-            }),
-            vec!["diff", unified.as_str(), "--", ":(literal)a.tex"]
+            working_file_diff_args(&row("a.tex", None, GitChangeKind::Modified, false)),
+            diff(&[&unified, "--", ":(literal)a.tex"])
         );
         // Unstaged deleted is the same form.
         assert_eq!(
-            working_file_diff_args(&GitChange {
-                path: "gone.tex".into(),
-                original_path: None,
-                kind: GitChangeKind::Deleted,
-                staged: false,
-            }),
-            vec!["diff", unified.as_str(), "--", ":(literal)gone.tex"]
+            working_file_diff_args(&row("gone.tex", None, GitChangeKind::Deleted, false)),
+            diff(&[&unified, "--", ":(literal)gone.tex"])
         );
         // Staged: HEAD ↔ index.
         assert_eq!(
-            working_file_diff_args(&GitChange {
-                path: "a.tex".into(),
-                original_path: None,
-                kind: GitChangeKind::Modified,
-                staged: true,
-            }),
-            vec!["diff", "--staged", unified.as_str(), "--", ":(literal)a.tex"]
+            working_file_diff_args(&row("a.tex", None, GitChangeKind::Modified, true)),
+            diff(&["--staged", &unified, "--", ":(literal)a.tex"])
         );
         // Staged renames list both paths so git pairs them.
         assert_eq!(
-            working_file_diff_args(&GitChange {
-                path: "new.tex".into(),
-                original_path: Some("old.tex".into()),
-                kind: GitChangeKind::Renamed,
-                staged: true,
-            }),
-            vec!["diff", "--staged", unified.as_str(), "--", ":(literal)old.tex", ":(literal)new.tex"]
+            working_file_diff_args(&row("new.tex", Some("old.tex"), GitChangeKind::Renamed, true)),
+            diff(&["--staged", &unified, "--", ":(literal)old.tex", ":(literal)new.tex"])
         );
         // Untracked: --no-index against /dev/null (exits 1 on differences).
         assert_eq!(
-            working_file_diff_args(&GitChange {
-                path: "new.tex".into(),
-                original_path: None,
-                kind: GitChangeKind::Untracked,
-                staged: false,
-            }),
-            vec!["diff", "--no-index", unified.as_str(), "--", "/dev/null", "new.tex"]
+            working_file_diff_args(&row("new.tex", None, GitChangeKind::Untracked, false)),
+            diff(&["--no-index", &unified, "--", "/dev/null", "new.tex"])
         );
     }
 
@@ -3005,5 +2996,154 @@ mod tests {
             assert_eq!(essential(&ours), essential(&git), "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A repository in a fresh temporary folder, removed on drop.
+    struct TempRepo(std::path::PathBuf);
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl TempRepo {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("pitex-git-core-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let repo = Self(dir);
+            repo.git(&[], &["init", "-q", "-b", "main"]);
+            repo
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.0.join(name), text).unwrap();
+        }
+
+        /// What `git -c <setting>… <args>` printed.
+        fn git<S: AsRef<std::ffi::OsStr>>(&self, settings: &[&str], args: &[S]) -> String {
+            let mut command = std::process::Command::new("git");
+            for setting in settings {
+                command.args(["-c", setting]);
+            }
+            let output = command
+                .args(args)
+                .current_dir(&self.0)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        }
+    }
+
+    #[test]
+    fn patches_read_the_same_under_the_users_diff_settings() {
+        let repo = TempRepo::new("diff-settings");
+        repo.write("main.tex", "one\ntwo\nthree\n");
+        repo.git(&[], &["add", "."]);
+        repo.git(&[], &["commit", "-qm", "first"]);
+        repo.write("main.tex", "one\nTWO\nthree\n");
+        repo.write("new.tex", "new\n");
+        let counts = |raw: &str| {
+            let file = GitCommitFile { path: String::new(), kind: GitChangeKind::Modified };
+            let section = GitDiffFileSection { file, binary: false, rows: parse_file_diff(raw) };
+            (section.additions(), section.deletions())
+        };
+        let row = |path: &str, kind, staged| GitChange { path: path.into(), original_path: None, kind, staged };
+        let settings = ["color.ui=always", "diff.external=echo external", "diff.noprefix=true", "diff.mnemonicPrefix=true"];
+        for setting in settings {
+            let git = |args: &[String]| repo.git(&[setting], args);
+            assert_eq!(counts(&git(&working_file_diff_args(&row("main.tex", GitChangeKind::Modified, false)))), (1, 1), "{setting}");
+            assert_eq!(counts(&git(&working_file_diff_args(&row("new.tex", GitChangeKind::Untracked, false)))), (1, 0), "{setting}");
+            let suggestion = repo.git(&[setting], &diff_args(false));
+            assert!(suggestion.contains("\n+TWO\n") && !suggestion.contains('\x1b'), "{setting}: {suggestion:?}");
+        }
+        repo.git(&[], &["commit", "-qam", "second"]);
+        let hash = repo.git(&[], &["rev-parse", "HEAD"]).trim().to_string();
+        repo.write("main.tex", "one\nTWO\n3\n");
+        repo.git(&[], &["add", "main.tex"]);
+        for setting in settings {
+            let git = |args: &[String]| repo.git(&[setting], args);
+            assert_eq!(counts(&git(&working_file_diff_args(&row("main.tex", GitChangeKind::Modified, true)))), (1, 1), "{setting}");
+            assert_eq!(counts(&git(&file_diff_args(&hash, "main.tex"))), (1, 1), "{setting}");
+            let sections = parse_commit_diff_sections(&git(&commit_diff_args(&hash)));
+            let files: Vec<_> = sections.iter().map(|s| (s.file.path.as_str(), s.additions(), s.deletions())).collect();
+            assert_eq!(files, [("main.tex", 1, 1)], "{setting}");
+        }
+    }
+
+    /// The left column is our side of the conflict, the right column the
+    /// working file, each with its own line numbers.
+    #[test]
+    fn a_conflicted_row_diffs_the_working_file_against_our_side() {
+        let repo = TempRepo::new("conflict-diff");
+        repo.write("m.tex", "a\nb\nc\n");
+        repo.write("du.tex", "y\n");
+        repo.write("ud.tex", "x\n");
+        repo.git(&[], &["add", "."]);
+        repo.git(&[], &["commit", "-qm", "base"]);
+        repo.git(&[], &["switch", "-qc", "theirs"]);
+        repo.write("m.tex", "a\nB-theirs\nc\n");
+        repo.write("du.tex", "y2\n");
+        repo.git(&[], &["rm", "-q", "ud.tex"]);
+        repo.git(&[], &["commit", "-qam", "theirs"]);
+        repo.git(&[], &["switch", "-q", "main"]);
+        repo.write("m.tex", "a\nB-ours\nc\n");
+        repo.write("ud.tex", "x2\n");
+        repo.git(&[], &["rm", "-q", "du.tex"]);
+        repo.git(&[], &["commit", "-qam", "ours"]);
+        repo.git(&[], &["merge", "theirs"]);
+        let status = parse_status(repo.git(&[], &status_args()), "");
+        let sides = |path: &str| {
+            let row = status.unstaged.iter().find(|change| change.path == path).unwrap();
+            assert_eq!(row.kind, GitChangeKind::Conflicted, "{path}");
+            let (mut ours, mut working) = (Vec::new(), Vec::new());
+            for row in parse_file_diff(&repo.git(&[], &working_file_diff_args(row))) {
+                if let GitDiffRow::Pair { left, right } = row {
+                    ours.extend(left.map(|line| (line.number, line.text)));
+                    working.extend(right.map(|line| (line.number, line.text)));
+                }
+            }
+            (ours, working)
+        };
+        let numbered = |text: &str| text.lines().zip(1..).map(|(line, n)| (n, line.to_string())).collect::<Vec<_>>();
+        let working = std::fs::read_to_string(repo.0.join("m.tex")).unwrap();
+        assert!(working.contains("B-theirs"), "{working}");
+        assert_eq!(sides("m.tex"), (numbered("a\nB-ours\nc\n"), numbered(&working)));
+        // Our side deleted the file, so all of the working file (theirs) is new.
+        assert_eq!(sides("du.tex"), (vec![], numbered("y2\n")));
+        // Their side deleted it and the working file is still ours.
+        assert_eq!(sides("ud.tex"), (vec![], vec![]));
+    }
+
+    #[test]
+    fn only_head_itself_marks_the_current_commit() {
+        let record = |hash: &str, refs: &str| format!("{hash}\x1fme\x1f1\x1f{refs}\x1fsubject\x1e");
+        let raw = [record("a1", "HEAD -> main, origin/main"), record("b2", "HEADER-rewrite, tag: HEAD-1"), record("c3", "HEAD")].concat();
+        let commits: Vec<_> = parse_log(&raw).into_iter().map(|c| (c.hash, c.is_head, c.refs)).collect();
+        assert_eq!(
+            commits,
+            [
+                ("a1".to_string(), true, vec!["main".to_string(), "origin/main".to_string()]),
+                ("b2".to_string(), false, vec!["HEADER-rewrite".to_string(), "tag: HEAD-1".to_string()]),
+                ("c3".to_string(), true, vec![]),
+            ]
+        );
+    }
+
+    /// The source name after a worktree rename (` R new\0old\0`) is not a
+    /// record of its own, whatever its third character is.
+    #[test]
+    fn a_worktree_rename_source_is_never_read_as_a_record() {
+        let raw = " R intro.tex\0my chapter.tex\0 C copy.tex\0ab cd/e.tex\0?? cd\0";
+        assert_eq!(snapshot_files(raw), ["intro.tex", "copy.tex", "cd"]);
+        let untracked = GitChange { path: "cd".into(), original_path: None, kind: GitChangeKind::Untracked, staged: false };
+        let shown = parse_status(raw, "");
+        assert!(shown.unstaged.contains(&untracked));
+        assert_eq!(row_guard(&untracked, &shown).refusal(raw), None);
     }
 }

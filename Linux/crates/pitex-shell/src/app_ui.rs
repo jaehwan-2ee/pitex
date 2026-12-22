@@ -288,6 +288,8 @@ pub struct UiHandles {
     pub git_error_label: RefCell<Option<gtk4::Label>>,
     pub git_stash_box: RefCell<Option<gtk4::Box>>,
     pub git_stash_popover: RefCell<Option<gtk4::Popover>>,
+    /// `view_key` of what `git_stash_box` shows.
+    pub(crate) git_rendered_stashes: Cell<u64>,
     pub merge_conflict_banner: RefCell<Option<gtk4::Box>>,
     pub merge_conflict_label: RefCell<Option<gtk4::Label>>,
     /// Find bar: the replacement entry and its two buttons.
@@ -298,6 +300,10 @@ pub struct UiHandles {
     /// an unreachable device reports its SSH failure there instead of
     /// pretending the project has no repo.
     pub git_empty_error_label: RefCell<Option<gtk4::Label>>,
+    /// The "not a repository" page and its Initialize button, which only
+    /// git's own "not a git repository" answer shows.
+    pub git_empty_page: RefCell<Option<adw::StatusPage>>,
+    pub git_init_button: RefCell<Option<gtk4::Button>>,
     pub git_changes_list: RefCell<Option<gtk4::ListView>>,
     pub(crate) git_changes_model: RefCell<Option<crate::git_list::GitList>>,
     pub(crate) git_rendered_commits: RefCell<Vec<git_core::GitCommit>>,
@@ -7465,6 +7471,14 @@ impl AppState {
                     handle.set_visible(false);
                 }
             }
+            // A repository git refuses (dubious ownership) is no missing one.
+            let unreadable = self.model.git_refresh_error.is_some();
+            if let Some(page) = ui.git_empty_page.borrow().as_ref() {
+                page.set_title(&if unreadable { String::new() } else { tr(lang, "git.no_repo") });
+            }
+            if let Some(init) = ui.git_init_button.borrow().as_ref() {
+                init.set_visible(!unreadable);
+            }
             if let Some(model) = ui.git_changes_model.borrow().as_ref() {
                 model.set_status(self.model.git_status.clone());
             }
@@ -7476,7 +7490,15 @@ impl AppState {
                 label.set_visible(status.ahead > 0 || status.behind > 0);
                 label.set_label(&format!("↑{} ↓{}", status.ahead, status.behind));
             }
-            if let Some(stash_box) = ui.git_stash_box.borrow().as_ref() {
+            // Rebuilt only when what it shows changed (not the stashes' ages):
+            // the 4 s poll must not take the focus or a press from the open popover.
+            let stashes = self.model.git_stashes.iter().map(|e| (&e.oid, &e.reference, &e.message)).collect::<Vec<_>>();
+            let stashes_key = view_key(&(lang, busy, stashes));
+            let stash_box = ui.git_stash_box.borrow().clone().filter(|stash_box| {
+                stash_box.first_child().is_none() || ui.git_rendered_stashes.get() != stashes_key
+            });
+            if let Some(stash_box) = stash_box.as_ref() {
+                ui.git_rendered_stashes.set(stashes_key);
                 while let Some(child) = stash_box.first_child() {
                     stash_box.remove(&child);
                 }
@@ -9127,7 +9149,8 @@ impl AppState {
                         }
                     });
                 }
-                if self.model.git_error.is_none() && self.model.remote.is_none() {
+                // A failed pull or stash pop can have changed files too.
+                if self.model.remote.is_none() {
                     self.model.rescan_project();
                     self.install_watchers();
                     self.model.refresh_after_agent_activity();
@@ -9192,13 +9215,7 @@ impl AppState {
                 }
             }
             WorkspaceMessage::GitCommitFilesLoaded { context, hash, root, files } => {
-                if context == self.model.git_context()
-                    && self.model.git_status.as_ref().map(|s| s.root.as_str())
-                    == Some(root.as_str())
-                {
-                    self.model.git_commit_files_busy.remove(&hash);
-                    self.model.git_commit_files.insert(hash, files);
-                }
+                self.model.apply_git_commit_files_loaded(context, hash, root, files);
                 self.refresh_git_panel();
             }
             WorkspaceMessage::LintFinished { root, generation, result } => match self.model.finish_lint(root, generation, result) {
@@ -20307,6 +20324,185 @@ mod git_commit_ui_tests {
         assert_eq!(next_pane_index(Some(0), 3, false), Some(2));
         assert_eq!(next_pane_index(Some(1), 3, false), Some(0));
         assert_eq!(next_pane_index(Some(0), 1, true), Some(0));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod git_panel_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn repository(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nv1\n\\end{document}\n").unwrap();
+        git(dir, &["init", "-q", "--initial-branch=main"]);
+        git(dir, &["config", "user.name", "Git Panel Test"]);
+        git(dir, &["config", "user.email", "git-panel@example.invalid"]);
+        git(dir, &["add", "--all"]);
+        git(dir, &["commit", "-qm", "v1"]);
+    }
+
+    fn drive_until(label: &str, condition: &dyn Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open_git_panel(state: &Rc<RefCell<AppState>>, project: &Path) {
+        state.borrow_mut().open_selected(project.to_path_buf());
+        drive_until("project opened", &|| {
+            let s = state.borrow();
+            matches!(s.model.phase, WorkspacePhase::Ready) && s.model.project_url.as_deref() == Some(project)
+        });
+        let mut s = state.borrow_mut();
+        s.model.console_section = ConsoleSection::Git;
+        s.model.bottom_panel_visible = true;
+        s.refresh_console_visibility();
+        s.refresh_git();
+    }
+
+    /// One test: GTK allows only the thread that initialized it, and CI runs
+    /// this module in one process.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn the_git_panel_reports_refused_repositories_rereads_after_failures_and_keeps_the_stash_list() {
+        let root = std::env::temp_dir().join(format!("pitex-git-panel-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for (name, directory) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_RUNTIME_DIR", "run"),
+            ("PI_CODING_AGENT_DIR", "pi"),
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.gitpaneltest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "git-panel-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+
+        a_repository_git_refuses_shows_its_reason_and_no_initialize(&state, &root.join("owned"));
+        a_failed_pull_still_lists_the_files_it_brought(&state, &root);
+        the_stash_list_is_rebuilt_only_when_it_changed(&state, &root.join("stashes"));
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
+        app.quit();
+    }
+
+    fn a_repository_git_refuses_shows_its_reason_and_no_initialize(state: &Rc<RefCell<AppState>>, project: &Path) {
+        repository(project);
+        // git's own test switch: the repository reads as another user's.
+        std::env::set_var("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        let refused = !std::process::Command::new("git").args(["rev-parse"]).current_dir(project).status().unwrap().success();
+        if !refused {
+            std::env::remove_var("GIT_TEST_ASSUME_DIFFERENT_OWNER");
+            return eprintln!("skipped: this git ignores GIT_TEST_ASSUME_DIFFERENT_OWNER");
+        }
+        open_git_panel(state, project);
+        drive_until("the refused repository is reported", &|| state.borrow().model.git_error.is_some());
+        let (page, init, error) = UI.with(|ui| {
+            (
+                ui.git_empty_page.borrow().clone().unwrap(),
+                ui.git_init_button.borrow().clone().unwrap(),
+                ui.git_empty_error_label.borrow().clone().unwrap(),
+            )
+        });
+        assert!(state.borrow().model.git_status.is_none());
+        assert!(error.is_visible() && error.label().contains("dubious ownership"), "{}", error.label());
+        assert!(!init.is_visible(), "Initialize is offered for a repository git refuses");
+        assert_eq!(page.title().as_str(), "");
+        std::env::remove_var("GIT_TEST_ASSUME_DIFFERENT_OWNER");
+        state.borrow().refresh_git();
+        drive_until("the repository reads once git accepts it", &|| state.borrow().model.git_status.is_some());
+        assert_eq!(state.borrow().model.git_error, None);
+        // A folder outside any repository still offers Initialize.
+        std::fs::remove_dir_all(project.join(".git")).unwrap();
+        state.borrow().refresh_git();
+        drive_until("the folder reads as no repository", &|| state.borrow().model.git_status.is_none());
+        assert!(init.is_visible());
+        assert_eq!(page.title().as_str(), tr(state.borrow().language, "git.no_repo"));
+    }
+
+    fn a_failed_pull_still_lists_the_files_it_brought(state: &Rc<RefCell<AppState>>, root: &Path) {
+        let upstream = root.join("upstream");
+        let project = root.join("clone");
+        repository(&upstream);
+        git(root, &["clone", "-q", upstream.to_str().unwrap(), project.to_str().unwrap()]);
+        git(&project, &["config", "user.name", "Git Panel Test"]);
+        git(&project, &["config", "user.email", "git-panel@example.invalid"]);
+        git(&project, &["config", "pull.rebase", "false"]);
+        std::fs::write(upstream.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nupstream\n\\end{document}\n").unwrap();
+        std::fs::write(upstream.join("chapter2.tex"), "Chapter two.\n").unwrap();
+        git(&upstream, &["add", "--all"]);
+        git(&upstream, &["commit", "-qm", "upstream"]);
+        std::fs::write(project.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nlocal\n\\end{document}\n").unwrap();
+        git(&project, &["commit", "-qam", "local"]);
+        open_git_panel(state, &project);
+        drive_until("the clone is listed", &|| state.borrow().model.git_status.is_some());
+        state.borrow_mut().git_pull();
+        drive_until("the pull ended in a conflict", &|| {
+            let s = state.borrow();
+            !s.model.git_busy && s.model.git_error.is_some()
+        });
+        assert!(project.join("chapter2.tex").is_file());
+        let s = state.borrow();
+        assert!(s.model.project_files.contains(&project.join("chapter2.tex")), "{:?}", s.model.project_files);
+        assert!(s.model.git_error.is_some(), "the pull's error stays shown");
+    }
+
+    fn the_stash_list_is_rebuilt_only_when_it_changed(state: &Rc<RefCell<AppState>>, project: &Path) {
+        repository(project);
+        std::fs::write(project.join("main.tex"), "first stash\n").unwrap();
+        git(project, &["stash", "push", "-q", "-m", "first"]);
+        open_git_panel(state, project);
+        drive_until("the stash is listed", &|| state.borrow().model.git_stashes.len() == 1);
+        let stash_box = UI.with(|ui| ui.git_stash_box.borrow().clone().unwrap());
+        let rows = || {
+            let mut rows = Vec::new();
+            let mut child = stash_box.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                rows.push(widget);
+            }
+            rows
+        };
+        let before = rows();
+        assert_eq!(before.len(), 3, "the push button, a separator and one stash row");
+        // The 4 s poll: the same list must keep the same buttons.
+        state.borrow().refresh_git();
+        drive_until("the poll landed", &|| !state.borrow().model.git_refresh_pending.get());
+        state.borrow().refresh_git_panel();
+        assert_eq!(rows(), before);
+        state.borrow_mut().model.git_stashes[0].relative_date = "a minute ago".into();
+        state.borrow().refresh_git_panel();
+        assert_eq!(rows(), before);
+        std::fs::write(project.join("main.tex"), "second stash\n").unwrap();
+        git(project, &["stash", "push", "-q", "-m", "second"]);
+        state.borrow().refresh_git();
+        drive_until("the new stash is listed", &|| state.borrow().model.git_stashes.len() == 2);
+        assert_eq!(rows().len(), 4);
+        assert!(rows().iter().all(|row| !before.contains(row)));
     }
 }
 

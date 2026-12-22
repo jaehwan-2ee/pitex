@@ -593,6 +593,7 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
         init.connect_clicked(move |_| with_state_mut(&state, |s| s.git_init()));
     }
     empty_box.append(&init);
+    ui.git_init_button.replace(Some(init));
     // `git_error` mirrored from the repo page — an unreachable device
     // reports its SSH failure here rather than looking like "not a repo".
     let empty_error = gtk4::Label::new(None);
@@ -605,6 +606,7 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
     empty_box.append(&empty_error);
     empty.set_child(Some(&empty_box));
     stack.add_named(&empty, Some("empty"));
+    ui.git_empty_page.replace(Some(empty));
     stack.set_visible_child_name("empty");
     stack.upcast()
 }

@@ -552,6 +552,9 @@ jobs:
       - name: Git Commit untracks previously committed .pitex-live output
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib git_commit_ui_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Git pane reports refused repositories, rereads after failures, keeps the stash list
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::git_panel_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Round-6 GTK behaviors (app UI, panes, find bar)
         run: |
           GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::r6_wave3a_tests::r6_wave3a_gtk_behaviors -- --ignored --exact --nocapture --test-threads=1

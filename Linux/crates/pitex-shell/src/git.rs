@@ -126,15 +126,40 @@ where
     }
 }
 
-fn local_git_output(dir: &Path, args: &[String]) -> Result<GitOutput, String> {
+/// `git args` in `dir` that cannot wait on a terminal: git prompts no one
+/// there, and on Unix it runs in a session of its own, so neither git nor
+/// ssh has a terminal to ask on, as when Pitex starts from the desktop. A
+/// missing credential fails at once; askpass programs, credential helpers
+/// and the user's ssh command still work.
+fn local_git_command(dir: &Path, args: &[String]) -> Command {
     let mut command = Command::new("git");
-    command.args(args).current_dir(dir);
+    command.args(args).current_dir(dir).stdin(Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe, and a forked child is never a
+        // process group leader, so it cannot fail.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
     // The pane polls every few seconds — no console window per call.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    command
+}
+
+fn local_git_output(dir: &Path, args: &[String]) -> Result<GitOutput, String> {
+    git_output(local_git_command(dir, args))
+}
+
+fn git_output(mut command: Command) -> Result<GitOutput, String> {
     let output = command.output().map_err(|e| e.to_string())?;
     Ok(GitOutput {
         code: output.status.code().unwrap_or(-1),
@@ -163,18 +188,8 @@ fn status_too_large() -> String {
 }
 
 fn local_git_output_capped(dir: &Path, args: &[String], limit: usize) -> Result<GitOutput, String> {
-    let mut command = Command::new("git");
-    command
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
+    let mut command = local_git_command(dir, args);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let mut stdout = child
         .stdout
@@ -316,7 +331,13 @@ impl GitRunner {
             }
             return Ok((top, rest));
         }
-        let top = self.output_in(project_root, git_core::top_level_args().map(String::from).as_slice())?;
+        let top_args: Vec<String> = git_core::top_level_args().map(String::from).to_vec();
+        #[cfg(test)]
+        if let Self::CountingLocal(calls) = self { calls.lock().unwrap().push(top_args.clone()); }
+        let mut rev_parse = local_git_command(project_root, &top_args);
+        // English, for `git_core::is_not_repository`; the root is printed as is.
+        rev_parse.env("LC_ALL", "C");
+        let top = git_output(rev_parse)?;
         if top.code != 0 {
             return Ok((top, None));
         }
@@ -409,7 +430,7 @@ impl GitRunner {
             let plan = build_core::DirectCommandPlan::new(
                 "git", args.to_vec(),
                 build_core::WorkingDirectoryPolicy::Explicit(dir.into()),
-                build_core::EnvironmentPolicy::Inherit { overrides: Default::default() },
+                build_core::EnvironmentPolicy::Inherit { overrides: [("GIT_TERMINAL_PROMPT".into(), "0".into())].into() },
             ).map_err(|e| e.to_string())?;
             let result = build_core::ProcessRunner::default().run(&plan, Path::new(dir), None,
                 None, Some(cancel), None).map_err(|e| e.to_string())?;
@@ -677,38 +698,33 @@ fn snapshot_local_entry(root: &Path, rel: &str) -> Result<String, String> {
     }
 }
 
-/// Snapshots remote worktree entries without following symlinks or opening FIFOs/special files.
-fn snapshot_remote_entries(
-    sync: &remote_core::RemoteSync,
-    root: &str,
-    files: &[String],
-) -> Result<String, String> {
-    let script = concat!(
-        "cd -- \"$1\" || exit 3; shift; ",
+/// Snapshots remote worktree entries without following symlinks or opening
+/// FIFOs/special files. The loop is a git alias so that it runs as the
+/// pane's other device commands do, through the login shell, at the root.
+fn snapshot_remote_entries(runner: &GitRunner, root: &str, files: &[String]) -> Result<String, String> {
+    let alias = concat!(
+        "alias.pitex-snapshot=!f() { shift; ",
         "for p in \"$@\"; do ",
         "if [ -L \"$p\" ]; then t=$(readlink -- \"$p\" 2>/dev/null) || exit 4; printf 'L:%s\\0' \"$t\"; ",
         "elif [ -f \"$p\" ]; then h=$(git hash-object --no-filters -- \"$p\") || exit 5; printf 'F:%s\\0' \"$h\"; ",
         "elif [ -d \"$p\" ]; then printf 'D\\0'; ",
         "elif [ -e \"$p\" ]; then printf 'S\\0'; ",
         "else exit 6; fi; ",
-        "done"
+        "done; }; f"
     );
-    let mut args = Vec::with_capacity(files.len() + 1);
-    args.push(root.to_string());
+    // `--` first: git reads an alias's first argument `--help` as a help request.
+    let mut args: Vec<String> = ["-c", alias, "pitex-snapshot", "--"].map(String::from).to_vec();
     args.extend(files.iter().cloned());
-    let output = sync
-        .client
-        .run(script, &args, None, None)
-        .map_err(|e| e.to_string())?;
-    if output.status != 0 {
-        let err = output.stderr_text();
-        return Err(if err.trim().is_empty() {
-            format!("Remote snapshot failed with status {}", output.status)
+    let output = runner.output(root, &args)?;
+    if output.code != 0 {
+        let err = output.stderr.trim();
+        return Err(if err.is_empty() {
+            format!("Remote snapshot failed with status {}", output.code)
         } else {
-            err.trim().to_string()
+            err.to_string()
         });
     }
-    Ok(String::from_utf8_lossy(&output.standard_output).into_owned())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Every index entry, listed file and file content/link-target under the row's
@@ -720,10 +736,10 @@ fn row_snapshot(runner: &GitRunner, root: &str, guard: &git_core::RowGuard) -> R
     snapshot.push_str(&status);
     let files = git_core::snapshot_files(&status);
     match runner {
-        GitRunner::Remote(sync) => {
+        GitRunner::Remote(_) => {
             for chunk in files.chunks(200) {
                 snapshot.push_str("\0\0");
-                snapshot.push_str(&snapshot_remote_entries(sync, root, chunk)?);
+                snapshot.push_str(&snapshot_remote_entries(runner, root, chunk)?);
             }
         }
         GitRunner::Local => {
@@ -806,9 +822,10 @@ fn native_parent_and_name(path: &Path) -> Option<(&str, &str)> {
 }
 
 /// `refreshGit()`'s off-thread half — detect the repo, then read status,
-/// branches, and the commit log. A non-zero `rev-parse` is `Ok(None)`
-/// ("not a repository"); a transport failure — SSH down for `Remote`,
-/// no git binary for `Local` — is `Err` so the pane can say which.
+/// branches, and the commit log. Only git's "not a git repository" is
+/// `Ok(None)`; any other failure — a repository git refuses (dubious
+/// ownership, a broken `.git`), SSH down for `Remote`, no git binary — is
+/// `Err` with the reason, so the pane does not offer Initialize.
 #[cfg(test)]
 fn collect_git(
     project_root: &Path,
@@ -829,17 +846,16 @@ fn collect_git_for_request(
     // An unreachable device is `Err`, never "not a repo".
     let (top, rest) = runner.read_repository(project_root)?;
     if top.code != 0 {
-        // A 127 from the device login shell means it found no `git` —
-        // a transport-style failure like SSH down, not "not a repo".
-        if let GitRunner::Remote(sync) = runner {
-            if top.code == 127 {
-                let detail = top.error_text();
-                return Err(if detail.is_empty() {
+        if !git_core::is_not_repository(&top.stderr) {
+            let detail = top.error_text();
+            return Err(match runner {
+                _ if !detail.is_empty() => detail,
+                // The device's login shell found no `git`.
+                GitRunner::Remote(sync) if top.code == 127 => {
                     format!("git was not found on {}", sync.mirror.project.connection.name)
-                } else {
-                    detail
-                });
-            }
+                }
+                _ => format!("git rev-parse failed with status {}.", top.code),
+            });
         }
         let mut cache = cache.lock().unwrap();
         let min_valid_request = cache.min_valid_request;
@@ -1735,8 +1751,7 @@ impl WorkspaceModel {
         std::thread::spawn(move || {
             let files = runner
                 .run(&root, git_core::commit_files_args(&hash).as_slice())
-                .map(|raw| git_core::parse_commit_files(&raw))
-                .unwrap_or_default();
+                .map(|raw| git_core::parse_commit_files(&raw));
             let _ = tx.send(WorkspaceMessage::GitCommitFilesLoaded {
                 context,
                 hash: key,
@@ -1744,6 +1759,30 @@ impl WorkspaceModel {
                 files,
             });
         });
+    }
+
+    /// A list that could not be read is not kept: the row folds up with the
+    /// error shown, and expanding it again reads the list again.
+    pub fn apply_git_commit_files_loaded(
+        &mut self,
+        context: GitWorkspaceContext,
+        hash: String,
+        root: String,
+        files: Result<Vec<GitCommitFile>, String>,
+    ) {
+        if context != self.git_context() || self.git_status.as_ref().map(|s| s.root.as_str()) != Some(root.as_str()) {
+            return;
+        }
+        self.git_commit_files_busy.remove(&hash);
+        match files {
+            Ok(files) => {
+                self.git_commit_files.insert(hash, files);
+            }
+            Err(error) => {
+                self.git_expanded_commits.remove(&hash);
+                self.git_error = Some(error);
+            }
+        }
     }
 
     /// `openGitDiff(_:file:)` — clicking a file under a commit opens its
@@ -2138,7 +2177,7 @@ fn suggest_commit_message(
     };
     let staged = status.has_committable_staged_changes();
     let diff = runner
-        .run(&status.root, git_core::diff_args(staged).map(String::from).as_slice())
+        .run(&status.root, &git_core::diff_args(staged))
         .unwrap_or_default();
     let tools = PiToolchain::discover(
         std::env::vars_os()
@@ -2240,11 +2279,12 @@ fn commit_message_prompt(branch: &str, files: &[String], diff: &str, total_files
 }
 
 /// `pi --print` should already answer with just the message; this drops a
-/// wrapping code fence or quote pair when a model adds one anyway.
+/// wrapping code fence or quote pair when a model adds one anyway. The
+/// opening fence line goes whole, with the language it may name.
 fn cleaned_commit_message(raw: &str) -> String {
     let mut text = raw.trim().to_string();
-    if let Some(rest) = text.strip_prefix("```") {
-        let mut lines: Vec<&str> = rest.lines().collect();
+    if text.starts_with("```") {
+        let mut lines: Vec<&str> = text.lines().skip(1).collect();
         if lines.last().map(|l| l.starts_with("```")).unwrap_or(false) {
             lines.pop();
         }
@@ -3491,9 +3531,10 @@ mod tests {
     }
 
     /// A remote runner whose ssh runs the device command on this machine,
-    /// logging one line per call to the returned file.
+    /// with `env` assignments first, logging one line per call to the
+    /// returned file.
     #[cfg(unix)]
-    fn local_shell_remote(device_dir: &Path) -> (GitRunner, remote_core::RemoteMirror, PathBuf) {
+    fn local_shell_remote(device_dir: &Path, env: &str) -> (GitRunner, remote_core::RemoteMirror, PathBuf) {
         let device = device_dir.to_str().unwrap().to_string();
         let store = device_dir.with_extension("store");
         let mirror = remote_core::RemoteMirror::prepare(
@@ -3504,7 +3545,7 @@ mod tests {
         let calls = store.join("ssh-calls");
         let ssh = store.join("ssh");
         crate::write_test_executable(&ssh, &format!(
-            "#!/bin/sh\nprintf 'call\\n' >> {}\nfor a; do last=$a; done\nSHELL=/bin/sh exec /bin/sh -c \"$last\"\n",
+            "#!/bin/sh\nprintf 'call\\n' >> {}\nfor a; do last=$a; done\n{env} SHELL=/bin/sh exec /bin/sh -c \"$last\"\n",
             remote_core::SshClient::quote(calls.to_str().unwrap())), 0o700);
         let mut client = remote_core::SshClient::new(mirror.project.connection.clone());
         client.ssh_executable = ssh;
@@ -3522,7 +3563,7 @@ mod tests {
         std::fs::write(project.0.join("big.bin"), vec![b'x'; MAX_UNTRACKED_FILE_BYTES + 1]).unwrap();
         std::fs::write(project.0.join("empty.tex"), "").unwrap();
         std::os::unix::fs::symlink("a.tex", project.0.join("link.tex")).unwrap();
-        let (remote, _mirror, _calls) = local_shell_remote(&project.0);
+        let (remote, _mirror, _calls) = local_shell_remote(&project.0, "");
         let names = ["a.tex", "big.bin", "missing.tex", "link.tex", "empty.tex", "a.tex"].map(String::from);
         let files = remote.read_small_files(project.0.to_str().unwrap(), &names).unwrap();
         assert_eq!(
@@ -3542,7 +3583,7 @@ mod tests {
         project.commit("initial");
         std::fs::write(project.0.join("main.tex"), "two").unwrap();
         std::fs::write(project.0.join("odd\nname é.tex"), "new").unwrap();
-        let (remote, mirror, calls) = local_shell_remote(&project.0);
+        let (remote, mirror, calls) = local_shell_remote(&project.0, "");
         let ssh_calls = || std::fs::read_to_string(&calls).unwrap_or_default().lines().count();
         let cache = Mutex::new(GitCache::default());
         let remote_context = context(&mirror.root());
@@ -3570,6 +3611,164 @@ mod tests {
             assert!(script.contains(&args.join(" ")), "git_state runs {args:?}");
         }
         let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+    }
+
+    /// Only "not a git repository" reads as no repository; a repository git
+    /// refuses is an error with git's reason, here and on the device.
+    #[test]
+    fn a_repository_git_refuses_is_an_error_not_a_missing_repository() {
+        let project = TestProject::new();
+        project.init();
+        run_git(&project.0, ["config", "core.repositoryformatversion", "99"]).unwrap();
+        let cache = Mutex::new(GitCache::default());
+        let local = collect_git(&project.0, &GitRunner::Local, &context(&project.0), &cache);
+        assert!(local.as_ref().is_err_and(|e| e.contains("repo version")), "{:?}", local.map(|r| r.is_some()));
+        #[cfg(unix)]
+        {
+            let (remote, mirror, _calls) = local_shell_remote(&project.0, "");
+            let device = collect_git(&mirror.root(), &remote, &context(&mirror.root()), &cache);
+            assert!(device.as_ref().is_err_and(|e| e.contains("repo version")), "{:?}", device.map(|r| r.is_some()));
+            let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+        }
+        std::fs::remove_dir_all(project.0.join(".git")).unwrap();
+        assert!(collect_git(&project.0, &GitRunner::Local, &context(&project.0), &cache).unwrap().is_none());
+    }
+
+    /// git on the device is on the login shell's PATH only (Homebrew,
+    /// `module load`): Discard's confirmation snapshot still finds it.
+    #[cfg(unix)]
+    #[test]
+    fn device_snapshot_finds_git_on_the_login_path_only() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("a.tex"), "1\n").unwrap();
+        project.commit("base");
+        std::fs::write(project.0.join("a.tex"), "2\n").unwrap();
+        let (status, change) = listed_row(&project, "a.tex", false);
+        let device = project.0.with_extension("device");
+        for dir in ["bin", "gitbin", "home"] {
+            std::fs::create_dir_all(device.join(dir)).unwrap();
+        }
+        for tool in ["env", "readlink", "cat", "rm", "mktemp", "wc"] {
+            let found = ["/usr/bin", "/bin"].map(|dir| Path::new(dir).join(tool)).into_iter().find(|path| path.exists());
+            std::os::unix::fs::symlink(found.unwrap(), device.join("bin").join(tool)).unwrap();
+        }
+        let git = String::from_utf8(Command::new("/bin/sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap();
+        std::os::unix::fs::symlink(git.trim(), device.join("gitbin/git")).unwrap();
+        std::fs::write(device.join("home/.profile"), format!("PATH={}:$PATH\n", device.join("gitbin").display())).unwrap();
+        let env = format!("HOME={} PATH={}", device.join("home").display(), device.join("bin").display());
+        let (remote, _mirror, _calls) = local_shell_remote(&project.0, &env);
+        let snapshot = row_snapshot(&remote, &status.root, &git_core::row_guard(&change, &status));
+        let _ = std::fs::remove_dir_all(&device);
+        let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+        assert!(snapshot.as_ref().is_ok_and(|s| s.contains("F:")), "{snapshot:?}");
+    }
+
+    /// A commit's file list that could not be read is not kept as an empty
+    /// one: the error shows, and expanding the commit again reads it again.
+    #[test]
+    fn a_commit_file_list_that_failed_to_load_is_read_again() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "one\n").unwrap();
+        project.commit("initial");
+        let refresh = collect_git(&project.0, &GitRunner::Local, &context(&project.0), &Mutex::new(GitCache::default()));
+        let refresh = refresh.unwrap().unwrap();
+        let commit = refresh.commits.unwrap().remove(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.git_status = Some(refresh.status);
+        let load = |model: &mut WorkspaceModel| match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitCommitFilesLoaded { context, hash, root, files } => {
+                model.apply_git_commit_files_loaded(context, hash, root, files)
+            }
+            other => panic!("expected GitCommitFilesLoaded, got {other:?}"),
+        };
+        // The repository cannot be read while the list loads.
+        std::fs::rename(project.0.join(".git"), project.0.join("git-off")).unwrap();
+        model.git_toggle_commit(&commit);
+        load(&mut model);
+        std::fs::rename(project.0.join("git-off"), project.0.join(".git")).unwrap();
+        assert!(model.git_error.is_some());
+        assert!(!model.git_commit_files.contains_key(&commit.full_hash));
+        if model.git_expanded_commits.contains(&commit.full_hash) {
+            model.git_toggle_commit(&commit);
+        }
+        model.git_toggle_commit(&commit);
+        load(&mut model);
+        assert_eq!(
+            model.git_commit_files.get(&commit.full_hash).map(Vec::as_slice),
+            Some(&[GitCommitFile { path: "main.tex".into(), kind: GitChangeKind::Added }][..])
+        );
+    }
+
+    /// Pitex started from a terminal: a push whose ssh would ask for a
+    /// passphrase there fails at once instead of waiting on it. The test runs
+    /// itself again under `script`, which gives it a terminal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_push_that_would_ask_on_the_terminal_fails_at_once() {
+        const CHILD: &str = "PITEX_TEST_PUSH_RESULT";
+        if let Some(result) = std::env::var_os(CHILD) {
+            let has_terminal = std::fs::File::open("/dev/tty").is_ok();
+            let project = TestProject::new();
+            project.init();
+            run_git(&project.0, ["commit", "-q", "--allow-empty", "-m", "empty"]).unwrap();
+            let ssh = project.0.join("asking-ssh");
+            crate::write_test_executable(&ssh, concat!(
+                "#!/bin/sh\n",
+                "if ( : </dev/tty ) 2>/dev/null; then printf 'Enter passphrase for key: ' >/dev/tty; read x </dev/tty; fi\n",
+                "echo 'Permission denied (publickey).' >&2\nexit 255\n",
+            ), 0o700);
+            run_git(&project.0, ["remote", "add", "origin", "git@unused.invalid:me/paper.git"]).unwrap();
+            run_git(&project.0, ["config", "core.sshCommand", ssh.to_str().unwrap()]).unwrap();
+            let push = local_git_output(&project.0, &["push", "origin", "main"].map(String::from));
+            let text = push.map_or_else(|e| e, |o| o.error_text());
+            std::fs::write(result, format!("terminal={has_terminal}\n{text}")).unwrap();
+            return;
+        }
+        let result = std::env::temp_dir().join(format!("pitex-push-prompt-{}", crate::model::uuid_v4()));
+        let exe = std::env::current_exe().unwrap();
+        let command = format!(
+            "{} git::tests::a_push_that_would_ask_on_the_terminal_fails_at_once --exact --test-threads=1",
+            remote_core::SshClient::quote(exe.to_str().unwrap())
+        );
+        // stdin stays open: at EOF script would end the session's input.
+        let spawned = Command::new("script")
+            .args(["-qec", &command, "/dev/null"])
+            .env(CHILD, &result)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut child = match spawned {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return eprintln!("skipped: no script(1)"),
+            other => other.unwrap(),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let finished = child.try_wait().unwrap().is_some();
+        if !finished {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let text = std::fs::read_to_string(&result).unwrap_or_default();
+        let _ = std::fs::remove_file(&result);
+        if finished && text.starts_with("terminal=false") {
+            return eprintln!("skipped: script(1) gave no terminal");
+        }
+        assert!(finished && text.contains("Permission denied"), "the push was still waiting after 20 s: {text:?}");
+    }
+
+    #[test]
+    fn a_fenced_suggestion_loses_its_whole_fence_line() {
+        assert_eq!(cleaned_commit_message("```text\nFix the abstract\n\nShorter.\n```\n"), "Fix the abstract\n\nShorter.");
+        assert_eq!(cleaned_commit_message("```\nFix the abstract\n```"), "Fix the abstract");
+        assert_eq!(cleaned_commit_message("\"Fix the abstract\""), "Fix the abstract");
     }
 
     #[test]
@@ -3977,6 +4176,28 @@ mod tests {
         // Git for Windows checks the file out with CRLF (core.autocrlf).
         let restored = std::fs::read_to_string(project.0.join("old.tex")).unwrap();
         assert_eq!(restored.replace("\r\n", "\n"), "one\ntwo\nthree\n");
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "");
+    }
+
+    /// The confirmation snapshot reads the row's files; the old name of a
+    /// worktree rename is no record of its own, whatever its third character.
+    #[test]
+    fn confirmed_discard_of_an_unstaged_rename_from_a_spaced_name() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("my chapter.tex"), "one\n").unwrap();
+        project.commit("base");
+        std::fs::rename(project.0.join("my chapter.tex"), project.0.join("intro.tex")).unwrap();
+        run_git(&project.0, ["add", "-N", "intro.tex"]).unwrap();
+        let row = listed_row(&project, "intro.tex", false);
+        assert_eq!(row.1.original_path.as_deref(), Some("my chapter.tex"));
+        let discard = |model: &mut WorkspaceModel, change: &GitChange| {
+            let snapshot = model.git_row_snapshot(change).unwrap()();
+            model.git_discard_confirmed(change, Some(snapshot));
+        };
+        assert_eq!(act_on_row(&project, row, discard), None);
+        assert!(!project.0.join("intro.tex").exists());
+        assert!(project.0.join("my chapter.tex").is_file());
         assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "");
     }
 

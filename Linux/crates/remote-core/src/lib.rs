@@ -902,8 +902,11 @@ impl SshClient {
     /// `git rev-parse --show-toplevel` in `dir`, then status and show-ref
     /// in that root, in one ssh call (`remote_scripts::git_state`):
     /// `[rev-parse]` when it fails or the script never ran, else all three.
+    /// git speaks English here, so "not a git repository" can be told from
+    /// the other failures; porcelain status and show-ref are never translated.
     pub fn read_git_state(&self, dir: &str) -> Result<Vec<SshCommandResult>, SshError> {
-        let result = self.run_after_login(dir, &remote_scripts::git_state(), &[])?;
+        let script = format!("LC_ALL=C; export LC_ALL; {}", remote_scripts::git_state());
+        let result = self.run_after_login(dir, &script, &[])?;
         // Exit 127 with no frames: no such folder, or mktemp failed.
         if result.standard_output.is_empty() && result.status != 0 {
             return Ok(vec![result]);

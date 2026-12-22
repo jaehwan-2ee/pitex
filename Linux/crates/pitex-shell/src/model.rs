@@ -593,7 +593,7 @@ pub enum WorkspaceMessage {
     /// when the folder could not be read.
     AgentFilesScanned { root: PathBuf, scan: Option<ProjectFileScan> },
     /// Git Integration refresh — `Ok(None)` means the project is not a
-    /// repository; `Err` means git itself could not run.
+    /// repository; `Err` means git could not run or refused the repository.
     GitRefreshed {
         context: crate::git::GitWorkspaceContext,
         request: u64,
@@ -631,7 +631,7 @@ pub enum WorkspaceMessage {
         context: crate::git::GitWorkspaceContext,
         hash: String,
         root: String,
-        files: Vec<git_core::GitCommitFile>,
+        files: Result<Vec<git_core::GitCommitFile>, String>,
     },
     /// `refresh_active_git_head` — committed `HEAD` text for the active
     /// document, used to draw live gutter diff markers.
@@ -2891,7 +2891,7 @@ pub struct WorkspaceModel {
     /// Last transient error set by `apply_git_refreshed`, so a subsequent
     /// successful poll clears only refresh errors and never erases a failed
     /// Git operation (push/pull/commit).
-    git_refresh_error: Option<String>,
+    pub(crate) git_refresh_error: Option<String>,
     /// A save or conflict resolution that failed. The window says so once
     /// and keeps the editor: the error page is only for opening.
     pub save_failure: Option<String>,
