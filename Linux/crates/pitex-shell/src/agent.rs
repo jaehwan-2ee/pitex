@@ -1057,8 +1057,14 @@ impl AgentApprovalRequest {
             })
             .collect();
         let title = text(object.get("title"));
+        let detail = object.get("toolDetail").and_then(|v| v.as_object());
+        let mut tool = detail.and_then(|d| ToolDetail::decode(&id, d));
+        if let Some(tool) = &mut tool {
+            // Not cut as on a tool card: the user approves all of it (R11M-04).
+            tool.command = detail.and_then(|d| d.get("command")).and_then(|c| c.as_str()).filter(|c| !c.is_empty()).map(String::from);
+        }
         Self {
-            tool: object.get("toolDetail").and_then(|v| v.as_object()).and_then(|d| ToolDetail::decode(&id, d)),
+            tool,
             id,
             kind: Some(text(object.get("kind"))).filter(|k| !k.is_empty()).unwrap_or_else(|| "command".into()),
             title: if title.is_empty() { "Approval".into() } else { title },
@@ -2383,8 +2389,15 @@ pub struct AgentCoordinator {
     /// still in flight. Commit it once that round trip goes idle.
     catalog_commit_pending: bool,
     launch_idle: bool,
-    /// A launch reopened a chat: the queue drains once its messages are loaded.
+    /// A saved chat is being opened. Until its messages are loaded the
+    /// backend may still be in the chat before it, so what is typed waits in
+    /// the queue, which drains then (R11M-02).
     drain_after_reload: bool,
+    /// The `switch_session` of the History row picked last, while it is out;
+    /// the reply to an earlier pick says nothing about the chat being opened.
+    switch_request_id: Option<String>,
+    /// That chat did not open: the one drawn again is the chat before it.
+    switch_failed: bool,
     /// Config files changed mid-turn: restart once the running turn finishes.
     pending_restart: bool,
     /// When true, `drain_queue` defers dispatch to the host (`drain_pending()` /
@@ -2541,6 +2554,8 @@ impl AgentCoordinator {
             catalog_commit_pending: false,
             launch_idle: false,
             drain_after_reload: false,
+            switch_request_id: None,
+            switch_failed: false,
             pending_restart: false,
             defer_drain_to_host: false,
             drain_pending: false,
@@ -2722,7 +2737,6 @@ impl AgentCoordinator {
                 let waiting = std::mem::take(&mut self.queue);
                 self.resume(&path);
                 self.queue = waiting;
-                self.drain_after_reload = true;
             }
             None => self.resend_retry(),
         }
@@ -2865,6 +2879,9 @@ impl AgentCoordinator {
         self.fork_request = None;
         self.rewind_offer = None;
         self.reopening = false;
+        self.drain_after_reload = false;
+        self.switch_request_id = None;
+        self.switch_failed = false;
         self.retry_rewind = None;
         // A message cut off by the exit gets its final (non-streaming) render.
         self.finalize_entries();
@@ -2903,6 +2920,9 @@ impl AgentCoordinator {
         self.fork_request = None;
         self.rewind_offer = None;
         self.reopening = false;
+        self.drain_after_reload = false;
+        self.switch_request_id = None;
+        self.switch_failed = false;
         self.retry_rewind = None;
         self.pending_restart = false;
         self.drain_pending = false;
@@ -3415,7 +3435,7 @@ impl AgentCoordinator {
         }
         if let Some(instructions) = compact_instructions(trimmed).filter(|_| self.panel_compacts()) {
             self.draft_images = images;
-            if self.is_running || self.drain_request.is_some() {
+            if self.is_busy() {
                 self.status_message = Some("Wait for the reply to finish, then compact.".into());
             } else if !self.send_restart_command(&PiRPCCommand::Compact { custom_instructions: instructions }, None) {
                 self.status_message = Some(self.not_running_message());
@@ -3425,9 +3445,7 @@ impl AgentCoordinator {
         }
         self.queue.paused = false;
         use crate::composer::SubmitRoute;
-        // A drained message not yet accepted counts as running: a second plain prompt would be refused.
-        let busy = self.is_running || self.drain_request.is_some();
-        match crate::composer::submit_route(busy, self.pending_approval.is_some(), now, self.capabilities.steer && self.is_running) {
+        match crate::composer::submit_route(self.is_busy(), self.pending_approval.is_some(), now, self.capabilities.steer && self.is_running) {
             SubmitRoute::Send => {
                 self.dispatch(trimmed, images, false, None);
             }
@@ -3441,12 +3459,18 @@ impl AgentCoordinator {
         }
     }
 
+    /// A prompt sent now would be refused (one runs, or a drained one is not accepted yet) or
+    /// reach the chat before the one being opened.
+    fn is_busy(&self) -> bool {
+        self.is_running || self.drain_request.is_some() || self.drain_after_reload
+    }
+
     /// "Send now" on a queued row is offered: steer into a running turn, or send
     /// when idle (resumes a queue paused by Stop or a refused send).
     pub fn can_send_queued_now(&self) -> bool {
         self.pending_approval.is_none()
             && !self.waiting_for_agent()
-            && if self.is_running { self.capabilities.steer } else { self.drain_request.is_none() }
+            && if self.is_running { self.capabilities.steer } else { !self.is_busy() }
     }
 
     pub fn send_queued_now(&mut self, id: u64) {
@@ -3843,6 +3867,8 @@ impl AgentCoordinator {
         self.queue.clear();
         self.context_sent.clear();
         self.drain_request = None;
+        self.drain_after_reload = false;
+        self.switch_request_id = None;
         self.transcript.clear();
         self.todos.clear();
         self.tool_index_by_call_id.clear();
@@ -3970,13 +3996,17 @@ impl AgentCoordinator {
         if self.is_running || self.is_branching() {
             return;
         }
-        let Some(process) = &self.process else { return };
-        if !process.is_running() {
+        if self.process.as_ref().is_some_and(|process| !process.is_running()) {
             return;
         }
         let command = PiRPCCommand::SwitchSession { path: path.to_string_lossy().into_owned() };
-        if process.send(&command, None).is_ok() {
+        let id = uuid_v4();
+        if self.send_restart_command(&command, Some(&id)) {
             self.clear_transcript();
+            self.drain_after_reload = true;
+            self.switch_request_id = Some(id);
+            self.switch_failed = false;
+            self.reopening = false;
         }
         self.ui_revision += 1;
     }
@@ -4363,6 +4393,12 @@ impl AgentCoordinator {
             }
             return;
         }
+        if event.response_command().as_deref() == Some("switch_session") {
+            if self.switch_request_id.is_some() && self.switch_request_id != event.string("id") {
+                return;
+            }
+            self.switch_request_id = None;
+        }
         if event.response_command().as_deref() == Some("prompt") {
             if let Some((id, queued)) = self.drain_request.clone() {
                 if event.string("id").as_deref() == Some(id.as_str()) {
@@ -4417,9 +4453,17 @@ impl AgentCoordinator {
                     self.resend_retry();
                 } else {
                     // R10L-06: `resume` cleared the screen, but the backend stays in the chat it had open;
-                    // show that chat again. What waits goes out once it is back.
+                    // show that chat again. What waits goes out once it is back, if it is empty.
+                    self.switch_failed = true;
                     self.reload_messages();
                 }
+            }
+            if event.response_command().as_deref() == Some("get_messages")
+                && event.string("id") == self.messages_request_id
+                && self.drain_after_reload
+            {
+                self.queue.paused |= std::mem::take(&mut self.switch_failed);
+                self.resend_retry();
             }
             if matches!(event.response_command().as_deref(), Some("prompt" | "steer")) {
                 // A refused message never reached the session.
@@ -4590,8 +4634,13 @@ impl AgentCoordinator {
                 if self.pending_retry {
                     self.resend_into_reopened_chat();
                 } else if std::mem::take(&mut self.drain_after_reload) && !self.is_running {
-                    // A running turn's agent_end drains instead.
-                    self.drain_queue();
+                    // A running turn's agent_end drains instead. A message for a chat that did not
+                    // open waits for the user rather than go to another conversation.
+                    if std::mem::take(&mut self.switch_failed) && !self.transcript.is_empty() {
+                        self.queue.paused = true;
+                    } else {
+                        self.drain_queue();
+                    }
                 }
                 if let Some(process) = &self.process {
                     let _ = process.send(&PiRPCCommand::GetSessionStats, None);
@@ -8065,12 +8114,14 @@ mod session_history_tests {
             agent.queue.enqueue("next", Vec::new());
             agent.connection = Connection::Ready;
             agent.open_pending_session();
-            assert!(agent.prompt_wire.is_empty(), "not into the chat while it is being swapped");
+            assert_eq!(agent.prompt_wire.len(), 1, "not into the chat while it is being swapped");
+            let switch = agent.switch_request_id.clone().unwrap();
+            assert_eq!(agent.prompt_wire.remove(0)["type"], "switch_session");
             if reopened {
                 agent.messages_request_id = Some("m".into());
                 agent.handle(&response(json!({"type": "response", "id": "m", "command": "get_messages", "success": true, "data": {"messages": []}})));
             } else {
-                agent.handle(&response(json!({"type": "response", "id": "s", "command": "switch_session", "success": false, "error": "gone"})));
+                agent.handle(&response(json!({"type": "response", "id": switch, "command": "switch_session", "success": false, "error": "gone"})));
                 // R10L-06: the chat still open is drawn again first.
                 assert_eq!(agent.prompt_wire.len(), 1);
                 assert_eq!(agent.prompt_wire.remove(0)["type"], "get_messages");
@@ -8080,6 +8131,91 @@ mod session_history_tests {
             assert_eq!(agent.prompt_wire.len(), 1, "reopened={reopened}");
             assert!(agent.prompt_wire[0]["message"].as_str().unwrap().contains("next"));
         }
+    }
+
+    /// R11M-02: the reply to the History pick that is out, and to the messages it loads.
+    fn answer_switch(agent: &mut AgentCoordinator, success: bool, messages: Value) {
+        let id = agent.switch_request_id.clone().unwrap();
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "switch_session", "success": success, "error": "gone", "data": {}})));
+        let id = agent.messages_request_id.clone().unwrap();
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "get_messages", "success": true, "data": {"messages": messages}})));
+    }
+
+    fn prompts(agent: &AgentCoordinator) -> Vec<&Value> {
+        agent.prompt_wire.iter().filter(|sent| sent["type"] == "prompt").collect()
+    }
+
+    #[test]
+    fn a_message_typed_while_a_history_chat_opens_waits_for_it() {
+        let mut agent = queue_agent(true);
+        agent.resume(Path::new("/s/b.jsonl"));
+        for now in [false, true] {
+            agent.submit("for B", Vec::new(), now);
+        }
+        assert!(prompts(&agent).is_empty(), "the backend is still in the chat before it");
+        assert_eq!(agent.queue.items.len(), 2);
+        assert!(!agent.can_send_queued_now());
+        // Another pick meanwhile: the first one's reply changes nothing.
+        let first = agent.switch_request_id.clone().unwrap();
+        agent.resume(Path::new("/s/c.jsonl"));
+        agent.submit("for C", Vec::new(), false);
+        agent.handle(&response(json!({"type": "response", "id": first, "command": "switch_session", "success": true, "data": {}})));
+        assert!(prompts(&agent).is_empty());
+        answer_switch(&mut agent, true, json!([{"role": "user", "content": "old question in C"}]));
+        assert_eq!(prompts(&agent).len(), 1);
+        assert!(prompts(&agent)[0]["message"].as_str().unwrap().contains("for C"));
+        // The chat is open: the next message goes out as usual.
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.handle(&event(json!({"type": "agent_end"})));
+        agent.drain_request = None;
+        agent.submit("again", Vec::new(), false);
+        assert_eq!(prompts(&agent).len(), 2);
+    }
+
+    /// The relaunch reopens a picked chat without an id of its own.
+    #[test]
+    fn a_restart_after_a_history_pick_still_sends_what_waits() {
+        let mut agent = queue_agent(false);
+        agent.resume(Path::new("/s/b.jsonl"));
+        answer_switch(&mut agent, true, json!([{"role": "user", "content": "old question in B"}]));
+        agent.session_file = Some("/s/b.jsonl".into());
+        agent.restart();
+        agent.pending_resume = Some("/s/b.jsonl".into());
+        agent.open_pending_session();
+        agent.submit("next", Vec::new(), false);
+        assert!(prompts(&agent).is_empty());
+        agent.messages_request_id = None;
+        agent.handle(&response(json!({"type": "response", "command": "switch_session", "success": true, "data": {}})));
+        let id = agent.messages_request_id.clone().unwrap();
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "get_messages", "success": true, "data": {"messages": []}})));
+        assert_eq!(prompts(&agent).len(), 1);
+    }
+
+    #[test]
+    fn a_message_for_a_chat_that_does_not_open_stays_out_of_the_one_before_it() {
+        let mut agent = queue_agent(false);
+        agent.resume(Path::new("/s/b.jsonl"));
+        agent.submit("for B", Vec::new(), false);
+        answer_switch(&mut agent, false, json!([{"role": "user", "content": "first question in A"}]));
+        assert!(prompts(&agent).is_empty());
+        assert_eq!(user_rows(&agent), vec!["first question in A"]);
+        assert!(agent.can_send_queued_now(), "the user may still send it here");
+    }
+
+    #[test]
+    fn a_chat_that_never_loads_does_not_hold_messages_for_good() {
+        let mut agent = queue_agent(false);
+        agent.resume(Path::new("/s/b.jsonl"));
+        agent.submit("for B", Vec::new(), false);
+        let id = agent.switch_request_id.clone().unwrap();
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "switch_session", "success": true, "data": {}})));
+        let id = agent.messages_request_id.clone().unwrap();
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "get_messages", "success": false, "error": "unreadable"})));
+        assert_eq!(prompts(&agent).len(), 1);
+
+        agent.resume(Path::new("/s/c.jsonl"));
+        agent.process_did_exit();
+        assert!(!agent.is_busy(), "the reply never comes");
     }
 
     #[test]

@@ -8501,6 +8501,7 @@ impl AppState {
     // ── watchers ───────────────────────────────────────────────────────────
 
     /// `FileSystemWatcher` — monitor every project file, coalesced 0.35s.
+    /// `run_file_op` does it when a running file operation ends.
     pub(crate) fn install_watchers(&mut self) {
         if self.file_op_running() {
             return;
@@ -11722,7 +11723,9 @@ fn approval_card(
         let tool = pending.tool.as_ref();
         match tool.map(|t| t.kind.as_str()) {
             Some("shell") if tool.and_then(|t| t.command.as_ref()).is_some() => {
-                card.append(&mono_label(&format!("$ {}", tool.and_then(|t| t.command.as_deref()).unwrap_or_default()), caption_size));
+                // The whole command, however long, with the buttons still in view (R11M-04).
+                let command = mono_label(&format!("$ {}", tool.and_then(|t| t.command.as_deref()).unwrap_or_default()), caption_size);
+                card.append(&scrolled(command.upcast_ref(), 220));
             }
             Some("edit" | "write") if tool.and_then(|t| t.diff.as_ref()).is_some() => {
                 let tool = tool.unwrap();
@@ -17993,6 +17996,29 @@ mod approval_card_tests {
         gtk4::init().unwrap();
         question_card_submits_only_when_every_question_is_answered();
         plan_and_edit_cards_show_their_content_and_buttons();
+        a_long_command_scrolls_and_leaves_the_buttons_in_view();
+    }
+
+    /// R11M-04: the bridge sends the whole command, so the end of a long one is on the card.
+    fn a_long_command_scrolls_and_leaves_the_buttons_in_view() {
+        let command = format!("cat > notes.txt <<'EOF'\n{}EOF\nrm -rf chapters", "one more line\n".repeat(1000));
+        let card = approval_card(
+            &AgentApprovalRequest::decode(
+                serde_json::json!({"id": "s", "kind": "command", "title": "Run a command",
+                    "toolDetail": {"kind": "shell", "command": command}})
+                .as_object()
+                .unwrap(),
+            ),
+            13.0,
+            None,
+            &Default::default(),
+        );
+        let all = widgets(&card);
+        let label = all.iter().filter_map(|w| w.clone().downcast::<gtk4::Label>().ok()).find(|l| l.text().starts_with("$ cat")).unwrap();
+        assert!(label.text().ends_with("rm -rf chapters"));
+        assert!(all.iter().any(|w| w.widget_name() == "pitex.assistant.approve"));
+        let (_, natural, _, _) = card.measure(gtk4::Orientation::Vertical, 400);
+        assert!(natural < 400, "the card is {natural} px tall");
     }
 
     /// Submit stays off until every question has an answer; "Other" counts once text is typed.
