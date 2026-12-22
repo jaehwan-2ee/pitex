@@ -165,6 +165,42 @@ public enum RemoteSyncRules {
         path.split(separator: "/").contains { isExcluded(name: String($0)) }
     }
 
+    /// R11M-11: device paths that a case-folding mirror (APFS by default)
+    /// cannot hold apart, as the keys `isCaseClash` matches: a folded path,
+    /// or a folded folder and `/` when a folder on the way has several
+    /// spellings or a file has a folder's name. Ported from the Rust
+    /// `case_clashing_groups` (R9W-12, R10W-05).
+    public static func caseClashes(_ paths: some Collection<String>) -> Set<String> {
+        func folders(_ path: String) -> [String] {
+            path.indices.filter { path[$0] == "/" }.map { String(path[..<$0]) }
+        }
+        var folderSpellings: [String: Set<String>] = [:]
+        for path in paths {
+            for folder in folders(path) { folderSpellings[folder.lowercased(), default: []].insert(folder) }
+        }
+        // A file `Data` beside a folder `data/`; the same spelling is a type change.
+        var fileFolders: Set<String> = []
+        for path in paths {
+            if let spellings = folderSpellings[path.lowercased()], !spellings.contains(path) { fileFolders.insert(path.lowercased()) }
+        }
+        var members: [String: Set<String>] = [:]
+        for path in paths {
+            let fold = path.lowercased()
+            let clash = (folders(path).map { $0.lowercased() } + (fileFolders.contains(fold) ? [fold] : []))
+                .first { (folderSpellings[$0]?.count ?? 0) > 1 || fileFolders.contains($0) }
+            members[clash.map { $0 + "/" } ?? fold, default: []].insert(path)
+        }
+        return Set(members.filter { $0.value.count > 1 }.keys)
+    }
+
+    /// `path` (any spelling) is one of `clashes` or lies in a clashing folder.
+    public static func isCaseClash(_ path: String, _ clashes: Set<String>) -> Bool {
+        guard !clashes.isEmpty else { return false }
+        let fold = path.lowercased()
+        return clashes.contains(fold) || clashes.contains(fold + "/")
+            || path.indices.contains { path[$0] == "/" && clashes.contains(String(path[..<$0]).lowercased() + "/") }
+    }
+
     /// A relative path from the remote is only ever used inside the mirror:
     /// no absolute paths, `..`, empty or control-character components.
     public static func isSafeRelativePath(_ path: String) -> Bool {
@@ -636,6 +672,11 @@ public actor RemoteSync {
     /// shortcut: held for this run of the app; a relaunch restores them.
     /// Save it beside the manifest if users report it.
     private var keptDeletions: [String: String] = [:]
+    /// R11M-11: the mirror's volume folds letter case (APFS by default),
+    /// and the device paths it cannot hold apart (`caseClashes`), refreshed
+    /// by each pull. Those are conflicts that neither side settles.
+    private let foldsCase: Bool
+    private var caseClashes: Set<String> = []
     /// A device file changed less than this many seconds before the pull
     /// read the device clock can change again within the same timestamp
     /// tick, so its stat is not trusted to stand for its bytes (the
@@ -662,6 +703,7 @@ public actor RemoteSync {
         self.mirror = mirror
         clientBox = ClientBox(client)
         self.gate = gate
+        foldsCase = Self.foldsCase(mirror.directory)
         manifest = (try? Data(contentsOf: mirror.manifestURL))
             .flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
         for path in manifest.keys {
@@ -793,6 +835,9 @@ public actor RemoteSync {
         manifest = manifest.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         let (remote, remoteDirectories) = try await remoteHashes()
+        let staleClashes = caseClashes
+        caseClashes = foldsCase ? RemoteSyncRules.caseClashes(remote.keys) : []
+        conflicts = conflicts.filter { !RemoteSyncRules.isCaseClash($0.key, staleClashes) }
         var local: [String: String] = [:]
         for path in Set(remote.keys).union(manifest.keys).union(conflicts.keys) {
             if let hash = localHash(path) { local[path] = hash }
@@ -805,6 +850,14 @@ public actor RemoteSync {
             local[path] == nil && remote[path] == manifest[path]
                 && (keptDeletions[path] != nil || !isMissingLocally(path))
         }
+        // R11M-11: neither of two device paths that share one local name is
+        // written here, deleted or settled; both stay conflicts.
+        let clashes = caseClashes
+        let clashing: (String) -> Bool = { RemoteSyncRules.isCaseClash($0, clashes) }
+        plan.download.removeAll(where: clashing)
+        plan.delete.removeAll(where: clashing)
+        plan.conflicts.removeAll(where: clashing)
+        plan.adopt = plan.adopt.filter { !clashing($0.key) }
         var report = SyncReport()
         // Sides that agree again (even back on the old baseline) are settled.
         for path in conflicts.keys where local[path] == remote[path] { conflicts[path] = nil }
@@ -815,6 +868,7 @@ public actor RemoteSync {
             manifest[path] = hash
             conflicts[path] = nil
         }
+        for (path, hash) in remote where clashing(path) { conflicts[path] = .file(hash) }
         defer { try? FileManager.default.removeItem(at: mirror.stagingURL) }
         let staged = plan.download.isEmpty ? [:] : try await download(plan.download)
         // Missing from the listing is not proof of deletion (too large,
@@ -882,7 +936,8 @@ public actor RemoteSync {
                     // mirror the new spelling is this same file, so rename it.
                     if let kept = remote.keys.first(where: { $0 != path && $0.lowercased() == path.lowercased() }),
                        let keptURL = containedURL(kept, create: false), isSameFile(url, keptURL) {
-                        guard rename(url.path, keptURL.path) == 0 else { failed.append(path); continue }
+                        guard renameFoldersToDeviceCase(from: path, to: kept),
+                              rename(url.path, keptURL.path) == 0 else { failed.append(path); continue }
                     } else {
                         guard unlink(url.path) == 0 else { failed.append(path); continue }
                     }
@@ -920,7 +975,8 @@ public actor RemoteSync {
         conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         let filterPaths = paths.map { Set($0.map(devicePath(for:))) }
         let current = filterPaths.map(localHashes(only:)) ?? localHashes()
-        let changed = current.filter { manifest[$0.key] != $0.value }.keys.sorted()
+        let changed = current.filter { manifest[$0.key] != $0.value && !RemoteSyncRules.isCaseClash($0.key, caseClashes) }
+            .keys.sorted()
         var report = SyncReport()
         report.conflicts = conflicts.keys.sorted()
         guard !changed.isEmpty else { return report }
@@ -1002,6 +1058,7 @@ public actor RemoteSync {
         await acquire()
         defer { release() }
         let path = devicePath(for: rawPath)
+        try refuseCaseClash(path)
         let state = try await deviceStateAsReported(path)
         switch state {
         case let .file(hash):
@@ -1061,6 +1118,7 @@ public actor RemoteSync {
         await acquire()
         defer { release() }
         let path = devicePath(for: rawPath)
+        try refuseCaseClash(path)
         // Keeping mine replaces only what the device held when the conflict
         // was reported; taking the device's copy takes its newest bytes.
         let state = keepLocal ? try await deviceStateAsReported(path) : try await probe([path])[path] ?? .unavailable
@@ -1657,8 +1715,11 @@ public actor RemoteSync {
             remote.merge(RemoteScripts.parseHashes(hashed.stdoutText)) { $1 }
         }
         var next: [String: (key: String, hash: String)] = [:]
+        // R11M-11: rebuilt from the listing, so a folder re-cased or gone on
+        // the device leaves no stale spelling behind.
+        var deviceDirs: [String: String] = [:]
         for (path, stat) in stats {
-            recordDevicePath(path)
+            Self.recordDeviceDirs(of: path, into: &deviceDirs)
             if let now, stat.newest < now - Self.racySeconds, let hash = remote[path] {
                 next[path] = (stat.key, hash)
             }
@@ -1667,7 +1728,8 @@ public actor RemoteSync {
             remoteStats[path].map { $0.key == entry.key && $0.hash == entry.hash } ?? false
         }
         if !unchanged { remoteStats = next }
-        for directory in directories { recordDevicePath(directory + "/.") }
+        for directory in directories { Self.recordDeviceDirs(of: directory + "/.", into: &deviceDirs) }
+        knownDeviceDirs = deviceDirs
         return (remote, directories)
     }
 
@@ -1705,6 +1767,37 @@ public actor RemoteSync {
             }
         }
         return hasher.finalize()
+    }
+
+    /// R11M-11: picking a side would write one device path's file over the
+    /// other's, which this mirror holds as one.
+    private func refuseCaseClash(_ path: String) throws {
+        guard RemoteSyncRules.isCaseClash(path, caseClashes) else { return }
+        throw SSHError.remote(status: -1, message: "\(path) differs only in letter case from another file or folder on \(deviceName), and this Mac's folder cannot hold both. Rename one of them on \(deviceName).")
+    }
+
+    /// True when the mirror's volume folds letter case (APFS does by
+    /// default): `project` and `PROJECT` are then one folder.
+    private static func foldsCase(_ directory: URL) -> Bool {
+        var lower = stat(), upper = stat()
+        return lstat(directory.appendingPathComponent("project").path, &lower) == 0
+            && lstat(directory.appendingPathComponent("PROJECT").path, &upper) == 0
+            && lower.st_dev == upper.st_dev && lower.st_ino == upper.st_ino
+    }
+
+    /// R11M-11: a folder re-cased on the device takes the device's spelling
+    /// in the mirror too; under its old name the next save would recreate
+    /// the old folder on the device. Only folders that are the same folder
+    /// under both names (a case-folding mirror) are renamed.
+    private func renameFoldersToDeviceCase(from old: String, to new: String) -> Bool {
+        var folder = mirror.root
+        for (oldName, newName) in zip(old.split(separator: "/"), new.split(separator: "/")).dropLast() {
+            let from = folder.appendingPathComponent(String(oldName), isDirectory: true)
+            let to = folder.appendingPathComponent(String(newName), isDirectory: true)
+            if oldName != newName, isSameFile(from, to), rename(from.path, to.path) != 0 { return false }
+            folder = to
+        }
+        return true
     }
 
     /// What the device held when `path`'s conflict was last reported, or

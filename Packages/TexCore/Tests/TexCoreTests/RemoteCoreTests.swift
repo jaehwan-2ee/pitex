@@ -1043,6 +1043,138 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertEqual(pushed.uploaded, [])
     }
 
+    /// R11M-11: which device paths would share one file or folder in a
+    /// case-folding mirror.
+    func testCaseClashesFoldFilesFoldersAndFileFolderPairs() {
+        XCTAssertEqual(RemoteSyncRules.caseClashes(["Main.tex", "main.tex", "other.tex"]), ["main.tex"])
+        XCTAssertEqual(RemoteSyncRules.caseClashes(["Chapters/one.tex", "chapters/two.tex", "main.tex"]), ["chapters/"])
+        XCTAssertEqual(RemoteSyncRules.caseClashes(["Data", "data/x.tex"]), ["data/"])
+        XCTAssertEqual(RemoteSyncRules.caseClashes(["chapters/one.tex", "chapters/two.tex", "Main.tex"]), [])
+        XCTAssertTrue(RemoteSyncRules.isCaseClash("CHAPTERS/three.tex", ["chapters/"]))
+        XCTAssertTrue(RemoteSyncRules.isCaseClash("Data", ["data/"]))
+        XCTAssertFalse(RemoteSyncRules.isCaseClash("chapters-old/one.tex", ["chapters/"]))
+    }
+
+    /// A store on a case-folding volume (macOS temporary folders are) and a
+    /// case-sensitive folder for the device, or a skip. The device is
+    /// `PITEX_TEST_CASE_SENSITIVE_DIR` when set (Linux under a case-folding
+    /// LD_PRELOAD shim), else a case-sensitive disk image (macOS).
+    private func caseFoldingMirrorFixture(_ tag: String) throws -> (store: URL, remote: URL, client: SSHClient, cleanup: () -> Void) {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-\(tag)-\(UUID().uuidString)")
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        var cleanups: [() -> Void] = [{ try? manager.removeItem(at: directory) }]
+        let cleanup = { cleanups.reversed().forEach { $0() } }
+        func foldsCase(_ folder: URL) throws -> Bool {
+            try Data().write(to: folder.appendingPathComponent("Probe"))
+            defer { try? manager.removeItem(at: folder.appendingPathComponent("Probe")) }
+            return manager.fileExists(atPath: folder.appendingPathComponent("probe").path)
+        }
+        guard try foldsCase(directory) else {
+            cleanup()
+            throw XCTSkip("the temporary volume is case-sensitive")
+        }
+        let remote: URL
+        if let base = ProcessInfo.processInfo.environment["PITEX_TEST_CASE_SENSITIVE_DIR"] {
+            remote = URL(fileURLWithPath: base).appendingPathComponent("\(tag)-\(UUID().uuidString)")
+            try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+            cleanups.append { try? manager.removeItem(at: remote) }
+        } else {
+            remote = directory.appendingPathComponent("remote")
+            func hdiutil(_ arguments: [String]) -> Int32 {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+                process.arguments = arguments
+                process.standardOutput = FileHandle.nullDevice
+                guard (try? process.run()) != nil else { return -1 }
+                process.waitUntilExit()
+                return process.terminationStatus
+            }
+            let image = directory.appendingPathComponent("device.dmg")
+            guard hdiutil(["create", "-size", "8m", "-fs", "Case-sensitive APFS", "-volname", "PitexDevice", image.path]) == 0,
+                  hdiutil(["attach", "-nobrowse", "-mountpoint", remote.path, image.path]) == 0 else {
+                cleanup()
+                throw XCTSkip("could not mount a case-sensitive disk image")
+            }
+            cleanups.append { _ = hdiutil(["detach", "-force", remote.path]) }
+        }
+        guard try !foldsCase(remote) else {
+            cleanup()
+            throw XCTSkip("the device folder is not case-sensitive")
+        }
+        return (directory.appendingPathComponent("store"), remote, try localShellClient(in: directory), cleanup)
+    }
+
+    /// R11M-11: a folder re-cased on the device (`Chapters/` to `chapters/`,
+    /// as a `git pull` can do) is renamed in a case-folding mirror too, so a
+    /// save replaces the file the build reads instead of recreating the old
+    /// folder on the device beside it.
+    func testFolderReCasedOnTheDeviceIsRenamedInTheMirror() async throws {
+        let fixture = try caseFoldingMirrorFixture("recase")
+        defer { fixture.cleanup() }
+        let manager = FileManager.default
+        try manager.createDirectory(at: fixture.remote.appendingPathComponent("Chapters"), withIntermediateDirectories: true)
+        try "old text".write(to: fixture.remote.appendingPathComponent("Chapters/one.tex"), atomically: true, encoding: .utf8)
+        try "main".write(to: fixture.remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let mirror = try RemoteMirror.prepare(
+            for: RemoteProject(connection: fixture.client.connection, remoteRoot: fixture.remote.path), store: fixture.store)
+        let sync = RemoteSync(mirror: mirror, client: fixture.client)
+        try await sync.pull()
+        XCTAssertEqual(rename(fixture.remote.appendingPathComponent("Chapters").path,
+                              fixture.remote.appendingPathComponent("chapters").path), 0)
+        let pulled = try await sync.pull()
+        XCTAssertEqual(pulled.conflicts, [])
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: mirror.root.path).sorted(), ["chapters", "main.tex"])
+        try "MY EDIT".write(to: mirror.root.appendingPathComponent("chapters/one.tex"), atomically: true, encoding: .utf8)
+        let pushed = try await sync.push()
+        XCTAssertEqual(pushed.uploaded, ["chapters/one.tex"])
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: fixture.remote.path).sorted(), ["chapters", "main.tex"])
+        XCTAssertEqual(try text(fixture.remote.appendingPathComponent("chapters/one.tex")), "MY EDIT")
+    }
+
+    /// R11M-11: device folders that differ only in letter case cannot both
+    /// live in a case-folding mirror. Their files are reported as conflicts
+    /// that cannot be settled here, and a save uploads nothing into either.
+    func testDeviceFoldersDifferingOnlyInCaseAreConflictsNeverUploads() async throws {
+        let fixture = try caseFoldingMirrorFixture("case-twins")
+        defer { fixture.cleanup() }
+        let manager = FileManager.default
+        try manager.createDirectory(at: fixture.remote.appendingPathComponent("Chapters"), withIntermediateDirectories: true)
+        try "upper one".write(to: fixture.remote.appendingPathComponent("Chapters/one.tex"), atomically: true, encoding: .utf8)
+        try "upper two".write(to: fixture.remote.appendingPathComponent("Chapters/two.tex"), atomically: true, encoding: .utf8)
+        try "main".write(to: fixture.remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let mirror = try RemoteMirror.prepare(
+            for: RemoteProject(connection: fixture.client.connection, remoteRoot: fixture.remote.path), store: fixture.store)
+        let sync = RemoteSync(mirror: mirror, client: fixture.client)
+        try await sync.pull()
+        // On the device `two.tex` moves to a new `chapters/` beside `Chapters/`.
+        try manager.createDirectory(at: fixture.remote.appendingPathComponent("chapters"), withIntermediateDirectories: true)
+        XCTAssertEqual(rename(fixture.remote.appendingPathComponent("Chapters/two.tex").path,
+                              fixture.remote.appendingPathComponent("chapters/two.tex").path), 0)
+        let pulled = try await sync.pull()
+        XCTAssertEqual(pulled.conflicts, ["Chapters/one.tex", "chapters/two.tex"])
+        try "MY EDIT".write(to: mirror.root.appendingPathComponent("Chapters/two.tex"), atomically: true, encoding: .utf8)
+        try "NEW".write(to: mirror.root.appendingPathComponent("Chapters/three.tex"), atomically: true, encoding: .utf8)
+        let pushed = try await sync.push()
+        XCTAssertEqual(pushed.uploaded, [])
+        XCTAssertEqual(pushed.conflicts, ["Chapters/one.tex", "chapters/two.tex"])
+        do {
+            try await sync.resolve("chapters/two.tex", keepLocal: false)
+            XCTFail("Take Remote would write one device folder's file over the other's")
+        } catch {}
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: fixture.remote.appendingPathComponent("Chapters").path), ["one.tex"])
+        XCTAssertEqual(try text(fixture.remote.appendingPathComponent("chapters/two.tex")), "upper two")
+        // Told apart on the device, the folder syncs again.
+        XCTAssertEqual(rename(fixture.remote.appendingPathComponent("chapters/two.tex").path,
+                              fixture.remote.appendingPathComponent("Chapters/two.tex").path), 0)
+        XCTAssertEqual(rmdir(fixture.remote.appendingPathComponent("chapters").path), 0)
+        let settled = try await sync.pull()
+        XCTAssertEqual(settled.conflicts, [])
+        let saved = try await sync.push()
+        XCTAssertEqual(saved.uploaded, ["Chapters/three.tex", "Chapters/two.tex"])
+        XCTAssertEqual(try text(fixture.remote.appendingPathComponent("Chapters/two.tex")), "MY EDIT")
+    }
+
     // MARK: - Round-5 macOS review: workspace writes over SSH
 
     private func localFixture(_ tag: String, files: [String: String]) async throws
