@@ -398,6 +398,25 @@ pub fn fit_picture(picture: &gtk4::Picture) {
     picture.set_can_shrink(true);
 }
 
+// ─── Web views on Windows ───────────────────────────────────────────────
+
+/// Left, top, right and bottom of `widget` in the pixels of its own window,
+/// where a WebView2 child window has to lie to cover it.
+pub fn window_edges(widget: &impl IsA<gtk4::Widget>) -> Option<[i32; 4]> {
+    let native = widget.native()?;
+    let offset = native.surface_transform();
+    let bounds = widget.compute_bounds(&native.upcast::<gtk4::Widget>())?;
+    Some(physical_edges(&bounds, offset, f64::from(widget.scale_factor())))
+}
+
+/// `bounds` in a toplevel or popover, in pixels. GTK draws that widget at
+/// `offset` in its window, inside the shadow it draws around it (R11W-09).
+fn physical_edges(bounds: &gtk4::graphene::Rect, offset: (f64, f64), scale: f64) -> [i32; 4] {
+    let (x, y) = (f64::from(bounds.x()) + offset.0, f64::from(bounds.y()) + offset.1);
+    let (width, height) = (f64::from(bounds.width()), f64::from(bounds.height()));
+    [x, y, x + width, y + height].map(|edge| (edge * scale) as i32)
+}
+
 // ─── Embedded terminal ──────────────────────────────────────────────────
 
 #[cfg(feature = "vte")]
@@ -982,6 +1001,14 @@ impl ColorWell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R11W-09: 25 px of shadow around a window that is not maximized.
+    #[test]
+    fn the_page_lies_over_its_pane_inside_the_window_shadow() {
+        let pane = gtk4::graphene::Rect::new(1213.0, 93.0, 67.0, 707.0);
+        assert_eq!(physical_edges(&pane, (25.0, 25.0), 1.0), [1238, 118, 1305, 825]);
+        assert_eq!(physical_edges(&pane, (0.0, 0.0), 2.0), [2426, 186, 2560, 1600]);
+    }
 
     #[test]
     fn unix_command_in_dir_prefixes_cd_and_quotes_single_quotes() {

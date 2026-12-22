@@ -18507,6 +18507,15 @@ mod navigation_tests {
         });
         assert_eq!(caret(), at("chapters/a.tex", 1, 29), "the caret stays between the renamed keys");
 
+        // R11W-09: a pane's place in a window that has a shadow around it.
+        let (left, top) = window.surface_transform();
+        assert!(left > 0.0 && top > 0.0, "no shadow to measure: {left}, {top}");
+        let view = editor().view().clone();
+        let corner = view.compute_point(&window, &gtk4::graphene::Point::zero()).unwrap();
+        let edges = compat::window_edges(&view).unwrap();
+        assert_eq!(edges[..2], [(f64::from(corner.x()) + left) as i32, (f64::from(corner.y()) + top) as i32]);
+        assert_eq!((edges[2] - edges[0], edges[3] - edges[1]), (view.width(), view.height()));
+
         // R11W-11: Return in a CRLF file, with GtkSourceView's indentation.
         let buffer = editor().buffer().clone();
         buffer.set_text("  one\r\n");

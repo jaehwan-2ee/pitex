@@ -657,22 +657,10 @@ impl Inner {
         let Some(parent) = hwnd(&self.placeholder) else {
             return;
         };
-        let Some(native) = self.placeholder.native() else {
+        let Some([left, top, right, bottom]) = crate::compat::window_edges(&self.placeholder) else {
             return;
         };
-        let Some(bounds) = self
-            .placeholder
-            .compute_bounds(&native.upcast::<gtk4::Widget>())
-        else {
-            return;
-        };
-        let scale = self.placeholder.scale_factor() as f32;
-        let rect = RECT {
-            left: (bounds.x() * scale) as i32,
-            top: (bounds.y() * scale) as i32,
-            right: ((bounds.x() + bounds.width()) * scale) as i32,
-            bottom: ((bounds.y() + bounds.height()) * scale) as i32,
-        };
+        let rect = RECT { left, top, right, bottom };
         let state = (parent, rect.left, rect.top, rect.right, rect.bottom);
         if self.last_sync.get() == Some(state) {
             let _ = unsafe { live.controller.NotifyParentWindowPositionChanged() };
