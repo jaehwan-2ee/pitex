@@ -51,6 +51,15 @@ enum PiPaths {
             .appendingPathComponent("pi-runtime", isDirectory: true)
     }
 
+    /// App-owned parent of the Node.js install, which replaces its folder. With `PI_CODING_AGENT_DIR` set it
+    /// is inside that folder: a `node` folder beside it can be the user's.
+    static var managedDirectory: URL {
+        let overridden = ProcessInfo.processInfo.environment["PI_CODING_AGENT_DIR"]?.isEmpty == false
+        return overridden
+            ? agentDirectory.appendingPathComponent(".pitex-managed", isDirectory: true)
+            : agentDirectory.deletingLastPathComponent()
+    }
+
     /// The app-local `pi` executable after a runtime install.
     static var runtimeExecutable: URL {
         runtimeDirectory.appendingPathComponent("bin/pi")

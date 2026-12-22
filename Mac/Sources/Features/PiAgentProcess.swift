@@ -676,7 +676,7 @@ enum PiAgentProcessError: LocalizedError {
 }
 
 /// Node.js that Pitex installs for itself when neither Bun nor Node is
-/// found, next to pi-runtime in Application Support. Keep the version and
+/// found, in Application Support. Keep the version and
 /// checksums in step with `PINNED_NODE` in Linux/crates/pitex-shell/src/agent.rs.
 enum PinnedNode {
     static let version = "24.22.2"
@@ -687,7 +687,7 @@ enum PinnedNode {
     ]
 
     static var directory: URL {
-        PiPaths.runtimeDirectory.deletingLastPathComponent().appendingPathComponent("node", isDirectory: true)
+        PiPaths.managedDirectory.appendingPathComponent("node", isDirectory: true)
     }
 
     static var binDirectory: URL { directory.appendingPathComponent("bin", isDirectory: true) }

@@ -89,6 +89,7 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isEnabled else { return }
+                self.revealEditedLines()
                 self.recomputeTask?.cancel()
                 self.recomputeTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: EditorTiming.analysisDebounce)
@@ -395,6 +396,17 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         }
         applyFolds()
         onChange?()
+    }
+
+    /// Backspace at the start of the line below a folded block pulls that line into the hidden ones:
+    /// the block opens, so the text and the caret stay in view.
+    private func revealEditedLines() {
+        guard hasFoldedRegions, let textView else { return }
+        let text = textView.string as NSString
+        let carets = textView.selectedRanges.map { NSRange(location: $0.rangeValue.location, length: 0) }
+        // The text before the edited line did not move, so the line starts of the last pass still place it.
+        guard carets.contains(where: { hidesRange(NSRange(location: text.lineRange(for: $0).location, length: 0)) }) else { return }
+        reveal(carets)
     }
 
     /// Fold All / Unfold All, nested regions included.

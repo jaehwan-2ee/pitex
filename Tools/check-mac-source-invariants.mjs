@@ -282,16 +282,79 @@ function bibliographySplitRefreshRule() {
 
 function failedResumeRedrawsRule() {
   const file = 'Mac/Sources/Features/AgentCoordinator.swift';
-  const reason = 'R10L-06: a History row that failed to open left the chat blank while the next message went on in the previous conversation';
+  const reason = 'R10L-06: a History row that failed to open left the chat blank while the next message went on in the previous conversation; R11M-02: what was typed for that row must stay in the queue';
   const src = code(file);
-  const silent = src.search(/let\s+silent\s*=\s*event\.responseCommand\s*==\s*"switch_session"/);
-  const guardAt = silent < 0 ? -1 : src.lastIndexOf('guard event.responseSucceeded else', silent);
+  const guardAt = src.indexOf('guard event.responseSucceeded else', src.search(/func\s+handleResponse\s*\(/));
   const block = guardAt < 0 ? '' : src.slice(guardAt, blockEnd(src, guardAt));
-  if (!/if\s*!\s*silent\s*\{\s*requestMessages\s*\(\s*\)\s*\}/.test(block))
-    fail('failed-resume-redraws-chat', file, 'a failed switch_session that the user asked for does not requestMessages() to redraw the active chat', reason);
+  const failed = functionBody(src, 'openingFailed') ?? '';
+  const picked = failed.slice(failed.search(/\belse\b/));
+  if (!/"switch_session"\s*\{\s*openingFailed\s*\(\s*\)\s*\}/.test(block)
+    || !/queue\.paused\s*=\s*true/.test(picked) || !/requestMessages\s*\(\s*\)/.test(picked))
+    fail('failed-resume-redraws-chat', file, 'a failed switch_session that the user asked for does not pause the queue and requestMessages() to redraw the active chat', reason);
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, noTodoRule];
+// One function each: what its body must hold, in this order, and what it must not.
+function functionBodyRule() {
+  const app = 'Mac/Sources/AppShell/PitexApp.swift';
+  const coordinator = 'Mac/Sources/Features/AgentCoordinator.swift';
+  const retires = 'R11M-01: Don\'t Save retired the document at once; when a later prompt was cancelled it stayed open and every save skipped it without an error';
+  const opens = 'R11M-02: a message sent while a History chat was opening went to the conversation before it';
+  const dies = 'R11M-12: after the agent process died, the next message started an empty session behind the chat on screen';
+  const covered = 'R11M-17: an edit command changed the document hidden under a Git diff';
+  const tabs = 'R11M-18: the tab of a file that vanished from disk could not be opened, so its conflict could not be resolved';
+  const unsaved = 'R11M-19: entries and TODOs typed in a background tab were missing from the lists and completion until it was saved';
+  const checks = [
+    [app, 'confirmLocalClose', [/discardedSessions\.insert\(/], /\.retire\s*\(/, retires],
+    [app, 'closeDocument', [/confirmLocalClose\(/, /retireSession\(for:\s*url\)/, /pendingWrites\[/], null, retires],
+    [app, 'close', [/confirmLocalClose\(/, /registeredSessions\.forEach\s*\{\s*\$0\.retire\(\)\s*\}/, /tearDownWorkspace\(\)/], null, retires],
+    [app, 'cancelTerminationPreparation', [/isClosing\s*=\s*false/, /resumeAutosaves\(\)/], null, retires],
+    [app, 'resumeAutosaves', [/discardedSessions\s*=\s*\[\]/, /rescheduleAutosave\(/], null, retires],
+    ['Mac/Sources/Features/WorkspaceFileActions.swift', 'closeDocumentSilently', [/retireSession\(for:\s*url\)/, /waitForPendingWrite\(/], null, retires],
+    ['Mac/Sources/Features/WorkspaceFileActions.swift', 'confirmAndCloseAffectedOpenDocuments', [/confirmLocalClose\(/, /resumeAutosaves\(\)/, /closeDocumentSilently\(/], null, retires],
+    [coordinator, 'send', [/let\s+busy\s*=[^\n]*\bdrainAfterReload\b/, /AgentComposer\.route\(running:\s*busy\b/], null, opens],
+    [coordinator, 'resume', [/clearTranscript\(\)/, /\.switchSession\(path:[^\n]*id:\s*id\)/, /opening\s*=\s*\(id:\s*id,/, /drainAfterReload\s*=\s*true/], null, opens],
+    [coordinator, 'handleResponse', [/"switch_session"\s*\{\s*guard\s+let\s+request\s*=\s*opening,\s*event\.string\("id"\)\s*==\s*request\.id\s+else\s*\{\s*return\s*\}/, /case\s+"get_messages":/, /drainAfterReload\s*=\s*false\s*if\s*!isRunning\s*\{\s*drainQueue\(\)/], null, opens],
+    [coordinator, 'processDidExit', [/if\s*!intentionalStop\s*\{\s*rememberChatToReopen\(\)\s*\}/, /abandonOpening\(\)/], null, dies],
+    [coordinator, 'restart', [/rememberChatToReopen\(\)/, /shutdown\(\)/], null, dies],
+    [coordinator, 'rememberChatToReopen', [/pendingResume\s*=\s*opening\.session/, /AgentSessionHistory\.reopenable\(/, /pendingResume\s*=/], null, dies],
+    ...['toggleLineComment', 'surroundSelection', 'wrapInEnvironment'].map((name) => [app, name, [/\beditableTextView\b/], /environment\?\.editor\.textView/, covered]),
+    [app, 'formatActiveDocument', [/guard\s+canFormatActiveDocument\b/, /WritingTools\.format\(/, /let\s+textView\s*=\s*self\.editableTextView/], null, covered],
+    [app, 'activateDocument', [/matchingProjectFile\(for:\s*url\)\s*\?\?\s*\(openDocuments\.contains\(url\)\s*\?\s*url\s*:\s*nil\)/], null, tabs],
+    [app, 'activateAdjacentDocument', [/adjacentDocument\(in:\s*openDocuments\b/], null, tabs],
+    [app, 'readProjectDisk', [/resolver\.bufferTexts\s*=\s*bufferTexts/, /unsavedBibliographies:\s*bibFiles\.compactMap/], null, unsaved],
+    [app, 'refreshBibliography', [/disk\.unsavedBibliographies/], null, unsaved],
+    [app, 'scanTodos', [/resolver\.bufferTexts\[/, /cache\[file\],\s*entry\.key\s*==\s*key/], null, unsaved],
+    [app, 'refreshTodosFromDisk', [/resolver\.bufferTexts\s*=\s*buffers/, /scanTodos\(/], null, unsaved],
+    [app, 'addTodo', [/\beditableTextView\b/, /NSRange\(location:\s*textView\.selectedRange\(\)\.location,\s*length:\s*0\)/, /replaceCharacters\(in:\s*caret\b/], null, 'R11M-29: the TODO + button replaced the selected text'],
+    ['Mac/Sources/Features/EditorFolding.swift', 'attach', [/revealEditedLines\(\)/, /recomputeTask\s*=\s*Task/], null, 'R11M-30: Backspace at the start of the line below a folded block hid that line and the caret'],
+    ['Mac/Sources/Features/EditorFolding.swift', 'revealEditedLines', [/hidesRange\(/, /reveal\(carets\)/], null, 'R11M-30: Backspace at the start of the line below a folded block hid that line and the caret'],
+    [app, 'countWords', [/split\(whereSeparator:\s*\\\.isWhitespace\)/], null, 'R11M-31: a CRLF is one Character, so splitting at "\\n" counted the words around it as one'],
+  ];
+  for (const [file, name, must, mustNot, reason] of checks) {
+    const body = functionBody(code(file), name);
+    if (body === null) { fail('function-body', file, `func ${name} not found`, reason); continue; }
+    let at = 0;
+    for (const re of must) {
+      const hit = body.slice(at).search(re);
+      if (hit < 0) { fail('function-body', file, `${name}() has no ${re} (in the order of this rule)`, reason); break; }
+      at += hit + 1;
+    }
+    if (mustNot?.test(body)) fail('function-body', file, `${name}() has ${mustNot}`, reason);
+  }
+}
+
+function propertyRule() {
+  const checks = [
+    ['Mac/Sources/AppShell/PitexApp.swift', /var\s+editableTextView:\s*NSTextView\?\s*\{\s*guard\s+gitDiff\s*==\s*nil\b/, 'R11M-17: an edit command changed the document hidden under a Git diff'],
+    ['Mac/Sources/AppShell/PitexApp.swift', /var\s+canEditActiveDocument:\s*Bool\s*\{[^}]*\bgitDiff\s*==\s*nil\b/, 'R11M-17: an edit command changed the document hidden under a Git diff'],
+    ['Mac/Sources/Features/PiAgentProcess.swift', /static\s+var\s+directory:\s*URL\s*\{\s*PiPaths\.managedDirectory\.appendingPathComponent\("node"/, 'R11M-36: with PI_CODING_AGENT_DIR set, installing Node deleted the user\'s node folder beside it'],
+    ['Mac/Sources/Features/PiAuthStore.swift', /var\s+managedDirectory:\s*URL\s*\{[\s\S]*?"PI_CODING_AGENT_DIR"[\s\S]*?agentDirectory\.appendingPathComponent\("\.pitex-managed"/, 'R11M-36: with PI_CODING_AGENT_DIR set, installing Node deleted the user\'s node folder beside it'],
+    ['Mac/Sources/Features/AgentPanel.swift', /if\s+let\s+command\s*=\s*approval\.command\s*\{\s*ScrollView\s*\{/, 'R11M-04: the approval card cut a long command without saying so; it shows the whole command in a scroll area'],
+  ];
+  for (const [file, re, reason] of checks) if (!re.test(code(file))) fail('property', file, `no match for ${re}`, reason);
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, noTodoRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }
