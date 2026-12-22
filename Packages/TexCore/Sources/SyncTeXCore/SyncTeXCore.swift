@@ -118,9 +118,12 @@ public enum ExactMatchSelector {
 public struct SyncTeXInput: Hashable, Codable, Sendable {
     public let tag: Int
     public let path: NormalizedSourcePath
-    public init(tag: Int, path: NormalizedSourcePath) throws {
+    /// The name as the engine recorded it (`manuscript/../chapters/a.tex`).
+    /// The SyncTeX parser does not resolve `..`, so queries pass this one.
+    public let recordedPath: String
+    public init(tag: Int, path: NormalizedSourcePath, recordedPath: String? = nil) throws {
         guard tag >= 0 else { throw SyncTeXError.malformedInput(line: 0) }
-        self.tag = tag; self.path = path
+        self.tag = tag; self.path = path; self.recordedPath = recordedPath ?? path.value
     }
 }
 
@@ -146,7 +149,7 @@ public enum SyncTeXTextParser {
                 throw SyncTeXError.malformedInput(line: index + 1)
             }
             let rawPath = String(body[body.index(after: separator)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            do { inputs.append(try SyncTeXInput(tag: tag, path: NormalizedSourcePath(rawPath))) }
+            do { inputs.append(try SyncTeXInput(tag: tag, path: NormalizedSourcePath(rawPath), recordedPath: rawPath)) }
             catch { throw SyncTeXError.malformedInput(line: index + 1) }
         }
         guard !inputs.isEmpty else { throw SyncTeXError.malformedInput(line: 1) }

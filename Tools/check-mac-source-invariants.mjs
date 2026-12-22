@@ -374,7 +374,19 @@ function exportRecorderWiringRule() {
     fail('export-reports-recorder-state', file, 'exportSubmissionBundle does not report a stale or absent recorder', reason);
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, noTodoRule];
+function synctexRecordedInputRule() {
+  const file = 'Mac/Sources/Features/SyncTeXSupport.swift';
+  const reason = 'R11M-13: TeX records \\input{../x} with its `..`, which the SyncTeX parser does not resolve, so a forward query by the cleaned path always found nothing';
+  const src = code(file);
+  const refresh = functionBody(src, 'refreshBinding') ?? '';
+  if (!/recordedInputs\s*\[\s*path\s*\]\s*=\s*input\.recordedPath/.test(refresh) || !/recordedInputs\s*:\s*recordedInputs/.test(refresh))
+    fail('synctex-forward-recorded-input', file, 'refreshBinding does not keep each input\'s recorded spelling in the binding', reason);
+  const forward = functionBody(src, 'forward') ?? '';
+  if (!/let\s+inputPath\s*=\s*binding\.recordedInputs\s*\[\s*matchedInput\.key\s*\]/.test(forward))
+    fail('synctex-forward-recorded-input', file, 'forward does not query by the recorded spelling of the input', reason);
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, noTodoRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }
