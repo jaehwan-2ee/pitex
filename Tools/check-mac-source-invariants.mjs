@@ -386,7 +386,14 @@ function synctexRecordedInputRule() {
     fail('synctex-forward-recorded-input', file, 'forward does not query by the recorded spelling of the input', reason);
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, noTodoRule];
+function sshTypedPathTrimRule() {
+  const file = 'Mac/Sources/Features/SSHViews.swift';
+  const reason = 'R11M-33: listDirectory takes a path as is so a picked folder ending in a space opens itself; only the typed path is trimmed';
+  if (!/\.onSubmit\s*\{\s*go\s*\(\s*pathField\.trimmingCharacters\s*\(\s*in\s*:\s*\.whitespaces\s*\)\s*\)\s*\}/.test(code(file)))
+    fail('ssh-typed-path-trimmed', file, 'the folder browser does not trim the typed path before listing it', reason);
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, noTodoRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }

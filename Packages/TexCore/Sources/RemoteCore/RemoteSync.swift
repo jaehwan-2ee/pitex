@@ -544,9 +544,10 @@ public struct RemoteDirectoryListing: Equatable, Sendable {
 
 extension SSHClient {
     /// Lists `path` on the remote; empty or `~` means the home directory,
-    /// `~/x` is relative to it.
+    /// `~/x` is relative to it. The path is taken as is: a folder name may
+    /// start or end with a space (R11M-33); the caller trims typed text.
     public func listDirectory(_ path: String) async throws -> RemoteDirectoryListing {
-        var target = path.trimmingCharacters(in: .whitespaces)
+        var target = path
         if target == "~" { target = "" } else if target.hasPrefix("~/") { target.removeFirst(2) }
         let result = try await run(RemoteScripts.listDirectory, arguments: [target])
         guard result.status == 0, let listing = RemoteDirectoryListing.parse(result.stdoutText) else {

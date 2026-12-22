@@ -376,6 +376,22 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertTrue(first === second)
     }
 
+    /// R11M-33: the folder browser lists a folder picked from its list as
+    /// named, even when the name ends in a space; only typed text is trimmed.
+    func testListDirectoryTakesThePathAsGiven() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-list-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: directory) }
+        for (folder, file) in [("draft", "plain.tex"), ("draft ", "spaced.tex")] {
+            let url = URL(fileURLWithPath: directory.path + "/" + folder, isDirectory: true)
+            try manager.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data().write(to: url.appendingPathComponent(file))
+        }
+        let client = try localShellClient(in: directory)
+        let listing = try await client.listDirectory(directory.path + "/draft ")
+        XCTAssertEqual(listing.files, ["spaced.tex"])
+    }
+
     // MARK: - git on the device
 
     func testGitExecArguments() {
