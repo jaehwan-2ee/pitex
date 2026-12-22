@@ -2,7 +2,11 @@ import Foundation
 import ProjectCore
 import TexDomain
 
+/// The digest of a document's text. A leading UTF-8 byte order mark does not count: macOS 26 drops
+/// it when it reads the text, and the store puts it back when it writes the file.
 public struct DiskContentHash: RawRepresentable, Hashable, Codable, Sendable {
+    static let byteOrderMark: [UInt8] = [0xEF, 0xBB, 0xBF]
+
     public let rawValue: UInt64
 
     public init(rawValue: UInt64) {
@@ -12,7 +16,7 @@ public struct DiskContentHash: RawRepresentable, Hashable, Codable, Sendable {
     public static func hashing(_ data: Data) -> Self {
         data.withUnsafeBytes { raw in
             var hash: UInt64 = 14_695_981_039_346_656_037
-            for byte in raw {
+            for byte in raw.starts(with: byteOrderMark) ? raw.dropFirst(3) : raw[...] {
                 hash ^= UInt64(byte)
                 hash &*= 1_099_511_628_211
             }
@@ -23,7 +27,7 @@ public struct DiskContentHash: RawRepresentable, Hashable, Codable, Sendable {
     public static func hashing(_ text: String) -> Self {
         func hash(_ bytes: UnsafeBufferPointer<UInt8>) -> UInt64 {
             var hash: UInt64 = 14_695_981_039_346_656_037
-            for byte in bytes {
+            for byte in bytes.starts(with: byteOrderMark) ? bytes.dropFirst(3) : bytes[...] {
                 hash ^= UInt64(byte)
                 hash &*= 1_099_511_628_211
             }
@@ -40,7 +44,7 @@ public struct DiskContentHash: RawRepresentable, Hashable, Codable, Sendable {
             return Self(rawValue: value)
         }
         var fallback: UInt64 = 14_695_981_039_346_656_037
-        for byte in copy.utf8 {
+        for byte in copy.utf8.starts(with: byteOrderMark) ? copy.utf8.dropFirst(3) : copy.utf8[...] {
             fallback ^= UInt64(byte)
             fallback &*= 1_099_511_628_211
         }
