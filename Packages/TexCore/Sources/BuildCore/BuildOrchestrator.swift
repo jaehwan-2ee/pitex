@@ -1115,6 +1115,9 @@ public actor BuildOrchestrator {
     private struct CompanionSnapshot: Sendable {
         let url: URL
         let bytes: Data?
+        /// Nothing was there. A file over the cap or unreadable was there
+        /// without `bytes`: a rollback leaves it alone (R11M-38).
+        var wasAbsent = false
     }
 
     private func snapshotSyncTeXCompanions(for outputURL: URL) -> [CompanionSnapshot] {
@@ -1124,7 +1127,10 @@ public actor BuildOrchestrator {
             if let read = FileStamp.readRegularFile(url), read.data.count <= Self.maxBuildPDFBytes {
                 return CompanionSnapshot(url: url, bytes: read.data)
             }
-            return CompanionSnapshot(url: url, bytes: nil)
+            guard case .success(nil) = Result(catching: { try FileStamp.of(url) }) else {
+                return CompanionSnapshot(url: url, bytes: nil)
+            }
+            return CompanionSnapshot(url: url, bytes: nil, wasAbsent: true)
         }
     }
 
@@ -1137,7 +1143,7 @@ public actor BuildOrchestrator {
                 if (try? bytes.write(to: snapshot.url, options: .atomic)) == nil {
                     _ = unlink(snapshot.url.path)
                 }
-            } else if let current = try? FileStamp.of(snapshot.url), current.isRegularFile {
+            } else if snapshot.wasAbsent, let current = try? FileStamp.of(snapshot.url), current.isRegularFile {
                 _ = unlink(snapshot.url.path)
             }
         }

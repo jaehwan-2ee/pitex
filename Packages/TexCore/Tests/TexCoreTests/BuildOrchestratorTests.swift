@@ -1380,6 +1380,31 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: synctexURL), Data("synctex-v1".utf8))
     }
 
+    /// R11M-38: a SyncTeX file too large to keep in memory is left as the
+    /// build found it when the build fails, not deleted as if it had been absent.
+    func testFailedBuildLeavesASyncTeXCompanionOverTheCapInPlace() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let synctexURL = fixture.root.appendingPathComponent("main.synctex.gz")
+        try Data("%PDF-good".utf8).write(to: fixture.outputURL)
+        let size = UInt64(BuildOrchestrator.maxBuildPDFBytes + 1)
+        XCTAssertTrue(FileManager.default.createFile(atPath: synctexURL.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: synctexURL)
+        try handle.truncate(atOffset: size)
+        try handle.close()
+
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(
+            behaviors: [.failure(exitCode: 12, chunks: [], partialPDF: Data("%PDF-bad".utf8))]
+        ))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "synctex-large"))) {
+            XCTAssertEqual($0 as? BuildOrchestratorError, .processFailed(stage: 0, exitCode: 12))
+        }
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-good".utf8))
+        let attributes = try FileManager.default.attributesOfItem(atPath: synctexURL.path)
+        XCTAssertEqual((attributes[.size] as? NSNumber)?.uint64Value, size)
+    }
+
     /// R6M-84: a non-empty file without a %PDF header is rejected as missingPDF
     /// even when the build command exited 0.
     func testNonPDFOutputWithExitZeroIsRejectedAsMissingPDF() async throws {
