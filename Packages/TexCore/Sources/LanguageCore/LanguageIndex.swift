@@ -571,7 +571,11 @@ private enum LanguageParser {
             let citationCommand = CompletionContextDetector.citationCommands.contains(command)
             guard sectioning[command] != nil || referenceCommand || citationCommand
                     || ["include", "input", "subfile", "label", "bibitem", "begin", "bibliography", "addbibresource"]
-                        .contains(command) else { continue }
+                        .contains(command) else {
+                // `\lstinputlisting[label=lst:a]{…}`: a `label=` option defines a label.
+                _ = try collectOptionLabels(bytes, from: index < bytes.count && bytes[index] == 42 ? index + 1 : index, into: &result)
+                continue
+            }
             if index < bytes.count, bytes[index] == 42 { index += 1 }
             index = skipOptionalArguments(after: index, bytes: bytes)
             guard let group = group(after: index, bytes: bytes) else {
@@ -644,7 +648,9 @@ private enum LanguageParser {
                 result.minimap.append(MinimapRange(kind: .definition, range: commandRange))
             case "bibliography", "addbibresource":
                 result.bibliographyResources += keys
-            case "begin" where verbatimNames.contains(value):
+            case "begin":
+                index = try collectOptionLabels(bytes, from: index, into: &result)
+                guard verbatimNames.contains(value) else { break }
                 let marker = Array(("\\end{" + value + "}").utf8)
                 if let end = find(marker, in: bytes, from: index) { index = end + marker.count }
             default: break
@@ -767,6 +773,83 @@ private enum LanguageParser {
             result.removeSubrange(start.lowerBound..<end)
         }
         return result
+    }
+
+    /// Records the `label=key` (or `label={key}`) entry of each `[…]` group
+    /// from `start` (`\begin{lstlisting}[label=lst:a]`) as a label whose
+    /// range is the key, and returns the offset after the last group.
+    private static func collectOptionLabels(_ bytes: [UInt8], from start: Int, into result: inout Parsed) throws -> Int {
+        var cursor = start
+        while true {
+            var open = cursor
+            while open < bytes.count, isWhitespace(bytes[open]) { open += 1 }
+            guard open < bytes.count, bytes[open] == 91 else { break }
+            var p = open + 1, brackets = 1, braces = 0
+            var close: Int?
+            while p < bytes.count {
+                switch bytes[p] {
+                case 92 where p + 1 < bytes.count: p += 2; continue
+                case 37: p = TeXSourceScan.contentEnd(bytes, from: p); continue
+                case 123: braces += 1
+                case 125: braces = max(braces - 1, 0)
+                case 91 where braces == 0: brackets += 1
+                case 93 where braces == 0:
+                    brackets -= 1
+                    if brackets == 0 { close = p }
+                default: break
+                }
+                if close != nil { break }
+                p += 1
+            }
+            guard let close else { break }
+            // Top-level comma-separated `key = value` entries.
+            var entryStart = open + 1, q = open + 1, depth = 0
+            while q <= close {
+                if q < close {
+                    if bytes[q] == 92, q + 1 < close { q += 2; continue }
+                    if bytes[q] == 37 { q = min(TeXSourceScan.contentEnd(bytes, from: q), close); continue }
+                    if bytes[q] == 123 { depth += 1; q += 1; continue }
+                    if bytes[q] == 125 { depth = max(depth - 1, 0); q += 1; continue }
+                }
+                if q == close || (depth == 0 && bytes[q] == 44) {
+                    var equals: Int?
+                    var k = entryStart, d = 0
+                    while k < q, equals == nil {
+                        switch bytes[k] {
+                        case 92 where k + 1 < q: k += 1
+                        case 123: d += 1
+                        case 125: d = max(d - 1, 0)
+                        case 61 where d == 0: equals = k
+                        default: break
+                        }
+                        k += 1
+                    }
+                    if let equals, trimmed(text(bytes, entryStart, equals)) == "label" {
+                        var lower = equals + 1, upper = q
+                        func trim() {
+                            while lower < upper, isWhitespace(bytes[lower]) { lower += 1 }
+                            while upper > lower, isWhitespace(bytes[upper - 1]) { upper -= 1 }
+                        }
+                        trim()
+                        if upper - lower >= 2, bytes[lower] == 123, bytes[upper - 1] == 125 {
+                            lower += 1
+                            upper -= 1
+                            trim()
+                        }
+                        let key = text(bytes, lower, upper)
+                        if !key.isEmpty, !key.contains(where: { "#\\,".contains($0) || $0.isWhitespace }) {
+                            let range = try SourceRange(utf8Offset: lower, utf8Length: upper - lower)
+                            result.references.append(try ReferenceRecord(kind: .label, key: key, range: range))
+                            result.minimap.append(MinimapRange(kind: .definition, range: range))
+                        }
+                    }
+                    entryStart = q + 1
+                }
+                q += 1
+            }
+            cursor = close + 1
+        }
+        return cursor
     }
 
     /// Skips `[…]` optional arguments (and whitespace before each), so
