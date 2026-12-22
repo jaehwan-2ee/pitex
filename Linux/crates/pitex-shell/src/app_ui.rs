@@ -13779,7 +13779,7 @@ pub(crate) fn install_agent_runtime(reinstall: bool) {
                     if let Some(agent) = st.agent.as_mut().filter(|a| a.wants_connection) {
                         match result {
                             Ok(_) => agent.prepare(),
-                            Err(error) => agent.fail_connection(error),
+                            Err(error) => agent.install_failed(error),
                         }
                     }
                     st.refresh_assistant();

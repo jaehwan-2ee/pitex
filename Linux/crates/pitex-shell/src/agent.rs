@@ -1570,11 +1570,22 @@ impl PiAgentProcess {
         String::from_utf8_lossy(&self.stderr_tail.lock().unwrap()).into_owned()
     }
 
+    /// Ends the agent without waiting for it. pi and the bridge stop the commands they run in
+    /// sessions of their own on SIGTERM; a group still led by the agent after `AGENT_STOP_GRACE`
+    /// gets SIGKILL.
+    #[cfg(unix)]
+    pub fn terminate(&self) {
+        signal_live_group(&self.child, libc::SIGTERM);
+        let child = self.child.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(AGENT_STOP_GRACE);
+            signal_live_group(&child, libc::SIGKILL);
+        });
+    }
+
+    #[cfg(windows)]
     pub fn terminate(&self) {
         let mut guard = self.child.lock().unwrap();
-        #[cfg(unix)]
-        unsafe { libc::kill(-(guard.id() as i32), libc::SIGKILL); }
-        #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             let _ = Command::new("taskkill")
@@ -1585,6 +1596,19 @@ impl PiAgentProcess {
         let _ = guard.kill();
         // Forced SSH Save must snapshot only after the coordinator stops.
         let _ = guard.wait();
+    }
+}
+
+#[cfg(unix)]
+const AGENT_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Signals the agent's process group only while the agent itself runs: an unreaped leader keeps the
+/// group id from naming another group. It is reaped only through `child`, whose lock is held here.
+#[cfg(unix)]
+fn signal_live_group(child: &Mutex<Child>, signal: libc::c_int) {
+    let mut guard = child.lock().unwrap();
+    if let Ok(None) = guard.try_wait() {
+        unsafe { libc::kill(-(guard.id() as libc::pid_t), signal); }
     }
 }
 
@@ -1619,10 +1643,61 @@ mod process_group_tests {
         }
         process.terminate();
         assert!(ready.exists(), "the agent started its background writer");
-        assert!(!process.is_running(), "termination waits for the agent to exit");
         process.exited.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!process.is_running());
         std::thread::sleep(Duration::from_millis(400));
         assert!(!late_write.exists(), "a tool descendant must not write after forced Save");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn wait_for(path: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(path.exists(), "{} never appeared", path.display());
+    }
+
+    #[test]
+    fn ending_the_agent_lets_it_stop_a_command_it_runs_in_a_session_of_its_own() {
+        let directory = std::env::temp_dir().join(format!("pitex-agent-session-{}", uuid_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let (started, armed, late) = (directory.join("started"), directory.join("armed"), directory.join("late"));
+        // Like pi's shell tool: the command runs in a session of its own, which pi ends on SIGTERM.
+        let script = "trap 'kill -TERM -$tool; exit 0' TERM\n\
+                      setsid sh -c 'printf started > \"$2\"; sleep 0.5; printf late > \"$1\"' tool \"$1\" \"$2\" & tool=$!\n\
+                      while [ ! -e \"$2\" ]; do sleep 0.01; done; printf armed > \"$3\"\n\
+                      wait";
+        let process = PiAgentProcess::start(
+            Path::new("/bin/sh"),
+            &directory,
+            &["-c".into(), script.into(), "agent".into(), late.display().to_string(), started.display().to_string(), armed.display().to_string()],
+            &utf8_env_vars(),
+        ).unwrap();
+        wait_for(&armed);
+        process.terminate();
+        process.exited.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(!late.exists(), "the command the agent started went on writing after the agent ended");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn an_agent_that_ignores_sigterm_is_killed_without_holding_up_the_caller() {
+        let directory = std::env::temp_dir().join(format!("pitex-agent-stubborn-{}", uuid_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let ready = directory.join("ready");
+        let process = PiAgentProcess::start(
+            Path::new("/bin/sh"),
+            &directory,
+            &["-c".into(), "trap '' TERM; printf ready > \"$1\"; while :; do sleep 0.05; done".into(), "agent".into(), ready.display().to_string()],
+            &utf8_env_vars(),
+        ).unwrap();
+        wait_for(&ready);
+        let started = std::time::Instant::now();
+        process.terminate();
+        assert!(started.elapsed() < Duration::from_millis(500), "terminate waited {:?} on the UI thread", started.elapsed());
+        process.exited.lock().unwrap().recv_timeout(Duration::from_secs(10)).expect("the agent was never killed");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2138,7 +2213,8 @@ fn user_prompt_text(message: &Map<String, Value>) -> String {
     }
 }
 
-/// Title = the first prompt as typed; sessions without one are skipped.
+/// Title = the first prompt with text as typed, or "Image message" when the
+/// prompts read are images only; sessions without a prompt are skipped.
 /// Opens only regular files (non-blocking, so a FIFO in the session directory
 /// cannot wedge the app) and reads whole lines bounded by line count so a
 /// first message carrying large base64 images is not truncated mid-line.
@@ -2165,13 +2241,15 @@ fn session_summary(path: &Path) -> Option<AgentSessionSummary> {
             && message.get("role").and_then(|r| r.as_str()) == Some("user")
         {
             title = Some(user_prompt_text(message));
-            break;
+            if title.as_ref().is_some_and(|t| !t.is_empty()) {
+                break;
+            }
         }
     }
-    let title = title?;
-    if title.is_empty() {
-        return None;
-    }
+    let title = match title? {
+        title if title.is_empty() => "Image message".to_string(),
+        title => title,
+    };
     Some(AgentSessionSummary {
         path: path.to_path_buf(),
         modified,
@@ -2345,6 +2423,9 @@ pub struct AgentCoordinator {
     pub queue: crate::composer::MessageQueue,
     /// The `prompt` id of the queued message in flight, and that message's queue id.
     drain_request: Option<(String, u64)>,
+    /// The `prompt` id of the message sent last, until its turn starts, it is refused or handled,
+    /// or the turn ends: pi takes a second prompt meanwhile and never runs it.
+    prompt_in_flight: Option<String>,
     /// Images attached to the draft, shown as chips above the composer.
     pub draft_images: Vec<crate::composer::AgentImage>,
     /// Set by the first `prepare()` — pi spawns lazily when the Assistant
@@ -2389,15 +2470,22 @@ pub struct AgentCoordinator {
     /// still in flight. Commit it once that round trip goes idle.
     catalog_commit_pending: bool,
     launch_idle: bool,
-    /// A saved chat is being opened. Until its messages are loaded the
-    /// backend may still be in the chat before it, so what is typed waits in
+    /// A saved chat is being opened, or a new one started. Until its messages
+    /// are loaded (or `new_session` answers) the backend may still be in the
+    /// chat before it, so turn events are dropped and what is typed waits in
     /// the queue, which drains then (R11M-02).
     drain_after_reload: bool,
+    /// New chat cut off a running turn: its events are dropped and what is
+    /// typed waits until its agent_end.
+    cut_off_turn: bool,
     /// The `switch_session` of the History row picked last, while it is out;
     /// the reply to an earlier pick says nothing about the chat being opened.
     switch_request_id: Option<String>,
     /// That chat did not open: the one drawn again is the chat before it.
     switch_failed: bool,
+    /// The rows on screen (and those trimmed above them) when that pick went out, for a backend
+    /// that stays in the chat before but no longer lists its messages.
+    chat_before_switch: Option<(Vec<AgentTranscriptEntry>, usize)>,
     /// Config files changed mid-turn: restart once the running turn finishes.
     pending_restart: bool,
     /// When true, `drain_queue` defers dispatch to the host (`drain_pending()` /
@@ -2519,6 +2607,7 @@ impl AgentCoordinator {
             notice_after_reload: None,
             queue: Default::default(),
             drain_request: None,
+            prompt_in_flight: None,
             draft_images: Vec::new(),
             wants_connection: false,
             pdf_text_cache: std::cell::RefCell::new(None),
@@ -2554,8 +2643,10 @@ impl AgentCoordinator {
             catalog_commit_pending: false,
             launch_idle: false,
             drain_after_reload: false,
+            cut_off_turn: false,
             switch_request_id: None,
             switch_failed: false,
+            chat_before_switch: None,
             pending_restart: false,
             defer_drain_to_host: false,
             drain_pending: false,
@@ -2795,6 +2886,13 @@ impl AgentCoordinator {
         self.drain_queue();
     }
 
+    /// The messages of the chat being opened cannot be read. What waits goes out all the same,
+    /// unless that chat did not open: then it is for the user to send.
+    fn messages_never_came(&mut self) {
+        self.queue.paused |= std::mem::take(&mut self.switch_failed);
+        self.resend_retry();
+    }
+
     /// No agent process to take a message: starting, failed, not installed, or every backend off.
     fn waiting_for_agent(&self) -> bool {
         self.process.is_none()
@@ -2805,11 +2903,20 @@ impl AgentCoordinator {
 
     /// Records a spawn failure. The empty transcript shows `connection`;
     /// once the user has typed, the same text moves to the status line.
-    pub(crate) fn fail_connection(&mut self, message: String) {
+    fn fail_connection(&mut self, message: String) {
         self.connection = Connection::Failed(message.clone());
         if !self.transcript.is_empty() {
             self.status_message = Some(message);
         }
+    }
+
+    /// The install of pi failed. That is why pi cannot start, but says nothing about another
+    /// backend or an agent that runs.
+    pub(crate) fn install_failed(&mut self, message: String) {
+        if self.agent_provider != "pi" || self.process.as_ref().is_some_and(|p| p.is_running()) {
+            return;
+        }
+        self.fail_connection(message);
     }
 
     /// What `spawn_with_tools` launches. Bridge providers ignore `pi_executable`
@@ -2863,9 +2970,12 @@ impl AgentCoordinator {
     pub fn process_did_exit(&mut self) {
         self.abandon_drain();
         // Retry only resends a message the exit cut off (a turn running or not yet started).
-        let unanswered = self.is_running || self.transcript.last().is_some_and(|e| e.role == TranscriptRole::User);
+        let unanswered = self.is_running
+            || self.prompt_in_flight.is_some()
+            || self.transcript.last().is_some_and(|e| e.role == TranscriptRole::User);
         self.process = None;
         self.is_running = false;
+        self.prompt_in_flight = None;
         self.toolchain_rx = None;
         self.pending_root = None;
         self.model_settings_request_id = None;
@@ -2880,11 +2990,12 @@ impl AgentCoordinator {
         self.rewind_offer = None;
         self.reopening = false;
         self.drain_after_reload = false;
+        self.cut_off_turn = false;
         self.switch_request_id = None;
         self.switch_failed = false;
         self.retry_rewind = None;
-        // A message cut off by the exit gets its final (non-streaming) render.
-        self.finalize_entries();
+        // What the exit cut off gets its final render.
+        self.finish_turn_rows();
         self.pending_restart = false;
         self.drain_pending = false;
         self.history_rx = None;
@@ -2905,6 +3016,7 @@ impl AgentCoordinator {
         self.abandon_drain();
         self.intentional_stop = true;
         self.is_running = false;
+        self.prompt_in_flight = None;
         self.stop_catalog_probes();
         if let Some(process) = self.process.take() {
             process.terminate();
@@ -2921,13 +3033,14 @@ impl AgentCoordinator {
         self.rewind_offer = None;
         self.reopening = false;
         self.drain_after_reload = false;
+        self.cut_off_turn = false;
         self.switch_request_id = None;
         self.switch_failed = false;
         self.retry_rewind = None;
         self.pending_restart = false;
         self.drain_pending = false;
         self.history_rx = None;
-        self.finalize_entries();
+        self.finish_turn_rows();
         self.ui_revision += 1;
     }
 
@@ -2960,10 +3073,10 @@ impl AgentCoordinator {
         self.ui_revision += 1;
     }
 
-    /// Config-file reload: if a turn is running, postpone the restart until
-    /// `agent_end` so the active answer is not killed mid-stream.
+    /// Config-file reload: if a turn is running or about to, postpone the restart
+    /// until `agent_end` so the active answer is not killed mid-stream.
     pub fn restart_when_idle(&mut self) {
-        if self.is_running {
+        if self.is_running || self.prompt_in_flight.is_some() {
             self.pending_restart = true;
             return;
         }
@@ -3459,10 +3572,14 @@ impl AgentCoordinator {
         }
     }
 
-    /// A prompt sent now would be refused (one runs, or a drained one is not accepted yet) or
-    /// reach the chat before the one being opened.
+    /// A prompt sent now would be refused or never run (one runs, or one sent has not started yet)
+    /// or reach the chat before the one being opened, or meet the turn New chat cut off.
     fn is_busy(&self) -> bool {
-        self.is_running || self.drain_request.is_some() || self.drain_after_reload
+        self.is_running
+            || self.prompt_in_flight.is_some()
+            || self.drain_request.is_some()
+            || self.drain_after_reload
+            || self.cut_off_turn
     }
 
     /// "Send now" on a queued row is offered: steer into a running turn, or send
@@ -3520,7 +3637,7 @@ impl AgentCoordinator {
     /// One queued message per agent_end. A refused send goes back to the front
     /// (`handle_response`) and the queue waits for the user.
     fn drain_queue(&mut self) {
-        if self.pending_approval.is_some() || self.drain_request.is_some() {
+        if self.pending_approval.is_some() || self.drain_request.is_some() || self.drain_after_reload || self.cut_off_turn {
             return;
         }
         if self.queue.paused || self.queue.items.is_empty() {
@@ -3577,11 +3694,11 @@ impl AgentCoordinator {
             self.status_message = Some(
                 "Pitex Agent is not installed yet — it installs automatically on launch; see Settings → AI.".into(),
             );
-            return false;
+            return self.refuse(trimmed, images, id);
         }
         // The fork or rewind would close the query this message went to.
         if self.is_branching() {
-            return false;
+            return self.refuse(trimmed, images, id);
         }
         // Save dirty sessions BEFORE adding the user bubble so a failed save
         // never leaves an unsent message in the transcript.
@@ -3597,8 +3714,7 @@ impl AgentCoordinator {
                     images: Vec::new(),
                     meta: EntryMeta::None,
                 });
-                self.ui_revision += 1;
-                return false;
+                return self.refuse(trimmed, images, id);
             }
         }
         // Slash commands go raw — pi expands `/skill:name` and extension
@@ -3619,6 +3735,8 @@ impl AgentCoordinator {
                 streaming_behavior: (self.is_running || id.is_some()).then(|| "followUp".to_string()),
             }
         };
+        // Every prompt carries an id, so a reply to an earlier one cannot end the wait for this one.
+        let prompt_id = (!steer).then(|| id.map_or_else(uuid_v4, str::to_string));
         // Unit tests have no child process; they read what would have gone out.
         #[cfg(test)]
         if self.process.is_none() {
@@ -3629,6 +3747,7 @@ impl AgentCoordinator {
                 self.last_sent = Some((trimmed.to_string(), images));
                 self.pending_retry = false;
                 self.clear_retry_offers();
+                self.prompt_in_flight = prompt_id;
             }
             self.status_message = None;
             self.prompt_wire.push(command.object());
@@ -3644,40 +3763,48 @@ impl AgentCoordinator {
             }
             self.status_message = Some(self.not_running_message());
             self.context_sent.clear();
-            self.ui_revision += 1;
-            return false;
+            return self.refuse(trimmed, images, id);
         };
         if !process.is_running() {
             self.status_message = Some(self.not_running_message());
             self.context_sent.clear();
-            self.ui_revision += 1;
-            return false;
+            return self.refuse(trimmed, images, id);
         }
-        let sent = match process.send(&command, id) {
-            Ok(()) => true,
-            Err(e) => {
-                self.status_message = Some(format!("The prompt could not be sent: {e}"));
-                // The envelope never reached the session.
-                self.context_sent.clear();
-                false
-            }
-        };
-        if sent {
-            // A drained message gets its bubble once the backend accepts it (`handle_response`),
-            // so a refused one, back at the front of the queue, does not leave a duplicate.
-            if id.is_none() {
-                self.push_user_entry(trimmed, images.clone());
-            }
-            if !steer {
-                self.last_sent = Some((trimmed.to_string(), images));
-                // A new message replaces a crash Retry still waiting for the relaunch.
-                self.pending_retry = false;
-                self.clear_retry_offers();
-            }
-            self.status_message = None;
+        if let Err(e) = process.send(&command, prompt_id.as_deref()) {
+            self.status_message = Some(format!("The prompt could not be sent: {e}"));
+            // The envelope never reached the session.
+            self.context_sent.clear();
+            return self.refuse(trimmed, images, id);
+        }
+        // A drained message gets its bubble once the backend accepts it (`handle_response`),
+        // so a refused one, back at the front of the queue, does not leave a duplicate.
+        if id.is_none() {
+            self.push_user_entry(trimmed, images.clone());
+        }
+        if !steer {
+            self.last_sent = Some((trimmed.to_string(), images));
+            // A new message replaces a crash Retry still waiting for the relaunch.
+            self.pending_retry = false;
+            self.clear_retry_offers();
+            self.prompt_in_flight = prompt_id;
+        }
+        self.status_message = None;
+        self.ui_revision += 1;
+        true
+    }
+
+    /// Nothing went out. A message the user sent (a drained one goes back through its caller) waits
+    /// at the front of the paused queue with its images, where it can be sent, edited or deleted.
+    fn refuse(&mut self, text: &str, images: Vec<crate::composer::AgentImage>, id: Option<&str>) -> bool {
+        if id.is_none() {
+            let queued = self.queue.enqueue(text, images);
+            self.queue.failed(queued);
+            // It replaces a Retry it may come from, so it goes out once.
+            self.pending_retry = false;
+            self.clear_retry_offers();
         }
         self.ui_revision += 1;
-        sent
+        false
     }
 
     fn push_user_entry(&mut self, text: &str, images: Vec<crate::composer::AgentImage>) {
@@ -3728,17 +3855,26 @@ impl AgentCoordinator {
             return;
         }
         self.deny_queued_approvals();
-        let was_running = self.is_running;
+        let running = self.is_running;
+        let sent = self.prompt_in_flight.take().is_some();
         self.is_running = false;
         self.turn_started = None;
         self.finalize_entries();
         if !self.process.as_ref().is_some_and(|p| p.is_running()) {
+            // No agent (crashed, starting or off): the next one starts a new chat, not the one on screen.
+            if self.waiting_for_agent() {
+                self.clear_transcript();
+                self.pending_resume = None;
+                self.session_file = None;
+            }
             self.ui_revision += 1;
             return;
         }
         self.clear_transcript();
+        self.cut_off_turn = running;
+        self.drain_after_reload = true;
         if let Some(process) = &self.process {
-            if was_running {
+            if running || sent {
                 let _ = process.send(&PiRPCCommand::Abort, None);
             }
             let _ = process.send(&PiRPCCommand::NewSession, None);
@@ -3887,18 +4023,26 @@ impl AgentCoordinator {
         self.dropped_prompts = 0;
     }
 
+    /// This project's chat folder, also before the agent is up and has named it.
+    fn history_directory(&self) -> Option<PathBuf> {
+        self.session_directory.clone().or_else(|| {
+            let root = self.context_provider.as_ref().and_then(|p| (p)().project_root)?;
+            Some(session_directory(&root))
+        })
+    }
+
     pub fn load_past_sessions(&mut self) {
         self.past_sessions = self
-            .session_directory
+            .history_directory()
             .as_deref()
             .map(load_past_sessions_in)
             .unwrap_or_default();
     }
 
-    /// Scans `session_directory` on a background thread so opening History
+    /// Scans the chat folder on a background thread so opening History
     /// never blocks the GTK main loop on slow disk I/O.
     pub fn load_past_sessions_async(&mut self) {
-        let Some(dir) = self.session_directory.clone() else {
+        let Some(dir) = self.history_directory() else {
             self.past_sessions.clear();
             self.history_requested = true;
             self.ui_revision += 1;
@@ -3999,9 +4143,18 @@ impl AgentCoordinator {
         if self.process.as_ref().is_some_and(|process| !process.is_running()) {
             return;
         }
+        // No agent (crashed or starting): the picked chat opens once one is up.
+        if self.waiting_for_agent() {
+            self.clear_transcript();
+            self.pending_resume = Some(path.to_path_buf());
+            self.prepare();
+            self.ui_revision += 1;
+            return;
+        }
         let command = PiRPCCommand::SwitchSession { path: path.to_string_lossy().into_owned() };
         let id = uuid_v4();
         if self.send_restart_command(&command, Some(&id)) {
+            self.chat_before_switch = Some((self.transcript.clone(), self.dropped_prompts));
             self.clear_transcript();
             self.drain_after_reload = true;
             self.switch_request_id = Some(id);
@@ -4028,12 +4181,9 @@ impl AgentCoordinator {
         let mut tool_rows: HashMap<String, usize> = HashMap::new();
         for message in messages.iter().filter_map(|m| m.as_object()) {
             match message.get("role").and_then(|r| r.as_str()) {
-                Some("user") => {
-                    let text = user_prompt_text(message);
-                    if !text.is_empty() {
-                        entries.push(entry(TranscriptRole::User, "You", text, String::new()));
-                    }
-                }
+                // An image-only prompt too (its images come back without data): the backend counts
+                // every prompt, and Fork and Rewind cut by that count.
+                Some("user") => entries.push(entry(TranscriptRole::User, "You", user_prompt_text(message), String::new())),
                 Some("assistant") => {
                     // The model that wrote it, when the backend saved one (Claude), not the picker's alias.
                     let title = message
@@ -4097,7 +4247,7 @@ impl AgentCoordinator {
         let prompts = messages
             .iter()
             .filter_map(|m| m.as_object())
-            .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("user") && !user_prompt_text(m).is_empty())
+            .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
             .count();
         let shown = self.transcript.iter().filter(|e| e.role == TranscriptRole::User).count();
         prompts.saturating_sub(shown)
@@ -4193,31 +4343,41 @@ impl AgentCoordinator {
     /// `handle(_:)` — the full event switch, verbatim.
     pub fn handle(&mut self, event: &PiRPCEvent) {
         self.ui_revision += 1;
+        // No prompt has gone out since New chat or a History pick: a turn event now belongs to the
+        // turn New chat cut off or to the chat before.
+        if self.cut_off_turn || self.drain_after_reload {
+            match event.event_type.as_str() {
+                "agent_end" => {
+                    self.cut_off_turn = false;
+                    self.end_turn();
+                    return;
+                }
+                "approval_request" => {
+                    self.send_approval(&event.string("id").unwrap_or_default(), ApprovalAnswer::decision("deny"));
+                    return;
+                }
+                "agent_start" | "message_start" | "message_update" | "message_end" | "turn_end"
+                | "tool_execution_start" | "tool_execution_update" | "tool_execution_end"
+                | "auto_retry_start" | "auto_retry_end" | "compaction_start" | "compaction_end" => return,
+                _ => {}
+            }
+        }
         match event.event_type.as_str() {
             "response" => self.handle_response(event),
             "agent_start" => {
                 self.is_running = true;
+                self.prompt_in_flight = None;
                 self.turn_started.get_or_insert_with(std::time::Instant::now);
             }
             "agent_end" => {
                 if let Some(file) = session_file(&event.object) {
                     self.session_file = Some(file);
                 }
-                self.note_turn_duration();
                 if let Some(process) = &self.process {
                     self.send_to(process, &PiRPCCommand::GetSessionStats);
                 }
-                self.is_running = false;
-                self.finalize_entries();
                 self.note_turn_end(event);
-                if let Some(cb) = &mut self.on_agent_activity_finished {
-                    cb();
-                }
-                if std::mem::take(&mut self.pending_restart) {
-                    self.restart();
-                    return;
-                }
-                self.drain_queue();
+                self.end_turn();
             }
             "line_too_long" => {
                 let limit_mib = event
@@ -4229,18 +4389,16 @@ impl AgentCoordinator {
                 let message = format!(
                     "The agent sent a response larger than {limit_mib} MiB, so it could not be read."
                 );
-                let was_running = self.is_running;
-                self.is_running = false;
-                self.note_turn_duration();
-                self.finalize_entries();
-                self.messages_request_id = None;
+                // The lost line may have been the agent_end or get_messages reply.
+                let messages_lost = self.messages_request_id.take().is_some();
+                self.cut_off_turn = false;
                 self.status_message = Some(message.clone());
-                if was_running || !self.transcript.is_empty() {
+                if self.is_running || !self.transcript.is_empty() {
                     self.push_turn_error(crate::turn_state::ErrorCode::Crashed, message);
                 }
-                if std::mem::take(&mut self.pending_restart) {
-                    self.restart();
-                    return;
+                self.end_turn();
+                if messages_lost && self.drain_after_reload {
+                    self.messages_never_came();
                 }
             }
             "message_start" => self.handle_message_start(event),
@@ -4447,6 +4605,10 @@ impl AgentCoordinator {
                 // The picker showed the refused pick; read the mode back.
                 self.send_model_settings(PiRPCCommand::GetState, None);
             }
+            if event.response_command().as_deref() == Some("new_session") && self.switch_request_id.is_none() {
+                // The backend stays in the chat before: what was typed for the new one waits for the user.
+                self.queue.paused |= std::mem::take(&mut self.drain_after_reload);
+            }
             if event.response_command().as_deref() == Some("switch_session") {
                 if silent {
                     // The crashed chat cannot be reopened (no saved backend session): a fresh one gets the message.
@@ -4455,6 +4617,12 @@ impl AgentCoordinator {
                     // R10L-06: `resume` cleared the screen, but the backend stays in the chat it had open;
                     // show that chat again. What waits goes out once it is back, if it is empty.
                     self.switch_failed = true;
+                    if let Some((rows, dropped)) = self.chat_before_switch.take() {
+                        self.transcript = rows;
+                        self.dropped_prompts = dropped;
+                        // Its Retry would need what that chat sent last, which went with the switch.
+                        self.clear_retry_offers();
+                    }
                     self.reload_messages();
                 }
             }
@@ -4462,14 +4630,17 @@ impl AgentCoordinator {
                 && event.string("id") == self.messages_request_id
                 && self.drain_after_reload
             {
-                self.queue.paused |= std::mem::take(&mut self.switch_failed);
-                self.resend_retry();
+                self.messages_never_came();
             }
             if matches!(event.response_command().as_deref(), Some("prompt" | "steer")) {
                 // A refused message never reached the session.
                 self.context_sent.clear();
             }
             if event.response_command().as_deref() == Some("prompt") {
+                let refused_in_flight = self.prompt_in_flight.is_some() && self.prompt_in_flight == event.string("id");
+                if refused_in_flight {
+                    self.prompt_in_flight = None;
+                }
                 self.push_entry(AgentTranscriptEntry {
                     role: TranscriptRole::Notice,
                     title: "Assistant".into(),
@@ -4480,6 +4651,10 @@ impl AgentCoordinator {
                     images: Vec::new(),
                     meta: EntryMeta::None,
                 });
+                // A config change waited for this prompt's turn, which never comes.
+                if refused_in_flight && !self.is_running && std::mem::take(&mut self.pending_restart) {
+                    self.restart();
+                }
             }
             return;
         }
@@ -4590,15 +4765,28 @@ impl AgentCoordinator {
             }
             Some("new_session") => {
                 self.send_model_settings(PiRPCCommand::GetState, None);
+                // A History row picked meanwhile drains once its chat is loaded.
+                if self.switch_request_id.is_none() && std::mem::take(&mut self.drain_after_reload) {
+                    self.drain_queue();
+                }
             }
             // A bridge creates the file with the first prompt; pi named it in get_state.
             Some("prompt") => {
                 if let Some(file) = event.response_data().and_then(session_file) {
                     self.session_file = Some(file);
                 }
+                // pi ran it itself (an extension command) and starts no turn, so no agent_end ends it.
+                let disposition = event.response_data().and_then(|d| d.get("disposition")).and_then(Value::as_str);
+                if disposition == Some("handled") && self.prompt_in_flight.is_some() && self.prompt_in_flight == event.string("id") {
+                    self.prompt_in_flight = None;
+                    if !self.is_running {
+                        self.end_turn();
+                    }
+                }
             }
             Some("switch_session") => {
                 self.reopening = false;
+                self.chat_before_switch = None;
                 let cancelled = event
                     .response_data()
                     .and_then(|d| d.get("cancelled"))
@@ -4624,8 +4812,11 @@ impl AgentCoordinator {
                     .and_then(|m| m.as_array())
                     .cloned()
                     .unwrap_or_default();
-                self.transcript = self.transcript_from_messages(&messages);
-                self.dropped_prompts = self.prompts_above_limit(&messages);
+                // A backend that stayed in the chat before may no longer list its messages.
+                if !(self.switch_failed && messages.is_empty()) {
+                    self.transcript = self.transcript_from_messages(&messages);
+                    self.dropped_prompts = self.prompts_above_limit(&messages);
+                }
                 if let Some(notice) = self.notice_after_reload.take() {
                     self.push_notice(notice, TranscriptStatus::Done);
                 }
@@ -4997,6 +5188,35 @@ impl AgentCoordinator {
         self.text_content_index = None;
         self.thinking_content_index = None;
     }
+
+    /// The turn is over (it ended, the agent exited or was stopped): nothing streams any more,
+    /// and a tool card that never heard its end was cut off, as the bridges mark it.
+    fn finish_turn_rows(&mut self) {
+        self.finalize_entries();
+        for entry in &mut self.transcript {
+            if entry.role == TranscriptRole::Tool && entry.status == TranscriptStatus::Running {
+                entry.status = TranscriptStatus::Canceled;
+            }
+        }
+    }
+
+    /// `agent_end`, and what ends a turn without one (an unreadable line, a prompt pi handled
+    /// itself): the workspace adopts the agent's edits, then a deferred restart runs or the queue
+    /// moves on.
+    fn end_turn(&mut self) {
+        self.note_turn_duration();
+        self.is_running = false;
+        self.prompt_in_flight = None;
+        self.finish_turn_rows();
+        if let Some(cb) = &mut self.on_agent_activity_finished {
+            cb();
+        }
+        if std::mem::take(&mut self.pending_restart) {
+            self.restart();
+            return;
+        }
+        self.drain_queue();
+    }
     /// The model that answered when the backend says (Claude's "Default" alias hides it),
     /// else the picked one.
     fn assistant_title(&self) -> String {
@@ -5097,7 +5317,8 @@ impl AgentCoordinator {
         let entry = self.transcript.get(index)?;
         let before = self.dropped_prompts + self.transcript[..index].iter().filter(|e| e.role == TranscriptRole::User).count();
         match entry.role {
-            TranscriptRole::User => Some((before, Some(entry.text.clone()))),
+            // An image-only prompt has no text to put back over the draft.
+            TranscriptRole::User => Some((before, (!entry.text.is_empty()).then(|| entry.text.clone()))),
             TranscriptRole::Assistant if before > 0 => Some((before, None)),
             _ => None,
         }
@@ -6498,6 +6719,11 @@ pub mod pi_installer {
             assert_eq!(std::fs::read_to_string(&marker).unwrap(), "old runtime");
             assert!(claim_runtime().unwrap().is_none());
             drop(other_window);
+            // A process another test spawns meanwhile shares the lock until its exec closes it.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while claim_runtime().unwrap().is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert!(claim_runtime().unwrap().is_some());
             leave_sandbox(&dir);
         }
@@ -8202,6 +8428,22 @@ mod session_history_tests {
         assert!(agent.can_send_queued_now(), "the user may still send it here");
     }
 
+    /// The bridge emptied its copy of the chat before (Antigravity's failed session/load) but the
+    /// next message still goes to that chat: it stays on screen, and what was typed waits.
+    #[test]
+    fn a_history_chat_that_does_not_open_keeps_the_chat_before_on_screen() {
+        let mut agent = queue_agent(false);
+        agent.submit("first question in A", Vec::new(), false);
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.handle(&event(json!({"type": "agent_end"})));
+        agent.resume(Path::new("/s/b.jsonl"));
+        agent.submit("for B", Vec::new(), false);
+        answer_switch(&mut agent, false, json!([]));
+        assert_eq!(user_rows(&agent), vec!["first question in A"]);
+        assert_eq!(prompts(&agent).len(), 1, "nothing more went to chat A");
+        assert!(agent.queue.paused && agent.queue.items[0].text == "for B");
+    }
+
     #[test]
     fn a_chat_that_never_loads_does_not_hold_messages_for_good() {
         let mut agent = queue_agent(false);
@@ -8211,6 +8453,15 @@ mod session_history_tests {
         agent.handle(&response(json!({"type": "response", "id": id, "command": "switch_session", "success": true, "data": {}})));
         let id = agent.messages_request_id.clone().unwrap();
         agent.handle(&response(json!({"type": "response", "id": id, "command": "get_messages", "success": false, "error": "unreadable"})));
+        assert_eq!(prompts(&agent).len(), 1);
+
+        // A chat too long to read: its messages arrive as a line over the cap.
+        let mut agent = queue_agent(false);
+        agent.resume(Path::new("/s/long.jsonl"));
+        agent.submit("for the long chat", Vec::new(), false);
+        let id = agent.switch_request_id.clone().unwrap();
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "switch_session", "success": true, "data": {}})));
+        agent.handle(&response(json!({"type": "line_too_long"})));
         assert_eq!(prompts(&agent).len(), 1);
 
         agent.resume(Path::new("/s/c.jsonl"));
@@ -10411,5 +10662,499 @@ mod wave2d_tests {
             vec![("openrouter".into(), "claude-sonnet".into())],
             "restart must restore the second provider, not the first"
         );
+    }
+}
+
+#[cfg(test)]
+mod turn_end_tests {
+    use super::*;
+
+    fn agent() -> AgentCoordinator {
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        agent.capabilities = AgentCapabilities { images: true, ..Default::default() };
+        agent
+    }
+
+    fn feed(agent: &mut AgentCoordinator, event: Value) {
+        agent.handle(&PiRPCEvent::new(event.as_object().unwrap().clone()).unwrap());
+    }
+
+    fn sent(agent: &AgentCoordinator) -> Vec<String> {
+        agent.prompt_wire.iter().filter(|w| w["type"] == "prompt").map(|w| w["message"].as_str().unwrap().rsplit('\n').next().unwrap().to_string()).collect()
+    }
+
+    fn tool_status(agent: &AgentCoordinator) -> TranscriptStatus {
+        agent.transcript.iter().find(|e| e.role == TranscriptRole::Tool).unwrap().status
+    }
+
+    #[test]
+    fn a_tool_card_that_never_finished_stops_with_its_turn() {
+        for end in ["exit", "backend switch", "agent_end"] {
+            let mut agent = agent();
+            agent.submit("build it", Vec::new(), false);
+            feed(&mut agent, json!({"type": "agent_start"}));
+            feed(&mut agent, json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "bash", "args": {"command": "latexmk"}}));
+            match end {
+                "agent_end" => feed(&mut agent, json!({"type": "agent_end"})),
+                "exit" => agent.process_did_exit(),
+                _ => agent.restart(),
+            }
+            assert!(!agent.is_running);
+            assert_eq!(tool_status(&agent), TranscriptStatus::Canceled, "after {end}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_line_ends_the_turn_like_agent_end() {
+        let finished = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut agent = agent();
+        let seen = finished.clone();
+        agent.on_agent_activity_finished = Some(Box::new(move || seen.set(seen.get() + 1)));
+        agent.submit("first", Vec::new(), false);
+        feed(&mut agent, json!({"type": "agent_start"}));
+        feed(&mut agent, json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "bash", "args": {"command": "cat big.log"}}));
+        agent.submit("queued", Vec::new(), false);
+        feed(&mut agent, json!({"type": "line_too_long", "limitBytes": AGENT_STDOUT_LINE_CAP as u64}));
+        assert_eq!(sent(&agent), ["first", "queued"], "the queue moves on");
+        assert_eq!(finished.get(), 1, "the workspace adopts what the agent wrote");
+        assert_eq!(tool_status(&agent), TranscriptStatus::Canceled);
+    }
+
+    #[test]
+    fn a_queued_message_pi_handles_itself_lets_the_next_one_go() {
+        let mut agent = agent();
+        agent.submit("first", Vec::new(), false);
+        feed(&mut agent, json!({"type": "agent_start"}));
+        agent.submit("/ext-command", Vec::new(), false);
+        agent.submit("then this", Vec::new(), false);
+        feed(&mut agent, json!({"type": "agent_end"}));
+        let id = agent.drain_request.clone().unwrap().0;
+        feed(&mut agent, json!({"type": "response", "command": "prompt", "id": id, "success": true, "data": {"disposition": "handled"}}));
+        assert_eq!(sent(&agent), ["first", "/ext-command", "then this"]);
+        assert!(agent.queue.items.iter().all(|item| item.text == "then this"));
+    }
+
+    /// The id the last prompt went out with (unit tests read the wire without one).
+    fn last_prompt_id(agent: &AgentCoordinator) -> String {
+        agent.prompt_in_flight.clone().unwrap()
+    }
+
+    #[test]
+    fn a_second_message_before_the_first_turn_starts_waits_in_the_queue() {
+        let mut agent = agent();
+        agent.submit("first", Vec::new(), false);
+        agent.submit("second", Vec::new(), false);
+        assert_eq!(sent(&agent), ["first"], "pi would accept the second and never run it");
+        assert_eq!(agent.queue.items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["second"]);
+        assert!(!agent.can_send_queued_now());
+        feed(&mut agent, json!({"type": "agent_start"}));
+        feed(&mut agent, json!({"type": "agent_end"}));
+        assert_eq!(sent(&agent), ["first", "second"]);
+    }
+
+    #[test]
+    fn every_way_a_sent_prompt_ends_frees_the_composer() {
+        let ways: [(&str, fn(&mut AgentCoordinator)); 9] = [
+            ("agent_start", |a| feed(a, json!({"type": "agent_start"}))),
+            ("agent_end", |a| feed(a, json!({"type": "agent_end"}))),
+            ("refused", |a| { let id = last_prompt_id(a); feed(a, json!({"type": "response", "command": "prompt", "id": id, "success": false, "error": "Not signed in"})) }),
+            ("handled", |a| { let id = last_prompt_id(a); feed(a, json!({"type": "response", "command": "prompt", "id": id, "success": true, "data": {"disposition": "handled"}})) }),
+            ("line_too_long", |a| feed(a, json!({"type": "line_too_long"}))),
+            ("process exit", |a| a.process_did_exit()),
+            ("restart", |a| a.restart()),
+            ("shutdown", |a| a.shutdown()),
+            ("new chat", |a| a.new_session()),
+        ];
+        for (name, end) in ways {
+            let mut agent = agent();
+            agent.submit("first", Vec::new(), false);
+            assert!(agent.is_busy(), "{name}: in flight until the turn starts");
+            end(&mut agent);
+            if name == "agent_start" {
+                assert!(agent.is_running);
+                continue;
+            }
+            assert!(!agent.is_busy(), "{name} must end the wait");
+        }
+        // A reply to a prompt sent before does not end the wait for the one after it.
+        let mut agent = agent();
+        agent.submit("first", Vec::new(), false);
+        feed(&mut agent, json!({"type": "response", "command": "prompt", "id": "older", "success": false, "error": "stale"}));
+        assert!(agent.is_busy());
+    }
+
+    #[test]
+    fn a_config_restart_waits_for_a_sent_prompt_and_still_runs_when_it_is_refused() {
+        let mut agent = agent();
+        agent.connection = Connection::Ready;
+        agent.submit("first", Vec::new(), false);
+        agent.restart_when_idle();
+        assert_eq!(agent.connection, Connection::Ready, "the prompt is not cut off");
+        let id = last_prompt_id(&agent);
+        feed(&mut agent, json!({"type": "response", "command": "prompt", "id": id, "success": false, "error": "Not signed in"}));
+        assert_eq!(agent.connection, Connection::Idle, "the restart ran");
+    }
+}
+
+#[cfg(test)]
+mod new_chat_tests {
+    use super::*;
+
+    fn agent() -> AgentCoordinator {
+        AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()))
+    }
+
+    fn feed(agent: &mut AgentCoordinator, event: Value) {
+        agent.handle(&PiRPCEvent::new(event.as_object().unwrap().clone()).unwrap());
+    }
+
+    fn rows(agent: &AgentCoordinator) -> Vec<String> {
+        agent.transcript.iter().map(|e| format!("{:?}: {}", e.role, e.text)).collect()
+    }
+
+    /// What a bridge sends for the turn New chat cut off.
+    #[cfg(unix)]
+    fn cut_off_turn_ends(agent: &mut AgentCoordinator) {
+        let stopped = json!({"role": "assistant", "content": [{"type": "text", "text": "The proof of Lemma 2 goes as follows: first"}], "stopReason": "error", "errorMessage": "Claude Code stopped before finishing."});
+        feed(agent, json!({"type": "tool_execution_end", "toolCallId": "t", "isError": true, "status": "canceled"}));
+        feed(agent, json!({"type": "message_end", "message": stopped}));
+        feed(agent, json!({"type": "turn_end"}));
+        feed(agent, json!({"type": "agent_end", "outcome": "failed", "error": "Claude Code stopped before finishing.", "messages": [stopped]}));
+    }
+
+    #[cfg(unix)]
+    fn answering(agent: &mut AgentCoordinator) {
+        agent.connection = Connection::Ready;
+        agent.process = Some(PiAgentProcess::start(Path::new("/bin/sh"), &std::env::temp_dir(), &["-c".into(), "cat >/dev/null".into()], &utf8_env_vars()).unwrap());
+        agent.submit("long question", Vec::new(), false);
+        feed(agent, json!({"type": "agent_start"}));
+        feed(agent, json!({"type": "message_start", "message": {"role": "assistant"}}));
+        feed(agent, json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "The proof of Lemma 2 goes as follows: first"}}));
+    }
+
+    #[cfg(unix)]
+    fn new_session_reply(agent: &mut AgentCoordinator) {
+        feed(agent, json!({"type": "response", "command": "new_session", "success": true, "data": {}}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_chat_mid_answer_shows_nothing_of_the_cut_off_turn_in_either_order() {
+        for late_first in [true, false] {
+            let mut agent = agent();
+            answering(&mut agent);
+            agent.new_session();
+            if late_first {
+                cut_off_turn_ends(&mut agent);
+                new_session_reply(&mut agent);
+            } else {
+                new_session_reply(&mut agent);
+                cut_off_turn_ends(&mut agent);
+            }
+            assert!(agent.transcript.is_empty(), "late_first={late_first}: {:?}", rows(&agent));
+            // The new chat's own turn is shown in full.
+            agent.submit("new question", Vec::new(), false);
+            feed(&mut agent, json!({"type": "agent_start"}));
+            feed(&mut agent, json!({"type": "message_start", "message": {"role": "assistant"}}));
+            feed(&mut agent, json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "A fresh answer."}}));
+            feed(&mut agent, json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "A fresh answer."}]}}));
+            feed(&mut agent, json!({"type": "agent_end", "outcome": "completed"}));
+            assert_eq!(rows(&agent), ["User: new question", "Assistant: A fresh answer."], "late_first={late_first}");
+            agent.shutdown();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_typed_right_after_new_chat_waits_for_the_backend_to_leave_the_chat_before() {
+        for late_first in [true, false] {
+            let mut agent = agent();
+            answering(&mut agent);
+            agent.new_session();
+            agent.submit("new question", Vec::new(), false);
+            if late_first {
+                cut_off_turn_ends(&mut agent);
+                assert_eq!(agent.queue.items.len(), 1, "the backend has not answered New chat");
+                new_session_reply(&mut agent);
+            } else {
+                new_session_reply(&mut agent);
+                assert_eq!(agent.queue.items.len(), 1, "the cut-off turn has not ended");
+                cut_off_turn_ends(&mut agent);
+            }
+            let id = agent.drain_request.clone().expect("the waiting message went out").0;
+            feed(&mut agent, json!({"type": "response", "command": "prompt", "id": id, "success": true}));
+            assert_eq!(rows(&agent), ["User: new question"], "late_first={late_first}");
+            agent.shutdown();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_chat_the_backend_refuses_leaves_the_typed_message_to_the_user() {
+        let mut agent = agent();
+        answering(&mut agent);
+        feed(&mut agent, json!({"type": "agent_end", "outcome": "completed"}));
+        agent.new_session();
+        agent.submit("hello", Vec::new(), false);
+        feed(&mut agent, json!({"type": "response", "command": "new_session", "success": false, "error": "signed out"}));
+        assert_eq!(agent.queue.items.len(), 1);
+        assert!(agent.queue.paused && !agent.is_busy(), "the user decides where it goes");
+        agent.shutdown();
+    }
+
+    /// A claude chat that crashed after its first prompt named its file.
+    fn crashed(dir: &Path) -> (AgentCoordinator, PathBuf) {
+        let open = dir.join("claude-open.jsonl");
+        std::fs::write(&open, "{}\n").unwrap();
+        let mut agent = agent();
+        agent.set_agent_provider("claude");
+        agent.submit("first", Vec::new(), false);
+        feed(&mut agent, json!({"type": "agent_start"}));
+        feed(&mut agent, json!({"type": "agent_end", "sessionFile": open.to_str().unwrap()}));
+        agent.process_did_exit();
+        assert_eq!(agent.pending_resume.as_deref(), Some(open.as_path()));
+        (agent, open)
+    }
+
+    #[test]
+    fn after_a_crash_new_chat_starts_a_new_chat_and_a_history_row_opens_that_chat() {
+        let dir = std::env::temp_dir().join(format!("pitex-crash-new-chat-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (mut agent, _) = crashed(&dir);
+        agent.new_session();
+        assert!(agent.transcript.is_empty(), "New chat clears the crashed chat: {:?}", rows(&agent));
+        agent.submit("for a new chat", Vec::new(), false);
+        agent.connection = Connection::Ready;
+        agent.open_pending_session();
+        let kinds: Vec<_> = agent.prompt_wire.iter().map(|w| w["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(kinds, ["prompt", "prompt"], "the relaunch does not reopen the crashed chat");
+
+        let (mut agent, _) = crashed(&dir);
+        let other = dir.join("claude-other.jsonl");
+        std::fs::write(&other, "{}\n").unwrap();
+        let row = AgentSessionSummary { path: other.clone(), modified: std::time::SystemTime::now(), title: "Other".into(), source: "claude" };
+        agent.open_session(&row, &mut crate::settings::SettingsStore::new(Default::default()), "en");
+        assert_eq!(agent.pending_resume.as_deref(), Some(other.as_path()), "the picked chat opens once the agent is back");
+        assert!(agent.transcript.is_empty());
+        agent.connection = Connection::Ready;
+        agent.open_pending_session();
+        let opened = agent.prompt_wire.last().unwrap();
+        assert_eq!((opened["type"].as_str(), opened["sessionPath"].as_str()), (Some("switch_session"), other.to_str()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod refused_send_tests {
+    use super::*;
+
+    const CONFLICT: &str = "The file main.tex has an unresolved external-change conflict. Resolve it before saving.";
+
+    fn coordinator() -> AgentCoordinator {
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        agent.capabilities = AgentCapabilities { steer: true, images: true, ..Default::default() };
+        agent
+    }
+
+    fn feed(agent: &mut AgentCoordinator, event: Value) {
+        agent.handle(&PiRPCEvent::new(event.as_object().unwrap().clone()).unwrap());
+    }
+
+    fn png() -> crate::composer::AgentImage {
+        crate::composer::AgentImage::new("figure.png", "image/png", &[1, 2, 3], 0).unwrap()
+    }
+
+    fn saving_fails(agent: &mut AgentCoordinator) {
+        agent.persist_dirty_sessions = Some(Box::new(|| Some(CONFLICT.into())));
+    }
+
+    /// The message is kept where the user sees it, with the reason beside it.
+    fn assert_kept(agent: &AgentCoordinator, text: &str, path: &str) {
+        let head = agent.queue.items.first().unwrap_or_else(|| panic!("{path}: the message is gone"));
+        assert_eq!((head.text.as_str(), head.images.len()), (text, 1), "{path}");
+        assert!(agent.queue.paused, "{path}: it waits for the user");
+        assert!(agent.transcript.iter().any(|e| e.text == CONFLICT), "{path}: the reason is shown");
+    }
+
+    #[test]
+    fn a_message_sent_with_return_that_cannot_go_out_waits_in_the_queue_with_its_images() {
+        let mut agent = coordinator();
+        saving_fails(&mut agent);
+        agent.submit("A long prompt I spent five minutes typing", vec![png()], false);
+        assert_kept(&agent, "A long prompt I spent five minutes typing", "Return");
+        assert!(agent.prompt_wire.is_empty());
+        assert!(agent.transcript.iter().all(|e| e.role != TranscriptRole::User));
+    }
+
+    #[test]
+    fn send_now_on_a_row_that_cannot_go_out_keeps_the_row() {
+        let mut agent = coordinator();
+        agent.submit("first", Vec::new(), false);
+        feed(&mut agent, json!({"type": "agent_start"}));
+        agent.submit("queued while the agent worked", vec![png()], false);
+        agent.stop();
+        saving_fails(&mut agent);
+        let id = agent.queue.items[0].id;
+        agent.send_queued_now(id);
+        assert_kept(&agent, "queued while the agent worked", "Send now");
+    }
+
+    #[test]
+    fn a_drained_message_that_cannot_go_out_goes_back_to_the_front() {
+        let mut agent = coordinator();
+        agent.submit("first", Vec::new(), false);
+        feed(&mut agent, json!({"type": "agent_start"}));
+        agent.submit("next", vec![png()], false);
+        saving_fails(&mut agent);
+        feed(&mut agent, json!({"type": "agent_end"}));
+        assert_kept(&agent, "next", "drain");
+    }
+
+    #[test]
+    fn a_retry_that_cannot_go_out_waits_in_the_queue() {
+        let mut agent = coordinator();
+        agent.submit("question", vec![png()], false);
+        feed(&mut agent, json!({"type": "agent_start"}));
+        feed(&mut agent, json!({"type": "agent_end", "outcome": "failed", "error": "overloaded"}));
+        saving_fails(&mut agent);
+        agent.retry();
+        assert_kept(&agent, "question", "Retry");
+        assert!(
+            !agent.transcript.iter().any(|e| matches!(e.meta, EntryMeta::TurnError { retry: true, .. })),
+            "the queue row is the one way left to send it"
+        );
+    }
+
+    #[test]
+    fn a_retry_after_a_crash_that_cannot_go_out_waits_in_the_queue() {
+        let mut agent = coordinator();
+        agent.submit("question", vec![png()], false);
+        agent.process_did_exit();
+        agent.retry();
+        saving_fails(&mut agent);
+        agent.connection = Connection::Ready;
+        agent.open_pending_session();
+        assert_kept(&agent, "question", "Retry after a crash");
+    }
+}
+
+#[cfg(test)]
+mod install_failure_tests {
+    use super::*;
+
+    const FAILED: &str = "Pitex Agent install failed: npm: network unreachable";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_pi_install_leaves_a_running_agent_alone() {
+        for backend in ["claude", "agy", "pi"] {
+            let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+            agent.set_agent_provider(backend);
+            agent.wants_connection = true;
+            agent.connection = Connection::Ready;
+            agent.process = Some(PiAgentProcess::start(Path::new("/bin/sh"), &std::env::temp_dir(), &["-c".into(), "cat >/dev/null".into()], &utf8_env_vars()).unwrap());
+            agent.install_failed(FAILED.into());
+            assert_eq!(agent.connection, Connection::Ready, "{backend}");
+            // Showing the pane again does not start a second agent beside the running one.
+            agent.context_provider = Some(Box::new(|| AgentContextSnapshot { project_root: Some(std::env::temp_dir()), ..Default::default() }));
+            agent.prepare();
+            assert!(agent.toolchain_rx.is_none(), "{backend}");
+            agent.shutdown();
+        }
+    }
+
+    #[test]
+    fn a_failed_pi_install_is_shown_when_pi_cannot_start_without_it() {
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        agent.set_agent_provider("pi");
+        agent.connection = Connection::PiMissing;
+        agent.install_failed(FAILED.into());
+        assert_eq!(agent.connection, Connection::Failed(FAILED.into()));
+
+        // Another backend that could not start for its own reason keeps that reason.
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        agent.set_agent_provider("claude");
+        agent.connection = Connection::Failed("Claude Code is not installed.".into());
+        agent.install_failed(FAILED.into());
+        assert_eq!(agent.connection, Connection::Failed("Claude Code is not installed.".into()));
+    }
+}
+
+#[cfg(test)]
+mod image_only_prompt_tests {
+    use super::*;
+
+    /// What the app sends for a message with an image and no text: the editor context alone.
+    const CONTEXT: &str = "<editor-context>\nActive document: main.tex\n</editor-context>\n";
+
+    fn chat(lines: &[Value]) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pitex-image-only-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("claude-x.jsonl");
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    fn user(content: Value) -> Value {
+        json!({"type": "message", "message": {"role": "user", "content": content}})
+    }
+
+    #[test]
+    fn a_chat_that_starts_with_an_image_is_in_history() {
+        let image = json!({"type": "image", "mimeType": "image/png"});
+        let (dir, path) = chat(&[json!({"type": "session"}), user(json!([{"type": "text", "text": CONTEXT}, image])), user(json!([{"type": "text", "text": "Write the caption"}]))]);
+        assert_eq!(session_summary(&path).map(|s| s.title).as_deref(), Some("Write the caption"));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (dir, path) = chat(&[json!({"type": "session"}), user(json!([{"type": "text", "text": ""}, image]))]);
+        assert_eq!(session_summary(&path).map(|s| s.title).as_deref(), Some("Image message"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_image_only_prompt_counts_when_a_chat_is_read_back() {
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        agent.messages_request_id = Some("m".into());
+        let messages = json!([
+            // As the bridge replays them: the image's type without its data.
+            {"role": "user", "content": [{"type": "text", "text": CONTEXT}, {"type": "image", "mimeType": "image/png"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "A plot of loss over time."}]},
+            {"role": "user", "content": [{"type": "text", "text": "Write the caption"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Caption."}]},
+        ]);
+        agent.handle(&PiRPCEvent::new(json!({"type": "response", "command": "get_messages", "success": true, "id": "m", "data": {"messages": messages}}).as_object().unwrap().clone()).unwrap());
+        assert_eq!(agent.prompt_count(), 2, "the bridge counts two prompts");
+        let caption = agent.transcript.iter().position(|e| e.text == "Write the caption").unwrap();
+        assert_eq!(agent.turn_cut(caption).map(|(keep, _)| keep), Some(1));
+        let first = &agent.transcript[0];
+        assert_eq!((first.role, first.text.as_str(), first.images.len()), (TranscriptRole::User, "", 0));
+        assert_eq!(agent.turn_cut(0), Some((0, None)), "Rewind to it leaves the draft alone");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod history_before_launch_tests {
+    use super::*;
+
+    #[test]
+    fn history_lists_the_saved_chats_before_the_agent_is_up() {
+        let _env = pi_installer::tests::env_lock();
+        let home = std::env::temp_dir().join(format!("pitex-history-early-{}", uuid_v4()));
+        std::env::set_var("PI_CODING_AGENT_DIR", home.join("pi"));
+        let root = home.join("paper");
+        std::fs::create_dir_all(&root).unwrap();
+        let saved = json!({"type": "message", "message": {"role": "user", "content": "Yesterday's chat"}});
+        std::fs::write(prepare_session_directory(&root).join("claude-1.jsonl"), format!("{saved}\n")).unwrap();
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        let project = root.clone();
+        agent.context_provider = Some(Box::new(move || AgentContextSnapshot { project_root: Some(project.clone()), ..Default::default() }));
+        agent.open_history();
+        let titles: Vec<_> = agent.past_sessions.iter().map(|s| s.title.as_str()).collect();
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(agent.history_requested);
+        assert_eq!(titles, ["Yesterday's chat"]);
     }
 }
