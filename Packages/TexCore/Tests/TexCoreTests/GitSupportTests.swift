@@ -324,6 +324,18 @@ final class GitSupportTests: XCTestCase {
         func status() throws -> String { try git(["status", "--porcelain"]) }
     }
 
+    /// R11M-16: a good status read clears only the error a read put in the
+    /// pane. SSH projects read status right after every operation, which
+    /// wiped a failed Push at once.
+    func testStatusReadClearsOnlyItsOwnError() {
+        XCTAssertEqual(GitSupport.errorAfterStatusRead(shown: "no upstream branch", lastReadError: nil, readError: nil),
+                       "no upstream branch")
+        XCTAssertNil(GitSupport.errorAfterStatusRead(shown: "ssh: timed out", lastReadError: "ssh: timed out", readError: nil))
+        XCTAssertEqual(GitSupport.errorAfterStatusRead(shown: nil, lastReadError: nil, readError: "ssh: timed out"), "ssh: timed out")
+        XCTAssertEqual(GitSupport.errorAfterStatusRead(shown: "rejected", lastReadError: "ssh: timed out", readError: nil), "rejected")
+        XCTAssertNil(GitSupport.errorAfterStatusRead(shown: nil, lastReadError: nil, readError: nil))
+    }
+
     /// R11M-23: Unstage drops index entries (`rm --cached`) only in a
     /// repository with no commit yet. Any other failure of `git reset` (an
     /// `index.lock` another tool let go of a moment later, a dropped ssh

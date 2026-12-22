@@ -258,6 +258,14 @@ public enum GitSupport {
     public static func pollDue(remote: Bool, tick: Int) -> Bool {
         !remote || tick % remotePollTicks == 0
     }
+    /// R11M-16: the Git pane's error line after a status read. `shown` is
+    /// the line now and `lastReadError` what the previous read put there.
+    /// A failed read shows its error; a good read clears the line only when
+    /// it is that read's error, so a failed Push or Pull stays visible.
+    public static func errorAfterStatusRead(shown: String?, lastReadError: String?, readError: String?) -> String? {
+        if let readError { return readError }
+        return shown == lastReadError ? nil : shown
+    }
     public static let branchArgs = ["branch", "--format=%(refname:short)"]
     /// Includes detached HEAD as well as local/remote branches and tags.
     /// Branch names and the history invalidation key come from one subprocess.

@@ -415,7 +415,15 @@ function unstageNoHeadRule() {
     fail('unstage-rm-cached-only-without-head', file, 'Unstage or Unstage All does not leave git rm --cached to GitSupport.unstage', reason);
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, noTodoRule];
+function gitStatusErrorRule() {
+  const file = 'Mac/Sources/Features/GitIntegrationView.swift';
+  const reason = 'R11M-16: an SSH project reads status right after every Git operation, and a good read cleared gitError, so a failed Push or Pull vanished at once';
+  const body = functionBody(code(file), 'refreshGit') ?? '';
+  if (/gitError\s*=\s*nil/.test(body) || count(body, /gitError\s*=\s*GitSupport\.errorAfterStatusRead\s*\(/) !== 3)
+    fail('git-status-read-keeps-operation-error', file, 'refreshGit does not set gitError only through GitSupport.errorAfterStatusRead after each read', reason);
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, noTodoRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }

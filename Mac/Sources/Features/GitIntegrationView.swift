@@ -293,6 +293,8 @@ final class GitPanelRuntime {
     var refreshID = UUID()
     var refreshProject: UUID?
     var refreshPending = false
+    /// The error the last status read put in `gitError` (R11M-16).
+    var statusError: String?
     var operationTask: Task<Void, Never>?
     var operationID = UUID()
     var suggestTask: Task<Void, Never>?
@@ -428,11 +430,15 @@ extension WorkspaceModel {
                     // transport errors (-1) surface as errors instead of
                     // offering Initialize.
                     let text = failed.errorText
-                    gitError = text.isEmpty && failed.code == 127
+                    let readError = text.isEmpty && failed.code == 127
                         ? "git was not found on \(deviceName ?? "this computer")" : text
+                    gitError = GitSupport.errorAfterStatusRead(
+                        shown: gitError, lastReadError: gitRuntime.statusError, readError: readError)
+                    gitRuntime.statusError = readError
                     return
                 }
-                gitError = nil
+                gitError = GitSupport.errorAfterStatusRead(shown: gitError, lastReadError: gitRuntime.statusError, readError: nil)
+                gitRuntime.statusError = nil
                 gitStatus = nil
                 activeGitHeadText = nil
                 gitCommits = []
@@ -447,7 +453,8 @@ extension WorkspaceModel {
                     || gitCommits.first(where: \.isHead)?.fullHash != snapshot.commits.first(where: \.isHead)?.fullHash {
                     closeGitDiff()
                 }
-                if remoteSync != nil { gitError = nil }
+                gitError = GitSupport.errorAfterStatusRead(shown: gitError, lastReadError: gitRuntime.statusError, readError: nil)
+                gitRuntime.statusError = nil
                 if gitStatus != snapshot.status { gitStatus = snapshot.status }
                 if gitBranches != snapshot.branches { gitBranches = snapshot.branches }
                 if gitCommits != snapshot.commits { gitCommits = snapshot.commits }
@@ -483,6 +490,7 @@ extension WorkspaceModel {
     /// A generation change includes close/reopen of the identical path.
     func cancelGitRequests() {
         cancelGitRefresh()
+        gitRuntime.statusError = nil
         gitRuntime.clearHistory()
         gitRuntime.operationTask?.cancel()
         gitRuntime.operationTask = nil
