@@ -57,6 +57,26 @@ impl Walk {
     }
 }
 
+/// Copies the project file `source` to `target`. False, and no `target`,
+/// when `source` cannot be read to its end.
+fn copy_readable(source: &Path, target: &Path) -> io::Result<bool> {
+    let Ok(mut source) = File::open(source) else { return Ok(false) };
+    let mut copy = File::create(target)?;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        match source.read(&mut buffer) {
+            Ok(0) => return Ok(true),
+            Ok(count) => copy.write_all(&buffer[..count])?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                drop(copy);
+                fs::remove_file(target)?;
+                return Ok(false);
+            }
+        }
+    }
+}
+
 fn emit(value: Value) {
     let mut stdout = io::stdout().lock();
     let _ = serde_json::to_writer(&mut stdout, &value);
@@ -351,11 +371,19 @@ impl Session {
         }
     }
 
+    /// A file or folder that cannot be read (one another program holds open
+    /// alone, a system folder) is left out; if TeX needs it, TeX's own
+    /// message names it (R11W-06).
     fn snapshot_directory(&self, directory: &Path, walk: &mut Walk) -> io::Result<()> {
         walk.directories += 1;
         walk.check()?;
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if directory == self.cfg.root => return Err(error),
+            Err(_) => return Ok(()),
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
             walk.entries += 1;
             walk.check()?;
             let path = entry.path();
@@ -378,7 +406,7 @@ impl Session {
             {
                 continue;
             }
-            let kind = entry.file_type()?;
+            let Ok(kind) = entry.file_type() else { continue };
             // Do not traverse directory symlinks/junctions (cycles and large
             // unrelated trees). File symlinks are materialized as normal files.
             if kind.is_dir() && !kind.is_symlink() {
@@ -408,7 +436,7 @@ impl Session {
                         Stamp::Buffer(text.clone())
                     }
                     None => {
-                        let meta = fs::metadata(&path)?;
+                        let Ok(meta) = fs::metadata(&path) else { continue };
                         walk.bytes += meta.len();
                         Stamp::Disk(meta.len(), meta.modified().ok())
                     }
@@ -476,9 +504,10 @@ impl Session {
                     // file so Windows hidden/read-only/system attributes from
                     // the project file are never copied onto the snapshot.
                     remove_file_if_present(&target)?;
-                    let mut source = File::open(self.cfg.root.join(&path))?;
-                    let mut dest = File::create(&target)?;
-                    io::copy(&mut source, &mut dest)?;
+                    if !copy_readable(&self.cfg.root.join(&path), &target)? {
+                        self.materialized.remove(&path);
+                        continue;
+                    }
                 }
             }
             self.materialized.insert(path, entry);
@@ -642,10 +671,13 @@ impl Session {
         self.build.join(name)
     }
 
+    /// TeX prints a badly broken line in the font's own encoding, so the
+    /// log need not be UTF-8 (R11W-05).
     fn log(&self) -> String {
-        fs::read_to_string(self.artifact("log"))
-            .or_else(|_| fs::read_to_string(self.build.join("compiler-output.log")))
-            .unwrap_or_default()
+        let bytes = fs::read(self.artifact("log"))
+            .or_else(|_| fs::read(self.build.join("compiler-output.log")))
+            .unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     fn failed(&self, generation: u64, code: &str, message: impl std::fmt::Display) {

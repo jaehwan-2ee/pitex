@@ -126,7 +126,10 @@ fn main() {
     let rerun = if text.contains("LABELS") && previous.is_none() {
         "LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.\n"
     } else { "" };
-    fs::write(log, format!("{recoverable}{rerun}Output written on main.pdf (1 page).\n")).unwrap();
+    let mut report = format!("{recoverable}{rerun}Output written on main.pdf (1 page).\n").into_bytes();
+    // TeX prints an overfull line in the font's encoding (T1: \xe9 is é).
+    if text.contains("OVERFULL") { report.splice(..0, *b"[]\\T1/cmr/m/n/10 caf\xe9\n"); }
+    fs::write(log, report).unwrap();
     if error { std::process::exit(1); }
 }
 "#;
@@ -602,6 +605,80 @@ fn unchanged_references_reuse_auxiliaries() {
     );
     assert!(body(&peer.published(2)).contains("LABELS second"));
     assert_eq!(compiler_runs(&out), 3, "an edit reuses the settled .aux");
+    peer.quit();
+}
+
+/// R11W-05: one line that is not UTF-8 does not empty the log.
+#[test]
+fn a_log_that_is_not_utf8_still_reruns_and_reports_errors() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let out = temp.0.join("preview");
+    let mut peer = Peer::new(&root, &out, compiler());
+    published_body(&mut peer, 1, json!([{ "path":main, "text":"LABELS OVERFULL" }]), json!([]));
+    assert_eq!(compiler_runs(&out), 2, "the references settle in a second pass");
+    peer.update(2, json!([{ "path":main, "text":"LABELS OVERFULL ERROR_PDF" }]), json!([]));
+    let errors = peer.published(2);
+    assert_eq!(errors["errors"], 1);
+    assert!(fs::read_to_string(errors["log"].as_str().unwrap()).unwrap().contains("Undefined control sequence"));
+    peer.release(&errors);
+    peer.quit();
+}
+
+/// Makes `path` unreadable for the helper until the guard goes: opened
+/// without sharing, as Word holds its files, or without permission. None
+/// where this user reads it anyway.
+fn unreadable(path: &Path) -> Option<impl Drop> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        struct Held(#[allow(dead_code)] fs::File);
+        impl Drop for Held {
+            fn drop(&mut self) {}
+        }
+        Some(Held(fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct Held(PathBuf, fs::Permissions);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                fs::set_permissions(&self.0, self.1.clone()).unwrap();
+            }
+        }
+        let held = Held(path.to_path_buf(), fs::metadata(path).unwrap().permissions());
+        fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap();
+        let readable = if path.is_dir() { fs::read_dir(path).is_ok() } else { fs::File::open(path).is_ok() };
+        (!readable).then_some(held)
+    }
+}
+
+/// R11W-06: a file another program holds open stops no update.
+#[test]
+fn a_file_or_folder_that_cannot_be_read_is_left_out() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let chapter = root.join("chapter.tex");
+    let letter = root.join("~$cover letter.docx");
+    fs::write(&letter, "lock").unwrap();
+    let Some(held_letter) = unreadable(&letter) else { return };
+    #[cfg(unix)]
+    let _held_folder = {
+        fs::create_dir(root.join("System Volume Information")).unwrap();
+        unreadable(&root.join("System Volume Information"))
+    };
+    let mut peer = Peer::new(&root, &temp.0.join("preview"), compiler());
+    assert!(published_body(&mut peer, 1, json!([]), json!([])).contains("disk chapter"));
+    // One TeX does need is reported by TeX, and is back once it is readable.
+    fs::write(&chapter, "a longer chapter").unwrap();
+    let held_chapter = unreadable(&chapter);
+    peer.update(2, json!([]), json!([]));
+    let failed = peer.event();
+    assert_eq!((&failed["event"], &failed["code"]), (&json!("failed"), &json!("crashed")), "{failed}");
+    drop((held_chapter, held_letter));
+    assert!(published_body(&mut peer, 3, json!([]), json!([])).contains("a longer chapter"));
     peer.quit();
 }
 
