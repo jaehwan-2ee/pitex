@@ -3375,7 +3375,7 @@ impl AppState {
     }
 
     fn try_exit_for_update(&mut self) {
-        if let Err(error) = crate::update::try_exit_for_update() {
+        if let Err(error) = crate::update::try_exit_for_update(end_terminal) {
             self.toast(&error);
         }
     }
@@ -9395,13 +9395,20 @@ pub(crate) fn drain_deferred() {
     }
 }
 
+/// Ends the terminal's shell while the thread that serves it still runs.
+/// Windows ends every other thread before the process drops `UI`, and
+/// waiting for that one then aborted each exit (R11W-03).
+pub(crate) fn end_terminal() {
+    drop(UI.with(|ui| ui.terminal.take()));
+}
+
 /// Updater exits pass through the same forced SSH Save as window close.
 pub(crate) fn request_exit_for_update() {
     glib::idle_add_local_once(|| {
         let retry = STATE.with(|slot| {
             let slot = slot.borrow();
             let Some(state) = slot.as_ref() else {
-                let _ = crate::update::try_exit_for_update();
+                let _ = crate::update::try_exit_for_update(end_terminal);
                 return false;
             };
             let Ok(mut st) = state.try_borrow_mut() else { return true };
@@ -12627,29 +12634,33 @@ pub fn run(app_version: &str) -> i32 {
         .application_id(app_id())
         .flags(flags)
         .build();
-    app.connect_shutdown(|_| {
-        crate::window_ipc::stop();
-        // Quitting right after a save must not cut the write short; a save
-        // still queued behind a busy callback runs first.
-        drain_deferred();
-        STATE.with(|slot| {
-            if let Some(state) = slot.borrow().as_ref() {
-                if let Ok(mut st) = state.try_borrow_mut() {
-                    st.model.wait_for_pending_writes();
-                    // Quit skips `close_workspace`: drop the exact-preview temp tree too.
-                    #[cfg(feature = "equation-preview")]
-                    st.equation_preview.shutdown();
-                    // The editing-preview helper group and its temporary
-                    // directory go with the app.
-                    st.model.embedded.terminate_now();
-                    st.finish_recovery();
-
-                }
-            }
-        });
-    });
+    app.connect_shutdown(|_| shut_down());
     connect_workspace_open_events(&app, app_version);
     app.run_with_args(&args).value()
+}
+
+/// The last thing the application runs, once its window is gone.
+fn shut_down() {
+    crate::window_ipc::stop();
+    // Quitting right after a save must not cut the write short; a save
+    // still queued behind a busy callback runs first.
+    drain_deferred();
+    STATE.with(|slot| {
+        if let Some(state) = slot.borrow().as_ref() {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.model.wait_for_pending_writes();
+                // Quit skips `close_workspace`: drop the exact-preview temp tree too.
+                #[cfg(feature = "equation-preview")]
+                st.equation_preview.shutdown();
+                // The editing-preview helper group and its temporary
+                // directory go with the app.
+                st.model.embedded.terminate_now();
+                st.finish_recovery();
+
+            }
+        }
+    });
+    end_terminal();
 }
 
 /// Plain launches show Open; OS file requests explicitly select a project.
@@ -15887,6 +15898,10 @@ for line in sys.stdin:
         state.borrow_mut().shutdown_agent();
         window.close();
         app.quit();
+        // R11W-03: no shell is left for the process exit to end.
+        assert!(UI.with(|ui| ui.terminal.borrow().is_some()));
+        shut_down();
+        assert!(UI.with(|ui| ui.terminal.borrow().is_none()));
         cleanup_startup_scratch(&root);
     }
 }

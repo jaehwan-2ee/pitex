@@ -531,7 +531,7 @@ fn install_impl(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, 
         .map(|e| e.eq_ignore_ascii_case("exe"))
         .unwrap_or(false)
     {
-        install_setup(downloaded)
+        install_setup(downloaded, info)
     } else {
         install_zip(downloaded, info)
     }
@@ -541,7 +541,7 @@ fn install_impl(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, 
 /// waits for this process to exit, runs it silently (/S), and relaunches
 /// the installed exe.
 #[cfg(windows)]
-fn install_setup(setup: &Path) -> Result<InstallOutcome, String> {
+fn install_setup(setup: &Path, info: &UpdateInfo) -> Result<InstallOutcome, String> {
     let staging = setup
         .parent()
         .ok_or_else(|| "The download path is invalid.".to_string())?;
@@ -560,7 +560,7 @@ fn install_setup(setup: &Path) -> Result<InstallOutcome, String> {
         powershell_quote(&format!("/S /D={}", install_root.display()))
     );
     let exe = install_root.join("bin").join(crate::identity::current().windows_exe_name);
-    launch_windows_update(staging, staging, &exe, &current_exe, &action)
+    launch_windows_update(staging, staging, &exe, &current_exe, &action, &info.tag)
 }
 
 /// Portable zip: a running exe cannot overwrite itself, so a helper script
@@ -569,6 +569,26 @@ fn install_setup(setup: &Path) -> Result<InstallOutcome, String> {
 #[cfg(windows)]
 fn install_zip(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, String> {
     use std::os::windows::process::CommandExt;
+    // The bundle layout is <root>/bin/pitex.exe — the install root is the
+    // exe's grandparent. Anything else (a cargo target dir) is not a
+    // self-installed bundle; open the download instead. So is a bundle this
+    // user cannot replace: the helper would only find out after the app is
+    // gone, one file at a time (R11W-18).
+    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let Some(install_root) = current_exe
+        .parent()
+        .filter(|bin| {
+            bin.file_name()
+                .map(|n| n.to_string_lossy().eq_ignore_ascii_case("bin"))
+                .unwrap_or(false)
+        })
+        .and_then(|bin| bin.parent())
+        .filter(|root| can_replace_bundle(root))
+        .map(|p| p.to_path_buf())
+    else {
+        reveal(downloaded);
+        return Ok(InstallOutcome::ManualFallback);
+    };
     let staging = downloaded
         .parent()
         .map(|p| p.join(format!("extract-{}", crate::model::uuid_v4())))
@@ -603,25 +623,6 @@ fn install_zip(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, S
     if !extracted || !staging.join(crate::identity::current().windows_zip_root).is_dir() {
         return Err(format!("Could not extract {}", info.asset_name));
     }
-    // The bundle layout is <root>/bin/pitex.exe — the install root is the
-    // exe's grandparent. Anything else (a cargo target dir) is not a
-    // self-installed bundle; open the download instead.
-    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let Some(install_root) = current_exe
-        .parent()
-        .filter(|bin| {
-            bin.file_name()
-                .map(|n| n.to_string_lossy().eq_ignore_ascii_case("bin"))
-                .unwrap_or(false)
-        })
-        .and_then(|bin| bin.parent())
-        .map(|p| p.to_path_buf())
-    else {
-        // R10W-10: an outcome that keeps the revealed download.
-        let _ = std::fs::remove_dir_all(&staging);
-        reveal(downloaded);
-        return Ok(InstallOutcome::ManualFallback);
-    };
     let bundle = staging.join(crate::identity::current().windows_zip_root);
     let action = format!(
         "{}\n& robocopy {} {} /E /IS /IT /NFL /NDL /NJH /NJS /NP /R:10 /W:1\nif ($LASTEXITCODE -ge 8) {{ throw \"Bundle copy failed: $LASTEXITCODE\" }}",
@@ -631,7 +632,18 @@ fn install_zip(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, S
     );
     let exe = install_root.join("bin").join(crate::identity::current().windows_exe_name);
     let request = downloaded.parent().unwrap_or(staging.as_path());
-    launch_windows_update(&staging, request, &exe, &current_exe, &action)
+    launch_windows_update(&staging, request, &exe, &current_exe, &action, &info.tag)
+}
+
+/// Whether this user may add files to the bundle at `root` and replace the
+/// ones in it: a folder an administrator made can allow only the first.
+#[cfg(any(windows, test))]
+fn can_replace_bundle(root: &Path) -> bool {
+    let probe = root.join(format!(".pitex-{}.tmp", crate::model::uuid_v4()));
+    let list = root.join("installed-files.txt");
+    std::fs::File::options().write(true).create_new(true).open(&probe).is_ok()
+        && std::fs::remove_file(&probe).is_ok()
+        && (!list.exists() || std::fs::File::options().append(true).open(list).is_ok())
 }
 
 /// PowerShell that deletes the files `installed-files.txt` in `install_root`
@@ -696,7 +708,7 @@ Remove-Item -LiteralPath {request} -Recurse -Force -ErrorAction SilentlyContinue
     )
 }
 
-/// Writes the helper script and arms it; `exit_for_update` starts it once
+/// Writes the helper script and arms it; `try_exit_for_update` starts it once
 /// the user has really agreed to leave.
 #[cfg(windows)]
 fn launch_windows_update(
@@ -705,6 +717,7 @@ fn launch_windows_update(
     executable: &Path,
     fallback_executable: &Path,
     action: &str,
+    tag: &str,
 ) -> Result<InstallOutcome, String> {
     use std::os::windows::process::CommandExt;
     ensure_no_other_windows_open()?;
@@ -722,24 +735,24 @@ fn launch_windows_update(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    arm(helper, request.to_path_buf());
+    arm(helper, request.to_path_buf(), tag);
     Ok(InstallOutcome::ExitRequested)
 }
 
-/// The installer helper of the latest `ExitRequested` install and its
-/// request directory. Nothing runs until `exit_for_update`, so an exit the
+/// The installer helper of the latest `ExitRequested` install, its request
+/// directory and its release. Nothing runs until `try_exit_for_update`, so an exit the
 /// user cancels (Cancel at the unsaved-changes prompt, a failed save)
 /// leaves no helper waiting to install behind their back.
-static ARMED: std::sync::Mutex<Option<(Command, PathBuf)>> = std::sync::Mutex::new(None);
+static ARMED: std::sync::Mutex<Option<(Command, PathBuf, String)>> = std::sync::Mutex::new(None);
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn arm(helper: Command, request: PathBuf) {
+fn arm(helper: Command, request: PathBuf, tag: &str) {
     let previous = ARMED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .replace((helper, request));
+        .replace((helper, request, tag.to_string()));
     // A retried install supersedes the canceled one, whose helper never ran.
-    if let Some((_, old)) = previous {
+    if let Some((_, old, _)) = previous {
         let _ = std::fs::remove_dir_all(old);
     }
 }
@@ -752,7 +765,7 @@ pub fn cancel_armed_update() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if let Some((_, request)) = armed {
+    if let Some((_, request, _)) = armed {
         let _ = std::fs::remove_dir_all(request);
     }
     release_install();
@@ -763,12 +776,17 @@ pub fn cancel_armed_update() {
 /// open and report the error (R6B-37).
 pub fn try_start_armed() -> Result<(), String> {
     let armed = ARMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    let Some((mut helper, request)) = armed else {
+    let Some((mut helper, request, tag)) = armed else {
         release_install();
         return Err("No update installer is ready to launch.".to_string());
     };
     match helper.spawn() {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            if let Some(root) = request.parent() {
+                note_attempt(root, &tag);
+            }
+            Ok(())
+        }
         Err(error) => {
             let _ = std::fs::remove_dir_all(&request);
             release_install();
@@ -777,24 +795,14 @@ pub fn try_start_armed() -> Result<(), String> {
     }
 }
 
-/// Starts the armed helper and exits only if the helper spawned successfully;
-/// returns `Err` (keeping the app open) when spawning fails (R6B-37).
-pub fn try_exit_for_update() -> Result<(), String> {
-    try_start_armed()?;
-    std::process::exit(0)
-}
-
 /// The final step of an `ExitRequested` update, once every unsaved buffer
-/// is saved or discarded: start the helper (it waits for this process to
-/// exit, then installs) and exit.
-pub fn exit_for_update() -> ! {
-    match try_start_armed() {
-        Ok(()) => std::process::exit(0),
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(1)
-        }
-    }
+/// is saved or discarded: starts the armed helper (it waits for this process
+/// to exit, then installs) and, only if it spawned, runs `before_exit` and
+/// exits. Returns `Err` (keeping the app open) when spawning fails (R6B-37).
+pub fn try_exit_for_update(before_exit: impl FnOnce()) -> Result<(), String> {
+    try_start_armed()?;
+    before_exit();
+    std::process::exit(0)
 }
 
 #[cfg(target_os = "macos")]
@@ -826,13 +834,40 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Notes in the download directory `root` that the release `tag` was tried.
+fn note_attempt(root: &Path, tag: &str) {
+    let _ = std::fs::write(root.join("attempted"), tag);
+}
+
+/// `tag` was tried once; still being newer than this app, it did not install.
+fn was_attempted(root: &Path, tag: &str) -> bool {
+    std::fs::read_to_string(root.join("attempted")).is_ok_and(|attempted| attempted == tag)
+}
+
 /// The whole auto-update pass for launch: check, download, install.
 /// Returns the outcome so the caller can toast or exit.
 pub fn auto_update(current: &str) -> Result<Option<(UpdateInfo, InstallOutcome)>, String> {
-    let Some(info) = check_for_update(current)? else {
+    match check_for_update(current)? {
+        Some(info) => install_once(info, &download_directory()?, download_and_install),
+        None => Ok(None),
+    }
+}
+
+/// Installs a release that was not tried before. Trying one that cannot be
+/// installed at every start would download it, and may close the app, each
+/// time (R11W-18).
+fn install_once(
+    info: UpdateInfo,
+    root: &Path,
+    install: impl FnOnce(&UpdateInfo) -> Result<InstallOutcome, String>,
+) -> Result<Option<(UpdateInfo, InstallOutcome)>, String> {
+    if was_attempted(root, &info.tag) {
         return Ok(None);
-    };
-    let outcome = download_and_install(&info)?;
+    }
+    let outcome = install(&info)?;
+    if outcome == InstallOutcome::ManualFallback {
+        note_attempt(root, &info.tag);
+    }
     Ok(Some((info, outcome)))
 }
 
@@ -1218,13 +1253,16 @@ mod tests {
         let (first_request, second_request) = (root.join("first"), root.join("second"));
         std::fs::create_dir_all(&first_request).unwrap();
         std::fs::create_dir_all(&second_request).unwrap();
-        arm(touch(&first), first_request.clone());
+        arm(touch(&first), first_request.clone(), "v9.9.8");
         // The user cancels at the unsaved-changes prompt: nothing starts.
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!first.exists());
-        arm(touch(&second), second_request.clone());
+        arm(touch(&second), second_request.clone(), "v9.9.9");
         assert!(!first_request.exists() && second_request.exists());
+        assert!(!was_attempted(&root, "v9.9.9"), "nothing ran yet");
         assert!(try_start_armed().is_ok());
+        // R11W-18: the next start does not install the same release again.
+        assert!(was_attempted(&root, "v9.9.9") && !was_attempted(&root, "v9.9.10"));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !second.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1267,6 +1305,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// R11W-18: an update that cannot be installed is tried at one start, not
+    /// at each; one that failed on the way (no network) is tried again.
+    #[test]
+    fn an_automatic_update_is_tried_once_per_release() {
+        let root = scratch("once");
+        let release = |tag: &str| UpdateInfo { tag: tag.into(), asset_name: "x.zip".into(), asset_url: String::new() };
+        assert!(install_once(release("v9.0.0"), &root, |_| Err("offline".into())).is_err());
+        let revealed = install_once(release("v9.0.0"), &root, |_| Ok(InstallOutcome::ManualFallback)).unwrap();
+        assert_eq!(revealed.unwrap().1, InstallOutcome::ManualFallback);
+        assert!(install_once(release("v9.0.0"), &root, |_| panic!("downloaded again")).unwrap().is_none());
+        assert!(install_once(release("v9.0.1"), &root, |_| Ok(InstallOutcome::AwaitingRestart)).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// R11W-18: a bundle in `C:\Program Files` is not replaced one refused
+    /// file at a time after the app has gone.
+    #[test]
+    fn a_bundle_this_user_cannot_replace_is_not_updated_in_place() {
+        let root = scratch("unwritable");
+        assert!(can_replace_bundle(&root));
+        let list = root.join("installed-files.txt");
+        std::fs::write(&list, "bin/pitex.exe\n").unwrap();
+        assert!(can_replace_bundle(&root));
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "bin/pitex.exe\n");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "the check leaves nothing behind");
+        let read_only = |path: &Path, on: bool| {
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(on);
+            std::fs::set_permissions(path, permissions).unwrap();
+        };
+        read_only(&list, true);
+        // Root on a Unix machine writes to both all the same.
+        if std::fs::File::options().append(true).open(&list).is_err() {
+            assert!(!can_replace_bundle(&root), "a file it may not replace");
+            #[cfg(unix)]
+            {
+                std::fs::remove_file(&list).unwrap();
+                read_only(&root, true);
+                assert!(!can_replace_bundle(&root), "a folder it may not write to");
+                read_only(&root, false);
+            }
+        }
+        if list.exists() {
+            read_only(&list, false);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn tasklist_csv_detects_other_pitex_windows() {
         let csv = "\"pitex.exe\",\"100\",\"Console\",\"1\",\"50,000 K\"\n\"PITEX.EXE\",\"200\",\"Console\",\"1\",\"48,000 K\"\n";
@@ -1285,7 +1371,7 @@ mod tests {
         let request = root.join("req");
         std::fs::create_dir_all(&request).unwrap();
         claim_install(&root).unwrap();
-        arm(Command::new("nonexistent-helper-for-cancel-test"), request.clone());
+        arm(Command::new("nonexistent-helper-for-cancel-test"), request.clone(), "v9.9.9");
 
         cancel_armed_update();
         assert!(!request.exists(), "canceled request directory must be removed");
@@ -1311,9 +1397,10 @@ mod tests {
         arm(
             Command::new("/nonexistent/path/to/powershell.exe"),
             request.clone(),
+            "v9.9.9",
         );
 
-        let err = try_exit_for_update().unwrap_err();
+        let err = try_exit_for_update(|| panic!("the app stays open")).unwrap_err();
         assert!(err.contains("Could not start the update installer"), "{err}");
         assert!(!request.exists(), "failed spawn must clean up request directory");
         assert!(
