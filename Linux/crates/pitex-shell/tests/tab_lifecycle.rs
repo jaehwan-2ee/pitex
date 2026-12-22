@@ -354,6 +354,26 @@ fn keep_mine_recreates_a_file_deleted_on_disk() {
     assert_eq!(model.persist_dirty_sessions(), None);
 }
 
+/// Another program wrote exactly the unsaved text: there is nothing to choose,
+/// so the document is saved. A conflict already shown ends the same way.
+#[test]
+fn a_disk_change_to_the_unsaved_text_is_no_conflict() {
+    let (mut model, _dir, a) = dirty_a("same-text");
+    std::fs::write(&a, "mine\n").unwrap();
+    model.process_disk_change(&a);
+    assert_eq!(save_state(&model), DocumentSaveState::Clean);
+    assert_eq!(model.persist_dirty_sessions(), None);
+
+    let (mut model, _dir, a) = dirty_a("same-text-later");
+    std::fs::write(&a, "theirs\n").unwrap();
+    model.process_disk_change(&a);
+    assert_eq!(save_state(&model), DocumentSaveState::Conflicted);
+    std::fs::write(&a, "mine\n").unwrap();
+    model.process_disk_change(&a);
+    assert_eq!(save_state(&model), DocumentSaveState::Clean);
+    assert_eq!(model.document_snapshot.as_ref().unwrap().text, "mine\n");
+}
+
 /// LW-13: an empty file is content, not absence.
 #[test]
 fn keep_mine_overwrites_a_file_emptied_on_disk() {

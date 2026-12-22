@@ -595,6 +595,44 @@ fn saving_keeps_the_original_file_mode() {
     }
 }
 
+/// A file shared through an ACL stays shared, and the ACL's mask does not
+/// become its group's permission.
+#[cfg(target_os = "linux")]
+#[test]
+fn saving_keeps_the_acl_and_the_user_attributes() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = temp_root();
+    let file = root.join("refs.bib");
+    std::fs::write(&file, b"baseline").unwrap();
+    let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+    let get = |name: &str| {
+        let name = std::ffi::CString::new(name).unwrap();
+        let mut value = [0u8; 256];
+        let size = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+        usize::try_from(size).ok().map(|size| value[..size].to_vec())
+    };
+    // user::rw-, user:12345:rw-, group::r--, mask::rw-, other::r--
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, bits, id) in [(1u16, 6u16, u32::MAX), (2, 6, 12345), (4, 4, u32::MAX), (16, 6, u32::MAX), (32, 4, u32::MAX)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(bits.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    for (name, value) in [("system.posix_acl_access", acl.as_slice()), ("user.tag", b"thesis")] {
+        let attribute = std::ffi::CString::new(name).unwrap();
+        let set = unsafe { libc::setxattr(path.as_ptr(), attribute.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+        if set != 0 {
+            return; // this filesystem has none to keep
+        }
+    }
+
+    let outcome = AtomicDocumentStore::new().save("edit", &file, Some(DiskContentHash::hashing("baseline")));
+    assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"edit");
+    assert_eq!(get("system.posix_acl_access"), Some(acl));
+    assert_eq!(get("user.tag").as_deref(), Some(b"thesis".as_slice()));
+}
+
 fn entry_names(dir: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()

@@ -1070,7 +1070,7 @@ enum Replaced {
 }
 
 /// Every store write: the bytes go to an exclusive temporary file beside
-/// `url`, take the destination's mode and group and reach the disk, then take
+/// `url`, take the destination's permissions and reach the disk, then take
 /// the destination's name. The rename needs only the folder's write permission,
 /// so a file the user cannot write is refused first.
 ///
@@ -1218,9 +1218,10 @@ fn publish(temporary: &Path, url: &Path, absent: bool) -> Result<bool, StoreErro
     }
 }
 
-/// Gives the still-empty temporary file the destination's mode and group, so
-/// the rename does not widen a private file's access, drop its executable
-/// bits, or reset its group ownership.
+/// Gives the still-empty temporary file the destination's mode, group, ACL
+/// and user attributes, so the rename does not widen a private file's access,
+/// drop its executable bits, reset its group ownership or take the file from
+/// the people it is shared with.
 /// Windows has only a read-only flag, which would block removing a failed temp.
 fn adopt_permissions(temporary: &std::fs::File, destination: &Path) -> Result<(), StoreError> {
     #[cfg(not(unix))]
@@ -1241,10 +1242,39 @@ fn adopt_permissions(temporary: &std::fs::File, destination: &Path) -> Result<()
                 };
                 temporary
                     .set_permissions(metadata.permissions())
-                    .map_err(classify_io)
+                    .map_err(classify_io)?;
+                #[cfg(target_os = "linux")]
+                copy_extended_attributes(temporary, destination);
+                Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(classify_io(error)),
+        }
+    }
+}
+
+/// Copies the ACL and the `user.*` attributes, best effort: a filesystem
+/// without them has none to copy. The ACL comes after the mode, whose group
+/// bits stand for the ACL's mask and would open the file to its group.
+#[cfg(target_os = "linux")]
+fn copy_extended_attributes(temporary: &std::fs::File, destination: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    const ACL: &[u8] = b"system.posix_acl_access";
+    let Ok(path) = std::ffi::CString::new(destination.as_os_str().as_bytes()) else { return };
+    let read = |call: &dyn Fn(*mut u8, usize) -> isize| -> Option<Vec<u8>> {
+        let size = usize::try_from(call(std::ptr::null_mut(), 0)).ok()?;
+        let mut value = vec![0u8; size];
+        let size = usize::try_from(call(value.as_mut_ptr(), size)).ok()?;
+        value.truncate(size);
+        Some(value)
+    };
+    let names = read(&|buffer, size| unsafe { libc::listxattr(path.as_ptr(), buffer.cast(), size) }).unwrap_or_default();
+    for name in names.split(|byte| *byte == 0).filter(|name| *name == ACL || name.starts_with(b"user.")) {
+        let Ok(name) = std::ffi::CString::new(name) else { continue };
+        let value = read(&|buffer, size| unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), buffer.cast(), size) });
+        if let Some(value) = value {
+            unsafe { libc::fsetxattr(temporary.as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
         }
     }
 }

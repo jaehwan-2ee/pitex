@@ -2536,20 +2536,56 @@ impl TeXProjectResolver {
                 .map(|p| standardize(p.to_path_buf()))
                 .unwrap_or_default();
         };
+        // The home folder and what is above it are nobody's paper.
+        let home = dirs::home_dir().map(standardize);
+        let too_wide = |folder: &Path| {
+            folder == Path::new("/") || home.as_ref().is_some_and(|home| home.starts_with(folder))
+        };
+        let covering = |root: &Path, file: &Path| {
+            root.ancestors().find(|folder| file.starts_with(folder)).map(Path::to_path_buf).unwrap_or_default()
+        };
         let mut root = Self::canonical(&main)
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
-        let mut scope = self.dependencies(&main);
-        scope.insert(Self::canonical(selected));
-        for file in scope {
-            while !file.starts_with(&root) && root != Path::new("/") {
-                if !root.pop() {
-                    break;
-                }
+        for file in self.named_dependencies(&main) {
+            let wider = covering(&root, &file);
+            if wider == root || !too_wide(&wider) {
+                root = wider;
             }
         }
-        root
+        // The opened file is always inside, in its own folder if need be.
+        let selected = Self::canonical(selected);
+        root = covering(&root, &selected);
+        match selected.parent() {
+            Some(own) if too_wide(&root) => own.to_path_buf(),
+            _ => root,
+        }
+    }
+
+    /// What `main` reads, by the paths its folder has them under: a chapter
+    /// or bibliography that is a link stays where the link is.
+    fn named_dependencies(&mut self, main: &Path) -> Vec<PathBuf> {
+        let main = Self::canonical(main);
+        let base = main.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut named = Vec::new();
+        for file in self.dependencies(&main) {
+            let Some((_, parsed, scan)) = self.snapshot_entry(&file) else { continue };
+            let names: Vec<(String, &'static str)> = parsed
+                .includes
+                .iter()
+                .map(|include| (include.target.clone(), "tex"))
+                .chain(scan.extra_links.iter().cloned())
+                .chain(scan.import_links.iter().map(|(_, dir, name)| {
+                    (Path::new(dir).join(name).to_string_lossy().into_owned(), "tex")
+                }))
+                .collect();
+            let own = file.parent().filter(|own| own.starts_with(&base)).unwrap_or(&base);
+            named.extend(
+                names.iter().filter_map(|(name, ext)| Self::find_named(&[&base, own], name, ext)).map(|path| lexical(&path)),
+            );
+        }
+        named
     }
 }
 
@@ -4593,12 +4629,14 @@ impl WorkspaceModel {
             own.remove(&relative);
         }
         let snapshot = session.snapshot();
-        if observed_hash == snapshot.disk_baseline_hash || snapshot.conflict.is_some() {
+        // The disk came to hold exactly the text on screen: nothing to choose.
+        let same_text = snapshot.text == disk_text;
+        if observed_hash == snapshot.disk_baseline_hash || (snapshot.conflict.is_some() && !same_text) {
             return;
         }
         // Only clean sessions adopt disk changes automatically; unsaved edits
         // must never be silently dropped.
-        let adopt_disk = snapshot.save_state == DocumentSaveState::Clean;
+        let adopt_disk = snapshot.save_state == DocumentSaveState::Clean || same_text;
         if adopt_disk {
             if let Ok(updated) = session.apply(
                 DocumentMutation::ResolveConflict {

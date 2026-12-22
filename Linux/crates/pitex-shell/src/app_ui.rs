@@ -19181,6 +19181,73 @@ mod recovery_tests {
             .map(|session| { let s = session.snapshot(); (s.text.into(), s.save_state) })
     }
 
+    /// Two projects had unsaved text when Pitex ended: Later and Discard on
+    /// one go on to the other, and only Discard removes a copy.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn later_and_discard_go_on_to_the_next_project() {
+        use document_session_core::{Orphans, RecoveredBuffer, RecoveryStore};
+        let root = std::env::temp_dir().join(format!("pitex-recovery-two-{}", std::process::id()));
+        for (name, directory) in [("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data"), ("PI_CODING_AGENT_DIR", "pi")] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        let base = crate::buffer_recovery::recovery_base();
+        let crash = |project: &str| {
+            let folder = root.join(project);
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = project_core::ProjectFile {
+                document_id: tex_domain::StableDocumentID::new("main").unwrap(),
+                path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
+            };
+            let session = DocumentSession::new(&file, "saved\n".into(), None);
+            let revision = session.snapshot().revision;
+            session.apply(DocumentMutation::ReplaceText(format!("draft of {project}\n")), revision).unwrap();
+            let mut store = RecoveryStore::open(&base).unwrap();
+            store.record(&[RecoveredBuffer::of(&folder, &session.snapshot()).unwrap()]).unwrap();
+        };
+        crash("alpha");
+        crash("beta");
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.RecoveryTwoProjects").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "recovery-two-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        // The project the prompt on screen names.
+        let asked = |others: &[&str]| {
+            let context = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                let found = dialogs().into_iter().find_map(|dialog| {
+                    let detail = dialog.property::<Option<String>>("secondary-text").unwrap_or_default();
+                    let project = ["alpha", "beta"].into_iter().find(|name| detail.contains(&*root.join(name).to_string_lossy()))?;
+                    (!others.contains(&project)).then_some((project, dialog))
+                });
+                if let Some(found) = found {
+                    return found;
+                }
+                assert!(std::time::Instant::now() < deadline, "no prompt for another project than {others:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (first, dialog) = asked(&[]);
+        dialog.response(gtk4::ResponseType::Cancel);
+        let (second, dialog) = asked(&[first]);
+        dialog.response(gtk4::ResponseType::Reject);
+        while glib::MainContext::default().pending() {
+            glib::MainContext::default().iteration(false);
+        }
+        assert!(dialogs().is_empty(), "each project is asked about once");
+        let left: Vec<String> = Orphans::find(&base, None).buffers.iter().map(|b| b.text.to_string()).collect();
+        assert_eq!(left, [format!("draft of {first}\n")], "{second} was discarded");
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A window killed with unsaved edits in two files; the next launch
     /// offers them, restores both as unsaved edits without touching the
     /// files, and a launch after saving offers nothing.

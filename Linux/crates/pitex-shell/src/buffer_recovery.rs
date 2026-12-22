@@ -316,7 +316,9 @@ impl AppState {
     }
 }
 
-/// Asks whether to restore the first crashed project's unsaved buffers.
+/// Asks whether to restore the first crashed project's unsaved buffers, then
+/// about the next project until one is restored into this window. The rest
+/// waits for the next empty window.
 #[allow(deprecated)]
 fn offer(mut orphans: Orphans) {
     let Some(root) = orphans.buffers.first().map(|buffer| buffer.root.clone()) else { return };
@@ -370,8 +372,9 @@ fn offer(mut orphans: Orphans) {
                         eprintln!("pitex: could not discard a recovery copy: {error}");
                     }
                 }
+                offer(orphans);
             }
-            _ => {}
+            _ => offer(orphans),
         }
     });
     dialog.present();
