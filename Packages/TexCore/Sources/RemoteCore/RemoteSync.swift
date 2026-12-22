@@ -572,7 +572,19 @@ public actor RemoteSync {
     /// (the app targets `Mac/`) can read them synchronously; inside the
     /// module `let` already is.
     public nonisolated let mirror: RemoteMirror
-    public nonisolated let client: SSHClient
+    public nonisolated var client: SSHClient {
+        clientBox.lock.lock()
+        defer { clientBox.lock.unlock() }
+        return clientBox.client
+    }
+    /// R11M-21: `shared(for:)` swaps the client when the connection was
+    /// added again with other details (another key), keeping this engine.
+    private final class ClientBox: @unchecked Sendable {
+        let lock = NSLock()
+        var client: SSHClient
+        init(_ client: SSHClient) { self.client = client }
+    }
+    private nonisolated let clientBox: ClientBox
     private let gate: (any MirrorWriteGate)?
     private var manifest: [String: String]
     /// Paths changed on both sides, kept here so every window sharing the
@@ -618,7 +630,7 @@ public actor RemoteSync {
 
     public init(mirror: RemoteMirror, client: SSHClient, gate: (any MirrorWriteGate)? = nil) {
         self.mirror = mirror
-        self.client = client
+        clientBox = ClientBox(client)
         self.gate = gate
         manifest = (try? Data(contentsOf: mirror.manifestURL))
             .flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
@@ -687,10 +699,27 @@ public actor RemoteSync {
         let key = mirror.directory.standardizedFileURL.path
         registry.lock.lock()
         defer { registry.lock.unlock() }
-        if let engine = registry.engines[key] { return engine }
+        if let engine = registry.engines[key] {
+            engine.rebind(to: mirror.project.connection)
+            return engine
+        }
         let engine = RemoteSync(mirror: mirror, client: SSHClient(connection: mirror.project.connection), gate: gate)
         registry.engines[key] = engine
         return engine
+    }
+
+    /// Takes `connection` unless its ssh settings are those in use (its
+    /// saved `id` does not count).
+    private nonisolated func rebind(to connection: SSHConnection) {
+        clientBox.lock.lock()
+        defer { clientBox.lock.unlock() }
+        let old = clientBox.client
+        let current = old.connection
+        guard current.name != connection.name || current.destination != connection.destination
+                || current.user != connection.user || current.port != connection.port
+                || current.identityFile != connection.identityFile else { return }
+        clientBox.client = SSHClient(connection: connection, sshExecutable: old.sshExecutable,
+                                     controlDirectory: old.controlDirectory, extraArguments: old.extraArguments)
     }
 
     private var remoteRoot: String { mirror.project.remoteRoot }

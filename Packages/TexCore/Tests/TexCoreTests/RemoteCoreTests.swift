@@ -360,6 +360,22 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertNil(RemoteMirror.containing(URL(fileURLWithPath: "/tmp/elsewhere.tex"), store: store))
     }
 
+    /// R11M-21: a connection removed and added again with another key
+    /// reaches the device with the new key at once, not after a relaunch,
+    /// and windows on the folder still share one engine.
+    func testSharedEngineTakesAConnectionReAddedWithAnotherKey() throws {
+        let store = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-rebind-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: store) }
+        let one = SSHConnection(name: "lab", destination: "lab.example", user: "me", identityFile: "/keys/one")
+        let two = SSHConnection(name: "lab", destination: "lab.example", user: "me", identityFile: "/keys/two")
+        let first = RemoteSync.shared(for: try RemoteMirror.prepare(for: RemoteProject(connection: one, remoteRoot: "/paper"), store: store))
+        XCTAssertEqual(first.client.connection.identityFile, "/keys/one")
+        let mirror = try RemoteMirror.prepare(for: RemoteProject(connection: two, remoteRoot: "/paper"), store: store)
+        let second = RemoteSync.shared(for: try XCTUnwrap(RemoteMirror.containing(mirror.root, store: store)))
+        XCTAssertEqual(second.client.connection.identityFile, "/keys/two")
+        XCTAssertTrue(first === second)
+    }
+
     // MARK: - git on the device
 
     func testGitExecArguments() {
