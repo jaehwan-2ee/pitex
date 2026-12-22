@@ -130,15 +130,24 @@ fn write_file(target: &Path, header: &[u8; BLOCK], data: &mut impl Read, sparse_
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, number(&header[100..108]) as u32 & 0o777);
     let mut file = options.open(target)?;
-    match sparse_size {
-        None => drop(io::copy(data, &mut file)?),
-        Some(size) => {
-            file.set_len(size)?;
-            for (offset, length) in sparse_map(data)? {
-                file.seek(SeekFrom::Start(offset))?;
-                io::copy(&mut data.by_ref().take(length), &mut file)?;
+    let written = (|| -> io::Result<()> {
+        match sparse_size {
+            None => drop(io::copy(data, &mut file)?),
+            Some(size) => {
+                file.set_len(size)?;
+                for (offset, length) in sparse_map(data)? {
+                    file.seek(SeekFrom::Start(offset))?;
+                    io::copy(&mut data.by_ref().take(length), &mut file)?;
+                }
             }
         }
+        Ok(())
+    })();
+    if written.is_err() {
+        // Part of a file must never pass for all of it.
+        drop(file);
+        let _ = std::fs::remove_file(target);
+        return written;
     }
     let modified = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(number(&header[136..148])));
     if let Some(modified) = modified {
@@ -307,6 +316,35 @@ mod tests {
         assert!(std::fs::symlink_metadata(inside.join("dir")).unwrap().is_dir());
         assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 1);
         assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 1);
+    }
+
+    /// A name this computer cannot hold (a long decomposed Korean title, as
+    /// a Mac stores it) is left out, and so is a file that could only be
+    /// written in part; the entries around them arrive.
+    #[test]
+    fn an_entry_that_cannot_be_written_leaves_the_others() {
+        let scratch = Scratch::new("too-long");
+        // Over ext4's 255 bytes and NTFS's 255 UTF-16 units alike.
+        let long = format!("refs/{}.pdf", "\u{1112}\u{1161}\u{11ab}".repeat(90));
+        let mut archive = Vec::new();
+        append_file(&mut archive, "main.tex", 0o644, 0, b"main");
+        append_file(&mut archive, &long, 0o644, 0, b"PDF");
+        // A file with holes whose map of regions is damaged.
+        let records = ["GNU.sparse.realsize=4096", "GNU.sparse.name=holes.dat"]
+            .map(|record| {
+                let length = (1..).find(|n: &usize| n.to_string().len() + record.len() + 2 == *n).unwrap();
+                format!("{length} {record}\n")
+            })
+            .concat();
+        append_entry(&mut archive, b"pax", b'x', 0o644, 0, records.as_bytes());
+        append_entry(&mut archive, b"holes.dat", b'0', 0o644, 0, b"zz\n");
+        append_file(&mut archive, "a.tex", 0o644, 0, b"a");
+        finish(&mut archive);
+        unpack(&mut archive.as_slice(), &|_| true, &scratch.0).unwrap();
+        assert_eq!(std::fs::read(scratch.0.join("main.tex")).unwrap(), b"main");
+        assert_eq!(std::fs::read(scratch.0.join("a.tex")).unwrap(), b"a");
+        assert!(std::fs::read(scratch.0.join(&long)).is_err());
+        assert!(!scratch.0.join("holes.dat").exists(), "a file written in part is left out");
     }
 
     #[test]

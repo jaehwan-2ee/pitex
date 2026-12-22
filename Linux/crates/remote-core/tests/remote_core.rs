@@ -167,6 +167,23 @@ fn include_glob_and_missing_config() {
     assert!(SshConfigParser::matches("h?st", "host"));
 }
 
+/// ssh reads its config as bytes: one comment in a legacy encoding (EUC-KR
+/// here), in the config or a file it includes, hides no host.
+#[test]
+fn a_config_comment_that_is_not_utf8_hides_no_host() {
+    let directory = TempDir::new("ssh-euc");
+    std::fs::create_dir_all(directory.path()).unwrap();
+    let comment = b"# \xbf\xac\xb1\xb8\xbd\xc7 \xbc\xad\xb9\xf6\n";
+    std::fs::write(directory.join("extra.conf"), [&comment[..], b"Host cluster\n"].concat()).unwrap();
+    let main = directory.join("config");
+    let text = format!("Include {}/extra.conf\nHost lab\n  HostName 10.0.0.5\n", directory.path().display());
+    std::fs::write(&main, [&comment[..], text.as_bytes()].concat()).unwrap();
+    let hosts = SshConfigParser::load_hosts(&main);
+    let aliases: Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
+    assert_eq!(aliases, ["cluster", "lab"]);
+    assert_eq!(hosts[1].host_name.as_deref(), Some("10.0.0.5"));
+}
+
 // ─── connection and argv ──
 
 #[test]
@@ -219,6 +236,73 @@ fn arguments_quote_the_script_and_keep_destination_after_double_dash() {
     assert!(SshClient::new(SshConnection::new("x", "-x", None, None, None))
         .arguments("true", &[], false)
         .is_err());
+}
+
+/// A host whose config entry starts tmux (`RemoteCommand`) still runs
+/// Pitex's commands: the real ssh gets past its option check and reaches
+/// the (failing) proxy, so nothing leaves this machine.
+#[cfg(unix)]
+#[test]
+fn a_host_with_a_remote_command_still_runs_commands() {
+    let ssh = PathBuf::from("/usr/bin/ssh");
+    if !ssh.exists() {
+        return;
+    }
+    let directory = TempDir::new("remote-command");
+    let config = directory.join("config");
+    write(&config, "Host lab\n  ProxyCommand false\n  RequestTTY yes\n  RemoteCommand tmux new -A -s main\n");
+    let mut client = SshClient::new(SshConnection::new("lab", "lab", None, None, None));
+    client.ssh_executable = ssh;
+    client.control_directory = None;
+    client.extra_arguments = vec!["-F".into(), config.to_str().unwrap().into()];
+    let error = client.check().unwrap_err().to_string();
+    assert!(!error.contains("Cannot execute command-line and remote command"), "{error}");
+    let terminal = RemoteSync::new(
+        RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), "/srv/paper"), &directory.join("store")).unwrap(),
+        client,
+        None,
+    )
+    .interactive_shell_command(None, remote_core::LocalShell::Posix)
+    .unwrap();
+    assert!(terminal.contains("'-o' 'RemoteCommand=none'"), "{terminal}");
+}
+
+/// What ssh says last is why it failed: not the first line of a changed
+/// host key's warning box or of a login banner.
+#[cfg(unix)]
+#[test]
+fn an_ssh_failure_names_its_reason() {
+    let directory = TempDir::new("ssh-reason");
+    std::fs::create_dir_all(directory.path()).unwrap();
+    let changed_key = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+                       @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+                       @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+                       IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!\n\
+                       Offending ED25519 key in /home/me/.ssh/known_hosts:3\n\
+                       Host key verification failed.\r\n";
+    let banner = "***************************************************\n\
+                  *  University cluster. Authorised use only.        *\n\
+                  ***************************************************\n\
+                  alice@lab: Permission denied (publickey).\n";
+    let plain = "ssh: connect to host lab port 22: Connection refused\n";
+    for (index, (stderr, reason)) in [
+        (changed_key, "Host key verification failed."),
+        (banner, "alice@lab: Permission denied (publickey)."),
+        (plain, "ssh: connect to host lab port 22: Connection refused"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = directory.join(&format!("stderr-{index}"));
+        write(&text, stderr);
+        let executable = directory.join(&format!("ssh-{index}"));
+        write_test_executable(&executable, &format!("#!/bin/sh\ncat {} >&2\nexit 255\n", SshClient::quote(text.to_str().unwrap())), 0o700);
+        let mut client = SshClient::new(SshConnection::new("lab", "lab", None, None, None));
+        client.ssh_executable = executable;
+        client.control_directory = None;
+        let client = transport(client);
+        assert_eq!(client.check().unwrap_err().to_string(), format!("Could not connect over SSH: {reason}"));
+    }
 }
 
 #[cfg(unix)]
@@ -734,6 +818,121 @@ fn git_command_waits_for_mirror_transfer() {
     assert!(git_started.exists());
 }
 
+/// A local-shell client whose device user has `home` and logs in with
+/// bash, so `home/.bash_profile` runs before login-shell commands. None
+/// without bash.
+#[cfg(unix)]
+fn login_shell_client(directory: &TempDir, home: &Path) -> Option<SshClient> {
+    if !Path::new("/bin/bash").exists() {
+        return None;
+    }
+    let executable = directory.join("ssh-login");
+    write_test_executable(
+        &executable,
+        &format!(
+            "#!/bin/sh\nexport HOME={} SHELL=/bin/bash GIT_CONFIG_NOSYSTEM=1\nunset GIT_SSH GIT_SSH_COMMAND\n\
+             for argument do command=$argument; done\nexec /bin/sh -c \"exec $command\"\n",
+            SshClient::quote(home.to_str().unwrap())
+        ),
+        0o700,
+    );
+    let mut client = SshClient::new(SshConnection::new("lab", "lab", None, None, None));
+    client.ssh_executable = executable;
+    client.control_directory = None;
+    Some(transport(client))
+}
+
+#[cfg(unix)]
+fn git_in(dir: &Path, args: &[&str]) {
+    let status = Command::new("git").args(args).current_dir(dir).env("GIT_CONFIG_NOSYSTEM", "1").status().unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// A login profile that prints (`module load` on a cluster), with or
+/// without a final newline, adds nothing to what Git sends back: the Git
+/// panel's frames, a file's HEAD bytes for the gutter, and `which`.
+#[cfg(unix)]
+#[test]
+fn a_login_profile_that_prints_leaves_git_output_alone() {
+    let directory = TempDir::new("noisy-profile");
+    let repo = directory.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let bytes: &[u8] = b"line\r\n\0binary\xff\nno final newline";
+    std::fs::write(repo.join("data.bin"), bytes).unwrap();
+    git_in(&repo, &["init", "-q"]);
+    git_in(&repo, &["add", "data.bin"]);
+    git_in(&repo, &["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "-m", "x"]);
+    let home = directory.join("home");
+    for profile in ["echo 'Loading texlive/2026'\n", "printf 'quota 42%%'\n"] {
+        write(&home.join(".bash_profile"), profile);
+        let Some(client) = login_shell_client(&directory, &home) else { return };
+        let frames = client.read_git_state(repo.to_str().unwrap()).unwrap();
+        assert_eq!(frames.len(), 3, "{profile}");
+        assert_eq!(frames[0].stdout_text().trim(), std::fs::canonicalize(&repo).unwrap().to_str().unwrap());
+        let head = client.run_git(repo.to_str().unwrap(), &["show".into(), "HEAD:./data.bin".into()]).unwrap();
+        assert_eq!(head.status, 0, "{}", head.stderr_text());
+        assert_eq!(head.standard_output, bytes, "{profile}");
+        let git = client.which("git").unwrap().unwrap();
+        assert!(git.starts_with('/') && git.ends_with("/git"), "{git:?}");
+    }
+}
+
+/// Git on the device reaches the remote with the ssh command git itself
+/// would use there — `GIT_SSH_COMMAND`, else `core.sshCommand` (a deploy
+/// key), else `GIT_SSH`, else `ssh` — still in batch mode, with quoted
+/// values and spaces intact.
+#[cfg(unix)]
+#[test]
+fn git_on_the_device_uses_the_ssh_command_git_would_pick() {
+    let directory = TempDir::new("git-ssh-command");
+    let repo = directory.join("repo");
+    let bin = directory.join("bin dir");
+    let log = directory.join("ssh.log");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["ssh", "deploy-ssh", "env-ssh", "plain ssh"] {
+        write_test_executable(
+            &bin.join(name),
+            &format!(
+                "#!/bin/sh\nline=\"${{0##*/}}\"\nfor a do line=\"$line|$a\"; done\nprintf '%s\\n' \"$line\" >> {}\nexit 1\n",
+                SshClient::quote(log.to_str().unwrap())
+            ),
+            0o755,
+        );
+    }
+    git_in(&repo, &["init", "-q"]);
+    git_in(&repo, &["remote", "add", "origin", "git@example.invalid:me/paper.git"]);
+    let quoted_bin = SshClient::quote(bin.to_str().unwrap());
+    let home = directory.join("home");
+    let path = format!("export PATH={quoted_bin}:$PATH\n");
+    let deploy = format!("{quoted_bin}/deploy-ssh -i '/k/my key'");
+    let cases = [
+        (format!("{path}export GIT_SSH_COMMAND=\"{quoted_bin}/env-ssh -F '/k/a b'\"\n"), true, "env-ssh|-F|/k/a b|"),
+        (path.clone(), true, "deploy-ssh|-i|/k/my key|"),
+        (format!("{path}export GIT_SSH={}\n", SshClient::quote(bin.join("plain ssh").to_str().unwrap())), false, "plain ssh|"),
+        (path.clone(), false, "ssh|"),
+    ];
+    for (profile, configured, expected) in cases {
+        let _ = std::fs::remove_file(&log);
+        write(&home.join(".bash_profile"), &profile);
+        if configured {
+            git_in(&repo, &["config", "core.sshCommand", &deploy]);
+        } else {
+            let _ = Command::new("git").args(["config", "--unset", "core.sshCommand"]).current_dir(&repo).status();
+        }
+        let Some(client) = login_shell_client(&directory, &home) else { return };
+        let result = client.run_git(repo.to_str().unwrap(), &["ls-remote".into(), "origin".into()]).unwrap();
+        assert_ne!(result.status, 0);
+        let used = read(&log).unwrap_or_default();
+        let reached = |line: &&str| {
+            line.starts_with(expected)
+                && line.contains("|-o|BatchMode=yes|")
+                && line.ends_with("|git@example.invalid|git-upload-pack 'me/paper.git'")
+        };
+        assert!(used.lines().any(|line| reached(&line)), "expected {expected:?} in {used:?}");
+    }
+}
+
 /// PITEX_TEST_SSH_SESSION=1 runs the fixture clients over persistent
 /// sessions: the same suite then checks both transports.
 #[cfg(unix)]
@@ -865,6 +1064,55 @@ fn clean_bookkeeping_follows_what_is_still_here() {
     assert_eq!(report.downloaded, ["out/main.pdf"]);
     assert_eq!(report.deleted, ["main.log"]);
     assert!(!mirror.root().join("main.log").exists());
+}
+
+/// Clean while the device cannot be reached: the outputs removed here
+/// leave the records anyway, so the device's next build downloads them
+/// instead of turning them into conflicts, and nothing made here goes.
+#[cfg(unix)]
+#[test]
+fn clean_while_the_device_is_unreachable_leaves_no_conflicts() {
+    let directory = TempDir::new("clean-offline");
+    let remote = directory.join("remote");
+    for (name, text) in [("main.tex", "\\include{ch1}\n"), ("ch1.tex", "one\n"), ("main.pdf", "P1"), ("main.aux", "A1"), ("ch1.aux", "C1")] {
+        write(&remote.join(name), text);
+    }
+    let offline = directory.join("offline");
+    let executable = directory.join("ssh-offline");
+    write_test_executable(
+        &executable,
+        &format!(
+            "#!/bin/sh\nif [ -e {} ]; then echo 'ssh: connect to host lab port 22: Network is unreachable' >&2; exit 255; fi\n\
+             for argument do command=$argument; done\nexec /bin/sh -c \"exec $command\"\n",
+            SshClient::quote(offline.to_str().unwrap())
+        ),
+        0o700,
+    );
+    let mut client = SshClient::new(SshConnection::new("lab", "lab", None, None, None));
+    client.ssh_executable = executable;
+    client.control_directory = None;
+    let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()), &directory.join("store")).unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    let outputs = ["main.pdf", "main.aux", "ch1.aux"].map(String::from);
+    for output in &outputs {
+        std::fs::remove_file(mirror.root().join(output)).unwrap();
+    }
+    write(&offline, "");
+    let error = sync.remove_build_outputs(&outputs).unwrap_err().to_string();
+    assert!(error.contains("Network is unreachable"), "{error}");
+    std::fs::remove_file(&offline).unwrap();
+    for (name, text) in [("main.pdf", "P2"), ("main.aux", "A2"), ("ch1.aux", "C2")] {
+        write(&remote.join(name), text);
+    }
+    write(&mirror.root().join("notes.tex"), "mine\n");
+    let report = sync.pull().unwrap();
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(report.downloaded, ["ch1.aux", "main.aux", "main.pdf"]);
+    assert!(report.deleted.is_empty(), "{:?}", report.deleted);
+    assert_eq!(read(&mirror.root().join("main.pdf")).as_deref(), Some("P2"));
+    assert_eq!(read(&mirror.root().join("notes.tex")).as_deref(), Some("mine\n"));
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("\\include{ch1}\n"));
 }
 
 /// R5M-02: fetch reports the file it placed in the mirror by identity:
@@ -1231,6 +1479,70 @@ fn hash_paths_skips_a_file_deleted_since_the_listing() {
     assert_eq!(hashes.keys().collect::<Vec<_>>(), ["main.tex"]);
 }
 
+/// A client whose device runs `shim` in place of `tool`: `shim` runs first
+/// when the tool is handed `ckpt.tmp`, then the real tool.
+#[cfg(unix)]
+fn shimmed_client(directory: &TempDir, tool: &str, shim: &str) -> Option<SshClient> {
+    let real = Command::new("/bin/sh").args(["-c", "command -v \"$1\"", "sh", tool]).output().unwrap();
+    let real = String::from_utf8(real.stdout).unwrap().trim().to_string();
+    if !real.starts_with('/') {
+        return None;
+    }
+    let shims = directory.join("shims");
+    std::fs::create_dir_all(&shims).unwrap();
+    write_test_executable(
+        &shims.join(tool),
+        &format!("#!/bin/sh\ncase \" $* \" in *ckpt.tmp*) {shim} ;; esac\nexec {real} \"$@\"\n"),
+        0o700,
+    );
+    let executable = directory.join("ssh-shimmed");
+    write_test_executable(
+        &executable,
+        &format!(
+            "#!/bin/sh\nfor argument do command=$argument; done\nPATH={}:$PATH exec /bin/sh -c \"exec $command\"\n",
+            SshClient::quote(shims.to_str().unwrap())
+        ),
+        0o700,
+    );
+    let mut client = SshClient::new(SshConnection::new("lab", "lab", None, None, None));
+    client.ssh_executable = executable;
+    client.control_directory = None;
+    Some(transport(client))
+}
+
+/// A temporary file a job on the device removes while the device lists or
+/// hashes the folder is absent; the rest of the pull goes on. A hasher that
+/// fails another way still fails the pull, and nothing here goes.
+#[cfg(unix)]
+#[test]
+fn a_file_that_vanishes_while_the_device_lists_it_is_absent() {
+    for tool in ["stat", "sha256sum"] {
+        let directory = TempDir::new(&format!("vanish-{tool}"));
+        let remote = directory.join("remote");
+        for name in ["main.tex", "a.tex", "ckpt.tmp"] {
+            write(&remote.join(name), name);
+        }
+        let remove = format!("rm -f {}", SshClient::quote(remote.join("ckpt.tmp").to_str().unwrap()));
+        let Some(client) = shimmed_client(&directory, tool, &remove) else { return };
+        let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()), &directory.join("store")).unwrap();
+        let report = RemoteSync::new(mirror.clone(), client, None).pull().unwrap();
+        assert_eq!(report.downloaded, ["a.tex", "main.tex"], "{tool}");
+        assert!(report.failed.is_empty(), "{tool}: {:?}", report.failed);
+        assert!(!mirror.root().join("ckpt.tmp").exists());
+    }
+    let directory = TempDir::new("vanish-killed");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "v1");
+    let Some(client) = shimmed_client(&directory, "sha256sum", "kill -KILL $$") else { return };
+    let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()), &directory.join("store")).unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    write(&remote.join("main.tex"), "v2");
+    write(&remote.join("ckpt.tmp"), "x");
+    assert!(sync.pull().is_err());
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("v1"));
+}
+
 /// A file changed within the device's last seconds can still change again
 /// in the same timestamp tick: its stat is not trusted on the next pull.
 #[cfg(unix)]
@@ -1497,6 +1809,47 @@ fn pull_keeps_a_local_file_it_cannot_hash() {
     assert!(report.downloaded.is_empty());
     assert_eq!(std::fs::metadata(&big).unwrap().len(), RemoteSyncRules::MAXIMUM_FILE_SIZE);
     assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+}
+
+/// A synced file the device replaced with a link: an edit to it is a file
+/// Save could not upload, never a conflict, and a conflict recorded for it
+/// before the change settles with "Keep mine". The draft is never lost and
+/// never looks uploaded.
+#[cfg(unix)]
+#[test]
+fn a_file_the_device_turned_into_a_link_is_not_uploaded_and_settles() {
+    let directory = TempDir::new("device-link");
+    let remote = directory.join("remote");
+    write(&remote.join("refs.bib"), "@book{a}\n");
+    write(&remote.join("main.tex"), "main\n");
+    let (mirror, sync) = pulled_mirror(&directory, &remote);
+    write(&directory.join("shared.bib"), "@book{a}\n");
+    let link = || {
+        std::fs::remove_file(remote.join("refs.bib")).unwrap();
+        std::os::unix::fs::symlink(directory.join("shared.bib"), remote.join("refs.bib")).unwrap();
+    };
+    link();
+    assert!(sync.pull().unwrap().conflicts.is_empty());
+    let mine = "@book{a}\n@book{mine}\n";
+    write(&mirror.root().join("refs.bib"), mine);
+    for _ in 0..2 {
+        let error = sync.push().unwrap_err().to_string();
+        assert!(error.contains("Could not upload refs.bib"), "{error}");
+        assert!(sync.pull().unwrap().conflicts.is_empty());
+    }
+
+    // A file again on the device, changed on both sides, then a link again.
+    std::fs::remove_file(remote.join("refs.bib")).unwrap();
+    write(&remote.join("refs.bib"), "@book{a}\n@book{theirs}\n");
+    assert_eq!(sync.pull().unwrap().conflicts, ["refs.bib"]);
+    link();
+    assert_eq!(sync.pull().unwrap().conflicts, ["refs.bib"]);
+    assert_eq!(sync.accept_local_conflict("refs.bib").unwrap(), Vec::<String>::new());
+    assert!(sync.pull().unwrap().conflicts.is_empty());
+    let error = sync.push().unwrap_err().to_string();
+    assert!(error.contains("Could not upload refs.bib"), "{error}");
+    assert_eq!(read(&mirror.root().join("refs.bib")).as_deref(), Some(mine));
+    assert_eq!(read(&directory.join("shared.bib")).as_deref(), Some("@book{a}\n"));
 }
 
 /// A file of 50 MB or more can never be uploaded, so it never stops its
@@ -2526,6 +2879,55 @@ fn remote_build_preserves_external_mirror_edit_on_output_conflict() {
     );
 }
 
+/// A failed device build leaves its partial PDF on the device and its
+/// rollback puts the PDF from before it back here. That copy is no edit:
+/// Save does not upload it over the device's newer one, and the device's
+/// next build downloads without a conflict. A PDF replaced by hand goes up.
+#[cfg(unix)]
+#[test]
+fn an_output_put_back_after_a_failed_build_is_not_an_edit() {
+    let directory = TempDir::new("restored-output");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    write(&remote.join("main.pdf"), "%PDF-first");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()), &directory.join("store")).unwrap();
+    let sync = Arc::new(RemoteSync::new(mirror.clone(), client, None));
+    sync.pull().unwrap();
+    let local_pdf = mirror.root().join("main.pdf");
+    let executor = RemoteBuildExecutor::new(sync.clone());
+    executor.set_outputs(vec!["main.pdf".to_string()], Some("main.pdf".to_string()));
+    let plan = build_core::DirectCommandPlan::new(
+        "/bin/sh",
+        vec!["-c".to_string(), "printf '%s' '%PDF-second, partial' > main.pdf; exit 1".to_string()],
+        build_core::WorkingDirectoryPolicy::ProjectRoot,
+        build_core::EnvironmentPolicy::Inherit { overrides: HashMap::new() },
+    )
+    .unwrap();
+    let request = build_core::BuildProcessRequest {
+        build_id: build_core::BuildID::new("failed").unwrap(),
+        stage_index: 0,
+        command: build_core::BuildProcessCommand::Direct(plan),
+        project_root: mirror.root(),
+        source_directory: mirror.root(),
+    };
+    let result = build_core::BuildProcessExecuting::execute(&executor, &request, &mut |_| {}).unwrap();
+    assert_eq!(result.exit_code, 1);
+    assert_eq!(read(&local_pdf).as_deref(), Some("%PDF-second, partial"));
+    // What the build's rollback does after the failed stage.
+    write(&local_pdf, "%PDF-first");
+    assert!(sync.push().unwrap().uploaded.is_empty());
+    assert_eq!(read(&remote.join("main.pdf")).as_deref(), Some("%PDF-second, partial"));
+    assert!(sync.pull().unwrap().downloaded.is_empty(), "the last good PDF stays here");
+    write(&remote.join("main.pdf"), "%PDF-third, built in a terminal there");
+    let report = sync.pull().unwrap();
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(report.downloaded, ["main.pdf"]);
+    write(&local_pdf, "%PDF-replaced by hand");
+    assert_eq!(sync.push().unwrap().uploaded, ["main.pdf"]);
+    assert_eq!(read(&remote.join("main.pdf")).as_deref(), Some("%PDF-replaced by hand"));
+}
+
 /// R8LW-07: a pull during a remote build (from the Git panel) writes the
 /// half-written output into the mirror with its manifest hash. That copy is
 /// the sync's, not the user's edit, so the finished output replaces it.
@@ -2618,6 +3020,41 @@ fn pull_mirrors_empty_remote_folder_and_create_directory_adopts_existing_remote_
     assert!(mirror.root().join("tables").is_dir());
     // Creating it again when already present in the mirror still refuses.
     assert!(sync.create_directory("tables").is_err());
+}
+
+/// An empty folder the device removed or renamed leaves the local copy
+/// too, nested ones included, after a relaunch as well. A folder made only
+/// here, or one that holds a file here, stays.
+#[cfg(unix)]
+#[test]
+fn an_empty_folder_gone_on_the_device_goes_here_too() {
+    let directory = TempDir::new("gone-folders");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    for dir in ["figs/old", "data", "notes", "later"] {
+        std::fs::create_dir_all(remote.join(dir)).unwrap();
+    }
+    let (mirror, sync) = pulled_mirror(&directory, &remote);
+    let here = |dir: &str| mirror.root().join(dir).is_dir();
+    assert!(here("figs/old") && here("data") && here("notes"));
+    std::fs::create_dir_all(mirror.root().join("mine")).unwrap();
+    write(&mirror.root().join("notes/draft.tex"), "mine\n");
+    std::fs::remove_dir_all(remote.join("figs")).unwrap();
+    std::fs::rename(remote.join("data"), remote.join("data2")).unwrap();
+    std::fs::remove_dir(remote.join("notes")).unwrap();
+    let report = sync.pull().unwrap();
+    assert!(report.failed.is_empty() && report.conflicts.is_empty(), "{report:?}");
+    assert!(!here("figs") && !here("data") && here("data2"));
+    assert!(here("mine"), "a folder made here stays");
+    assert_eq!(read(&mirror.root().join("notes/draft.tex")).as_deref(), Some("mine\n"));
+    sync.create_directory("figs").unwrap();
+    assert!(remote.join("figs").is_dir());
+    // After a relaunch the engine still knows which folders came from the device.
+    drop(sync);
+    std::fs::remove_dir(remote.join("later")).unwrap();
+    let sync = RemoteSync::new(mirror.clone(), local_shell_client(&directory), None);
+    sync.pull().unwrap();
+    assert!(!here("later") && here("mine") && here("figs"));
 }
 
 /// R6-22: Pull resolves file<->folder type changes when the local entry is
@@ -2766,11 +3203,57 @@ fn upload_rejects_file_that_exceeds_size_limit() {
     assert!(!remote.join("big.bin").exists());
 }
 
-/// R6B-57: A mid-pull device edit that causes a hash mismatch is reported in
-/// SyncReport::failed instead of returning a clean Synced report.
+/// A file written again while its upload runs (two TODOs ticked in a row):
+/// the first upload reports what it sent as uploaded, and the second
+/// write goes with the next one.
 #[cfg(unix)]
 #[test]
-fn pull_reports_partial_failure_on_mid_pull_device_edit() {
+fn a_file_written_again_during_its_upload_is_not_reported_as_failed() {
+    use std::time::{Duration, Instant};
+    let directory = TempDir::new("rewrite-during-upload");
+    let remote = directory.join("remote");
+    write(&remote.join("chap.tex"), "% TODO: one\n% TODO: two\n");
+    let (uploading, release) = (directory.join("uploading"), directory.join("release"));
+    let quote = |path: &Path| SshClient::quote(path.to_str().unwrap());
+    let executable = directory.join("ssh-slow-upload");
+    write_test_executable(&executable, &format!(
+        "#!/bin/sh\nfor argument do command=$argument; done\n\
+         case \"$command\" in *'tar -xf - -C'*) : > {}; n=0; while [ ! -f {} ]; do\n\
+         n=$((n+1)); [ \"$n\" -lt 500 ] || exit 9; sleep 0.02; done ;; esac\n\
+         exec /bin/sh -c \"exec $command\"\n",
+        quote(&uploading), quote(&release),
+    ), 0o700);
+    let mut client = SshClient::new(SshConnection::new("lab", "lab", None, None, None));
+    client.ssh_executable = executable;
+    client.control_directory = None;
+    let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()), &directory.join("store")).unwrap();
+    let sync = Arc::new(RemoteSync::new(mirror.clone(), client, None));
+    sync.pull().unwrap();
+    let file = mirror.root().join("chap.tex");
+    write(&file, "% DONE: one\n% TODO: two\n");
+    let worker = sync.clone();
+    let first = std::thread::spawn(move || worker.push_paths(&["chap.tex".into()]));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !uploading.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(uploading.exists(), "the upload never started");
+    write(&file, "% DONE: one\n% DONE: two\n");
+    write(&release, "");
+    let report = first.join().unwrap().unwrap();
+    assert_eq!(report.uploaded, ["chap.tex"]);
+    assert_eq!(read(&remote.join("chap.tex")).as_deref(), Some("% DONE: one\n% TODO: two\n"));
+    assert_eq!(sync.push_paths(&["chap.tex".into()]).unwrap().uploaded, ["chap.tex"]);
+    assert_eq!(read(&remote.join("chap.tex")).as_deref(), Some("% DONE: one\n% DONE: two\n"));
+}
+
+/// A file the device rewrites while the pull reads it (a log a job keeps
+/// writing) is not placed and is taken by the next pull; it is no failed
+/// transfer, so the sync is not partial and the project does not look
+/// offline.
+#[cfg(unix)]
+#[test]
+fn a_file_rewritten_while_it_is_read_waits_for_the_next_pull() {
     let directory = TempDir::new("r6b-57-torn-partial");
     let remote = directory.join("remote");
     write(&remote.join("main.tex"), "base");
@@ -2788,8 +3271,9 @@ fn pull_reports_partial_failure_on_mid_pull_device_edit() {
     write(&arm, "");
     let report = sync.pull().unwrap();
     assert!(report.downloaded.is_empty());
-    assert_eq!(report.failed, ["main.tex"]);
-    assert!(report.is_partial());
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(!report.is_partial());
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("base"));
 
     let report2 = sync.pull().unwrap();
     assert_eq!(report2.downloaded, ["main.tex"]);

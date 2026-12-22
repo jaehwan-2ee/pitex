@@ -1257,8 +1257,8 @@ pub fn execute_remote_copy_in(
             files.push(rel);
             continue;
         }
-        match sync.create_directory(&rel) {
-            Ok(()) | Err(remote_core::SshError::Remote { status: 17, .. }) => {}
+        match sync.push_directory(&rel) {
+            Ok(()) => {}
             Err(error) => {
                 first_error.get_or_insert(remote_error(error));
                 continue;

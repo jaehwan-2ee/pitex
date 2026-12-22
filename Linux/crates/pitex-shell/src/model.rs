@@ -3865,6 +3865,15 @@ impl WorkspaceModel {
             return Err("Wait for the current remote build to finish before saving.".into());
         }
         self.wait_for_pending_writes();
+        // The device check covers what this Save writes or uploads: a clean
+        // tab whose file changed on the device is none of its business.
+        let written: HashSet<String> = self
+            .registered_sessions
+            .iter()
+            .map(|session| session.snapshot())
+            .filter(|snapshot| snapshot.save_state != DocumentSaveState::Clean)
+            .map(|snapshot| snapshot.path.raw_value().to_string())
+            .collect();
         if let Some(problem) = self.persist_dirty_sessions() {
             return Err(problem);
         }
@@ -3921,6 +3930,7 @@ impl WorkspaceModel {
             }
             let report = sync.push().map_err(|e| e.to_string())?;
             if report.conflicts.is_empty() {
+                expected.retain(|path, _| written.contains(path) || report.uploaded.contains(path));
                 sync.verify_uploaded(&expected).map_err(|e| e.to_string())?;
             }
             Ok(report.conflicts)
@@ -4063,16 +4073,7 @@ impl WorkspaceModel {
         }
         match result {
             Ok(report) => {
-                remote.conflicts = report.conflicts.clone();
-                if report.is_partial() {
-                    remote.status = crate::remote::RemoteStatus::Offline(format!(
-                        "Partial sync: could not update {}.",
-                        report.failed.join(", ")
-                    ));
-                } else {
-                    remote.last_pull = Some(std::time::Instant::now());
-                    remote.status = crate::remote::RemoteStatus::Synced;
-                }
+                remote.note_pull(&report);
                 let deleted = report.deleted.clone();
                 let changed = report.changed_locally();
                 if !deleted.is_empty() {

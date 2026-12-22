@@ -644,3 +644,72 @@ fn save_as_uploads_only_the_new_file() {
     assert_eq!(session.snapshot().text, "second version\n");
     assert_eq!(session.snapshot().save_state, document_session_core::DocumentSaveState::Dirty);
 }
+
+/// Runs a remote Save and lands its result the way the GTK dispatch does.
+fn save(fx: &mut Fixture) -> Result<Vec<String>, String> {
+    fx.model.save_remote_sources(None)?;
+    loop {
+        match fx.rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(WorkspaceMessage::RemoteSaveFinished { root, result }) => {
+                fx.model.apply_remote_push(&root, result.clone());
+                return result;
+            }
+            Ok(_) => continue,
+            Err(_) => panic!("the Save never finished"),
+        }
+    }
+}
+
+fn type_draft(model: &WorkspaceModel, path: &str, draft: &str) {
+    let session = model.registered_sessions.iter().find(|s| s.path().raw_value() == path).unwrap();
+    let revision = session.snapshot().revision;
+    session.apply(document_session_core::DocumentMutation::ReplaceText(draft.into()), revision).unwrap();
+}
+
+/// Save checks on the device only what it wrote or uploaded: another open
+/// tab whose file changed there, or became a link there, does not fail it.
+/// An edit that did not reach the device still does.
+#[test]
+fn save_checks_only_what_it_wrote_on_the_device() {
+    let mut fx = Fixture::new("save-verify", &[("main.tex", "main v1\n"), ("refs.bib", "@book{a}\n")]);
+    let (main, refs) = (fx.mirror("main.tex"), fx.mirror("refs.bib"));
+    open_with_draft(&mut fx.model, &refs, None);
+    open_with_draft(&mut fx.model, &main, Some("main v2\n"));
+    write(&fx.device.join("refs.bib"), "@book{a}\n@book{coauthor}\n");
+    assert_eq!(save(&mut fx), Ok(Vec::new()));
+    assert_eq!(fx.device("main.tex"), "main v2\n");
+
+    std::fs::remove_file(fx.device.join("refs.bib")).unwrap();
+    write(&fx.base.join("shared.bib"), "@book{a}\n");
+    std::os::unix::fs::symlink(fx.base.join("shared.bib"), fx.device.join("refs.bib")).unwrap();
+    type_draft(&fx.model, "main.tex", "main v3\n");
+    assert_eq!(save(&mut fx), Ok(Vec::new()));
+    assert_eq!(fx.device("main.tex"), "main v3\n");
+
+    type_draft(&fx.model, "refs.bib", "@book{a}\n@book{mine}\n");
+    let error = save(&mut fx).unwrap_err();
+    assert!(error.contains("refs.bib"), "{error}");
+    assert_eq!(std::fs::read_to_string(&refs).unwrap(), "@book{a}\n@book{mine}\n");
+    assert_eq!(fx.device("refs.bib"), "@book{a}\n");
+}
+
+/// A dropped folder reaches the device whole: its empty folders too, and
+/// an empty folder dropped on its own.
+#[test]
+fn an_imported_empty_folder_is_made_on_the_device() {
+    let fx = Fixture::new("import-empty", &[("main.tex", "main\n")]);
+    let external = fx.base.join("external");
+    write(&external.join("template/main.tex"), "template\n");
+    std::fs::create_dir_all(external.join("template/figures")).unwrap();
+    std::fs::create_dir_all(external.join("scratch")).unwrap();
+    let root = fx.root();
+    let ops = workspace_ops::plan_copy_in(&[external.join("template"), external.join("scratch")], &root, &root).unwrap();
+    let ((created, error), pushed) =
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip, &no_local_trash);
+    assert_eq!(error, None);
+    assert_eq!(created, vec![root.join("template"), root.join("scratch")]);
+    assert_eq!(pushed, Some(Ok(Vec::new())));
+    assert_eq!(fx.device("template/main.tex"), "template\n");
+    assert!(fx.device.join("template/figures").is_dir());
+    assert!(fx.device.join("scratch").is_dir());
+}

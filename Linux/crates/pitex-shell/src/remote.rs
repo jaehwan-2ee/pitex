@@ -71,6 +71,21 @@ impl RemoteWorkspace {
     pub fn device_name(&self) -> &str {
         &self.project.connection.name
     }
+
+    /// What a finished pull shows: a file it could not bring over leaves the
+    /// project out of sync, and the next check pulls again.
+    pub(crate) fn note_pull(&mut self, report: &remote_core::SyncReport) {
+        self.conflicts = report.conflicts.clone();
+        if report.is_partial() {
+            self.status = RemoteStatus::Offline(format!(
+                "Partial sync: could not update {}.",
+                report.failed.join(", ")
+            ));
+        } else {
+            self.last_pull = Some(Instant::now());
+            self.status = RemoteStatus::Synced;
+        }
+    }
 }
 
 /// Outcome of `begin_remote_session` for the open worker.
@@ -99,14 +114,9 @@ fn begin_remote_session_in_store(selected: &Path, store: &Path) -> RemoteOpen {
     let cached = std::fs::read_dir(mirror.root())
         .map(|mut entries| entries.next().is_some())
         .unwrap_or(false);
-    let result = workspace.sync.pull().map(|report| {
-        workspace.last_pull = Some(Instant::now());
-        report
-    });
-    match result {
-        Ok(pulled) => {
-            workspace.conflicts = pulled.conflicts;
-            workspace.status = RemoteStatus::Synced;
+    match workspace.sync.pull() {
+        Ok(report) => {
+            workspace.note_pull(&report);
             RemoteOpen::Ready(Box::new(workspace))
         }
         Err(error) => {
@@ -350,5 +360,51 @@ mod tests {
             std::fs::read(mirror.root().join("chapter.tex")).unwrap(),
             content
         );
+    }
+
+    /// A file that did not come over on open shows as a partial sync, not as
+    /// Connected, like the pulls after it.
+    #[test]
+    fn opening_a_remote_project_reports_a_partial_pull() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temporary = TempDir(std::env::temp_dir().join(format!(
+            "pitex-remote-partial-{}-{nonce}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&temporary.0).unwrap();
+        let base = std::fs::canonicalize(&temporary.0).unwrap();
+        let (store, device) = (base.join("store"), base.join("device"));
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("main.tex"), "doc\n").unwrap();
+        std::fs::write(device.join("refs"), "a file on the device\n").unwrap();
+        let connection = SshConnection::new("test", "unused.test", None, None, None);
+        let project = RemoteProject::new(connection.clone(), device.to_str().unwrap());
+        let mirror = RemoteMirror::prepare(project, &store).unwrap();
+        // A folder with a file of one's own stands where `refs` belongs.
+        std::fs::create_dir_all(mirror.root().join("refs")).unwrap();
+        std::fs::write(mirror.root().join("refs/mine.bib"), "mine\n").unwrap();
+        let executable = base.join("ssh");
+        crate::write_test_executable(
+            &executable,
+            "#!/bin/sh\nwhile [ \"$#\" -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+            0o700,
+        );
+        let mut client = SshClient::new(connection);
+        client.ssh_executable = executable;
+        client.control_directory = None;
+        RemoteSync::install(mirror.clone(), client, Some(Arc::new(SharedGate)));
+
+        let RemoteOpen::Ready(workspace) = begin_remote_session_in_store(&mirror.root(), &store) else {
+            panic!("remote project should open");
+        };
+        assert_eq!(std::fs::read(mirror.root().join("main.tex")).unwrap(), b"doc\n");
+        let RemoteStatus::Offline(reason) = &workspace.status else {
+            panic!("{:?}", workspace.status);
+        };
+        assert!(reason.contains("refs"), "{reason}");
+        assert!(workspace.last_pull.is_none(), "the next check pulls again");
     }
 }
