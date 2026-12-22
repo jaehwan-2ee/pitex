@@ -393,7 +393,15 @@ function sshTypedPathTrimRule() {
     fail('ssh-typed-path-trimmed', file, 'the folder browser does not trim the typed path before listing it', reason);
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, noTodoRule];
+function gitCLocaleRule() {
+  const file = 'Mac/Sources/Features/GitIntegrationView.swift';
+  const reason = 'R11M-35: git in another language answers "not a git repository" in words isNotRepositoryError cannot read, so the pane showed an error instead of Initialize';
+  const body = functionBody(code(file), 'run') ?? '';
+  if (!/"LC_ALL"\s*:\s*"C"/.test(body))
+    fail('git-runs-in-c-locale', file, 'GitRunner.run does not run local git with LC_ALL=C', reason);
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, noTodoRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }

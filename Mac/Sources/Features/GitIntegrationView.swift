@@ -38,9 +38,13 @@ enum GitRunner {
             return Result(code: -1, stdout: "", stderr: "git is not installed")
         }
         do {
+            // R11M-35: C locale, so "not a git repository" reads the same
+            // in every language. An app opened from the Finder has no LANG
+            // and ran git (and its hooks) in this locale already.
             let env = await StreamingBuildExecutor.buildEnvironment(.inherit(overrides: [
                 "GIT_TERMINAL_PROMPT": "0",
                 "GCM_INTERACTIVE": "never",
+                "LC_ALL": "C",
             ]))
             // Drain both pipes concurrently with the shared runner; a verbose
             // Git hook must not deadlock while stdout is being read first.

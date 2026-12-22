@@ -258,6 +258,58 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertTrue(frames[1].standardOutput.contains(0))
     }
 
+    /// R11M-35: the device's Git read runs in the C locale, so "not a
+    /// repository" is recognised on a device set to another language (here
+    /// a `git` that answers in Korean unless LC_ALL is C), and file names
+    /// still arrive as their UTF-8 bytes.
+    func testGitStateReadsNotARepositoryOnALocalizedDevice() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("pitex-git-locale-\(UUID().uuidString)")
+        let bin = root.appendingPathComponent("bin"), outside = root.appendingPathComponent("outside")
+        let repository = root.appendingPathComponent("repository")
+        for folder in [bin, outside, repository] { try manager.createDirectory(at: folder, withIntermediateDirectories: true) }
+        defer { try? manager.removeItem(at: root) }
+        try """
+        #!/bin/sh
+        if [ "$LC_ALL" = C ]; then echo 'fatal: not a git repository (or any of the parent directories): .git' >&2
+        else echo 'fatal: (현재 폴더 또는 상위 폴더 중 일부가) 깃 저장소가 아닙니다: .git' >&2; fi
+        exit 128
+        """.write(to: bin.appendingPathComponent("git"), atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: bin.appendingPathComponent("git").path)
+        // What `loginExec` runs in the folder it was given.
+        func readGitState(in folder: URL, path: String) throws -> [SSHCommandResult] {
+            let arguments = SSHClient.gitStateArguments(folder.path)
+            XCTAssertEqual(arguments.first, folder.path)
+            let process = Process(), stdout = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = Array(arguments.dropFirst())
+            process.currentDirectoryURL = folder
+            process.environment = ["PATH": path, "LANG": "ko_KR.UTF-8", "LC_ALL": "ko_KR.UTF-8", "HOME": root.path]
+            process.standardOutput = stdout
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            let data = stdout.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return try XCTUnwrap(RemoteScripts.parseGitState(data))
+        }
+        let notRepository = try readGitState(in: outside, path: bin.path + ":/usr/bin:/bin")
+        XCTAssertEqual(notRepository.count, 1)
+        let answer = GitCommandResult(code: notRepository[0].status, stdout: notRepository[0].stdoutText,
+                                      stderr: notRepository[0].stderrText)
+        XCTAssertTrue(GitSupport.isNotRepositoryError(answer), answer.errorText)
+
+        let git = Process()
+        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        git.arguments = ["init", "-q"]
+        git.currentDirectoryURL = repository
+        try git.run()
+        git.waitUntilExit()
+        try Data().write(to: repository.appendingPathComponent("한글 é.tex"))
+        let frames = try readGitState(in: repository, path: "/usr/bin:/bin")
+        XCTAssertEqual(frames.map(\.status), [0, 0, 1])
+        XCTAssertTrue(frames[1].stdoutText.contains("?? 한글 é.tex\0"), frames[1].stdoutText)
+    }
+
     /// Runs a remote script with the local /bin/sh, as the device would.
     private func runScript(_ script: String, in root: URL, input: Data) throws -> String {
         let process = Process()
