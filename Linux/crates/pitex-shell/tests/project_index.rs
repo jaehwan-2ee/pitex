@@ -125,6 +125,52 @@ fn outline_and_labels_follow_inputs_and_skip_comments_and_verbatim() {
 }
 
 #[test]
+fn outline_follows_every_input_form_the_build_reads() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("pitex-index-forms-{}-{nanos}", std::process::id()));
+    struct Removed(PathBuf);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _removed = Removed(root.clone());
+    let source = "\\documentclass{article}\n\\usepackage{import}\n\\begin{document}\n\\section{Main}\n\\input ch/plain\n\
+                  \\input{ch/braced}\n\\import{ch/}{imported}\n\\InputIfFileExists{ch/ifexists}{}{}\n\\end{document}\n";
+    let main = write(&root.join("main.tex"), source);
+    let mut files = vec![main.clone()];
+    for (name, text) in [
+        ("plain", "\\section{plain}\n"),
+        ("braced", "\\section{braced}\n"),
+        // Inside an imported file, `\subimport` names are relative to its folder.
+        ("imported", "\\section{imported}\n\\subimport{deep/}{nested}\n"),
+        ("deep/nested", "\\section{nested}\n"),
+        ("ifexists", "\\section{ifexists}\n"),
+    ] {
+        files.push(write(&root.join(format!("ch/{name}.tex")), text));
+    }
+    // A namesake beside main.tex is not what `\subimport` reads.
+    files.push(write(&root.join("deep/nested.tex"), "\\section{wrong}\n"));
+    let root = standardize(root);
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(root.clone());
+    model.project_files = files;
+    model.automatic_build_target = Some(main.clone());
+    model.active_document_url = Some(main.clone());
+    let file = ProjectFile {
+        document_id: StableDocumentID::new("main").unwrap(),
+        path: NormalizedRelativePath::new("main.tex").unwrap(),
+    };
+    model.document_snapshot = Some(DocumentSession::new(&file, source.into(), None).snapshot());
+    model.refresh_structure();
+    let titles: Vec<&str> = model.outline_items.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, ["Main", "plain", "braced", "imported", "nested", "ifexists"]);
+}
+
+#[test]
 fn dotted_input_section_appears_in_project_outline_and_labels() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

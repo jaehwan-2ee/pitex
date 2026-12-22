@@ -125,7 +125,7 @@ fn stale_base_rebase_and_caret_regressions() {
     assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).char(), 'b');
 
     // 4. Shift+Return in the editor fires the build callback and is consumed;
-    //    an active IM preedit or extra modifiers leave it alone.
+    //    extra modifiers leave it alone.
     let view = sourceview5::View::new();
     let built = Rc::new(std::cell::Cell::new(0u32));
     let marked = Rc::new(std::cell::Cell::new(false));
@@ -152,21 +152,26 @@ fn stale_base_rebase_and_caret_regressions() {
     // Extra modifiers pass through.
     assert!(!press(gtk4::gdk::Key::Return, gtk4::gdk::ModifierType::SHIFT_MASK | gtk4::gdk::ModifierType::CONTROL_MASK));
     assert_eq!(built.get(), 2);
-    // While an IM is composing the key belongs to the IM.
+    // An IM that composes and has no use for the key does not cost the build.
     marked.set(true);
-    assert!(!press(gtk4::gdk::Key::Return, gtk4::gdk::ModifierType::SHIFT_MASK));
-    assert_eq!(built.get(), 2);
+    assert!(press(gtk4::gdk::Key::Return, gtk4::gdk::ModifierType::SHIFT_MASK));
+    assert_eq!(built.get(), 3);
 
-    // 5. Return on an `\item` line continues the list in one undo step; a
-    //    chord, an IME composition or a line without `\item` keeps the
-    //    plain newline.
+    // 5. Return on an `\item` line continues the list in one undo step, also
+    //    at the end of an IME composition; a chord, another owner of the keys
+    //    or a line without `\item` keeps the plain newline.
     let view = sourceview5::View::new();
     let marked = Rc::new(std::cell::Cell::new(false));
+    let yields = Rc::new(std::cell::Cell::new(false));
     let controller = pitex_shell::app_ui::install_list_item_key(
         &view,
         Rc::new({
             let marked = marked.clone();
             move || marked.get()
+        }),
+        Rc::new({
+            let yields = yields.clone();
+            move || yields.get()
         }),
     );
     let press = |key: gtk4::gdk::Key, state: gtk4::gdk::ModifierType| -> bool {
@@ -188,9 +193,14 @@ fn stale_base_rebase_and_caret_regressions() {
     assert_eq!(text(), original);
     buffer.place_cursor(&buffer.iter_at_offset(item_end));
     assert!(!press(gtk4::gdk::Key::Return, gtk4::gdk::ModifierType::CONTROL_MASK));
-    marked.set(true);
+    yields.set(true);
     assert!(!press(gtk4::gdk::Key::Return, plain));
+    yields.set(false);
+    marked.set(true);
+    assert!(press(gtk4::gdk::Key::Return, plain));
+    assert_eq!(text(), "\\begin{itemize}\n\\item 한글 😀\n\\item \n\\end{itemize}");
     marked.set(false);
+    buffer.undo();
     buffer.place_cursor(&buffer.iter_at_offset(3));
     assert!(!press(gtk4::gdk::Key::Return, plain));
     assert_eq!(text(), original);

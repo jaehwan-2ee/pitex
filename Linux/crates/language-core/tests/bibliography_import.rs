@@ -154,6 +154,15 @@ fn imported_entry_rekeys_a_datacite_response() {
 }
 
 #[test]
+fn imported_entry_key_differs_from_every_existing_key_in_more_than_case() {
+    let id = arxiv("1706.03762").unwrap();
+    let (key, bibtex) =
+        BibliographyImport::imported_entry(DATACITE, &id, &set(&["Vaswani2017Attention", "VASWANI2017ATTENTIONa"])).unwrap();
+    assert_eq!(key, "vaswani2017attentionb");
+    assert!(bibtex.starts_with("@misc{vaswani2017attentionb,"), "{bibtex}");
+}
+
+#[test]
 fn imported_entry_splits_a_one_line_crossref_response_and_decodes_entities() {
     let (key, bibtex) = BibliographyImport::imported_entry(
         CROSSREF,

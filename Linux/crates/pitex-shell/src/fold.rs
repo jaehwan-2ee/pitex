@@ -13,7 +13,7 @@ use gtk4::glib;
 use language_core::{DeterministicTeXLexer, LanguageToken, Mark, SyntaxIndex, TeXDialect};
 use sourceview5::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use editor_feature::fold::{
@@ -28,15 +28,21 @@ const FOLD_TAG: &str = "pitex.fold.hidden";
 const RECOMPUTE_DEBOUNCE: std::time::Duration =
     crate::app_ui::ANALYSIS_DEBOUNCE.saturating_add(std::time::Duration::from_millis(100));
 
+/// The folded regions by header line and signature, each with a mark on its
+/// header line. The mark moves with the text, so a block typed above takes no
+/// fold over from a block with the same header.
+pub type FoldMarks = HashMap<(usize, String), gtk4::TextMark>;
+
 /// The fold engine bound to one `sourceview5::View`/`Buffer` pair —
 /// `FoldEngine` + `FoldChipOverlayView` in one GTK-native unit. Recomputes
 /// on buffer changes (debounced behind `scheduleHighlight`), carries
-/// folded state across recomputes by signature, and drives the gutter
+/// folded state across recomputes by `FoldMarks`, and drives the gutter
 /// renderer + chip overlay. `Rc`-bound; never crosses threads.
 pub struct FoldEngine {
     view: sourceview5::View,
     buffer: sourceview5::Buffer,
     regions: RefCell<Vec<FoldRegion>>,
+    folded: RefCell<FoldMarks>,
     hidden_lines: RefCell<HashSet<usize>>,
     header_lines: RefCell<HashSet<usize>>,
     /// Whether the hidden tag may be on the buffer; removing it from all
@@ -131,6 +137,7 @@ impl FoldEngine {
             view: view.clone(),
             buffer,
             regions: RefCell::new(Vec::new()),
+            folded: RefCell::default(),
             hidden_lines: RefCell::new(HashSet::new()),
             header_lines: RefCell::new(HashSet::new()),
             tagged,
@@ -177,6 +184,20 @@ impl FoldEngine {
     #[cfg(test)]
     pub(crate) fn regions(&self) -> Vec<FoldRegion> {
         self.regions.borrow().clone()
+    }
+
+    /// The folds, for the engine that shows this buffer next.
+    pub fn take_folds(&self) -> FoldMarks {
+        self.folded.take()
+    }
+
+    /// Folds of an earlier engine on this buffer; the next recompute applies
+    /// them. With folding off meanwhile, their text is shown again.
+    pub fn adopt_folds(&self, folds: FoldMarks) {
+        self.folded.replace(folds);
+        if !self.enabled.get() {
+            self.apply_folds();
+        }
     }
 
     /// `isLineHidden` — exposed for parity; the gutter and line-number
@@ -281,7 +302,7 @@ impl FoldEngine {
         }
     }
 
-    /// `recompute()` — rescan regions, restore folded state by signature.
+    /// `recompute()` — rescan regions, restore folded state by `FoldMarks`.
     pub fn recompute(&self) {
         if !self.enabled.get() { return; }
         let text = self.buffer_text();
@@ -328,20 +349,18 @@ impl FoldEngine {
         }
     }
 
-    /// The regions with the folded state carried over by signature.
+    /// The regions with the folded state carried over by `FoldMarks`.
     fn set_regions(&self, mut regions: Vec<FoldRegion>) {
-        let previous: Vec<String> = self
-            .regions
-            .borrow()
-            .iter()
-            .filter(|r| r.folded)
-            .map(|r| r.signature.clone())
+        let folded: FoldMarks = self
+            .folded
+            .take()
+            .into_iter()
+            .map(|((_, signature), mark)| ((self.buffer.iter_at_mark(&mark).line().max(0) as usize, signature), mark))
             .collect();
         for region in regions.iter_mut() {
-            if previous.iter().any(|s| *s == region.signature) {
-                region.folded = true;
-            }
+            region.folded = folded.contains_key(&(region.header_line, region.signature.clone()));
         }
+        self.folded.replace(folded);
         let caret_line = self
             .buffer
             .iter_at_mark(&self.buffer.get_insert())
@@ -399,6 +418,31 @@ impl FoldEngine {
         }
         *self.hidden_lines.borrow_mut() = lines;
         *self.header_lines.borrow_mut() = header_lines;
+        self.mark_folds();
+    }
+
+    /// Marks the header of each folded region and drops the other marks.
+    fn mark_folds(&self) {
+        let folded: HashSet<(usize, String)> = self
+            .regions
+            .borrow()
+            .iter()
+            .filter(|r| r.folded)
+            .map(|r| (r.header_line, r.signature.clone()))
+            .collect();
+        let mut marks = self.folded.borrow_mut();
+        marks.retain(|key, mark| {
+            let keep = folded.contains(key);
+            if !keep {
+                self.buffer.delete_mark(mark);
+            }
+            keep
+        });
+        for key in folded {
+            let Some(header) = self.buffer.iter_at_line(key.0 as i32) else { continue };
+            // Text typed right before the header pushes the mark along with it.
+            marks.entry(key).or_insert_with(|| self.buffer.create_mark(None, &header, false));
+        }
     }
 
     pub fn set_on_change(&self, hook: impl Fn() + 'static) {
@@ -489,6 +533,12 @@ impl FoldEngine {
     /// Unfolds every folded region that hides a line of `char_ranges`, so
     /// edits there are visible; other folds stay.
     pub fn reveal(&self, char_ranges: &[std::ops::Range<usize>]) {
+        if self.folded.borrow().is_empty() {
+            return;
+        }
+        if self.recompute_source.borrow().is_some() {
+            self.recompute();
+        }
         let lines: Vec<(usize, usize)> = char_ranges
             .iter()
             .map(|range| {

@@ -222,17 +222,19 @@ mod runtime_tests {
         assert!(created[0].ends_with("intro (1).tex"));
 
         // Drag-to-editor produces POSIX `/` relative paths even on Windows.
-        let snippet = latex_insertion_for_drop(&[intro.clone()], &main, &project, "").unwrap();
-        assert_eq!(snippet, "\\input{chapters/intro}");
+        let (snippet, left_out) = latex_insertion_for_drop(&[intro.clone()], &main, &project, "");
+        assert_eq!(snippet.as_deref(), Some("\\input{chapters/intro}"));
+        assert!(left_out.is_empty());
 
         // Rename + reference update produces POSIX `/` relative paths.
         let renamed = rename_entry(&intro, "overview.tex", &project).unwrap();
-        let updates = plan_reference_updates(
+        let plan = plan_reference_updates(
             &[(intro, renamed)],
             &project,
             &[(main.clone(), "\\input{chapters/intro}\n".to_string())],
         );
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].updated_text, "\\input{chapters/overview}\n");
+        assert_eq!(plan.updates.len(), 1);
+        assert_eq!(plan.updates[0].updated_text, "\\input{chapters/overview}\n");
+        assert!(plan.unwritable.is_empty());
     }
 }

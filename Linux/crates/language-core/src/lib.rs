@@ -12,7 +12,7 @@ mod symbols;
 mod vocabulary;
 pub mod equation_preview;
 
-pub use bibliography_import::{BibliographyImport, ReferenceIdentifier};
+pub use bibliography_import::{percent_decoded, BibliographyImport, ReferenceIdentifier};
 pub use completion::{
     CompletionContext, CompletionContextDetector, CompletionContextKind, EnvironmentClosure,
 };
@@ -1417,8 +1417,17 @@ mod language_parser {
             bibliography_resources: Vec::new(),
         };
         let mut custom_verbatim: Vec<String> = Vec::new();
+        // (start, end) of the verbatim body after the options of its `\begin`.
+        let mut verbatim_body: Option<(usize, usize)> = None;
         let mut index = 0usize;
         while index < bytes.len() {
+            if let Some((_, end)) = verbatim_body.filter(|&(start, _)| index >= start) {
+                verbatim_body = None;
+                if index < end {
+                    index = end;
+                    continue;
+                }
+            }
             if bytes[index] == b'%' {
                 while index < bytes.len() && bytes[index] != b'\n' && bytes[index] != b'\r' {
                     index += 1;
@@ -1611,16 +1620,24 @@ mod language_parser {
                     result.bibliography_resources.extend(keys);
                 }
                 "begin" => {
-                    index = collect_option_labels(bytes, index, &mut result)?;
-                    if VERBATIM_ENVIRONMENTS.contains(&value.as_str())
-                        || custom_verbatim.iter().any(|v| v == &value)
-                    {
-                        if let Some(end) = super::find_verbatim_end(bytes, index, &value) {
+                    let verbatim = VERBATIM_ENVIRONMENTS.contains(&value.as_str())
+                        || custom_verbatim.iter().any(|v| v == &value);
+                    // listings and fancyvrb take an option only on the
+                    // `\begin` line: a `[` on the next one is printed.
+                    let same_line = bytes[index..].iter().find(|b| !matches!(b, b' ' | b'\t')) == Some(&b'[');
+                    // The options are scanned on: `\begin{proof}[Proof of \ref{a}]`.
+                    let options_end = if verbatim && !same_line {
+                        index
+                    } else {
+                        collect_option_labels(bytes, index, &mut result)?
+                    };
+                    if verbatim {
+                        if let Some(end) = super::find_verbatim_end(bytes, options_end, &value) {
                             let mut close = end + 4;
                             while close < bytes.len() && bytes[close] != b'}' {
                                 close += 1;
                             }
-                            index = (close + 1).min(bytes.len());
+                            verbatim_body = Some((options_end, (close + 1).min(bytes.len())));
                         }
                     }
                 }
@@ -1993,27 +2010,38 @@ mod language_parser {
         None
     }
 
+    /// End of an entry body opened by `opening`. As in BibTeX, a `"` opens a
+    /// string only at the entry's own level: `{M"uller}` holds no string.
     fn balanced_end(bytes: &[u8], start: usize, opening: u8, closing: u8) -> Option<usize> {
-        let mut depth = 1usize;
+        let braced = opening == b'{';
+        let top = usize::from(braced);
+        let mut braces = top;
+        let mut parens = usize::from(!braced);
         let mut quoted = false;
         let mut index = start;
         while index < bytes.len() {
-            if bytes[index] == b'\\' {
+            let byte = bytes[index];
+            if byte == b'\\' {
                 index += std::cmp::min(2, bytes.len() - index);
                 continue;
             }
-            if bytes[index] == b'"' {
+            if byte == b'"' && braces == top {
                 quoted = !quoted;
-                index += 1;
-                continue;
-            }
-            if !quoted && bytes[index] == opening {
-                depth += 1;
-            }
-            if !quoted && bytes[index] == closing {
-                depth -= 1;
-                if depth == 0 {
+            } else if byte == b'{' {
+                braces += 1;
+            } else if byte == b'}' {
+                braces = braces.saturating_sub(1);
+                if braced && braces == 0 && !quoted {
                     return Some(index + 1);
+                }
+            } else if !braced && !quoted && braces == 0 {
+                if byte == opening {
+                    parens += 1;
+                } else if byte == closing {
+                    parens -= 1;
+                    if parens == 0 {
+                        return Some(index + 1);
+                    }
                 }
             }
             index += 1;

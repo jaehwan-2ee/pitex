@@ -519,8 +519,11 @@ jobs:
         timeout-minutes: 10
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib agent_update_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
-      - name: An attached pipe is refused without blocking the UI
-        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::assistant_close_tests::attaching_a_pipe_as_an_image_is_refused_at_once -- --ignored --exact --nocapture --test-threads=1
+      - name: An attached pipe is refused without blocking the UI, and refused images say why
+        run: |
+          for test in attaching_a_pipe_as_an_image_is_refused_at_once a_queued_message_whose_images_do_not_fit_stays_queued a_refused_image_says_why_at_once; do
+            GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "app_ui::assistant_close_tests::$test" -- --ignored --exact --nocapture --test-threads=1
+          done
         working-directory: Linux
       - name: Search navigation and match counter
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib search::tests::navigation_counts_edits_and_unicode -- --ignored --nocapture --test-threads=1
@@ -551,6 +554,9 @@ jobs:
         working-directory: Linux
       - name: Git Commit untracks previously committed .pitex-live output
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib git_commit_ui_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
+      - name: Git pane reports refused repositories, rereads after failures, keeps the stash list
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::git_panel_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
       - name: Round-6 GTK behaviors (app UI, panes, find bar)
         run: |
@@ -609,6 +615,9 @@ jobs:
       - name: Quick Open, Go to Line/Symbol/Definition and Rename Label
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::navigation_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Vim, input methods and several carets get their keys
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::editor_keys_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Citation, label, include and graphic previews on hover
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::reference_hover_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
@@ -643,7 +652,7 @@ jobs:
         working-directory: Linux
       - name: Window, card and parity checks that each need their own GTK process
         run: |
-          for test in app_ui::startup_tests::saved_workspace_starts_at_open_and_os_files_still_open app_ui::startup_tests::a_second_activation_presents_the_running_window app_ui::startup_tests::git_diff_surface_renders_to_png app_ui::tool_card_tests::untyped_card_shows_its_command_and_stays_open_across_updates app_ui::approval_card_tests::approval_cards_render_and_gate_submit app_ui::parity_shots::header_bar_visible_on_every_page app_ui::parity_shots::pickers_use_native_widgets app_ui::parity_shots::markdown_preview_renders_scrolls_and_exports chat_view::tests::nested_lists_with_long_items_measure_in_linear_time; do
+          for test in app_ui::startup_tests::saved_workspace_starts_at_open_and_os_files_still_open app_ui::startup_tests::a_second_activation_presents_the_running_window app_ui::startup_tests::git_diff_surface_renders_to_png app_ui::tool_card_tests::untyped_card_shows_its_command_and_stays_open_across_updates app_ui::approval_card_tests::approval_cards_render_and_gate_submit app_ui::parity_shots::header_bar_visible_on_every_page app_ui::parity_shots::pickers_use_native_widgets app_ui::parity_shots::markdown_preview_renders_scrolls_and_exports markdown_preview::portable_tests::print_to_file_is_the_name_gtk_gives_its_printer chat_view::tests::nested_lists_with_long_items_measure_in_linear_time chat_view::tests::a_failed_formula_is_tried_again_later_but_not_on_every_redraw app_ui::remote_save_lifecycle_tests::a_window_saves_builds_and_closes_ssh_projects ssh_ui::browser_tests::a_click_on_a_folder_opens_it; do
             echo "::group::$test"
             GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "$test" -- --ignored --exact --nocapture
             echo "::endgroup::"
@@ -791,6 +800,7 @@ jobs:
         run: |
           GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview application_input_tests -- --ignored --nocapture --test-threads=1
           GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview hidden_terminal_tests -- --ignored --nocapture --test-threads=1
+          GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview pointer_and_wide_text_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
 
 

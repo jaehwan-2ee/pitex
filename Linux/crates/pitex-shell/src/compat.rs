@@ -381,11 +381,29 @@ fn chooser_dialog(
 /// the "none" cursor, and a raw surface set bypasses widget tracking.)
 pub fn unhide_pointer_on_typing(view: &sourceview5::View) {
     let weak = view.downgrade();
-    view.buffer().connect_changed(move |_| {
+    let buffer = view.buffer();
+    let handler = buffer.connect_changed(move |_| {
         let Some(view) = weak.upgrade() else { return };
         gtk4::glib::idle_add_local_once(move || {
             view.set_cursor_from_name(Some("text"));
         });
+    });
+    disconnect_with_view(view, &buffer, handler);
+}
+
+/// Ends a handler on `buffer` when `view` takes another buffer: an open
+/// document's buffer outlives the view that showed it.
+pub(crate) fn disconnect_with_view(
+    view: &sourceview5::View,
+    buffer: &gtk4::TextBuffer,
+    handler: gtk4::glib::SignalHandlerId,
+) {
+    let handler = std::cell::Cell::new(Some(handler));
+    let buffer = buffer.downgrade();
+    view.connect_buffer_notify(move |_| {
+        if let (Some(buffer), Some(handler)) = (buffer.upgrade(), handler.take()) {
+            buffer.disconnect(handler);
+        }
     });
 }
 

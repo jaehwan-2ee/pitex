@@ -1,8 +1,11 @@
 //! Keep one native search context per document: GTK counts asynchronously.
 use std::cell::Cell;
+use std::rc::Rc;
 
 use gtk4::prelude::*;
 use sourceview5::prelude::*;
+
+use crate::fold::FoldEngine;
 
 thread_local! {
     /// `occurrence_position` emits `mark-set` while it scans. The handler
@@ -18,6 +21,9 @@ pub(crate) struct EditorSearch {
     context: sourceview5::SearchContext,
     view: sourceview5::View,
     label: gtk4::Label,
+    fold: Rc<FoldEngine>,
+    /// GtkSourceView before 5.12 never searches the text inside a fold.
+    skips_folds: bool,
     current_tag: gtk4::TextTag,
     mark_handler: Option<gtk4::glib::SignalHandlerId>,
 }
@@ -71,10 +77,19 @@ fn sync_current(context: &sourceview5::SearchContext, tag: &gtk4::TextTag) {
 }
 
 impl EditorSearch {
-    pub(crate) fn new(view: &sourceview5::View, buffer: &sourceview5::Buffer, label: &gtk4::Label) -> Self {
+    pub(crate) fn new(
+        view: &sourceview5::View,
+        buffer: &sourceview5::Buffer,
+        label: &gtk4::Label,
+        fold: &Rc<FoldEngine>,
+    ) -> Self {
         let settings = sourceview5::SearchSettings::new();
         settings.set_case_sensitive(false);
         settings.set_wrap_around(true);
+        let skips_folds = settings.find_property("visible-only").is_none();
+        if !skips_folds {
+            settings.set_property("visible-only", false);
+        }
         let context = sourceview5::SearchContext::new(buffer, Some(&settings));
         context.set_highlight(true);
         let current_tag = match buffer.tag_table().lookup(CURRENT_TAG) {
@@ -107,7 +122,15 @@ impl EditorSearch {
             }
         });
         update_count(&context, label, &current_tag);
-        Self { context, view: view.clone(), label: label.clone(), current_tag, mark_handler: Some(mark_handler) }
+        Self {
+            context,
+            view: view.clone(),
+            label: label.clone(),
+            fold: fold.clone(),
+            skips_folds,
+            current_tag,
+            mark_handler: Some(mark_handler),
+        }
     }
 
     /// Selected-occurrence wash. Called when the theme changes; equal colors
@@ -125,6 +148,9 @@ impl EditorSearch {
     }
 
     pub(crate) fn set_query(&self, query: &str) {
+        if self.skips_folds && !query.is_empty() {
+            self.fold.set_all_folded(false);
+        }
         self.context.settings().set_search_text(if query.is_empty() { None } else { Some(query) });
     }
 
@@ -146,6 +172,7 @@ impl EditorSearch {
             .unwrap_or_else(|| buffer.iter_at_mark(&buffer.get_insert()));
         let found = if forward { self.context.forward(&cursor) } else { self.context.backward(&cursor) };
         if let Some((mut start, end, _)) = found {
+            self.fold.reveal(&[start.offset() as usize..end.offset() as usize]);
             buffer.select_range(&end, &start);
             self.view.scroll_to_iter(&mut start, 0.1, false, 0.0, 0.0);
         }
@@ -273,7 +300,8 @@ mod tests {
         let buffer = sourceview5::Buffer::new(None);
         let view = sourceview5::View::with_buffer(&buffer);
         let label = gtk4::Label::new(None);
-        let search = EditorSearch::new(&view, &buffer, &label);
+        let fold = FoldEngine::attach(&view, language_core::TeXDialect::Latex, true);
+        let search = EditorSearch::new(&view, &buffer, &label, &fold);
         buffer.set_text("한 😀 cat CAT cat");
         buffer.place_cursor(&buffer.start_iter());
         for expected in ["1 / 3", "2 / 3", "3 / 3", "1 / 3"] {
@@ -305,7 +333,8 @@ mod tests {
         let buffer = sourceview5::Buffer::new(None);
         let view = sourceview5::View::with_buffer(&buffer);
         let label = gtk4::Label::new(None);
-        let search = EditorSearch::new(&view, &buffer, &label);
+        let fold = FoldEngine::attach(&view, language_core::TeXDialect::Latex, true);
+        let search = EditorSearch::new(&view, &buffer, &label, &fold);
         buffer.set_text("cat Cat concat c.t");
         buffer.place_cursor(&buffer.start_iter());
         search.step("cat", true); settle(); assert_eq!(label.text(), "1 / 3");
@@ -336,7 +365,8 @@ mod tests {
         let buffer = sourceview5::Buffer::new(None);
         let view = sourceview5::View::with_buffer(&buffer);
         let label = gtk4::Label::new(None);
-        let search = EditorSearch::new(&view, &buffer, &label);
+        let fold = FoldEngine::attach(&view, language_core::TeXDialect::Latex, true);
+        let search = EditorSearch::new(&view, &buffer, &label, &fold);
         buffer.set_text("see 3 and 4");
 
         // R6-02: empty query, unmatched query, and repeated replace_all must not abort.

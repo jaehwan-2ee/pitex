@@ -114,15 +114,12 @@ impl SshConfigParser {
         if depth >= 8 {
             return;
         }
-        let Ok(text) = std::fs::read_to_string(path) else { return };
+        // ssh reads bytes: a comment in a legacy encoding must not hide the hosts.
+        let read = |path: &Path| std::fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        let Some(text) = read(path) else { return };
         Self::parse(
             &text,
-            &|argument| {
-                Self::expand_include(argument)
-                    .iter()
-                    .filter_map(|u| std::fs::read_to_string(u).ok())
-                    .collect()
-            },
+            &|argument| Self::expand_include(argument).iter().filter_map(|u| read(u)).collect(),
             hosts,
             seen,
             depth,
@@ -804,6 +801,9 @@ impl SshClient {
             "ConnectTimeout=15".to_string(),
             "-o".to_string(),
             "ServerAliveInterval=15".to_string(),
+            // A config `RemoteCommand` makes ssh refuse any command line.
+            "-o".to_string(),
+            "RemoteCommand=none".to_string(),
         ];
         // Win32-OpenSSH has no ControlMaster multiplexing — every call is
         // its own connection there.
@@ -865,7 +865,7 @@ impl SshClient {
         };
         if result.status == 255 {
             return Err(SshError::Connection(
-                Self::first_line(&result.stderr_text())
+                Self::last_line(&result.stderr_text())
                     .unwrap_or_else(|| "ssh exited with status 255".to_string()),
             ));
         }
@@ -896,20 +896,17 @@ impl SshClient {
     /// make a fetch/pull/push that would prompt for credentials fail with
     /// git's message instead of hanging the pane.
     pub fn run_git(&self, dir: &str, args: &[String]) -> Result<SshCommandResult, SshError> {
-        self.run(
-            &remote_scripts::login_exec(),
-            &git_exec_arguments(dir, args),
-            None,
-            None,
-        )
+        self.run_after_login(dir, GIT_EXEC, args)
     }
 
     /// `git rev-parse --show-toplevel` in `dir`, then status and show-ref
     /// in that root, in one ssh call (`remote_scripts::git_state`):
     /// `[rev-parse]` when it fails or the script never ran, else all three.
+    /// git speaks English here, so "not a git repository" can be told from
+    /// the other failures; porcelain status and show-ref are never translated.
     pub fn read_git_state(&self, dir: &str) -> Result<Vec<SshCommandResult>, SshError> {
-        let arguments = [dir, "/bin/sh", "-c", &remote_scripts::git_state(), "sh"].map(String::from);
-        let result = self.run(&remote_scripts::login_exec(), &arguments, None, None)?;
+        let script = format!("LC_ALL=C; export LC_ALL; {}", remote_scripts::git_state());
+        let result = self.run_after_login(dir, &script, &[])?;
         // Exit 127 with no frames: no such folder, or mktemp failed.
         if result.standard_output.is_empty() && result.status != 0 {
             return Ok(vec![result]);
@@ -1055,19 +1052,7 @@ impl SshClient {
 
     /// The login-shell path of `tool` on the remote, or None.
     pub fn which(&self, tool: &str) -> Result<Option<String>, SshError> {
-        let result = self.run(
-            &remote_scripts::login_exec(),
-            &[
-                ".".to_string(),
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                r#"command -v "$1""#.to_string(),
-                "sh".to_string(),
-                tool.to_string(),
-            ],
-            None,
-            None,
-        )?;
+        let result = self.run_after_login(".", r#"command -v "$1""#, &[tool.to_string()])?;
         let path = result.stdout_text().trim().to_string();
         if result.status == 0 && !path.is_empty() {
             Ok(path.lines().last().map(|line| line.to_string()))
@@ -1076,27 +1061,52 @@ impl SshClient {
         }
     }
 
+    /// Runs sh `script` with `args` in `dir` through the login shell. Its
+    /// stdout is what the script printed: anything the device's login
+    /// profile printed comes before `LOGIN_READY` and is dropped.
+    fn run_after_login(&self, dir: &str, script: &str, args: &[String]) -> Result<SshCommandResult, SshError> {
+        let mut arguments = vec![
+            dir.to_string(),
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!(r#"printf '%s\n' "$0"; {script}"#),
+            LOGIN_READY.to_string(),
+        ];
+        arguments.extend(args.iter().cloned());
+        let mut result = self.run(&remote_scripts::login_exec(), &arguments, None, None)?;
+        let ready = format!("{LOGIN_READY}\n");
+        result.standard_output = match result.standard_output.windows(ready.len()).position(|w| w == ready.as_bytes()) {
+            Some(at) => result.standard_output.split_off(at + ready.len()),
+            // The script never ran.
+            None => Vec::new(),
+        };
+        Ok(result)
+    }
+
     fn first_line(text: &str) -> Option<String> {
         split_newlines(text)
             .into_iter()
             .map(|line| line.trim().to_string())
             .find(|line| !line.is_empty())
     }
+
+    /// ssh prints why it failed last, after any login banner or warning box.
+    fn last_line(text: &str) -> Option<String> {
+        split_newlines(text)
+            .into_iter()
+            .rev()
+            .map(|line| line.trim().to_string())
+            .find(|line| !line.is_empty())
+    }
 }
 
-/// `login_exec` positional arguments for `git args` in `dir` — `env`
-/// carries the non-interactive credential guards, then the git argv
-/// verbatim, so the runner script itself stays untouched.
-fn git_exec_arguments(dir: &str, args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len() + 5);
-    out.push(dir.to_string());
-    out.push("env".to_string());
-    out.push("GIT_TERMINAL_PROMPT=0".to_string());
-    out.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes".to_string());
-    out.push("git".to_string());
-    out.extend(args.iter().cloned());
-    out
-}
+/// The line `SshClient::run_after_login` prints once the profile has run.
+const LOGIN_READY: &str = "pitex-login-ready-6b0f2c";
+
+/// git with its argv in `$@`, never prompting. The ssh command is the one
+/// git itself would pick (`GIT_SSH_COMMAND`, `core.sshCommand`, `GIT_SSH`,
+/// then `ssh`) with BatchMode added; git's own shell expands `$GIT_SSH`.
+const GIT_EXEC: &str = r#"c=${GIT_SSH_COMMAND:-$(git config core.sshCommand)}; [ -n "$c" ] || [ -z "$GIT_SSH" ] || c='"$GIT_SSH"'; export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${c:-ssh} -o BatchMode=yes"; exec git "$@""#;
 
 /// Lexical POSIX normalization for device paths git reports
 /// (`rev-parse --show-toplevel`, `remote_root`): collapses `//`, resolves
@@ -1234,6 +1244,9 @@ impl RemoteMirror {
     }
     pub fn remote_stats_path(&self) -> PathBuf {
         self.directory.join("remote-stats.json")
+    }
+    fn device_dirs_path(&self) -> PathBuf {
+        self.directory.join("device-dirs.json")
     }
     pub fn work_dir(&self) -> PathBuf {
         self.directory.join("work")
@@ -1834,10 +1847,12 @@ pub mod remote_scripts {
     }
 
     /// `stat_tree` plus `D/./dir` lines for real directories under `$1` so
-    /// empty folders on the device are also mirrored locally.
+    /// empty folders on the device are also mirrored locally. A file that
+    /// went away before `stat` reached it is left out (xargs exits 123, or
+    /// 1 on BSD); any other failure fails the listing.
     pub(super) fn stat_tree_with_dirs() -> String {
         format!(
-            "{} && (find . {} -o -path \"*$n*\" -o -type d ! -path . -exec printf 'D/%s\\n' {{}} + 2>/dev/null || true)",
+            "{}; s=$?; case $s in 0|1|123) ;; *) exit $s ;; esac; (find . {} -o -path \"*$n*\" -o -type d ! -path . -exec printf 'D/%s\\n' {{}} + 2>/dev/null || true)",
             stat_tree(),
             prune(),
         )
@@ -2181,6 +2196,10 @@ pub struct RemoteSync {
     gate: Option<Arc<dyn MirrorWriteGate>>,
     inner: Arc<Mutex<SyncInner>>,
     local_cache: Arc<Mutex<HashMap<String, LocalCacheEntry>>>,
+    /// Path → (hash of the output a remote build replaced here, hash of
+    /// the one it placed). A failed build puts the first back; that copy
+    /// stands for the device's and is no edit to upload or to conflict.
+    replaced_outputs: Arc<Mutex<HashMap<String, (String, String)>>>,
 }
 
 struct SyncInner {
@@ -2197,6 +2216,9 @@ struct SyncInner {
     /// Device path → (stat key, hash) from the last pull, trusted only
     /// while size, mtime, ctime and inode all still match.
     remote_stats: HashMap<String, (String, String)>,
+    /// Folders the sync saw on the device or made there. Only these leave
+    /// the local copy when they are gone there; a folder made here stays.
+    device_dirs: BTreeSet<String>,
 }
 
 /// A device file changed less than this many seconds before the pull read
@@ -2254,6 +2276,11 @@ impl RemoteSync {
             .and_then(|_| std::fs::read(mirror.remote_stats_path()).ok())
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
+        let device_dirs = manifest
+            .as_ref()
+            .and_then(|_| std::fs::read(mirror.device_dirs_path()).ok())
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
         let manifest = manifest.unwrap_or_default();
         Self {
             mirror,
@@ -2265,8 +2292,10 @@ impl RemoteSync {
                 #[cfg(windows)]
                 clashing: HashSet::new(),
                 remote_stats,
+                device_dirs,
             })),
             local_cache: Arc::new(Mutex::new(HashMap::new())),
+            replaced_outputs: Arc::default(),
         }
     }
 
@@ -2291,6 +2320,7 @@ impl RemoteSync {
                 gate: gate.or_else(|| existing.gate.clone()),
                 inner: existing.inner.clone(),
                 local_cache: existing.local_cache.clone(),
+                replaced_outputs: existing.replaced_outputs.clone(),
             });
             engines.insert(key, rebound.clone());
             return rebound;
@@ -2392,6 +2422,17 @@ impl RemoteSync {
             occupied.into_iter().partition(|path| remote.get(path) != inner.manifest.get(path));
         plan.conflicts.extend(occupied);
         plan.conflicts.sort();
+        // An edit here to a path missing from the listing conflicts only
+        // with a device file that is gone or readable. A link or folder
+        // there settles with neither side: Save reports it not uploaded.
+        let unlisted: Vec<String> = plan.conflicts.iter().filter(|path| !remote.contains_key(*path)).cloned().collect();
+        if !unlisted.is_empty() {
+            let states = self.probe(&unlisted)?;
+            plan.conflicts.retain(|path| {
+                remote.contains_key(path)
+                    || matches!(states.get(path), Some(RemoteFileState::File(_) | RemoteFileState::Absent))
+            });
+        }
         // Windows: remote paths the mirror cannot hold (reserved names,
         // trailing dots/spaces) are per-file failures, and paths colliding
         // under case folding are per-file failures too — never conflicts:
@@ -2474,6 +2515,16 @@ impl RemoteSync {
                 .collect()
         };
         gone.sort();
+        // A folder the device had that its listing lacks now: only the
+        // device's answer says it is gone, as for files.
+        let unlisted: Vec<String> = inner
+            .device_dirs
+            .iter()
+            .filter(|dir| remote_dirs.binary_search(dir).is_err())
+            .filter(|dir| self.contained_url(dir, false).is_some_and(|url| std::fs::symlink_metadata(url).is_ok_and(|meta| meta.is_dir())))
+            .cloned()
+            .collect();
+        let unlisted = if unlisted.is_empty() { HashMap::new() } else { self.probe(&unlisted)? };
         let mut failed: Vec<String> = Vec::new();
         self.commit_locally(&mut inner, |sync, inner| {
             // Apply deletions first so a file <-> folder type change on the
@@ -2524,11 +2575,11 @@ impl RemoteSync {
                     continue;
                 };
                 // Bytes that differ from the listing were rewritten or torn
-                // while tar read them: never place torn bytes and report the
-                // path as unsettled so the workspace does not claim Synced.
+                // while tar read them (a log a job keeps writing): never place
+                // them. The device is fine, so this is no failed sync; the
+                // next pull takes the file again.
                 if remote.get(path) != Some(&file.hash) {
                     inner.remote_stats.remove(path);
-                    failed.push(path.clone());
                     continue;
                 }
                 // Re-check under the gate: an edit saved while the download
@@ -2558,6 +2609,16 @@ impl RemoteSync {
                 inner.conflicts.remove(path);
                 report.downloaded.push(path.clone());
             }
+            // Deepest first, before the listed ones are made (a case-only
+            // rename); one that holds anything here stays.
+            let mut gone_dirs: Vec<&String> =
+                unlisted.iter().filter(|(_, state)| **state == RemoteFileState::Absent).map(|(dir, _)| dir).collect();
+            gone_dirs.sort();
+            for dir in gone_dirs.into_iter().rev() {
+                if let Some(url) = sync.contained_url(dir, false) {
+                    let _ = std::fs::remove_dir(url);
+                }
+            }
             // Mirror empty remote directories so they appear in the workspace
             // tree without requiring a file inside them.
             for dir in &remote_dirs {
@@ -2573,9 +2634,16 @@ impl RemoteSync {
             }
             sync.save_manifest(inner)
         })?;
+        inner.device_dirs = remote_dirs
+            .into_iter()
+            .chain(unlisted.into_iter().filter(|(_, state)| *state == RemoteFileState::Unavailable).map(|(dir, _)| dir))
+            .collect();
         // Best effort: a lost cache only costs the next launch a rehash.
         if let Ok(bytes) = serde_json::to_vec(&inner.remote_stats) {
             let _ = write_atomic(&self.mirror.remote_stats_path(), &bytes);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&inner.device_dirs) {
+            let _ = write_atomic(&self.mirror.device_dirs_path(), &bytes);
         }
         report.conflicts = inner.conflicts.iter().cloned().collect();
         #[cfg(windows)]
@@ -2608,11 +2676,19 @@ impl RemoteSync {
         };
         #[cfg(windows)]
         let paths = &spelled[..];
+        let before: Vec<Option<String>> = {
+            let inner = lock(&self.inner);
+            paths.iter().map(|path| inner.manifest.get(path).cloned()).collect()
+        };
         let report = self.push_matching(|path| paths.iter().any(|p| p == path))?;
         let inner = lock(&self.inner);
         let missing: Vec<&str> = paths
             .iter()
-            .filter(|path| !RemoteSyncRules::is_excluded_path(path))
+            .zip(before)
+            .filter(|(path, _)| !RemoteSyncRules::is_excluded_path(path))
+            // Sent by this push: a write made since goes with the next one.
+            .filter(|(path, before)| inner.manifest.get(*path) == before.as_ref())
+            .map(|(path, _)| path)
             .filter(|path| {
                 let Some(local) = self.local_hash(path) else {
                     // Gone since it was written: nothing to upload.
@@ -2665,18 +2741,18 @@ impl RemoteSync {
         let mut failed: Vec<String> = Vec::new();
         let mut oversized: Vec<String> = Vec::new();
         let mut unsupported: Vec<String> = Vec::new();
+        let mut refused: Vec<String> = Vec::new();
         for path in &changed {
             match outcomes.get(path) {
                 Some(UploadOutcome::Stored(hash, replaced)) => {
                     inner.manifest.insert(path.clone(), hash.clone());
                     inner.conflicts.remove(path);
+                    lock(&self.replaced_outputs).remove(path);
                     if *replaced {
                         report.uploaded.push(path.clone());
                     }
                 }
-                Some(UploadOutcome::Conflict) => {
-                    inner.conflicts.insert(path.clone());
-                }
+                Some(UploadOutcome::Conflict) => refused.push(path.clone()),
                 Some(UploadOutcome::Failed) => failed.push(path.clone()),
                 Some(UploadOutcome::Oversized) => oversized.push(path.clone()),
                 Some(UploadOutcome::Unsupported) => unsupported.push(path.clone()),
@@ -2684,6 +2760,17 @@ impl RemoteSync {
                     // Vanished or became unreadable since the scan.
                     failed.push(path.clone());
                 }
+            }
+        }
+        // A link, folder or unreadable file on the device can be settled by
+        // neither side: it is a file that was not uploaded, not a conflict.
+        let seen = if refused.is_empty() { HashMap::new() } else { self.probe(&refused).unwrap_or_default() };
+        for path in refused {
+            match seen.get(&path) {
+                Some(RemoteFileState::File(_) | RemoteFileState::Absent) => {
+                    inner.conflicts.insert(path);
+                }
+                _ => failed.push(path),
             }
         }
         report.conflicts = inner.conflicts.iter().cloned().collect();
@@ -2783,8 +2870,13 @@ impl RemoteSync {
             Some(RemoteFileState::File(hash)) => {
                 inner.manifest.insert(path.to_string(), hash.clone());
             }
-            Some(RemoteFileState::Absent) => { inner.manifest.remove(path); }
-            Some(RemoteFileState::Unavailable) | None => {
+            // A link or folder there has no content to take as the baseline:
+            // the draft stays a change that the next Save reports it could
+            // not upload.
+            Some(RemoteFileState::Absent | RemoteFileState::Unavailable) => {
+                inner.manifest.remove(path);
+            }
+            None => {
                 return Err(SshError::Remote {
                     status: -1,
                     message: format!("{path} cannot be read on {}.", self.device_name()),
@@ -2867,8 +2959,10 @@ impl RemoteSync {
         self.commit_locally(&mut inner, |sync, inner| {
             for path in &safe {
                 let Some(file) = staged.get(path) else { continue };
+                let mut before = None;
                 if let Some(expected_map) = baseline {
                     if let Some(expected) = expected_map.get(path) {
+                        before = expected.as_ref().and_then(|(_, hash)| hash.clone());
                         let current = sync.contained_url(path, false).and_then(|url| {
                             if !item_exists(&url) {
                                 return None;
@@ -2907,6 +3001,14 @@ impl RemoteSync {
                 // track them as synced files.
                 if !RemoteSyncRules::is_excluded_path(path) {
                     inner.manifest.insert(path.clone(), file.hash.clone());
+                    // Only what a rollback puts back. shortcut: a copy made
+                    // here by hand of exactly the PDF this build replaced is
+                    // not uploaded either, until the next download or upload
+                    // of the path.
+                    let restorable = [".pdf", ".synctex", ".synctex.gz"].iter().any(|end| path.ends_with(end));
+                    if let Some(before) = before.filter(|before| restorable && *before != file.hash) {
+                        lock(&sync.replaced_outputs).insert(path.clone(), (before, file.hash.clone()));
+                    }
                 }
                 inner.conflicts.remove(path);
                 fetched.push(path.clone());
@@ -2988,6 +3090,7 @@ impl RemoteSync {
                 match self.upload(&[path.to_string()], &expected)?.get(path) {
                     Some(UploadOutcome::Stored(hash, _)) => {
                         inner.manifest.insert(path.to_string(), hash.clone());
+                        lock(&self.replaced_outputs).remove(path);
                     }
                     Some(UploadOutcome::Conflict) => {
                         return Err(SshError::Remote {
@@ -3153,13 +3256,21 @@ impl RemoteSync {
     /// remote directory that is not yet in the mirror) and mirrors it locally.
     pub fn create_directory(&self, path: &str) -> Result<(), SshError> {
         self.validate_workspace_path(path)?;
-        let mut inner = lock(&self.inner);
         if self.contained_url(path, false).is_some_and(|local| item_exists(&local)) {
             return Err(SshError::Remote {
                 status: 17,
                 message: format!("{path} already exists in the local copy."),
             });
         }
+        self.push_directory(path)
+    }
+
+    /// Makes the folder `path` of the local copy on the device too (adopting
+    /// a real folder already there): a folder copied in here, even an empty
+    /// one, reaches the device, which uploading its files alone would miss.
+    pub fn push_directory(&self, path: &str) -> Result<(), SshError> {
+        self.validate_workspace_path(path)?;
+        let mut inner = lock(&self.inner);
         let script = format!(
             "cd -- \"$1\" || exit 3; {ancestry}; p=$2; \
              a \"$p\" || [ $? = 2 ] || exit 11; \
@@ -3175,6 +3286,7 @@ impl RemoteSync {
             None,
         )?;
         self.check_workspace_status(&result, path, "create folder")?;
+        inner.device_dirs.insert(path.to_string());
         self.commit_locally(&mut inner, |sync, _inner| {
             let local = sync.contained_url(path, true).ok_or_else(|| SshError::Remote {
                 status: -1,
@@ -3453,15 +3565,18 @@ impl RemoteSync {
             ancestry = remote_scripts::ANCESTRY_FN
         );
         let input: String = safe.iter().map(|p| format!("{p}\n")).collect();
-        let result = self.client.run(&script, &[self.remote_root().to_string()], Some(input.as_bytes()), None)?;
-        self.check_workspace_status(&result, self.remote_root(), "clean build outputs in")?;
-        let stdout = result.stdout_text();
-        let kept: Vec<&str> = stdout.lines().filter(|line| safe.contains(line)).collect();
+        let result = self
+            .client
+            .run(&script, &[self.remote_root().to_string()], Some(input.as_bytes()), None)
+            .and_then(|result| {
+                self.check_workspace_status(&result, self.remote_root(), "clean build outputs in")?;
+                Ok(result)
+            });
         // The records of a listed path follow what is still in the mirror,
-        // whether or not the device removed it (MAC-21): a copy still here
-        // keeps its baseline, so a later device change downloads instead of
-        // conflicting, and a device copy that survived is fetched again
-        // once the copy here is gone.
+        // whether or not the device removed it (MAC-21) or could be reached:
+        // a copy still here keeps its baseline, so a later device change
+        // downloads instead of conflicting, and a device copy that survived
+        // is fetched again once the copy here is gone.
         let bares: Vec<&str> = safe.iter().map(|p| p.strip_suffix('/').unwrap_or(p)).collect();
         let listed = |key: &str| bares.iter().any(|bare| key == *bare || is_descendant_rel(key, bare));
         let mut local_cache = lock(&self.local_cache);
@@ -3483,6 +3598,8 @@ impl RemoteSync {
         }
         drop(local_cache);
         self.save_manifest(&mut inner)?;
+        let stdout = result?.stdout_text();
+        let kept: Vec<&str> = stdout.lines().filter(|line| safe.contains(line)).collect();
         if kept.is_empty() {
             return Ok(());
         }
@@ -3514,7 +3631,7 @@ impl RemoteSync {
             });
         }
         let conn = &self.mirror.project.connection;
-        let mut argv: Vec<String> = vec!["ssh".into(), "-t".into()];
+        let mut argv: Vec<String> = vec!["ssh".into(), "-t".into(), "-o".into(), "RemoteCommand=none".into()];
         if let Some(port) = conn.port {
             argv.push("-p".into());
             argv.push(port.to_string());
@@ -3965,8 +4082,33 @@ impl RemoteSync {
             }
         }
         if !stale.is_empty() {
-            let hashed = self.client.run_checked(&remote_scripts::hash_readable_paths(), &root, Some(stale.as_bytes()), None)?;
-            remote.extend(remote_scripts::parse_hashes(&hashed.stdout_text()));
+            let hashed = self.client.run(&remote_scripts::hash_readable_paths(), &root, Some(stale.as_bytes()), None)?;
+            let hashes = remote_scripts::parse_hashes(&hashed.stdout_text());
+            match hashed.status {
+                0 => {}
+                // xargs exits 123 (1 on BSD) when the hasher failed on some
+                // file, such as one removed since the listing: those alone
+                // are asked about again, and one gone is absent.
+                1 | 123 => {
+                    let missing: Vec<String> = stats
+                        .keys()
+                        .filter(|path| !remote.contains_key(*path) && !hashes.contains_key(*path))
+                        .cloned()
+                        .collect();
+                    for (path, state) in self.probe(&missing)? {
+                        if let RemoteFileState::File(hash) = state {
+                            remote.insert(path, hash);
+                        }
+                    }
+                }
+                status => {
+                    return Err(SshError::Remote {
+                        status,
+                        message: SshClient::first_line(&hashed.stderr_text()).unwrap_or_default(),
+                    })
+                }
+            }
+            remote.extend(hashes);
         }
         inner.remote_stats = stats
             .into_iter()
@@ -4066,31 +4208,36 @@ impl RemoteSync {
             return None;
         }
         let modified = metadata.modified().ok()?;
-        {
-            let cache = lock(&self.local_cache);
-            if let Some(cached) = cache.get(path) {
-                if cached.size == size && cached.modified == modified {
-                    return Some(cached.hash.clone());
+        let cached = lock(&self.local_cache)
+            .get(path)
+            .filter(|cached| cached.size == size && cached.modified == modified)
+            .map(|cached| cached.hash.clone());
+        let hash = match cached {
+            Some(hash) => hash,
+            None => {
+                let hash = sha256_hex_file(&url)?;
+                // A write in the same clock tick as this read would keep size and
+                // mtime: remember only a stamp old enough to have settled.
+                let settled = std::time::SystemTime::now()
+                    .duration_since(modified)
+                    .is_ok_and(|age| age >= std::time::Duration::from_secs(1));
+                if settled {
+                    lock(&self.local_cache).insert(
+                        path.to_string(),
+                        LocalCacheEntry {
+                            size,
+                            modified,
+                            hash: hash.clone(),
+                        },
+                    );
                 }
+                hash
             }
+        };
+        match lock(&self.replaced_outputs).get(path) {
+            Some((before, placed)) if *before == hash => Some(placed.clone()),
+            _ => Some(hash),
         }
-        let hash = sha256_hex_file(&url)?;
-        // A write in the same clock tick as this read would keep size and
-        // mtime: remember only a stamp old enough to have settled.
-        let settled = std::time::SystemTime::now()
-            .duration_since(modified)
-            .is_ok_and(|age| age >= std::time::Duration::from_secs(1));
-        if settled {
-            lock(&self.local_cache).insert(
-                path.to_string(),
-                LocalCacheEntry {
-                    size,
-                    modified,
-                    hash: hash.clone(),
-                },
-            );
-        }
-        Some(hash)
     }
 
     /// Whether any of `paths` (mirror-relative) differs from the saved
@@ -4204,6 +4351,7 @@ impl RemoteSync {
             });
         }
         lock(&self.local_cache).remove(path);
+        lock(&self.replaced_outputs).remove(path);
         Ok(())
     }
 
@@ -5393,26 +5541,6 @@ mod git_tests {
         );
         let plan = SyncPlanner::pull(&remote, &manifest, &local);
         assert!(plan.download.contains(&"main.tex".to_string()), "the device's edit arrives");
-    }
-
-    #[test]
-    fn git_exec_arguments_prefix_env_and_git() {
-        let args = git_exec_arguments(
-            "/srv/repo",
-            &["status".to_string(), "--porcelain=v1".to_string()],
-        );
-        assert_eq!(
-            args,
-            [
-                "/srv/repo",
-                "env",
-                "GIT_TERMINAL_PROMPT=0",
-                "GIT_SSH_COMMAND=ssh -o BatchMode=yes",
-                "git",
-                "status",
-                "--porcelain=v1",
-            ]
-        );
     }
 
     #[test]

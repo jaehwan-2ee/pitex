@@ -368,7 +368,7 @@ fn successful_multi_pass_build_runs_in_order_and_publishes_ordered_logs() {
         },
         Behavior::Success {
             chunks: vec![chunk("third\n", BuildLogChannel::StandardOutput)],
-            pdf: Some(b"pdf-v1".to_vec()),
+            pdf: Some(b"%PDF-v1".to_vec()),
         },
     ]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
@@ -409,7 +409,7 @@ fn successful_multi_pass_build_runs_in_order_and_publishes_ordered_logs() {
         outcome.artifact_disposition,
         BuildArtifactDisposition::ReplacedWithSuccessfulPDF
     );
-    assert_eq!(orchestrator.successful_pdf(), Some(b"pdf-v1".to_vec()));
+    assert_eq!(orchestrator.successful_pdf(), Some(b"%PDF-v1".to_vec()));
 }
 
 #[test]
@@ -420,7 +420,7 @@ fn log_text_survives_utf8_sequences_split_across_chunks() {
         let fixture = Fixture::new(&[]);
         let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
             chunks,
-            pdf: Some(b"pdf".to_vec()),
+            pdf: Some(b"%PDF".to_vec()),
         }]));
         let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
         orchestrator
@@ -576,7 +576,7 @@ fn halt_on_error_reaches_direct_engines_and_the_default_latexmk_preset() {
     let fixture = Fixture::new(&[]);
     let fake = Arc::new(FakeExecutor::new(vec![
         Behavior::Success { chunks: vec![], pdf: None },
-        Behavior::Success { chunks: vec![], pdf: Some(b"pdf".to_vec()) },
+        Behavior::Success { chunks: vec![], pdf: Some(b"%PDF".to_vec()) },
     ]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
     let options = EngineOptions { halt_on_error: true, ..EngineOptions::default() };
@@ -604,7 +604,7 @@ fn duplicate_issues_are_emitted_once() {
     let line = chunk("main.tex:3: warning: duplicate\n", BuildLogChannel::StandardError);
     let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
         chunks: vec![line.clone(), line],
-        pdf: Some(b"pdf".to_vec()),
+        pdf: Some(b"%PDF".to_vec()),
     }]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
     orchestrator
@@ -627,7 +627,7 @@ fn cancellation_wins_race_and_prohibits_remaining_passes() {
     let fixture = Fixture::new(&[]);
     let fake = Arc::new(FakeExecutor::new(vec![
         Behavior::WaitForCancellation {
-            partial_pdf: Some(b"partial".to_vec()),
+            partial_pdf: Some(b"%PDF-partial".to_vec()),
         },
         Behavior::Success {
             chunks: vec![],
@@ -675,7 +675,7 @@ fn partial_pdf_cannot_replace_last_successful_pdf() {
     let fake = Arc::new(FakeExecutor::new(vec![
         Behavior::Success {
             chunks: vec![],
-            pdf: Some(b"good".to_vec()),
+            pdf: Some(b"%PDF-good".to_vec()),
         },
         Behavior::Failure {
             exit_code: 1,
@@ -710,8 +710,8 @@ fn partial_pdf_cannot_replace_last_successful_pdf() {
             exit_code: 1
         }
     );
-    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"good".to_vec());
-    assert_eq!(orchestrator.successful_pdf(), Some(b"good".to_vec()));
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-good".to_vec());
+    assert_eq!(orchestrator.successful_pdf(), Some(b"%PDF-good".to_vec()));
     assert_eq!(
         orchestrator
             .last_outcome()
@@ -744,7 +744,7 @@ fn custom_login_shell_command_is_authoritative_and_runs_exactly_once() {
     .unwrap();
     let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
         chunks: vec![],
-        pdf: Some(b"custom-pdf".to_vec()),
+        pdf: Some(b"%PDF-custom".to_vec()),
     }]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
     orchestrator
@@ -843,7 +843,7 @@ fn latexmk_stages_pass_engine_flag_and_change_to_source_directory() {
         let fixture = Fixture::new(&[]);
         let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
             chunks: vec![],
-            pdf: Some(b"pdf".to_vec()),
+            pdf: Some(b"%PDF".to_vec()),
         }]));
         let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
         orchestrator
@@ -890,7 +890,7 @@ fn live_target_passes_relative_output_paths_to_every_tool() {
             },
             Behavior::Success {
                 chunks: vec![],
-                pdf: Some(b"pdf".to_vec()),
+                pdf: Some(b"%PDF".to_vec()),
             },
         ],
         ".pitex-live/manuscript/main/main.pdf",
@@ -965,7 +965,7 @@ fn unset_build_directory_keeps_existing_arguments() {
         },
         Behavior::Success {
             chunks: vec![],
-            pdf: Some(b"pdf".to_vec()),
+            pdf: Some(b"%PDF".to_vec()),
         },
     ]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
@@ -1038,7 +1038,7 @@ fn live_build_isolates_outputs_and_mirrors_only_tex_subdirectories() {
     let fake = Arc::new(FakeExecutor::with_pdf_path(
         vec![Behavior::Success {
             chunks: vec![],
-            pdf: Some(b"live-pdf".to_vec()),
+            pdf: Some(b"%PDF-live".to_vec()),
         }],
         ".pitex-live/manuscript/main/main.pdf",
     ));
@@ -1064,7 +1064,7 @@ fn live_build_isolates_outputs_and_mirrors_only_tex_subdirectories() {
     let output = fixture.resolved(".pitex-live/manuscript/main");
     assert_eq!(
         std::fs::read(output.join("main.pdf")).unwrap(),
-        b"live-pdf".to_vec()
+        b"%PDF-live".to_vec()
     );
     // Mirrored for latexmk's -cd view and for engines at the root.
     assert!(output.join("chapters").is_dir());
@@ -1104,7 +1104,7 @@ fn output_child_symlink_escape_is_rejected() {
 
     let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
         chunks: vec![],
-        pdf: Some(b"pdf".to_vec()),
+        pdf: Some(b"%PDF".to_vec()),
     }]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
     orchestrator
@@ -1142,7 +1142,7 @@ fn output_root_symlink_redirect_is_rejected_and_manual_pdf_survives() {
 
     let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
         chunks: vec![],
-        pdf: Some(b"pdf".to_vec()),
+        pdf: Some(b"%PDF".to_vec()),
     }]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
     orchestrator
@@ -1177,7 +1177,7 @@ fn a_rename_in_letter_case_only_keeps_live_builds_working() {
     let build = |target: BuildTarget| {
         let pdf_path = target.output_pdf_path.clone();
         let fake = Arc::new(FakeExecutor::with_pdf_path(
-            vec![Behavior::Success { chunks: vec![], pdf: Some(b"live-pdf".to_vec()) }],
+            vec![Behavior::Success { chunks: vec![], pdf: Some(b"%PDF-live".to_vec()) }],
             &pdf_path,
         ));
         let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
@@ -1205,7 +1205,7 @@ fn build_directory_setup_failure_clears_active_for_retry() {
     let fake = Arc::new(FakeExecutor::with_pdf_path(
         vec![Behavior::Success {
             chunks: vec![],
-            pdf: Some(b"pdf".to_vec()),
+            pdf: Some(b"%PDF".to_vec()),
         }],
         ".pitex-live/manuscript/main/main.pdf",
     ));
@@ -1249,7 +1249,7 @@ fn cancel_racing_build_start_does_not_panic_or_wedge() {
         let fixture = Fixture::new(&[]);
         let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
             chunks: vec![],
-            pdf: Some(b"pdf".to_vec()),
+            pdf: Some(b"%PDF".to_vec()),
         }]));
         let orchestrator = Arc::new(BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake))));
         orchestrator
@@ -1574,7 +1574,7 @@ fn a_build_removes_the_backup_a_dead_process_left() {
 
     let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
         chunks: vec![],
-        pdf: Some(b"pdf".to_vec()),
+        pdf: Some(b"%PDF".to_vec()),
     }]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
     orchestrator
@@ -1735,7 +1735,7 @@ fn shell_escape_and_bib_program_reach_latexmk_as_argv_words() {
         Behavior::Success { chunks: vec![], pdf: None },
         Behavior::Success { chunks: vec![], pdf: None },
         Behavior::Success { chunks: vec![], pdf: None },
-        Behavior::Success { chunks: vec![], pdf: Some(b"pdf".to_vec()) },
+        Behavior::Success { chunks: vec![], pdf: Some(b"%PDF".to_vec()) },
     ]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
     let options = EngineOptions { halt_on_error: false, shell_escape: true, bib_program: Some("upbibtex".into()) };
@@ -1860,6 +1860,8 @@ fn no_pages_or_empty_output_fails_but_an_up_to_date_rerun_succeeds() {
             pdf: None,
         },
         Behavior::Success { chunks: vec![], pdf: Some(Vec::new()) },
+        Behavior::Success { chunks: vec![], pdf: Some(b"\n".to_vec()) },
+        Behavior::Success { chunks: vec![], pdf: Some(b"tool: no document\n".to_vec()) },
     ]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
     select_and_build(&orchestrator, &fixture, "titled").unwrap();
@@ -1877,8 +1879,58 @@ fn no_pages_or_empty_output_fails_but_an_up_to_date_rerun_succeeds() {
     assert!(matches!(outcome.lifecycle, BuildLifecycle::Succeeded { .. }));
     assert_eq!(orchestrator.successful_pdf(), Some(b"%PDF-old title".to_vec()));
 
-    assert_eq!(select_and_build(&orchestrator, &fixture, "zero-bytes").unwrap_err(), BuildOrchestratorError::MissingPDF);
-    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-old title");
+    for id in ["zero-bytes", "blank-line", "error-text"] {
+        assert_eq!(select_and_build(&orchestrator, &fixture, id).unwrap_err(), BuildOrchestratorError::MissingPDF, "{id}");
+        assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-old title", "{id}");
+    }
+}
+
+/// XeLaTeX through latexmk writes an XDV first. A PDF that comes out the same
+/// byte for byte is still this build's, not one "written to main.xdv".
+#[test]
+fn an_identical_pdf_made_from_an_xdv_is_a_successful_build() {
+    let fixture = Fixture::new(&["main.xdv"]);
+    std::fs::write(&fixture.output_url, b"%PDF-same").unwrap();
+    std::fs::write(fixture.root.join("main.xdv"), b"xdv").unwrap();
+    let log = "Output written on main.xdv (1 page, 5068 bytes).\nmain.xdv -> main.pdf\n";
+    let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
+        chunks: vec![BuildProcessOutput { channel: BuildLogChannel::StandardOutput, bytes: log.as_bytes().to_vec() }],
+        pdf: Some(b"%PDF-same".to_vec()),
+    }]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator
+        .select(fixture.target.clone(), BuildPipeline::single_pass(BuildToolStage::LatexmkXeLaTeX, EngineOptions::default()))
+        .unwrap();
+    let outcome = orchestrator.build(BuildID::new("same").unwrap(), EventRecorder::new().handler()).unwrap();
+    assert!(matches!(outcome.lifecycle, BuildLifecycle::Succeeded { .. }));
+}
+
+/// A TeX that asks at its `?` prompt reads end of file, whatever Pitex itself
+/// has as standard input.
+#[cfg(unix)]
+#[test]
+fn a_build_never_reads_the_input_pitex_was_started_with() {
+    let fixture = Fixture::new(&[]);
+    let mut ends = [0i32; 2];
+    // An input that never ends, like a terminal nobody types into.
+    unsafe {
+        assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+        assert_eq!(libc::dup2(ends[0], 0), 0);
+    }
+    let authority = ShellAuthority::new(ShellAuthoritySource::UserConfiguration, true, "test").unwrap();
+    let plan = build_core::LoginShellCommandPlan::new(
+        "/bin/sh",
+        "cat; echo ended",
+        WorkingDirectoryPolicy::ProjectRoot,
+        EnvironmentPolicy::Inherit { overrides: Default::default() },
+        authority,
+    )
+    .unwrap();
+    let result = build_core::ProcessRunner::default()
+        .run_login_shell(&plan, &fixture.root, None, Some(std::time::Duration::from_secs(10)), None, None)
+        .unwrap();
+    unsafe { libc::close(ends[1]) };
+    assert!(String::from_utf8_lossy(&result.standard_output).contains("ended"), "{:?}", result.stop_reason);
 }
 
 /// R9L-01: latexmk's "up-to-date" run leaves the recorder in place; it must

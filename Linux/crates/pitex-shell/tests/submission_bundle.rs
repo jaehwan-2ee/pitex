@@ -171,7 +171,7 @@ fn bundle_entries_strip_every_tex_file_without_latexpand() {
     let inputs = TeXProjectResolver::new().submission_inputs(&main);
     let layout = layout(&dir.0, &main, &inputs).unwrap();
     let entries: BTreeMap<String, Vec<u8>> =
-        bundle_entries(&layout, None, Some(&dir.0.join("main.bbl")))
+        bundle_entries(&layout, None, Some(&std::fs::read(dir.0.join("main.bbl")).unwrap()))
             .unwrap()
             .into_iter()
             .map(|(name, member)| (name, member.read().unwrap()))
@@ -481,11 +481,17 @@ fn export_rebuilds_a_stale_bbl_with_the_program_that_wrote_it() {
             std::fs::write(dir.0.join("bib/refs.bib"), edited).unwrap();
         }
 
+        let project = || {
+            let mut files = snapshot(&dir.0);
+            files.remove(&zip);
+            files
+        };
+        let before = project();
         export(&dir.0, &main, &zip).unwrap();
-        let text = std::fs::read_to_string(&bbl).unwrap();
-        assert!(text.contains("Correctedtitle") && !text.contains("Supersededtitle"), "{tool}: {text}");
+        assert_eq!(project(), before, "{tool}: the export wrote into the project");
         let Some(read) = read_zip(&zip) else { return };
-        assert_eq!(read["main.bbl"], text.into_bytes());
+        let text = String::from_utf8_lossy(&read["main.bbl"]);
+        assert!(text.contains("Correctedtitle") && !text.contains("Supersededtitle"), "{tool}: {text}");
 
         // Only the time changed, as after switching branches and back.
         std::fs::File::options()
@@ -559,10 +565,11 @@ fn export_takes_the_citation_set_of_the_current_sources() {
     assert_eq!(std::fs::read(&zip).unwrap(), b"previous archive");
     assert_eq!(std::fs::read(&live_bbl).unwrap(), stale);
 
-    // A live LaTeX run wrote current control files: they rebuild its .bbl.
+    // A live LaTeX run wrote current control files: they rebuild its .bbl
+    // for the bundle.
     pdflatex("-output-directory=.pitex-live/main").unwrap();
     export(&dir.0, &main, &zip).unwrap();
-    assert!(String::from_utf8(std::fs::read(&live_bbl).unwrap()).unwrap().contains("Currenttitle"));
+    assert_eq!(std::fs::read(&live_bbl).unwrap(), stale);
     exported();
 
     // Two outputs newer than every source: the newest wins.
@@ -1998,4 +2005,192 @@ fn export_accepts_the_recorder_after_an_up_to_date_latexmk_rebuild() {
     assert!(export(&dir.0, &main, &zip).is_err(), "the recorder is older than the save");
     build("up-to-date");
     assert_eq!(export(&dir.0, &main, &zip).unwrap().files, 2);
+}
+
+/// Every file under `dir` with its bytes and time.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+    let mut files = BTreeMap::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+                files.insert(path.clone(), (std::fs::read(&path).unwrap(), modified));
+            }
+        }
+    }
+    files
+}
+
+/// The text pdftotext reads from `pdf`.
+fn pdf_text(pdf: &Path) -> String {
+    let output = Command::new("pdftotext").arg(pdf).arg("-").output().unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Export writes nothing into the project. A reference corrected by hand in
+/// the `.bbl`, which latexmk keeps while only the prose (or the `.bib`'s
+/// time) changes, ships as the paper shows it; a `.bbl` rebuilt for an
+/// edited `.bib` goes into the bundle only.
+#[test]
+fn export_ships_a_hand_corrected_bbl_and_leaves_the_project_alone() {
+    use std::time::{Duration, SystemTime};
+    let tex = |prose: &str| {
+        format!("\\documentclass{{article}}\n\\begin{{document}}\n{prose} \\cite{{k}}.\n\\bibliographystyle{{plain}}\n\\bibliography{{refs}}\n\\end{{document}}\n")
+    };
+    let bib = |title: &str| format!("@book{{k, author={{Donald Knuth}}, title={{{title}}}, publisher={{AW}}, year=1984}}\n");
+    let (dir, main) = project("hand-bbl", &[("main.tex", &tex("See")), ("refs.bib", &bib("The TeXbook"))]);
+    let latexmk = || run(&dir.0, "latexmk", &["-pdf", "-interaction=nonstopmode", "main.tex"]);
+    let Some(()) = latexmk() else { return };
+    let (bbl, blg, bib_path) = (dir.0.join("main.bbl"), dir.0.join("main.blg"), dir.0.join("refs.bib"));
+    let set_mtime = |path: &Path, time: SystemTime| {
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    };
+    let corrected = std::fs::read_to_string(&bbl).unwrap().replace("Donald Knuth", "Donald~E. Knuth");
+    std::fs::write(&bbl, &corrected).unwrap();
+    // BibTeX wrote the .blg last; the correction came after it, the prose after that.
+    let now = SystemTime::now();
+    set_mtime(&blg, now - Duration::from_secs(2));
+    set_mtime(&bbl, now - Duration::from_secs(1));
+    std::fs::write(&main, tex("For background see")).unwrap();
+    latexmk().unwrap();
+    assert_eq!(std::fs::read_to_string(&bbl).unwrap(), corrected, "latexmk kept the corrected .bbl");
+    assert!(pdf_text(&dir.0.join("main.pdf")).contains("Donald E. Knuth"));
+
+    let out = TempDir::new("hand-bbl-out");
+    let zip = out.0.join("out.zip");
+    let shipped = |title: &str| {
+        let before = snapshot(&dir.0);
+        export(&dir.0, &main, &zip).unwrap();
+        assert_eq!(snapshot(&dir.0), before, "the export wrote into the project");
+        let Some(read) = read_zip(&zip) else { return };
+        let (text, _) = compiled_twice(&read).unwrap();
+        assert!(text.contains(title), "{text}");
+        assert_eq!(text.contains("Donald E. Knuth"), title == "The TeXbook", "{text}");
+    };
+    shipped("The TeXbook");
+
+    // Only the .bib's time changed, as after switching branches and back,
+    // and the prose: latexmk keeps the .bbl, and so does the bundle.
+    set_mtime(&bib_path, SystemTime::now());
+    std::fs::write(&main, tex("As shown in")).unwrap();
+    latexmk().unwrap();
+    assert_eq!(std::fs::read_to_string(&bbl).unwrap(), corrected);
+    shipped("The TeXbook");
+
+    // An edited .bib: the bundle holds the rebuilt .bbl, the project its own.
+    std::fs::write(&bib_path, bib("The TeXbook, Second Printing")).unwrap();
+    shipped("The TeXbook, Second Printing");
+    assert_eq!(std::fs::read_to_string(&bbl).unwrap(), corrected);
+}
+
+/// TeX ends every file it inputs with an end of line, also a file without
+/// one and an empty file. The flattened bundle typesets as the paper does,
+/// and the project's files keep their bytes.
+#[test]
+fn export_flattens_inputs_without_a_final_line_break_as_tex_reads_them() {
+    let main_text = "\\documentclass{article}\n\\begin{document}\n\\input{lf}\n\nSecond paragraph.\n\n\\input{crlf} After crlf.\n\n\\input{comment} After comment.\n\nBefore empty.\n\\input{empty}\nAfter empty.\n\n\\input{endinput} After endinput.\n\\end{document}\n";
+    let (dir, main) = project(
+        "final-newline",
+        &[
+            ("main.tex", main_text),
+            ("lf.tex", "First paragraph."),
+            ("crlf.tex", "One.\r\nTwo."),
+            ("comment.tex", "Commented % note"),
+            ("empty.tex", ""),
+            ("endinput.tex", "Ended.\n\\endinput"),
+        ],
+    );
+    let out = TempDir::new("final-newline-out");
+    let zip = out.0.join("out.zip");
+    let before = snapshot(&dir.0);
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert_eq!(snapshot(&dir.0), before, "the export wrote into the project");
+    let Some(()) = run(&dir.0, "pdflatex", &["-interaction=nonstopmode", "-halt-on-error", "main.tex"]) else { return };
+    let paper = pdf_text(&dir.0.join("main.pdf"));
+    assert!(paper.contains("After comment."), "{paper}");
+    assert_eq!(report.latexpand, Command::new("latexpand").arg("--help").output().is_ok());
+    let Some(read) = read_zip(&zip) else { return };
+    assert_eq!(compiled_text(&read).unwrap(), paper);
+}
+
+/// latexpand inlines the `.bbl` at every `\bibliography{…}`, also one in a
+/// comment or a comment environment. It goes in where the paper prints it
+/// only (a `\%` is no comment), the bundle drops the comments as it always
+/// does, and it compiles to the paper's text.
+#[test]
+fn export_inlines_the_bibliography_only_where_the_paper_has_it() {
+    for (tag, body, inlined) in [
+        ("comments", "%\\bibliography{sample-base}\nSee % \\bibliography{other}\nUp 50\\% \\bibliography{refs}\n", true),
+        ("comment-environment", "\\begin{comment}\n\\bibliography{incomment}\n\\end{comment}\n\\bibliography{refs}\n", false),
+    ] {
+        let main_text = format!(
+            "\\documentclass{{article}}\n\\usepackage{{verbatim}}\n\\begin{{document}}\nText \\cite{{k}}.\n\\bibliographystyle{{plain}}\n{body}\\end{{document}}\n"
+        );
+        let (dir, main) = project(
+            tag,
+            &[
+                ("main.tex", &main_text),
+                ("refs.bib", "@book{k, author={Donald Knuth}, title={The TeXbook}, publisher={AW}, year=1984}\n"),
+            ],
+        );
+        let Some(()) = run(&dir.0, "latexmk", &["-pdf", "-interaction=nonstopmode", "main.tex"]) else { return };
+        let paper = pdf_text(&dir.0.join("main.pdf"));
+        let out = TempDir::new("bibliography-out");
+        let zip = out.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        let member = String::from_utf8(read["main.tex"].clone()).unwrap();
+        for comment in ["sample-base", "other"] {
+            assert!(!member.contains(comment), "{tag}: {member}");
+        }
+        if report.latexpand {
+            let count = member.matches("\\begin{thebibliography}").count();
+            assert_eq!(count, usize::from(inlined), "{tag}: {member}");
+            assert_eq!(member.contains("\\bibliography{refs}"), !inlined, "{tag}: {member}");
+        }
+        let (text, log) = compiled_twice(&read).unwrap();
+        assert_eq!(text, paper, "{tag}");
+        assert!(!log.contains("undefined"), "{tag}: {log}");
+    }
+}
+
+/// An SSH project's recorder comes from the device: its `PWD` and absolute
+/// paths name the device's folders. They map onto the project through the
+/// path that names `main` there, as SyncTeX maps them; one that leaves the
+/// project stays out.
+#[test]
+fn export_maps_the_device_folders_of_an_ssh_recorder_onto_the_project() {
+    let main_text = "\\documentclass{article}\n\\newcommand{\\dir}{parts}\n\\begin{document}\n\\input{\\dir/one}\n\\input{\\dir/two}\n\\end{document}\n";
+    let (dir, main) = project(
+        "device-recorder",
+        &[("main.tex", main_text), ("parts/one.tex", "Onebody\n"), ("parts/two.tex", "Twobody\n")],
+    );
+    // The device's folder does not exist on this computer.
+    let device = dir.0.join("gone/home/alice/paper").to_string_lossy().replace('\\', "/");
+    let outside = TempDir::new("device-outside");
+    std::fs::write(outside.0.join("secret.tex"), "Secretbody\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside.0, dir.0.join("link")).unwrap();
+    std::fs::write(
+        dir.0.join("main.fls"),
+        format!(
+            "PWD {device}\nINPUT /usr/share/texlive/texmf-dist/web2c/texmf.cnf\nINPUT main.tex\nOUTPUT main.log\nINPUT ./parts/one.tex\nINPUT {device}/parts/two.tex\nINPUT {device}/../secret.tex\nINPUT {device}/link/secret.tex\nOUTPUT main.pdf\n"
+        ),
+    )
+    .unwrap();
+    let zip = dir.0.join("out.zip");
+    export(&dir.0, &main, &zip).unwrap();
+    let Some(read) = read_zip(&zip) else { return };
+    for (name, bytes) in &read {
+        assert!(!String::from_utf8_lossy(bytes).contains("Secretbody"), "{name} left the project");
+    }
+    if let Some(text) = compiled_text(&read) {
+        assert!(text.contains("Onebody") && text.contains("Twobody"), "{text}");
+    } else {
+        assert!(read.contains_key("parts/one.tex") && read.contains_key("parts/two.tex"), "{:?}", read.keys());
+    }
 }

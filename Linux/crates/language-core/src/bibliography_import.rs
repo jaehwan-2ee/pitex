@@ -251,7 +251,7 @@ fn parse_doi(input: &str) -> Option<String> {
 
 /// `text` with its `%XX` escapes decoded. None when an escape is malformed
 /// or the bytes are not UTF-8.
-fn percent_decoded(text: &str) -> Option<String> {
+pub fn percent_decoded(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -577,14 +577,18 @@ fn fold_diacritic(c: char) -> char {
     FOLDS.iter().find(|(accented, _)| accented.contains(c)).map_or(c, |(_, base)| *base)
 }
 
+/// `base`, or it with the first free suffix. BibTeX compares keys without
+/// regard to ASCII case: an existing `Smith2020` also takes `smith2020`.
 fn unique_key(base: String, existing: &BTreeSet<String>) -> String {
-    if !existing.contains(&base) {
+    let taken: BTreeSet<String> = existing.iter().map(|key| key.to_ascii_lowercase()).collect();
+    let free = |key: &String| !taken.contains(&key.to_ascii_lowercase());
+    if free(&base) {
         return base;
     }
     ('a'..='z')
         .map(|c| format!("{base}{c}"))
         .chain((2..).map(|n| format!("{base}{n}")))
-        .find(|key| !existing.contains(key))
+        .find(free)
         .expect("an unbounded candidate list has a free key")
 }
 

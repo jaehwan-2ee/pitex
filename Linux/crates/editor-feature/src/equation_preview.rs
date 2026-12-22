@@ -632,6 +632,9 @@ impl EquationPreviewEngine {
         }
         if let Some(id) = &file_id {
             self.external_scans.remove(id.as_str());
+            // Read again once it is not the active file: its last scan may
+            // never have been taken.
+            self.resolutions.remove(&MathIncludeKey::new(id.as_str(), id.as_str()));
         }
         self.context_version += 1;
         self.file_id = file_id;
@@ -903,6 +906,20 @@ impl EquationPreviewEngine {
         self.context_version += 1;
         // A changed include (new preamble/definitions, or a removed file)
         // changes exact-render semantics without changing cache keys.
+        self.exact_cache.remove_all();
+        self.schedule(now_ms);
+        Vec::new()
+    }
+
+    /// The project's file list changed: includes that were missing are asked
+    /// for again.
+    pub fn invalidate_missing_includes(&mut self, now_ms: u64) -> Vec<EquationPreviewCommand> {
+        let known = self.resolutions.len();
+        self.resolutions.retain(|_, file| file.is_some());
+        if self.resolutions.len() == known {
+            return Vec::new();
+        }
+        self.context_version += 1;
         self.exact_cache.remove_all();
         self.schedule(now_ms);
         Vec::new()

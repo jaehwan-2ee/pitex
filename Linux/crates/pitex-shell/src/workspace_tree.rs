@@ -1531,8 +1531,9 @@ impl AppState {
         Ok(())
     }
 
-    fn finish_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], offer_ref_update: bool) {
+    pub(crate) fn finish_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], offer_ref_update: bool) {
         let active_moved = self.model.adopt_moved_paths(moves);
+        self.move_kept_editors(moves);
         // A tab the model could not rebind (another tab holds the new name)
         // keeps its draft under the old name.
         let kept: Vec<PathBuf> = self
@@ -1609,19 +1610,33 @@ impl AppState {
             .unwrap_or_else(|| root.clone());
         let read_texts = self.model.project_tex_texts();
         glib::spawn_future_local(async move {
-            let Ok(updates) = gio::spawn_blocking(move || {
+            let Ok(plan) = gio::spawn_blocking(move || {
                 workspace_ops::plan_reference_updates(&moves, &build_root_dir, &read_texts())
             })
             .await
             else {
                 return;
             };
-            if updates.is_empty() {
+            if plan == workspace_ops::ReferenceUpdatePlan::default() {
                 return;
             }
             with_app_state_mut(move |st| {
-                if st.model.project_url.as_ref() == Some(&root) {
-                    st.prompt_reference_updates(updates);
+                if st.model.project_url.as_ref() != Some(&root) {
+                    return;
+                }
+                if !plan.unwritable.is_empty() {
+                    let names: Vec<String> = plan
+                        .unwritable
+                        .iter()
+                        .map(|f| workspace_ops::relative_posix_path(f, &root).unwrap_or_else(|| f.display().to_string()))
+                        .collect();
+                    st.toast(&format!(
+                        "References in {} keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma in a list.",
+                        names.join(", ")
+                    ));
+                }
+                if !plan.updates.is_empty() {
+                    st.prompt_reference_updates(plan.updates);
                 }
             });
         });
@@ -1698,12 +1713,15 @@ impl AppState {
                         continue;
                     }
                     let buffer = editor.buffer().clone();
-                    buffer.begin_user_action();
-                    let (mut start, mut end) = (buffer.start_iter(), buffer.end_iter());
-                    buffer.delete(&mut start, &mut end);
-                    let mut at = buffer.start_iter();
-                    buffer.insert(&mut at, &update.updated_text);
-                    buffer.end_user_action();
+                    // The caret can sit between two changed references.
+                    let caret = buffer.iter_at_mark(&buffer.get_insert());
+                    let caret = build_core::writing_tools::caret_offset(
+                        caret.line() as usize,
+                        caret.line_offset() as usize,
+                        &update.updated_text,
+                    );
+                    crate::app_ui::replace_changed_text(&buffer, &update.updated_text);
+                    buffer.place_cursor(&buffer.iter_at_offset(caret as i32));
                     applied_files += 1;
                     applied_refs += update.replacements;
                     continue;
@@ -2481,7 +2499,7 @@ impl AppState {
         paths: &[PathBuf],
         coords: Option<(f64, f64)>,
     ) -> bool {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.editable_editor() else {
             return false;
         };
         let Some(active_doc) = self.model.active_document_url.clone() else {
@@ -2504,12 +2522,19 @@ impl AppState {
             .and_then(|u| u.parent().map(Path::to_path_buf))
             .unwrap_or(root);
         let active_text = editor.text();
-        let Some(snippet) = workspace_ops::latex_insertion_for_drop(
-            &in_project,
-            &active_doc,
-            &build_root_dir,
-            &active_text,
-        ) else {
+        let (snippet, unwritable) =
+            workspace_ops::latex_insertion_for_drop(&in_project, &active_doc, &build_root_dir, &active_text);
+        if !unwritable.is_empty() {
+            let names: Vec<String> = unwritable
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            self.toast(&format!(
+                "Not inserted: {}. TeX cannot read a file name with %, #, a brace or a backslash, or a bibliography name with a comma.",
+                names.join(", ")
+            ));
+        }
+        let Some(snippet) = snippet else {
             return false;
         };
 

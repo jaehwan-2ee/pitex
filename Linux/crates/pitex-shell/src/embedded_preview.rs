@@ -534,6 +534,8 @@ pub struct EmbeddedPreview {
     pub status: PreviewStatus,
     /// Key of the last update SENT in this session; `None` before the first one and after the session ends or the helper reports a failure/error.
     last_flush: Option<FlushKey>,
+    /// The helper's last failure; its `idle` with seq 0 means the sources still fail.
+    last_failure: Option<String>,
     /// A request that must send even when the key is unchanged; consumed by the next `flush`.
     pending_force: bool,
     /// A build-target change retired a preview that should come back once the target is non-nil again (set by the model, which alone knows what is on screen); every `stop` clears it.
@@ -557,6 +559,7 @@ impl Default for EmbeddedPreview {
             pending_since: None,
             status: PreviewStatus::Off,
             last_flush: None,
+            last_failure: None,
             pending_force: false,
             restart_wanted: false,
             session_program: None,
@@ -581,15 +584,10 @@ pub struct UpdateContext<'a> {
     /// Identity of all open TeX buffers at this update (SyncTeX check).
     pub identity: BufferSnapshot,
     pub sink: Sender<WorkspaceMessage>,
-    /// Engine of the project's build command (`preview_program`).
+    /// The engine the manual build runs (`exact_equation_profile`). `None`
+    /// (a custom command that is not one engine) lets the helper read the
+    /// document's `% !TEX program` line.
     pub program: Option<&'static str>,
-}
-
-/// The helper typesets with the engine personality the manual build runs:
-/// pdflatex or xelatex. `None` (custom or unparsable commands) lets the
-/// helper read the document's `% !TEX program` line.
-pub fn preview_program(build_command: &str) -> Option<&'static str> {
-    build_core::equation_exact::ExactEquationProfile::resolve(build_command).map(|p| p.engine.raw_value())
 }
 
 impl EmbeddedPreview {
@@ -665,6 +663,7 @@ impl EmbeddedPreview {
 
     fn reset_session_state(&mut self) {
         self.last_flush = None;
+        self.last_failure = None;
         self.history.clear();
         self.displayed = None;
         self.draft_generation = None;
@@ -913,6 +912,7 @@ impl EmbeddedPreview {
         }
         match event {
             PreviewEvent::Published(p) => {
+                self.last_failure = None;
                 // Same-context publications may lag the newest sent
                 // generation; they must advance seq and generation, answer
                 // an update that was sent, and carry an edit newer than
@@ -960,6 +960,7 @@ impl EmbeddedPreview {
                 ApplyOutcome::Display(p)
             }
             PreviewEvent::Draft { generation } => {
+                self.last_failure = None;
                 if generation >= self.generation {
                     self.draft_generation = Some(generation);
                     self.bound_snapshot = None;
@@ -970,8 +971,9 @@ impl EmbeddedPreview {
             PreviewEvent::Failed { generation, message } => {
                 self.last_flush = None; // the next request retries even with an unchanged key
                 if generation >= self.generation {
-                    self.status = PreviewStatus::Failed(message);
+                    self.status = PreviewStatus::Failed(message.clone());
                 }
+                self.last_failure = Some(message);
                 ApplyOutcome::Nothing
             }
             PreviewEvent::Idle { generation, seq } => {
@@ -983,6 +985,12 @@ impl EmbeddedPreview {
                 // is the helper's newest) is current for `generation`, and
                 // may be bound to SyncTeX against that generation's sources.
                 let latest = generation >= self.generation;
+                if let Some(message) = self.last_failure.as_ref().filter(|_| latest && seq == 0) {
+                    if !matches!(self.status, PreviewStatus::Unavailable(_)) {
+                        self.status = PreviewStatus::Failed(message.clone());
+                    }
+                    return ApplyOutcome::Nothing;
+                }
                 let Some(d) = self.displayed.as_mut() else {
                     // seq0 idle with nothing on screen must not erase a
                     // failure (parity with the Mac client).
@@ -1004,6 +1012,7 @@ impl EmbeddedPreview {
                 }
                 d.generation = generation;
                 if latest && d.publication.complete {
+                    self.last_failure = None;
                     self.status = if d.publication.errors > 0 {
                         PreviewStatus::Errors(d.publication.first_error.clone().unwrap_or_default())
                     } else if let Some(warnings) = &d.publication.warnings {
@@ -1259,15 +1268,6 @@ mod tests {
     }
 
     #[test]
-    fn preview_follows_the_build_command_engine() {
-        assert_eq!(preview_program("xelatex -interaction=nonstopmode -synctex=1 {file}"), Some("xelatex"));
-        assert_eq!(preview_program("pdflatex -interaction=nonstopmode -synctex=1 {file}"), Some("pdflatex"));
-        assert_eq!(preview_program("latexmk -pdf -interaction=nonstopmode -synctex=1 {file}"), Some("pdflatex"));
-        assert_eq!(preview_program("latexmk -xelatex {file}"), Some("xelatex"));
-        assert_eq!(preview_program("make pdf && open main.pdf"), None);
-    }
-
-    #[test]
     fn a_new_build_engine_retires_the_helper() {
         let mut ep = running();
         assert_eq!(ep.flush(ctx("main.tex", MAIN)), FlushOutcome::Sent);
@@ -1392,6 +1392,48 @@ mod tests {
             coherent: true,
             bytes: None,
             bytes_hash: 0,
+        }
+    }
+
+    /// After a failed pass, an update that changes nothing TeX reads (a save,
+    /// an autosave) is answered with `idle` and no publication: the failure
+    /// is shown again, with or without an older preview on screen. A later
+    /// publication clears it.
+    #[test]
+    fn a_failure_survives_an_idle_reply_until_a_publication() {
+        let failure = PreviewStatus::Failed("nosuchpackagexyz.sty not found.".into());
+        for displayed in [false, true] {
+            let mut ep = running();
+            ep.note_edit(0);
+            assert_eq!(ep.flush(ctx("main.tex", MAIN)), FlushOutcome::Sent);
+            if displayed {
+                let mut shown = publication(1);
+                shown.bytes = Some(Arc::from(&b"%PDF-1.7\n"[..]));
+                ep.apply(1, PreviewEvent::Published(shown));
+            }
+            ep.note_edit(10);
+            let edited = &[("/p/main.tex", 8)];
+            assert_eq!(ep.flush(ctx("main.tex", edited)), FlushOutcome::Sent);
+            ep.apply(1, PreviewEvent::Failed { generation: ep.generation, message: "nosuchpackagexyz.sty not found.".into() });
+            assert_eq!(ep.status, failure);
+
+            ep.request_flush(20);
+            assert_eq!(ep.flush(ctx("main.tex", edited)), FlushOutcome::Sent, "the save is sent after a failure");
+            assert_eq!(ep.status, PreviewStatus::Updating);
+            ep.apply(1, PreviewEvent::Idle { generation: ep.generation, seq: 0 });
+            assert_eq!(ep.status, failure, "a preview on screen: {displayed}");
+
+            ep.note_edit(30);
+            assert_eq!(ep.flush(ctx("main.tex", &[("/p/main.tex", 9)])), FlushOutcome::Sent);
+            let mut fixed = publication(ep.generation);
+            fixed.seq = 2;
+            fixed.bytes = Some(Arc::from(&b"%PDF-1.7\n"[..]));
+            ep.apply(1, PreviewEvent::Published(fixed));
+            assert_eq!(ep.status, PreviewStatus::Current);
+            ep.request_flush_forced(40);
+            assert_eq!(ep.flush(ctx("main.tex", &[("/p/main.tex", 9)])), FlushOutcome::Sent);
+            ep.apply(1, PreviewEvent::Idle { generation: ep.generation, seq: 0 });
+            assert_ne!(ep.status, failure, "the publication cleared the failure");
         }
     }
 

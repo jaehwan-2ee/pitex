@@ -145,6 +145,25 @@ fn bibtex_index_keeps_an_unclosed_last_entry_and_skips_comment_and_preamble() {
 }
 
 #[test]
+fn bibtex_quotes_open_a_string_only_at_the_top_level_of_an_entry() {
+    let keys = |source: &str| -> Vec<String> {
+        LanguageIndex::bibliography_entries(source).into_iter().map(|e| e.key).collect()
+    };
+    // babel's German shorthands inside braced values.
+    let german = "@article{a, author = {M\"uller, Hans}, title={x}}\n@article{b, title={y}}\n@article{c, author = {Schr\"oder, Eva}, title={z}}\n@article{d, title={w}}\n";
+    assert_eq!(keys(german), ["a", "b", "c", "d"]);
+    let entries = LanguageIndex::bibliography_entries(german);
+    assert_eq!(entries[2].author.as_deref(), Some("Schr\"oder, Eva"));
+    // A brace inside a quoted value hides its quote; a parenthesis inside a
+    // value or a string does not close a parenthesised entry.
+    let mixed = "@string(j = \"a)b\")\n@article(e, title = {x) y}, note = \"q)\")\n@article(f, author = {M\"uller})\n@book{g, title = \"The {\"} sign\"}\n@book{h, title={x}}\n";
+    assert_eq!(keys(mixed), ["e", "f", "g", "h"]);
+    let entries = LanguageIndex::bibliography_entries(mixed);
+    assert_eq!(entries[0].title.as_deref(), Some("x) y"));
+    assert_eq!(entries[2].title.as_deref(), Some("The \" sign"));
+}
+
+#[test]
 fn bibtex_unclosed_entry_mid_file_stops_at_the_next_entry_line() {
     let source = "@article{broken, title={Lost\n  author = {Nobody},\n@book{later, title={Later}, author={Kept}, year=2001}\n@misc{last, year=2002}\n";
     let snapshot = LanguageFileSnapshot::new("refs.bib", 1, source, TeXDialect::Bibtex).unwrap();

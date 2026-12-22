@@ -44,8 +44,10 @@ impl Drop for TempDir {
 /// Minimal protocol peer: every update is published immediately as a
 /// complete one-page artifact of its generation; releases delete it. With
 /// `PITEX_STUB_GATE=<file>`, a publication waits until that file exists.
+/// Each start appends its engine and main file to `PITEX_STUB_LOG`.
 const STUB: &str = r#"#!/bin/sh
-while [ $# -gt 0 ]; do case "$1" in --out) OUT="$2"; shift 2;; *) shift;; esac; done
+while [ $# -gt 0 ]; do case "$1" in --out) OUT="$2"; shift 2;; --main) MAIN="$2"; shift 2;; *) shift;; esac; done
+[ -n "$PITEX_STUB_LOG" ] && printf '%s %s\n' "${PITEX_PREVIEW_PROGRAM:-none}" "$MAIN" >> "$PITEX_STUB_LOG"
 seq=0
 printf '{"event":"ready"}\n'
 while IFS= read -r line; do
@@ -76,9 +78,10 @@ struct Fixture {
 impl Fixture {
     fn open(tag: &str, command: &str) -> Self {
         let dir = TempDir::new(tag);
+        // The build commands copy the source as the "PDF": it needs the header.
         std::fs::write(
             dir.join("main.tex"),
-            "\\documentclass{article}\n\\begin{document}\nhello\n\\end{document}\n",
+            "%PDF\n\\documentclass{article}\n\\begin{document}\nhello\n\\end{document}\n",
         )
         .unwrap();
         let mut store = SettingsStore::new(Preferences::standard());
@@ -179,6 +182,22 @@ impl Fixture {
         self.model.dispatch_live_requests(requests, &self.store, "en");
     }
 
+    /// Replaces the text of the open main.tex, like typing over it.
+    fn set_main_text(&mut self, text: &str) {
+        let session = self
+            .model
+            .registered_sessions
+            .iter()
+            .find(|s| s.path().raw_value() == "main.tex")
+            .cloned()
+            .expect("main.tex session");
+        let snap = session.snapshot();
+        session.apply(DocumentMutation::ReplaceText(text.into()), snap.revision).unwrap();
+        self.model.document_snapshot = Some(session.snapshot());
+        let requests = self.model.note_source_edit(&self.store);
+        self.model.dispatch_live_requests(requests, &self.store, "en");
+    }
+
     /// The coalescing timer fires.
     fn flush(&mut self) {
         self.model.flush_embedded_preview(&self.store);
@@ -214,6 +233,81 @@ impl Fixture {
         !self.model.displaying_editing_preview()
             && self.model.latest_built_pdf_name.as_deref() == Some("main.pdf")
     }
+}
+
+/// Engine and main file of the newest helper start.
+fn last_start(log: &Path) -> String {
+    std::fs::read_to_string(log).unwrap_or_default().lines().last().unwrap_or_default().to_string()
+}
+
+/// The helper typesets with the engine the build would run: `% !TeX program`
+/// picks it for a preset command, an edit of that line restarts the helper
+/// with the other engine, and a custom command is the user's.
+fn engine_follows_the_build_and_its_magic_comment(log: &Path) {
+    let preset = "xelatex -interaction=nonstopmode -synctex=1 {file}";
+    let mut fx = Fixture::open("magic", preset);
+    fx.set_main_text("% !TeX program = pdflatex\n\\documentclass{article}\n\\begin{document}\nhello\n\\end{document}\n");
+    fx.model.sync_live_settings(&fx.store);
+    fx.flush();
+    fx.published();
+    assert_eq!(last_start(log), "pdflatex main.tex", "the magic comment picks the engine of a preset");
+
+    fx.set_main_text("% !TeX program = xelatex\n\\documentclass{article}\n\\begin{document}\nhello\n\\end{document}\n");
+    fx.flush();
+    fx.published();
+    assert_eq!(last_start(log), "xelatex main.tex", "an edited magic comment restarts the helper");
+
+    fx.model.build_command_text = "pdflatex -shell-escape {file}".into();
+    fx.edit("% after the command changed\n");
+    fx.flush();
+    fx.published();
+    assert_eq!(last_start(log), "pdflatex main.tex", "a custom command ignores the magic comment, as the build does");
+}
+
+/// Moves `from` to `to` on disk and in the workspace, as the sidebar does.
+fn move_in_project(fx: &mut Fixture, from: &str, to: &str) {
+    let root = fx.model.project_url.clone().unwrap();
+    std::fs::rename(root.join(from), root.join(to)).unwrap();
+    fx.model.adopt_moved_paths(&[(root.join(from), root.join(to))]);
+    fx.model.rescan_project();
+    fx.model.request_embedded_restart(&fx.store);
+    assert!(fx.model.embedded_poll_delay(false).is_some(), "moving {from} leaves a restart pending");
+    fx.flush();
+    fx.published();
+    assert!(fx.model.displaying_editing_preview(), "the editing preview is back after moving {from}");
+}
+
+/// The helper is started for one main file: renaming the pinned main, or
+/// moving the folder that holds it, restarts it under the new name, as it
+/// does for a main the resolver finds.
+fn a_moved_main_restarts_the_preview_under_its_new_name(log: &Path) {
+    let mut fx = Fixture::open("pinned-rename", "true");
+    fx.model.sync_live_settings(&fx.store);
+    fx.model.toggle_pinned_build_target();
+    fx.flush();
+    fx.published();
+    assert_eq!(last_start(log), "none main.tex");
+    move_in_project(&mut fx, "main.tex", "thesis.tex");
+    assert_eq!(last_start(log), "none thesis.tex");
+
+    let mut fx = Fixture::open("pinned-folder", "true");
+    let root = fx.model.project_url.clone().unwrap();
+    std::fs::create_dir_all(root.join("paper")).unwrap();
+    std::fs::copy(root.join("main.tex"), root.join("paper/main.tex")).unwrap();
+    fx.model.set_pinned_build_target(Some(root.join("paper/main.tex")));
+    fx.model.sync_live_settings(&fx.store);
+    fx.flush();
+    fx.published();
+    assert_eq!(last_start(log), "none paper/main.tex");
+    move_in_project(&mut fx, "paper", "final");
+    assert_eq!(last_start(log), "none final/main.tex");
+
+    let mut fx = Fixture::open("unpinned-rename", "true");
+    fx.model.sync_live_settings(&fx.store);
+    fx.flush();
+    fx.published();
+    move_in_project(&mut fx, "main.tex", "thesis.tex");
+    assert_eq!(last_start(log), "none thesis.tex");
 }
 
 fn install_stub(dir: &Path) -> PathBuf {
@@ -559,6 +653,8 @@ fn embedded_preview_final_floor() {
     std::env::set_var("XDG_RUNTIME_DIR", data.join("run"));
     std::fs::create_dir_all(data.join("run")).unwrap();
     std::env::set_var("PITEX_PREVIEW_HELPER", install_stub(&data.0));
+    let log = data.join("starts.log");
+    std::env::set_var("PITEX_STUB_LOG", &log);
 
     late_prebuild_updates_never_cover_final();
     previews_during_running_build();
@@ -569,4 +665,6 @@ fn embedded_preview_final_floor() {
     pin_toggle_restarts_only_an_editing_preview();
     target_through_a_nil_interval_restarts_the_preview();
     controller_recreation_does_not_share_session_directories();
+    engine_follows_the_build_and_its_magic_comment(&log);
+    a_moved_main_restarts_the_preview_under_its_new_name(&log);
 }

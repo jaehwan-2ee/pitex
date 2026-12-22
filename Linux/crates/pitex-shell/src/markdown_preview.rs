@@ -263,6 +263,14 @@ pub(crate) fn handle_sync_pdf_start_error(
     }
 }
 
+/// The name GTK gives its "Print to File" printer. GTK translates it in its
+/// own `gtk40` domain, and WebKitGTK looks a printer up by its exact name.
+#[cfg(unix)]
+#[cfg_attr(not(any(feature = "markdown-preview", test)), allow(dead_code))]
+pub(crate) fn gtk_file_printer_name() -> glib::GString {
+    glib::dgettext(Some("gtk40"), "Print to File")
+}
+
 /// The preview→editor feedback-loop guard — `arm` mutes editor→preview
 /// pushes for a short window so a programmatic editor scroll's vadjustment
 /// echo can't feed back into the page.
@@ -944,5 +952,64 @@ mod portable_tests {
         .expect("sync failure must report an error");
         assert!(msg.contains("PDF export failed") && msg.contains("E_FAIL"), "{msg}");
         assert!(!dir.exists(), "sync failure must clean up staging dir");
+    }
+
+    /// A GNU gettext catalog of `entries`, sorted by original.
+    #[cfg(target_os = "linux")]
+    fn mo_catalog(entries: &[(&str, &str)]) -> Vec<u8> {
+        let count = entries.len() as u32;
+        let (originals, translations) = (28, 28 + 8 * count);
+        let mut offset = translations + 8 * count;
+        let (mut tables, mut strings) = (Vec::new(), Vec::new());
+        for text in entries.iter().map(|e| e.0).chain(entries.iter().map(|e| e.1)) {
+            tables.extend((text.len() as u32).to_le_bytes());
+            tables.extend(offset.to_le_bytes());
+            strings.extend(text.as_bytes());
+            strings.push(0);
+            offset += text.len() as u32 + 1;
+        }
+        let mut catalog: Vec<u8> = [0x9504_12de, 0, count, originals, translations, 0, 0]
+            .iter()
+            .flat_map(|word: &u32| word.to_le_bytes())
+            .collect();
+        catalog.extend(tables);
+        catalog.extend(strings);
+        catalog
+    }
+
+    /// GTK names its file printer through its own catalog, so in a
+    /// translated desktop the name WebKitGTK is given must be that name.
+    /// The catalog is this test's own, so no language pack is needed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn print_to_file_is_the_name_gtk_gives_its_printer() {
+        let catalogs = std::env::temp_dir().join(format!("pitex-gtk40-{}", std::process::id()));
+        std::fs::create_dir_all(catalogs.join("en/LC_MESSAGES")).unwrap();
+        let catalog = mo_catalog(&[("", "Content-Type: text/plain; charset=UTF-8\n"), ("Print to File", "파일로 인쇄")]);
+        std::fs::write(catalogs.join("en/LC_MESSAGES/gtk40.mo"), catalog).unwrap();
+        std::env::set_var("LC_ALL", "en_US.UTF-8");
+        gtk4::init().unwrap();
+        extern "C" {
+            fn bindtextdomain(domain: *const std::ffi::c_char, directory: *const std::ffi::c_char) -> *mut std::ffi::c_char;
+        }
+        let (domain, directory) = (std::ffi::CString::new("gtk40").unwrap(), std::ffi::CString::new(catalogs.to_str().unwrap()).unwrap());
+        // After gtk_init, which binds GTK's domain to the installed catalogs.
+        unsafe { bindtextdomain(domain.as_ptr(), directory.as_ptr()) };
+        let translated = glib::dgettext(Some("gtk40"), "Print to File") == "파일로 인쇄";
+        let printers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let found = printers.clone();
+        gtk4::enumerate_printers(move |printer| {
+            let backend = printer.property::<glib::Object>("backend");
+            if backend.type_().name() == "GtkPrintBackendFile" {
+                found.lock().unwrap().push(printer.name().to_string());
+            }
+            false
+        }, true);
+        let _ = std::fs::remove_dir_all(&catalogs);
+        if !translated {
+            return eprintln!("skipped: the en_US.UTF-8 locale is not installed");
+        }
+        assert_eq!(*printers.lock().unwrap(), [gtk_file_printer_name().to_string()]);
     }
 }

@@ -26,24 +26,23 @@ fn build_pdf(objs: &[String]) -> Vec<u8> {
     pdf
 }
 
-/// Eight 400x600 pages titled "Page N" with a body line. Page 1 holds a link
+/// `pages` 400x600 pages titled "Page N" with a body line. Page 1 holds a link
 /// (Rect 40 480 360 520) to page 3 at 200 pt from its top.
-fn linked_pdf() -> Vec<u8> {
-    const PAGES: usize = 8;
+fn linked_pdf(pages: usize) -> Vec<u8> {
     // 1 catalog, 2 pages, 3 font, then per page: page + content; then the link.
     let page_id = |i: usize| 4 + 2 * i;
-    let link_id = 4 + 2 * PAGES;
+    let link_id = 4 + 2 * pages;
     // Outline: "Introduction" -> page 1, "Results" (child "Table 3") -> page 3.
     let (outlines, intro, results, table) = (link_id + 1, link_id + 2, link_id + 3, link_id + 4);
     let mut objs = vec![
         format!("<< /Type /Catalog /Pages 2 0 R /Outlines {outlines} 0 R >>"),
         format!(
-            "<< /Type /Pages /Kids [{}] /Count {PAGES} >>",
-            (0..PAGES).map(|i| format!("{} 0 R", page_id(i))).collect::<Vec<_>>().join(" ")
+            "<< /Type /Pages /Kids [{}] /Count {pages} >>",
+            (0..pages).map(|i| format!("{} 0 R", page_id(i))).collect::<Vec<_>>().join(" ")
         ),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
     ];
-    for i in 0..PAGES {
+    for i in 0..pages {
         let annots = if i == 0 { format!(" /Annots [{link_id} 0 R]") } else { String::new() };
         objs.push(format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R{annots} >>",
@@ -503,6 +502,129 @@ fn find_outline_and_thumbnails(state: &Rc<RefCell<AppState>>, window: &adw::Appl
     settle();
 }
 
+/// Pages whose widget is not where the viewer's layout puts it.
+fn misplaced_pages(state: &Rc<RefCell<AppState>>) -> Vec<usize> {
+    let spans = state.borrow().pdf_spans().expect("a laid-out document");
+    let overlays = UI.with(|ui| ui.pdf_page_overlays.borrow().clone());
+    (0..spans.len())
+        .filter(|&page| overlays[page].is_visible())
+        .filter(|&page| {
+            let (_, y) = page_origin(page);
+            (y as f64 - spans[page].y).abs() > 1.0 || (overlays[page].height() as f64 - spans[page].height).abs() > 1.0
+        })
+        .collect()
+}
+
+/// After a zoom out no page keeps a raster that makes its widget larger
+/// than the layout, so the page shown is the page the viewer goes by.
+fn zoom_out_keeps_the_pages_where_the_layout_puts_them(state: &Rc<RefCell<AppState>>) {
+    use settings_feature::PDFPageLayout;
+    for layout in [PDFPageLayout::Continuous, PDFPageLayout::SinglePage] {
+        state.borrow_mut().set_pdf_page_layout(layout);
+        state.borrow_mut().pdf_zoom_to_fit(crate::pdf::PdfFit::Width);
+        state.borrow_mut().pdf_zoom(1.15_f64.powi(3));
+        // Read on page by page, so the pages around keep their rasters.
+        for page in 0..6 {
+            state.borrow_mut().pdf_go_to_page_number(page + 1);
+            pump_until("the page rendered zoomed in", || shown(state, page));
+        }
+        for (label, change) in [
+            ("one step out", Box::new(|s: &mut AppState| s.pdf_zoom(1.0 / 1.15)) as Box<dyn Fn(&mut AppState)>),
+            ("two more steps out", Box::new(|s: &mut AppState| s.pdf_zoom(1.0 / 1.15 / 1.15))),
+            ("Fit Width", Box::new(|s: &mut AppState| s.pdf_zoom_to_fit(crate::pdf::PdfFit::Width))),
+        ] {
+            change(&mut state.borrow_mut());
+            settle();
+            assert_eq!(misplaced_pages(state), Vec::<usize>::new(), "{layout:?}, {label}");
+        }
+        // A page jump lands on the page it names.
+        state.borrow_mut().pdf_zoom(1.15_f64.powi(3));
+        state.borrow_mut().pdf_go_to_page_number(6);
+        pump_until("page 6 rendered", || shown(state, 5));
+        state.borrow_mut().pdf_zoom(1.0 / 1.15);
+        state.borrow_mut().pdf_go_to_page_number(5);
+        settle();
+        assert_eq!(misplaced_pages(state), Vec::<usize>::new(), "{layout:?}, after a jump");
+        assert_eq!(position(state).page, 4);
+        if layout == PDFPageLayout::Continuous {
+            let top = || UI.with(|ui| ui.pdf_scroll.borrow().as_ref().unwrap().vadjustment().value());
+            assert!((page_origin(4).1 as f64 - top()).abs() < 1.0, "page 5 is at the top of the view");
+            // A link lands where it points: page 3, 200 pt down.
+            state.borrow_mut().pdf_go_to_page_number(1);
+            pump_until("page 1 rendered", || shown(state, 0));
+            click(state, 0, 200.0, 100.0);
+            pump_until("the link jumped", || position(state).page == 2);
+            let scale = f64::from_bits(state.borrow().pdf_layout_scale_bits.get());
+            assert!((page_origin(2).1 as f64 + 200.0 * scale - top()).abs() < 2.0, "the link target is at the top of the view");
+        }
+    }
+    state.borrow_mut().set_pdf_page_layout(PDFPageLayout::Continuous);
+    state.borrow_mut().pdf_zoom_to_fit(crate::pdf::PdfFit::Width);
+}
+
+/// The retained PDF becomes `bytes`, as after a build.
+fn show_rebuilt(state: &Rc<RefCell<AppState>>, bytes: Vec<u8>) {
+    let pages = crate::pdf::PdfDocument::from_data(&bytes).unwrap().page_count();
+    {
+        let mut s = state.borrow_mut();
+        let mut retained = s.model.retained_pdf.clone().unwrap();
+        retained.hash = crate::model::pdf_identity(&bytes);
+        retained.pdf = bytes.into();
+        s.model.retained_pdf = Some(retained);
+        s.refresh_pdf_ui();
+    }
+    pump_until("the rebuilt document is laid out", || {
+        let s = state.borrow();
+        s.pdf.as_ref().is_some_and(|d| d.page_count() == pages) && s.pdf_layout_pages.get() == pages
+    });
+    settle();
+}
+
+/// A rebuild that adds or drops a page keeps the reader's place inside the
+/// page.
+fn rebuild_with_another_page_count_keeps_the_place_in_the_page(state: &Rc<RefCell<AppState>>) {
+    state.borrow_mut().pdf_zoom(3.0);
+    for pages in [9, 7, 8] {
+        state.borrow_mut().scroll_pdf_to_position(crate::pdf::PdfPosition { page: 2, top: 300.0 });
+        pump_until("page 3, 300 pt down", || {
+            let p = position(state);
+            p.page == 2 && (p.top - 300.0).abs() < 2.0
+        });
+        show_rebuilt(state, linked_pdf(pages));
+        let p = position(state);
+        assert!(p.page == 2 && (p.top - 300.0).abs() < 2.0, "{pages} pages: page {} at {:.0} pt", p.page + 1, p.top);
+    }
+    state.borrow_mut().pdf_zoom_to_fit(crate::pdf::PdfFit::Width);
+}
+
+/// With no PDF the sidebar and the find bar go with the pages and drop the
+/// old document's outline, thumbnails and hits; the next PDF brings them back.
+fn no_pdf_hides_and_empties_the_sidebar_and_find_bar(state: &Rc<RefCell<AppState>>) {
+    let sidebar = UI.with(|ui| ui.pdf_sidebar.borrow().clone().unwrap());
+    let find_bar = UI.with(|ui| ui.pdf_find_bar.borrow().clone().unwrap());
+    let outline = UI.with(|ui| ui.pdf_outline_list.borrow().clone().unwrap());
+    UI.with(|ui| ui.pdf_sidebar_button.borrow().clone().unwrap()).set_active(true);
+    UI.with(|ui| ui.pdf_find_button.borrow().clone().unwrap()).set_active(true);
+    UI.with(|ui| ui.pdf_find_entry.borrow().clone().unwrap()).set_text("body text");
+    pump_until("outline and hits", || outline.row_at_index(2).is_some() && state.borrow().pdf_matches.len() == 8);
+    let retained = state.borrow_mut().model.retained_pdf.take();
+    state.borrow_mut().refresh_pdf_ui();
+    settle();
+    assert!(!sidebar.is_mapped() && !find_bar.is_mapped(), "the sidebar and the find bar hide with the pages");
+    assert!(outline.row_at_index(0).is_none(), "the outline is emptied");
+    assert!(UI.with(|ui| ui.pdf_thumb_pictures.borrow().is_empty()), "the thumbnails are emptied");
+    assert!(state.borrow().pdf_matches.is_empty(), "the hits are dropped");
+
+    state.borrow_mut().model.retained_pdf = retained;
+    state.borrow_mut().refresh_pdf_ui();
+    pump_until("both come back with the next PDF", || {
+        sidebar.is_mapped() && find_bar.is_mapped() && outline.row_at_index(2).is_some() && state.borrow().pdf_matches.len() == 8
+    });
+    UI.with(|ui| ui.pdf_find_button.borrow().clone().unwrap()).set_active(false);
+    UI.with(|ui| ui.pdf_sidebar_button.borrow().clone().unwrap()).set_active(false);
+    settle();
+}
+
 #[test]
 #[ignore = "requires a GTK display (use xvfb-run)"]
 fn pdf_viewer_scenarios() {
@@ -517,7 +639,7 @@ fn pdf_viewer_scenarios() {
     std::fs::create_dir_all(&project).unwrap();
     let main = project.join("main.tex");
     std::fs::write(&main, "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n").unwrap();
-    std::fs::write(project.join("main.pdf"), linked_pdf()).unwrap();
+    std::fs::write(project.join("main.pdf"), linked_pdf(8)).unwrap();
 
     adw::init().unwrap();
     let app = adw::Application::builder().application_id("app.pitex.PdfViewerTest").build();
@@ -537,6 +659,8 @@ fn pdf_viewer_scenarios() {
     pump_until("project open with its PDF on screen", || {
         matches!(state.borrow().model.phase, WorkspacePhase::Ready) && shown(&state, 0)
     });
+    // A narrow column: a page is lower than the view, so several show at once.
+    UI.with(|ui| ui.inner_paned.borrow().as_ref().unwrap().set_position(i32::MAX));
     settle();
 
     links_jump_and_history_retraces(&state, &window);
@@ -544,6 +668,9 @@ fn pdf_viewer_scenarios() {
     view_controls_jump_zoom_fit_and_invert(&state, &window);
     page_layouts_place_pages(&state, &window);
     find_outline_and_thumbnails(&state, &window);
+    zoom_out_keeps_the_pages_where_the_layout_puts_them(&state);
+    rebuild_with_another_page_count_keeps_the_place_in_the_page(&state);
+    no_pdf_hides_and_empties_the_sidebar_and_find_bar(&state);
 
     window.close();
     let _ = std::fs::remove_dir_all(&root);

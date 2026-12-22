@@ -1243,7 +1243,7 @@ pub fn execute_remote_copy_in(
     if created.is_empty() {
         return ((created, first_error), None);
     }
-    let mut files = Vec::new();
+    let (mut files, mut folders) = (Vec::new(), Vec::new());
     let mut pending = created.clone();
     while let Some(path) = pending.pop() {
         let rel = match remote_rel(&path, root) {
@@ -1257,13 +1257,7 @@ pub fn execute_remote_copy_in(
             files.push(rel);
             continue;
         }
-        match sync.create_directory(&rel) {
-            Ok(()) | Err(remote_core::SshError::Remote { status: 17, .. }) => {}
-            Err(error) => {
-                first_error.get_or_insert(remote_error(error));
-                continue;
-            }
-        }
+        folders.push(rel);
         if let Ok(entries) = std::fs::read_dir(&path) {
             pending.extend(
                 entries
@@ -1271,6 +1265,15 @@ pub fn execute_remote_copy_in(
                     .filter(|e| !is_sync_excluded(e))
                     .map(|entry| entry.path()),
             );
+        }
+    }
+    // The upload makes the folders above each file; only an empty one needs a
+    // request of its own.
+    let parents: HashSet<&Path> =
+        files.iter().chain(&folders).filter_map(|rel| Path::new(rel).parent()).collect();
+    for folder in folders.iter().filter(|folder| !parents.contains(Path::new(folder))) {
+        if let Err(error) = sync.push_directory(folder) {
+            first_error.get_or_insert(remote_error(error));
         }
     }
     let pushed = sync
@@ -1525,12 +1528,40 @@ pub fn pasted_image_name(existing: &HashSet<String>) -> String {
     (1..).map(|n| format!("pasted-{n}.png")).find(|name| !taken.contains(name)).unwrap()
 }
 
+/// Whether TeX reads `name` as written in a command's argument: `%` starts
+/// a comment, `#` is a parameter, a brace ends or opens a group and `\` a
+/// command. In a `list` argument a comma splits the name.
+fn is_tex_argument(name: &str, list: bool) -> bool {
+    !name.contains(['%', '#', '{', '}', '\\', '\n', '\r']) && !(list && name.contains(','))
+}
+
+/// `rel` as a Markdown link destination: a space ends a bare one and a
+/// parenthesis may close it, so such a name goes inside `<…>`, where `<`,
+/// `>` and `\` are escaped.
+fn markdown_destination(rel: &str) -> String {
+    if !rel.contains(|c: char| c.is_whitespace() || "()<>".contains(c)) {
+        return rel.to_string();
+    }
+    let mut destination = String::from("<");
+    for c in rel.chars() {
+        if matches!(c, '<' | '>' | '\\') {
+            destination.push('\\');
+        }
+        destination.push(c);
+    }
+    destination.push('>');
+    destination
+}
+
+/// The text a drop of `dropped_paths` inserts into the active document, and
+/// the dropped files left out because TeX cannot read their names in a
+/// command's argument.
 pub fn latex_insertion_for_drop(
     dropped_paths: &[PathBuf],
     active_doc: &Path,
     build_root_dir: &Path,
     active_doc_text: &str,
-) -> Option<String> {
+) -> (Option<String>, Vec<PathBuf>) {
     let norm_active = lexical_normalize(
         &active_doc
             .canonicalize()
@@ -1542,6 +1573,7 @@ pub fn latex_insertion_for_drop(
     let prefer_include = document_prefers_include(active_doc_text);
 
     let mut lines = Vec::new();
+    let mut unwritable = Vec::new();
     for raw in dropped_paths {
         if raw.is_dir() {
             continue;
@@ -1564,15 +1596,21 @@ pub fn latex_insertion_for_drop(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| rel.clone());
+            let destination = markdown_destination(&rel);
             if is_figure_extension(ext) {
                 let stem = norm_drop
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or(name);
-                lines.push(format!("![{stem}]({rel})"));
+                lines.push(format!("![{stem}]({destination})"));
             } else {
-                lines.push(format!("[{name}]({rel})"));
+                lines.push(format!("[{name}]({destination})"));
             }
+            continue;
+        }
+        let bibliography_list = ext.eq_ignore_ascii_case("bib") && !use_biblatex;
+        if !is_tex_argument(&rel, bibliography_list) {
+            unwritable.push(raw.clone());
             continue;
         }
         if ext.eq_ignore_ascii_case("tex") {
@@ -1592,7 +1630,8 @@ pub fn latex_insertion_for_drop(
             lines.push(format!("\\input{{{rel}}}"));
         }
     }
-    (!lines.is_empty()).then(|| lines.join(tex_domain::line_end::line_break(active_doc_text)))
+    let text = (!lines.is_empty()).then(|| lines.join(tex_domain::line_end::line_break(active_doc_text)));
+    (text, unwritable)
 }
 
 fn strip_extension_ci<'a>(path: &'a str, ext: &str) -> &'a str {
@@ -1873,6 +1912,11 @@ fn rewrite_target_for_move(
             None => resolved.is_file().then_some((base, None, ext)),
         })?;
     let new_resolved = new_resolved?;
+    // Found through a `\graphicspath` folder that moved: that entry is
+    // rewritten, and the name read through it stays.
+    if moves.iter().any(|(old_path, _)| base.starts_with(old_path)) {
+        return None;
+    }
     let full_rel = relative_path_between(base, &new_resolved)?;
     // The rewritten reference must still read the moved file: without its
     // suffix it could pick another file the search tries first (chart.pdf
@@ -1889,15 +1933,29 @@ fn rewrite_target_for_move(
     (new_rel != trimmed).then_some(new_rel)
 }
 
+/// What a move asks of the `.tex` files that name what moved.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ReferenceUpdatePlan {
+    pub updates: Vec<FileReferenceUpdate>,
+    /// Files with a reference left at the old name because TeX cannot read
+    /// the new one there.
+    pub unwritable: Vec<PathBuf>,
+}
+
 /// Scans `.tex` files for references to any moved/renamed file or directory and
 /// produces updated file texts without touching comments or verbatim blocks.
+/// A file's names are read from the folder of each main document (one that
+/// has or reads a `\documentclass`, and that no other reads) that reads it, and changed only
+/// where every such main reads the moved file through them and gets the
+/// same new text. A file no main reads is read from `build_root_dir`.
+/// Either way the file's own folder comes next.
 pub fn plan_reference_updates(
     moves: &[(PathBuf, PathBuf)],
     build_root_dir: &Path,
     tex_files: &[(PathBuf, String)],
-) -> Vec<FileReferenceUpdate> {
+) -> ReferenceUpdatePlan {
     if moves.is_empty() {
-        return Vec::new();
+        return ReferenceUpdatePlan::default();
     }
     let norm_moves: Vec<(PathBuf, PathBuf)> = moves
         .iter()
@@ -1925,6 +1983,8 @@ pub fn plan_reference_updates(
     let re_addbib = Regex::new(r"\\addbibresource(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}").unwrap();
     // R10L-05: CRLF or lone-CR line ends, and a leading BOM, as `model.rs` reads them.
     let re_root_magic = Regex::new(r"(?imR)^(\x{FEFF}?\s*%\s*!\s*tex\s+root\s*=\s*)([^\r\n]+)$").unwrap();
+    let re_graphicspath = Regex::new(r"\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}").unwrap();
+    let re_graphicspath_entry = Regex::new(r"\{([^}]*)\}").unwrap();
 
     const IMG_EXTS: &[&str] = &[
         "pdf", "png", "jpg", "jpeg", "eps", "svg", "gif", "tif", "tiff", "bmp", "webp",
@@ -1944,9 +2004,11 @@ pub fn plan_reference_updates(
         .map(|(idx, p)| (p.clone(), idx))
         .collect();
 
-    // Propagate `\graphicspath` in force at each include point into included
-    // `.tex` files (fixed-point with cycle bound).
-    let mut inherited_graphics: Vec<Vec<String>> = vec![Vec::new(); tex_files.len()];
+    let file_dirs: Vec<PathBuf> = norm_file_paths
+        .iter()
+        .map(|p| lexical_normalize(p.parent().unwrap_or(&norm_build_root)))
+        .collect();
+
     let moved_lookup = |path: &Path| -> Option<PathBuf> {
         norm_moves.iter().find_map(|(old_path, new_path)| {
             if path == old_path {
@@ -1978,61 +2040,36 @@ pub fn plan_reference_updates(
         }
         None
     };
-    for _ in 0..tex_files.len().min(16) {
-        let mut changed = false;
-        for idx in 0..tex_files.len() {
-            let text = &tex_files[idx].1;
-            let excluded = &excluded_per_file[idx];
-            let file_dir = lexical_normalize(
-                norm_file_paths[idx]
-                    .parent()
-                    .unwrap_or(&norm_build_root),
-            );
-            let mut std_bases = vec![norm_build_root.clone()];
-            if file_dir != norm_build_root {
-                std_bases.push(file_dir.clone());
-            }
-            let (timeline, all_declared) =
-                extract_scoped_graphics_paths(text, excluded, &inherited_graphics[idx]);
-            let mut propagate = |at: usize, child_idx: usize| {
-                if child_idx == idx {
-                    return;
-                }
-                let active = active_graphics_paths_at(
-                    &timeline,
-                    &inherited_graphics[idx],
-                    &all_declared,
-                    at,
-                )
-                .to_vec();
-                for dir in active {
-                    if !inherited_graphics[child_idx].iter().any(|d| d == &dir) {
-                        inherited_graphics[child_idx].push(dir);
-                        changed = true;
-                    }
-                }
-            };
+    /// The folders an input's name is looked up in.
+    #[derive(Clone, Copy)]
+    enum Lookup {
+        /// The main's, then the reading file's (`\input`).
+        MainThenOwn,
+        /// The main's (`\import`).
+        Main,
+        /// The reading file's (`\subimport`).
+        Own,
+    }
+    // Each file's `.tex` inputs, scanned once: offset, name and lookup.
+    let inputs: Vec<Vec<(usize, String, Lookup)>> = tex_files
+        .iter()
+        .zip(&excluded_per_file)
+        .map(|((_, text), excluded)| {
+            let mut found = Vec::new();
             for cap in re_tex_single.captures_iter(text) {
-                let full = cap.get(0).unwrap();
-                if is_excluded(full.start(), excluded) {
-                    continue;
-                }
-                if let Some(child_idx) = resolve_included_idx(cap.get(1).unwrap().as_str(), &std_bases)
-                {
-                    propagate(full.start(), child_idx);
+                let at = cap.get(0).unwrap().start();
+                if !is_excluded(at, excluded) {
+                    found.push((at, cap[1].to_string(), Lookup::MainThenOwn));
                 }
             }
-            for (re, bases) in [
-                (&re_import, std::slice::from_ref(&norm_build_root)),
-                (&re_subimport, std::slice::from_ref(&file_dir)),
-            ] {
+            for (re, lookup) in [(&re_import, Lookup::Main), (&re_subimport, Lookup::Own)] {
                 for cap in re.captures_iter(text) {
-                    let full = cap.get(0).unwrap();
-                    if is_excluded(full.start(), excluded) {
+                    let at = cap.get(0).unwrap().start();
+                    if is_excluded(at, excluded) {
                         continue;
                     }
-                    let dir_arg = cap.get(1).unwrap().as_str().trim();
-                    let file_arg = cap.get(2).unwrap().as_str().trim();
+                    let dir_arg = cap[1].trim();
+                    let file_arg = cap[2].trim();
                     let combined = if dir_arg.is_empty() {
                         file_arg.to_string()
                     } else if dir_arg.ends_with('/') {
@@ -2040,8 +2077,89 @@ pub fn plan_reference_updates(
                     } else {
                         format!("{dir_arg}/{file_arg}")
                     };
-                    if let Some(child_idx) = resolve_included_idx(&combined, bases) {
-                        propagate(full.start(), child_idx);
+                    found.push((at, combined, lookup));
+                }
+            }
+            found
+        })
+        .collect();
+    // The files `idx` reads, each at the offset of its command, for a main
+    // in folder `root`.
+    let children = |idx: usize, root: &PathBuf| -> Vec<(usize, usize)> {
+        let own = &file_dirs[idx];
+        inputs[idx]
+            .iter()
+            .filter_map(|(at, name, lookup)| {
+                let bases = match lookup {
+                    Lookup::MainThenOwn => vec![root.clone(), own.clone()],
+                    Lookup::Main => vec![root.clone()],
+                    Lookup::Own => vec![own.clone()],
+                };
+                resolve_included_idx(name, &bases).map(|child| (*at, child))
+            })
+            .collect()
+    };
+
+    // The mains (files with `\documentclass`, in a preamble file they read or
+    // their own) that read each file, itself included. A main another main
+    // reads is one of its chapters (subfiles, standalone) or that preamble: a
+    // file's names are read from the folders of the other mains that read it.
+    let has_class: Vec<bool> = tex_files
+        .iter()
+        .zip(&excluded_per_file)
+        .map(|((_, text), excluded)| text.match_indices("\\documentclass").any(|(at, _)| !is_excluded(at, excluded)))
+        .collect();
+    let mut read_by: Vec<Vec<usize>> = vec![Vec::new(); tex_files.len()];
+    for main in 0..tex_files.len() {
+        let mut seen = HashSet::from([main]);
+        let mut read = vec![main];
+        let mut next = 0;
+        while let Some(&idx) = read.get(next) {
+            next += 1;
+            read.extend(children(idx, &file_dirs[main]).into_iter().map(|(_, child)| child).filter(|child| seen.insert(*child)));
+        }
+        if read.iter().any(|&idx| has_class[idx]) {
+            for idx in read {
+                read_by[idx].push(main);
+            }
+        }
+    }
+    let roots: Vec<Vec<PathBuf>> = read_by
+        .iter()
+        .map(|mains| {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            for &main in mains.iter().filter(|&&main| read_by[main] == [main]) {
+                if !dirs.contains(&file_dirs[main]) {
+                    dirs.push(file_dirs[main].clone());
+                }
+            }
+            if dirs.is_empty() {
+                dirs.push(norm_build_root.clone());
+            }
+            dirs
+        })
+        .collect();
+
+    // Propagate `\graphicspath` in force at each include point into included
+    // `.tex` files (fixed-point with cycle bound).
+    let mut inherited_graphics: Vec<Vec<String>> = vec![Vec::new(); tex_files.len()];
+    for _ in 0..tex_files.len().min(16) {
+        let mut changed = false;
+        for idx in 0..tex_files.len() {
+            let (timeline, all_declared) =
+                extract_scoped_graphics_paths(&tex_files[idx].1, &excluded_per_file[idx], &inherited_graphics[idx]);
+            for root in &roots[idx] {
+                for (at, child_idx) in children(idx, root) {
+                    if child_idx == idx {
+                        continue;
+                    }
+                    let active =
+                        active_graphics_paths_at(&timeline, &inherited_graphics[idx], &all_declared, at).to_vec();
+                    for dir in active {
+                        if !inherited_graphics[child_idx].iter().any(|d| d == &dir) {
+                            inherited_graphics[child_idx].push(dir);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -2051,43 +2169,47 @@ pub fn plan_reference_updates(
         }
     }
 
-    let mut updates = Vec::new();
+    let mut plan = ReferenceUpdatePlan::default();
     for (idx, (file_path, text)) in tex_files.iter().enumerate() {
         let excluded = &excluded_per_file[idx];
         let norm_file_path = &norm_file_paths[idx];
-        let file_dir = lexical_normalize(norm_file_path.parent().unwrap_or(&norm_build_root));
-        let mut standard_bases = vec![norm_build_root.clone()];
-        if file_dir != norm_build_root {
-            standard_bases.push(file_dir.clone());
-        }
+        let file_dir = &file_dirs[idx];
         let (graphics_timeline, all_declared) =
             extract_scoped_graphics_paths(text, excluded, &inherited_graphics[idx]);
-        let with_paths = |dirs: &[String]| {
-            let mut bases = standard_bases.clone();
-            for gp in dirs {
-                bases.push(lexical_normalize(&norm_build_root.join(gp)));
-                if file_dir != norm_build_root {
-                    bases.push(lexical_normalize(&file_dir.join(gp)));
-                }
+
+        // The (start, end, replacement) byte edits in `text` for a main in
+        // folder `root`; no replacement where TeX could not read the new name.
+        let edits_from = |root: &PathBuf| -> Vec<(usize, usize, Option<String>)> {
+            let mut standard_bases = vec![root.clone()];
+            if file_dir != root {
+                standard_bases.push(file_dir.clone());
             }
-            bases
-        };
-        let graphic_bases = |at: usize| {
-            let dirs = active_graphics_paths_at(
-                &graphics_timeline,
-                &inherited_graphics[idx],
-                &all_declared,
-                at,
-            );
-            with_paths(dirs)
-        };
-        let standard = |_: usize| standard_bases.clone();
+            let with_paths = |dirs: &[String]| {
+                let mut bases = standard_bases.clone();
+                for gp in dirs {
+                    bases.push(lexical_normalize(&root.join(gp)));
+                    if file_dir != root {
+                        bases.push(lexical_normalize(&file_dir.join(gp)));
+                    }
+                }
+                bases
+            };
+            let graphic_bases = |at: usize| {
+                let dirs = active_graphics_paths_at(
+                    &graphics_timeline,
+                    &inherited_graphics[idx],
+                    &all_declared,
+                    at,
+                );
+                with_paths(dirs)
+            };
+            let standard = |_: usize| standard_bases.clone();
+            let mut edits: Vec<(usize, usize, Option<String>)> = Vec::new();
 
-        // Collect (start, end, replacement) byte edits in original `text`.
-        let mut edits: Vec<(usize, usize, String)> = Vec::new();
-
-        let scan_single =
-            |edits: &mut Vec<(usize, usize, String)>, re: &Regex, exts: &[&str], bases_at: &dyn Fn(usize) -> Vec<PathBuf>| {
+            let scan_single = |edits: &mut Vec<(usize, usize, Option<String>)>,
+                               re: &Regex,
+                               exts: &[&str],
+                               bases_at: &dyn Fn(usize) -> Vec<PathBuf>| {
                 for cap in re.captures_iter(text) {
                     let full = cap.get(0).unwrap();
                     if is_excluded(full.start(), excluded) {
@@ -2103,62 +2225,66 @@ pub fn plan_reference_updates(
                     // name is read without them and written back with them.
                     let quoted = core.len() >= 2 && core.starts_with('"') && core.ends_with('"');
                     let name = crate::model::TeXProjectResolver::tex_file_name(core);
-                    if let Some(replaced) = rewrite_target_for_move(&name, exts, bases, &norm_moves)
-                    {
-                        let replaced = if quoted { format!("\"{replaced}\"") } else { replaced };
+                    if let Some(replaced) = rewrite_target_for_move(&name, exts, bases, &norm_moves) {
+                        let written = is_tex_argument(&replaced, false)
+                            .then(|| if quoted { format!("\"{replaced}\"") } else { replaced });
                         let s = inner.start() + leading;
                         let e = inner.end() - trailing;
-                        edits.push((s, e, replaced));
+                        edits.push((s, e, written));
                     }
                 }
             };
 
-        let scan_import_pair =
-            |edits: &mut Vec<(usize, usize, String)>, re: &Regex, bases: &[PathBuf]| {
-                for cap in re.captures_iter(text) {
-                    let full = cap.get(0).unwrap();
-                    if is_excluded(full.start(), excluded) {
-                        continue;
-                    }
-                    let dir_match = cap.get(1).unwrap();
-                    let file_match = cap.get(2).unwrap();
-                    let dir_raw = dir_match.as_str();
-                    let file_raw = file_match.as_str();
-                    let dir_core = dir_raw.trim();
-                    let file_core = file_raw.trim();
-                    if file_core.is_empty() {
-                        continue;
-                    }
-                    let combined = if dir_core.is_empty() {
-                        file_core.to_string()
-                    } else if dir_core.ends_with('/') {
-                        format!("{dir_core}{file_core}")
-                    } else {
-                        format!("{dir_core}/{file_core}")
-                    };
-                    if let Some(new_combined) =
-                        rewrite_target_for_move(&combined, &["tex"], bases, &norm_moves)
-                    {
-                        let (new_dir, new_file) = match new_combined.rsplit_once('/') {
-                            Some((d, f)) => (format!("{d}/"), f.to_string()),
-                            None => (String::new(), new_combined),
+            let scan_import_pair =
+                |edits: &mut Vec<(usize, usize, Option<String>)>, re: &Regex, bases: &[PathBuf]| {
+                    for cap in re.captures_iter(text) {
+                        let full = cap.get(0).unwrap();
+                        if is_excluded(full.start(), excluded) {
+                            continue;
+                        }
+                        let dir_match = cap.get(1).unwrap();
+                        let file_match = cap.get(2).unwrap();
+                        let dir_raw = dir_match.as_str();
+                        let file_raw = file_match.as_str();
+                        let dir_core = dir_raw.trim();
+                        let file_core = file_raw.trim();
+                        if file_core.is_empty() {
+                            continue;
+                        }
+                        let combined = if dir_core.is_empty() {
+                            file_core.to_string()
+                        } else if dir_core.ends_with('/') {
+                            format!("{dir_core}{file_core}")
+                        } else {
+                            format!("{dir_core}/{file_core}")
                         };
-                        if new_dir != dir_core {
-                            let l = dir_raw.len() - dir_raw.trim_start().len();
-                            let t = dir_raw.len() - dir_raw.trim_end().len();
-                            edits.push((dir_match.start() + l, dir_match.end() - t, new_dir));
-                        }
-                        if new_file != file_core {
-                            let l = file_raw.len() - file_raw.trim_start().len();
-                            let t = file_raw.len() - file_raw.trim_end().len();
-                            edits.push((file_match.start() + l, file_match.end() - t, new_file));
+                        if let Some(new_combined) =
+                            rewrite_target_for_move(&combined, &["tex"], bases, &norm_moves)
+                        {
+                            let (new_dir, new_file) = match new_combined.rsplit_once('/') {
+                                Some((d, f)) => (format!("{d}/"), f.to_string()),
+                                None => (String::new(), new_combined),
+                            };
+                            if new_dir != dir_core {
+                                let l = dir_raw.len() - dir_raw.trim_start().len();
+                                let t = dir_raw.len() - dir_raw.trim_end().len();
+                                let written = is_tex_argument(&new_dir, false).then_some(new_dir);
+                                edits.push((dir_match.start() + l, dir_match.end() - t, written));
+                            }
+                            if new_file != file_core {
+                                let l = file_raw.len() - file_raw.trim_start().len();
+                                let t = file_raw.len() - file_raw.trim_end().len();
+                                let written = is_tex_argument(&new_file, false).then_some(new_file);
+                                edits.push((file_match.start() + l, file_match.end() - t, written));
+                            }
                         }
                     }
-                }
-            };
+                };
 
-        let scan_csv =
-            |edits: &mut Vec<(usize, usize, String)>, re: &Regex, exts: &[&str], bases: &[PathBuf]| {
+            let scan_csv = |edits: &mut Vec<(usize, usize, Option<String>)>,
+                            re: &Regex,
+                            exts: &[&str],
+                            bases: &[PathBuf]| {
                 for cap in re.captures_iter(text) {
                     let full = cap.get(0).unwrap();
                     if is_excluded(full.start(), excluded) {
@@ -2171,14 +2297,9 @@ pub fn plan_reference_updates(
                         let trailing = part.len() - part.trim_end().len();
                         let core = part.trim();
                         if !core.is_empty() {
-                            if let Some(replaced) =
-                                rewrite_target_for_move(core, exts, bases, &norm_moves)
-                            {
-                                edits.push((
-                                    cursor + leading,
-                                    cursor + part.len() - trailing,
-                                    replaced,
-                                ));
+                            if let Some(replaced) = rewrite_target_for_move(core, exts, bases, &norm_moves) {
+                                let written = is_tex_argument(&replaced, true).then_some(replaced);
+                                edits.push((cursor + leading, cursor + part.len() - trailing, written));
                             }
                         }
                         cursor += part.len() + 1;
@@ -2186,18 +2307,62 @@ pub fn plan_reference_updates(
                 }
             };
 
-        scan_single(&mut edits, &re_tex_single, &["tex"], &standard);
-        scan_csv(&mut edits, &re_includeonly, &["tex"], &standard_bases);
-        scan_single(&mut edits, &re_graphics, IMG_EXTS, &graphic_bases);
-        scan_single(&mut edits, &re_includepdf, &["pdf"], &graphic_bases);
-        scan_single(&mut edits, &re_includesvg, &["svg"], &graphic_bases);
-        scan_single(&mut edits, &re_lstinput, &[], &standard);
-        scan_single(&mut edits, &re_verbatiminput, &[], &standard);
-        scan_single(&mut edits, &re_inputminted, &[], &standard);
-        scan_import_pair(&mut edits, &re_import, std::slice::from_ref(&norm_build_root));
-        scan_import_pair(&mut edits, &re_subimport, std::slice::from_ref(&file_dir));
-        scan_csv(&mut edits, &re_bib, &["bib"], &standard_bases);
-        scan_single(&mut edits, &re_addbib, &["bib"], &standard);
+            scan_single(&mut edits, &re_tex_single, &["tex"], &standard);
+            scan_csv(&mut edits, &re_includeonly, &["tex"], &standard_bases);
+            scan_single(&mut edits, &re_graphics, IMG_EXTS, &graphic_bases);
+            scan_single(&mut edits, &re_includepdf, &["pdf"], &graphic_bases);
+            scan_single(&mut edits, &re_includesvg, &["svg"], &graphic_bases);
+            scan_single(&mut edits, &re_lstinput, &[], &standard);
+            scan_single(&mut edits, &re_verbatiminput, &[], &standard);
+            scan_single(&mut edits, &re_inputminted, &[], &standard);
+            scan_import_pair(&mut edits, &re_import, std::slice::from_ref(root));
+            scan_import_pair(&mut edits, &re_subimport, std::slice::from_ref(file_dir));
+            scan_csv(&mut edits, &re_bib, &["bib"], &standard_bases);
+            scan_single(&mut edits, &re_addbib, &["bib"], &standard);
+
+            // A `\graphicspath` entry naming a moved folder, or one inside
+            // it, follows it; the figures found through it keep their names.
+            for cap in re_graphicspath.captures_iter(text) {
+                let (full, body) = (cap.get(0).unwrap(), cap.get(1).unwrap());
+                if is_excluded(full.start(), excluded) {
+                    continue;
+                }
+                for entry in re_graphicspath_entry.captures_iter(body.as_str()) {
+                    let raw = entry.get(1).unwrap();
+                    let written = raw.as_str().trim();
+                    let dir = written.trim_end_matches('/');
+                    if dir.is_empty() {
+                        continue;
+                    }
+                    // The first folder where the entry was, or still is, one.
+                    let found = standard_bases.iter().find_map(|base| {
+                        let before = lexical_normalize(&base.join(dir));
+                        match moved_lookup(&before) {
+                            Some(after) => Some(Some((base, after))),
+                            None => before.is_dir().then_some(None),
+                        }
+                    });
+                    let Some(Some((base, after))) = found else { continue };
+                    let Some(mut new_entry) = relative_path_between(base, &after) else { continue };
+                    if written.ends_with('/') {
+                        new_entry.push('/');
+                    }
+                    let s = body.start() + raw.start() + (raw.as_str().len() - raw.as_str().trim_start().len());
+                    edits.push((s, s + written.len(), is_tex_argument(&new_entry, false).then_some(new_entry)));
+                }
+            }
+            edits
+        };
+        let mut edits = edits_from(&roots[idx][0]);
+        for root in &roots[idx][1..] {
+            let other = edits_from(root);
+            edits.retain(|edit| other.contains(edit));
+        }
+        if edits.iter().any(|(_, _, written)| written.is_none()) {
+            plan.unwritable.push(file_path.clone());
+        }
+        let mut edits: Vec<(usize, usize, String)> =
+            edits.into_iter().filter_map(|(s, e, written)| Some((s, e, written?))).collect();
 
         // `% !TeX root = ...` resolves relative to the file's own directory.
         // If this file itself moved to a different directory, rebase its
@@ -2228,7 +2393,7 @@ pub fn plan_reference_updates(
             } else {
                 trimmed
             };
-            let replaced = if old_file_dir != file_dir && !Path::new(core).is_absolute() {
+            let replaced = if old_file_dir != *file_dir && !Path::new(core).is_absolute() {
                 let names = reference_names(core, &["tex"]);
                 let resolved_target = names
                     .iter()
@@ -2245,7 +2410,7 @@ pub fn plan_reference_updates(
                         before.is_file().then_some((before, *ext))
                     })
                     .unwrap_or_else(|| (lexical_normalize(&old_file_dir.join(core)), None));
-                relative_path_between(&file_dir, &resolved_target.0).and_then(|rel| {
+                relative_path_between(file_dir, &resolved_target.0).and_then(|rel| {
                     let candidate = match resolved_target.1 {
                         Some(ext) => strip_extension_ci(&rel, ext).to_string(),
                         None => rel,
@@ -2283,7 +2448,7 @@ pub fn plan_reference_updates(
             }
         }
         if count > 0 && updated != *text {
-            updates.push(FileReferenceUpdate {
+            plan.updates.push(FileReferenceUpdate {
                 file: file_path.clone(),
                 replacements: count,
                 original_text: text.clone(),
@@ -2291,7 +2456,7 @@ pub fn plan_reference_updates(
             });
         }
     }
-    updates
+    plan
 }
 
 // ─── Terminal cd command formatting ─────────────────────────────────────────
@@ -2587,7 +2752,7 @@ mod tests {
             &project.0,
             "\\documentclass{article}\n\\begin{document}\n\\end{document}\n",
         )
-        .unwrap();
+        .0.unwrap();
         assert_eq!(
             inserted,
             "\\input{chapters/intro}\n\\includegraphics{figures/plot.png}\n\\bibliography{refs}"
@@ -2600,7 +2765,7 @@ mod tests {
             &project.0,
             "\\usepackage{biblatex}\n\\include{chapters/abstract}\n",
         )
-        .unwrap();
+        .0.unwrap();
         assert_eq!(
             inserted_biblatex,
             "\\include{chapters/intro}\n\\addbibresource{refs.bib}"
@@ -2613,8 +2778,51 @@ mod tests {
             &project.0,
             "\\documentclass[../main.tex]{subfiles}\n",
         )
-        .unwrap();
+        .0.unwrap();
         assert_eq!(inserted_subfile, "\\includegraphics{../figures/plot.png}");
+    }
+
+    #[test]
+    fn a_drop_leaves_out_a_file_whose_name_tex_cannot_read() {
+        let project = TempDir::new("drop-unsafe");
+        let main = project.0.join("main.tex");
+        let names = ["growth 50%.png", "results#1.tex", "refs,2026.bib", "a}b.pdf", "growth 50.png", "refs,2026.tex"];
+        for name in ["main.tex"].iter().chain(&names) {
+            std::fs::write(project.0.join(name), "").unwrap();
+        }
+        let dropped: Vec<PathBuf> = names.iter().map(|name| project.0.join(name)).collect();
+        let (inserted, unwritable) = latex_insertion_for_drop(&dropped, &main, &project.0, "\\documentclass{article}\n");
+        assert_eq!(inserted.as_deref(), Some("\\includegraphics{growth 50.png}\n\\input{refs,2026}"));
+        assert_eq!(unwritable, dropped[..4]);
+        // biblatex reads one resource per command: a comma is part of its name.
+        let (inserted, unwritable) = latex_insertion_for_drop(&dropped[2..3], &main, &project.0, "\\addbibresource{x.bib}\n");
+        assert_eq!((inserted.as_deref(), unwritable.len()), (Some("\\addbibresource{refs,2026.bib}"), 0));
+    }
+
+    #[test]
+    fn a_markdown_drop_wraps_a_target_with_spaces_or_parentheses_in_angle_brackets() {
+        let project = TempDir::new("drop-md");
+        let notes = project.0.join("notes.md");
+        std::fs::write(&notes, "# Notes\n").unwrap();
+        let dropped: Vec<PathBuf> = ["Screenshot from 2026-12-22.png", "plan (v2).txt", "a<b>.png", "figs/plot.png"]
+            .iter()
+            .map(|name| project.0.join(name))
+            .collect();
+        let (inserted, unwritable) = latex_insertion_for_drop(&dropped, &notes, &project.0, "# Notes\n");
+        assert_eq!(
+            inserted.as_deref(),
+            Some(
+                "![Screenshot from 2026-12-22](<Screenshot from 2026-12-22.png>)\n[plan (v2).txt](<plan (v2).txt>)\n\
+                 ![a<b>](<a\\<b\\>.png>)\n![plot](figs/plot.png)"
+            )
+        );
+        assert!(unwritable.is_empty());
+        // CommonMark reads a backslash before punctuation as an escape.
+        #[cfg(unix)]
+        assert_eq!(
+            latex_insertion_for_drop(&[project.0.join("a\\(1).png")], &notes, &project.0, "").0.as_deref(),
+            Some("![a\\(1)](<a\\\\(1).png>)")
+        );
     }
 
     #[test]
@@ -2658,7 +2866,7 @@ mod tests {
                 (main.clone(), source.to_string()),
                 (sub.clone(), sub_source.to_string()),
             ],
-        );
+        ).updates;
         assert_eq!(updates.len(), 2);
         let main_upd = updates.iter().find(|u| u.file == main).unwrap();
         assert_eq!(main_upd.replacements, 7);
@@ -2680,7 +2888,7 @@ mod tests {
             &dir_moves,
             &project.0,
             &[(main.clone(), "\\input{chapters/intro}\n".to_string())],
-        );
+        ).updates;
         assert_eq!(dir_updates.len(), 1);
         assert_eq!(dir_updates[0].updated_text, "\\input{sections/intro}\n");
     }
@@ -2800,7 +3008,7 @@ mod tests {
                 project.0.join("figures/fig2.0.png"),
             ),
         ];
-        let updates = plan_reference_updates(&moves, &project.0, &[(main.clone(), src.into())]);
+        let updates = plan_reference_updates(&moves, &project.0, &[(main.clone(), src.into())]).updates;
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].replacements, 2);
         assert!(updates[0].updated_text.contains("\\input{chapters/sec2.0}\n"));
@@ -2812,10 +3020,10 @@ mod tests {
         let upper_tex = project.0.join("chapters/INTRO.TEX");
         let upper_bib = project.0.join("REFS.BIB");
         let snippet = latex_insertion_for_drop(&[upper_tex.clone(), upper_bib.clone()], &main, &project.0, "")
-            .unwrap();
+            .0.unwrap();
         assert_eq!(snippet, "\\input{chapters/INTRO}\n\\bibliography{REFS}");
         // R11W-11: on lines that end as the document's do.
-        let snippet = latex_insertion_for_drop(&[upper_tex, upper_bib], &main, &project.0, "a\r\nb").unwrap();
+        let snippet = latex_insertion_for_drop(&[upper_tex, upper_bib], &main, &project.0, "a\r\nb").0.unwrap();
         assert_eq!(snippet, "\\input{chapters/INTRO}\r\n\\bibliography{REFS}");
     }
 
@@ -3156,7 +3364,7 @@ mod tests {
                     (root.join(from), root.join(to))
                 })
                 .collect();
-            plan_reference_updates(&moves, &root, &[(main.clone(), text.to_string())])
+            plan_reference_updates(&moves, &root, &[(main.clone(), text.to_string())]).updates
         };
 
         // The shadowed bitmap and the extensionless file were never read.
@@ -3181,7 +3389,7 @@ mod tests {
         let text = "\\graphicspath{{figs/}}\n\\includegraphics{plot}\n";
         let moves = [(root.join("plot.png"), root.join("chart.png"))];
         assert_eq!(
-            plan_reference_updates(&moves, &root, &[(root.join("main.tex"), text.to_string())]),
+            plan_reference_updates(&moves, &root, &[(root.join("main.tex"), text.to_string())]).updates,
             Vec::new()
         );
     }
@@ -3349,7 +3557,7 @@ mod tests {
         std::fs::rename(root.join("figure.png"), root.join("chart.png")).unwrap();
         let text = "\\includegraphics[width=3cm]{figure}\n";
         let moves = [(root.join("figure.png"), root.join("chart.png"))];
-        let updates = plan_reference_updates(&moves, &root, &[(main.clone(), text.to_string())]);
+        let updates = plan_reference_updates(&moves, &root, &[(main.clone(), text.to_string())]).updates;
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].updated_text, "\\includegraphics[width=3cm]{chart.png}\n");
 
@@ -3359,7 +3567,7 @@ mod tests {
         std::fs::rename(root.join("figs/old.png"), root.join("figs/new.png")).unwrap();
         let moves = [(root.join("figs/old.png"), root.join("figs/new.png"))];
         let text = "\\graphicspath{{figs/}}\n\\includegraphics{old}\n";
-        assert_eq!(plan_reference_updates(&moves, &root, &[(main, text.to_string())]), Vec::new());
+        assert_eq!(plan_reference_updates(&moves, &root, &[(main, text.to_string())]).updates, Vec::new());
     }
 
     /// LX-12/LX-29 class: a reference printed by an inline literal stays as
@@ -3373,12 +3581,38 @@ mod tests {
         std::fs::rename(root.join("plot.pdf"), root.join("chart.pdf")).unwrap();
         let text = "\\lstinline|\\includegraphics{plot}| \\lstinline|50%| \\includegraphics{plot}\n\\begin{BVerbatim}\n\\includegraphics{plot}\n\\end{BVerbatim}\n";
         let moves = [(root.join("plot.pdf"), root.join("chart.pdf"))];
-        let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]);
+        let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]).updates;
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].replacements, 1);
         assert_eq!(
             updates[0].updated_text,
             text.replacen("\\lstinline|50%| \\includegraphics{plot}", "\\lstinline|50%| \\includegraphics{chart}", 1)
+        );
+    }
+
+    /// A preamble file with the `\documentclass` is read from the folder of the
+    /// main that inputs it, as TeX reads it.
+    #[test]
+    fn reference_updates_read_a_preamble_file_from_its_mains_folder() {
+        let dir = TempDir::new("ref-preamble");
+        let root = dir.0.canonicalize().unwrap();
+        let main = "\\input{setup/preamble}\n\\begin{document}\n\\end{document}\n";
+        let preamble = "\\documentclass{article}\n\\input{setup/macros}\n\\includegraphics{figures/logo}\n";
+        write(&root.join("setup/commands.tex"), "macros");
+        write(&root.join("figures/brand.png"), "png");
+        let moves = [
+            (root.join("setup/macros.tex"), root.join("setup/commands.tex")),
+            (root.join("figures/logo.png"), root.join("figures/brand.png")),
+        ];
+        let files = [
+            (root.join("main.tex"), main.to_string()),
+            (root.join("setup/preamble.tex"), preamble.to_string()),
+        ];
+        let updates = plan_reference_updates(&moves, &root, &files).updates;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0].updated_text,
+            "\\documentclass{article}\n\\input{setup/commands}\n\\includegraphics{figures/brand}\n"
         );
     }
 
@@ -3398,7 +3632,7 @@ mod tests {
         ] {
             let (old, new) = (root.join(folder).join("plot.pdf"), root.join(folder).join("renamed.pdf"));
             std::fs::rename(&old, &new).unwrap();
-            let updates = plan_reference_updates(&[(old.clone(), new.clone())], &root, &[(main.clone(), text.to_string())]);
+            let updates = plan_reference_updates(&[(old.clone(), new.clone())], &root, &[(main.clone(), text.to_string())]).updates;
             assert_eq!(updates.len(), 1, "{folder}");
             assert_eq!(updates[0].replacements, 1, "{folder}");
             assert_eq!(updates[0].updated_text, expected, "{folder}");
@@ -3408,7 +3642,7 @@ mod tests {
         let text = "\\includegraphics{plot}\n\\graphicspath{{B/}}\n";
         let (old, new) = (root.join("B/plot.pdf"), root.join("B/renamed.pdf"));
         std::fs::rename(&old, &new).unwrap();
-        let updates = plan_reference_updates(&[(old, new)], &root, &[(main, text.to_string())]);
+        let updates = plan_reference_updates(&[(old, new)], &root, &[(main, text.to_string())]).updates;
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].updated_text, "\\includegraphics{renamed}\n\\graphicspath{{B/}}\n");
     }
@@ -3424,7 +3658,7 @@ mod tests {
         std::fs::rename(root.join("space here.tex"), root.join("new part.tex")).unwrap();
         let text = "\\input{\"space here.tex\"}\n\\include{\"space here\"}\n";
         let moves = [(root.join("space here.tex"), root.join("new part.tex"))];
-        let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]);
+        let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]).updates;
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].updated_text, "\\input{\"new part.tex\"}\n\\include{\"new part\"}\n");
     }
@@ -3442,7 +3676,7 @@ mod tests {
 
         let text = "\\includegraphics{figs/plot}\n\\input{figs/diagram.tikz}\n";
         let moves = [(root.join("figs"), root.join("images"))];
-        let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]);
+        let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]).updates;
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].replacements, 2);
         assert_eq!(
@@ -3492,7 +3726,7 @@ mod tests {
                 (main.clone(), main_text.to_string()),
                 (chap.clone(), chap_text.to_string()),
             ],
-        );
+        ).updates;
         assert_eq!(updates.len(), 2);
         let main_upd = updates.iter().find(|u| u.file == main).unwrap();
         let chap_upd = updates.iter().find(|u| u.file == chap).unwrap();
@@ -3517,7 +3751,7 @@ mod tests {
             "\\includegraphics{plot}\n",
         );
         let moves = [(root.join("B/plot.pdf"), root.join("B/renamed.pdf"))];
-        let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]);
+        let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]).updates;
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].replacements, 1);
         assert_eq!(
@@ -3558,7 +3792,7 @@ mod tests {
             "\\import{old/}{part}\n",
         );
         let moves = [(root.join("old"), root.join("new"))];
-        let updates = plan_reference_updates(&moves, &root, &[(main.clone(), main_text.to_string())]);
+        let updates = plan_reference_updates(&moves, &root, &[(main.clone(), main_text.to_string())]).updates;
         assert_eq!(updates.len(), 1);
         let got = &updates[0].updated_text;
         assert!(got.contains("\\includepdf[pages=-]{new/appendix.pdf}"), "{got}");
@@ -3579,7 +3813,7 @@ mod tests {
             &chap_moves,
             &root,
             &[(moved_chap, "% !TeX root = ../main.tex\nBody\n".to_string())],
-        );
+        ).updates;
         assert_eq!(chap_updates.len(), 1);
         assert_eq!(chap_updates[0].updated_text, "% !TeX root = ../../main.tex\nBody\n");
 
@@ -3589,14 +3823,185 @@ mod tests {
         for (lead, eol) in [("", "\r\n"), ("", "\r"), ("\u{feff}", "\n"), ("\u{feff}", "\r\n")] {
             let text = format!("{lead}% !TeX root = ../main.tex{eol}Body{eol}");
             let moved = root.join("chapters/deep/one.tex");
-            let updates = plan_reference_updates(&chap_moves, &root, &[(moved, text.clone())]);
+            let updates = plan_reference_updates(&chap_moves, &root, &[(moved, text.clone())]).updates;
             assert_eq!(updates.len(), 1, "{text:?}");
             assert_eq!(updates[0].updated_text, format!("{lead}% !TeX root = ../../main.tex{eol}Body{eol}"));
             let chapter = root.join("chapters/two.tex");
             let renamed = [(root.join("main.tex"), root.join("thesis.tex"))];
-            let updates = plan_reference_updates(&renamed, &root, &[(chapter, text.clone())]);
+            let updates = plan_reference_updates(&renamed, &root, &[(chapter, text.clone())]).updates;
             assert_eq!(updates.len(), 1, "{text:?}");
             assert_eq!(updates[0].updated_text, format!("{lead}% !TeX root = ../thesis.tex{eol}Body{eol}"));
         }
+    }
+
+    /// The project's `.tex` files after `moves`, each with its text, and the moves.
+    fn moved_project(root: &Path, files: &[(&str, &str)], moves: &[(&str, &str)]) -> (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, String)>) {
+        for (name, text) in files {
+            write(&root.join(name), text);
+        }
+        let moves: Vec<(PathBuf, PathBuf)> = moves
+            .iter()
+            .map(|(from, to)| {
+                std::fs::create_dir_all(root.join(to).parent().unwrap()).unwrap();
+                std::fs::rename(root.join(from), root.join(to)).unwrap();
+                (root.join(from), root.join(to))
+            })
+            .collect();
+        let mut texts = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|e| e == "tex") {
+                    texts.push((path.clone(), read(&path)));
+                }
+            }
+        }
+        texts.sort();
+        (moves, texts)
+    }
+
+    /// The updated texts by project path.
+    fn updated(updates: &[FileReferenceUpdate], root: &Path) -> Vec<(String, String)> {
+        let mut texts: Vec<(String, String)> = updates
+            .iter()
+            .map(|u| (relative_posix_path(&u.file, root).unwrap(), u.updated_text.clone()))
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    #[test]
+    fn reference_updates_resolve_each_file_from_the_folder_of_the_main_that_reads_it() {
+        let doc = |body: &str| format!("\\documentclass{{article}}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
+        let (paper, slides) = (doc("\\input{sections/intro}"), doc("\\input{sections/intro}"));
+        let files = [
+            ("main.tex", paper.as_str()),
+            ("sections/intro.tex", "Paper\n"),
+            ("slides/main.tex", slides.as_str()),
+            ("slides/sections/intro.tex", "Slides \\includegraphics{fig}\n"),
+            ("slides/fig.png", "png"),
+        ];
+        // The build target is the paper; each document reads its own sections/intro.
+        let dir = TempDir::new("ref-owner");
+        let root = dir.0.canonicalize().unwrap();
+        let (moves, texts) = moved_project(&root, &files, &[("sections/intro.tex", "sections/opening.tex")]);
+        assert_eq!(
+            updated(&plan_reference_updates(&moves, &root, &texts).updates, &root),
+            [("main.tex".into(), doc("\\input{sections/opening}"))]
+        );
+        // A slide chapter's figure is read from the slides' folder.
+        let dir = TempDir::new("ref-owner-slides");
+        let root = dir.0.canonicalize().unwrap();
+        let (moves, texts) = moved_project(&root, &files, &[("slides/fig.png", "slides/chart.png")]);
+        assert_eq!(
+            updated(&plan_reference_updates(&moves, &root, &texts).updates, &root),
+            [("slides/sections/intro.tex".into(), "Slides \\includegraphics{chart}\n".into())]
+        );
+    }
+
+    /// A chapter with a `\documentclass` of its own (subfiles) is read from
+    /// the folder of the main that reads it, then its own.
+    #[test]
+    fn a_chapter_with_its_own_documentclass_is_read_from_the_main_that_reads_it() {
+        let main = "\\documentclass{article}\n\\usepackage{subfiles}\n\\begin{document}\n\\subfile{chapters/one}\n\\end{document}\n";
+        let chapter = "\\documentclass[../main.tex]{subfiles}\n\\begin{document}\n\\includegraphics{figures/plot} \\includegraphics{local}\n\\end{document}\n";
+        let files = [("main.tex", main), ("chapters/one.tex", chapter), ("figures/plot.png", "png"), ("chapters/local.png", "png")];
+        let dir = TempDir::new("ref-subfile");
+        let root = dir.0.canonicalize().unwrap();
+        let (moves, texts) =
+            moved_project(&root, &files, &[("figures/plot.png", "figures/chart.png"), ("chapters/local.png", "chapters/near.png")]);
+        assert_eq!(
+            updated(&plan_reference_updates(&moves, &root, &texts).updates, &root),
+            [("chapters/one.tex".into(), chapter.replace("figures/plot", "figures/chart").replace("{local}", "{near}"))]
+        );
+    }
+
+    /// A file no main reads is read from the build target's folder, then its
+    /// own. A file mains in different folders read changes only where they
+    /// all read the moved file and agree on its new name.
+    #[test]
+    fn reference_updates_for_a_file_read_by_no_main_or_by_several() {
+        let doc = |body: &str| format!("\\documentclass{{article}}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
+        let (paper, slides) = (doc("\\input{shared/abstract}"), doc("\\input{../shared/abstract}"));
+        let files = [
+            ("main.tex", paper.as_str()),
+            ("slides/main.tex", slides.as_str()),
+            ("shared/abstract.tex", "\\includegraphics{logo.png} \\includegraphics{badge.png}\n"),
+            ("logo.png", "paper logo"),
+            ("slides/logo.png", "slides logo"),
+            ("shared/badge.png", "badge"),
+            ("notes/draft.tex", "\\includegraphics{logo.png}\n"),
+        ];
+        let dir = TempDir::new("ref-owners");
+        let root = dir.0.canonicalize().unwrap();
+        let (moves, texts) = moved_project(&root, &files, &[("logo.png", "brand.png"), ("shared/badge.png", "shared/medal.png")]);
+        assert_eq!(
+            updated(&plan_reference_updates(&moves, &root, &texts).updates, &root),
+            [
+                ("notes/draft.tex".into(), "\\includegraphics{brand.png}\n".into()),
+                ("shared/abstract.tex".into(), "\\includegraphics{logo.png} \\includegraphics{medal.png}\n".into()),
+            ]
+        );
+    }
+
+    /// `\graphicspath{{figures/}}` and `\includegraphics{plot}`: renaming
+    /// `figures` changes the path's entry, and the figure keeps its name.
+    #[test]
+    fn renaming_a_graphics_path_folder_changes_the_entry_and_keeps_the_figures() {
+        let main = "\\documentclass{article}\n\\usepackage{graphicx}\n\\input{setup}\n\
+                    \\graphicspath{{figures/}{other/}{assets/deep/}}\n\\begin{document}\n\
+                    \\includegraphics{plot}\n\\includegraphics{figures/plot}\n\\includegraphics{logo}\n\\end{document}\n";
+        let files = [
+            ("main.tex", main),
+            ("setup.tex", "\\graphicspath{{figures}{./assets/deep}}\n"),
+            ("figures/plot.png", "png"),
+            ("assets/deep/logo.png", "png"),
+        ];
+        let dir = TempDir::new("ref-graphicspath");
+        let root = dir.0.canonicalize().unwrap();
+        let (moves, texts) = moved_project(&root, &files, &[("figures", "images")]);
+        assert_eq!(
+            updated(&plan_reference_updates(&moves, &root, &texts).updates, &root),
+            [
+                ("main.tex".into(), main.replace("{figures/}", "{images/}").replace("{figures/plot}", "{images/plot}")),
+                ("setup.tex".into(), "\\graphicspath{{images}{./assets/deep}}\n".into()),
+            ]
+        );
+        // A folder that holds a path's folder.
+        let dir = TempDir::new("ref-graphicspath-outer");
+        let root = dir.0.canonicalize().unwrap();
+        let (moves, texts) = moved_project(&root, &files, &[("assets", "media")]);
+        assert_eq!(
+            updated(&plan_reference_updates(&moves, &root, &texts).updates, &root),
+            [
+                ("main.tex".into(), main.replace("{assets/deep/}", "{media/deep/}")),
+                ("setup.tex".into(), "\\graphicspath{{figures}{media/deep}}\n".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reference_keeps_its_name_when_tex_cannot_read_the_new_one() {
+        let text = "\\includegraphics{growth.png}\n\\bibliography{refs,other}\n\\input{intro}\n\\input{chapter}\n";
+        for (from, to) in [("growth.png", "growth 50%.png"), ("refs.bib", "refs,2026.bib"), ("intro.tex", "intro}x.tex"), ("intro.tex", "intro#1.tex")] {
+            let dir = TempDir::new("ref-unwritable");
+            let root = dir.0.canonicalize().unwrap();
+            let files = [("main.tex", text), (from, "x"), ("chapter.tex", "x")];
+            let (moves, texts) = moved_project(&root, &files, &[(from, to), ("chapter.tex", "part.tex")]);
+            let plan = plan_reference_updates(&moves, &root, &texts);
+            assert_eq!(updated(&plan.updates, &root), [("main.tex".into(), text.replace("{chapter}", "{part}"))], "{to}");
+            assert_eq!(plan.unwritable, [root.join("main.tex")], "{to}");
+        }
+        // A graphics path folder: its entry and the figures read through it stay.
+        let dir = TempDir::new("ref-unwritable-path");
+        let root = dir.0.canonicalize().unwrap();
+        let text = "\\graphicspath{{figures/}}\n\\includegraphics{plot}\n";
+        let files = [("main.tex", text), ("figures/plot.png", "png")];
+        let (moves, texts) = moved_project(&root, &files, &[("figures", "50% figures")]);
+        let plan = plan_reference_updates(&moves, &root, &texts);
+        assert_eq!((plan.updates, plan.unwritable), (Vec::new(), vec![root.join("main.tex")]));
     }
 }

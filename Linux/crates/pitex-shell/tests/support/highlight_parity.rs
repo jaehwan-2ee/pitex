@@ -204,10 +204,9 @@ fn incremental_highlight_matches_a_full_one_under_random_edits() {
         check(&minimap, &text, &tokens, misspelled.as_deref(), &format!("{label}, minimap"));
         let regions = state.borrow().fold.as_ref().unwrap().regions();
         let mut expected = find_regions_with_tokens(&text, &compute_line_starts(&text), &tokens);
-        // Folded state is the user's; it carries over by signature.
-        let folded: Vec<String> = regions.iter().filter(|r| r.folded).map(|r| r.signature.clone()).collect();
+        // Folded state is the user's.
         for region in expected.iter_mut() {
-            region.folded = folded.contains(&region.signature);
+            region.folded = regions.iter().any(|r| r.folded && (r.header_line, &r.signature) == (region.header_line, &region.signature));
         }
         assert_eq!(regions, expected, "{label}: folds");
         let hidden = buffer.tag_table().lookup("pitex.fold.hidden").unwrap();

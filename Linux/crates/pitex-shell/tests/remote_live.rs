@@ -247,7 +247,7 @@ fn live_workspace_round_trip() {
     model.document_snapshot = Some(session.snapshot());
     assert!(model.can_save(), "the edited document is saveable");
     model
-        .save_remote_sources()
+        .save_remote_sources(None)
         .expect("explicit remote save starts");
     pump(&mut model, &rx, |m| {
         matches!(m, WorkspaceMessage::RemoteSaveFinished { .. })
@@ -408,7 +408,7 @@ fn live_workspace_explicit_save_boundary() {
     assert_eq!(read(&remote.join("main.tex")), initial);
 
     model
-        .save_remote_sources()
+        .save_remote_sources(None)
         .expect("explicit remote save starts");
     // The next draft arrives while the Save upload is still pending.
     let snap = session.snapshot();
@@ -441,7 +441,7 @@ fn live_workspace_explicit_save_boundary() {
     model.refresh_after_agent_activity();
     model.start_build(&store, "en");
     assert!(
-        model.save_remote_sources().is_err(),
+        model.save_remote_sources(None).is_err(),
         "Save cannot race an active build"
     );
     let message = pump(&mut model, &rx, |m| {
@@ -471,7 +471,7 @@ fn live_workspace_explicit_save_boundary() {
     // silently discarding the editor text or tearing down the project.
     let unsaved = session.snapshot().text;
     write(&mirror.root().join("main.tex"), "outside mirror rewrite\n");
-    assert!(model.save_remote_sources().is_err());
+    assert!(model.save_remote_sources(None).is_err());
     assert_eq!(session.snapshot().text, unsaved);
     assert_ne!(session.snapshot().save_state, DocumentSaveState::Clean);
     assert_eq!(model.project_url.as_deref(), Some(mirror.root().as_path()));
@@ -589,7 +589,7 @@ fn live_workspace_git() {
         .unwrap();
     model.document_snapshot = Some(session.snapshot());
     model
-        .save_remote_sources()
+        .save_remote_sources(None)
         .expect("explicit remote save starts");
     pump(&mut model, &rx, |m| {
         matches!(m, WorkspaceMessage::RemoteSaveFinished { .. })

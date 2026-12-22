@@ -1611,6 +1611,15 @@ fn spawn(
         for fd in output_pipe.iter().chain(error_pipe.iter()) {
             libc::posix_spawn_file_actions_addclose(&mut actions, *fd);
         }
+        // Not the terminal Pitex was started from: a TeX that stops at its
+        // `?` prompt would wait there instead of ending at end of file.
+        libc::posix_spawn_file_actions_addopen(
+            &mut actions,
+            libc::STDIN_FILENO,
+            b"/dev/null\0".as_ptr().cast(),
+            libc::O_RDONLY,
+            0,
+        );
         libc::posix_spawn_file_actions_addchdir_np(&mut actions, directory_c.as_ptr());
 
         let mut default_signals: libc::sigset_t = std::mem::zeroed();
@@ -2903,7 +2912,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         }
         let stale = no_pages && is_unchanged == Some(true);
         let successful = match read {
-            Ok(Some(data)) if !data.is_empty() && !stale => Some(data),
+            Ok(Some(data)) if data.starts_with(b"%PDF") && !stale => Some(data),
             Ok(None) if output_url.exists() && !stale => None,
             Ok(_) | Err(()) => {
                 let disposition = self.restore_for_build(&id, &mut preexisting, &output_url, &ownership)?;
@@ -3903,8 +3912,10 @@ fn scan_build_output_line(active: &mut ActiveBuild, line: &str) {
     if let Some(rest) = trimmed.strip_prefix("Output written on ") {
         if let Some(end) = rest.rfind(" (") {
             let raw = rest[..end].trim().trim_matches('"');
-            if !raw.is_empty() {
-                let path = Path::new(raw);
+            let path = Path::new(raw);
+            // A DVI or XDV is what the PDF is made from, not the output.
+            let intermediate = path.extension().is_some_and(|ext| ext == "xdv" || ext == "dvi");
+            if !raw.is_empty() && !intermediate {
                 let resolved = if path.is_absolute() {
                     path.to_path_buf()
                 } else {

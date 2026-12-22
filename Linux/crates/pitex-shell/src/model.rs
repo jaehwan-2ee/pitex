@@ -593,7 +593,7 @@ pub enum WorkspaceMessage {
     /// when the folder could not be read.
     AgentFilesScanned { root: PathBuf, scan: Option<ProjectFileScan> },
     /// Git Integration refresh — `Ok(None)` means the project is not a
-    /// repository; `Err` means git itself could not run.
+    /// repository; `Err` means git could not run or refused the repository.
     GitRefreshed {
         context: crate::git::GitWorkspaceContext,
         request: u64,
@@ -631,7 +631,7 @@ pub enum WorkspaceMessage {
         context: crate::git::GitWorkspaceContext,
         hash: String,
         root: String,
-        files: Vec<git_core::GitCommitFile>,
+        files: Result<Vec<git_core::GitCommitFile>, String>,
     },
     /// `refresh_active_git_head` — committed `HEAD` text for the active
     /// document, used to draw live gutter diff markers.
@@ -1147,6 +1147,10 @@ struct SnapshotScan {
     extra_links: Vec<(String, &'static str)>,
     /// `(is_sub, dir, name)` from `\import`/`\subimport`/`\includefrom`/`\inputfrom`.
     import_links: Vec<(bool, String, String)>,
+    /// The `.tex` inputs the parser does not record (brace-less `\input`,
+    /// `\InputIfFileExists`, the `\import` family as `dir/name`): offset,
+    /// name, and whether it is relative to the reading file's folder.
+    tex_inputs: Vec<(usize, String, bool)>,
     /// Every `\graphicspath` directory, from all declarations.
     graphics_paths: Vec<String>,
     /// Each `\graphicspath` declaration in source order, at its offset.
@@ -1479,22 +1483,20 @@ impl TeXProjectResolver {
                     .map(|m| (m, "tex")),
             );
         }
+        let mut inputs = Vec::new();
         if need_input_if {
-            scan.extra_links.extend(
-                Self::captures(r"\\InputIfFileExists\s*\{([^}]+)\}", &stripped)
-                    .into_iter()
-                    .map(|m| (m, "tex")),
-            );
+            inputs.extend(Self::captures_at(r"\\InputIfFileExists\s*\{([^}]+)\}", &stripped));
         }
         if need_plain_input {
-            scan.extra_links.extend(
-                Self::captures(r#"\\input[ \t]+((?:"[^"\r\n]*"|[^\s{}%\\"])+)"#, &stripped)
-                    .into_iter()
-                    .map(|m| (m, "tex")),
-            );
+            inputs.extend(Self::captures_at(r#"\\input[ \t]+((?:"[^"\r\n]*"|[^\s{}%\\"])+)"#, &stripped));
+        }
+        for (at, name) in inputs {
+            scan.tex_inputs.push((at, name.clone(), false));
+            scan.extra_links.push((name, "tex"));
         }
         if need_import {
-            for (is_sub, dir, name) in Self::import_captures(&stripped) {
+            for (at, is_sub, dir, name) in Self::import_captures(&stripped) {
+                scan.tex_inputs.push((at, Path::new(&dir).join(&name).to_string_lossy().into_owned(), is_sub));
                 scan.import_links.push((is_sub, dir, name));
             }
         }
@@ -1565,7 +1567,7 @@ impl TeXProjectResolver {
         })
     }
 
-    fn import_captures(text: &str) -> Vec<(bool, String, String)> {
+    fn import_captures(text: &str) -> Vec<(usize, bool, String, String)> {
         thread_local! {
             static IMPORT_RE: regex::Regex = regex::Regex::new(
                 r"\\(sub)?(?:import|includefrom|inputfrom)\b\*?\s*\{([^}]*)\}\s*\{([^}]+)\}"
@@ -1573,7 +1575,10 @@ impl TeXProjectResolver {
         }
         IMPORT_RE.with(|re| {
             re.captures_iter(text)
-                .map(|c| (c.get(1).is_some(), c[2].trim().to_string(), c[3].trim().to_string()))
+                .map(|c| {
+                    let at = c.get(0).map_or(0, |m| m.start());
+                    (at, c.get(1).is_some(), c[2].trim().to_string(), c[3].trim().to_string())
+                })
                 .collect()
         })
     }
@@ -2536,20 +2541,58 @@ impl TeXProjectResolver {
                 .map(|p| standardize(p.to_path_buf()))
                 .unwrap_or_default();
         };
+        // The home folder and what is above it are nobody's paper.
+        let home = dirs::home_dir().map(standardize);
+        let too_wide = |folder: &Path| {
+            folder == Path::new("/") || home.as_ref().is_some_and(|home| home.starts_with(folder))
+        };
+        let covering = |root: &Path, file: &Path| {
+            root.ancestors().find(|folder| file.starts_with(folder)).map(Path::to_path_buf).unwrap_or_default()
+        };
         let mut root = Self::canonical(&main)
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
-        let mut scope = self.dependencies(&main);
-        scope.insert(Self::canonical(selected));
-        for file in scope {
-            while !file.starts_with(&root) && root != Path::new("/") {
-                if !root.pop() {
-                    break;
-                }
+        for file in self.named_dependencies(&main) {
+            let wider = covering(&root, &file);
+            if wider == root || !too_wide(&wider) {
+                root = wider;
             }
         }
-        root
+        // The opened file is always inside, in its own folder if need be. One
+        // opened through a link has its real name in the project, and a folder
+        // over that and the paper holds files of neither.
+        let file = Self::canonical(selected);
+        let wider = covering(&root, &file);
+        match file.parent() {
+            Some(own) if too_wide(&wider) || (wider != root && selected.is_symlink()) => own.to_path_buf(),
+            _ => wider,
+        }
+    }
+
+    /// What `main` reads, by the paths its folder has them under: a chapter
+    /// or bibliography that is a link stays where the link is.
+    fn named_dependencies(&mut self, main: &Path) -> Vec<PathBuf> {
+        let main = Self::canonical(main);
+        let base = main.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut named = Vec::new();
+        for file in self.dependencies(&main) {
+            let Some((_, parsed, scan)) = self.snapshot_entry(&file) else { continue };
+            let names: Vec<(String, &'static str)> = parsed
+                .includes
+                .iter()
+                .map(|include| (include.target.clone(), "tex"))
+                .chain(scan.extra_links.iter().cloned())
+                .chain(scan.import_links.iter().map(|(_, dir, name)| {
+                    (Path::new(dir).join(name).to_string_lossy().into_owned(), "tex")
+                }))
+                .collect();
+            let own = file.parent().filter(|own| own.starts_with(&base)).unwrap_or(&base);
+            named.extend(
+                names.iter().filter_map(|(name, ext)| Self::find_named(&[&base, own], name, ext)).map(|path| lexical(&path)),
+            );
+        }
+        named
     }
 }
 
@@ -2746,7 +2789,7 @@ pub struct WorkspaceModel {
     /// open (`RemoteWorkspace` in RemoteSupport.swift).
     pub remote: Option<crate::remote::RemoteWorkspace>,
     remote_saved_edit_revision: Option<u64>,
-    remote_saved_build_source: Option<PathBuf>,
+    pub(crate) remote_saved_build_source: Option<PathBuf>,
     remote_saved_magic: Option<build_core::TeXMagicComments>,
     /// SSH mirror paths written by disk-only edits and not yet uploaded.
     pending_disk_uploads: HashSet<PathBuf>,
@@ -2850,7 +2893,7 @@ pub struct WorkspaceModel {
     /// Last transient error set by `apply_git_refreshed`, so a subsequent
     /// successful poll clears only refresh errors and never erases a failed
     /// Git operation (push/pull/commit).
-    git_refresh_error: Option<String>,
+    pub(crate) git_refresh_error: Option<String>,
     /// A save or conflict resolution that failed. The window says so once
     /// and keeps the editor: the error page is only for opening.
     pub save_failure: Option<String>,
@@ -3320,6 +3363,7 @@ impl WorkspaceModel {
             self.workspace_executor.use_remote(Some(workspace.executor.clone()));
             self.remote = Some(*workspace);
         }
+        self.load_project_commands(store, &opened.root);
         self.project_url = Some(opened.root.clone());
         self.project_files = opened.files;
         self.project_dirs = opened.directories;
@@ -3818,8 +3862,9 @@ impl WorkspaceModel {
     /// The source-upload entry point for an explicit Save, Save All, manual
     /// Build, or the forced Save before close. Internal persistence and
     /// background activity never call this method; disk-only edits upload
-    /// through `push_remote`.
-    pub fn save_remote_sources(&mut self) -> Result<(), String> {
+    /// through `push_remote`. The build that follows compiles `build_source`
+    /// while the project has it, otherwise the current target.
+    pub fn save_remote_sources(&mut self, build_source: Option<PathBuf>) -> Result<(), String> {
         if self.remote.is_none() {
             return Ok(());
         }
@@ -3827,12 +3872,22 @@ impl WorkspaceModel {
             return Err("Wait for the current remote build to finish before saving.".into());
         }
         self.wait_for_pending_writes();
+        // The device check covers what this Save writes or uploads: a clean
+        // tab whose file changed on the device is none of its business.
+        let written: HashSet<String> = self
+            .registered_sessions
+            .iter()
+            .map(|session| session.snapshot())
+            .filter(|snapshot| snapshot.save_state != DocumentSaveState::Clean)
+            .map(|snapshot| snapshot.path.raw_value().to_string())
+            .collect();
         if let Some(problem) = self.persist_dirty_sessions() {
             return Err(problem);
         }
         self.refresh_build_target();
         self.remote_saved_edit_revision = Some(self.embedded.edit_revision);
-        self.remote_saved_build_source = self.build_source_url();
+        self.remote_saved_build_source =
+            build_source.filter(|url| url.is_file()).or_else(|| self.build_source_url());
         // Capture the magic comments of the exact saved version we are
         // uploading, so edits typed during the upload cannot change the
         // remote build's engine directive.
@@ -3882,6 +3937,7 @@ impl WorkspaceModel {
             }
             let report = sync.push().map_err(|e| e.to_string())?;
             if report.conflicts.is_empty() {
+                expected.retain(|path, _| written.contains(path) || report.uploaded.contains(path));
                 sync.verify_uploaded(&expected).map_err(|e| e.to_string())?;
             }
             Ok(report.conflicts)
@@ -4024,16 +4080,7 @@ impl WorkspaceModel {
         }
         match result {
             Ok(report) => {
-                remote.conflicts = report.conflicts.clone();
-                if report.is_partial() {
-                    remote.status = crate::remote::RemoteStatus::Offline(format!(
-                        "Partial sync: could not update {}.",
-                        report.failed.join(", ")
-                    ));
-                } else {
-                    remote.last_pull = Some(std::time::Instant::now());
-                    remote.status = crate::remote::RemoteStatus::Synced;
-                }
+                remote.note_pull(&report);
                 let deleted = report.deleted.clone();
                 let changed = report.changed_locally();
                 if !deleted.is_empty() {
@@ -4266,6 +4313,8 @@ impl WorkspaceModel {
         // workspace. Only local writes may still need to finish here.
         self.wait_for_pending_writes();
         self.writes.own().clear();
+        // While the executor still reaches the device the build runs on.
+        self.cancel_build();
         self.end_remote_session();
         // Release the capability lease first — `endAccess(capabilityLease)`.
         if let Some(lease) = self.capability_lease.take() {
@@ -4426,7 +4475,11 @@ impl WorkspaceModel {
         if let Some(root) = self.project_url.clone() {
             if Self::relative_path(&url, &root).is_ok_and(|rel| rel == snapshot.path) {
                 let own = root.join(snapshot.path.raw_value());
-                return self.persist_dirty_sessions_matching(|file| file == own);
+                let problem = self.persist_dirty_sessions_matching(|file| file == own);
+                if problem.is_none() && self.remote.is_some() {
+                    self.pending_disk_uploads.insert(own);
+                }
+                return problem;
             }
         }
         {
@@ -4439,6 +4492,9 @@ impl WorkspaceModel {
         }
         if let Some(root) = self.project_url.clone() {
             if Self::relative_path(&url, &root).is_ok() {
+                if self.remote.is_some() {
+                    self.pending_disk_uploads.insert(url.clone());
+                }
                 if !self.project_files.contains(&url) {
                     self.project_files.push(url.clone());
                     sort_files(&mut self.project_files);
@@ -4593,12 +4649,14 @@ impl WorkspaceModel {
             own.remove(&relative);
         }
         let snapshot = session.snapshot();
-        if observed_hash == snapshot.disk_baseline_hash || snapshot.conflict.is_some() {
+        // The disk came to hold exactly the text on screen: nothing to choose.
+        let same_text = snapshot.text == disk_text;
+        if observed_hash == snapshot.disk_baseline_hash || (snapshot.conflict.is_some() && !same_text) {
             return;
         }
         // Only clean sessions adopt disk changes automatically; unsaved edits
         // must never be silently dropped.
-        let adopt_disk = snapshot.save_state == DocumentSaveState::Clean;
+        let adopt_disk = snapshot.save_state == DocumentSaveState::Clean || same_text;
         if adopt_disk {
             if let Ok(updated) = session.apply(
                 DocumentMutation::ResolveConflict {
@@ -4945,13 +5003,22 @@ impl WorkspaceModel {
         let mut paths = HashMap::new();
         let mut snapshots = Vec::new();
         for file in files {
-            let Some(mut snapshot) = self.project_resolver.snapshot(&file).cloned() else { continue };
+            let Some((_, snapshot, scan)) = self.project_resolver.snapshot_entry(&file) else { continue };
+            let (mut snapshot, scan) = (snapshot.as_ref().clone(), scan.clone());
             // The index joins targets as written; name the file each one
             // resolves to, which a symlink or a case variant would miss.
             for include in &mut snapshot.includes {
                 if let Some(target) = TeXProjectResolver::link_target(&file, &base, &include.target, "tex") {
                     include.target = index_source_id(&target);
                 }
+            }
+            let own = file.parent().unwrap_or(&base);
+            for (at, name, from_own) in &scan.tex_inputs {
+                let dirs = if *from_own { [own, &base] } else { [&base, own] };
+                let include = TeXProjectResolver::named_target(&dirs, name, "tex").and_then(|target| {
+                    language_core::IncludeRecord::new(index_source_id(&target), language_core::SourceRange::new(*at as i64, 0).ok()?).ok()
+                });
+                snapshot.includes.extend(include);
             }
             for resource in &mut snapshot.bibliography_resources {
                 if let Some(target) = TeXProjectResolver::link_target(&file, &base, resource, "bib") {
@@ -5889,13 +5956,30 @@ impl WorkspaceModel {
     }
 
     /// Rename Label, second step, which reads and parses every file and so
-    /// runs off the main thread: the `inputs` that use label `old`.
+    /// runs off the main thread: the `inputs` that use label `old`, and
+    /// those not UTF-8 whose bytes hold it, which the rewrite then names as
+    /// files it could not read.
     pub fn files_using_label(inputs: Vec<(PathBuf, Option<String>)>, old: &str) -> Vec<PathBuf> {
+        if old.is_empty() {
+            return Vec::new();
+        }
         inputs
             .into_iter()
             .filter(|(url, live)| {
-                let text = live.clone().or_else(|| read_text_capped(url));
-                text.is_some_and(|text| !ProjectLanguageIndex::label_key_ranges(&text, old).is_empty())
+                let disk;
+                let bytes = match live {
+                    Some(text) => text.as_bytes(),
+                    None => match read_bytes_capped(url, MAX_TEXT_BYTES) {
+                        Some(read) => {
+                            disk = read;
+                            &disk
+                        }
+                        None => return false,
+                    },
+                };
+                bytes.windows(old.len()).any(|window| window == old.as_bytes())
+                    && std::str::from_utf8(bytes)
+                        .map_or(true, |text| !ProjectLanguageIndex::label_key_ranges(text, old).is_empty())
             })
             .map(|(url, _)| url)
             .collect()
@@ -6159,7 +6243,8 @@ impl WorkspaceModel {
     }
 
     /// `canAddTodo` — the `+` button is live while the active document is a
-    /// .tex file or a build target exists to receive the fallback comment.
+    /// .tex file that no diff covers, or a build target exists to receive the
+    /// fallback comment.
     pub fn can_add_todo(&self) -> bool {
         let active_is_tex = self
             .active_document_url
@@ -6167,7 +6252,10 @@ impl WorkspaceModel {
             .and_then(|u| u.extension())
             .map(|e| e.eq_ignore_ascii_case("tex"))
             .unwrap_or(false);
-        active_is_tex || self.todo_append_target().is_some()
+        if active_is_tex {
+            return self.git_diff.is_none();
+        }
+        self.todo_append_target().is_some()
     }
 
     /// `isSourceFile` — TeX, BibTeX, Markdown, package/class/style/TikZ,
@@ -6821,8 +6909,16 @@ impl WorkspaceModel {
         let selected: Vec<String> = if keep_retained {
             vec![self.retained_pdf.as_ref().unwrap().artifact.clone()]
         } else {
+            // Those whose SyncTeX binds first; among them this session's
+            // build, then the newest file: a live PDF left from an earlier
+            // day must not hide a later build of the same main.
+            let modified = |n: &str| std::fs::metadata(root.join(n)).and_then(|m| m.modified()).ok();
             let mut ordered = names.clone();
-            ordered.sort_by_key(|n| !crate::synctex::companion_usable(&root.join(n)));
+            ordered.sort_by_cached_key(|n| (
+                !crate::synctex::companion_usable(&root.join(n)),
+                self.latest_built_pdf_name.as_deref() != Some(n.as_str()),
+                std::cmp::Reverse(modified(n)),
+            ));
             ordered
         };
         let mut data = None;
@@ -6970,7 +7066,9 @@ impl WorkspaceModel {
         match result {
             Ok(m) => {
                 if let Some(cb) = &mut self.on_synctex_highlight {
-                    cb(m.pdf.page, m.h, m.v, m.width, m.height);
+                    // `v` is the box's lower edge and `height` includes its
+                    // depth: the box starts `height` above `v`.
+                    cb(m.pdf.page, m.h, m.v - m.height, m.width, m.height);
                 }
             }
             Err(e) => {
@@ -7353,6 +7451,9 @@ impl WorkspaceModel {
         if let Some(pinned) = self.pinned_build_target.clone() {
             if let Some(new_pinned) = remap_path(&pinned) {
                 self.pinned_build_target = Some(new_pinned);
+                // The helper session runs under the main's old name.
+                self.invalidate_live();
+                self.reset_embedded_context_for_target_change();
             }
         }
 
@@ -7986,14 +8087,14 @@ impl WorkspaceModel {
             .into_iter()
             .filter_map(|(path, hash, text)| Some((path, hash, text?)))
             .collect();
-        let build_command = store.settings.build.build_command(&self.build_command_text);
+        let program = self.exact_equation_profile(store).map(|profile| profile.engine.raw_value());
         let outcome = self.embedded.flush(crate::embedded_preview::UpdateContext {
             root: &root,
             main_relative: &main,
             buffers,
             identity,
             sink,
-            program: crate::embedded_preview::preview_program(build_command),
+            program,
         });
         // A skipped flush gets no `idle` reply: bind SyncTeX here, as the `idle` outcome would.
         if outcome == crate::embedded_preview::FlushOutcome::Skipped && self.displaying_editing_preview() {
@@ -8189,8 +8290,11 @@ impl WorkspaceModel {
             bail!(
                 self.build_state = WorkspaceBuildState::Failed(reason.clone());
                 self.build_log_text = reason;
-                self.console_section = ConsoleSection::Log;
-                self.bottom_panel_visible = token.kind == LiveRunKind::Manual;
+                // A live run never takes the console from the user.
+                if token.kind == LiveRunKind::Manual {
+                    self.console_section = ConsoleSection::Log;
+                    self.bottom_panel_visible = true;
+                }
             );
         };
         // The build target or command changed since the edit was noted —
@@ -8344,7 +8448,6 @@ impl WorkspaceModel {
                         bail!(
                             self.build_state = WorkspaceBuildState::Failed(reason.clone());
                             self.build_log_text = reason;
-                            self.console_section = ConsoleSection::Log;
                         );
                     }
                 }
@@ -8366,7 +8469,10 @@ impl WorkspaceModel {
             let command = if token.kind == LiveRunKind::Live {
                 Self::substitute_placeholders_for_source(&relative_source, &effective, out_dir, &shell, true)
             } else {
-                Self::substitute_placeholders_for_source(&relative_source, &effective, "", &shell, false)
+                // Values go verbatim into the user's own command, which can
+                // quote them itself. The shipped preset has no quotes.
+                let quoted = command_text == Self::TECTONIC_PRESET_COMMAND;
+                Self::substitute_placeholders_for_source(&relative_source, &effective, "", &shell, quoted)
             };
             let authority = match ShellAuthority::new(
                 ShellAuthoritySource::UserConfiguration,
@@ -8847,7 +8953,7 @@ impl WorkspaceModel {
 
     // ── Project commands persistence (verbatim key scheme) ──
 
-    pub fn load_project_commands(&mut self, store: &SettingsStore, root: &Path) {
+    fn load_project_commands(&mut self, store: &SettingsStore, root: &Path) {
         let key = format!("commands.{}", standardize(root.to_path_buf()).display());
         let stored = store.prefs().dictionary(&key).cloned();
         self.build_command_text = stored

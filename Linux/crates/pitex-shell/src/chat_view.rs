@@ -434,8 +434,11 @@ struct MathKey {
 // LRU cap if long math-heavy chats show memory growth.
 #[derive(Default)]
 struct MathCache {
-    /// Typeset pictures; `None` = TeX failed or is missing (keep the source).
-    done: HashMap<MathKey, Option<gdk::Texture>>,
+    /// Typeset pictures.
+    done: HashMap<MathKey, gdk::Texture>,
+    /// Formulas TeX failed on (missing, overloaded, or a real error), which
+    /// keep their source: how many tries, and when the next may start.
+    failed: HashMap<MathKey, (u32, std::time::Instant)>,
     /// Holders waiting on a running job.
     waiting: HashMap<MathKey, Vec<glib::WeakRef<gtk4::Box>>>,
 }
@@ -465,10 +468,11 @@ fn math_widget(tex: &str, display: bool, context: &Context) -> gtk4::Widget {
     let key = MathKey { tex: tex.to_string(), display, scale: (scale * 1000.0) as u32, dark: context.theme.dark };
     let start = MATH.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(done) = cache.done.get(&key) {
-            if let Some(texture) = done {
-                show_math(&holder, texture, window_scale, tex);
-            }
+        if let Some(texture) = cache.done.get(&key) {
+            show_math(&holder, texture, window_scale, tex);
+            return false;
+        }
+        if cache.failed.get(&key).is_some_and(|(_, next)| std::time::Instant::now() < *next) {
             return false;
         }
         let waiters = cache.waiting.entry(key.clone()).or_default();
@@ -485,7 +489,19 @@ fn math_widget(tex: &str, display: bool, context: &Context) -> gtk4::Widget {
             let texture = image.map(|(pixels, width, height, stride)| crate::pdf::texture_from_pixels(pixels.into(), width, height, stride));
             let waiters = MATH.with(|cache| {
                 let mut cache = cache.borrow_mut();
-                cache.done.insert(key.clone(), texture.clone());
+                match &texture {
+                    Some(texture) => {
+                        cache.failed.remove(&key);
+                        cache.done.insert(key.clone(), texture.clone());
+                    }
+                    None => {
+                        // Again after 5 s, 15 s, 45 s, then each minute, so
+                        // redraws and streaming do not restart TeX each time.
+                        let tries = cache.failed.get(&key).map_or(0, |(tries, _)| *tries) + 1;
+                        let wait = std::time::Duration::from_secs((5 * 3u64.pow(tries.min(4) - 1)).min(60));
+                        cache.failed.insert(key.clone(), (tries, std::time::Instant::now() + wait));
+                    }
+                }
                 cache.waiting.remove(&key).unwrap_or_default()
             });
             if let Some(texture) = texture {
@@ -652,6 +668,87 @@ mod tests {
         eprintln!("math: formulas={formulas} peak_pdflatex={peak} pictures={shown} elapsed_ms={}", started.elapsed().as_millis());
         assert_eq!(shown, formulas, "every formula is typeset");
         assert!(peak <= 2, "at most two pdflatex jobs at once, saw {peak}");
+    }
+
+    /// A one-page PDF with some ink on it.
+    #[cfg(unix)]
+    fn inked_pdf() -> Vec<u8> {
+        let stream = "0 0 0 rg 10 10 50 30 re f\n";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 80] /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+        }
+        let xref = pdf.len();
+        pdf.push_str("xref\n0 5\n0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"));
+        pdf.into_bytes()
+    }
+
+    /// A formula TeX failed on is tried again once its cause may be gone
+    /// (TeX installed, the machine no longer overloaded), but redraws before
+    /// then do not start TeX again.
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "needs a display"]
+    fn a_failed_formula_is_tried_again_later_but_not_on_every_redraw() {
+        gtk4::init().unwrap();
+        let bin = std::env::temp_dir().join(format!("pitex-math-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let (runs, pdf) = (bin.join("runs"), bin.join("formula.pdf"));
+        std::fs::write(&pdf, inked_pdf()).unwrap();
+        let tex = |works: bool| {
+            let then = if works {
+                format!("for a; do case $a in -output-directory=*) cp '{}' \"${{a#*=}}/pitex-equation.pdf\";; esac; done", pdf.display())
+            } else {
+                "exit 1".into()
+            };
+            let script = format!("#!/bin/sh\necho run >> '{}'\n{then}\n", runs.display());
+            crate::write_test_executable(&bin.join("pdflatex"), &script, 0o755);
+        };
+        tex(false);
+        std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()));
+        let tex_runs = || std::fs::read_to_string(&runs).map_or(0, |text| text.lines().count());
+        let context = glib::MainContext::default();
+        let redraw = || {
+            let view = markdown_view("Sum: $a+b$", false, 13.0, None, &ChatTheme::default());
+            let started = std::time::Instant::now();
+            while started.elapsed() < std::time::Duration::from_secs(20) {
+                while context.iteration(false) {}
+                if MATH.with(|cache| cache.borrow().waiting.is_empty()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            pictures(&view)
+        };
+        assert_eq!(redraw(), 0);
+        assert_eq!(tex_runs(), 1);
+        for _ in 0..5 {
+            assert_eq!(redraw(), 0);
+        }
+        assert_eq!(tex_runs(), 1, "a redraw started TeX again");
+
+        tex(true);
+        let started = std::time::Instant::now();
+        let mut shown = 0;
+        while shown == 0 && started.elapsed() < std::time::Duration::from_secs(30) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            shown = redraw();
+        }
+        assert_eq!(shown, 1, "the formula never showed once TeX worked");
+        assert_eq!(tex_runs(), 2);
+        let _ = std::fs::remove_dir_all(&bin);
     }
 
     #[test]

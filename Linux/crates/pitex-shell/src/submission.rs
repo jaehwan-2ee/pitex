@@ -114,6 +114,13 @@ fn has_inclusion_in_printed_span(text: &str, decl_lines: &[String]) -> bool {
         r"\\(?:input|include|subfile|InputIfFileExists|IfFileExists|(?:sub)?(?:import|includefrom|inputfrom))\b",
     )
     .unwrap();
+    in_inert_span(text, decl_lines, &directive, false)
+}
+
+/// Whether `pattern` matches in a span of `text` that TeX does not run: a
+/// printed (verbatim or inline-literal) span, and a comment when `comments`
+/// is set. `latexpand` expands commands there too.
+fn in_inert_span(text: &str, decl_lines: &[String], pattern: &regex::Regex, comments: bool) -> bool {
     let (combined, offset) = if decl_lines.is_empty() {
         (std::borrow::Cow::Borrowed(text), 0usize)
     } else {
@@ -129,7 +136,7 @@ fn has_inclusion_in_printed_span(text: &str, decl_lines: &[String]) -> bool {
         }
         let start = range.start.max(offset);
         let span = &combined[start..range.end];
-        !span.starts_with('%') && directive.is_match(span)
+        (comments || !span.starts_with('%')) && pattern.is_match(span)
     })
 }
 
@@ -170,21 +177,22 @@ fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Finds the newest `<stem>.bbl` next to `main` or in
+/// The bytes of the newest `<stem>.bbl` next to `main` or in
 /// `.pitex-live/<rel-dir>/<stem>/<stem>.bbl` that is not older than any of
 /// the TeX `sources` or a `.bib`/`.bst` in `files`, whose citations and
 /// entries it holds. A source of any type counts: a macro in a local package
 /// can change what is cited.
-/// When every candidate is, rebuilds the newest: its references would
+/// When every candidate is, the newest ships as it is if the last build
+/// kept it corrected by hand, and is rebuilt otherwise: its references would
 /// silently replace the edited ones, and latexmk keeps it when only the
-/// `.bib`'s time changed.
-pub fn bbl_path(
+/// `.bib`'s time changed. The project's own `.bbl` is never written.
+pub fn bbl_bytes(
     main: &Path,
     root: &Path,
     sources: &[PathBuf],
     files: &[PathBuf],
     path_env: &str,
-) -> Result<Option<PathBuf>, ExportError> {
+) -> Result<Option<Vec<u8>>, ExportError> {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let main_canon = canonical(main);
     let root_canon = canonical(root);
@@ -212,23 +220,70 @@ pub fn bbl_path(
         .filter_map(modified)
         .max();
     let newest_input = newest_tex.max(newest_bib);
+    let read = |p: &Path| read_file(p).map(Some).map_err(|e| ExportError::Failed(format!("{}: {e}", p.display())));
     if let Some(fresh) = candidates.iter().find(|p| modified(p) >= newest_input) {
-        return Ok(Some(fresh.clone()));
+        return read(fresh);
     }
     let Some(newest) = candidates.into_iter().next() else { return Ok(None) };
+    if kept_by_last_build(&newest, newest_input) {
+        return read(&newest);
+    }
     match rebuild_bbl(&newest, main_dir, newest_tex, path_env) {
-        Some(()) => Ok(Some(newest)),
+        Some(bytes) => Ok(Some(bytes)),
         None => Err(ExportError::StaleBibliography(name)),
     }
 }
 
+/// Whether `bbl` was changed after the program that wrote it (its `.blg`
+/// is older) and the last finished LaTeX run beside it, newer than every
+/// input, found each citation in it: latexmk keeps such a file, and the
+/// paper shows it.
+fn kept_by_last_build(bbl: &Path, newest_input: Option<SystemTime>) -> bool {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let aux_path = bbl.with_extension("aux");
+    let (Some(edited), Some(written)) = (modified(bbl), modified(&bbl.with_extension("blg"))) else {
+        return false;
+    };
+    if edited <= written || modified(&aux_path) < newest_input {
+        return false;
+    }
+    let (Ok(aux), Ok(entries)) = (read_file(&aux_path), read_file(bbl)) else { return false };
+    let Some(aux) = String::from_utf8(aux).ok().filter(|aux| aux.contains("\\@abspage@last")) else {
+        return false;
+    };
+    let Some(aux) = whole_aux(bbl, &aux) else { return false };
+    let entries = String::from_utf8_lossy(&entries);
+    let citation = regex::Regex::new(r"\\citation\{([^}]*)\}").unwrap();
+    let cited = citation.captures_iter(&aux).all(|found| {
+        found[1]
+            .split(',')
+            .map(str::trim)
+            .filter(|key| !key.is_empty() && *key != "*")
+            .all(|key| entries.contains(&format!("{{{key}}}")))
+    });
+    cited
+}
+
+/// The `.aux` beside `bbl` with each chapter's `.aux` in place of its
+/// `\@input` line. The chapters' names are relative to the output directory.
+fn whole_aux(bbl: &Path, aux: &str) -> Option<String> {
+    let mut flat = String::new();
+    for line in aux.lines() {
+        match line.strip_prefix("\\@input{").and_then(|rest| rest.strip_suffix('}')) {
+            Some(chapter) => flat.push_str(&String::from_utf8(read_file(&bbl.with_file_name(chapter)).ok()?).ok()?),
+            None => flat.push_str(line),
+        }
+        flat.push('\n');
+    }
+    Some(flat)
+}
+
 /// Reruns the program that wrote `bbl` (its `.blg` names it) on the last
-/// build's output beside it. Works in a private directory and replaces `bbl`
-/// only on success, since a failing BibTeX leaves a partial file. `None` when
-/// the program is neither plain BibTeX nor Biber, whose options are unknown,
-/// when the last build did not finish or predates `newest_tex`, whose
-/// citations it then may lack, or when the run fails.
-fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path_env: &str) -> Option<()> {
+/// build's output beside it, in a private directory, and returns what it
+/// wrote. `None` when the program is neither plain BibTeX nor Biber, whose
+/// options are unknown, when the last build did not finish or predates
+/// `newest_tex`, whose citations it then may lack, or when the run fails.
+fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path_env: &str) -> Option<Vec<u8>> {
     let log = String::from_utf8_lossy(&read_file(&bbl.with_extension("blg")).ok()?).into_owned();
     let (tool, input) = match log.lines().next()? {
         line if line.starts_with("This is BibTeX,") => ("bibtex", "aux"),
@@ -246,22 +301,8 @@ fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path
     let result = (|| {
         let job = stage.join("main");
         if tool == "bibtex" {
-            // The chapters' .aux names are relative to the output directory,
-            // the .bib names to the main file's, where BibTeX runs.
-            let mut flat = String::new();
-            for line in aux.lines() {
-                match line
-                    .strip_prefix("\\@input{")
-                    .and_then(|rest| rest.strip_suffix('}'))
-                {
-                    Some(chapter) => flat.push_str(
-                        &String::from_utf8(read_file(&bbl.with_file_name(chapter)).ok()?).ok()?,
-                    ),
-                    None => flat.push_str(line),
-                }
-                flat.push('\n');
-            }
-            std::fs::write(job.with_extension(input), flat).ok()?;
+            // The .bib names are relative to the main file's directory, where BibTeX runs.
+            std::fs::write(job.with_extension(input), whole_aux(bbl, &aux)?).ok()?;
         } else {
             std::fs::write(
                 job.with_extension(input),
@@ -285,11 +326,10 @@ fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path
         if !cmd.status().ok()?.success() {
             return None;
         }
-        let bytes = std::fs::read(job.with_extension("bbl")).ok()?;
-        document_session_core::AtomicDocumentStore::replace_bytes(&bytes, bbl).ok()
+        std::fs::read(job.with_extension("bbl")).ok()
     })();
     let _ = std::fs::remove_dir_all(&stage);
-    result.map(|_| ())
+    result
 }
 
 /// Whether an inclusion directive left in `text` names one of `sources`
@@ -501,7 +541,6 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 /// shipped file, with the canonical file whose bytes it holds.
 #[derive(Debug, Clone)]
 pub struct Layout {
-    root: PathBuf,
     main_name: String,
     members: Vec<(String, PathBuf)>,
     /// Members the build prints as written: shipped as their exact bytes.
@@ -590,7 +629,6 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
         }
     }
     Ok(Layout {
-        root: root_canon,
         main_name,
         members: members.into_iter().collect(),
         listings,
@@ -604,7 +642,7 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
 /// their archive names, with `TEXINPUTS=.` so external files cannot be read.
 /// Returns `None` when confinement cannot be guaranteed, `latexpand` is
 /// unavailable, or the result would still need one of the other `.tex` files.
-pub fn flatten(layout: &Layout, bbl: Option<&Path>, path_env: &str) -> Option<String> {
+pub fn flatten(layout: &Layout, bbl: Option<&[u8]>, path_env: &str) -> Option<String> {
     let main_rel = Path::new(&layout.main_name);
     let main_rel_dir = main_rel.parent().unwrap_or(Path::new(""));
     let decl_lines = collect_verbatim_declarations(layout);
@@ -634,6 +672,23 @@ pub fn flatten(layout: &Layout, bbl: Option<&Path>, path_env: &str) -> Option<St
         }
         staged_tex.push((name, bytes));
     }
+    let mut bbl = bbl.filter(|bytes| !uses_biblatex && is_bibtex_bbl(bytes));
+    let bibliography = regex::Regex::new(r"\\(?:bibliography|bibselect)\{").unwrap();
+    for (name, bytes) in &mut staged_tex {
+        // latexpand inlines the `.bbl` at a commented-out `\bibliography`
+        // too: the staged copy drops its comments, as the bundle does. One
+        // in a printed span stays, so the `.bbl` then ships beside `main`.
+        if bbl.is_some() && in_inert_span(std::str::from_utf8(bytes).ok()?, &decl_lines, &bibliography, true) {
+            *bytes = strip_comments_with_declarations(std::str::from_utf8(bytes).ok()?, &decl_lines).into_bytes();
+            if in_inert_span(std::str::from_utf8(bytes).ok()?, &decl_lines, &bibliography, true) {
+                bbl = None;
+            }
+        }
+        // TeX ends every file it inputs with an end of line, an empty file too.
+        if *name != layout.main_name && !matches!(bytes.last(), Some(b'\n' | b'\r')) {
+            bytes.push(b'\n');
+        }
+    }
 
     let main_name = main_rel.file_name()?.to_string_lossy().into_owned();
     let stage = create_private_stage_dir().ok()?;
@@ -645,21 +700,13 @@ pub fn flatten(layout: &Layout, bbl: Option<&Path>, path_env: &str) -> Option<St
             }
             std::fs::write(&target, bytes).ok()?;
         }
-        let staged_bbl = if let Some(bbl) = bbl {
-            let bbl_canon = standardize(bbl.to_path_buf());
-            if !bbl_canon.starts_with(&layout.root) {
-                return None;
-            }
-            let bytes = read_file(&bbl_canon).ok()?;
-            if !uses_biblatex && is_bibtex_bbl(&bytes) {
+        let staged_bbl = match bbl {
+            Some(bytes) => {
                 let bbl_path = stage.join("__pitex_staged.bbl");
                 std::fs::write(&bbl_path, bytes).ok()?;
                 Some(bbl_path)
-            } else {
-                None
             }
-        } else {
-            None
+            None => None,
         };
 
         let cwd = stage.join(main_rel_dir);
@@ -745,7 +792,7 @@ impl Member {
 pub fn bundle_entries(
     layout: &Layout,
     flattened: Option<&str>,
-    bbl: Option<&Path>,
+    bbl: Option<&[u8]>,
 ) -> Result<Vec<(String, Member)>, ExportError> {
     let decl_lines = collect_verbatim_declarations(layout);
     let mut map: BTreeMap<String, Member> = BTreeMap::new();
@@ -774,14 +821,11 @@ pub fn bundle_entries(
         map.insert(name.clone(), member);
     }
     if let Some(bbl) = bbl {
-        let bbl_canon = standardize(bbl.to_path_buf());
-        if bbl_canon.starts_with(&layout.root) {
-            let name = Path::new(&layout.main_name)
-                .with_extension("bbl")
-                .to_string_lossy()
-                .replace('\\', "/");
-            map.insert(name, Member::File(bbl_canon));
-        }
+        let name = Path::new(&layout.main_name)
+            .with_extension("bbl")
+            .to_string_lossy()
+            .replace('\\', "/");
+        map.insert(name, Member::Bytes(bbl.to_vec()));
     }
     if !map.contains_key(&layout.main_name) {
         return Err(ExportError::Failed(format!(
@@ -1024,31 +1068,53 @@ fn fls_extra_inputs(
         return none();
     };
     let text = String::from_utf8_lossy(&bytes);
-    let mut pwd = main_dir.to_path_buf();
+    let mut recorded_pwd = None;
     let mut raw_inputs = Vec::new();
-    let mut outputs = HashSet::new();
+    let mut raw_outputs = Vec::new();
     for line in text.lines() {
         if let Some(dir) = line.strip_prefix("PWD ") {
             let trimmed = dir.trim();
             if !trimmed.is_empty() {
-                pwd = PathBuf::from(trimmed);
+                recorded_pwd = Some(trimmed);
             }
         } else if let Some(path) = line.strip_prefix("OUTPUT ") {
             let trimmed = path.trim();
             if !trimmed.is_empty() {
-                let p = Path::new(trimmed);
-                let joined = if p.is_absolute() { p.to_path_buf() } else { pwd.join(p) };
-                if let Ok(canon) = std::fs::canonicalize(&joined).map(standardize) {
-                    outputs.insert(canon);
-                }
+                raw_outputs.push(trimmed);
             }
         } else if let Some(path) = line.strip_prefix("INPUT ") {
             let trimmed = path.trim();
             if !trimmed.is_empty() {
-                raw_inputs.push(trimmed.to_string());
+                raw_inputs.push(trimmed);
             }
         }
     }
+    let pwd = recorded_pwd.map_or_else(|| main_dir.to_path_buf(), PathBuf::from);
+    // A build on an SSH device records the device's folders. The path that
+    // names `main` there gives the device's project root, which maps onto
+    // this one as SyncTeX maps it.
+    let recorded = |raw: &str| match recorded_pwd {
+        Some(dir) if Path::new(raw).is_relative() && !raw.starts_with('/') => {
+            crate::synctex::normalize_recorded(&format!("{dir}/{raw}"))
+        }
+        _ => crate::synctex::normalize_recorded(raw),
+    };
+    let device_root = main_canon.strip_prefix(&root_canon).ok().and_then(|rel| {
+        let suffix = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+        raw_inputs.iter().find_map(|raw| Some(format!("{}/", recorded(raw).strip_suffix(&suffix)?)))
+    });
+    let resolve = |raw: &str| {
+        let p = Path::new(raw);
+        let joined = if p.is_absolute() { p.to_path_buf() } else { pwd.join(p) };
+        match std::fs::canonicalize(&joined).map(standardize) {
+            Ok(canon) if canon.starts_with(&root_canon) => Some(canon),
+            _ => {
+                let tail = recorded(raw).strip_prefix(device_root.as_deref()?)?.to_string();
+                std::fs::canonicalize(root_canon.join(tail)).map(standardize).ok()
+            }
+        }
+    };
+    let outputs: HashSet<PathBuf> = raw_outputs.into_iter().filter_map(&resolve).collect();
     let existing: HashSet<PathBuf> = existing_files
         .iter()
         .filter_map(|p| std::fs::canonicalize(p).map(standardize).ok())
@@ -1058,9 +1124,7 @@ fn fls_extra_inputs(
     let mut seen = HashSet::new();
     let mut extras = Vec::new();
     for raw in raw_inputs {
-        let p = Path::new(&raw);
-        let joined = if p.is_absolute() { p.to_path_buf() } else { pwd.join(p) };
-        let Ok(canon) = std::fs::canonicalize(&joined).map(standardize) else {
+        let Some(canon) = resolve(raw) else {
             continue;
         };
         if !canon.is_file()
@@ -1140,7 +1204,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         )));
     }
     let layout = layout(root, main, &inputs)?;
-    let bbl = bbl_path(main, root, &inputs.sources, &inputs.files, &path_env)?;
+    let bbl = bbl_bytes(main, root, &inputs.sources, &inputs.files, &path_env)?;
     let flattened = flatten(&layout, bbl.as_deref(), &path_env);
     let entries = bundle_entries(&layout, flattened.as_deref(), bbl.as_deref())?;
     write_zip(destination, &entries).map_err(|e| ExportError::Failed(e.to_string()))?;
@@ -1332,7 +1396,7 @@ mod tests {
         };
         let lay = layout(&dir.0, &main, &inputs).unwrap();
         let path_env = std::env::var("PATH").unwrap_or_default();
-        if let Some(flat) = flatten(&lay, Some(&bbl), &path_env) {
+        if let Some(flat) = flatten(&lay, Some(&biber_bbl[..]), &path_env) {
             assert!(
                 !flat.contains("\\refsection{0}"),
                 "Biber .bbl must not be pasted into main.tex:\n{flat}"

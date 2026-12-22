@@ -448,3 +448,57 @@ fn resolver_skips_fifos_without_waiting_for_a_writer() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A bibliography or chapter that is a link belongs to the folder the link
+/// is in: the project does not grow to hold what the link points to.
+#[cfg(unix)]
+#[test]
+fn project_root_stays_with_the_links_of_a_paper() {
+    let base = temp_dir("linkscope");
+    write(&base.join("library/refs.bib"), "@book{a, title={A}}\n");
+    write(&base.join("library/shared.tex"), "\\input{beside}\n");
+    write(&base.join("library/beside.tex"), "beside\n");
+    let paper = base.join("papers/acl");
+    let main = write(
+        &paper.join("main.tex"),
+        "\\documentclass{article}\n\\begin{document}\n\\input{chapters/one}\n\\bibliography{refs}\n\\end{document}\n",
+    );
+    std::fs::create_dir_all(paper.join("chapters")).unwrap();
+    std::os::unix::fs::symlink(base.join("library/refs.bib"), paper.join("refs.bib")).unwrap();
+    std::os::unix::fs::symlink(base.join("library/shared.tex"), paper.join("chapters/one.tex")).unwrap();
+    let mut resolver = TeXProjectResolver::new();
+    assert_eq!(resolver.project_root(&main), standardize(paper.clone()));
+    // The linked chapter itself opens as the file it is, not with both folders.
+    assert_eq!(resolver.project_root(&paper.join("chapters/one.tex")), standardize(base.join("library")));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The home folder never becomes the project, whatever a paper reads.
+#[test]
+fn project_root_never_reaches_the_home_folder() {
+    if std::env::var_os("PITEX_HOME_SCOPE_CHILD").is_none() {
+        let home = temp_dir("homescope");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["project_root_never_reaches_the_home_folder", "--exact"])
+            .env("PITEX_HOME_SCOPE_CHILD", "1")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(home);
+        assert!(status.success());
+        return;
+    }
+    let home = standardize(dirs::home_dir().unwrap());
+    let document = |inputs: &str| format!("\\documentclass{{article}}\n\\begin{{document}}\n{inputs}\n\\end{{document}}\n");
+    write(&home.join("library/macros.tex"), "macros\n");
+    let paper = write(&home.join("papers/acl/main.tex"), &document("\\input{../../library/macros}\\input{../shared/intro}"));
+    write(&home.join("papers/shared/intro.tex"), "intro\n");
+    let mut resolver = TeXProjectResolver::new();
+    assert_eq!(resolver.project_root(&paper), home.join("papers"), "a folder both share is fine below the home folder");
+
+    write(&home.join("main.tex"), &document("\\input{notes/one}"));
+    let note = write(&home.join("notes/one.tex"), "one\n");
+    let mut resolver = TeXProjectResolver::new();
+    assert_eq!(resolver.project_root(&note), home.join("notes"));
+}

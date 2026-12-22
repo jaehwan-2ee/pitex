@@ -180,7 +180,8 @@ pub fn resolve_import_target(
 pub fn zotero_entries(bibtex: &str, existing_keys: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
     let (raw_keys, raw_new) = BibliographyImport::zotero_entries(bibtex, existing_keys);
     let mut new_iter = raw_new.into_iter();
-    let mut used = existing_keys.clone();
+    // BibTeX compares keys without regard to ASCII case.
+    let mut used: BTreeSet<String> = existing_keys.iter().map(|key| key.to_ascii_lowercase()).collect();
     let mut seen_new_bodies: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     let mut cited_keys = Vec::with_capacity(raw_keys.len());
     let mut entries_to_append = Vec::new();
@@ -202,7 +203,7 @@ pub fn zotero_entries(bibtex: &str, existing_keys: &BTreeSet<String>) -> (Vec<St
         {
             continue;
         }
-        let final_key = if used.contains(&key) {
+        let final_key = if used.contains(&key.to_ascii_lowercase()) {
             next_unique_zotero_key(&key, &used)
         } else {
             key.clone()
@@ -212,7 +213,7 @@ pub fn zotero_entries(bibtex: &str, existing_keys: &BTreeSet<String>) -> (Vec<St
         } else {
             rewrite_bibtex_entry_key(&entry_src, &key, &final_key)
         };
-        used.insert(final_key.clone());
+        used.insert(final_key.to_ascii_lowercase());
         seen_new_bodies.entry(key).or_default().push(normalized);
         cited_keys.push(final_key);
         entries_to_append.push(final_entry);
@@ -220,17 +221,18 @@ pub fn zotero_entries(bibtex: &str, existing_keys: &BTreeSet<String>) -> (Vec<St
     (cited_keys, entries_to_append)
 }
 
+/// The first free `base` with a suffix; `used` holds lowercased keys.
 fn next_unique_zotero_key(base: &str, used: &BTreeSet<String>) -> String {
     for suffix in 'a'..='z' {
         let candidate = format!("{base}{suffix}");
-        if !used.contains(&candidate) {
+        if !used.contains(&candidate.to_ascii_lowercase()) {
             return candidate;
         }
     }
     let mut n = 2usize;
     loop {
         let candidate = format!("{base}{n}");
-        if !used.contains(&candidate) {
+        if !used.contains(&candidate.to_ascii_lowercase()) {
             return candidate;
         }
         n += 1;
@@ -439,6 +441,21 @@ mod tests {
         let (dup_keys, dup_entries) = zotero_entries(dup, &existing);
         assert_eq!(dup_keys, vec!["same".to_string()]);
         assert_eq!(dup_entries.len(), 1);
+    }
+
+    #[test]
+    fn zotero_entries_keep_keys_apart_regardless_of_case() {
+        let existing: BTreeSet<String> = ["Smith2020Deep".to_string()].into();
+        let pick = "@misc{smith2020deep,title={one}}\n@misc{Jones2021,title={two}}\n@misc{jones2021,title={three}}";
+        let (keys, entries) = zotero_entries(pick, &existing);
+        assert_eq!(keys, ["smith2020deepa", "Jones2021", "jones2021a"]);
+        assert_eq!(
+            entries,
+            ["@misc{smith2020deepa,title={one}}", "@misc{Jones2021,title={two}}", "@misc{jones2021a,title={three}}"]
+        );
+        // The very key already there is that reference: it is cited, not added.
+        let (keys, entries) = zotero_entries("@misc{Smith2020Deep,title={one}}", &existing);
+        assert_eq!((keys, entries.len()), (vec!["Smith2020Deep".to_string()], 0));
     }
 
     #[test]

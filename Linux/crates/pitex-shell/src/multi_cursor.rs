@@ -23,6 +23,10 @@ pub struct MultiCursorController {
     sel_rgba: RefCell<gdk::RGBA>,
     caret_rgba: RefCell<gdk::RGBA>,
     buffer_handlers: RefCell<Vec<gtk4::glib::SignalHandlerId>>,
+    /// The view's own input method, for as long as it is editable.
+    input_method: Option<gtk4::IMContext>,
+    /// GtkTextView's handler for committed text is blocked.
+    owns_commits: Cell<bool>,
 }
 
 impl Drop for MultiCursorController {
@@ -30,6 +34,7 @@ impl Drop for MultiCursorController {
         for id in self.buffer_handlers.borrow_mut().drain(..) {
             self.buffer.disconnect(id);
         }
+        self.clear();
     }
 }
 
@@ -52,6 +57,8 @@ impl MultiCursorController {
             sel_rgba: RefCell::new(gdk::RGBA::new(0.24, 0.52, 0.96, 0.28)),
             caret_rgba: RefCell::new(gdk::RGBA::new(0.15, 0.15, 0.15, 0.9)),
             buffer_handlers: RefCell::new(Vec::new()),
+            input_method: crate::app_ui::key_controllers(&view).find_map(|keys| keys.im_context()),
+            owns_commits: Cell::new(false),
         });
 
         let weak = Rc::downgrade(&controller);
@@ -83,8 +90,47 @@ impl MultiCursorController {
             }
         });
         controller.buffer_handlers.borrow_mut().extend([changed_id, moved_id]);
+        if let Some(input_method) = &controller.input_method {
+            let weak = Rc::downgrade(&controller);
+            input_method.connect_commit(move |_, text| {
+                let Some(ctrl) = weak.upgrade() else { return };
+                let carets = ctrl.carets.borrow().clone().filter(|_| ctrl.owns_commits.get());
+                if let Some(carets) = carets {
+                    let (edits, next) = carets.insert(text);
+                    ctrl.apply_edits(&edits, next);
+                }
+            });
+        }
 
         controller
+    }
+
+    /// While several carets are active, text the input method commits goes to
+    /// each of them. GtkTextView inserts it at its own caret only, so its
+    /// handler (connected with the view as data) stays blocked.
+    fn own_commits(&self, own: bool) {
+        use gtk4::glib::{gobject_ffi, translate::IntoGlib};
+        let Some(input_method) = &self.input_method else { return };
+        if self.owns_commits.get() == own {
+            return;
+        }
+        let toggle = if own {
+            gobject_ffi::g_signal_handlers_block_matched
+        } else {
+            gobject_ffi::g_signal_handlers_unblock_matched
+        };
+        let found = unsafe {
+            toggle(
+                input_method.as_ptr().cast(),
+                gobject_ffi::G_SIGNAL_MATCH_ID | gobject_ffi::G_SIGNAL_MATCH_DATA,
+                gobject_ffi::g_signal_lookup(b"commit\0".as_ptr().cast(), gtk4::IMContext::static_type().into_glib()),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                self.view.as_ptr().cast(),
+            )
+        };
+        self.owns_commits.set(own && found > 0);
     }
 
     pub fn overlay(&self) -> &gtk4::DrawingArea {
@@ -111,6 +157,7 @@ impl MultiCursorController {
 
     pub fn clear(&self) {
         if self.carets.borrow_mut().take().is_some() {
+            self.own_commits(false);
             self.clear_tags();
             self.overlay.queue_draw();
         }
@@ -289,6 +336,7 @@ impl MultiCursorController {
         self.view.scroll_mark_onscreen(&self.buffer.get_insert());
 
         self.clear_tags();
+        self.own_commits(carets.is_multi());
         if carets.is_multi() {
             let tag = self.ensure_sel_tag();
             for (idx, range) in carets.ranges().iter().enumerate() {

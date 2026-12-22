@@ -593,6 +593,7 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
         init.connect_clicked(move |_| with_state_mut(&state, |s| s.git_init()));
     }
     empty_box.append(&init);
+    ui.git_init_button.replace(Some(init));
     // `git_error` mirrored from the repo page — an unreachable device
     // reports its SSH failure here rather than looking like "not a repo".
     let empty_error = gtk4::Label::new(None);
@@ -605,6 +606,7 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
     empty_box.append(&empty_error);
     empty.set_child(Some(&empty_box));
     stack.add_named(&empty, Some("empty"));
+    ui.git_empty_page.replace(Some(empty));
     stack.set_visible_child_name("empty");
     stack.upcast()
 }
@@ -1615,18 +1617,25 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
         entry.connect_preedit_changed(move |_, text| preedit.set(!text.is_empty()));
     }
     {
-        // Capture phase, before the view inserts a newline. An IME composition keeps its keys.
+        // Capture phase, before the view inserts a newline. An IME composition
+        // keeps its keys, except a Return it has no use for.
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let state = state.clone();
         let popover = completion.clone();
         let list = completion_list.clone();
-        keys.connect_key_pressed(move |_, key, _, mods| {
+        let view = entry.downgrade();
+        keys.connect_key_pressed(move |keys, key, _, mods| {
             use gtk4::gdk::Key;
-            if preedit.get() {
-                return gtk4::glib::Propagation::Proceed;
-            }
             let enter = matches!(key, Key::Return | Key::KP_Enter | Key::ISO_Enter);
+            if preedit.get() {
+                if !enter {
+                    return gtk4::glib::Propagation::Proceed;
+                }
+                if view.upgrade().is_some_and(|view| crate::app_ui::input_method_takes(keys, &view)) {
+                    return gtk4::glib::Propagation::Stop;
+                }
+            }
             if popover.is_visible() {
                 let selected = list.selected_row().map(|row| row.index()).unwrap_or(-1);
                 let count = picks_len(&list);
@@ -2297,7 +2306,6 @@ fn build_pdf_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles, lang: &'stat
     switcher.set_halign(gtk4::Align::Center);
     sidebar.append(&switcher);
     sidebar.append(&stack);
-    ui.pdf_sidebar.replace(Some(sidebar.clone()));
     ui.pdf_sidebar_stack.replace(Some(stack.clone()));
     ui.pdf_outline_list.replace(Some(outline));
     ui.pdf_thumb_scroll.replace(Some(thumb_scroll));
@@ -2307,6 +2315,8 @@ fn build_pdf_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles, lang: &'stat
     wrapper.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
     // The separator hides with the sidebar.
     sidebar.bind_property("visible", &wrapper, "visible").sync_create().build();
+    // The toggle shows and hides the wrapper.
+    ui.pdf_sidebar.replace(Some(wrapper.clone()));
     wrapper
 }
 
@@ -2473,7 +2483,10 @@ pub(crate) fn mount_pdf_page(page: usize) -> (gtk4::Overlay, gtk4::Picture, gtk4
     overlay.set_halign(gtk4::Align::Center);
     overlay.set_valign(gtk4::Align::Start);
     let picture = gtk4::Picture::new();
-    picture.set_can_shrink(false);
+    // The size request sets the page's size. A raster from an earlier zoom
+    // stays on screen until the new one arrives and must not hold the page
+    // at that zoom's size.
+    picture.set_can_shrink(true);
     picture.set_halign(gtk4::Align::Center);
     picture.set_valign(gtk4::Align::Start);
     picture.set_focusable(true);
@@ -3569,18 +3582,29 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     let preset_strs: Vec<&str> = preset_names.iter().map(String::as_str).collect();
     let preset_list = gtk4::StringList::new(&preset_strs);
     preset.set_model(Some(&preset_list));
-    let matching = {
-        let s = state.borrow();
-        s.appearance.matching_preset(s.store.prefs())
+    // The preset the palette equals. Colors of the user's own show as an extra
+    // "Custom" item, so that every preset can still be chosen.
+    let show_preset = {
+        let state = state.clone();
+        let preset = preset.clone();
+        Rc::new(move || {
+            let presets = crate::settings::AppearanceThemePreset::ALL;
+            let matching = {
+                let s = state.borrow();
+                s.appearance.matching_preset(s.store.prefs())
+            };
+            let shown = matching.and_then(|m| presets.iter().position(|p| *p == m)).unwrap_or(presets.len()) as u32;
+            let own = presets.len() as u32;
+            if shown == own && preset_list.n_items() == own {
+                preset_list.append("Custom");
+            }
+            preset.set_selected(shown);
+            if shown != own && preset_list.n_items() > own {
+                preset_list.remove(own);
+            }
+        })
     };
-    if let Some(match_idx) = matching {
-        preset.set_selected(
-            crate::settings::AppearanceThemePreset::ALL
-                .iter()
-                .position(|p| *p == match_idx)
-                .unwrap_or(0) as u32,
-        );
-    }
+    show_preset();
     // Widgets bound to the palette — populated by the colors/preview
     // sections below so a preset pick re-paints them like SwiftUI's
     // `@ObservedObject appearance` does.
@@ -3593,6 +3617,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         let color_wells = color_wells.clone();
         let preview_label_cell = preview_label_cell.clone();
         let palette_refreshing = palette_refreshing.clone();
+        let show_preset = Rc::downgrade(&show_preset);
         preset.connect_selected_notify(move |r| {
             if let Some(p) = crate::settings::AppearanceThemePreset::ALL.get(r.selected() as usize) {
                 let p = *p;
@@ -3617,6 +3642,13 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                     palette_refreshing.set(false);
                     if let Some(l) = preview_label_cell.borrow().as_ref() {
                         apply_syntax_preview(s, l);
+                    }
+                });
+                // Not from inside the selection change: it can drop "Custom".
+                let show_preset = show_preset.clone();
+                gtk4::glib::idle_add_local_once(move || {
+                    if let Some(show_preset) = show_preset.upgrade() {
+                        show_preset();
                     }
                 });
             }
@@ -3802,6 +3834,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
             let state = state.clone();
             let preview_label = preview_label.clone();
             let palette_refreshing = palette_refreshing.clone();
+            let show_preset = show_preset.clone();
             well.connect_changed(move |w| {
                 // Preset picks re-set every well — don't re-store the same
                 // hexes eleven times over.
@@ -3825,6 +3858,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                     s.rehighlight();
                     apply_syntax_preview(s, &preview_label);
                 });
+                show_preset();
             });
         }
         row.add_suffix(well.widget());

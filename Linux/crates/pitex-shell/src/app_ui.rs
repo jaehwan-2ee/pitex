@@ -288,14 +288,22 @@ pub struct UiHandles {
     pub git_error_label: RefCell<Option<gtk4::Label>>,
     pub git_stash_box: RefCell<Option<gtk4::Box>>,
     pub git_stash_popover: RefCell<Option<gtk4::Popover>>,
+    /// `view_key` of what `git_stash_box` shows.
+    pub(crate) git_rendered_stashes: Cell<u64>,
     pub merge_conflict_banner: RefCell<Option<gtk4::Box>>,
     pub merge_conflict_label: RefCell<Option<gtk4::Label>>,
+    /// Find bar: the replacement entry and its two buttons.
+    pub replace_row: RefCell<Option<gtk4::Box>>,
     pub footer_blame_btn: RefCell<Option<gtk4::Button>>,
     pub footer_blame_text: RefCell<Option<gtk4::Button>>,
     /// The same `git_error` mirrored onto the "not a repository" page —
     /// an unreachable device reports its SSH failure there instead of
     /// pretending the project has no repo.
     pub git_empty_error_label: RefCell<Option<gtk4::Label>>,
+    /// The "not a repository" page and its Initialize button, which only
+    /// git's own "not a git repository" answer shows.
+    pub git_empty_page: RefCell<Option<adw::StatusPage>>,
+    pub git_init_button: RefCell<Option<gtk4::Button>>,
     pub git_changes_list: RefCell<Option<gtk4::ListView>>,
     pub(crate) git_changes_model: RefCell<Option<crate::git_list::GitList>>,
     pub(crate) git_rendered_commits: RefCell<Vec<git_core::GitCommit>>,
@@ -331,7 +339,9 @@ pub struct UiHandles {
 
 #[derive(Clone)]
 enum RemoteSaveAction {
-    Build,
+    /// Save and build. Queued behind another save it names the source it was
+    /// pressed for, since another document can be active by the time it runs.
+    Build(Option<PathBuf>),
     /// An explicit Save that commits no TeX build input: upload only.
     Save,
     CloseProject,
@@ -343,12 +353,15 @@ enum RemoteSaveAction {
 
 impl RemoteSaveAction {
     fn closes_workspace(&self) -> bool {
-        !matches!(self, Self::Build | Self::Save)
+        !matches!(self, Self::Build(_) | Self::Save)
     }
 
     /// Queued behind an unfinished save, a Save keeps a Build that has not run yet.
-    fn queue_over(self, waiting_build: bool) -> Self {
-        if waiting_build && matches!(self, Self::Save) { Self::Build } else { self }
+    fn queue_over(self, waiting_build: Option<Self>) -> Self {
+        match (self, waiting_build) {
+            (Self::Save, Some(build)) => build,
+            (action, _) => action,
+        }
     }
 }
 
@@ -368,6 +381,15 @@ enum PdfPointerDrag {
     Undecided,
     Select,
     Pan,
+}
+
+/// What the editor of an open document holds on to while another tab is shown.
+struct KeptEditor {
+    /// Text, undo history and caret.
+    buffer: sourceview5::Buffer,
+    /// The first character on screen.
+    top: gtk4::TextMark,
+    folds: crate::fold::FoldMarks,
 }
 
 struct PendingSplitFocus {
@@ -410,9 +432,10 @@ pub struct AppState {
     pub editor_split: Option<editor_feature::editor_split::EditorSplit>,
     /// Standardized path currently attached to `self.editor`.
     editor_path: Option<PathBuf>,
-    /// Retained `sourceview5::Buffer`s for mounted split panes so switching
-    /// focus between split panes preserves native undo/redo history.
-    split_buffers: HashMap<PathBuf, sourceview5::Buffer>,
+    /// The open documents that are not in the editor right now.
+    kept_editors: HashMap<PathBuf, KeptEditor>,
+    /// Where the editor scrolls at its first layout, which deletes the mark.
+    first_top: Option<gtk4::TextMark>,
     /// In-flight passive-pane click awaiting async document activation.
     pending_split_focus: Option<PendingSplitFocus>,
     /// Selection-tracking `mark-set` handler on the current buffer; disconnected
@@ -518,6 +541,8 @@ pub struct AppState {
     /// Scroll offset applied once the column's adjustment knows its new upper.
     pdf_scroll_anchor: Cell<Option<f64>>,
     pdf_scroll_anchor_retries: Cell<u8>,
+    /// Where the reader was when a rebuilt PDF replaced the one on screen.
+    pdf_reload_position: Option<crate::pdf::PdfPosition>,
     pub pdf_page: usize,
     pub pdf_scale: f64,
     /// `pi` config dir monitor — restarts the agent when auth/models/
@@ -696,7 +721,8 @@ impl AppState {
             git_gutter_generation: Cell::new(0),
             editor_split: None,
             editor_path: None,
-            split_buffers: HashMap::new(),
+            kept_editors: HashMap::new(),
+            first_top: None,
             pending_split_focus: None,
             selection_mark_handler: RefCell::new((glib::WeakRef::new(), None)),
             highlight: RefCell::new(None),
@@ -754,6 +780,7 @@ impl AppState {
             pdf_built_layout: Cell::new(None),
             pdf_scroll_anchor: Cell::new(None),
             pdf_scroll_anchor_retries: Cell::new(0),
+            pdf_reload_position: None,
             pdf_page: 0,
             pdf_scale: 1.5,
             agent_config_monitor: None,
@@ -983,7 +1010,8 @@ impl AppState {
                 .editor
                 .as_ref()
                 .map(|e| e.view().is_editable() && !e.has_marked_text())
-                .unwrap_or(false),
+                .unwrap_or(false)
+                && !self.multi_cursor.as_ref().is_some_and(|mc| mc.is_multi()),
             ..Default::default()
         };
         context.file_name = self
@@ -1403,9 +1431,6 @@ impl AppState {
         for (old, new) in moves {
             let old_s = crate::model::standardize(old.clone());
             let new_s = crate::model::standardize(new.clone());
-            if let Some(buf) = self.split_buffers.remove(&old_s) {
-                self.split_buffers.insert(new_s.clone(), buf);
-            }
             if other == old_s {
                 split.other = new_s;
                 self.sync_split_pane();
@@ -1428,7 +1453,6 @@ impl AppState {
             other == s || other.starts_with(&s)
         }) {
             self.editor_split = None;
-            self.split_buffers.clear();
             self.cancel_pending_split_focus();
             self.sync_split_pane();
         }
@@ -1464,7 +1488,6 @@ impl AppState {
             self.model.active_document_url.as_deref(),
         );
         if self.editor_split.is_none() {
-            self.split_buffers.clear();
             self.cancel_pending_split_focus();
         }
         self.sync_split_pane();
@@ -1485,22 +1508,12 @@ impl AppState {
             self.pending_split_focus = None;
             self.editor_split = Some(split.swapped(&active));
             self.sync_split_pane();
-            if let Some(editor) = &self.editor {
-                if let Some(offset) = char_offset {
-                    let buf = editor.buffer();
-                    let clamped = (offset as i32).clamp(0, buf.char_count());
-                    let iter = buf.iter_at_offset(clamped);
-                    buf.place_cursor(&iter);
-                    editor.view().scroll_mark_onscreen(&buf.get_insert());
-                }
-                editor.view().grab_focus();
-            }
+            self.place_caret(char_offset);
             return;
         }
         // Suspend editing on the outgoing document while the clicked document
         // activates asynchronously, so typing before attachment cannot mutate it.
         if let Some(editor) = &self.editor {
-            self.split_buffers.insert(std_active.clone(), editor.buffer().clone());
             editor.view().set_editable(false);
         }
         self.pending_split_focus = Some(PendingSplitFocus {
@@ -1516,6 +1529,21 @@ impl AppState {
         }
         self.drain_side_effects();
         self.refresh_after_document_change();
+    }
+
+    /// Focuses the editor, with the caret at `char_offset` and no fold over it.
+    fn place_caret(&self, char_offset: Option<usize>) {
+        let Some(editor) = &self.editor else { return };
+        if let Some(offset) = char_offset {
+            let buffer = editor.buffer();
+            let offset = offset.min(buffer.char_count() as usize);
+            if let Some(fold) = &self.fold {
+                fold.reveal(&[offset..offset]);
+            }
+            buffer.place_cursor(&buffer.iter_at_offset(offset as i32));
+            editor.view().scroll_mark_onscreen(&buffer.get_insert());
+        }
+        editor.view().grab_focus();
     }
 
     /// Synchronizes the passive split pane's visibility, side placement, header
@@ -2048,27 +2076,12 @@ impl AppState {
             .active_document_url
             .as_ref()
             .map(|p| crate::model::standardize(p.clone()));
-        if self.editor_split.is_some() {
-            if let (Some(prev_path), Some(prev_editor)) = (self.editor_path.as_ref(), self.editor.as_ref()) {
-                if active_std.as_ref() != Some(prev_path) {
-                    self.split_buffers
-                        .insert(prev_path.clone(), prev_editor.buffer().clone());
-                }
-            }
-            let keep_other = self
-                .editor_split
-                .as_ref()
-                .map(|s| crate::model::standardize(s.other.clone()));
-            self.split_buffers
-                .retain(|path, _| active_std.as_ref() == Some(path) || keep_other.as_ref() == Some(path));
-        } else {
-            self.split_buffers.clear();
-        }
-        let retained_buffer = active_std
+        self.keep_editor();
+        let kept = active_std
             .as_ref()
-            .and_then(|path| self.split_buffers.remove(path));
-        let adapter = Rc::new(match retained_buffer {
-            Some(buffer) => GtkEditorAdapter::make_with_buffer(client, buffer),
+            .and_then(|path| self.kept_editors.remove(path));
+        let adapter = Rc::new(match &kept {
+            Some(kept) => GtkEditorAdapter::make_with_buffer(client, kept.buffer.clone()),
             None => GtkEditorAdapter::make(client),
         });
         self.editor_path = active_std;
@@ -2105,6 +2118,10 @@ impl AppState {
             dialect,
             self.store.code_folding(),
         );
+        let kept_top = kept.map(|kept| {
+            fold.adopt_folds(kept.folds);
+            kept.top
+        });
         let git_marks: Rc<RefCell<std::collections::BTreeMap<usize, git_core::GitGutterMark>>> =
             Rc::new(RefCell::new(std::collections::BTreeMap::new()));
         let git_renderer = crate::fold::text_renderer();
@@ -2137,7 +2154,7 @@ impl AppState {
             adapter.view().set_mark_attributes(category, &attributes, priority);
         }
         self.search = UI.with(|ui| ui.search_count.borrow().as_ref().map(|label| {
-            let search = crate::search::EditorSearch::new(adapter.view(), adapter.buffer(), label);
+            let search = crate::search::EditorSearch::new(adapter.view(), adapter.buffer(), label, &fold);
             if let Some([case, word, regex]) = ui.find_toggles.borrow().as_ref() {
                 search.set_options(case.is_active(), word.is_active(), regex.is_active());
             }
@@ -2146,7 +2163,6 @@ impl AppState {
             }
             search
         }));
-        self.detach_vim_mode();
         self.editor = Some(adapter.clone());
         let multi_cursor = crate::multi_cursor::MultiCursorController::new(
             adapter.view().clone(),
@@ -2189,20 +2205,14 @@ impl AppState {
         self.rehighlight();
         self.install_editor_controllers();
         self.sync_equation_preview();
+        let top = kept_top.unwrap_or_else(|| adapter.buffer().create_mark(None, &adapter.buffer().start_iter(), true));
+        scroll_at_first_layout(adapter.view(), top.clone());
+        self.first_top = Some(top);
         // Only for that document: a pick that failed to open must not pull
         // the keyboard to whatever attaches next.
         if let Some(pending) = self.pending_split_focus.take() {
             if self.model.is_active_document(&pending.target) {
-                if let Some(editor) = &self.editor {
-                    if let Some(offset) = pending.char_offset {
-                        let buf = editor.buffer();
-                        let clamped = (offset as i32).clamp(0, buf.char_count());
-                        let iter = buf.iter_at_offset(clamped);
-                        buf.place_cursor(&iter);
-                        editor.view().scroll_mark_onscreen(&buf.get_insert());
-                    }
-                    editor.view().grab_focus();
-                }
+                self.place_caret(pending.char_offset);
             }
         }
         if self.focus_next_editor.take().is_some_and(|url| self.model.is_active_document(&url)) {
@@ -2210,6 +2220,54 @@ impl AppState {
                 editor.view().grab_focus();
             }
         }
+    }
+
+    /// Takes the editor off its document, which keeps the buffer, folds and
+    /// scroll position for as long as its tab is open.
+    fn keep_editor(&mut self) {
+        self.detach_vim_mode();
+        // These listen to the buffer the next editor may show.
+        self.multi_cursor = None;
+        self.search = None;
+        let (editor, fold) = (self.editor.take(), self.fold.take());
+        if let (Some(path), Some(editor), Some(fold)) = (self.editor_path.take(), editor, fold) {
+            let buffer = editor.buffer().clone();
+            // Replaced before its first layout, a view shows no line yet: the
+            // line it was to show. That mark goes with the old view.
+            let line = match self.first_top.take().filter(|top| !top.is_deleted()) {
+                Some(top) => buffer.iter_at_mark(&top),
+                None => editor.view().line_at_y(editor.view().visible_rect().y()).0,
+            };
+            let top = buffer.create_mark(None, &line, true);
+            self.kept_editors.insert(path, KeptEditor { buffer, top, folds: fold.take_folds() });
+        }
+        let open: HashSet<PathBuf> =
+            self.model.open_documents.iter().map(|url| crate::model::standardize(url.clone())).collect();
+        self.kept_editors.retain(|path, _| open.contains(path));
+    }
+
+    /// Renamed and moved documents keep their editors. One that stayed open
+    /// under its old name, because another tab holds the new one, is left alone.
+    pub fn move_kept_editors(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        let open: HashSet<PathBuf> =
+            self.model.open_documents.iter().map(|url| crate::model::standardize(url.clone())).collect();
+        let moved = |path: &Path| {
+            if open.contains(path) {
+                return None;
+            }
+            moves.iter().find_map(|(old, new)| {
+                let rest = path.strip_prefix(crate::model::standardize(old.clone())).ok()?;
+                let new = crate::model::standardize(new.clone());
+                Some(if rest.as_os_str().is_empty() { new } else { new.join(rest) })
+            })
+        };
+        if let Some(path) = self.editor_path.as_deref().and_then(&moved) {
+            self.editor_path = Some(path);
+        }
+        self.kept_editors = std::mem::take(&mut self.kept_editors)
+            .into_iter()
+            .map(|(path, kept)| (moved(&path).unwrap_or(path), kept))
+            .collect();
     }
 
     /// Swap the editor child inside the scroller and (re)wire the minimap.
@@ -2364,25 +2422,23 @@ impl AppState {
             });
             editor.view().add_controller(alt_click);
         }
-        // Capture-phase key controller for multi-cursor editing (stands aside
-        // during IME composition or while the completion popover is open).
+        // Capture-phase key controller for multi-cursor editing.
         if let Some(mc) = self.multi_cursor.as_ref().map(Rc::downgrade) {
             let editor_weak = Rc::downgrade(editor);
             let mc_keys = gtk4::EventControllerKey::new();
             mc_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
             mc_keys.connect_key_pressed(move |keys, key, _, mods| {
-                let Some(mc) = mc.upgrade() else { return glib::Propagation::Proceed };
-                if !mc.is_multi() {
+                let (Some(mc), Some(editor)) = (mc.upgrade(), editor_weak.upgrade()) else {
+                    return glib::Propagation::Proceed;
+                };
+                if !mc.is_multi() || (key != gdk::Key::Escape && vim_takes_keys(editor.view())) {
                     return glib::Propagation::Proceed;
                 }
-                if editor_weak.upgrade().is_some_and(|e| e.has_marked_text()) {
-                    return glib::Propagation::Proceed;
-                }
-                let completion_open = UI.with(|ui| {
-                    ui.ghost_label.borrow().as_ref().is_some_and(|l| l.is_visible())
-                });
-                if completion_open {
-                    return glib::Propagation::Proceed;
+                // A text key goes to the input method first, which commits to
+                // every caret; a composition it ends does so before the key acts.
+                let text = key.to_unicode().is_some_and(|ch| !ch.is_control());
+                if (text || editor.has_marked_text()) && input_method_takes(keys, editor.view()) {
+                    return glib::Propagation::Stop;
                 }
                 if mc.handle_key(key, without_altgr(mods, consumed_modifiers(keys))) {
                     glib::Propagation::Stop
@@ -2457,7 +2513,7 @@ impl AppState {
                 // which GTK runs after this one.
                 let mc = self.multi_cursor.as_ref().map(Rc::downgrade);
                 move || {
-                    editor.upgrade().is_some_and(|editor| !editor.has_marked_text())
+                    editor.upgrade().is_some_and(|editor| !editor.has_marked_text() && !vim_takes_keys(editor.view()))
                         && !mc.as_ref().and_then(|mc| mc.upgrade()).is_some_and(|mc| mc.is_multi())
                         && STATE.with(|s| {
                             s.borrow().as_ref().and_then(|state| {
@@ -2468,17 +2524,18 @@ impl AppState {
             }),
         );
 
+        // Weak for the same reason: the key controllers live on the
+        // adapter's own view.
+        let composing: Rc<dyn Fn() -> bool> = Rc::new({
+            let editor = Rc::downgrade(editor);
+            move || editor.upgrade().is_some_and(|editor| editor.has_marked_text())
+        });
         // ⇧↩ = `win.build` while the source editor has focus — an
         // EventControllerKey on the view so the composer, terminal, search
         // and settings keep their plain Shift+Return.
         install_build_key(
             editor.view(),
-            Rc::new({
-                // Weak for the same reason: the key controller lives on the
-                // adapter's own view.
-                let editor = Rc::downgrade(editor);
-                move || editor.upgrade().is_some_and(|editor| editor.has_marked_text())
-            }),
+            composing.clone(),
             Rc::new({
                 let view = editor.view().downgrade();
                 move || {
@@ -2489,19 +2546,20 @@ impl AppState {
             }),
         );
         // R9L-08: like auto-pairing, both yield to the multi-cursor
-        // controller when there are several carets.
+        // controller when there are several carets, and to Vim's commands.
         let yields = Rc::new({
-            let editor = Rc::downgrade(editor);
+            let view = editor.view().downgrade();
             let mc = self.multi_cursor.as_ref().map(Rc::downgrade);
             move || {
-                editor.upgrade().is_some_and(|editor| editor.has_marked_text())
+                view.upgrade().is_some_and(|view| vim_takes_keys(&view))
                     || mc.as_ref().and_then(|mc| mc.upgrade()).is_some_and(|mc| mc.is_multi())
             }
         });
-        install_list_item_key(editor.view(), yields.clone());
+        install_list_item_key(editor.view(), composing.clone(), yields.clone());
 
         install_snippet_key(
             editor.view(),
+            composing,
             yields,
             Rc::new(|| {
                 STATE.with(|s| {
@@ -2655,6 +2713,15 @@ impl AppState {
                     inspector
                         .set_visible(self.model.inspector_visible && self.model.git_diff.is_none());
                 }
+            }
+            // These change the document the diff covers.
+            for controls in [&ui.merge_conflict_banner, &ui.replace_row] {
+                if let Some(controls) = controls.borrow().as_ref() {
+                    controls.set_sensitive(self.model.git_diff.is_none());
+                }
+            }
+            if let Some(add) = ui.todo_add_button.borrow().as_ref() {
+                add.set_sensitive(self.model.can_add_todo());
             }
             let Some(diff) = self.model.git_diff.as_ref() else {
                 return;
@@ -2843,8 +2910,9 @@ impl AppState {
         self.shutdown_agent();
         self.editor_split = None;
         self.editor_path = None;
-        self.split_buffers.clear();
+        self.kept_editors.clear();
         self.pending_split_focus = None;
+        self.forget_remote_saves();
         self.sync_split_pane();
         self.reset_project_search();
         self.clear_git_commit_view();
@@ -3117,9 +3185,9 @@ impl AppState {
         }
     }
 
-    /// Save, Save All and Save As build only after committing a TeX input.
+    /// Save and Save All build only after committing a TeX input.
     fn remote_save_action(&self) -> RemoteSaveAction {
-        if self.model.save_starts_build() { RemoteSaveAction::Build } else { RemoteSaveAction::Save }
+        if self.model.save_starts_build() { RemoteSaveAction::Build(None) } else { RemoteSaveAction::Save }
     }
 
     pub fn save_as_action(&self) {
@@ -3141,9 +3209,10 @@ impl AppState {
                         st.toast(&error);
                     } else {
                         st.install_watchers();
+                        // The new file only: the original keeps its unsaved
+                        // edits here and its text on the device.
                         if save_remote {
-                            let action = st.remote_save_action();
-                            st.begin_remote_save(action);
+                            st.model.push_remote();
                         }
                     }
                 }
@@ -3412,6 +3481,11 @@ impl AppState {
             }
         };
         self.model.close_document(&url);
+        // Opened again, the file starts afresh, as after a restart.
+        self.kept_editors.remove(&std_url);
+        if self.editor_path.as_ref() == Some(&std_url) {
+            self.editor_path = None;
+        }
         self.closed_documents.retain(|closed| closed != &url);
         self.closed_documents.push(url);
         if let Some(other) = promote {
@@ -3452,6 +3526,10 @@ impl AppState {
         if let Some(editor) = &self.editor {
             let text = editor.text();
             let utf16 = line_col_to_utf16(&text, line.saturating_sub(1), column);
+            if let Some(fold) = &self.fold {
+                let at = gtk_editor_adapter::utf16_offset_to_char_offset(&text, utf16);
+                fold.reveal(&[at..at]);
+            }
             editor.reveal_selection(
                 editor_feature::EditorTextRange {
                     location: utf16 as i64,
@@ -3801,7 +3879,7 @@ impl AppState {
 
     pub fn start_build_action(&mut self) {
         if self.model.remote.is_some() {
-            self.begin_remote_save(RemoteSaveAction::Build);
+            self.begin_remote_save(RemoteSaveAction::Build(None));
             return;
         }
         self.model.start_build(&self.store, self.language);
@@ -3813,7 +3891,7 @@ impl AppState {
     /// still upload, but `finish_remote_save` then starts no compiler.
     pub fn cancel_build_action(&mut self) {
         let not_started = |action: &mut Option<RemoteSaveAction>| {
-            if matches!(action, Some(RemoteSaveAction::Build)) {
+            if matches!(action, Some(RemoteSaveAction::Build(_))) {
                 *action = Some(RemoteSaveAction::Save);
             }
         };
@@ -3833,7 +3911,7 @@ impl AppState {
         self.model.is_building()
             || [&self.pending_remote_save, &self.queued_remote_save]
                 .iter()
-                .any(|action| matches!(action, Some(RemoteSaveAction::Build)))
+                .any(|action| matches!(action, Some(RemoteSaveAction::Build(_))))
     }
 
     pub fn toggle_build_action(&mut self) {
@@ -3884,12 +3962,11 @@ impl AppState {
             .map(|e| e.eq_ignore_ascii_case("tex"))
             .unwrap_or(false);
         if active_is_tex {
-            if let Some(editor) = &self.editor {
-                let buffer = editor.buffer().clone();
-                buffer.begin_user_action();
-                buffer.insert_at_cursor("% TODO: ");
-                buffer.end_user_action();
-            }
+            let Some(editor) = self.editable_editor() else { return };
+            let buffer = editor.buffer().clone();
+            buffer.begin_user_action();
+            buffer.insert_at_cursor("% TODO: ");
+            buffer.end_user_action();
             self.refresh_after_document_change();
         } else {
             let outcome = self.model.append_todo_to_target();
@@ -3919,7 +3996,7 @@ impl AppState {
 
     /// The visible editor when it may be edited: not covered by a diff,
     /// not read-only, no input-method preedit pending.
-    fn editable_editor(&self) -> Option<Rc<GtkEditorAdapter>> {
+    pub(crate) fn editable_editor(&self) -> Option<Rc<GtkEditorAdapter>> {
         if self.editor_stack_child() != "editor" {
             return None;
         }
@@ -4945,8 +5022,9 @@ impl AppState {
         self.multi_cursor = None;
         self.editor_split = None;
         self.editor_path = None;
-        self.split_buffers.clear();
+        self.kept_editors.clear();
         self.pending_split_focus = None;
+        self.forget_remote_saves();
         self.sync_split_pane();
         // `agent?.shutdown(); agent = nil` — terminate the agent process with
         // the project; a reopen builds a fresh coordinator and subprocess.
@@ -5393,7 +5471,9 @@ impl AppState {
                     self.retarget_pdf_scroll(&old, &spans);
                 }
             } else if count_changed && self.pdf_layout_pages.get() != 0 {
-                self.set_pdf_scroll_anchor(Some(spans[self.pdf_page].y));
+                let span = spans[self.pdf_page];
+                let offset = self.pdf_reload_position.map_or(0.0, |p| (p.top * scale).min(span.height));
+                self.set_pdf_scroll_anchor(Some(span.y + offset));
             }
             self.invalidate_pdf_page_rasters();
             if scale_changed {
@@ -6048,9 +6128,8 @@ impl AppState {
             let scale = (alloc_w / w_pt).min(alloc_h / h_pt);
             let ox = (alloc_w - w_pt * scale) / 2.0;
             let oy = (alloc_h - h_pt * scale) / 2.0;
-            // SyncTeX h/v are in PostScript points from the top-left? The
-            // CLI reports h/v in TeX points from the page's top-left with y
-            // growing downward — convert like PDFDocumentView does.
+            // (x, y) is the box's top-left corner in points from the page's
+            // top-left, y growing downward.
             hl.set_size_request((w * scale).max(2.0) as i32, (h * scale).max(2.0) as i32);
             hl.set_margin_start((x * scale + ox).max(0.0) as i32);
             hl.set_margin_top((y * scale + oy).max(0.0) as i32);
@@ -6215,14 +6294,19 @@ impl AppState {
     }
 
     /// Edit on a queued row: its text back in the composer (ahead of any draft), its images back as chips.
+    /// A row whose images do not all fit beside the chips stays queued, and the status line says why.
     pub fn edit_queued(&mut self, id: u64) {
+        let lang = self.language;
         let Some(agent) = self.agent.as_mut() else { return };
-        let Some(item) = agent.take_queued(id) else { return };
-        for image in item.images {
-            if agent.draft_images.len() < crate::composer::MAX_IMAGES {
-                agent.draft_images.push(image);
-            }
+        let images = agent.queue.items.iter().find(|item| item.id == id).map_or(0, |item| item.images.len());
+        if agent.draft_images.len() + images > crate::composer::MAX_IMAGES {
+            agent.status_message = Some(tr(lang, crate::composer::ImageError::TooMany.key()));
+            agent.ui_revision += 1;
+            self.refresh_assistant();
+            return;
         }
+        let Some(item) = agent.take_queued(id) else { return };
+        agent.draft_images.extend(item.images);
         let draft = Self::composer_text();
         Self::set_composer_text(&if draft.trim().is_empty() { item.text } else { format!("{}\n{}", item.text, draft) });
         self.refresh_assistant();
@@ -6282,24 +6366,25 @@ impl AppState {
         let (images, paths): (Vec<String>, Vec<String>) = paths
             .into_iter()
             .partition(|p| images_ok && crate::composer::image_mime(p).is_some());
+        let mut refused = None;
         for path in &images {
             let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // Refuse an oversized file before reading it all on the UI thread.
             if std::fs::metadata(path).is_ok_and(|m| m.len() > crate::composer::MAX_IMAGE_BYTES as u64) {
-                if let Some(agent) = self.agent.as_mut() {
-                    agent.status_message = Some(tr(self.language, crate::composer::ImageError::TooLarge.key()));
-                }
+                refused = Some(tr(self.language, crate::composer::ImageError::TooLarge.key()));
                 continue;
             }
             // A regular file only: a dropped pipe would block the UI thread.
             match document_session_core::read_regular_file(Path::new(path), crate::composer::MAX_IMAGE_BYTES as u64) {
                 Ok(bytes) => self.attach_image_bytes(&name, crate::composer::image_mime(path).unwrap_or("image/png"), &bytes),
-                Err(error) => {
-                    if let Some(agent) = self.agent.as_mut() {
-                        agent.status_message = Some(error.to_string());
-                    }
-                }
+                Err(error) => refused = Some(error.to_string()),
             }
+        }
+        // Shown last, so an image attached after it does not clear it.
+        if let (Some(message), Some(agent)) = (refused, self.agent.as_mut()) {
+            agent.status_message = Some(message);
+            agent.ui_revision += 1;
+            self.refresh_assistant();
         }
         if paths.is_empty() {
             return;
@@ -6714,6 +6799,8 @@ impl AppState {
             }
             if files_dirty {
                 self.rendered_files_revision.set(self.model.files_revision);
+                #[cfg(feature = "equation-preview")]
+                self.equation_preview.invalidate_missing_includes();
             }
             if let Some(stack) = ui.sidebar_stack.borrow().as_ref() {
                 let name = match self.model.sidebar_section {
@@ -6970,22 +7057,15 @@ impl AppState {
     }
 
     pub fn resolve_editor_conflict_action(&mut self, choice: git_core::GitConflictChoice) {
-        let Some(editor) = self.editor.clone() else { return };
-        if !editor.view().is_editable() {
-            return;
-        }
+        let Some(editor) = self.editable_editor() else { return };
         let text = editor.text();
         let buf = editor.buffer().clone();
         let caret_line = buf.iter_at_mark(&buf.get_insert()).line().max(0) as usize;
         let Some(resolved) = git_core::resolve_conflict_at_line(&text, caret_line, choice) else {
             return;
         };
-        buf.begin_user_action();
-        let (mut start, mut end) = buf.bounds();
-        buf.delete(&mut start, &mut end);
-        let mut at = buf.start_iter();
-        buf.insert(&mut at, &resolved);
-        buf.end_user_action();
+        replace_changed_text(&buf, &resolved);
+        editor.view().scroll_mark_onscreen(&buf.get_insert());
         self.refresh_merge_conflict_banner(&resolved);
         self.refresh_after_document_change();
     }
@@ -7036,6 +7116,14 @@ impl AppState {
         }
     }
 
+    /// The project they belong to closes: a reply still on its way finds no
+    /// remote, and would leave every later save queued behind them.
+    fn forget_remote_saves(&mut self) {
+        self.pending_remote_save = None;
+        self.queued_remote_save = None;
+        self.remote_save_building = false;
+    }
+
     fn closing_remote_workspace(&self) -> bool {
         self.pending_remote_save.as_ref().is_some_and(RemoteSaveAction::closes_workspace)
             || self.queued_remote_save.as_ref().is_some_and(RemoteSaveAction::closes_workspace)
@@ -7049,15 +7137,31 @@ impl AppState {
         }
         let already_saving = self.pending_remote_save.is_some();
         if already_saving {
-            let waiting_build = matches!(self.queued_remote_save, Some(RemoteSaveAction::Build))
-                || (matches!(self.pending_remote_save, Some(RemoteSaveAction::Build)) && !self.remote_save_building);
-            self.queued_remote_save = Some(action.clone().queue_over(waiting_build));
+            let queued = match &action {
+                RemoteSaveAction::Build(None) => RemoteSaveAction::Build(self.model.build_source_url()),
+                other => other.clone(),
+            };
+            let uploading = self.pending_remote_save.as_ref().filter(|_| !self.remote_save_building);
+            let waiting_build = [self.queued_remote_save.as_ref(), uploading]
+                .into_iter()
+                .flatten()
+                .find(|action| matches!(action, RemoteSaveAction::Build(_)))
+                .map(|build| match build {
+                    RemoteSaveAction::Build(None) => {
+                        RemoteSaveAction::Build(self.model.remote_saved_build_source.clone())
+                    }
+                    other => other.clone(),
+                });
+            self.queued_remote_save = Some(queued.queue_over(waiting_build));
         } else {
             self.pending_remote_save = Some(action.clone());
         }
         if action.closes_workspace() {
             self.stop_and_join_disk_rewrites();
             UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.set_sensitive(false)));
+            if let Some(agent) = self.agent.as_mut() {
+                agent.shutdown_and_wait();
+            }
             self.shutdown_agent();
             self.model.invalidate_live();
             self.model.cancel_build();
@@ -7069,12 +7173,16 @@ impl AppState {
         self.publish_session_snapshot();
         let requests = self.model.note_source_edit(&self.store);
         self.model.dispatch_live_requests(requests, &self.store, self.language);
-        if let Err(error) = self.model.save_remote_sources() {
+        let build_source = match &action {
+            RemoteSaveAction::Build(source) => source.clone(),
+            _ => None,
+        };
+        if let Err(error) = self.model.save_remote_sources(build_source) {
             let failed_action = self.pending_remote_save.take();
             UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.set_sensitive(true)));
             self.toast(&error);
             self.apply_live_settings();
-            if let Some(failed) = failed_action.filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build)) {
+            if let Some(failed) = failed_action.filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build(_))) {
                 self.present_remote_close_without_uploading_dialog(failed, &error);
             }
         }
@@ -7084,7 +7192,7 @@ impl AppState {
 
     fn complete_remote_close_action(&mut self, action: RemoteSaveAction) {
         match action {
-            RemoteSaveAction::Build | RemoteSaveAction::Save => {}
+            RemoteSaveAction::Build(_) | RemoteSaveAction::Save => {}
             RemoteSaveAction::CloseProject => self.close_after_save(),
             RemoteSaveAction::CloseDocument(url) => self.close_document_after_save(url),
             RemoteSaveAction::Open(path) => self.open_selected_after_save(path),
@@ -7149,8 +7257,8 @@ impl AppState {
             self.toast(&problem);
             self.apply_live_settings();
             let close_action = queued
-                .filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build))
-                .or_else(|| action.filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build)));
+                .filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build(_)))
+                .or_else(|| action.filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build(_))));
             if let Some(failed) = close_action {
                 self.present_remote_close_without_uploading_dialog(failed, &problem);
             }
@@ -7161,12 +7269,12 @@ impl AppState {
         } else if let Some(action) = action {
             UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.set_sensitive(true)));
             // The SSH pane polls only every 32 s; the upload just moved its status.
-            if matches!(action, RemoteSaveAction::Save | RemoteSaveAction::Build) {
+            if matches!(action, RemoteSaveAction::Save | RemoteSaveAction::Build(_)) {
                 self.refresh_git();
             }
             match action {
-                RemoteSaveAction::Build => {
-                    self.pending_remote_save = Some(RemoteSaveAction::Build);
+                RemoteSaveAction::Build(_) => {
+                    self.pending_remote_save = Some(action);
                     self.model.start_build(&self.store, self.language);
                     self.remote_save_building = self.model.is_building();
                     if !self.remote_save_building {
@@ -7385,6 +7493,14 @@ impl AppState {
                     handle.set_visible(false);
                 }
             }
+            // A repository git refuses (dubious ownership) is no missing one.
+            let unreadable = self.model.git_refresh_error.is_some();
+            if let Some(page) = ui.git_empty_page.borrow().as_ref() {
+                page.set_title(&if unreadable { String::new() } else { tr(lang, "git.no_repo") });
+            }
+            if let Some(init) = ui.git_init_button.borrow().as_ref() {
+                init.set_visible(!unreadable);
+            }
             if let Some(model) = ui.git_changes_model.borrow().as_ref() {
                 model.set_status(self.model.git_status.clone());
             }
@@ -7396,7 +7512,15 @@ impl AppState {
                 label.set_visible(status.ahead > 0 || status.behind > 0);
                 label.set_label(&format!("↑{} ↓{}", status.ahead, status.behind));
             }
-            if let Some(stash_box) = ui.git_stash_box.borrow().as_ref() {
+            // Rebuilt only when what it shows changed (not the stashes' ages):
+            // the 4 s poll must not take the focus or a press from the open popover.
+            let stashes = self.model.git_stashes.iter().map(|e| (&e.oid, &e.reference, &e.message)).collect::<Vec<_>>();
+            let stashes_key = view_key(&(lang, busy, stashes));
+            let stash_box = ui.git_stash_box.borrow().clone().filter(|stash_box| {
+                stash_box.first_child().is_none() || ui.git_rendered_stashes.get() != stashes_key
+            });
+            if let Some(stash_box) = stash_box.as_ref() {
+                ui.git_rendered_stashes.set(stashes_key);
                 while let Some(child) = stash_box.first_child() {
                     stash_box.remove(&child);
                 }
@@ -7843,6 +7967,9 @@ impl AppState {
                 }
                 if self.pdf_hash != retained.hash {
                     self.clear_pdf_selection();
+                    // A new page count lays the pages out again; the place
+                    // inside the page is kept from here.
+                    self.pdf_reload_position = self.pdf_position();
                     self.pdf = None;
                     self.pdf_hash = retained.hash;
                     self.rendered_pdf_key.set(0);
@@ -7878,6 +8005,13 @@ impl AppState {
                     if let Some(name) = ui.pdf_name_label.borrow().as_ref() {
                         name.set_text(&self.preview_header_text());
                     }
+                    // The sidebar and the find bar come back as the user left them.
+                    if let (Some(sidebar), Some(toggle)) = (ui.pdf_sidebar.borrow().as_ref(), ui.pdf_sidebar_button.borrow().as_ref()) {
+                        sidebar.set_visible(toggle.is_active());
+                    }
+                    if let (Some(bar), Some(toggle)) = (ui.pdf_find_bar.borrow().as_ref(), ui.pdf_find_button.borrow().as_ref()) {
+                        bar.set_visible(toggle.is_active());
+                    }
                 });
                 self.render_pdf_page();
             }
@@ -7888,6 +8022,15 @@ impl AppState {
                     self.pdf_hash = 0;
                     self.pdf_renderer.load(0, std::sync::Arc::from([]));
                 }
+                // The old document's outline, thumbnails and hits go; the
+                // sidebar and the find bar hide below with the pages.
+                self.refresh_pdf_find();
+                self.update_pdf_find_status();
+                self.pdf_sidebar_outline.clear();
+                self.pdf_sidebar_hash.set(0);
+                self.pdf_thumb_keys.borrow_mut().clear();
+                crate::panes::fill_pdf_outline(&[]);
+                crate::panes::fill_pdf_thumbnails(0);
                 // No artifact on screen — viewport and identity reset so a
                 // later document starts from page 1 fit-to-width.
                 self.pdf_page = 0;
@@ -7916,6 +8059,12 @@ impl AppState {
                         .and_then(|l| l.ancestor(gtk4::FlowBox::static_type()))
                     {
                         nav.set_visible(false);
+                    }
+                    if let Some(sidebar) = ui.pdf_sidebar.borrow().as_ref() {
+                        sidebar.set_visible(false);
+                    }
+                    if let Some(bar) = ui.pdf_find_bar.borrow().as_ref() {
+                        bar.set_visible(false);
                     }
                 });
             }
@@ -8636,9 +8785,11 @@ impl AppState {
                     let session = opened.session.clone();
                     self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
                     self.model.apply_open(&mut self.store, opened);
+                    self.sync_build_entries();
                     self.attach_session(session);
                     self.install_watchers();
                     self.refresh_phase();
+                    self.refresh_remote_status();
                     if self.store.preview_in_separate_window() {
                         crate::panes::detach_preview(self.language);
                     }
@@ -9045,7 +9196,8 @@ impl AppState {
                         }
                     });
                 }
-                if self.model.git_error.is_none() && self.model.remote.is_none() {
+                // A failed pull or stash pop can have changed files too.
+                if self.model.remote.is_none() {
                     self.model.rescan_project();
                     self.install_watchers();
                     self.model.refresh_after_agent_activity();
@@ -9110,13 +9262,7 @@ impl AppState {
                 }
             }
             WorkspaceMessage::GitCommitFilesLoaded { context, hash, root, files } => {
-                if context == self.model.git_context()
-                    && self.model.git_status.as_ref().map(|s| s.root.as_str())
-                    == Some(root.as_str())
-                {
-                    self.model.git_commit_files_busy.remove(&hash);
-                    self.model.git_commit_files.insert(hash, files);
-                }
+                self.model.apply_git_commit_files_loaded(context, hash, root, files);
                 self.refresh_git_panel();
             }
             WorkspaceMessage::LintFinished { root, generation, result } => match self.model.finish_lint(root, generation, result) {
@@ -10519,6 +10665,91 @@ fn consumed_modifiers(keys: &gtk4::EventControllerKey) -> gdk::ModifierType {
         .map_or(gdk::ModifierType::empty(), |event| event.consumed_modifiers())
 }
 
+/// Puts the line of `top` at the top of a `view` that has no size yet, or the
+/// caret in the middle when a jump moves it first. GtkTextView spends a scroll
+/// asked for before its first layout on the empty area, and one asked for later
+/// stops short while it measures the lines above. It measures them from the
+/// top down, so the value is right once the target line has a height and a
+/// page of lines follows it.
+fn scroll_at_first_layout(view: &sourceview5::View, top: gtk4::TextMark) {
+    let Some(adjustment) = view.vadjustment() else { return };
+    let caret = view.buffer().cursor_position();
+    let handler = Rc::new(Cell::new(None::<glib::SignalHandlerId>));
+    let finish = {
+        let (adjustment, handler, top) = (adjustment.downgrade(), handler.clone(), top.clone());
+        move || {
+            if let (Some(adjustment), Some(handler)) = (adjustment.upgrade(), handler.take()) {
+                adjustment.disconnect(handler);
+            }
+            if let Some(buffer) = top.buffer() {
+                buffer.delete_mark(&top);
+            }
+        }
+    };
+    let view = view.downgrade();
+    let short = Cell::new(false);
+    let scroll = move || {
+        let view = view.upgrade().filter(|view| top.buffer().as_ref() == Some(&view.buffer()));
+        let Some((view, adjustment)) = view.and_then(|view| Some((view.clone(), view.vadjustment()?))) else {
+            return finish();
+        };
+        let (buffer, page) = (view.buffer(), adjustment.page_size());
+        let jumped = buffer.cursor_position() != caret;
+        let target = buffer.iter_at_mark(&if jumped { buffer.get_insert() } else { top.clone() });
+        let (y, height) = view.line_yrange(&target);
+        if page <= 0.0 || height == 0 {
+            return;
+        }
+        let (y, height, shown) = (f64::from(y), f64::from(height), adjustment.value());
+        let wanted = match jumped {
+            false => y,
+            true if (shown..=shown + page - height).contains(&y) => shown,
+            true => (y - (page - height) / 2.0).max(0.0),
+        };
+        adjustment.set_value(wanted);
+        if adjustment.value() >= wanted {
+            finish();
+        } else if !short.replace(true) {
+            // Runs when every line is measured: that work has a higher priority.
+            glib::idle_add_local_once(finish.clone());
+        }
+    };
+    // Before the next frame, but not inside GtkTextView's own update, which
+    // would put back the value it had computed.
+    let scroll = Rc::new(scroll);
+    let queued = Rc::new(Cell::new(false));
+    handler.set(Some(adjustment.connect_changed(move |_| {
+        if !queued.replace(true) {
+            let (scroll, queued) = (scroll.clone(), queued.clone());
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                queued.set(false);
+                scroll();
+                glib::ControlFlow::Break
+            });
+        }
+    })));
+}
+
+/// The key controllers on `view`, GtkTextView's own included.
+pub(crate) fn key_controllers(view: &impl IsA<gtk4::Widget>) -> impl Iterator<Item = gtk4::EventControllerKey> {
+    let controllers = view.observe_controllers();
+    (0..controllers.n_items()).filter_map(move |i| controllers.item(i).and_downcast())
+}
+
+/// Vim is on and waits for a command. Its NORMAL, VISUAL and REPLACE modes
+/// draw the overwrite caret, INSERT does not.
+fn vim_takes_keys(view: &sourceview5::View) -> bool {
+    view.overwrites()
+        && key_controllers(view).any(|keys| keys.im_context().is_some_and(|im| im.is::<sourceview5::VimIMContext>()))
+}
+
+/// Offers the key press to the input method composing in `view`. False when it
+/// has no use for the key: the composed text is then in the buffer, and the
+/// caller goes on with what the key does in the app.
+pub(crate) fn input_method_takes(keys: &gtk4::EventControllerKey, view: &impl IsA<gtk4::TextView>) -> bool {
+    keys.current_event().is_some_and(|event| view.im_context_filter_keypress(&event))
+}
+
 /// Gives a character typed with Windows' AltGr to the focused widget before
 /// the app shortcuts see it. They ignore consumed modifiers, so AltGr+ß, the
 /// German `\`, was Ctrl+\ to them and split the editor. GTK runs the
@@ -10539,23 +10770,24 @@ fn install_altgr_keys(window: &impl IsA<gtk4::Widget>) {
 
 /// Shift+Return in the editor runs the build — an `EventControllerKey` on
 /// the source view, not an app accel, so it exists only while the editor
-/// has focus. `has_marked_text` skips while an IM is composing (the IM
-/// context also consumes its own keypresses first), and the completion
-/// popup keeps Return-accept while it is visible.
+/// has focus. An input method that is `composing` gets the key first, and the
+/// completion popup keeps Return-accept while it is visible.
 pub fn install_build_key(
     view: &sourceview5::View,
-    has_marked_text: Rc<dyn Fn() -> bool>,
+    composing: Rc<dyn Fn() -> bool>,
     build: Rc<dyn Fn()>,
 ) -> gtk4::EventControllerKey {
     let popup_visible = completion_popup_flag(view);
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
-    keys.connect_key_pressed(move |_, key, _code, state| {
-        if !shift_return_is_build(key, state)
-            || has_marked_text()
-            || popup_visible.get()
-        {
+    let weak = view.downgrade();
+    keys.connect_key_pressed(move |keys, key, _code, state| {
+        let Some(view) = weak.upgrade() else { return glib::Propagation::Proceed };
+        if !shift_return_is_build(key, state) || popup_visible.get() {
             return glib::Propagation::Proceed;
+        }
+        if composing() && input_method_takes(keys, &view) {
+            return glib::Propagation::Stop;
         }
         build();
         glib::Propagation::Stop
@@ -10572,7 +10804,8 @@ pub fn install_build_key(
 /// false while an IM is composing or the setting is off.
 pub fn install_auto_pair_key(view: &sourceview5::View, enabled: Rc<dyn Fn() -> bool>) -> gtk4::EventControllerKey {
     let typed = Rc::new(Cell::new(None));
-    connect_auto_pair_insert(view.buffer().upcast_ref(), typed.clone());
+    let buffer = view.buffer();
+    compat::disconnect_with_view(view, &buffer, connect_auto_pair_insert(&buffer, typed.clone()));
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let weak = view.downgrade();
@@ -10640,7 +10873,7 @@ pub(crate) fn document_line_break(buffer: &gtk4::TextBuffer) -> &'static str {
 /// Gives the newline a Return key types the document's own line break.
 /// GtkSourceView inserts LF, then indents. `typed` is set while such a key
 /// is handled; a paste or an undo inserts its newlines as they are.
-fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) {
+fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) -> glib::SignalHandlerId {
     buffer.connect_insert_text(move |buffer, at, text| {
         if text != "\n" || !typed.take() {
             return;
@@ -10650,7 +10883,7 @@ fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) {
             buffer.stop_signal_emission_by_name("insert-text");
             buffer.insert(at, line_break);
         }
-    });
+    })
 }
 
 /// Plain Return on an `\item` line continues (or, when empty, ends) the
@@ -10659,11 +10892,13 @@ fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) {
 /// in the document's line break (R11W-11).
 pub fn install_list_item_key(
     view: &sourceview5::View,
+    composing: Rc<dyn Fn() -> bool>,
     yields: Rc<dyn Fn() -> bool>,
 ) -> gtk4::EventControllerKey {
     let popup_visible = completion_popup_flag(view);
     let typed = Rc::new(Cell::new(false));
-    connect_newline_insert(view.buffer().upcast_ref(), typed.clone());
+    let buffer = view.buffer();
+    compat::disconnect_with_view(view, &buffer, connect_newline_insert(&buffer, typed.clone()));
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     keys.connect_key_pressed(move |keys, key, _code, state| {
@@ -10689,9 +10924,14 @@ pub fn install_list_item_key(
             || !chord.is_empty()
             || yields()
             || popup_visible.get()
-            || buffer.has_selection()
             || !view.is_editable()
         {
+            return glib::Propagation::Proceed;
+        }
+        if composing() && input_method_takes(keys, &view) {
+            return glib::Propagation::Stop;
+        }
+        if buffer.has_selection() {
             return glib::Propagation::Proceed;
         }
         let caret = buffer.iter_at_mark(&buffer.get_insert());
@@ -10745,6 +10985,7 @@ impl GtkSnippetSession {
 /// its default behaviour when no trigger or session applies.
 pub fn install_snippet_key(
     view: &sourceview5::View,
+    composing: Rc<dyn Fn() -> bool>,
     yields: Rc<dyn Fn() -> bool>,
     snippets_text: Rc<dyn Fn() -> String>,
 ) -> gtk4::EventControllerKey {
@@ -10762,7 +11003,8 @@ pub fn install_snippet_key(
     {
         let session = session.clone();
         let navigating = navigating.clone();
-        view.buffer().connect_mark_set(move |buffer, location, mark| {
+        let buffer = view.buffer();
+        let handler = buffer.connect_mark_set(move |buffer, location, mark| {
             if navigating.get() || mark != &buffer.get_insert() {
                 return;
             }
@@ -10778,11 +11020,12 @@ pub fn install_snippet_key(
                 }
             }
         });
+        compat::disconnect_with_view(view, &buffer, handler);
     }
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let weak = view.downgrade();
-    keys.connect_key_pressed(move |_, key, _code, state| {
+    keys.connect_key_pressed(move |keys, key, _code, state| {
         let forbidden = gdk::ModifierType::CONTROL_MASK
             | gdk::ModifierType::ALT_MASK
             | gdk::ModifierType::SUPER_MASK
@@ -10792,6 +11035,14 @@ pub fn install_snippet_key(
         let ghost_visible = UI.with(|ui| ui.ghost_label.borrow().as_ref().is_some_and(|l| l.is_visible()));
         if state.intersects(forbidden) || !view.is_editable() || yields() || popup_visible.get() || ghost_visible {
             return glib::Propagation::Proceed;
+        }
+        if composing() {
+            if !matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
+                return glib::Propagation::Proceed;
+            }
+            if input_method_takes(keys, &view) {
+                return glib::Propagation::Stop;
+            }
         }
         let buffer = view.buffer();
         if key == gdk::Key::Escape {
@@ -10901,7 +11152,7 @@ pub fn install_snippet_key(
 
 /// Pairs an opener as the view inserts it at the caret, when it is the
 /// character the key press announced in `typed`.
-pub fn connect_auto_pair_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<Option<char>>>) {
+pub fn connect_auto_pair_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<Option<char>>>) -> glib::SignalHandlerId {
     use editor_feature::auto_pair::{self, PairAction};
     buffer.connect_insert_text(move |buffer, at, text| {
         let Some(ch) = typed.get() else { return };
@@ -10926,7 +11177,7 @@ pub fn connect_auto_pair_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<Option
         buffer.insert(&mut buffer.iter_at_offset(caret), close);
         buffer.place_cursor(&buffer.iter_at_offset(caret));
         buffer.insert_at_cursor(text);
-    });
+    })
 }
 
 /// Backspace (`typed` is None), a delimiter typed over a selection, or a
@@ -11423,6 +11674,11 @@ fn tool_card(
             if let Some(command) = &tool.command {
                 body.append(&mono_label(&format!("$ {command}"), caption_size));
             }
+            if let Some(folder) = tool.other_folder(root) {
+                let label = mono_label(folder, caption_size);
+                label.add_css_class("dim-label");
+                body.append(&label);
+            }
         }
         "edit" | "write" => {
             if let Some(diff) = &tool.diff {
@@ -11726,6 +11982,11 @@ fn approval_card(
                 // The whole command, however long, with the buttons still in view (R11M-04).
                 let command = mono_label(&format!("$ {}", tool.and_then(|t| t.command.as_deref()).unwrap_or_default()), caption_size);
                 card.append(&scrolled(command.upcast_ref(), 220));
+                if let Some(folder) = tool.and_then(|t| t.other_folder(root)) {
+                    let label = mono_label(folder, caption_size);
+                    label.add_css_class("dim-label");
+                    card.append(&label);
+                }
             }
             Some("edit" | "write") if tool.and_then(|t| t.diff.as_ref()).is_some() => {
                 let tool = tool.unwrap();
@@ -13098,10 +13359,17 @@ fn build_chrome(
     // Right inspector: PDF preview.
     let preview = crate::panes::build_preview_pane(state, ui);
     inner.set_end_child(Some(&preview));
-    // GTK clamps these positions to the children's minimum sizes. Start
-    // both side panes at that minimum and give the editor the remaining space.
-    inner.set_position(i32::MAX);
+    // GTK clamps this to the sidebar's minimum size.
     outer.set_position(0);
+    // The preview starts at a readable width and the editor takes the rest of
+    // the window, whose width is known only once the panes are laid out.
+    let placed = Cell::new(false);
+    inner.connect_max_position_notify(move |inner| {
+        if !placed.replace(true) {
+            let editor = inner.width() - 430;
+            inner.set_position(editor.clamp(inner.min_position(), inner.max_position()));
+        }
+    });
 
     outer.set_vexpand(true);
     toolbar_view.append(&outer);
@@ -13592,7 +13860,7 @@ pub(crate) fn install_agent_runtime(reinstall: bool) {
                     if let Some(agent) = st.agent.as_mut().filter(|a| a.wants_connection) {
                         match result {
                             Ok(_) => agent.prepare(),
-                            Err(error) => agent.fail_connection(error),
+                            Err(error) => agent.install_failed(error),
                         }
                     }
                     st.refresh_assistant();
@@ -14029,10 +14297,16 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
 
     let project_stack = gtk4::Stack::new();
     project_stack.set_vexpand(true);
-    project_stack.add_titled(&workspace_page, Some("workspace"), &tr(lang, "sidebar.workspace"));
-    project_stack.add_titled(&project_page, Some("project"), &tr(lang, "sidebar.project"));
-    project_stack.add_titled(&todos_page, Some("todos"), &tr(lang, "sidebar.todos"));
-    project_stack.add_titled(&search_page, Some("search"), &tr(lang, "sidebar.search"));
+    // Icons, with the titles as tooltips: four words side by side would keep
+    // the sidebar over 500 px wide.
+    for (page, name, title, icon) in [
+        (workspace_page.upcast_ref::<gtk4::Widget>(), "workspace", "sidebar.workspace", "folder-symbolic"),
+        (project_page.upcast_ref(), "project", "sidebar.project", "view-list-symbolic"),
+        (todos_page.upcast_ref(), "todos", "sidebar.todos", "object-select-symbolic"),
+        (search_page.upcast_ref(), "search", "sidebar.search", "edit-find-symbolic"),
+    ] {
+        project_stack.add_titled(page, Some(name), &tr(lang, title)).set_icon_name(icon);
+    }
     project_stack.set_visible_child_name("workspace");
     ui.project_stack.replace(Some(project_stack.clone()));
     let project_switcher = gtk4::StackSwitcher::new();
@@ -14371,6 +14645,7 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     replace_row.append(&replace_btn);
     replace_row.append(&replace_all_btn);
     search_box.append(&replace_row);
+    ui.replace_row.replace(Some(replace_row));
     search_bar.set_child(Some(&search_box));
     search_bar.connect_entry(&entry);
     {
@@ -14730,14 +15005,28 @@ fn search_step(state: &Rc<RefCell<AppState>>, query: &str, forward: bool) {
 }
 
 fn search_replace(state: &Rc<RefCell<AppState>>, query: &str, replacement: &str) {
-    if let Some(search) = &state.borrow().search { search.replace(query, replacement); }
+    let state = state.borrow();
+    if state.editable_editor().is_none() {
+        return;
+    }
+    if let Some(search) = &state.search { search.replace(query, replacement); }
 }
 
 fn search_replace_all(state: &Rc<RefCell<AppState>>, query: &str, replacement: &str) {
-    if query.is_empty() {
+    let state = state.borrow();
+    if query.is_empty() || state.editable_editor().is_none() {
         return;
     }
-    if let Some(search) = &state.borrow().search { search.replace_all(query, replacement); }
+    if let Some(search) = &state.search { search.replace_all(query, replacement); }
+}
+
+/// Replaces the text of `buffer` as one undo step. Only the span that differs
+/// is touched, so the caret, folds and scroll position around it stay.
+pub(crate) fn replace_changed_text(buffer: &sourceview5::Buffer, updated: &str) {
+    let current = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+    let change = app_ports::DocumentMutation::between(&current, updated, 0);
+    let range = change.range.location..change.range.location + change.range.length;
+    crate::search::apply_utf16_edits(buffer, &[(range, change.replacement)]);
 }
 
 /// Formats a user-selected font family for GTK4 CSS `font-family:` so family
@@ -15972,6 +16261,112 @@ mod assistant_close_tests {
             .clone()
             .unwrap_or_default();
         assert!(status.contains("not a regular file"), "{status}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window's state with an agent that never starts a process, and the
+    /// status line and the composer it draws into.
+    fn assistant() -> (Rc<RefCell<AppState>>, gtk4::Label, gtk4::TextView) {
+        adw::init().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut state = AppState::new(
+            crate::settings::SettingsStore::new(crate::settings::Preferences::standard()),
+            tx,
+            "test".into(),
+        );
+        state.model.bottom_panel_visible = false;
+        let (label, composer) = (gtk4::Label::new(None), gtk4::TextView::new());
+        UI.with(|ui| {
+            ui.agent_status_label.replace(Some(label.clone()));
+            ui.agent_composer.replace(Some(composer.clone()));
+        });
+        state.ensure_agent();
+        state.agent.as_mut().unwrap().capabilities.images = true;
+        let state = Rc::new(RefCell::new(state));
+        STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
+        (state, label, composer)
+    }
+
+    fn close(state: Rc<RefCell<AppState>>) {
+        STATE.with(|slot| slot.borrow_mut().take());
+        state.borrow_mut().shutdown_agent();
+    }
+
+    /// The status line once a throttled render has run.
+    fn shown(label: &gtk4::Label, expected: &str) -> (String, bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while label.text() != expected && std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (label.text().to_string(), label.is_visible())
+    }
+
+    fn png(n: u8) -> crate::composer::AgentImage {
+        crate::composer::AgentImage::new(&format!("shot{n}.png"), "image/png", &[n, 2, 3], 0).unwrap()
+    }
+
+    /// Edit on a queued message whose images do not all fit beside the
+    /// composer's stays queued and says why; one that fits comes back whole.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn a_queued_message_whose_images_do_not_fit_stays_queued() {
+        let (state, label, composer) = assistant();
+        let text = |view: &gtk4::TextView| view.buffer().text(&view.buffer().start_iter(), &view.buffer().end_iter(), false).to_string();
+        let id = {
+            let mut st = state.borrow_mut();
+            let agent = st.agent.as_mut().unwrap();
+            agent.draft_images = (0..6).map(png).collect();
+            agent.queue.enqueue("compare these figures", vec![png(20), png(21), png(22)])
+        };
+        composer.buffer().set_text("my draft");
+        state.borrow_mut().edit_queued(id);
+        {
+            let st = state.borrow();
+            let agent = st.agent.as_ref().unwrap();
+            assert_eq!(agent.queue.items.len(), 1, "the message left the queue");
+            assert_eq!(agent.queue.items[0].images.len(), 3);
+            assert_eq!(agent.draft_images.len(), 6);
+        }
+        assert_eq!(text(&composer), "my draft");
+        let why = tr(state.borrow().language, "assistant.image.too_many");
+        assert_eq!(shown(&label, &why), (why.clone(), true));
+
+        state.borrow_mut().agent.as_mut().unwrap().draft_images.pop();
+        state.borrow_mut().edit_queued(id);
+        {
+            let st = state.borrow();
+            let agent = st.agent.as_ref().unwrap();
+            assert!(agent.queue.items.is_empty());
+            assert_eq!(agent.draft_images.len(), crate::composer::MAX_IMAGES);
+        }
+        assert_eq!(text(&composer), "compare these figures\nmy draft");
+        close(state);
+    }
+
+    /// A picked image that is too large or unreadable says why at once, also
+    /// when another picked image is attached.
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn a_refused_image_says_why_at_once() {
+        let (state, label, _) = assistant();
+        let dir = std::env::temp_dir().join(format!("pitex-attach-large-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (big, small) = (dir.join("scan.png"), dir.join("small.png"));
+        std::fs::write(&big, vec![0u8; crate::composer::MAX_IMAGE_BYTES + 1]).unwrap();
+        std::fs::write(&small, [1u8, 2, 3]).unwrap();
+        let why = tr(state.borrow().language, "assistant.image.too_large");
+        for picked in [vec![&big], vec![&big, &small]] {
+            label.set_text("");
+            state.borrow_mut().attach_files_action(picked.iter().map(|p| p.to_string_lossy().into_owned()).collect());
+            assert_eq!(shown(&label, &why), (why.clone(), true), "{picked:?}");
+        }
+        assert_eq!(state.borrow().agent.as_ref().unwrap().draft_images.len(), 1);
+        close(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -17513,6 +17908,173 @@ mod remote_save_lifecycle_tests {
         std::fs::read_to_string(path).unwrap()
     }
 
+    /// A device that is a folder here: the fake `ssh` runs each command with
+    /// `/bin/sh` after `delay` seconds.
+    fn local_device(root: &std::path::Path, name: &str, files: &[(&str, &str)], delay: f32) -> remote_core::RemoteMirror {
+        let device = root.join(name);
+        for (file, text) in files {
+            std::fs::create_dir_all(device.join(file).parent().unwrap()).unwrap();
+            std::fs::write(device.join(file), text).unwrap();
+        }
+        let ssh = root.join(format!("ssh-{name}"));
+        crate::write_test_executable(
+            &ssh,
+            &format!("#!/bin/sh\nexport SHELL=/bin/sh HOME={0}\nfor a; do command=$a; done\nsleep {delay}\nexec /bin/sh -c \"$command\"\n", root.display()),
+            0o700,
+        );
+        let connection = remote_core::SshConnection::new("lab", "unused.test", None, None, None);
+        let mirror = remote_core::RemoteMirror::prepare(
+            remote_core::RemoteProject::new(connection.clone(), device.to_str().unwrap()),
+            &remote_core::RemoteMirror::default_store(),
+        )
+        .unwrap();
+        let mut client = remote_core::SshClient::new(connection);
+        client.ssh_executable = ssh;
+        client.control_directory = None;
+        remote_core::RemoteSync::install(mirror.clone(), client, Some(Arc::new(crate::remote::SharedGate)));
+        mirror
+    }
+
+    fn open_mirror(state: &Rc<RefCell<AppState>>, mirror: &remote_core::RemoteMirror) {
+        state.borrow_mut().open_selected(mirror.root());
+        drive_until("SSH project opened", || {
+            let st = state.borrow();
+            matches!(st.model.phase, WorkspacePhase::Ready) && st.model.remote.is_some() && st.editor.is_some()
+        });
+        state.borrow_mut().store.settings.build.custom_shell_acknowledged = true;
+    }
+
+    fn idle(state: &Rc<RefCell<AppState>>) -> bool {
+        let st = state.borrow();
+        st.pending_remote_save.is_none() && st.queued_remote_save.is_none() && !st.model.is_building()
+    }
+
+    /// The whole window against a device that is a local folder.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn a_window_saves_builds_and_closes_ssh_projects() {
+        let root = std::env::temp_dir().join(format!("pitex-ssh-window-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        for (name, directory) in [("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"), ("PI_CODING_AGENT_DIR", "pi")] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        std::env::set_var("PI_AGENT_PATH", "/usr/bin/false");
+        let mut preferences = SettingsStore::new(Preferences::standard());
+        preferences.set_auto_install_updates(false);
+        preferences.set_auto_save(false);
+        preferences.set_live_compile_enabled(false);
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.SshWindowTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "ssh-window-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+
+        a_project_with_a_conflict_opens_with_the_banner(&state, &root);
+        a_queued_save_builds_the_document_it_was_pressed_in(&state, &root);
+        closing_during_a_build_frees_the_next_project(&state, &root);
+        closing_before_the_reply_of_a_save_leaves_the_window_working(&state, &root);
+
+        state.borrow_mut().shutdown_agent();
+        window.close();
+        drive_until("the window closes", || !window.is_visible());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn a_project_with_a_conflict_opens_with_the_banner(state: &Rc<RefCell<AppState>>, root: &std::path::Path) {
+        let mirror = local_device(root, "conflict", &[("main.tex", "one\n")], 0.0);
+        open_mirror(state, &mirror);
+        let banner = || UI.with(|ui| ui.remote_conflict_banner.borrow().as_ref().unwrap().is_visible());
+        assert!(!banner());
+        state.borrow_mut().close_action();
+        drive_until("closed", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+        // Edited here while offline, and there by somebody else.
+        std::fs::write(mirror.root().join("main.tex"), "mine\n").unwrap();
+        std::fs::write(root.join("conflict/main.tex"), "theirs\n").unwrap();
+        open_mirror(state, &mirror);
+        assert_eq!(state.borrow().model.remote.as_ref().unwrap().conflicts, ["main.tex"]);
+        assert!(banner(), "the conflict can be settled from the window");
+        state.borrow_mut().model.resolve_remote_conflict("main.tex".into(), false);
+        drive_until("settled", || state.borrow().model.remote.as_ref().unwrap().conflicts.is_empty());
+        state.borrow_mut().close_action();
+        drive_until("closed again", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+    }
+
+    fn a_queued_save_builds_the_document_it_was_pressed_in(state: &Rc<RefCell<AppState>>, root: &std::path::Path) {
+        let text = "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n";
+        let mirror = local_device(root, "papers", &[("paper.tex", text), ("slides.tex", text)], 0.0);
+        let device = root.join("papers");
+        open_mirror(state, &mirror);
+        let show = |name: &str| {
+            let url = mirror.root().join(name);
+            state.borrow_mut().activate_document(url.clone());
+            drive_until(name, || {
+                let st = state.borrow();
+                st.model.active_document_url.as_ref() == Some(&url) && !st.model.is_activating()
+            });
+        };
+        state.borrow_mut().model.build_command_text =
+            "echo {file} >> built.log; while [ ! -e go ]; do sleep 0.02; done; printf '%%PDF' > {filename}.pdf; cat {file} >> {filename}.pdf".into();
+        show("paper.tex");
+        edit(state, "% one\n");
+        save();
+        drive_until("the first build runs", || device.join("built.log").exists());
+        edit(state, "% two\n");
+        save();
+        show("slides.tex");
+        std::fs::write(device.join("go"), "").unwrap();
+        drive_until("both builds end", || idle(state));
+        assert_eq!(read(device.join("built.log")), "paper.tex\npaper.tex\n");
+        assert!(read(device.join("paper.pdf")).contains("% two"));
+        state.borrow_mut().close_action();
+        drive_until("closed", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+    }
+
+    fn closing_during_a_build_frees_the_next_project(state: &Rc<RefCell<AppState>>, root: &std::path::Path) {
+        let text = "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n";
+        let first = local_device(root, "long", &[("main.tex", text)], 0.0);
+        let second = local_device(root, "next", &[("main.tex", text)], 0.0);
+        open_mirror(state, &first);
+        state.borrow_mut().model.build_command_text = ": > started; sleep 25".into();
+        state.borrow_mut().start_build_action();
+        drive_until("the build runs on the device", || root.join("long/started").exists());
+        state.borrow_mut().close_action();
+        drive_until("closed", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+        open_mirror(state, &second);
+        edit(state, "% saved at once\n");
+        let pressed = std::time::Instant::now();
+        state.borrow_mut().begin_remote_save(RemoteSaveAction::Save);
+        drive_until("the save reaches the next device", || read(root.join("next/main.tex")).contains("% saved at once"));
+        assert!(pressed.elapsed() < Duration::from_secs(10), "it waited for the closed project's build");
+        drive_until("idle", || idle(state));
+        state.borrow_mut().close_action();
+        drive_until("closed again", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+    }
+
+    fn closing_before_the_reply_of_a_save_leaves_the_window_working(state: &Rc<RefCell<AppState>>, root: &std::path::Path) {
+        let mirror = local_device(root, "reply", &[("notes.md", "one\n")], 0.3);
+        let device = root.join("reply/notes.md");
+        open_mirror(state, &mirror);
+        // Nothing to upload: Close Project does not wait for the reply.
+        state.borrow_mut().save_action();
+        assert!(state.borrow().pending_remote_save.is_some());
+        state.borrow_mut().close_action();
+        assert!(matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+        drive_for(Duration::from_secs(2));
+        open_mirror(state, &mirror);
+        edit(state, "two\n");
+        save();
+        drive_until("a save in the next project reaches the device", || read(&device).ends_with("two\n"));
+        drive_until("idle", || idle(state));
+        edit(state, "three\n");
+        state.borrow_mut().close_action();
+        drive_until("the project closes after its forced save", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+        assert!(read(&device).ends_with("three\n"));
+        assert!(UI.with(|ui| ui.window.borrow().as_ref().unwrap().is_sensitive()));
+    }
+
     /// Run alone under Xvfb with PITEX_TEST_SSH_DESTINATION, _PORT, _KEY
     /// and _KNOWN_HOSTS pointing at a private localhost sshd. This uses
     /// real GTK actions, editor callbacks, timers and worker dispatch.
@@ -17684,8 +18246,8 @@ mod remote_save_lifecycle_tests {
         let cancelled = edit(&state, "% cancelled before the compiler\n");
         state.borrow_mut().start_build_action();
         save();
-        assert!(matches!(state.borrow().pending_remote_save, Some(RemoteSaveAction::Build)));
-        assert!(matches!(state.borrow().queued_remote_save, Some(RemoteSaveAction::Build)));
+        assert!(matches!(state.borrow().pending_remote_save, Some(RemoteSaveAction::Build(_))));
+        assert!(matches!(state.borrow().queued_remote_save, Some(RemoteSaveAction::Build(_))));
         let cancel = gio::prelude::ActionMapExt::lookup_action(&window, "cancelbuild").unwrap();
         assert!(cancel.is_enabled());
         cancel.activate(None);
@@ -17997,6 +18559,46 @@ mod approval_card_tests {
         question_card_submits_only_when_every_question_is_answered();
         plan_and_edit_cards_show_their_content_and_buttons();
         a_long_command_scrolls_and_leaves_the_buttons_in_view();
+        a_command_names_the_folder_it_runs_in_outside_the_project();
+    }
+
+    /// A command's card names the folder it runs in when that is not the
+    /// project folder, where the agent runs (an SSH project's mirror).
+    fn a_command_names_the_folder_it_runs_in_outside_the_project() {
+        let root = std::env::temp_dir().join(format!("pitex-command-folder-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("chapters")).unwrap();
+        let labels = |card: &gtk4::Widget| -> Vec<String> {
+            widgets(card).into_iter().filter_map(|w| w.downcast::<gtk4::Label>().ok()).map(|l| l.text().to_string()).collect()
+        };
+        let request = |cwd: Option<&str>| {
+            let mut detail = serde_json::json!({"kind": "shell", "command": "rm -rf build"});
+            if let Some(cwd) = cwd {
+                detail["cwd"] = cwd.into();
+            }
+            let request = serde_json::json!({"id": "c", "kind": "command", "title": "Run a command", "toolDetail": detail});
+            AgentApprovalRequest::decode(request.as_object().unwrap())
+        };
+        let other = root.join("chapters").to_string_lossy().into_owned();
+        let same = format!("{}/", root.display());
+        for (cwd, named) in [(Some(other.as_str()), true), (Some("chapters"), true), (Some(same.as_str()), false), (Some("."), false), (None, false)] {
+            let texts = labels(&approval_card(&request(cwd), 13.0, Some(&root), &Default::default()));
+            assert!(texts.contains(&"$ rm -rf build".to_string()), "{texts:?}");
+            assert_eq!(cwd.is_some_and(|cwd| texts.contains(&cwd.to_string())), named, "{cwd:?}: {texts:?}");
+        }
+        let entry = crate::agent::AgentTranscriptEntry {
+            role: crate::agent::TranscriptRole::Tool,
+            title: "bash".into(),
+            text: String::new(),
+            detail: String::new(),
+            status: crate::agent::TranscriptStatus::Done,
+            tool: request(Some(&other)).tool,
+            images: Vec::new(),
+            meta: crate::agent::EntryMeta::None,
+        };
+        let card = tool_card(&entry, entry.tool.as_ref().unwrap(), 13.0, Some(&root));
+        card.downcast_ref::<gtk4::Expander>().unwrap().set_expanded(true);
+        assert!(labels(&card).contains(&other), "{:?}", labels(&card));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// R11M-04: the bridge sends the whole command, so the end of a long one is on the card.
@@ -18094,9 +18696,11 @@ mod remote_save_queue_tests {
     /// queued Save must not drop the Build the user asked for.
     #[test]
     fn a_queued_save_keeps_a_build_that_has_not_run() {
-        assert!(matches!(RemoteSaveAction::Save.queue_over(true), RemoteSaveAction::Build));
-        assert!(matches!(RemoteSaveAction::Save.queue_over(false), RemoteSaveAction::Save));
-        assert!(matches!(RemoteSaveAction::CloseProject.queue_over(true), RemoteSaveAction::CloseProject));
+        let paper = Some(std::path::PathBuf::from("/p/paper.tex"));
+        let waiting = Some(RemoteSaveAction::Build(paper.clone()));
+        assert!(matches!(RemoteSaveAction::Save.queue_over(waiting), RemoteSaveAction::Build(source) if source == paper));
+        assert!(matches!(RemoteSaveAction::Save.queue_over(None), RemoteSaveAction::Save));
+        assert!(matches!(RemoteSaveAction::CloseProject.queue_over(Some(RemoteSaveAction::Build(None))), RemoteSaveAction::CloseProject));
     }
 }
 
@@ -18286,7 +18890,7 @@ mod issue_navigation_tests {
 mod navigation_tests {
     use super::*;
 
-    fn drive_until(label: &str, condition: impl Fn() -> bool) {
+    pub(super) fn drive_until(label: &str, condition: impl Fn() -> bool) {
         let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while !condition() {
@@ -18363,8 +18967,20 @@ mod navigation_tests {
         drive_until(&format!("xdotool {arguments:?} settles"), || std::time::Instant::now() > settle);
     }
 
+    /// The X window of `window`, found by the title given to it.
+    pub(super) fn x_window(window: &gtk4::Window, title: &str) -> String {
+        window.set_title(Some(title));
+        let xid = std::cell::RefCell::new(String::new());
+        drive_until("X knows the window by its title", || {
+            let search = std::process::Command::new("xdotool").args(["search", "--name", &format!("^{title}$")]).output().unwrap();
+            *xid.borrow_mut() = String::from_utf8(search.stdout).unwrap().lines().next().unwrap_or_default().to_string();
+            !xid.borrow().is_empty()
+        });
+        xid.into_inner()
+    }
+
     /// A real key press on X window `window`, routed by GTK like a user's.
-    fn press(window: &str, key: &str) {
+    pub(super) fn press(window: &str, key: &str) {
         xdotool(&["windowfocus", "--sync", window]);
         xdotool(&["key", "--clearmodifiers", key]);
     }
@@ -18432,14 +19048,7 @@ mod navigation_tests {
                 .find(|d| d.is_visible())
         };
         let entry_text = |d: &gtk4::MessageDialog| descendant::<gtk4::Entry>(d.upcast_ref()).unwrap().text().to_string();
-        window.set_title(Some("PitexNavigationKeys"));
-        let xid = std::cell::RefCell::new(String::new());
-        drive_until("X knows the window by its title", || {
-            let search = std::process::Command::new("xdotool").args(["search", "--name", "^PitexNavigationKeys$"]).output().unwrap();
-            *xid.borrow_mut() = String::from_utf8(search.stdout).unwrap().lines().next().unwrap_or_default().to_string();
-            !xid.borrow().is_empty()
-        });
-        let xid = xid.into_inner();
+        let xid = x_window(window.upcast_ref(), "PitexNavigationKeys");
 
         // In the Workspace tree F2 renames the selected file, and F12 and
         // Ctrl+G do not move the editor, even with its caret on a reference.
@@ -18589,6 +19198,136 @@ mod navigation_tests {
         buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
         altgr(eight);
         assert_eq!(editor().text().as_str(), "[ab]");
+
+        state.borrow_mut().shutdown_agent();
+        window.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod editor_keys_tests {
+    use super::navigation_tests::{drive_until, press, x_window};
+    use super::*;
+
+    /// The keys Vim, an input method and several carets share with the app's
+    /// own editing help.
+    #[test]
+    #[ignore = "requires a GTK display and xdotool (use xvfb-run)"]
+    fn vim_input_methods_and_several_carets_get_their_keys() {
+        let root = std::env::temp_dir().join(format!("pitex-editor-keys-{}", std::process::id()));
+        for (name, directory) in [("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data")] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        std::env::set_var("PI_AGENT_PATH", "/usr/bin/false");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("main.tex"), "text\n").unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.EditorKeys").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "editor-keys-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        {
+            let mut st = state.borrow_mut();
+            st.store.settings.editor.completes_delimiters = true;
+            st.store.set_vim_mode(true);
+            st.open_selected(project.join("main.tex"));
+        }
+        drive_until("the project opens", || {
+            let s = state.borrow();
+            matches!(s.model.phase, WorkspacePhase::Ready) && s.editor.is_some()
+        });
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        let buffer = editor.buffer().clone();
+        let xid = x_window(window.upcast_ref(), "PitexEditorKeys");
+        let start = |text: &str, line: i32, column: i32| {
+            buffer.set_text(text);
+            buffer.place_cursor(&buffer.iter_at_line_offset(line, column).unwrap());
+            editor.view().grab_focus();
+        };
+
+        // Vim commands move and select; they never edit.
+        start("alpha beta gamma\n", 0, 0);
+        for key in ["v", "l", "l", "dollar", "Escape"] {
+            press(&xid, key);
+        }
+        assert_eq!(editor.text(), "alpha beta gamma\n", "$ in VISUAL goes to the end of the line");
+        start("\\begin{itemize}\n\\item alpha beta\n\\end{itemize}\n", 1, 8);
+        press(&xid, "Return");
+        assert_eq!(editor.text(), "\\begin{itemize}\n\\item alpha beta\n\\end{itemize}\n", "Return in NORMAL goes down a line");
+        assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).line(), 2);
+        start("\\textbf{}\n", 0, 8);
+        press(&xid, "BackSpace");
+        assert_eq!(editor.text(), "\\textbf{}\n", "Backspace in NORMAL goes left");
+        start("fig\n", 0, 3);
+        press(&xid, "Tab");
+        assert_eq!(editor.text(), "fig\n", "Tab in NORMAL expands no snippet");
+        start("aa aa\n", 0, 1);
+        state.borrow().multi_cursor.as_ref().unwrap().toggle_caret_at(4);
+        press(&xid, "x");
+        assert_eq!(editor.text(), "aa a\n", "x in NORMAL deletes at the newest caret");
+
+        // INSERT has the editing help again.
+        start("\\begin{itemize}\n\\item one\n\\end{itemize}\n", 1, 0);
+        for key in ["A", "Return", "braceleft", "Escape"] {
+            press(&xid, key);
+        }
+        assert_eq!(editor.text(), "\\begin{itemize}\n\\item one\n\\item {}\n\\end{itemize}\n");
+        {
+            let mut st = state.borrow_mut();
+            st.store.set_vim_mode(false);
+            st.apply_editor_preferences();
+        }
+
+        // GTK's own composition (Ctrl+Shift+U, hex digits, Space) lands at
+        // every caret as one undo step.
+        let carets = state.borrow().multi_cursor.as_ref().unwrap().clone();
+        start("a b\n", 0, 1);
+        carets.toggle_caret_at(3);
+        for key in ["ctrl+shift+u", "e", "9", "space"] {
+            press(&xid, key);
+        }
+        assert_eq!(editor.text(), "aé bé\n");
+        press(&xid, "x");
+        assert_eq!(editor.text(), "aéx béx\n");
+        press(&xid, "ctrl+z");
+        assert_eq!(editor.text(), "aé bé\n");
+
+        // With a suggestion on screen the next key still reaches every caret.
+        start("a b\n", 0, 1);
+        carets.toggle_caret_at(3);
+        UI.with(|ui| ui.ghost_label.borrow().as_ref().unwrap().set_visible(true));
+        press(&xid, "x");
+        UI.with(|ui| ui.ghost_label.borrow().as_ref().unwrap().set_visible(false));
+        assert_eq!(editor.text(), "ax bx\n");
+        assert!(carets.is_multi());
+        assert!(!state.borrow().completion_context().editable, "no suggestion is asked for with several carets");
+        carets.clear();
+        assert!(state.borrow().completion_context().editable);
+
+        // Return while the Assistant's composer holds a composition: sent
+        // when the input method leaves the key, kept when it uses it.
+        let composer = UI.with(|ui| ui.agent_composer.borrow().as_ref().unwrap().clone());
+        let drafted = || {
+            let draft = composer.buffer();
+            draft.text(&draft.start_iter(), &draft.end_iter(), true).to_string()
+        };
+        state.borrow_mut().toggle_assistant_action();
+        drive_until("the composer is on screen", || composer.is_mapped());
+        composer.buffer().set_text("caf");
+        composer.buffer().place_cursor(&composer.buffer().end_iter());
+        composer.grab_focus();
+        for key in ["ctrl+shift+u", "e", "9", "Return"] {
+            press(&xid, key);
+        }
+        assert_eq!(drafted(), "café", "Return ended the composition");
+        composer.emit_by_name::<()>("preedit-changed", &[&"안"]);
+        press(&xid, "Return");
+        assert_eq!(drafted(), "", "Return sent the message");
 
         state.borrow_mut().shutdown_agent();
         window.close();
@@ -18871,6 +19610,73 @@ mod recovery_tests {
         state.borrow().model.registered_sessions.iter()
             .find(|session| session.path().raw_value() == name)
             .map(|session| { let s = session.snapshot(); (s.text.into(), s.save_state) })
+    }
+
+    /// Two projects had unsaved text when Pitex ended: Later and Discard on
+    /// one go on to the other, and only Discard removes a copy.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn later_and_discard_go_on_to_the_next_project() {
+        use document_session_core::{Orphans, RecoveredBuffer, RecoveryStore};
+        let root = std::env::temp_dir().join(format!("pitex-recovery-two-{}", std::process::id()));
+        for (name, directory) in [("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data"), ("PI_CODING_AGENT_DIR", "pi")] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        let base = crate::buffer_recovery::recovery_base();
+        let crash = |project: &str| {
+            let folder = root.join(project);
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = project_core::ProjectFile {
+                document_id: tex_domain::StableDocumentID::new("main").unwrap(),
+                path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
+            };
+            let session = DocumentSession::new(&file, "saved\n".into(), None);
+            let revision = session.snapshot().revision;
+            session.apply(DocumentMutation::ReplaceText(format!("draft of {project}\n")), revision).unwrap();
+            let mut store = RecoveryStore::open(&base).unwrap();
+            store.record(&[RecoveredBuffer::of(&folder, &session.snapshot()).unwrap()]).unwrap();
+        };
+        crash("alpha");
+        crash("beta");
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.RecoveryTwoProjects").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "recovery-two-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        // The project the prompt on screen names.
+        let asked = |others: &[&str]| {
+            let context = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                let found = dialogs().into_iter().find_map(|dialog| {
+                    let detail = dialog.property::<Option<String>>("secondary-text").unwrap_or_default();
+                    let project = ["alpha", "beta"].into_iter().find(|name| detail.contains(&*root.join(name).to_string_lossy()))?;
+                    (!others.contains(&project)).then_some((project, dialog))
+                });
+                if let Some(found) = found {
+                    return found;
+                }
+                assert!(std::time::Instant::now() < deadline, "no prompt for another project than {others:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (first, dialog) = asked(&[]);
+        dialog.response(gtk4::ResponseType::Cancel);
+        let (second, dialog) = asked(&[first]);
+        dialog.response(gtk4::ResponseType::Reject);
+        while glib::MainContext::default().pending() {
+            glib::MainContext::default().iteration(false);
+        }
+        assert!(dialogs().is_empty(), "each project is asked about once");
+        let left: Vec<String> = Orphans::find(&base, None).buffers.iter().map(|b| b.text.to_string()).collect();
+        assert_eq!(left, [format!("draft of {first}\n")], "{second} was discarded");
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A window killed with unsaved edits in two files; the next launch
@@ -19731,6 +20537,185 @@ mod git_commit_ui_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod git_panel_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn repository(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nv1\n\\end{document}\n").unwrap();
+        git(dir, &["init", "-q", "--initial-branch=main"]);
+        git(dir, &["config", "user.name", "Git Panel Test"]);
+        git(dir, &["config", "user.email", "git-panel@example.invalid"]);
+        git(dir, &["add", "--all"]);
+        git(dir, &["commit", "-qm", "v1"]);
+    }
+
+    fn drive_until(label: &str, condition: &dyn Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open_git_panel(state: &Rc<RefCell<AppState>>, project: &Path) {
+        state.borrow_mut().open_selected(project.to_path_buf());
+        drive_until("project opened", &|| {
+            let s = state.borrow();
+            matches!(s.model.phase, WorkspacePhase::Ready) && s.model.project_url.as_deref() == Some(project)
+        });
+        let mut s = state.borrow_mut();
+        s.model.console_section = ConsoleSection::Git;
+        s.model.bottom_panel_visible = true;
+        s.refresh_console_visibility();
+        s.refresh_git();
+    }
+
+    /// One test: GTK allows only the thread that initialized it, and CI runs
+    /// this module in one process.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn the_git_panel_reports_refused_repositories_rereads_after_failures_and_keeps_the_stash_list() {
+        let root = std::env::temp_dir().join(format!("pitex-git-panel-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for (name, directory) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_RUNTIME_DIR", "run"),
+            ("PI_CODING_AGENT_DIR", "pi"),
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.gitpaneltest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "git-panel-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+
+        a_repository_git_refuses_shows_its_reason_and_no_initialize(&state, &root.join("owned"));
+        a_failed_pull_still_lists_the_files_it_brought(&state, &root);
+        the_stash_list_is_rebuilt_only_when_it_changed(&state, &root.join("stashes"));
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
+        app.quit();
+    }
+
+    fn a_repository_git_refuses_shows_its_reason_and_no_initialize(state: &Rc<RefCell<AppState>>, project: &Path) {
+        repository(project);
+        // git's own test switch: the repository reads as another user's.
+        std::env::set_var("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        let refused = !std::process::Command::new("git").args(["rev-parse"]).current_dir(project).status().unwrap().success();
+        if !refused {
+            std::env::remove_var("GIT_TEST_ASSUME_DIFFERENT_OWNER");
+            return eprintln!("skipped: this git ignores GIT_TEST_ASSUME_DIFFERENT_OWNER");
+        }
+        open_git_panel(state, project);
+        drive_until("the refused repository is reported", &|| state.borrow().model.git_error.is_some());
+        let (page, init, error) = UI.with(|ui| {
+            (
+                ui.git_empty_page.borrow().clone().unwrap(),
+                ui.git_init_button.borrow().clone().unwrap(),
+                ui.git_empty_error_label.borrow().clone().unwrap(),
+            )
+        });
+        assert!(state.borrow().model.git_status.is_none());
+        assert!(error.is_visible() && error.label().contains("dubious ownership"), "{}", error.label());
+        assert!(!init.is_visible(), "Initialize is offered for a repository git refuses");
+        assert_eq!(page.title().as_str(), "");
+        std::env::remove_var("GIT_TEST_ASSUME_DIFFERENT_OWNER");
+        state.borrow().refresh_git();
+        drive_until("the repository reads once git accepts it", &|| state.borrow().model.git_status.is_some());
+        assert_eq!(state.borrow().model.git_error, None);
+        // A folder outside any repository still offers Initialize.
+        std::fs::remove_dir_all(project.join(".git")).unwrap();
+        state.borrow().refresh_git();
+        drive_until("the folder reads as no repository", &|| state.borrow().model.git_status.is_none());
+        assert!(init.is_visible());
+        assert_eq!(page.title().as_str(), tr(state.borrow().language, "git.no_repo"));
+    }
+
+    fn a_failed_pull_still_lists_the_files_it_brought(state: &Rc<RefCell<AppState>>, root: &Path) {
+        let upstream = root.join("upstream");
+        let project = root.join("clone");
+        repository(&upstream);
+        git(root, &["clone", "-q", upstream.to_str().unwrap(), project.to_str().unwrap()]);
+        git(&project, &["config", "user.name", "Git Panel Test"]);
+        git(&project, &["config", "user.email", "git-panel@example.invalid"]);
+        git(&project, &["config", "pull.rebase", "false"]);
+        std::fs::write(upstream.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nupstream\n\\end{document}\n").unwrap();
+        std::fs::write(upstream.join("chapter2.tex"), "Chapter two.\n").unwrap();
+        git(&upstream, &["add", "--all"]);
+        git(&upstream, &["commit", "-qm", "upstream"]);
+        std::fs::write(project.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nlocal\n\\end{document}\n").unwrap();
+        git(&project, &["commit", "-qam", "local"]);
+        open_git_panel(state, &project);
+        drive_until("the clone is listed", &|| state.borrow().model.git_status.is_some());
+        state.borrow_mut().git_pull();
+        drive_until("the pull ended in a conflict", &|| {
+            let s = state.borrow();
+            !s.model.git_busy && s.model.git_error.is_some()
+        });
+        assert!(project.join("chapter2.tex").is_file());
+        let s = state.borrow();
+        assert!(s.model.project_files.contains(&project.join("chapter2.tex")), "{:?}", s.model.project_files);
+        assert!(s.model.git_error.is_some(), "the pull's error stays shown");
+    }
+
+    fn the_stash_list_is_rebuilt_only_when_it_changed(state: &Rc<RefCell<AppState>>, project: &Path) {
+        repository(project);
+        std::fs::write(project.join("main.tex"), "first stash\n").unwrap();
+        git(project, &["stash", "push", "-q", "-m", "first"]);
+        open_git_panel(state, project);
+        drive_until("the stash is listed", &|| state.borrow().model.git_stashes.len() == 1);
+        let stash_box = UI.with(|ui| ui.git_stash_box.borrow().clone().unwrap());
+        let rows = || {
+            let mut rows = Vec::new();
+            let mut child = stash_box.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                rows.push(widget);
+            }
+            rows
+        };
+        let before = rows();
+        assert_eq!(before.len(), 3, "the push button, a separator and one stash row");
+        // The 4 s poll: the same list must keep the same buttons.
+        state.borrow().refresh_git();
+        drive_until("the poll landed", &|| !state.borrow().model.git_refresh_pending.get());
+        state.borrow().refresh_git_panel();
+        assert_eq!(rows(), before);
+        state.borrow_mut().model.git_stashes[0].relative_date = "a minute ago".into();
+        state.borrow().refresh_git_panel();
+        assert_eq!(rows(), before);
+        std::fs::write(project.join("main.tex"), "second stash\n").unwrap();
+        git(project, &["stash", "push", "-q", "-m", "second"]);
+        state.borrow().refresh_git();
+        drive_until("the new stash is listed", &|| state.borrow().model.git_stashes.len() == 2);
+        assert_eq!(rows().len(), 4);
+        assert!(rows().iter().all(|row| !before.contains(row)));
+    }
+}
+
 /// Cyclic pane-focus index math for F6 / Shift+F6 across visible workspace panes.
 pub(crate) fn next_pane_index(current: Option<usize>, count: usize, forward: bool) -> Option<usize> {
     if count == 0 {
@@ -20302,6 +21287,11 @@ mod fold_multi_cursor_tests {
     }
 
     fn open(name: &str, source: &str) -> (Rc<RefCell<AppState>>, std::path::PathBuf) {
+        open_at_width(name, source, None)
+    }
+
+    /// `width`: the window's width from the start, instead of the default one.
+    fn open_at_width(name: &str, source: &str, width: Option<i32>) -> (Rc<RefCell<AppState>>, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("pitex-fold-mc-test-{}", crate::model::uuid_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let main = root.join("main.tex");
@@ -20311,6 +21301,9 @@ mod fold_multi_cursor_tests {
         let app = adw::Application::builder().application_id(format!("app.pitex.FoldMultiCursorTest.{name}")).build();
         app.register(None::<&gio::Cancellable>).unwrap();
         build_window(&app, "fold-mc-test");
+        if let Some(width) = width {
+            UI.with(|ui| ui.window.borrow().as_ref().unwrap().set_default_size(width, 850));
+        }
         let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
         state.borrow_mut().open_selected(main);
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -20349,6 +21342,409 @@ mod fold_multi_cursor_tests {
         return_on_item_lines_with_several_carets_reaches_each_one();
         a_minute_tick_keeps_the_commit_rows();
         save_right_after_a_key_writes_that_key();
+        a_tab_switch_and_a_rename_keep_undo_caret_scroll_and_folds();
+        folding_switched_off_shows_the_folds_of_other_tabs();
+        a_document_opened_again_has_no_undo_history();
+        jumps_and_find_open_the_fold_they_land_in();
+        replace_all_reaches_folded_text();
+        a_block_typed_above_takes_no_fold_over();
+        a_diff_over_the_editor_blocks_edits_to_the_document_behind_it();
+        accepting_a_merge_side_keeps_the_place();
+        updated_references_keep_the_caret();
+        own_colors_show_as_custom_in_the_theme_row();
+        the_first_window_leaves_room_for_the_preview();
+    }
+
+    fn drive_until(label: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+            drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn editor(state: &Rc<RefCell<AppState>>) -> Rc<GtkEditorAdapter> {
+        state.borrow().editor.as_ref().unwrap().clone()
+    }
+
+    fn caret_line(state: &Rc<RefCell<AppState>>) -> usize {
+        let buffer = editor(state).buffer().clone();
+        let line = buffer.iter_at_mark(&buffer.get_insert()).line() as usize;
+        line
+    }
+
+    fn top_line(state: &Rc<RefCell<AppState>>) -> i32 {
+        let view = editor(state).view().clone();
+        view.line_at_y(view.visible_rect().y()).0.line()
+    }
+
+    /// The first visible line once a scroll and its animation have ended.
+    fn settled_top(state: &Rc<RefCell<AppState>>) -> i32 {
+        let (mut top, mut since) = (top_line(state), std::time::Instant::now());
+        drive_until("the view stops scrolling", || since.elapsed() > Duration::from_millis(400) || {
+            let now = top_line(state);
+            if now != top {
+                (top, since) = (now, std::time::Instant::now());
+            }
+            false
+        });
+        top
+    }
+
+    fn cover_with_diff(state: &Rc<RefCell<AppState>>, covered: bool) {
+        let mut st = state.borrow_mut();
+        st.model.git_diff = covered.then(|| crate::model::GitDiff {
+            id: 1,
+            source: crate::model::GitDiffSource::WorkingTree { staged: false },
+            file: None,
+            sections: None,
+            error: None,
+        });
+        st.refresh_git_diff();
+    }
+
+    fn a_tab_switch_and_a_rename_keep_undo_caret_scroll_and_folds() {
+        let lines: String = (0..400).map(|i| format!("line {i}\n")).collect();
+        let source = format!("\\section{{A}}\nhidden\n\\section{{B}}\n{lines}");
+        let (state, root) = open("TabSwitch", &source);
+        let other = root.join("other.tex");
+        std::fs::write(&other, "other\n").unwrap();
+        state.borrow_mut().model.rescan_project();
+        let fold = || state.borrow().fold.clone().unwrap();
+        fold().recompute();
+        fold().toggle(0);
+        state.borrow_mut().jump_to(300, 0, false);
+        editor(&state).buffer().insert_interactive_at_cursor("EDIT ", true);
+        let (edited, top) = (text(editor(&state).buffer()), Cell::new(settled_top(&state)));
+        assert!(top.get() > 200, "the edited line is on screen");
+
+        let show = |name: &str| {
+            let url = crate::model::standardize(root.join(name));
+            state.borrow_mut().activate_document(url.clone());
+            drive_until(name, || state.borrow().editor_path.as_ref() == Some(&url));
+        };
+        let check = |what: &str| {
+            assert_eq!(caret_line(&state), 299, "{what}: the caret");
+            drive_until(&format!("{what}: the scroll position"), || (top_line(&state) - top.get()).abs() <= 1);
+            assert!(fold().is_line_hidden(1), "{what}: the fold");
+            assert!(!fold().is_line_hidden(3), "{what}: an unfolded section");
+        };
+        show("other.tex");
+        assert_eq!(text(editor(&state).buffer()), "other\n");
+        show("main.tex");
+        check("tab switch");
+        // Left again before its first layout has scrolled it.
+        show("other.tex");
+        let main = crate::model::standardize(root.join("main.tex"));
+        let tx = state.borrow().tx.clone().unwrap();
+        state.borrow_mut().model.activate_document(main.clone(), tx);
+        while state.borrow().editor_path.as_ref() != Some(&main) {
+            glib::MainContext::default().iteration(true);
+        }
+        assert!(state.borrow().first_top.is_some());
+        show("other.tex");
+        settled_top(&state);
+        show("main.tex");
+        check("a tab left at once");
+        show("other.tex");
+        state.borrow_mut().open_at(crate::model::standardize(root.join("main.tex")), 100, 0);
+        drive_until("a jump from another tab lands on screen", || {
+            state.borrow().editor_path.as_ref().is_some_and(|p| p.ends_with("main.tex")) && (60..=100).contains(&top_line(&state))
+        });
+        state.borrow_mut().jump_to(300, 0, false);
+        top.set(settled_top(&state));
+
+        // The open document moves in the sidebar.
+        let renamed = root.join("renamed.tex");
+        std::fs::rename(root.join("main.tex"), &renamed).unwrap();
+        state.borrow_mut().finish_after_moves(&[(root.join("main.tex"), renamed.clone())], false);
+        drive_until("the renamed document", || {
+            state.borrow().editor_path.as_ref() == Some(&crate::model::standardize(renamed.clone()))
+        });
+        check("rename");
+
+        // One editor listens to the kept buffer, so one Return adds one line.
+        let buffer = editor(&state).buffer().clone();
+        assert_eq!(text(&buffer), edited);
+        buffer.undo();
+        assert_eq!(text(&buffer), source, "Undo takes back the edit made before the switch");
+        assert_eq!(state.borrow().active_session.as_ref().unwrap().snapshot().text, source);
+
+        // A closed document lets go of its buffer.
+        show("other.tex");
+        let kept = buffer.downgrade();
+        drop(buffer);
+        let closed = crate::model::standardize(renamed);
+        state.borrow_mut().model.close_document(&closed);
+        std::fs::write(root.join("third.tex"), "third\n").unwrap();
+        state.borrow_mut().model.rescan_project();
+        show("third.tex");
+        drive_until("the closed document's buffer is freed", || kept.upgrade().is_none());
+        close(state, root);
+    }
+
+    /// Folding switched off while another tab is shown: no text stays hidden
+    /// in the tab that comes back, where nothing could unfold it.
+    fn folding_switched_off_shows_the_folds_of_other_tabs() {
+        let (state, root) = open("FoldingOff", "\\section{A}\nhidden\n\\section{B}\nlast\n");
+        std::fs::write(root.join("other.tex"), "other\n").unwrap();
+        state.borrow_mut().model.rescan_project();
+        let fold = state.borrow().fold.clone().unwrap();
+        fold.recompute();
+        fold.toggle(0);
+        let shown = || {
+            let buffer = editor(&state).buffer().clone();
+            text_shown(&buffer)
+        };
+        assert!(!shown().contains("hidden"));
+        activate(&state, &root, "other.tex");
+        state.borrow_mut().store.set_code_folding(false);
+        state.borrow_mut().apply_editor_preferences();
+        activate(&state, &root, "main.tex");
+        let after = shown();
+        // The preferences are this process's, not this window's.
+        state.borrow_mut().store.set_code_folding(true);
+        assert!(after.contains("hidden"), "{after:?}");
+        close(state, root);
+    }
+
+    /// A tab closed and opened again starts with no undo history, so Undo
+    /// cannot take back what was saved before the close.
+    fn a_document_opened_again_has_no_undo_history() {
+        let (state, root) = open("CloseReopen", "saved\n");
+        std::fs::write(root.join("other.tex"), "other\n").unwrap();
+        state.borrow_mut().model.rescan_project();
+        let main = crate::model::standardize(root.join("main.tex"));
+        for last_tab in [false, true] {
+            let buffer = editor(&state).buffer().clone();
+            buffer.insert(&mut buffer.start_iter(), "more ");
+            assert!(buffer.can_undo());
+            assert_eq!(state.borrow_mut().model.persist_dirty_sessions(), None);
+            if last_tab {
+                state.borrow_mut().close_document_after_save(crate::model::standardize(root.join("other.tex")));
+            } else {
+                activate(&state, &root, "other.tex");
+            }
+            state.borrow_mut().close_document_after_save(main.clone());
+            drain();
+            activate(&state, &root, "main.tex");
+            assert!(!editor(&state).buffer().can_undo(), "closed as the last tab: {last_tab}");
+        }
+        close(state, root);
+    }
+
+    fn activate(state: &Rc<RefCell<AppState>>, root: &Path, name: &str) {
+        let url = crate::model::standardize(root.join(name));
+        let tx = state.borrow().tx.clone().unwrap();
+        state.borrow_mut().model.activate_document(url.clone(), tx);
+        drive_until(name, || state.borrow().editor_path.as_ref() == Some(&url));
+    }
+
+    /// The text of `buffer` without what folds hide.
+    fn text_shown(buffer: &impl IsA<gtk4::TextBuffer>) -> String {
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string()
+    }
+
+    fn jumps_and_find_open_the_fold_they_land_in() {
+        let source = "\\section{A}\nalpha\n\\subsection{Inner}\nbeta target\n\\section{B}\nlast\n";
+        let (state, root) = open("JumpIntoFold", source);
+        let fold = state.borrow().fold.clone().unwrap();
+        fold.recompute();
+        let jumps: [(&str, fn(&Rc<RefCell<AppState>>)); 3] = [
+            ("Go to Line", |state| state.borrow_mut().jump_to(4, 0, false)),
+            ("Find", |state| search_step(state, "target", true)),
+            ("a click in the split pane", |state| state.borrow().place_caret(Some(40))),
+        ];
+        for (name, jump) in jumps {
+            editor(&state).buffer().place_cursor(&editor(&state).buffer().start_iter());
+            fold.set_all_folded(true);
+            assert!(fold.is_line_hidden(3), "{name}");
+            jump(&state);
+            assert_eq!(caret_line(&state), 3, "{name}");
+            assert!(!fold.is_line_hidden(3), "{name} left the caret in hidden text");
+            assert!(fold.is_line_hidden(5), "{name}: another fold stays");
+        }
+        close(state, root);
+    }
+
+    fn replace_all_reaches_folded_text() {
+        let (state, root) = open("ReplaceInFold", "\\section{A}\nword one\nword two\n\\section{B}\nword three\n");
+        let fold = state.borrow().fold.clone().unwrap();
+        fold.recompute();
+        fold.toggle(0);
+        let count = || UI.with(|ui| ui.search_count.borrow().as_ref().unwrap().text().to_string());
+        state.borrow().search.as_ref().unwrap().set_query("word");
+        drive_until("the matches in the fold are counted", || count() == "0 / 3");
+        search_replace_all(&state, "word", "TERM");
+        assert_eq!(text(editor(&state).buffer()), "\\section{A}\nTERM one\nTERM two\n\\section{B}\nTERM three\n");
+        close(state, root);
+    }
+
+    fn a_block_typed_above_takes_no_fold_over() {
+        let block = |body: &str| format!("\\begin{{equation}}\n{body}\n\\end{{equation}}\n");
+        let (state, root) = open("FoldBelow", &format!("top\n{}{}{}", block("first"), block("second"), block("third")));
+        let fold = state.borrow().fold.clone().unwrap();
+        let buffer = editor(&state).buffer().clone();
+        fold.recompute();
+        fold.toggle(4);
+        let hidden = || -> Vec<String> {
+            text(&buffer).lines().enumerate().filter(|(i, l)| fold.is_line_hidden(*i) && !l.starts_with('\\')).map(|(_, l)| l.into()).collect()
+        };
+        assert_eq!(hidden(), ["second"]);
+        for at in [0, 1] {
+            buffer.place_cursor(&buffer.iter_at_line(at).unwrap());
+            buffer.insert_at_cursor(&block("new"));
+            fold.recompute();
+            assert_eq!(hidden(), ["second"], "typed at line {at}");
+        }
+        // Its own header line changes: the block opens.
+        let header = text(&buffer).lines().position(|l| l == "second").unwrap() as i32 - 1;
+        buffer.insert(&mut buffer.iter_at_line(header).unwrap(), "x");
+        fold.recompute();
+        assert!(hidden().is_empty());
+        close(state, root);
+    }
+
+    fn a_diff_over_the_editor_blocks_edits_to_the_document_behind_it() {
+        let source = "alpha one\n<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> branch\nalpha two\n";
+        let (state, root) = open("BehindDiff", source);
+        let figure = root.join("plot.png");
+        std::fs::write(&figure, b"png").unwrap();
+        let sensitive = || {
+            UI.with(|ui| {
+                [
+                    ui.replace_row.borrow().as_ref().unwrap().is_sensitive(),
+                    ui.merge_conflict_banner.borrow().as_ref().unwrap().is_sensitive(),
+                    ui.todo_add_button.borrow().as_ref().unwrap().is_sensitive(),
+                ]
+            })
+        };
+        let edits: [(&str, fn(&Rc<RefCell<AppState>>, &Path)); 5] = [
+            ("Replace", |state, _| search_replace(state, "alpha", "OMEGA")),
+            ("Replace All", |state, _| search_replace_all(state, "alpha", "OMEGA")),
+            ("a merge side", |state, _| state.borrow_mut().resolve_editor_conflict_action(git_core::GitConflictChoice::Current)),
+            ("TODO +", |state, _| state.borrow_mut().add_todo_action()),
+            ("an inserted file", |state, figure| {
+                state.borrow_mut().handle_editor_file_drop(&[figure.to_path_buf()], None);
+            }),
+        ];
+        let buffer = editor(&state).buffer().clone();
+        for (name, edit) in edits {
+            buffer.set_text(source);
+            buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(5));
+            cover_with_diff(&state, true);
+            assert_eq!(sensitive(), [false; 3], "{name}");
+            edit(&state, &figure);
+            assert_eq!(text(&buffer), source, "{name} changed the hidden document");
+            cover_with_diff(&state, false);
+            assert_eq!(sensitive(), [true; 3], "{name}");
+            edit(&state, &figure);
+            assert_ne!(text(&buffer), source, "{name} works again without the diff");
+        }
+        close(state, root);
+    }
+
+    fn accepting_a_merge_side_keeps_the_place() {
+        let lines = |range: std::ops::RangeInclusive<u32>| range.map(|i| format!("line {i}\n")).collect::<String>();
+        let conflict = "<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> branch\n";
+        let (state, root) = open("MergePlace", &format!("{}{conflict}{}", lines(1..=150), lines(151..=300)));
+        state.borrow_mut().jump_to(152, 0, false);
+        let top = settled_top(&state);
+        state.borrow_mut().resolve_editor_conflict_action(git_core::GitConflictChoice::Incoming);
+        assert_eq!(text(editor(&state).buffer()), format!("{}theirs\n{}", lines(1..=150), lines(151..=300)));
+        assert_eq!(caret_line(&state), 150, "the caret is on the accepted line");
+        let shown = settled_top(&state);
+        assert!((shown - top).abs() <= 5, "the view stayed near line {top}, not {shown}");
+        editor(&state).buffer().undo();
+        assert!(text(editor(&state).buffer()).contains(conflict), "one Undo brings the conflict back");
+        close(state, root);
+    }
+
+    fn updated_references_keep_the_caret() {
+        let source = "\\input{a}\nbetween\n\\input{a}\n";
+        let (state, root) = open("RefCaret", source);
+        let buffer = editor(&state).buffer().clone();
+        buffer.place_cursor(&buffer.iter_at_line_offset(1, 3).unwrap());
+        let updated = source.replace("{a}", "{chapters/a}");
+        let file = state.borrow().model.active_document_url.clone().unwrap();
+        state.borrow_mut().apply_reference_updates(vec![crate::workspace_ops::FileReferenceUpdate {
+            file,
+            original_text: source.into(),
+            updated_text: updated.clone(),
+            replacements: 2,
+        }]);
+        assert_eq!(text(&buffer), updated);
+        let caret = buffer.iter_at_mark(&buffer.get_insert());
+        assert_eq!((caret.line(), caret.line_offset()), (1, 3));
+        close(state, root);
+    }
+
+    fn own_colors_show_as_custom_in_the_theme_row() {
+        use crate::settings::{AppearanceColorRole, AppearanceThemePreset};
+        let (state, root) = open("ThemeRow", "x\n");
+        {
+            let mut st = state.borrow_mut();
+            let AppState { appearance, store, .. } = &mut *st;
+            appearance.apply_preset(store.prefs_mut(), AppearanceThemePreset::Dark);
+            appearance.set_color(store.prefs_mut(), AppearanceColorRole::ALL[4], "#FF0000");
+        }
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        crate::panes::show_settings(&state, window.upcast_ref());
+        let title = tr(state.borrow().language, "settings.appearance.theme");
+        let row = gtk4::Window::list_toplevels()
+            .into_iter()
+            .find_map(|top| {
+                let mut stack = vec![top];
+                while let Some(widget) = stack.pop() {
+                    if let Some(row) = widget.downcast_ref::<adw::ComboRow>().filter(|row| row.title() == title) {
+                        return Some(row.clone());
+                    }
+                    let mut child = widget.first_child();
+                    while let Some(c) = child {
+                        child = c.next_sibling();
+                        stack.push(c);
+                    }
+                }
+                None
+            })
+            .expect("the theme row");
+        let shown = || row.selected_item().and_downcast::<gtk4::StringObject>().map(|s| s.string().to_string());
+        let stored = || {
+            let st = state.borrow();
+            st.appearance.matching_preset(st.store.prefs())
+        };
+        assert_eq!((shown().as_deref(), stored()), (Some("Custom"), None));
+        row.set_selected(0);
+        assert_eq!(stored(), Some(AppearanceThemePreset::ALL[0]), "the first theme applies");
+        let presets = AppearanceThemePreset::ALL.len() as u32;
+        drive_until("Custom leaves the list", || row.model().unwrap().n_items() == presets);
+        assert_eq!(shown().as_deref(), Some(AppearanceThemePreset::ALL[0].title()));
+        close(state, root);
+    }
+
+    fn the_first_window_leaves_room_for_the_preview() {
+        // The widths of the window and of its sidebar, editor and preview.
+        let first_widths = |name: &str, width: Option<i32>| {
+            let (state, root) = open_at_width(name, "x\n", width);
+            let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+            window.present();
+            drive_until("the window is laid out", || window.width() > 1100);
+            let (outer, inner) = UI.with(|ui| (ui.outer_paned.borrow().clone().unwrap(), ui.inner_paned.borrow().clone().unwrap()));
+            let panes = [outer.start_child().unwrap(), inner.start_child().unwrap(), inner.end_child().unwrap()].map(|w| w.width());
+            let widths = (window.width(), panes);
+            close(state, root);
+            widths
+        };
+        let (default, [sidebar, editor, preview]) = first_widths("FirstWindow", None);
+        assert!(sidebar <= 320 && editor >= 500 && preview >= 380, "sidebar, editor, preview: {sidebar}, {editor}, {preview}");
+
+        // In a window of another width the preview keeps its own and the
+        // editor takes the rest. Narrower, because the default window
+        // already fills the 1280-pixel screen `xvfb-run` gives CI.
+        let (narrow, panes) = first_widths("NarrowFirstWindow", Some(1210));
+        assert!(narrow < default);
+        assert_eq!(panes, [sidebar, editor - (default - narrow), preview], "sidebar, editor, preview");
     }
 
     /// R9L-09: a new minute updates the commit ages in place; rebuilding the
