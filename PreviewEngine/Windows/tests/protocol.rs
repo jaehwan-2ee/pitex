@@ -43,6 +43,11 @@ use std::{env, fs, io::Write, path::PathBuf, process::Command, thread, time::Dur
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     let tool = env::current_exe().unwrap().file_stem().unwrap().to_string_lossy().into_owned();
+    // The real tools read a file name like this one as an unknown option.
+    if args.last().is_some_and(|a| a.starts_with('-') && a != "--descendant") {
+        eprintln!("{tool}: unrecognized option '{}'", args.last().unwrap());
+        std::process::exit(1);
+    }
     if tool == "bibtex" || tool == "biber" {
         // Run in the output directory; the database comes from BIBINPUTS.
         let stem = &args[0];
@@ -187,11 +192,7 @@ impl Peer {
     /// Without `--engine`, as the app starts it: the TeX tools come from PATH.
     fn from_path(root: &Path, out: &Path, bin: &Path, program: Option<&str>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pitex-preview"));
-        let path = std::env::join_paths(
-            std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
-        )
-        .unwrap();
-        command.env("PATH", path).env_remove("PITEX_PREVIEW_TEX_ENGINE");
+        command.env("PATH", path_with(bin)).env_remove("PITEX_PREVIEW_TEX_ENGINE");
         match program {
             Some(program) => command.env("PITEX_PREVIEW_PROGRAM", program),
             None => command.env_remove("PITEX_PREVIEW_PROGRAM"),
@@ -410,6 +411,14 @@ fn typing_during_a_compile_publishes_it_then_the_newest_text() {
     peer.quit();
 }
 
+/// PATH with `bin` first.
+fn path_with(bin: &Path) -> std::ffi::OsString {
+    std::env::join_paths(
+        std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    )
+    .unwrap()
+}
+
 /// The stub compiler installed under the names the helper looks up on PATH.
 fn tex_tools(temp: &Temp) -> PathBuf {
     let bin = temp.0.join("bin");
@@ -471,6 +480,31 @@ fn citations_run_bibtex_or_biber_against_the_unsaved_snapshot() {
     assert!(body(&biber).contains("biber:saved entry"), "{}", body(&biber));
     peer.quit();
     assert_eq!(fs::read_to_string(root.join("refs.bib")).unwrap(), "saved entry");
+}
+
+/// R11L-113: TeX, BibTeX and Biber get a main file named like an option as a path.
+#[test]
+fn a_main_file_named_like_an_option_compiles_with_its_citations() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let bin = tex_tools(&temp);
+    let main = root.join("-draft.tex");
+    fs::write(&main, "CITE").unwrap();
+    fs::write(root.join("refs.bib"), "saved entry").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pitex-preview"));
+    command.arg("--engine").arg(bin.join("pdflatex").with_extension(std::env::consts::EXE_EXTENSION));
+    command.env("PATH", path_with(&bin));
+    let mut peer = Peer::spawn_main(&root, "-draft.tex", &temp.0.join("preview"), command);
+    peer.update(1, json!([]), json!([]));
+    let bibtex = peer.published(1);
+    assert!(body(&bibtex).contains("bibtex:saved entry"), "{}", body(&bibtex));
+    let sync = fs::read_to_string(bibtex["synctex"].as_str().unwrap()).unwrap();
+    assert!(sync.contains(&format!("Input:1:{}\n", main.to_string_lossy().replace('\\', "/"))), "{sync}");
+    peer.release(&bibtex);
+    peer.update(2, json!([{ "path":main, "text":"BIBLATEX" }]), json!([]));
+    let biber = peer.published(2);
+    assert!(body(&biber).contains("biber:saved entry"), "{}", body(&biber));
+    peer.quit();
 }
 
 fn wait_for_file(path: &Path) {
@@ -1002,24 +1036,29 @@ fn real_tex() {
 #[test]
 #[ignore = "requires an installed pdfLaTeX and BibTeX"]
 fn real_tex_pdflatex_bibliography() {
-    let temp = Temp::new();
-    let root = sources(&temp);
-    let main = root.join("main.tex");
-    fs::write(&main, "% !TEX program = pdflatex\n\\documentclass{article}\n\\begin{document}\nSee \\cite{knuth}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n").unwrap();
-    // The entry exists only in the unsaved buffer.
-    let bib = "@book{knuth, author={Donald Knuth}, title={The {\\TeX}book}, year={1984}}\n";
-    let mut peer = Peer::spawn(&root, &temp.0.join("preview"), Command::new(env!("CARGO_BIN_EXE_pitex-preview")));
-    peer.update(1, json!([{ "path":root.join("refs.bib"), "text":bib }]), json!([]));
-    let published = peer.published(1);
-    let log = fs::read_to_string(published["log"].as_str().unwrap()).unwrap();
-    assert!(log.starts_with("This is pdfTeX"), "{log}");
-    let build = peer.out.join("build");
-    let tool = fs::read_to_string(build.join("bibliography-output.log")).unwrap_or_default();
-    let blg = fs::read_to_string(build.join("main.blg")).unwrap_or_default();
-    assert!(!log.contains("undefined"), "{log}\n--- bibtex\n{tool}\n--- blg\n{blg}");
-    assert_eq!(published["errors"], 0, "{published}");
-    assert!(!root.join("refs.bib").exists());
-    peer.quit();
+    // R11L-113: the second name looks like an option to both tools.
+    for stem in ["main", "-draft"] {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let main = format!("{stem}.tex");
+        fs::write(root.join(&main), "% !TEX program = pdflatex\n\\documentclass{article}\n\\begin{document}\nSee \\cite{knuth}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n").unwrap();
+        // The entry exists only in the unsaved buffer.
+        let bib = "@book{knuth, author={Donald Knuth}, title={The {\\TeX}book}, year={1984}}\n";
+        let mut peer = Peer::spawn_main(&root, &main, &temp.0.join("preview"), Command::new(env!("CARGO_BIN_EXE_pitex-preview")));
+        peer.update(1, json!([{ "path":root.join("refs.bib"), "text":bib }]), json!([]));
+        let published = peer.published(1);
+        let log = fs::read_to_string(published["log"].as_str().unwrap()).unwrap();
+        assert!(log.starts_with("This is pdfTeX"), "{log}");
+        let build = peer.out.join("build");
+        let tool = fs::read_to_string(build.join("bibliography-output.log")).unwrap_or_default();
+        let blg = fs::read_to_string(build.join(format!("{stem}.blg"))).unwrap_or_default();
+        assert!(!log.contains("undefined"), "{log}\n--- bibtex\n{tool}\n--- blg\n{blg}");
+        assert_eq!(published["errors"], 0, "{published}");
+        let sync = fs::read_to_string(published["synctex"].as_str().unwrap()).unwrap();
+        assert!(sync.contains(&root.join(&main).to_string_lossy().replace('\\', "/")), "{sync}");
+        assert!(!root.join("refs.bib").exists());
+        peer.quit();
+    }
 }
 
 /// Query the published bytes through the installed native CLI. Metadata

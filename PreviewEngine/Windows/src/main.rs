@@ -8,7 +8,7 @@ use flate2::read::GzDecoder;
 use process_tree::ProcessTree;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -634,7 +634,7 @@ impl Session {
         let mut command = Command::new(tool);
         command
             .current_dir(&self.build)
-            .arg(self.cfg.main.file_stem().unwrap())
+            .arg(file_argument(self.cfg.main.file_stem().unwrap()))
             .stdin(Stdio::null())
             .stdout(Stdio::from(capture.try_clone()?))
             .stderr(Stdio::from(capture));
@@ -656,7 +656,7 @@ impl Session {
                 "-output-directory={}",
                 self.build.to_string_lossy()
             ))
-            .arg(main_name)
+            .arg(file_argument(main_name))
             .stdin(Stdio::null())
             .stdout(Stdio::from(capture.try_clone()?))
             .stderr(Stdio::from(capture));
@@ -879,6 +879,18 @@ impl Session {
                 .map(|(path, _)| path.as_path()),
             synctex::legacy_path,
         ))
+    }
+}
+
+/// `name` as an argument that names a file: TeX, BibTeX and Biber read one
+/// that starts with `-` as an option (R11L-113).
+fn file_argument(name: &OsStr) -> OsString {
+    if name.to_string_lossy().starts_with('-') {
+        let mut path = OsString::from("./");
+        path.push(name);
+        path
+    } else {
+        name.to_os_string()
     }
 }
 
