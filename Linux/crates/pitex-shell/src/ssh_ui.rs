@@ -548,6 +548,21 @@ fn present_remote_browser(
     // row closures can reach it.
     let go_slot: Rc<RefCell<Option<Rc<dyn Fn(String)>>>> = Rc::new(RefCell::new(None));
 
+    // Folder activation navigates into it. The folder rows come first.
+    {
+        let listing = listing.clone();
+        let go_slot = go_slot.clone();
+        list.connect_row_activated(move |_, row| {
+            let path = listing.borrow().as_ref().and_then(|current| {
+                let folder = current.folders.get(row.index() as usize)?;
+                Some(remote_join(&current.path, folder))
+            });
+            if let (Some(path), Some(go)) = (path, go_slot.borrow().as_ref()) {
+                go(path);
+            }
+        });
+    }
+
     // Rerender rows + sensitivity from the `listing`/`loading` cells.
     let render = {
         let list = list.clone();
@@ -558,7 +573,6 @@ fn present_remote_browser(
         let up = up.clone();
         let use_folder = use_folder.clone();
         let use_current = use_current.clone();
-        let go_slot = go_slot.clone();
         move |error: Option<String>| {
             let is_loading = loading.get();
             spinner.set_visible(is_loading);
@@ -589,14 +603,6 @@ fn present_remote_browser(
                     inner.append(&name);
                     row.set_child(Some(&inner));
                     row.set_activatable(true);
-                    // Folder activation navigates into it.
-                    let path = remote_join(&current.path, folder);
-                    let go_slot = go_slot.clone();
-                    row.connect_activate(move |_| {
-                        if let Some(go) = go_slot.borrow().as_ref() {
-                            go(path.clone());
-                        }
-                    });
                     list.append(&row);
                 }
                 for file in &current.files {
@@ -1028,4 +1034,89 @@ pub fn present_open_via_ssh(lang: &'static str) {
     });
 
     window.present();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod browser_tests {
+    use super::*;
+
+    fn drive_until(label: &str, condition: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn xdotool(arguments: &[&str]) -> String {
+        let output = std::process::Command::new("xdotool").args(arguments).output().expect("xdotool");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    fn descendant<T: IsA<gtk4::Widget>>(root: &gtk4::Widget) -> Option<T> {
+        if let Ok(found) = root.clone().downcast::<T>() {
+            return Some(found);
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = descendant::<T>(&widget) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and xdotool (use xvfb-run)"]
+    fn a_click_on_a_folder_opens_it() {
+        adw::init().unwrap();
+        let parent = gtk4::Window::new();
+        parent.present();
+        // Nothing listens there: the listing below stands in for a device.
+        let connection = SshConnection::new("lab", "127.0.0.1", None, Some(1), None);
+        present_remote_browser(&parent, "en", connection, "/home".into(), Rc::new(|_| {}));
+        let title = tr("en", "ssh.browse.title");
+        let sheet = gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Window>().ok())
+            .find(|w| w.title().as_deref() == Some(title.as_str()))
+            .unwrap();
+        let handles = SSH_BROWSERS.with(|m| m.borrow().values().next().cloned()).unwrap();
+        let list = descendant::<gtk4::ListBox>(sheet.upcast_ref()).unwrap();
+        // Retires the listing the sheet asks for on its own.
+        handles.generation.set(handles.generation.get() + 1);
+        let id = RefCell::new(String::new());
+        drive_until("X knows the sheet", || {
+            id.replace(xdotool(&["search", "--onlyvisible", "--name", &title]).lines().last().unwrap_or_default().to_string());
+            !id.borrow().is_empty()
+        });
+        for (row, opens) in [(0, true), (1, true), (2, false)] {
+            (handles.apply)(Ok(RemoteDirectoryListing {
+                path: "/home".into(),
+                folders: vec!["papers".into(), "thesis".into()],
+                files: vec!["main.tex".into()],
+            }));
+            let row = list.row_at_index(row).unwrap();
+            drive_until("the row is laid out", || row.height() > 0 && row.is_mapped());
+            let middle = gtk4::graphene::Point::new(row.width() as f32 / 2.0, row.height() as f32 / 2.0);
+            let point = row.compute_point(&sheet, &middle).unwrap();
+            let (left, top) = sheet.surface_transform();
+            let at = [f64::from(point.x()) + left, f64::from(point.y()) + top].map(|v| (v.round() as i32).to_string());
+            let before = handles.generation.get();
+            xdotool(&["mousemove", "--window", &id.borrow(), &at[0], &at[1]]);
+            let settle = std::time::Instant::now();
+            drive_until("the pointer arrives", || settle.elapsed().as_millis() > 200);
+            xdotool(&["click", "1"]);
+            let clicked = std::time::Instant::now();
+            drive_until("the click arrives", || handles.generation.get() > before || clicked.elapsed().as_millis() > 1000);
+            assert_eq!(handles.generation.get() > before, opens, "row {}", row.index());
+        }
+        sheet.close();
+        parent.close();
+    }
 }

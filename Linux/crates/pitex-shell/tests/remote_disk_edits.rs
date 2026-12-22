@@ -623,3 +623,24 @@ fn a_refused_device_trash_leaves_both_sides_of_a_remote_move() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+/// Save As in an SSH project uploads the new file and nothing else: the
+/// original keeps its text here and on the device, and its tab its edits.
+#[test]
+fn save_as_uploads_only_the_new_file() {
+    let mut fx = Fixture::new("save-as", &[("main.tex", "original\n")]);
+    let main = fx.mirror("main.tex");
+    open_with_draft(&mut fx.model, &main, Some("second version\n"));
+    let session = fx.model.registered_sessions[0].clone();
+    fx.model.document_snapshot = Some(session.snapshot());
+    let (tx, _activation) = channel();
+    let copy = fx.mirror("main-v2.tex");
+    assert_eq!(fx.model.save_as(copy, tx), None);
+    fx.model.push_remote();
+    fx.wait_for_upload();
+    assert_eq!(fx.device("main-v2.tex"), "second version\n");
+    assert_eq!(fx.device("main.tex"), "original\n");
+    assert_eq!(std::fs::read_to_string(&main).unwrap(), "original\n");
+    assert_eq!(session.snapshot().text, "second version\n");
+    assert_eq!(session.snapshot().save_state, document_session_core::DocumentSaveState::Dirty);
+}

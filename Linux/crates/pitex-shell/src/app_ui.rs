@@ -333,7 +333,9 @@ pub struct UiHandles {
 
 #[derive(Clone)]
 enum RemoteSaveAction {
-    Build,
+    /// Save and build. Queued behind another save it names the source it was
+    /// pressed for, since another document can be active by the time it runs.
+    Build(Option<PathBuf>),
     /// An explicit Save that commits no TeX build input: upload only.
     Save,
     CloseProject,
@@ -345,12 +347,15 @@ enum RemoteSaveAction {
 
 impl RemoteSaveAction {
     fn closes_workspace(&self) -> bool {
-        !matches!(self, Self::Build | Self::Save)
+        !matches!(self, Self::Build(_) | Self::Save)
     }
 
     /// Queued behind an unfinished save, a Save keeps a Build that has not run yet.
-    fn queue_over(self, waiting_build: bool) -> Self {
-        if waiting_build && matches!(self, Self::Save) { Self::Build } else { self }
+    fn queue_over(self, waiting_build: Option<Self>) -> Self {
+        match (self, waiting_build) {
+            (Self::Save, Some(build)) => build,
+            (action, _) => action,
+        }
     }
 }
 
@@ -2896,6 +2901,7 @@ impl AppState {
         self.editor_path = None;
         self.kept_editors.clear();
         self.pending_split_focus = None;
+        self.forget_remote_saves();
         self.sync_split_pane();
         self.reset_project_search();
         self.clear_git_commit_view();
@@ -3168,9 +3174,9 @@ impl AppState {
         }
     }
 
-    /// Save, Save All and Save As build only after committing a TeX input.
+    /// Save and Save All build only after committing a TeX input.
     fn remote_save_action(&self) -> RemoteSaveAction {
-        if self.model.save_starts_build() { RemoteSaveAction::Build } else { RemoteSaveAction::Save }
+        if self.model.save_starts_build() { RemoteSaveAction::Build(None) } else { RemoteSaveAction::Save }
     }
 
     pub fn save_as_action(&self) {
@@ -3192,9 +3198,10 @@ impl AppState {
                         st.toast(&error);
                     } else {
                         st.install_watchers();
+                        // The new file only: the original keeps its unsaved
+                        // edits here and its text on the device.
                         if save_remote {
-                            let action = st.remote_save_action();
-                            st.begin_remote_save(action);
+                            st.model.push_remote();
                         }
                     }
                 }
@@ -3856,7 +3863,7 @@ impl AppState {
 
     pub fn start_build_action(&mut self) {
         if self.model.remote.is_some() {
-            self.begin_remote_save(RemoteSaveAction::Build);
+            self.begin_remote_save(RemoteSaveAction::Build(None));
             return;
         }
         self.model.start_build(&self.store, self.language);
@@ -3868,7 +3875,7 @@ impl AppState {
     /// still upload, but `finish_remote_save` then starts no compiler.
     pub fn cancel_build_action(&mut self) {
         let not_started = |action: &mut Option<RemoteSaveAction>| {
-            if matches!(action, Some(RemoteSaveAction::Build)) {
+            if matches!(action, Some(RemoteSaveAction::Build(_))) {
                 *action = Some(RemoteSaveAction::Save);
             }
         };
@@ -3888,7 +3895,7 @@ impl AppState {
         self.model.is_building()
             || [&self.pending_remote_save, &self.queued_remote_save]
                 .iter()
-                .any(|action| matches!(action, Some(RemoteSaveAction::Build)))
+                .any(|action| matches!(action, Some(RemoteSaveAction::Build(_))))
     }
 
     pub fn toggle_build_action(&mut self) {
@@ -5001,6 +5008,7 @@ impl AppState {
         self.editor_path = None;
         self.kept_editors.clear();
         self.pending_split_focus = None;
+        self.forget_remote_saves();
         self.sync_split_pane();
         // `agent?.shutdown(); agent = nil` — terminate the agent process with
         // the project; a reopen builds a fresh coordinator and subprocess.
@@ -7083,6 +7091,14 @@ impl AppState {
         }
     }
 
+    /// The project they belong to closes: a reply still on its way finds no
+    /// remote, and would leave every later save queued behind them.
+    fn forget_remote_saves(&mut self) {
+        self.pending_remote_save = None;
+        self.queued_remote_save = None;
+        self.remote_save_building = false;
+    }
+
     fn closing_remote_workspace(&self) -> bool {
         self.pending_remote_save.as_ref().is_some_and(RemoteSaveAction::closes_workspace)
             || self.queued_remote_save.as_ref().is_some_and(RemoteSaveAction::closes_workspace)
@@ -7096,9 +7112,22 @@ impl AppState {
         }
         let already_saving = self.pending_remote_save.is_some();
         if already_saving {
-            let waiting_build = matches!(self.queued_remote_save, Some(RemoteSaveAction::Build))
-                || (matches!(self.pending_remote_save, Some(RemoteSaveAction::Build)) && !self.remote_save_building);
-            self.queued_remote_save = Some(action.clone().queue_over(waiting_build));
+            let queued = match &action {
+                RemoteSaveAction::Build(None) => RemoteSaveAction::Build(self.model.build_source_url()),
+                other => other.clone(),
+            };
+            let uploading = self.pending_remote_save.as_ref().filter(|_| !self.remote_save_building);
+            let waiting_build = [self.queued_remote_save.as_ref(), uploading]
+                .into_iter()
+                .flatten()
+                .find(|action| matches!(action, RemoteSaveAction::Build(_)))
+                .map(|build| match build {
+                    RemoteSaveAction::Build(None) => {
+                        RemoteSaveAction::Build(self.model.remote_saved_build_source.clone())
+                    }
+                    other => other.clone(),
+                });
+            self.queued_remote_save = Some(queued.queue_over(waiting_build));
         } else {
             self.pending_remote_save = Some(action.clone());
         }
@@ -7116,12 +7145,16 @@ impl AppState {
         self.publish_session_snapshot();
         let requests = self.model.note_source_edit(&self.store);
         self.model.dispatch_live_requests(requests, &self.store, self.language);
-        if let Err(error) = self.model.save_remote_sources() {
+        let build_source = match &action {
+            RemoteSaveAction::Build(source) => source.clone(),
+            _ => None,
+        };
+        if let Err(error) = self.model.save_remote_sources(build_source) {
             let failed_action = self.pending_remote_save.take();
             UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.set_sensitive(true)));
             self.toast(&error);
             self.apply_live_settings();
-            if let Some(failed) = failed_action.filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build)) {
+            if let Some(failed) = failed_action.filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build(_))) {
                 self.present_remote_close_without_uploading_dialog(failed, &error);
             }
         }
@@ -7131,7 +7164,7 @@ impl AppState {
 
     fn complete_remote_close_action(&mut self, action: RemoteSaveAction) {
         match action {
-            RemoteSaveAction::Build | RemoteSaveAction::Save => {}
+            RemoteSaveAction::Build(_) | RemoteSaveAction::Save => {}
             RemoteSaveAction::CloseProject => self.close_after_save(),
             RemoteSaveAction::CloseDocument(url) => self.close_document_after_save(url),
             RemoteSaveAction::Open(path) => self.open_selected_after_save(path),
@@ -7196,8 +7229,8 @@ impl AppState {
             self.toast(&problem);
             self.apply_live_settings();
             let close_action = queued
-                .filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build))
-                .or_else(|| action.filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build)));
+                .filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build(_)))
+                .or_else(|| action.filter(|a| !matches!(a, RemoteSaveAction::Save | RemoteSaveAction::Build(_))));
             if let Some(failed) = close_action {
                 self.present_remote_close_without_uploading_dialog(failed, &problem);
             }
@@ -7208,12 +7241,12 @@ impl AppState {
         } else if let Some(action) = action {
             UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.set_sensitive(true)));
             // The SSH pane polls only every 32 s; the upload just moved its status.
-            if matches!(action, RemoteSaveAction::Save | RemoteSaveAction::Build) {
+            if matches!(action, RemoteSaveAction::Save | RemoteSaveAction::Build(_)) {
                 self.refresh_git();
             }
             match action {
-                RemoteSaveAction::Build => {
-                    self.pending_remote_save = Some(RemoteSaveAction::Build);
+                RemoteSaveAction::Build(_) => {
+                    self.pending_remote_save = Some(action);
                     self.model.start_build(&self.store, self.language);
                     self.remote_save_building = self.model.is_building();
                     if !self.remote_save_building {
@@ -8687,6 +8720,7 @@ impl AppState {
                     self.attach_session(session);
                     self.install_watchers();
                     self.refresh_phase();
+                    self.refresh_remote_status();
                     if self.store.preview_in_separate_window() {
                         crate::panes::detach_preview(self.language);
                     }
@@ -17687,6 +17721,173 @@ mod remote_save_lifecycle_tests {
         std::fs::read_to_string(path).unwrap()
     }
 
+    /// A device that is a folder here: the fake `ssh` runs each command with
+    /// `/bin/sh` after `delay` seconds.
+    fn local_device(root: &std::path::Path, name: &str, files: &[(&str, &str)], delay: f32) -> remote_core::RemoteMirror {
+        let device = root.join(name);
+        for (file, text) in files {
+            std::fs::create_dir_all(device.join(file).parent().unwrap()).unwrap();
+            std::fs::write(device.join(file), text).unwrap();
+        }
+        let ssh = root.join(format!("ssh-{name}"));
+        crate::write_test_executable(
+            &ssh,
+            &format!("#!/bin/sh\nexport SHELL=/bin/sh HOME={0}\nfor a; do command=$a; done\nsleep {delay}\nexec /bin/sh -c \"$command\"\n", root.display()),
+            0o700,
+        );
+        let connection = remote_core::SshConnection::new("lab", "unused.test", None, None, None);
+        let mirror = remote_core::RemoteMirror::prepare(
+            remote_core::RemoteProject::new(connection.clone(), device.to_str().unwrap()),
+            &remote_core::RemoteMirror::default_store(),
+        )
+        .unwrap();
+        let mut client = remote_core::SshClient::new(connection);
+        client.ssh_executable = ssh;
+        client.control_directory = None;
+        remote_core::RemoteSync::install(mirror.clone(), client, Some(Arc::new(crate::remote::SharedGate)));
+        mirror
+    }
+
+    fn open_mirror(state: &Rc<RefCell<AppState>>, mirror: &remote_core::RemoteMirror) {
+        state.borrow_mut().open_selected(mirror.root());
+        drive_until("SSH project opened", || {
+            let st = state.borrow();
+            matches!(st.model.phase, WorkspacePhase::Ready) && st.model.remote.is_some() && st.editor.is_some()
+        });
+        state.borrow_mut().store.settings.build.custom_shell_acknowledged = true;
+    }
+
+    fn idle(state: &Rc<RefCell<AppState>>) -> bool {
+        let st = state.borrow();
+        st.pending_remote_save.is_none() && st.queued_remote_save.is_none() && !st.model.is_building()
+    }
+
+    /// The whole window against a device that is a local folder.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn a_window_saves_builds_and_closes_ssh_projects() {
+        let root = std::env::temp_dir().join(format!("pitex-ssh-window-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        for (name, directory) in [("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"), ("PI_CODING_AGENT_DIR", "pi")] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        std::env::set_var("PI_AGENT_PATH", "/usr/bin/false");
+        let mut preferences = SettingsStore::new(Preferences::standard());
+        preferences.set_auto_install_updates(false);
+        preferences.set_auto_save(false);
+        preferences.set_live_compile_enabled(false);
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.SshWindowTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "ssh-window-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+
+        a_project_with_a_conflict_opens_with_the_banner(&state, &root);
+        a_queued_save_builds_the_document_it_was_pressed_in(&state, &root);
+        closing_during_a_build_frees_the_next_project(&state, &root);
+        closing_before_the_reply_of_a_save_leaves_the_window_working(&state, &root);
+
+        state.borrow_mut().shutdown_agent();
+        window.close();
+        drive_until("the window closes", || !window.is_visible());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn a_project_with_a_conflict_opens_with_the_banner(state: &Rc<RefCell<AppState>>, root: &std::path::Path) {
+        let mirror = local_device(root, "conflict", &[("main.tex", "one\n")], 0.0);
+        open_mirror(state, &mirror);
+        let banner = || UI.with(|ui| ui.remote_conflict_banner.borrow().as_ref().unwrap().is_visible());
+        assert!(!banner());
+        state.borrow_mut().close_action();
+        drive_until("closed", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+        // Edited here while offline, and there by somebody else.
+        std::fs::write(mirror.root().join("main.tex"), "mine\n").unwrap();
+        std::fs::write(root.join("conflict/main.tex"), "theirs\n").unwrap();
+        open_mirror(state, &mirror);
+        assert_eq!(state.borrow().model.remote.as_ref().unwrap().conflicts, ["main.tex"]);
+        assert!(banner(), "the conflict can be settled from the window");
+        state.borrow_mut().model.resolve_remote_conflict("main.tex".into(), false);
+        drive_until("settled", || state.borrow().model.remote.as_ref().unwrap().conflicts.is_empty());
+        state.borrow_mut().close_action();
+        drive_until("closed again", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+    }
+
+    fn a_queued_save_builds_the_document_it_was_pressed_in(state: &Rc<RefCell<AppState>>, root: &std::path::Path) {
+        let text = "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n";
+        let mirror = local_device(root, "papers", &[("paper.tex", text), ("slides.tex", text)], 0.0);
+        let device = root.join("papers");
+        open_mirror(state, &mirror);
+        let show = |name: &str| {
+            let url = mirror.root().join(name);
+            state.borrow_mut().activate_document(url.clone());
+            drive_until(name, || {
+                let st = state.borrow();
+                st.model.active_document_url.as_ref() == Some(&url) && !st.model.is_activating()
+            });
+        };
+        state.borrow_mut().model.build_command_text =
+            "echo {file} >> built.log; while [ ! -e go ]; do sleep 0.02; done; printf '%%PDF' > {filename}.pdf; cat {file} >> {filename}.pdf".into();
+        show("paper.tex");
+        edit(state, "% one\n");
+        save();
+        drive_until("the first build runs", || device.join("built.log").exists());
+        edit(state, "% two\n");
+        save();
+        show("slides.tex");
+        std::fs::write(device.join("go"), "").unwrap();
+        drive_until("both builds end", || idle(state));
+        assert_eq!(read(device.join("built.log")), "paper.tex\npaper.tex\n");
+        assert!(read(device.join("paper.pdf")).contains("% two"));
+        state.borrow_mut().close_action();
+        drive_until("closed", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+    }
+
+    fn closing_during_a_build_frees_the_next_project(state: &Rc<RefCell<AppState>>, root: &std::path::Path) {
+        let text = "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n";
+        let first = local_device(root, "long", &[("main.tex", text)], 0.0);
+        let second = local_device(root, "next", &[("main.tex", text)], 0.0);
+        open_mirror(state, &first);
+        state.borrow_mut().model.build_command_text = ": > started; sleep 25".into();
+        state.borrow_mut().start_build_action();
+        drive_until("the build runs on the device", || root.join("long/started").exists());
+        state.borrow_mut().close_action();
+        drive_until("closed", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+        open_mirror(state, &second);
+        edit(state, "% saved at once\n");
+        let pressed = std::time::Instant::now();
+        state.borrow_mut().begin_remote_save(RemoteSaveAction::Save);
+        drive_until("the save reaches the next device", || read(root.join("next/main.tex")).contains("% saved at once"));
+        assert!(pressed.elapsed() < Duration::from_secs(10), "it waited for the closed project's build");
+        drive_until("idle", || idle(state));
+        state.borrow_mut().close_action();
+        drive_until("closed again", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+    }
+
+    fn closing_before_the_reply_of_a_save_leaves_the_window_working(state: &Rc<RefCell<AppState>>, root: &std::path::Path) {
+        let mirror = local_device(root, "reply", &[("notes.md", "one\n")], 0.3);
+        let device = root.join("reply/notes.md");
+        open_mirror(state, &mirror);
+        // Nothing to upload: Close Project does not wait for the reply.
+        state.borrow_mut().save_action();
+        assert!(state.borrow().pending_remote_save.is_some());
+        state.borrow_mut().close_action();
+        assert!(matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+        drive_for(Duration::from_secs(2));
+        open_mirror(state, &mirror);
+        edit(state, "two\n");
+        save();
+        drive_until("a save in the next project reaches the device", || read(&device).ends_with("two\n"));
+        drive_until("idle", || idle(state));
+        edit(state, "three\n");
+        state.borrow_mut().close_action();
+        drive_until("the project closes after its forced save", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+        assert!(read(&device).ends_with("three\n"));
+        assert!(UI.with(|ui| ui.window.borrow().as_ref().unwrap().is_sensitive()));
+    }
+
     /// Run alone under Xvfb with PITEX_TEST_SSH_DESTINATION, _PORT, _KEY
     /// and _KNOWN_HOSTS pointing at a private localhost sshd. This uses
     /// real GTK actions, editor callbacks, timers and worker dispatch.
@@ -17858,8 +18059,8 @@ mod remote_save_lifecycle_tests {
         let cancelled = edit(&state, "% cancelled before the compiler\n");
         state.borrow_mut().start_build_action();
         save();
-        assert!(matches!(state.borrow().pending_remote_save, Some(RemoteSaveAction::Build)));
-        assert!(matches!(state.borrow().queued_remote_save, Some(RemoteSaveAction::Build)));
+        assert!(matches!(state.borrow().pending_remote_save, Some(RemoteSaveAction::Build(_))));
+        assert!(matches!(state.borrow().queued_remote_save, Some(RemoteSaveAction::Build(_))));
         let cancel = gio::prelude::ActionMapExt::lookup_action(&window, "cancelbuild").unwrap();
         assert!(cancel.is_enabled());
         cancel.activate(None);
@@ -18268,9 +18469,11 @@ mod remote_save_queue_tests {
     /// queued Save must not drop the Build the user asked for.
     #[test]
     fn a_queued_save_keeps_a_build_that_has_not_run() {
-        assert!(matches!(RemoteSaveAction::Save.queue_over(true), RemoteSaveAction::Build));
-        assert!(matches!(RemoteSaveAction::Save.queue_over(false), RemoteSaveAction::Save));
-        assert!(matches!(RemoteSaveAction::CloseProject.queue_over(true), RemoteSaveAction::CloseProject));
+        let paper = Some(std::path::PathBuf::from("/p/paper.tex"));
+        let waiting = Some(RemoteSaveAction::Build(paper.clone()));
+        assert!(matches!(RemoteSaveAction::Save.queue_over(waiting), RemoteSaveAction::Build(source) if source == paper));
+        assert!(matches!(RemoteSaveAction::Save.queue_over(None), RemoteSaveAction::Save));
+        assert!(matches!(RemoteSaveAction::CloseProject.queue_over(Some(RemoteSaveAction::Build(None))), RemoteSaveAction::CloseProject));
     }
 }
 

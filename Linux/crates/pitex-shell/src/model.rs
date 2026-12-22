@@ -2782,7 +2782,7 @@ pub struct WorkspaceModel {
     /// open (`RemoteWorkspace` in RemoteSupport.swift).
     pub remote: Option<crate::remote::RemoteWorkspace>,
     remote_saved_edit_revision: Option<u64>,
-    remote_saved_build_source: Option<PathBuf>,
+    pub(crate) remote_saved_build_source: Option<PathBuf>,
     remote_saved_magic: Option<build_core::TeXMagicComments>,
     /// SSH mirror paths written by disk-only edits and not yet uploaded.
     pending_disk_uploads: HashSet<PathBuf>,
@@ -3855,8 +3855,9 @@ impl WorkspaceModel {
     /// The source-upload entry point for an explicit Save, Save All, manual
     /// Build, or the forced Save before close. Internal persistence and
     /// background activity never call this method; disk-only edits upload
-    /// through `push_remote`.
-    pub fn save_remote_sources(&mut self) -> Result<(), String> {
+    /// through `push_remote`. The build that follows compiles `build_source`
+    /// while the project has it, otherwise the current target.
+    pub fn save_remote_sources(&mut self, build_source: Option<PathBuf>) -> Result<(), String> {
         if self.remote.is_none() {
             return Ok(());
         }
@@ -3869,7 +3870,8 @@ impl WorkspaceModel {
         }
         self.refresh_build_target();
         self.remote_saved_edit_revision = Some(self.embedded.edit_revision);
-        self.remote_saved_build_source = self.build_source_url();
+        self.remote_saved_build_source =
+            build_source.filter(|url| url.is_file()).or_else(|| self.build_source_url());
         // Capture the magic comments of the exact saved version we are
         // uploading, so edits typed during the upload cannot change the
         // remote build's engine directive.
@@ -4478,6 +4480,9 @@ impl WorkspaceModel {
         }
         if let Some(root) = self.project_url.clone() {
             if Self::relative_path(&url, &root).is_ok() {
+                if self.remote.is_some() {
+                    self.pending_disk_uploads.insert(url.clone());
+                }
                 if !self.project_files.contains(&url) {
                     self.project_files.push(url.clone());
                     sort_files(&mut self.project_files);
