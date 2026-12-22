@@ -1325,6 +1325,36 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(stacked[1].line, 9)
     }
 
+    /// R11M-25: a warning that ends "on input line N" links to that line.
+    func testWarningOnInputLineCarriesItsLine() {
+        let root = URL(fileURLWithPath: "/repo", isDirectory: true)
+        var parser = BuildLogParser(projectRoot: root)
+        let records = parser.consume(
+            "(./main.tex\nLaTeX Warning: Reference `missing' on page 1 undefined on input line 3.\n)\n",
+            channel: .standardOutput
+        )
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?.file, "main.tex")
+        XCTAssertEqual(records.first?.line, 3)
+    }
+
+    /// R11M-25: TeX runs with a wide `max_print_line`, so a long
+    /// `file:line:` error is never wrapped at 79 columns; on SSH the
+    /// override travels with the command.
+    func testTeXRunsWithAWideMaxPrintLine() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        for tool in [BuildToolStage.pdflatex, .xelatex, .lualatex, .latexmk, .latexmkXeLaTeX, .latexmkLuaLaTeX] {
+            let executor = FakeExecutor(behaviors: [.success(chunks: [], pdf: Data("%PDF-ok".utf8))])
+            let orchestrator = BuildOrchestrator(executor: executor)
+            try await orchestrator.select(target: fixture.target, pipeline: .singlePass(tool))
+            _ = try await orchestrator.build(id: try BuildID(rawValue: "print-line"))
+            let environment = await executor.directEnvironments().first
+            guard case let .inherit(overrides)? = environment else { return XCTFail("\(tool): \(String(describing: environment))") }
+            XCTAssertEqual(overrides["max_print_line"], "10000", "\(tool)")
+        }
+    }
+
     /// R6M-65: a main inside a folder whose name starts with `-` reaches
     /// latexmk with a leading `./` so latexmk never reads it as an option.
     func testLeadingHyphenFolderReachesLatexmkAsRelativePath() async throws {
@@ -1663,6 +1693,13 @@ private actor FakeExecutor: BuildProcessExecuting {
     func directArguments() -> [[String]] {
         requests.compactMap {
             if case let .direct(plan) = $0.command { return plan.arguments }
+            return nil
+        }
+    }
+
+    func directEnvironments() -> [EnvironmentPolicy] {
+        requests.compactMap {
+            if case let .direct(plan) = $0.command { return plan.environment }
             return nil
         }
     }
