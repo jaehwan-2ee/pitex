@@ -1308,7 +1308,17 @@ impl MathProjectContext {
         }
         // The active file's in-memory scan wins over any on-disk copy.
         let Some(scan) = (if Some(file_id) == active_file_id { active_scan } else { None })
-            .or_else(|| scans.get(file_id)) else { return };
+            .or_else(|| scans.get(file_id)) else {
+            // A main file never read (the preview was off while it was open)
+            // is asked for like an include of itself.
+            if file_id == self.root_file_id && Some(file_id) != active_file_id {
+                let key = MathIncludeKey::new(file_id, file_id);
+                if !resolutions.contains_key(&key) && state.requested.insert(key.clone()) {
+                    self.unresolved.push(MathIncludeRequest { key, candidates: vec![file_id.to_string()] });
+                }
+            }
+            return;
+        };
         let mut marks: Vec<(usize, usize)> = Vec::new();
         let mut definition_index = 0;
         let mut include_index = 0;

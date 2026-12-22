@@ -251,9 +251,8 @@ static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone)]
 pub struct ExactEquationRenderer {
     pub profile: ExactEquationProfile,
-    /// The main document's directory: `\input`/`\usepackage` of project
-    /// files in the preamble resolve through TEXINPUTS, never by running
-    /// inside the project.
+    /// The main document's directory. TeX runs there, as the build does, so
+    /// `\input{./macros}` resolves; it writes only to the request directory.
     pub main_directory: PathBuf,
     /// Host additions (PATH to the TeX distribution).
     pub environment: HashMap<String, String>,
@@ -380,7 +379,6 @@ impl ExactEquationRenderer {
             .get("TEXINPUTS")
             .cloned()
             .or_else(|| std::env::var("TEXINPUTS").ok());
-        // Trailing separator keeps the distribution's default search path.
         // The engine gets this folder's exact name or nothing: a lossy one
         // could name another folder.
         let directory_string = directory
@@ -389,7 +387,7 @@ impl ExactEquationRenderer {
             .to_owned();
         overrides.insert(
             "TEXINPUTS".to_string(),
-            texinputs(&self.main_directory, inherited.as_deref()),
+            texinputs(&directory_string, inherited.as_deref()),
         );
         // Paranoid writes: \openout stays inside the request directory even
         // if a user texmf.cnf relaxed it.
@@ -402,12 +400,12 @@ impl ExactEquationRenderer {
         let plan = DirectCommandPlan::new(
             self.profile.engine.raw_value().to_string(),
             self.profile.arguments(&directory_string),
-            WorkingDirectoryPolicy::Explicit(directory_string.clone()),
+            WorkingDirectoryPolicy::ProjectRoot,
             EnvironmentPolicy::Inherit { overrides },
         )
         .map_err(|error| ExactEquationRenderError::RunnerFailed { detail: error.to_string() })?;
         let result = ProcessRunner::default()
-            .run(&plan, directory, None, Some(self.timeout), cancel, None)
+            .run(&plan, &self.main_directory, None, Some(self.timeout), cancel, None)
             .map_err(|error: ProcessRunnerError| ExactEquationRenderError::RunnerFailed {
                 detail: error.to_string(),
             })?;
@@ -455,17 +453,16 @@ impl ExactEquationRenderer {
     }
 }
 
-/// Kpathsea uses a semicolon on Windows (drive letters contain colons).
-/// The trailing empty component preserves the distribution's defaults.
-fn texinputs(main_directory: &std::path::Path, inherited: Option<&str>) -> String {
+/// The request directory first, so the job reads its own source and never a
+/// project file of that name, then the working directory (the main
+/// document's). Kpathsea uses a semicolon on Windows (drive letters contain
+/// colons); the trailing empty component preserves the distribution's defaults.
+fn texinputs(request_directory: &str, inherited: Option<&str>) -> String {
     #[cfg(windows)]
     const SEPARATOR: char = ';';
     #[cfg(not(windows))]
     const SEPARATOR: char = ':';
-    // A folder whose name is not UTF-8 is left out: its lossy name could
-    // name a sibling project, whose macros the preview would then read.
-    let main = main_directory.to_str().unwrap_or_default();
-    format!("{main}{SEPARATOR}{}", inherited.unwrap_or_default())
+    format!("{request_directory}{SEPARATOR}.{SEPARATOR}{}", inherited.unwrap_or_default())
 }
 
 /// 0700 like the Swift `posixPermissions` attribute.
@@ -500,18 +497,15 @@ mod tests {
     fn project_search_path_preserves_distribution_defaults() {
         #[cfg(windows)]
         {
-            let project = std::path::Path::new(r"C:\Users\user\Thesis project");
-            assert_eq!(texinputs(project, None), r"C:\Users\user\Thesis project;");
-            assert_eq!(texinputs(project, Some(r"D:\texmf;")), r"C:\Users\user\Thesis project;D:\texmf;");
+            let request = r"C:\Users\user\AppData\Local\pitex\equation-preview\t\1-0";
+            assert_eq!(texinputs(request, None), format!("{request};.;"));
+            assert_eq!(texinputs(request, Some(r"D:\texmf;")), format!(r"{request};.;D:\texmf;"));
         }
         #[cfg(unix)]
         {
-            let project = std::path::Path::new("/home/user/Thesis project");
-            assert_eq!(texinputs(project, None), "/home/user/Thesis project:");
-            assert_eq!(texinputs(project, Some("/opt/texmf:")), "/home/user/Thesis project:/opt/texmf:");
-            use std::os::unix::ffi::OsStrExt;
-            let raw = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/home/user/Thesis\xFF"));
-            assert_eq!(texinputs(raw, Some("/opt/texmf:")), ":/opt/texmf:");
+            let request = "/run/user/1000/pitex-equation/t/1-0";
+            assert_eq!(texinputs(request, None), format!("{request}:.:"));
+            assert_eq!(texinputs(request, Some("/opt/texmf:")), format!("{request}:.:/opt/texmf:"));
         }
     }
 }

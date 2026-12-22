@@ -6792,6 +6792,8 @@ impl AppState {
             }
             if files_dirty {
                 self.rendered_files_revision.set(self.model.files_revision);
+                #[cfg(feature = "equation-preview")]
+                self.equation_preview.invalidate_missing_includes();
             }
             if let Some(stack) = ui.sidebar_stack.borrow().as_ref() {
                 let name = match self.model.sidebar_section {

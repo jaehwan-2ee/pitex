@@ -482,6 +482,11 @@ impl EquationPreviewHost {
         self.run(|engine, now| engine.request_exact(now));
     }
 
+    /// The project's file list changed: an include that was missing may exist now.
+    pub fn invalidate_missing_includes(&self) {
+        self.run(|engine, now| engine.invalidate_missing_includes(now));
+    }
+
     /// App activation/save: re-read changed files the context depends on.
     pub fn refresh_external_files(&self) {
         let ids = self.engine.borrow().external_file_ids();

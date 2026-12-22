@@ -14,6 +14,9 @@ struct Host {
     revision: u64,
     log: Vec<EquationPreviewCommand>,
     answers_includes_as_missing: bool,
+    /// Files the host finds when it answers include requests.
+    disk: HashMap<String, String>,
+    active: String,
 }
 
 impl Host {
@@ -25,11 +28,13 @@ impl Host {
             revision: 0,
             log: Vec::new(),
             answers_includes_as_missing: true,
+            disk: HashMap::new(),
+            active: String::new(),
         }
     }
 
-    /// Logs commands; like a host, answers include requests (unknown
-    /// targets are missing files) unless a test answers them itself.
+    /// Logs commands; like a host, answers include requests from `disk`
+    /// (other targets are missing files) unless a test answers them itself.
     fn record(&mut self, commands: Vec<EquationPreviewCommand>) {
         let requests: Vec<MathIncludeRequest> = commands
             .iter()
@@ -42,8 +47,18 @@ impl Host {
         self.log.extend(commands);
         if self.answers_includes_as_missing && !requests.is_empty() {
             let now = self.now;
-            let answers = requests.into_iter().map(|r| (r.key, None)).collect();
-            let commands = self.engine.includes_resolved(answers, HashMap::new(), now);
+            let mut scans = HashMap::new();
+            let answers = requests
+                .into_iter()
+                .map(|r| {
+                    let found = r.candidates.into_iter().find(|c| self.disk.contains_key(c));
+                    if let Some(file) = found.as_ref().filter(|f| **f != self.active) {
+                        scans.insert(file.clone(), MathSourceScanner::scan(&self.disk[file]));
+                    }
+                    (r.key, found)
+                })
+                .collect();
+            let commands = self.engine.includes_resolved(answers, scans, now);
             self.record(commands);
         }
     }
@@ -61,6 +76,7 @@ impl Host {
         let (source, caret) = split_marked(marked);
         self.text = source;
         self.revision += 1;
+        self.active = file_id.to_string();
         let revision = self.revision;
         self.act(|e, now| e.open_document(Some(file_id.to_string()), revision, now));
         self.act(|e, now| e.focus_changed(true, now));
@@ -449,6 +465,66 @@ fn included_definitions_resolve_through_the_host() {
         host.renders().iter().map(|r| r.definitions.clone()).collect::<Vec<_>>(),
         vec![vec!["\\newcommand{\\R}{\\mathbb{R}}".to_string()]]
     );
+}
+
+fn include_requests(host: &Host) -> usize {
+    host.log.iter().filter(|c| matches!(c, EquationPreviewCommand::ResolveIncludes(_))).count()
+}
+
+/// An include that was missing is asked for again once the project's file
+/// list changes, and not on an edit.
+#[test]
+fn a_missing_include_is_asked_for_again_when_the_file_list_changes() {
+    let mut host = Host::new(EquationPreviewSettings::default());
+    host.open_default("\\input{macros}\n$\\foo‸$");
+    host.advance(100);
+    host.complete_latest_svg("A");
+    assert_eq!(include_requests(&host), 1);
+    host.edit("\\input{macros}\n$\\foo ‸$");
+    host.advance(100);
+    host.complete_latest_svg("B");
+    assert_eq!(include_requests(&host), 1, "an edit does not ask again");
+
+    host.disk.insert("/p/macros.tex".into(), "\\newcommand{\\foo}{x}\n".into());
+    host.act(|e, now| e.invalidate_missing_includes(now));
+    host.advance(100);
+    assert_eq!(include_requests(&host), 2);
+    assert_eq!(
+        host.renders().last().map(|r| r.definitions.clone()),
+        Some(vec!["\\newcommand{\\foo}{x}".to_string()])
+    );
+}
+
+/// The preview switched on in a chapter reads the main file's definitions,
+/// though it never read the main file while it was off there.
+#[test]
+fn switched_on_in_a_chapter_reads_the_main_file() {
+    let main = "\\documentclass{article}\n\\newcommand{\\R}{\\mathbb{R}}\n\\begin{document}\n\\input{intro}\n\\end{document}\n";
+    let off = EquationPreviewSettings::new(false, true, EquationPreviewPlacement::Above, EquationPreviewRendererMode::Fast, 80);
+    let on = EquationPreviewSettings::default();
+    let definition = Some(vec!["\\newcommand{\\R}{\\mathbb{R}}".to_string()]);
+    let mut host = Host::new(off);
+    host.disk.insert("/p/main.tex".into(), main.into());
+    host.disk.insert("/p/intro.tex".into(), "Let $x \\in \\R$.\n".into());
+    host.open(main, "/p/main.tex", true);
+    // The shell's root push while the main file is the active one has no scan.
+    host.act(|e, now| e.set_root_file(Some("/p/main.tex".into()), None, now));
+    host.advance(100);
+    host.open("Let $x \\in \\R‸$.\n", "/p/intro.tex", true);
+    host.act(|e, now| e.set_settings(on, now));
+    host.advance(100);
+    assert_eq!(host.renders().last().map(|r| r.definitions.clone()), definition);
+    host.complete_latest_svg("A");
+
+    // Off again, through the main tab and back.
+    host.act(|e, now| e.set_settings(off, now));
+    host.open(main, "/p/main.tex", true);
+    host.advance(100);
+    host.open("Let $y \\in \\R‸$.\n", "/p/intro.tex", true);
+    host.act(|e, now| e.set_settings(on, now));
+    host.advance(100);
+    let last = host.renders().last().cloned().unwrap();
+    assert_eq!((last.source.as_str(), Some(last.definitions)), ("y \\in \\R", definition));
 }
 
 #[test]

@@ -186,6 +186,53 @@ fn renders_with_project_preamble_and_cleans_up() {
     let _ = std::fs::remove_dir_all(&project);
 }
 
+fn files_under(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The preamble reads project files the way the build does, from the main
+/// document's folder (here a sub-folder of the project), and the job writes
+/// nothing there.
+#[test]
+fn preamble_inputs_resolve_from_the_main_folder() {
+    if !require_engine("pdflatex") {
+        eprintln!("SKIPPED: pdflatex is not installed");
+        println!("SKIPPED: pdflatex is not installed");
+        return;
+    }
+    let project = std::env::temp_dir().join(format!("pitex-exact-test-{}", test_token()));
+    let paper = project.join("paper");
+    std::fs::create_dir_all(&paper).unwrap();
+    std::fs::create_dir_all(project.join("shared")).unwrap();
+    for file in [paper.join("macros.tex"), project.join("shared/macros.tex")] {
+        std::fs::write(file, "\\newcommand{\\R}{\\mathbb{R}}\n").unwrap();
+    }
+    let before = files_under(&project);
+    let token = test_token();
+    let r = renderer(&token, paper.clone());
+    for input in ["macros", "./macros", "../shared/macros"] {
+        let preamble = format!("\\documentclass{{article}}\n\\usepackage{{amssymb}}\n\\input{{{input}}}\n");
+        let document = ExactEquationDocument::make(Some(&preamble), &[], &[], "$x \\in \\R$");
+        match r.render(&document, None) {
+            Ok(pdf) => assert_eq!(&pdf[..5], b"%PDF-"),
+            Err(error) => panic!("\\input{{{input}}}: {error}"),
+        }
+    }
+    assert_eq!(files_under(&project), before, "the job wrote into the project");
+    ExactEquationRenderer::remove_workspace_artifacts("pitex", &token);
+    let _ = std::fs::remove_dir_all(&project);
+}
+
 #[test]
 fn unknown_macro_fails_without_output() {
     if !require_engine("pdflatex") {
