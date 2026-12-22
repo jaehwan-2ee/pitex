@@ -6116,9 +6116,8 @@ impl AppState {
             let scale = (alloc_w / w_pt).min(alloc_h / h_pt);
             let ox = (alloc_w - w_pt * scale) / 2.0;
             let oy = (alloc_h - h_pt * scale) / 2.0;
-            // SyncTeX h/v are in PostScript points from the top-left? The
-            // CLI reports h/v in TeX points from the page's top-left with y
-            // growing downward — convert like PDFDocumentView does.
+            // (x, y) is the box's top-left corner in points from the page's
+            // top-left, y growing downward.
             hl.set_size_request((w * scale).max(2.0) as i32, (h * scale).max(2.0) as i32);
             hl.set_margin_start((x * scale + ox).max(0.0) as i32);
             hl.set_margin_top((y * scale + oy).max(0.0) as i32);

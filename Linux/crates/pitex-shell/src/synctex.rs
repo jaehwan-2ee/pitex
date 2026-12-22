@@ -261,12 +261,15 @@ impl SyncTeXRunner {
         column: i64,
     ) -> Result<SyncTeXQueryCandidate, SyncTeXSupportError> {
         let resolved_source = standardize(source_url.to_path_buf());
-        let input_path = binding
-            .source_paths
-            .iter()
-            .find(|(_, v)| **v == resolved_source)
-            .map(|(k, _)| binding.recorded_inputs.get(k).unwrap_or(k).clone())
-            .map_or_else(|| native_text(&resolved_source), Ok)?;
+        let input_path = match binding.source_paths.iter().find(|(_, v)| **v == resolved_source) {
+            Some((k, _)) => binding.recorded_inputs.get(k).unwrap_or(k).clone(),
+            // SyncTeX matches a path it does not know by its file name; that
+            // would land in another file that is found here under its own path.
+            None if binding.source_paths.values().any(|v| v.file_name() == resolved_source.file_name()) => {
+                return Err(map_selector_error(synctex_core::SyncTeXQueryError::NoMatch));
+            }
+            None => native_text(&resolved_source)?,
+        };
         let stdout = match &binding.index {
             Some(index) => {
                 self.validate(binding)?;
@@ -369,7 +372,7 @@ impl SyncTeXRunner {
             &SyncTeXOutputBinding::new(binding.revision.clone(), &binding.output_hash)
                 .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?,
         )
-        .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?;
+        .map_err(map_selector_error)?;
         // Windows: the resolved source and project root may disagree in
         // spelling (verbatim/8.3/long), so strip with a parser-form fallback.
         #[cfg(windows)]
@@ -551,7 +554,7 @@ impl SyncTeXRunner {
             &SyncTeXOutputBinding::new(binding.revision.clone(), &binding.output_hash)
                 .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?,
         )
-        .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?;
+        .map_err(map_selector_error)?;
         let pdf_path = NormalizedSourcePath::new(&Self::parser_pdf_path(binding))
             .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?;
         let candidate = ExactSyncTeXQuerySelector::inverse(
@@ -1172,6 +1175,33 @@ mod binding_tests {
                 )
             });
         assert_eq!(hit.pdf.page, 7);
+    }
+
+    /// The model tells "no hit" from output it cannot read by this text.
+    #[test]
+    fn no_hit_and_unreadable_output_are_told_apart_both_ways() {
+        let dir = Dir::new("nohit");
+        let main = standardize(dir.write("main.tex", "main"));
+        let root = standardize(dir.0.clone());
+        let binding = SyncTeXBinding {
+            revision: SyncTeXRevision::new("nohit", 7).unwrap(),
+            output_hash: "ab".repeat(32),
+            pdf_url: root.join("main.pdf"),
+            project_root: root.clone(),
+            source_root: root,
+            source_paths: HashMap::from([("main.tex".to_string(), main.clone())]),
+            recorded_inputs: HashMap::new(),
+            index: None,
+        };
+        let point = PDFPoint::new(10.0, 10.0).unwrap();
+        let forward = |stdout: &str| SyncTeXRunner::forward_candidate(stdout, &binding, &main, 3, 0).map(|_| ()).map_err(|e| e.to_string());
+        let inverse = |stdout: &str| SyncTeXRunner::inverse_candidate(stdout, &binding, 1, &point).map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(forward(""), Err("no_match".to_string()));
+        assert_eq!(inverse(""), Err("no_match".to_string()));
+        let broken = "SyncTeX result begin\nOutput:main.pdf\nPage:x\nSyncTeX result end\n";
+        for result in [forward(broken), inverse(broken)] {
+            assert!(matches!(&result, Err(e) if e != "no_match" && e != "stale" && !e.starts_with("ambiguous:")), "{result:?}");
+        }
     }
 
     #[test]

@@ -6903,8 +6903,16 @@ impl WorkspaceModel {
         let selected: Vec<String> = if keep_retained {
             vec![self.retained_pdf.as_ref().unwrap().artifact.clone()]
         } else {
+            // Those whose SyncTeX binds first; among them this session's
+            // build, then the newest file: a live PDF left from an earlier
+            // day must not hide a later build of the same main.
+            let modified = |n: &str| std::fs::metadata(root.join(n)).and_then(|m| m.modified()).ok();
             let mut ordered = names.clone();
-            ordered.sort_by_key(|n| !crate::synctex::companion_usable(&root.join(n)));
+            ordered.sort_by_cached_key(|n| (
+                !crate::synctex::companion_usable(&root.join(n)),
+                self.latest_built_pdf_name.as_deref() != Some(n.as_str()),
+                std::cmp::Reverse(modified(n)),
+            ));
             ordered
         };
         let mut data = None;
@@ -7052,7 +7060,9 @@ impl WorkspaceModel {
         match result {
             Ok(m) => {
                 if let Some(cb) = &mut self.on_synctex_highlight {
-                    cb(m.pdf.page, m.h, m.v, m.width, m.height);
+                    // `v` is the box's lower edge and `height` includes its
+                    // depth: the box starts `height` above `v`.
+                    cb(m.pdf.page, m.h, m.v - m.height, m.width, m.height);
                 }
             }
             Err(e) => {

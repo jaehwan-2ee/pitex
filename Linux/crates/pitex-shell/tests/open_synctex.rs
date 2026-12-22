@@ -188,6 +188,8 @@ fn open_existing_output_resolves_synctex_without_a_manual_compile() {
             "pdf without synctex",
             pdf_without_synctex_compiles_in_the_background as fn(),
         ),
+        ("newest pdf", the_newest_pdf_of_the_main_is_shown as fn()),
+        ("forward marker", forward_search_marks_the_line_it_found as fn()),
     ] {
         if let Err(err) = std::panic::catch_unwind(scenario) {
             let message = err
@@ -292,6 +294,81 @@ fn synctex_written_before_a_slow_pdf_binds() {
     let message = pump_binding(&mut opened);
     apply_binding(&mut opened, message);
     assert_resolved(&opened, &pdf);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Of the main's PDFs whose SyncTeX binds, the newest is shown: a live
+/// preview left from days ago loses to a later build, and a newer live
+/// preview wins over an older build.
+fn the_newest_pdf_of_the_main_is_shown() {
+    for (live_is_newer, shown) in [(false, "main.pdf"), (true, ".pitex-live/main/main.pdf")] {
+        let root = temp_project("newest");
+        let tex = write_source(&root);
+        let live = root.join(".pitex-live/main/main.pdf");
+        let sibling = root.join("main.pdf");
+        let days_ago = SystemTime::now().checked_sub(Duration::from_secs(3 * 24 * 3600)).unwrap();
+        for pdf in [&live, &sibling] {
+            write_pdf(pdf);
+            write_synctex(&pdf.with_extension("synctex"), &tex);
+        }
+        let older = if live_is_newer { &sibling } else { &live };
+        for path in [older.clone(), older.with_extension("synctex")] {
+            set_mtime(&path, days_ago);
+        }
+        let opened = open_project(&root);
+        assert_eq!(
+            opened.model.retained_pdf.as_ref().map(|r| r.artifact.as_str()),
+            Some(shown),
+            "the live PDF is newer: {live_is_newer}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// SyncTeX's `v` is the lower edge of the box it found and `H` its height
+/// with depth: the marker and the scroll target cover the text of the line
+/// asked for, for a text line and for a tall display.
+fn forward_search_marks_the_line_it_found() {
+    let installed = std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join("pdflatex").is_file()));
+    if !installed {
+        return eprintln!("skipped: pdflatex is not installed");
+    }
+    let root = temp_project("marker");
+    std::fs::write(
+        root.join("main.tex"),
+        "\\documentclass{article}\n\\usepackage{amsmath}\n\\begin{document}\nAlphaline first paragraph.\n\nBravoline second paragraph.\n\nCharlieline before the display.\n\\[\n  \\begin{pmatrix} a\\\\ b\\\\ c\\\\ d\\\\ e\\\\ f\\\\ g \\end{pmatrix} = Deltamath\n\\]\nEcholine after the display.\n\\end{document}\n",
+    )
+    .unwrap();
+    let status = std::process::Command::new("pdflatex")
+        .args(["-synctex=1", "-interaction=nonstopmode", "main.tex"])
+        .current_dir(&root)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut opened = open_project(&root);
+    let message = pump_binding(&mut opened);
+    apply_binding(&mut opened, message);
+    let marks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = marks.clone();
+    opened.model.on_synctex_highlight = Some(Box::new(move |page, _x, y, _w, h| sink.borrow_mut().push((page, y, h))));
+    let doc = pitex_shell::pdf::PdfDocument::from_data(&std::fs::read(root.join("main.pdf")).unwrap()).unwrap();
+    for (line, word) in [(4, "Alphaline"), (10, "Deltamath")] {
+        opened.model.sync_forward_at(line, 0);
+        loop {
+            let message = opened.rx.recv_timeout(Duration::from_secs(10)).expect("a forward result");
+            if let WorkspaceMessage::ForwardResult { request, root, pdf, result } = message {
+                opened.model.apply_forward_result(request, root, pdf, result);
+                break;
+            }
+        }
+        let (page, top, height) = marks.borrow_mut().pop().unwrap_or_else(|| panic!("line {line} is not marked"));
+        let text = doc.find(word)[0];
+        let middle = (text.rect.y1 + text.rect.y2) / 2.0;
+        assert_eq!(page as usize, text.page + 1);
+        assert!(top <= middle && middle <= top + height, "line {line}: marker {top:.1}..{:.1}, text {:.1}..{:.1}", top + height, text.rect.y1, text.rect.y2);
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
