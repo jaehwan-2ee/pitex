@@ -166,6 +166,16 @@ exit 2"#,
         assert_eq!(entries, ["main.tex"]);
     }
 
+    /// R11W-10: Perl ends lines its own way, CRLF on Windows and LF here.
+    #[test]
+    fn formatted_text_keeps_the_line_break_of_the_buffer() {
+        let (bin, document, environment) = fixture("line-breaks");
+        tool(&bin, "latexindent", "printf 'a\\r\\n\\tb\\r\\n'");
+        assert_eq!(writing_tools::format("a\nb\n", &document, &environment), Ok("a\n\tb\n".into()));
+        tool(&bin, "latexindent", "printf 'a\\n\\tb\\n'");
+        assert_eq!(writing_tools::format("a\r\nb\r\n", &document, &environment), Ok("a\r\n\tb\r\n".into()));
+    }
+
     #[test]
     fn scratch_directory_is_private_and_never_deletes_existing_dirs() {
         let (bin, document, environment) = fixture("private");

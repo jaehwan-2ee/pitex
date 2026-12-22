@@ -621,7 +621,8 @@ impl GhostCompletionCoordinator {
         if let Some(label) = self.label.borrow().as_ref() {
             label.set_visible(false);
         }
-        buffer.insert_at_cursor(&suggestion);
+        let line_break = crate::app_ui::document_line_break(buffer.upcast_ref());
+        buffer.insert_at_cursor(&tex_domain::line_end::with_line_break(&suggestion, line_break));
         true
     }
 

@@ -197,7 +197,7 @@ impl MultiCursorController {
                 true
             }
             gdk::Key::Return | gdk::Key::KP_Enter => {
-                let (edits, next) = current.insert("\n");
+                let (edits, next) = current.insert(crate::app_ui::document_line_break(self.buffer.upcast_ref()));
                 self.apply_edits(&edits, next);
                 true
             }
@@ -452,5 +452,14 @@ mod tests {
         assert!(mc.handle_key(gdk::Key::BackSpace, gdk::ModifierType::empty()));
         let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
         assert_eq!(text.as_str(), "foofoobar");
+
+        // R11W-11: Return at each caret breaks the line as the document does.
+        buffer.set_text("foo\r\nfoo");
+        buffer.place_cursor(&buffer.iter_at_offset(1));
+        mc.toggle_caret_at(6);
+        assert!(mc.handle_key(gdk::Key::Return, gdk::ModifierType::empty()));
+        assert!(mc.handle_key(gdk::Key::x, gdk::ModifierType::empty()));
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        assert_eq!(text.as_str(), "f\r\nxoo\r\nf\r\nxoo");
     }
 }

@@ -22,6 +22,18 @@ pub fn line_break(text: &str) -> &'static str {
     }
 }
 
+/// `text` with each of its line breaks replaced by `line_break`.
+pub fn with_line_break(text: &str, line_break: &str) -> String {
+    let mut converted = String::with_capacity(text.len());
+    for (start, content_end, end) in lines_with_breaks(text) {
+        converted.push_str(&text[start..content_end]);
+        if end > content_end {
+            converted.push_str(line_break);
+        }
+    }
+    converted
+}
+
 /// The 0-based line holding byte `offset` of `text`, and where it starts.
 pub fn line_at(text: &str, offset: usize) -> (usize, usize) {
     let bytes = text.as_bytes();
@@ -69,6 +81,13 @@ mod tests {
         assert_eq!(line_break("a\rb"), "\r");
         assert_eq!(line_break("a\r"), "\r");
         assert_eq!(line_break("no break"), "\n");
+    }
+
+    #[test]
+    fn every_break_becomes_the_one_asked_for() {
+        assert_eq!(with_line_break("a\nb\r\n\rc", "\r\n"), "a\r\nb\r\n\r\nc");
+        assert_eq!(with_line_break("a\r\nb\r\n", "\n"), "a\nb\n");
+        assert_eq!(with_line_break("no break", "\r\n"), "no break");
     }
 
     #[test]
