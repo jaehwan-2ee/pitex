@@ -142,7 +142,7 @@ public struct CaretSet: Equatable {
         replacingEach(with: "") { range in
             guard range.length == 0, range.location > 0 else { return range }
             let start = text.rangeOfComposedCharacterSequence(at: range.location - 1).location
-            return NSRange(location: start, length: range.location - start)
+            return Self.wholeLineBreaks(NSRange(location: start, length: range.location - start), in: text)
         }
     }
 
@@ -150,14 +150,26 @@ public struct CaretSet: Equatable {
         replacingEach(with: "") { range in
             guard range.length == 0, range.location < text.length else { return range }
             let end = NSMaxRange(text.rangeOfComposedCharacterSequence(at: range.location))
-            return NSRange(location: range.location, length: end - range.location)
+            return Self.wholeLineBreaks(NSRange(location: range.location, length: end - range.location), in: text)
         }
+    }
+
+    /// Whether `offset` falls between the `\r` and `\n` of one line break.
+    private static func splitsLineBreak(_ offset: Int, in text: NSString) -> Bool {
+        offset > 0 && offset < text.length && text.character(at: offset - 1) == 13 && text.character(at: offset) == 10
+    }
+
+    /// `range` grown so neither end splits a `\r\n`.
+    private static func wholeLineBreaks(_ range: NSRange, in text: NSString) -> NSRange {
+        let start = splitsLineBreak(range.location, in: text) ? range.location - 1 : range.location
+        let end = splitsLineBreak(NSMaxRange(range), in: text) ? NSMaxRange(range) + 1 : NSMaxRange(range)
+        return NSRange(location: start, length: end - start)
     }
 
     /// Collapses selections onto the side moved toward, else steps one composed character.
     public func moving(_ direction: Direction, in text: NSString) -> CaretSet {
         let moved = ranges.map { range -> NSRange in
-            let at = switch (direction, range.length == 0) {
+            var at = switch (direction, range.length == 0) {
             case (.left, true) where range.location > 0:
                 text.rangeOfComposedCharacterSequence(at: range.location - 1).location
             case (.right, true) where range.location < text.length:
@@ -165,26 +177,37 @@ public struct CaretSet: Equatable {
             case (.left, _): range.location
             case (.right, _): NSMaxRange(range)
             }
+            if range.length == 0, Self.splitsLineBreak(at, in: text) { at += direction == .left ? -1 : 1 }
             return NSRange(location: at, length: 0)
         }
         return CaretSet(ranges: moved, primaryIndex: primaryIndex)
     }
 
-    /// Replaces `target(range)` with `string` for every range. Targets never
-    /// overlap because touching carets were merged. Edits come back last first
-    /// so each applies without shifting the ones still to come.
+    /// Replaces `target(range)` with `string` for every range. Targets that
+    /// overlap (two carets around one `\r\n`) merge. Edits come back last
+    /// first so each applies without shifting the ones still to come.
     private func replacingEach(with string: String, _ target: (NSRange) -> NSRange) -> (edits: [Edit], carets: CaretSet) {
+        var targets: [NSRange] = []
+        var primary = 0
+        for (index, range) in ranges.enumerated() {
+            let next = target(range)
+            if let last = targets.last, next.location < NSMaxRange(last) {
+                targets[targets.count - 1].length = max(NSMaxRange(last), NSMaxRange(next)) - last.location
+            } else {
+                targets.append(next)
+            }
+            if index == primaryIndex { primary = targets.count - 1 }
+        }
         let inserted = (string as NSString).length
         var shift = 0
         var edits: [Edit] = []
         var carets: [NSRange] = []
-        for range in ranges {
-            let target = target(range)
+        for target in targets {
             carets.append(NSRange(location: target.location + shift + inserted, length: 0))
             shift += inserted - target.length
             if target.length > 0 || inserted > 0 { edits.append(Edit(range: target, replacement: string)) }
         }
-        return (edits.reversed(), CaretSet(ranges: carets, primaryIndex: primaryIndex))
+        return (edits.reversed(), CaretSet(ranges: carets, primaryIndex: primary))
     }
 
     private static func word(in text: NSString, at offset: Int) -> NSRange? {
