@@ -1100,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "pitex-windows"
-version = "1.2.15"
+version = "1.2.16"
 dependencies = [
  "pitex-shell",
 ]
