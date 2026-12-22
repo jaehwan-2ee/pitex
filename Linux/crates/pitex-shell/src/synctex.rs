@@ -832,7 +832,7 @@ fn is_executable(path: &str) -> bool {
 /// against `/` separators regardless of the host. SyncTeX metadata
 /// records POSIX paths on remote devices and native paths locally;
 /// cross-referencing them must never depend on the client's separators.
-fn normalize_recorded(raw: &str) -> String {
+pub(crate) fn normalize_recorded(raw: &str) -> String {
     let slashed = raw.replace('\\', "/");
     let absolute = slashed.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
