@@ -379,6 +379,10 @@ pub const false_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
 // runs pdflatex; everything else keeps the XeLaTeX format.
 const PDFLATEX_INI: &str = include_str!("../../../../format/pitex-pdflatex.ini");
 
+/// True in the pdfLaTeX format, which reads its files as bytes. There a character
+/// below 256 is one byte in every output file, special and file name, as in pdfTeX.
+pub static mut byte_characters: bool = false;
+
 /// The app passes the engine of the project's build command in
 /// PITEX_PREVIEW_PROGRAM; without it, the document's `% !TEX program` line decides.
 fn wants_pdflatex(requested: Option<&str>, source: &[u8]) -> bool {
@@ -418,7 +422,8 @@ unsafe fn select_format(doc_path: *const ::core::ffi::c_char) {
         }
     }
     let requested = std::env::var("PITEX_PREVIEW_PROGRAM").ok();
-    format_name = if wants_pdflatex(requested.as_deref(), &source) {
+    byte_characters = wants_pdflatex(requested.as_deref(), &source);
+    format_name = if byte_characters {
         b"pitex-pdflatex.ini\0".as_ptr().cast()
     } else {
         b"xelatex.ini\0".as_ptr().cast()
@@ -533,6 +538,10 @@ pub unsafe extern "C" fn _tt_abort(mut format: *const ::core::ffi::c_char, mut a
         __stderrp,
         b"\n\0" as *const u8 as *const ::core::ffi::c_char,
     );
+    // The driver reads the reason in the log this process has written so far.
+    if !texpresso.is_null() {
+        txp_flush(texpresso);
+    }
     print_backtrace();
     abort();
 }

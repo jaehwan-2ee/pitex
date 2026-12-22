@@ -6000,13 +6000,16 @@ pub unsafe extern "C" fn xdv2pdf_write(
                 }
                 pg += 1;
             }
-            // Objects written after the last page (pgf's resource objects at \end{document}).
+            // Objects and outlines written after the last page (pgf's resource objects
+            // and the bookmark package's entries at \end{document}).
             let (mut trailer_begin, mut trailer_end) = (0 as size_t, 0 as size_t);
             if last == xdv_index_page_count((*rg).index)
                 && xdv_index_trailer((*rg).index, &raw mut trailer_begin, &raw mut trailer_end)
             {
                 (*c).render = false;
+                (*(*c).document).after_last_page = true;
                 interpret(c, st, (*rg).data.offset(trailer_begin as isize), (*rg).data.offset(trailer_end as isize), 0);
+                (*(*c).document).after_last_page = false;
             }
             let mut i_2: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
             while i_2 < NCAT as ::core::ffi::c_int {

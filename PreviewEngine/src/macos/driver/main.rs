@@ -733,7 +733,8 @@ unsafe extern "C" fn stat_equal(mut a: *const stat, mut b: *const stat) -> bool 
     return (*a).st_ino == (*b).st_ino
         && (*a).st_dev == (*b).st_dev
         && (*a).st_size == (*b).st_size
-        && (*a).st_mtimespec.tv_sec == (*b).st_mtimespec.tv_sec;
+        && (*a).st_mtimespec.tv_sec == (*b).st_mtimespec.tv_sec
+        && (*a).st_mtimespec.tv_nsec == (*b).st_mtimespec.tv_nsec;
 }
 static mut exts_font: [*const ::core::ffi::c_char; 8] = [
     b"\0" as *const u8 as *const ::core::ffi::c_char,
@@ -838,10 +839,12 @@ unsafe extern "C" fn find_on_disk(
             *exts.offset(i_0 as isize),
         ) >= ::core::mem::size_of::<[::core::ffi::c_char; 1024]>() as ::core::ffi::c_int)
         {
-            let mut p: *const ::core::ffi::c_char = texlive_file_path(
-                &raw mut tmp as *mut ::core::ffi::c_char,
-                ::core::ptr::null_mut::<FILE>(),
+            let found = crate::xetex_common_texlive_provider::texlive_search(
+                std::ffi::CStr::from_ptr(&raw const tmp as *const ::core::ffi::c_char),
             );
+            let mut p: *const ::core::ffi::c_char = found
+                .as_ref()
+                .map_or(::core::ptr::null(), |found| found.as_ptr());
             if !p.is_null()
                 && stat(p, &raw mut st) == 0 as ::core::ffi::c_int
                 && st.st_mode as ::core::ffi::c_int & S_IFMT == S_IFREG
@@ -992,6 +995,27 @@ unsafe extern "C" fn resolve(
     }
     return ::core::ptr::null_mut::<tbuf>();
 }
+/// The pictures the last conversion read, to notice one that a script wrote again.
+static mut PICTURES: std::collections::BTreeMap<std::ffi::CString, *mut tbuf> =
+    std::collections::BTreeMap::new();
+unsafe extern "C" fn resolve_for_writer(
+    env: *mut ::core::ffi::c_void,
+    name: *const ::core::ffi::c_char,
+    kind: xdv_res_kind,
+) -> *mut tbuf {
+    let data = resolve(env, name, kind);
+    if kind == RES_IMAGE {
+        (*(&raw mut PICTURES)).insert(std::ffi::CStr::from_ptr(name).to_owned(), data);
+    }
+    data
+}
+unsafe fn pictures_changed() -> bool {
+    (*(&raw const PICTURES)).iter().any(|(name, converted)| {
+        let data = resolve(NULL, name.as_ptr(), RES_IMAGE);
+        tbuf_drop(data);
+        data != *converted
+    })
+}
 unsafe extern "C" fn snapshot_clear(mut s: *mut snapshot) {
     tbuf_drop((*s).xdv);
     tbuf_drop((*s).synctex);
@@ -1129,6 +1153,19 @@ unsafe extern "C" fn log_errors(
                     n,
                     line.offset(2 as ::core::ffi::c_int as isize),
                 );
+                let rest = crate::preview_diagnostics::message_continuation(
+                    std::slice::from_raw_parts(nl.cast::<u8>(), end.offset_from(nl) as usize),
+                );
+                let used = strlen(first);
+                if used + 32 < cap {
+                    snprintf(
+                        first.offset(used as isize),
+                        cap - used - 32,
+                        b"%.*s\0" as *const u8 as *const ::core::ffi::c_char,
+                        rest.len() as ::core::ffi::c_int,
+                        rest.as_ptr().cast::<::core::ffi::c_char>(),
+                    );
+                }
                 let mut q: *const ::core::ffi::c_char = nl;
                 let mut k: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
                 while k < 12 as ::core::ffi::c_int && q < end {
@@ -2084,10 +2121,9 @@ unsafe fn aux_load_original(path: &str) -> Option<String> {
     // by the engine, so BBL version tags match the installed biblatex version.
     if path == "biblatex.sty" || path.ends_with(".bbx") || path.ends_with(".bst") {
         if let Ok(name) = std::ffi::CString::new(path) {
-            let found = texlive_file_path(name.as_ptr(), std::ptr::null_mut());
-            if !found.is_null() {
+            if let Some(found) = crate::xetex_common_texlive_provider::texlive_search(&name) {
                 return crate::embedded_aux::read_regular_file_bounded(
-                    std::path::Path::new(std::ffi::CStr::from_ptr(found).to_string_lossy().as_ref()),
+                    std::path::Path::new(found.to_string_lossy().as_ref()),
                     libc::O_NONBLOCK,
                     crate::embedded_aux::MAX_AUX_READ_BYTES,
                 );
@@ -2337,6 +2373,8 @@ unsafe extern "C" fn apply_update() {
             &raw mut cfg.tex_name as *mut ::core::ffi::c_char,
         );
     }
+    // A package installed during the session: only a new engine process reads the new list.
+    let trees_changed = crate::xetex_common_texlive_provider::texlive_refresh();
     txp_engine_begin_changes(engine);
     txp_engine_detect_changes(engine);
     let mut pending_files: Vec<(
@@ -2426,6 +2464,10 @@ unsafe extern "C" fn apply_update() {
         }
     }
     let mut changed: bool = txp_engine_end_changes(engine);
+    if trees_changed && engine_started {
+        txp_engine_restart(engine);
+        changed = true;
+    }
     generation = upd.generation;
     upd_clear();
     if changed as ::core::ffi::c_int != 0 || !engine_started {
@@ -2447,6 +2489,19 @@ unsafe extern "C" fn apply_update() {
     } else if txp_engine_get_status(engine) as ::core::ffi::c_uint
         == DOC_TERMINATED as ::core::ffi::c_int as ::core::ffi::c_uint
     {
+        // TeX need not run again for a picture whose size it did not read here.
+        if current_seq != 0 && !last_complete.xdv.is_null() && pictures_changed() {
+            let mut s: snapshot = snapshot {
+                xdv: tbuf_keep(last_complete.xdv),
+                synctex: tbuf_keep(last_complete.synctex),
+                log: tbuf_keep(last_complete.log),
+                index: xdv_index_new(),
+            };
+            xdv_index_update(s.index, (*s.xdv).data, (*s.xdv).len);
+            publish_or_defer(&raw mut s, true_0 != 0);
+            snapshot_clear(&raw mut s);
+            return;
+        }
         let mut b: pbuf = pbuf {
             data: ::core::ptr::null_mut::<::core::ffi::c_uchar>(),
             len: 0,
@@ -4110,7 +4165,7 @@ unsafe fn main_0(
     writer = xdv2pdf_new(xdv_resolver {
         env: NULL,
         load: Some(
-            resolve
+            resolve_for_writer
                 as unsafe extern "C" fn(
                     *mut ::core::ffi::c_void,
                     *const ::core::ffi::c_char,

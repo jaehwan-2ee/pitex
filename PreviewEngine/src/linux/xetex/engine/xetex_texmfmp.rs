@@ -494,7 +494,8 @@ pub unsafe extern "C" fn maketexstring(
         if !(rval != 0 as UInt32) {
             break;
         }
-        let mut extraBytes: UInt16 = bytesFromUTF8[rval as usize] as UInt16;
+        let mut extraBytes: UInt16 = if crate::xetex_main_main::byte_characters { 0 }
+            else { bytesFromUTF8[rval as usize] as UInt16 };
         let mut current_block_19: u64;
         match extraBytes as ::core::ffi::c_int {
             5 => {
@@ -648,7 +649,9 @@ pub unsafe extern "C" fn gettexstring(mut s: str_number) -> *mut ::core::ffi::c_
                 c = 0xfffd as uint32_t;
             }
         }
-        if c < 0x80 as uint32_t {
+        if c < 0x80 as uint32_t
+            || c < 0x100 as uint32_t && crate::xetex_main_main::byte_characters
+        {
             bytesToWrite = 1 as ::core::ffi::c_uint;
         } else if c < 0x800 as uint32_t {
             bytesToWrite = 2 as ::core::ffi::c_uint;

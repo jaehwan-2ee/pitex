@@ -37,6 +37,8 @@ pub struct Document {
     ctm: [f64; 6],
     graphics_stack: Vec<[f64; 6]>,
     outlines: Vec<Outline>,
+    /// Set while the specials between the last page and the postamble run.
+    pub after_last_page: bool,
     links: Vec<Link>,
     phantom: Phantom,
 }
@@ -891,7 +893,7 @@ impl Document {
                 true
             }
             "outline" | "out" => {
-                if !(*c).render {
+                if !(*c).render && !(*(*c).document).after_last_page {
                     return true;
                 }
                 let mut raw = raw;

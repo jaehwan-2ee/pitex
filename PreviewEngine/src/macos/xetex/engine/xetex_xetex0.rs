@@ -13584,7 +13584,10 @@ pub unsafe extern "C" fn read_toks(mut n: int32_t, mut r: int32_t, mut j: int32_
         begin_file_reading();
         cur_input.name = (m as ::core::ffi::c_int + 1 as ::core::ffi::c_int) as int32_t;
         if read_open[m as usize] as ::core::ffi::c_int == CLOSED {
-            _tt_abort(b"terminal input forbidden\0" as *const u8 as *const ::core::ffi::c_char);
+            fatal_error(
+                b"*** (cannot \\read from terminal in nonstop modes)\0" as *const u8
+                    as *const ::core::ffi::c_char,
+            );
         } else if read_open[m as usize] as ::core::ffi::c_int == JUST_OPEN {
             if input_line(read_file[m as usize]) != 0 {
                 read_open[m as usize] = NORMAL as ::core::ffi::c_uchar;
@@ -23250,9 +23253,27 @@ pub unsafe extern "C" fn pitex_global_special_at(index: usize) -> *const ::core:
 #[no_mangle]
 pub unsafe extern "C" fn pitex_global_specials_clear() { PITEX_PDF_GLOBAL_SPECIALS.clear(); }
 pub unsafe fn pitex_append_global_special(text: &str) {
-    PITEX_PDF_GLOBAL_SPECIALS.push(std::ffi::CString::new(text.replace('\0', "")).unwrap());
+    PITEX_PDF_GLOBAL_SPECIALS.push(std::ffi::CString::new(pitex_text_bytes(&text.replace('\0', ""))).unwrap());
 }
 
+/// One byte for each character below 256, UTF-8 for the others.
+fn pitex_char_bytes(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if (ch as u32) < 256 { bytes.push(ch as u8); }
+        else { bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes()); }
+    }
+    bytes
+}
+/// The bytes TeX writes for text it scanned.
+pub unsafe fn pitex_text_bytes(text: &str) -> Vec<u8> {
+    if crate::xetex_main_main::byte_characters { pitex_char_bytes(text) } else { text.as_bytes().to_vec() }
+}
+/// The text TeX scans from these bytes.
+unsafe fn pitex_text_from_bytes(bytes: &[u8]) -> String {
+    if crate::xetex_main_main::byte_characters { bytes.iter().map(|&byte| byte as char).collect() }
+    else { String::from_utf8_lossy(bytes).into_owned() }
+}
 
 pub unsafe fn pitex_scan_pdf_text() -> String {
     scan_toks(false, true);
@@ -23309,24 +23330,78 @@ unsafe fn pitex_pdf_dimensions() -> String {
     dimensions
 }
 
+#[cfg(test)]
+mod pitex_text_tests {
+    use super::*;
+
+    #[test]
+    fn pdftex_strings_keep_their_bytes_and_escapes() {
+        // pdfescape and hyperxmp hold one byte in each character below 256.
+        assert_eq!(pitex_char_bytes("a\u{e9}\u{ff}\u{d55c}"), b"a\xe9\xff\xed\x95\x9c");
+        assert_eq!(pitex_escaped_string(b"a (\xe9\\\0"), "a\\040\\(\\351\\\\\\000");
+        // hyperref passes titles that are already escaped.
+        assert_eq!(pitex_pdf_print_str("\\376\\377\\000G\\000\\("), "(\\376\\377\\000G\\000\\()");
+        assert_eq!(pitex_pdf_print_str("Goals (short)"), "(Goals (short))");
+        assert_eq!(pitex_pdf_print_str("(ready)"), "(ready)");
+        assert_eq!(pitex_pdf_print_str("<FEFF0041>"), "<FEFF0041>");
+        assert_eq!(pitex_pdf_print_str("open ("), "(open \\()");
+    }
+}
+
+unsafe fn pitex_scan_optional_space() {
+    get_x_token();
+    if cur_cmd as i32 != SPACER { back_input(); }
+}
+
 fn pitex_pdf_string(value: &str) -> String {
     format!("({})", value.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)"))
 }
 
-// \pdfcatalog's openaction: user <text> or goto (page <n> <text> | name <text> | num <n>).
-unsafe fn pitex_pdf_open_action() -> String {
-    if scan_keyword(b"user\0".as_ptr().cast()) { return pitex_scan_pdf_text(); }
-    scan_keyword(b"goto\0".as_ptr().cast());
-    if scan_keyword(b"page\0".as_ptr().cast()) {
+// Text that the macros escaped already, as pdfTeX's pdf_print_str writes it. pdfTeX
+// lets unbalanced parentheses break the file; here they are escaped.
+fn pitex_pdf_print_str(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let literal = value.starts_with('(') && value.ends_with(')');
+    let hexadecimal = bytes.len() % 2 == 0 && value.starts_with('<') && value.ends_with('>')
+        && bytes[1..bytes.len() - 1].iter().all(u8::is_ascii_hexdigit);
+    if literal || hexadecimal { return value.to_string(); }
+    let (mut depth, mut escaped) = (0, false);
+    for byte in bytes {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'(' => depth += 1,
+            b')' => { depth -= 1; if depth < 0 { break; } }
+            _ => {}
+        }
+    }
+    if depth != 0 || escaped { pitex_pdf_string(value) } else { format!("({})", value) }
+}
+
+// pdfTeX's action after \pdfcatalog's openaction and in \pdfoutline: user <text> or a target.
+unsafe fn pitex_pdf_action() -> String {
+    if scan_keyword(b"user\0".as_ptr().cast()) { pitex_scan_pdf_text() } else { pitex_pdf_goto() }
+}
+// (goto | thread) [file <text>] (page <n> <text> | name <text> | num <n>) [newwindow | nonewwindow]
+unsafe fn pitex_pdf_goto() -> String {
+    let thread = scan_keyword(b"thread\0".as_ptr().cast());
+    if !thread { scan_keyword(b"goto\0".as_ptr().cast()); }
+    let file = if scan_keyword(b"file\0".as_ptr().cast()) { Some(pitex_pdf_print_str(&pitex_scan_pdf_text())) } else { None };
+    let target = if scan_keyword(b"page\0".as_ptr().cast()) {
         scan_int();
         let page = cur_val;
-        return format!("<< /S /GoTo /D [ @page{} {} ] >>", page, pitex_scan_pdf_text());
-    }
-    format!("<< /S /GoTo /D {} >>", pitex_pdf_destination_name())
+        let view = pitex_scan_pdf_text();
+        if file.is_some() { format!("[ {} {} ]", page.saturating_sub(1), view) } else { format!("[ @page{} {} ]", page, view) }
+    } else { pitex_pdf_destination_name() };
+    let window = if scan_keyword(b"newwindow\0".as_ptr().cast()) { "/NewWindow true " }
+        else if scan_keyword(b"nonewwindow\0".as_ptr().cast()) { "/NewWindow false " } else { "" };
+    let kind = if thread { "Thread" } else if file.is_some() { "GoToR" } else { "GoTo" };
+    let file = file.map(|file| format!("/F {} {}", file, window)).unwrap_or_default();
+    format!("<< /S /{} {}/D {} >>", kind, file, target)
 }
 
 unsafe fn pitex_pdf_destination_name() -> String {
-    if scan_keyword(b"name\0".as_ptr().cast()) { pitex_pdf_string(&pitex_scan_pdf_text()) }
+    if scan_keyword(b"name\0".as_ptr().cast()) { pitex_pdf_print_str(&pitex_scan_pdf_text()) }
     else {
         scan_keyword(b"num\0".as_ptr().cast());
         scan_int();
@@ -23404,15 +23479,19 @@ unsafe fn pitex_pdf_query(code:i32) {
         _=>unreachable!()
     }
 }
+unsafe fn pitex_read_file(name:&str,format:ttbc_file_format)->Option<Vec<u8>> {
+    let path=std::ffi::CString::new(pitex_text_bytes(name)).ok()?;
+    let handle=ttstub_input_open(path.as_ptr(),format,0);
+    if handle.is_null(){return None;}
+    let mut data=Vec::new();loop {let byte=ttstub_input_getc(handle);if byte<0{break;}data.push(byte as u8);}
+    ttstub_input_close(handle);
+    Some(data)
+}
 // The source box is independent of requested display dimensions and rotation.
 // Raster image objects expose a zero box; their bit depth is read from the
 // actual PNG/JPEG source header, independently of output codec policy.
 unsafe fn pitex_image_metadata(path:&str,is_pdf:bool,page:i32,box_number:i32)->([i32;4],i32) {
-    let Ok(path)=std::ffi::CString::new(path) else {return ([0;4],0)};
-    let handle=ttstub_input_open(path.as_ptr(),TTBC_FILE_FORMAT_PICT,0);
-    if handle.is_null(){return ([0;4],0);}
-    let mut data=Vec::new();loop {let byte=ttstub_input_getc(handle);if byte<0{break;}data.push(byte as u8);}
-    ttstub_input_close(handle);
+    let Some(data)=pitex_read_file(path,TTBC_FILE_FORMAT_PICT) else {return ([0;4],0)};
     if is_pdf {
         let doc=crate::shared_pdfread::pr_open(data.as_ptr(),data.len());
         if doc.is_null(){return ([0;4],0);}
@@ -23440,6 +23519,18 @@ unsafe fn pitex_image_metadata(path:&str,is_pdf:bool,page:i32,box_number:i32)->(
     ([0;4],depth)
 }
 
+/// pdfTeX writes every byte outside '!'..'~' as a three-digit octal escape.
+fn pitex_escaped_string(bytes: &[u8]) -> String {
+    let mut output = String::new();
+    for &byte in bytes {
+        match byte {
+            b'\\' | b'(' | b')' => { output.push('\\'); output.push(byte as char); }
+            b'!'..=b'~' => output.push(byte as char),
+            _ => output.push_str(&format!("\\{:03o}", byte)),
+        }
+    }
+    output
+}
 unsafe fn pitex_pdf_escape(code: i32) {
     let saved_def_ref = def_ref;
     let saved_scanner = scanner_status;
@@ -23452,20 +23543,16 @@ unsafe fn pitex_pdf_escape(code: i32) {
     warning_index = saved_warning;
     if saved_string != 0 { str_ptr -= 1; }
     let mut output = String::new();
+    // In the XeLaTeX format, hyperref escapes Unicode text (a URL) with \pdfescapestring,
+    // but pdfescape and hyperxmp pass strings whose characters are bytes to the other two.
+    let bytes = if code == 100 { pitex_text_bytes(&text) } else { pitex_char_bytes(&text) };
     match code {
-        // pdfTeX writes every byte outside '!'..'~' as a three-digit octal escape.
-        100 => for byte in text.bytes() {
-            match byte {
-                b'\\' | b'(' | b')' => { output.push('\\'); output.push(byte as char); }
-                b'!'..=b'~' => output.push(byte as char),
-                _ => output.push_str(&format!("\\{:03o}", byte)),
-            }
-        },
-        101 => for byte in text.bytes() {
+        100 => output = pitex_escaped_string(&bytes),
+        101 => for byte in bytes {
             if !(33..=126).contains(&byte) || b"#()<>[]{}/%".contains(&byte) { output.push_str(&format!("#{:02X}", byte)); }
             else { output.push(byte as char); }
         },
-        102 => for byte in text.bytes() { output.push_str(&format!("{:02X}", byte)); },
+        102 => for byte in bytes { output.push_str(&format!("{:02X}", byte)); },
         103 => {
             let mut digits = text.chars().filter_map(|ch| ch.to_digit(16));
             while let Some(high) = digits.next() { output.push(((high*16+digits.next().unwrap_or(0)) as u8) as char); }
@@ -23604,7 +23691,7 @@ unsafe fn pitex_make_ximage() {
     PITEX_PDF_IMAGES.push((PITEX_PDF_LAST_IMAGE, node));
     let path_len = (*mem.offset((node + 4) as isize)).b16.s1 as usize;
     let path_bytes = std::slice::from_raw_parts(mem.offset((node + PIC_NODE_SIZE) as isize).cast::<u8>(), path_len);
-    let path = String::from_utf8_lossy(path_bytes);
+    let path = pitex_text_from_bytes(path_bytes);
     let box_number = match box_type { "media" => 2, "crop" => 1, "bleed" => 3, "trim" => 4, "art" => 5, _ => 1 };
     let (bbox,depth)=pitex_image_metadata(&path,is_pdf,page,box_number);
     PITEX_PDF_IMAGE_BOXES.insert(PITEX_PDF_LAST_IMAGE,bbox);
@@ -23625,9 +23712,7 @@ unsafe fn pitex_use_ximage() {
 
 unsafe fn pitex_outline() {
     let attr = if scan_keyword(b"attr\0".as_ptr().cast()) { pitex_scan_pdf_text() } else { String::new() };
-    let action = if scan_keyword(b"goto\0".as_ptr().cast()) {
-        format!("/A << /S /GoTo /D {} >>", pitex_pdf_destination_name())
-    } else { scan_keyword(b"user\0".as_ptr().cast()); pitex_scan_pdf_text() };
+    let action = pitex_pdf_action();
     let count = if scan_keyword(b"count\0".as_ptr().cast()) { scan_int(); cur_val } else { 0 };
     let title = pitex_scan_pdf_text();
     while PITEX_PDF_OUTLINE_COUNTS.last() == Some(&0) { PITEX_PDF_OUTLINE_COUNTS.pop(); }
@@ -23636,7 +23721,7 @@ unsafe fn pitex_outline() {
     if count != 0 { PITEX_PDF_OUTLINE_COUNTS.push(count.saturating_abs()); }
     // A negative count closes the item; the writer takes dvipdfmx's [-] marker.
     let closed = if count < 0 { "[-] " } else { "" };
-    pitex_append_global_special(&format!("pdf:outline {}{} << /Title {} /Count {} {} {} >>", closed, level, pitex_pdf_string(&title), count, attr, action));
+    pitex_append_global_special(&format!("pdf:outline {}{} << /Title {} /Count {} {} /A {} >>", closed, level, pitex_pdf_print_str(&title), count, attr, action));
 }
 
 
@@ -23680,7 +23765,7 @@ pub unsafe extern "C" fn pitex_page_tokens(name: *const ::core::ffi::c_char) -> 
     let end = *str_start.offset((string + 1 - TOO_BIG_CHAR as str_number) as isize);
     let text = String::from_utf16_lossy(std::slice::from_raw_parts(str_pool.offset(start as isize), (end-start) as usize));
     flush_str(string);
-    std::ffi::CString::new(text.replace('\0', "")).unwrap().into_raw()
+    std::ffi::CString::new(pitex_text_bytes(&text.replace('\0', ""))).unwrap().into_raw()
 }
 #[no_mangle]
 pub unsafe extern "C" fn pitex_page_tokens_free(value: *mut ::core::ffi::c_char) { drop(std::ffi::CString::from_raw(value)); }
@@ -23790,6 +23875,8 @@ unsafe fn pitex_pdf_structure(code:i32) {
 unsafe fn pitex_pdf_extension(code: int32_t) {
     match code {
         100 => {
+            // shortcut: the text is expanded here, not at \shipout; defer it like \write when a package needs that.
+            scan_keyword(b"shipout\0".as_ptr().cast());
             let mode = if scan_keyword(b"direct\0".as_ptr().cast()) { "direct " }
                        else if scan_keyword(b"page\0".as_ptr().cast()) { "page " } else { "" };
             let body = pitex_scan_pdf_text();
@@ -23797,15 +23884,32 @@ unsafe fn pitex_pdf_extension(code: int32_t) {
         }
         101 => {
             if scan_keyword(b"reserveobjnum\0".as_ptr().cast()) {
+                pitex_scan_optional_space();
                 PITEX_PDF_LAST_OBJECT = pitex_allocate_object();
                 PITEX_PDF_RESERVED_OBJECTS.insert(PITEX_PDF_LAST_OBJECT);
                 return;
             }
             let using_reserved=scan_keyword(b"useobjnum\0".as_ptr().cast());
             let object=if using_reserved {scan_int();cur_val}else{pitex_allocate_object()};
-            let body = pitex_scan_pdf_text();
+            scan_keyword(b"uncompressed\0".as_ptr().cast());
+            let stream = scan_keyword(b"stream\0".as_ptr().cast());
+            let attr = if stream && scan_keyword(b"attr\0".as_ptr().cast()) { pitex_scan_pdf_text() } else { String::new() };
+            let file = scan_keyword(b"file\0".as_ptr().cast());
+            let mut body = pitex_scan_pdf_text();
             if using_reserved && !PITEX_PDF_RESERVED_OBJECTS.remove(&object) {crate::engine_strings::invalid_pdf_object();return;}
             PITEX_PDF_LAST_OBJECT = object;
+            if stream {
+                // The renderer reads a stream's file, so edits to it need no new TeX run.
+                pitex_append_global_special(&format!("pdf:{} @pitexobj{} ({}) << {} >>", if file { "fstream" } else { "stream" },
+                    object, pitex_escaped_string(&pitex_text_bytes(&body)), attr));
+                return;
+            }
+            if file {
+                let Some(data) = pitex_read_file(&body, TTBC_FILE_FORMAT_TEX) else {
+                    error_here_with_diagnostic(b"Cannot open the file of a PDF object\0".as_ptr().cast()); capture_to_diagnostic(std::ptr::null_mut()); error(); return;
+                };
+                body = pitex_text_from_bytes(&data);
+            }
             pitex_append_global_special(&format!("pdf:obj @pitexobj{} {}", object, body));
         }
         102 => {
@@ -23819,7 +23923,7 @@ unsafe fn pitex_pdf_extension(code: int32_t) {
         104 => {
             let body = pitex_scan_pdf_text();
             let open_action = if scan_keyword(b"openaction\0".as_ptr().cast()) {
-                format!(" /OpenAction {}", pitex_pdf_open_action())
+                format!(" /OpenAction {}", pitex_pdf_action())
             } else { String::new() };
             pitex_append_global_special(&format!("pdf:pdftexcatalog << {}{} >>", body, open_action));
         }
@@ -23831,19 +23935,25 @@ unsafe fn pitex_pdf_extension(code: int32_t) {
         }
 
         108 => {
+            if scan_keyword(b"reserveobjnum\0".as_ptr().cast()) {
+                pitex_scan_optional_space();
+                PITEX_PDF_LAST_ANNOTATION = pitex_allocate_object();
+                PITEX_PDF_RESERVED_OBJECTS.insert(PITEX_PDF_LAST_ANNOTATION);
+                return;
+            }
+            let using_reserved = scan_keyword(b"useobjnum\0".as_ptr().cast());
+            let object = if using_reserved { scan_int(); cur_val } else { pitex_allocate_object() };
             let dimensions = pitex_pdf_dimensions();
             let body = pitex_scan_pdf_text();
-            PITEX_PDF_LAST_ANNOTATION=pitex_allocate_object();
+            if using_reserved && !PITEX_PDF_RESERVED_OBJECTS.remove(&object) {crate::engine_strings::invalid_pdf_object();return;}
+            PITEX_PDF_LAST_ANNOTATION = object;
             pitex_append_special(&format!("pdf:ann @pitexobj{} {} << {} >>", PITEX_PDF_LAST_ANNOTATION, dimensions, body));
         }
         109 => {
             let dimensions = pitex_pdf_dimensions();
             let attr = if scan_keyword(b"attr\0".as_ptr().cast()) { pitex_scan_pdf_text() } else { String::new() };
             let action = if scan_keyword(b"user\0".as_ptr().cast()) { pitex_scan_pdf_text() }
-                else if scan_keyword(b"goto\0".as_ptr().cast()) {
-                    let destination = pitex_pdf_destination_name();
-                    format!("/A << /S /GoTo /D {} >>", destination)
-                } else { pitex_scan_pdf_text() };
+                else { format!("/A {}", pitex_pdf_goto()) };
             PITEX_PDF_LAST_LINK=pitex_allocate_object();
             pitex_append_special(&format!("pdf:pitexbann @pitexobj{} {} << /Type /Annot /Subtype /Link {} {} >>", PITEX_PDF_LAST_LINK, dimensions, attr, action));
         }
@@ -23854,8 +23964,11 @@ unsafe fn pitex_pdf_extension(code: int32_t) {
                 let dimensions=pitex_pdf_dimensions();
                 pitex_append_special(&format!("pdf:fitrdest {} {}",name,dimensions));return;
             }
-            let view = if scan_keyword(b"xyz\0".as_ptr().cast()) { "XYZ @xpos @ypos null" }
-                else if scan_keyword(b"fitbh\0".as_ptr().cast()) { "FitBH @ypos" }
+            if scan_keyword(b"xyz\0".as_ptr().cast()) {
+                let zoom = if scan_keyword(b"zoom\0".as_ptr().cast()) { scan_int(); (cur_val as f64 / 1000.).to_string() } else { "null".into() };
+                pitex_append_special(&format!("pdf:dest {} [ @thispage /XYZ @xpos @ypos {} ]", name, zoom));return;
+            }
+            let view = if scan_keyword(b"fitbh\0".as_ptr().cast()) { "FitBH @ypos" }
                 else if scan_keyword(b"fitbv\0".as_ptr().cast()) { "FitBV @xpos" }
                 else if scan_keyword(b"fith\0".as_ptr().cast()) { "FitH @ypos" }
                 else if scan_keyword(b"fitv\0".as_ptr().cast()) { "FitV @xpos" }
@@ -23874,7 +23987,7 @@ unsafe fn pitex_pdf_extension(code: int32_t) {
         121 => { let body = pitex_scan_pdf_text(); pitex_append_global_special(&format!("pdf:pdftextrailer << {} >>",body)); },
         122 => {
             // pdfTeX writes /ID [<md5> <md5>] from the text and omits it for empty text.
-            let body = pitex_scan_pdf_text();
+            let body = pitex_text_bytes(&pitex_scan_pdf_text());
             let mut id = String::new();
             if !body.is_empty() {
                 let mut digest = [0u8; 16];

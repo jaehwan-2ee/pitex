@@ -612,10 +612,78 @@ unsafe fn install_mapped(mapped: pitex_preview_engine::lsr_cache::MappedLsrCache
             <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&mapped.lsr_env),
         );
     }
+    tree_search = mapped.search.clone();
     std::mem::forget(mapped);
 }
+/// 0 before the file lists are read, 1 when they are usable, -1 without a TeX Live.
+static mut loaded: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+/// kpsewhich's expansion of `$TEXMF:!!:$TEXINPUTS`. The engine does not use it: its
+/// files outside the system trees come from the driver.
+static mut tree_search: Vec<u8> = Vec::new();
+static mut user_trees: Option<pitex_preview_engine::lsr_cache::UserTrees> = None;
+static mut lsr_stamps: Option<Vec<Option<pitex_preview_engine::lsr_cache::FileStamp>>> = None;
+
+fn lsr_paths() -> Vec<u8> {
+    std::env::var_os(LS_R_ENV)
+        .map(std::os::unix::ffi::OsStringExt::into_vec)
+        .unwrap_or_default()
+}
+fn current_lsr_stamps() -> Vec<Option<pitex_preview_engine::lsr_cache::FileStamp>> {
+    lsr_paths()
+        .split(|&c| c == b'\n')
+        .filter(|path| !path.is_empty())
+        .map(pitex_preview_engine::lsr_cache::stamp_path)
+        .collect()
+}
+/// A file in the user's TEXMF trees or a TEXINPUTS entry, which have no `ls-R`.
+pub unsafe fn texlive_user_file(name: &std::ffi::CStr) -> Option<std::ffi::CString> {
+    if !list_texlive_files() {
+        return None;
+    }
+    let trees = (*(&raw mut user_trees)).get_or_insert_with(|| {
+        pitex_preview_engine::lsr_cache::UserTrees::read(&*(&raw const tree_search), &lsr_paths())
+    });
+    let found = trees.find(name.to_bytes(), || !find(&raw mut table, name.as_ptr()).is_null())?;
+    std::ffi::CString::new(std::os::unix::ffi::OsStringExt::into_vec(found.into_os_string())).ok()
+}
+/// The path of `name` in any TeX tree, in kpathsea's order.
+pub unsafe fn texlive_search(name: &std::ffi::CStr) -> Option<std::ffi::CString> {
+    texlive_user_file(name).or_else(|| {
+        let path = texlive_file_path(name.as_ptr(), ::core::ptr::null_mut::<FILE>());
+        (!path.is_null()).then(|| std::ffi::CStr::from_ptr(path).to_owned())
+    })
+}
+/// Reads the file lists again after an installation. True when a system tree
+/// changed, so a running engine process has an outdated list.
+pub unsafe fn texlive_refresh() -> bool {
+    if loaded != 1 as ::core::ffi::c_int {
+        return false;
+    }
+    if let Some(trees) = (*(&raw mut user_trees)).as_mut() {
+        trees.refresh();
+    }
+    let stamps = current_lsr_stamps();
+    let known = (*(&raw mut lsr_stamps)).get_or_insert_with(|| stamps.clone());
+    // A missing list is being replaced; the next update sees the new one.
+    if *known == stamps || stamps.contains(&None) {
+        return false;
+    }
+    // The previous table stays allocated: an installation is rare.
+    let previous = table;
+    let list = lsr_paths();
+    std::env::remove_var(LS_R_ENV);
+    loaded = 0 as ::core::ffi::c_int;
+    if !list_texlive_files() {
+        table = previous;
+        loaded = 1 as ::core::ffi::c_int;
+        std::env::set_var(LS_R_ENV, <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&list));
+        return false;
+    }
+    lsr_stamps = Some(stamps);
+    user_trees = None;
+    true
+}
 unsafe extern "C" fn list_texlive_files() -> bool {
-    static mut loaded: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     if loaded != 0 {
         return loaded == 1 as ::core::ffi::c_int;
     }
@@ -655,8 +723,11 @@ unsafe extern "C" fn list_texlive_files() -> bool {
         return true;
     }
     let mut found: Vec<u8> = Vec::new();
+    let mut search: Option<Vec<u8>> = None;
     let mut p: *mut FILE = popen(
-        b"kpsewhich --all -engine=xetex ls-R\0" as *const u8 as *const ::core::ffi::c_char,
+        // The expansion comes first, on one line, then every ls-R.
+        b"kpsewhich --all -engine=xetex -progname=xelatex -expand-braces='$TEXMF:!!:$TEXINPUTS' ls-R\0"
+            as *const u8 as *const ::core::ffi::c_char,
         b"r\0" as *const u8 as *const ::core::ffi::c_char,
     );
     if p.is_null() {
@@ -677,7 +748,9 @@ unsafe extern "C" fn list_texlive_files() -> bool {
             continue;
         }
         let path_bytes = std::ffi::CStr::from_ptr(line).to_bytes();
-        if !path_bytes.is_empty() {
+        if search.is_none() {
+            search = Some(path_bytes.to_vec());
+        } else if !path_bytes.is_empty() {
             if can_cache {
                 if let Some(stamp) = pitex_preview_engine::lsr_cache::stamp_path(path_bytes) {
                     lsr_inputs.push((path_bytes.to_vec(), stamp));
@@ -703,6 +776,7 @@ unsafe extern "C" fn list_texlive_files() -> bool {
     } else {
         loaded = 1 as ::core::ffi::c_int;
         std::env::set_var(LS_R_ENV, <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&found));
+        tree_search = search.unwrap_or_default();
         if can_cache {
             if let Some(ref dir) = cache_dir {
                 let cells = std::slice::from_raw_parts(
@@ -716,6 +790,7 @@ unsafe extern "C" fn list_texlive_files() -> bool {
                 if pitex_preview_engine::lsr_cache::save(
                     dir,
                     &lsr_inputs,
+                    &*(&raw const tree_search),
                     table.hash.pow,
                     table.hash.count,
                     cells,

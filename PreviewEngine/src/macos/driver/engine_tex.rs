@@ -1191,6 +1191,42 @@ unsafe fn canonical_c_path(raw: *const ::core::ffi::c_char) -> Option<std::ffi::
     let canon = crate::embedded_aux::canonical_vfs_key_for_engine(raw_str.as_ref());
     std::ffi::CString::new(canon).ok()
 }
+/// A file the project does not have but TEXINPUTS or the user's TEXMF trees do.
+unsafe fn user_tree_file(
+    path: *const ::core::ffi::c_char,
+    kind: txp_file_kind,
+) -> Option<std::ffi::CString> {
+    use crate::xetex_common_texlive_provider::texlive_user_file;
+    let name = std::ffi::CStr::from_ptr(path);
+    texlive_user_file(name).or_else(|| {
+        let extension = crate::embedded_aux::default_extension_for_kind(kind as u32)?;
+        if name.to_bytes().ends_with(extension.as_bytes()) {
+            return None;
+        }
+        let name = [name.to_bytes(), extension.as_bytes()].concat();
+        texlive_user_file(&std::ffi::CString::new(name).ok()?)
+    })
+}
+/// True when a file that TeX asked for and did not find is there now.
+unsafe fn missing_file_appeared(self_0: *mut tex_engine, e: *mut fileentry_t) -> bool {
+    if (*e).seen != INT_MAX || (*e).fs_stat.st_ino != 0 || !entry_data(e).is_null() {
+        return false;
+    }
+    let mut buffer: [::core::ffi::c_char; 1024] = [0; 1024];
+    let path = lookup_path(
+        self_0,
+        (*e).path,
+        &raw mut buffer as *mut ::core::ffi::c_char,
+        ::core::ptr::null_mut::<stat>(),
+    );
+    use std::os::unix::ffi::OsStrExt;
+    if path.is_null() {
+        *(*e).path != b'/' as ::core::ffi::c_char
+            && crate::xetex_common_texlive_provider::texlive_user_file(std::ffi::CStr::from_ptr((*e).path)).is_some()
+    } else {
+        std::fs::File::open(std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(path).to_bytes())).is_ok()
+    }
+}
 unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query_t) {
     let mut p: *mut process_t = get_process(self_0);
     let mut a: answer_t = answer_t {
@@ -1297,10 +1333,27 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                                 }
                             }
                         }
+                        if !external_font && fs_path.is_null() && (e.is_null() || entry_data(e).is_null()) {
+                            // Read through the driver, a file in TEXINPUTS or ~/texmf is
+                            // watched like a project file.
+                            if let Some(found) = user_tree_file(
+                                (*q).c2rust_unnamed.open.path,
+                                (*q).c2rust_unnamed.open.kind,
+                            ) {
+                                open_path_owned = canonical_c_path(found.as_ptr()).or(Some(found));
+                                open_path = open_path_owned.as_ref().unwrap().as_ptr();
+                                e = filesystem_lookup((*self_0).fs, open_path);
+                                fs_path = open_path;
+                            }
+                        }
                         if fs_path.is_null() && (e.is_null() || entry_data(e).is_null()) {
                             e = filesystem_lookup_or_create((*self_0).fs, open_path);
                             log_fileentry((*self_0).log, e);
                             record_seen(self_0, e, INT_MAX, (*q).time);
+                            if external_font {
+                                // The engine opens it itself: not a missing file for scan_entry.
+                                stat(open_path, &raw mut (*e).fs_stat);
+                            }
                             if let Some(ref ext_c) = ext_owned {
                                 let e_ext =
                                     filesystem_lookup_or_create((*self_0).fs, ext_c.as_ptr());
@@ -2066,6 +2119,9 @@ unsafe extern "C" fn scan_entry(
     mut self_0: *mut tex_engine,
     mut e: *mut fileentry_t,
 ) -> ::core::ffi::c_int {
+    if missing_file_appeared(self_0, e) {
+        return 0 as ::core::ffi::c_int;
+    }
     if ((*e).saved.level as ::core::ffi::c_uint)
         < FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
         || (*e).fs_stat.st_ino == 0 as __darwin_ino64_t
@@ -2133,6 +2189,8 @@ unsafe extern "C" fn scan_entry(
     if buf.is_null() {
         return -(1 as ::core::ffi::c_int);
     }
+    // TeX took a picture's size from pic_cache, which `seen` does not show.
+    let measured = (*e).pic_cache.type_0 != -(1 as ::core::ffi::c_int);
     (*e).pic_cache.type_0 = -(1 as ::core::ffi::c_int);
     let mut olen: ::core::ffi::c_int = if !(*e).fs_data.is_null() {
         (*(*e).fs_data).len as ::core::ffi::c_int
@@ -2160,7 +2218,7 @@ unsafe extern "C" fn scan_entry(
     );
     tbuf_drop((*e).fs_data);
     (*e).fs_data = buf;
-    return i;
+    return if measured { 0 as ::core::ffi::c_int } else { i };
 }
 pub const NOT_IN_TRANSACTION: ::core::ffi::c_int = -(2 as ::core::ffi::c_int);
 unsafe extern "C" fn rollback_begin(mut self_0: *mut tex_engine) {
@@ -2858,6 +2916,43 @@ mod checkpoint_tests {
             assert_eq!(eng.fence_pos, 1);
             assert_eq!(eng.fences[0].entry, &raw mut entries[4]);
             assert_eq!(eng.fences[1].entry, &raw mut entries[3]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod disk_change_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn a_missing_file_that_appears_and_a_measured_picture_rerun_from_their_start() {
+        unsafe {
+            let file = std::env::temp_dir().join(format!("pitex-disk-change-{}.tex", std::process::id()));
+            let _ = std::fs::remove_file(&file);
+            let path = CString::new(file.to_str().unwrap()).unwrap();
+            let mut eng: tex_engine = std::mem::zeroed();
+            let mut entry: fileentry_t = std::mem::zeroed();
+            entry.path = path.as_ptr();
+            entry.pic_cache.type_0 = -1;
+            entry.seen = INT_MAX;
+            assert_eq!(scan_entry(&raw mut eng, &raw mut entry), -1);
+            std::fs::write(&file, "one two").unwrap();
+            assert_eq!(scan_entry(&raw mut eng, &raw mut entry), 0);
+            // A font that the engine opens itself was there all along.
+            stat(path.as_ptr(), &raw mut entry.fs_stat);
+            assert_eq!(scan_entry(&raw mut eng, &raw mut entry), -1);
+
+            entry.seen = 0;
+            entry.saved.level = FILE_READ;
+            entry.fs_data = tbuf_read_file(path.as_ptr());
+            std::fs::write(&file, "one three").unwrap();
+            assert_eq!(scan_entry(&raw mut eng, &raw mut entry), 5, "text changes at its first new byte");
+            entry.pic_cache.type_0 = 0;
+            std::fs::write(&file, "one threads").unwrap();
+            assert_eq!(scan_entry(&raw mut eng, &raw mut entry), 0, "TeX measured the whole picture");
+            tbuf_drop(entry.fs_data);
+            std::fs::remove_file(&file).unwrap();
         }
     }
 }
