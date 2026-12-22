@@ -69,9 +69,10 @@ produces `Windows/dist/pitex/`:
 - `share/icons/{Adwaita,hicolor}` — the `-symbolic` icon set the UI uses.
 - `share/glib-2.0/schemas` — bundled GTK settings.
 - `share/doc/pitex` — helper and MathJax/font license notices.
-- `etc/fonts/fonts.conf` — a minimal config pointing at `C:\Windows\Fonts`;
-  `main()` exports it as `FONTCONFIG_FILE` before GTK initializes because
-  MSYS2's stock config names `/ucrt64/...` paths that do not exist off-MSYS2.
+- `etc/fonts/fonts.conf` — a minimal config pointing at `C:\Windows\Fonts`,
+  because MSYS2's stock config names `/ucrt64/...` paths that do not exist
+  off-MSYS2. The Fontconfig DLL in `bin/` finds it by itself; exporting
+  `FONTCONFIG_FILE` would hide TeX Live's fonts from XeTeX.
 
 Zip `dist/pitex` to ship it; the folder is portable (no installer, no
 registry writes — default-editor registration only happens when the user

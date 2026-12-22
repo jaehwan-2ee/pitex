@@ -175,7 +175,7 @@ mkdir -p "$DIST/share/icons/hicolor/512x512/apps"
 cp "$HERE/../Linux/packaging/dev.pitex.app.png" "$DIST/share/icons/hicolor/512x512/apps/$PITEX_ICON.png"
 
 # Minimal fontconfig — stock MSYS2 fonts.conf names /ucrt64 paths that do not
-# exist outside MSYS2; main() sets FONTCONFIG_FILE to this file.
+# exist outside MSYS2; the Fontconfig DLL in bin/ reads this file.
 cat > "$DIST/etc/fonts/fonts.conf" <<'EOF'
 <?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
