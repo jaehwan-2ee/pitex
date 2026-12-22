@@ -23,6 +23,12 @@ public struct AgentApprovalItem: Equatable, Sendable {
         self.title = title
         self.detail = detail
     }
+
+    /// The whole command of a shell request. An on-device request names it only in `detail`.
+    public var command: String? {
+        if let toolDetail { return toolDetail.kind == .shell ? toolDetail.command : nil }
+        return kind == "command" && !detail.isEmpty ? detail : nil
+    }
 }
 
 /// FIFO of unanswered approvals, keyed by request id.

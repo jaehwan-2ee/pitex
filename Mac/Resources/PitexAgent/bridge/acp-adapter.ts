@@ -25,7 +25,7 @@ import { accessSync, constants as fsConstants, mkdirSync, mkdtempSync, readFileS
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, posix, resolve, win32 } from "node:path";
 
-import { mergeUsage, promptImages, statsFromUsage, usageEvent, type AdapterHost, type ErrorCode, type Usage, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
+import { mergeUsage, promptImages, SessionGate, statsFromUsage, usageEvent, type AdapterHost, type ErrorCode, type Usage, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
 import type { AcpProfile } from "./acp-profiles.ts";
 import {
   approvalFromPermission,
@@ -192,7 +192,8 @@ export function cliLaunchSpec(
     }
     return {
       command: "cmd.exe",
-      args: ["/d", "/s", "/c", `${quoted} ${cmdArgs.join(" ")}`],
+      // /s strips the first and last quote of the line, so the whole of it gets a pair of its own.
+      args: ["/d", "/s", "/c", `"${quoted} ${cmdArgs.join(" ")}"`],
       windowsVerbatimArguments: true,
     };
   }
@@ -547,6 +548,7 @@ export class AcpAdapter implements CliAdapter {
   /** A prompt is waiting for session/new or the mode check before it is sent. */
   private starting = false;
   private turn = 0;
+  private readonly sessionGate = new SessionGate();
   /** Prompts sent while a turn runs. Each one starts after the turn before it ends. */
   private queue: { message: string; images: PiImage[] }[] = [];
   /** Foreground commands still running in this turn (deferTurnOnRunningTools). */
@@ -698,10 +700,10 @@ export class AcpAdapter implements CliAdapter {
           await this.abort(host, command.id);
           return;
         case "new_session":
-          await this.newSession(host, command.id);
+          await this.sessionGate.run(() => this.newSession(host, command.id));
           return;
         case "switch_session":
-          await this.switchSession(command, host);
+          await this.sessionGate.run(() => this.switchSession(command, host));
           return;
         case "get_messages":
           host.respond(
@@ -822,6 +824,8 @@ export class AcpAdapter implements CliAdapter {
       host.respond("prompt", false, undefined, `${this.displayName} does not accept images.`, command.id);
       return;
     }
+    const opening = this.sessionGate.opening();
+    if (opening) await opening;
     if (this.running || this.starting) {
       this.queue.push({ message, images });
       host.respond("prompt", true, { queued: true }, undefined, command.id);

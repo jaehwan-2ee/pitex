@@ -284,7 +284,8 @@ export function approvalPresentation(
       : kind === "file"
         ? filePath || described || toolName
         : compactToolSummary(toolName, input) || (described ? `${toolName}: ${described}` : toolName);
-  return { kind, title, detail: detail.slice(0, 4000) };
+  // The user approves the whole command, so the card gets all of it.
+  return { kind, title, detail: kind === "command" ? detail : detail.slice(0, 4000) };
 }
 
 /**
@@ -422,12 +423,14 @@ export function toolExecutionFields(name: string, args: Json): { toolName: strin
   return { toolName: name, args: { summary } };
 }
 
-/** Identity of one tool call for "always allow" during this session only. */
+/**
+ * Identity of one tool call for "always allow" during this session only. Empty when the call names
+ * no command, file or address, so one grant can never cover every call of a tool.
+ */
 export function allowKey(toolName: string, input: Record<string, unknown>): string {
   const command = typeof input.command === "string" ? input.command : "";
-  const filePath =
-    typeof input.file_path === "string" ? input.file_path : typeof input.path === "string" ? input.path : "";
-  return `${toolName}\n${command}\n${filePath}`;
+  const target = ["file_path", "path", "notebook_path", "url"].map((key) => input[key]).find((value) => typeof value === "string" && value) ?? "";
+  return command || target ? `${toolName}\n${command}\n${target}` : "";
 }
 
 export interface PermissionChoice {
@@ -467,7 +470,7 @@ export function permissionForDecision(
   const always = choice === "always_allow" && !suppressAlwaysAllow;
   const updatedPermissions = always ? sessionScopedPermissions(suggestions, toolName, input) : undefined;
   return {
-    remember: always,
+    remember: always && rememberKey !== "",
     rememberKey,
     result: {
       behavior: "allow",
@@ -494,14 +497,9 @@ function sessionScopedPermissions(suggestions: unknown, toolName: string, input:
     }
   }
   if (updates.length > 0) return updates;
-  return [
-    {
-      type: "addRules",
-      behavior: "allow",
-      destination: "session",
-      rules: [{ toolName, ...(allowKey(toolName, input) ? { ruleContent: allowKey(toolName, input) } : {}) }],
-    },
-  ];
+  const ruleContent = allowKey(toolName, input);
+  // A rule without content would allow the whole tool.
+  return ruleContent ? [{ type: "addRules", behavior: "allow", destination: "session", rules: [{ toolName, ruleContent }] }] : [];
 }
 
 const SEARCH_TOOLS = new Set(["Grep", "Glob", "WebSearch"]);

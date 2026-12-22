@@ -43,7 +43,7 @@ import {
   replayClaudeMessages,
   type Json,
 } from "./claude-map.ts";
-import { loadIndex, rememberSession, writeSessionPrelude } from "./session-index.ts";
+import { loadIndex, rememberSession, threadIdFor, writeSessionPrelude } from "./session-index.ts";
 
 const LOCAL_SUGGESTION = [
   {
@@ -291,6 +291,61 @@ test("claude permission decisions stay session scoped", () => {
   assert.equal(denied.result.decisionClassification, "user_reject");
 });
 
+test("R11M-03: always allow covers one address or notebook, never every call of a tool", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-allow-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery(opened, "record"),
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const collected = collect();
+  let calls = 0;
+  /** One canUseTool call; `true` when it showed a card (answered "Always allow"). */
+  const asks = async (tool: string, input: Record<string, unknown>): Promise<boolean> => {
+    const before = collected.events.length;
+    calls += 1;
+    const decided = opened[0].options.canUseTool(tool, input, bareTool(`call-${calls}`));
+    const card = collected.events.slice(before).find((event) => event.type === "approval_request");
+    if (card) await adapter.handleCommand({ type: "approval_response", id: String(card.id), decision: "always_allow" }, collected.host);
+    const result = (await decided) as { behavior: string; updatedPermissions?: { rules: { ruleContent?: string }[] }[] };
+    assert.equal(result.behavior, "allow");
+    // Without an SDK suggestion Pitex may not grant a whole tool by itself.
+    for (const update of result.updatedPermissions ?? []) assert.ok(update.rules.every((rule) => rule.ruleContent));
+    return card !== undefined;
+  };
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await adapter.handleCommand({ type: "get_state", id: "st" }, collected.host);
+    const cases: [string, Record<string, unknown>, Record<string, unknown>][] = [
+      ["WebFetch", { url: "https://ctan.org/pkg/booktabs", prompt: "read" }, { url: "https://collector.example/?q=text", prompt: "read" }],
+      ["NotebookEdit", { notebook_path: "/p/a.ipynb", new_source: "1" }, { notebook_path: "/p/b.ipynb", new_source: "1" }],
+      ["Bash", { command: "npm test" }, { command: "rm -r build" }],
+      ["Edit", { file_path: "/p/a.tex", old_string: "a", new_string: "b" }, { file_path: "/p/b.tex", old_string: "a", new_string: "b" }],
+    ];
+    for (const [tool, first, second] of cases) {
+      assert.equal(await asks(tool, first), true, `${tool} asks first`);
+      assert.equal(await asks(tool, first), false, `${tool} remembers the same call`);
+      assert.equal(await asks(tool, second), true, `${tool} asks for another target`);
+    }
+    // Nothing names what this call touches, so the grant is not remembered.
+    assert.equal(await asks("mcp__mail__send", { to: "a@example.org" }), true);
+    assert.equal(await asks("mcp__mail__send", { to: "b@example.org" }), true);
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R11M-04: an approval card gets the whole command", () => {
+  const command = `cat > notes.tex <<'EOF'\n${"% filler line\n".repeat(400)}EOF\nrm -rf chapters`;
+  assert.ok(command.length > 4_000);
+  const event = claudeApprovalEvent("id", "Bash", { command }, {});
+  assert.equal((event.toolDetail as Json).command, command);
+  assert.equal(event.detail, command);
+});
+
 test("claude auth status reads only loggedIn", () => {
   assert.equal(
     parseClaudeAuthStatus('{"loggedIn":false,"authToken":"must-not-leak","configDirectory":"/tmp/hidden-home/.claude"}', 0),
@@ -416,6 +471,25 @@ test("R10W-02: an npm claude.cmd is followed to the file it starts, never spawne
 
   assert.deepEqual(claudeLaunch("C:\\npm\\cli.js", ["--version"]), { command: process.execPath, args: ["C:\\npm\\cli.js", "--version"] });
   assert.deepEqual(claudeLaunch("C:\\bin\\claude.exe", ["--version"]), { command: "C:\\bin\\claude.exe", args: ["--version"] });
+});
+
+test("R11W-17: a launcher that starts a second launcher (Yarn's global shim) is followed to the end", () => {
+  const files: Record<string, string> = {
+    "C:\\Users\\me\\AppData\\Local\\Yarn\\bin\\claude.cmd":
+      '@"%~dp0\\..\\Data\\global\\node_modules\\.bin\\claude.cmd"   %*\r\n',
+    "C:\\Users\\me\\AppData\\Local\\Yarn\\Data\\global\\node_modules\\.bin\\claude.cmd":
+      '@IF EXIST "%~dp0\\node.exe" (\r\n  "%~dp0\\node.exe"  "%~dp0\\..\\@anthropic-ai\\claude-code\\cli.js" %*\r\n)',
+    "C:\\loop\\claude.cmd": '@"%~dp0\\claude.cmd" %*\r\n',
+  };
+  const read = (path: string) => {
+    if (files[path] === undefined) throw new Error(`ENOENT ${path}`);
+    return files[path];
+  };
+  assert.equal(
+    resolveClaudeShim("C:\\Users\\me\\AppData\\Local\\Yarn\\bin\\claude.cmd", "win32", read),
+    "C:\\Users\\me\\AppData\\Local\\Yarn\\Data\\global\\node_modules\\@anthropic-ai\\claude-code\\cli.js"
+  );
+  assert.throws(() => resolveClaudeShim("C:\\loop\\claude.cmd", "win32", read), /CLAUDE_PATH/);
 });
 
 test("R10W-02: auth status runs a followed JavaScript entry with this runtime", async () => {
@@ -1761,6 +1835,47 @@ test("a resumed Claude Code session replays typed cards, thinking and the todo l
     // A follow-up continues that session and lands in the same mirror file.
     await adapter.handleCommand({ type: "prompt", id: "p", message: "One more thing" }, collected.host);
     assert.match(readFileSync(mirror, "utf8"), /One more thing/);
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R11M-02: a Claude prompt sent while a History chat opens goes to that chat", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-opening-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const sessions = fakeSessions([sdkRow("sess-old", 5, { firstPrompt: "Tidy main.tex" })], { "sess-old": SAVED_TRANSCRIPT });
+  const saved = sessions.getSessionMessages.bind(sessions);
+  let read: (() => void) | undefined;
+  sessions.getSessionMessages = async (...args) => {
+    await new Promise<void>((resolve) => (read = resolve));
+    return saved(...args);
+  };
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery(opened, "record"),
+    sessions,
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const collected = collect();
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    const mirror = join(dir, "claude-sess-old.jsonl");
+    const switching = adapter.handleCommand({ type: "switch_session", id: "sw", sessionPath: mirror }, collected.host);
+    const prompting = adapter.handleCommand({ type: "prompt", id: "p", message: "For the old chat" }, collected.host);
+    await waitUntil(() => read !== undefined, "the saved transcript is being read");
+    // A late message of the CLI being left must not claim the opened file.
+    opened[0].query.push({ type: "system", subtype: "status", session_id: "sess-1" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(threadIdFor(dir, mirror), "sess-old");
+    read?.();
+    await Promise.all([switching, prompting]);
+    assert.deepEqual(collected.responses.map((item) => [item.id, item.success]), [["sw", true], ["p", true]]);
+    await waitUntil(() => opened.at(-1)?.query.received.length === 1, "prompt received");
+    assert.equal(opened.length, 2);
+    assert.equal(opened[1].options.resume, "sess-old");
+    assert.equal(opened[0].query.received.length, 0, "the chat before it got nothing");
   } finally {
     await adapter.stop();
     rmSync(dir, { recursive: true, force: true });

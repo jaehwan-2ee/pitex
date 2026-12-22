@@ -555,7 +555,8 @@ export function approvalFromPermission(id: string | number, params: Json, agentN
     id: String(id),
     kind: shape.kind,
     title: shape.title,
-    detail: bounded(detail || `${agentName} wants to use a tool.`, 4_000),
+    // The user approves the whole command, so the card gets all of it.
+    detail: command ? detail : bounded(detail || `${agentName} wants to use a tool.`, 4_000),
     ...(toolDetail.kind !== "other" ? { toolDetail } : {}),
   };
 }

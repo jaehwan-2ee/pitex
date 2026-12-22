@@ -174,7 +174,7 @@ export function patchDiff(hunks: unknown): string {
   return capDiff(out.join("\n"));
 }
 
-/** Drop empty and undefined fields and cap the long texts. */
+/** Drop empty and undefined fields and cap the long texts. A command stays whole: an approval card shows it. */
 export function cleanDetail(detail: ToolDetail): ToolDetail {
   const out: Json = {};
   for (const [key, value] of Object.entries(detail)) {
@@ -185,7 +185,6 @@ export function cleanDetail(detail: ToolDetail): ToolDetail {
   if (typeof out.oldText === "string") out.oldText = bounded(out.oldText, TEXT_CAP);
   if (typeof out.newText === "string") out.newText = bounded(out.newText, TEXT_CAP);
   if (typeof out.diff === "string") out.diff = capDiff(out.diff);
-  if (typeof out.command === "string") out.command = bounded(out.command, TEXT_CAP);
   return out as unknown as ToolDetail;
 }
 

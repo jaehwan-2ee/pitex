@@ -53,6 +53,23 @@ final class AgentApprovalCardTests: XCTestCase {
         XCTAssertEqual(legacy, AgentApprovalItem(id: "1", kind: "command", title: "Approval", detail: ""))
     }
 
+    /// R11M-04: the card shows the end of a long command too, not only its first 4,000 characters.
+    func testAShellCardKeepsTheWholeCommand() {
+        let command = "cat > notes.tex <<'EOF'\n" + String(repeating: "% filler line\n", count: 400) + "EOF\nrm -rf chapters"
+        XCTAssertGreaterThan(command.count, 4_000)
+        let bridged = AgentApprovalItem(event: [
+            "id": "c", "kind": "command", "title": "Run command", "detail": command,
+            "toolDetail": ["kind": "shell", "command": command],
+        ])
+        XCTAssertEqual(bridged.command, command)
+        let onDevice = AgentApprovalItem(event: ["id": "a", "kind": "command", "title": "Run command", "detail": command])
+        XCTAssertEqual(onDevice.command, command)
+        let edit = AgentApprovalItem(event: [
+            "id": "e", "kind": "file", "title": "Edit files", "detail": "a.tex", "toolDetail": ["kind": "edit", "path": "a.tex"],
+        ])
+        XCTAssertNil(edit.command)
+    }
+
     func testAnswersCarryTheActionTheAnswersAndTrimmedFeedback() {
         let keep = AgentApprovalAction(id: "keep_planning", label: "Keep planning", allows: false)
         let wire = AgentApprovalAnswer.action(keep, legacy: false, message: "  Also the abstract. ").wireFields

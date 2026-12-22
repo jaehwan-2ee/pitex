@@ -1765,10 +1765,16 @@ private struct AgentApprovalCard: View {
 
     @ViewBuilder
     private var toolBody: some View {
-        if let tool = approval.toolDetail, tool.kind == .shell, let command = tool.command {
-            Text(verbatim: "$ " + command)
-                .font(monoFont)
-                .textSelection(.enabled)
+        if let command = approval.command {
+            // Whole and scrollable: the user approves every line of it.
+            ScrollView {
+                Text(verbatim: "$ " + command)
+                    .font(monoFont)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 220)
+            .fixedSize(horizontal: false, vertical: true)
         } else if let tool = approval.toolDetail, tool.kind == .edit || tool.kind == .write, let diff = tool.diff {
             Text(verbatim: tool.displayPath(root: projectRoot))
                 .font(monoFont)

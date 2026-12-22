@@ -51,7 +51,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { promptImages, statsFromUsage, type AdapterHost, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
+import { promptImages, SessionGate, statsFromUsage, type AdapterHost, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
 import {
   allowKey,
   cancelOpenTools,
@@ -384,6 +384,7 @@ export function findClaude(env: NodeJS.ProcessEnv, platform = process.platform):
  * (EINVAL, CVE-2024-27980), and the SDK passes JSON arguments a cmd.exe line
  * cannot carry. An npm install leaves only such a shim, so follow it to the
  * file it starts: the last `"%dp0%\…"` path in it (npm's cmd-shim format).
+ * Yarn's global shim starts a second one, so follow that too.
  * Elsewhere, and for any other file, the binary is returned as it is.
  */
 export function resolveClaudeShim(
@@ -391,19 +392,22 @@ export function resolveClaudeShim(
   platform = process.platform,
   read: (path: string) => string = (path) => readFileSync(path, "utf8")
 ): string {
-  if (platform !== "win32" || !/\.(cmd|bat)$/i.test(binary)) return binary;
-  let text = "";
-  try {
-    text = read(binary);
-  } catch {
-    // Reported below like a shim without a target.
+  if (platform !== "win32") return binary;
+  let path = binary;
+  for (let hops = 0; hops < 5; hops += 1) {
+    if (!/\.(cmd|bat)$/i.test(path)) return path;
+    let text = "";
+    try {
+      text = read(path);
+    } catch {
+      // Reported below like a shim without a target.
+    }
+    const targets = [...text.matchAll(/"%~?dp0%?\\([^"%]+)"/gi)].map((match) => match[1]);
+    const target = targets.at(-1);
+    if (!target || /^node\.exe$/i.test(target)) break;
+    path = win32.join(win32.dirname(path), target);
   }
-  const targets = [...text.matchAll(/"%~?dp0%?\\([^"%]+)"/gi)].map((match) => match[1]);
-  const target = targets.at(-1);
-  if (!target || /^node\.exe$/i.test(target)) {
-    throw new Error(`Claude Code at ${binary} is a launcher Pitex cannot follow. Set CLAUDE_PATH to its claude.exe or cli.js.`);
-  }
-  return win32.join(win32.dirname(binary), target);
+  throw new Error(`Claude Code at ${binary} is a launcher Pitex cannot follow. Set CLAUDE_PATH to its claude.exe or cli.js.`);
 }
 
 /** A JavaScript entry (a followed npm shim) runs with this process's runtime, as the SDK runs it with node or bun. */
@@ -582,6 +586,7 @@ export class ClaudeAdapter implements CliAdapter {
   /** A rewound conversation resumes at this message until the next prompt branches from it. */
   private resumeAt: string | null = null;
   private rememberedRecord: string | null = null;
+  private readonly sessionGate = new SessionGate();
   private readonly deps: ClaudeAdapterDeps;
 
   constructor(deps: ClaudeAdapterDeps = {}) {
@@ -632,10 +637,10 @@ export class ClaudeAdapter implements CliAdapter {
           await this.abort(host, command.id);
           return;
         case "new_session":
-          await this.newSession(host, command.id);
+          await this.sessionGate.run(() => this.newSession(host, command.id));
           return;
         case "switch_session":
-          await this.switchSession(command, host);
+          await this.sessionGate.run(() => this.switchSession(command, host));
           return;
         case "get_messages":
           host.respond("get_messages", true, this.messagesData(), undefined, command.id);
@@ -873,6 +878,8 @@ export class ClaudeAdapter implements CliAdapter {
       return;
     }
     const images = promptImages(command);
+    const opening = this.sessionGate.opening();
+    if (opening) await opening;
     if (!this.query || !this.pump) await this.openQuery(this.sessionId);
     if (!this.pump) throw new Error(CLAUDE_MISSING);
     this.noteUserMessage(message);
@@ -960,6 +967,8 @@ export class ClaudeAdapter implements CliAdapter {
 
   private async openSession(sessionPath: string, threadId: string): Promise<void> {
     this.endOpenTurnAsCanceled();
+    // A late message of the old CLI must not put its session id on this file.
+    this.closeActiveQuery();
     this.allowKeys.clear();
     this.sessionPath = sessionPath;
     this.sessionId = threadId;
