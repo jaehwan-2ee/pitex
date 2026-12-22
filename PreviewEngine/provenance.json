@@ -435,7 +435,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/driver/engine_tex.rs",
-   "sha256": "11f6931011e8bf9f10836d06b4acad40b45192aeee1c6c480cf4ad5eaa533730",
+   "sha256": "148d5372f2ffa52f83780b6f26f11660f955483fd180faaa4010013b749813aa",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -503,7 +503,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/linux/driver/main.rs",
-   "sha256": "bc7ecfd68c2a11eea95afa17e29b5bc8f695854f57aaf59e661fea094e44e1ac",
+   "sha256": "8db158aa7674e06ee88abfec43d575029c62fd2e8388da13d9647ac8d61f6a96",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/main.c",
@@ -660,7 +660,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/xetex/common/texlive_provider.rs",
-   "sha256": "3e0b5fe1d4973328d6f489e43f178e8a2fb569d81272284c21c184a96b5a0379",
+   "sha256": "bd98526eb210ca785724b245ba818e1962acf73b7c316aeedf323bdf24bb8db8",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "xetex/common/texlive_provider.c",
@@ -948,7 +948,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/xetex/engine/xetex_xetex0.rs",
-   "sha256": "60b67a42afecc9a00cddd7b7c464893e991075b4e1c318b46dbc81fb6307e98f",
+   "sha256": "48cb50b71a387f0162352e170ab8858b0e01bb59d573a53422b2191f160c57dc",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "xetex/engine/xetex-xetex0.c",
@@ -1044,7 +1044,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/driver/engine_tex.rs",
-   "sha256": "b58d33df39e82a456610585df7cf5560d924dad18bc840fc02629e4ffc0e56d0",
+   "sha256": "17826e72fff2db4e16d437d857c6e25acd3c14cdd3db4ed92300a090385f4cee",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -1112,7 +1112,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/driver/main.rs",
-   "sha256": "29a4a484398dd3fefb076e29192ca6706f8beb2cb2f7244c7502c93bce582103",
+   "sha256": "dfec4864082dfce7de7f004bafd9c9a94fd1eb8fdd831384fff6ca8eeb579ceb",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/main.c",
@@ -1269,7 +1269,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/xetex/common/texlive_provider.rs",
-   "sha256": "3e9954a1afd5b3b92debfae45f7f8ebc3b00ee9a71aa21c1038b7878c217a2e9",
+   "sha256": "06c530e617d3020fe02176e07d6d6a0682616f36a6127744555e1b2f1f21c652",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "xetex/common/texlive_provider.c",
@@ -1557,7 +1557,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/xetex/engine/xetex_xetex0.rs",
-   "sha256": "e4e0e88d7f773813896b31c879c649acd71cd9a7de12e5c13940cbc0deb8491f",
+   "sha256": "752cac032071fdd3f01eee71b68836f04d0f7968db373e01e0b3daa9224104a4",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "xetex/engine/xetex-xetex0.c",
@@ -1676,7 +1676,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/bibtex_style.rs",
-   "sha256": "035a80b9aa7083e0d13f8ac36ddbbf67401f540db4ac20185765e32e740c4612"
+   "sha256": "ac31003c675183f5c3eb97032eabda958dc9160d42a1430268c4345bddebf5c8"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
@@ -1694,7 +1694,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/embedded_aux.rs",
-   "sha256": "ce6300f171d0811f3471df07e6707b6cdd378ea38b4b71df03fc049c95268a6c"
+   "sha256": "e0870f6f67b4334a3daab5ef0e0d85076c381224a0d4b2a305a09a481d36083e"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
@@ -1829,13 +1829,13 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/lsr_cache.rs",
-   "sha256": "8055c817c5cb52f6d75dccf9bdc2185666d0d06e8796d66ee5153b345406ae6d"
+   "sha256": "e2c0648e1944ad09a9656c843c204fdfbb728bfd219c7706a023386023a3af3a"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/lsr_cache_tests.rs",
-   "sha256": "c28f1391e70f61786ff875a21622214715048d2b68fdc9c223189eb215a245eb"
+   "sha256": "042c37c6fdc20e8edc305ef19f9edd96db81276a5156cb15aa524327fa5b6bd1"
   },
   {
    "license_in_file": "MIT/X11 (SIL International)",
@@ -1910,7 +1910,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/postscript.rs",
-   "sha256": "442e816145a5d89b469f303f25114ee2ab9a1a39b81719cdc07a6005d7809269"
+   "sha256": "0c7558e97e472107f54cd4db4982a59d020e75da7993338a350447e180cf7638"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
