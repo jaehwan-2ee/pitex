@@ -549,6 +549,7 @@ public actor BuildOrchestrator {
                     // R6M-26: latexmk runs with -cd in the main source's folder,
                     // so TeX reports log paths relative to stageSourceDir.
                     active?.parser.setWorkingDirectory(isLatexmk ? stageSourceDir : target.projectRoot)
+                    active?.logDirectory = isLatexmk ? stageSourceDir : target.projectRoot
                     let request = BuildProcessRequest(
                         buildID: id,
                         stageIndex: index,
@@ -579,6 +580,7 @@ public actor BuildOrchestrator {
                         : target.projectRoot.appendingPathComponent(path, isDirectory: true)
                 }
                 active?.parser.setWorkingDirectory(customWorkingDir)
+                active?.logDirectory = customWorkingDir
                 let request = BuildProcessRequest(
                     buildID: id,
                     stageIndex: 0,
@@ -632,6 +634,49 @@ public actor BuildOrchestrator {
             let lifecycle = BuildLifecycle.failed(exitCode: failureExitCode(stageFailure), finishedAtMilliseconds: nowMilliseconds())
             _ = await finish(id: id, lifecycle: lifecycle, disposition: disposition, eventHandler: eventHandler)
             throw stageFailure!
+        }
+        // R11M-09: TeX's "no pages", or a PDF it wrote elsewhere, with the
+        // file from before the build still at the output is the old paper,
+        // not this run's; a latexmk run with nothing to do keeps its PDF.
+        let noPages = active?.noPages == true
+        let reportedElsewhere = active?.reportedOutputPDF.flatMap { reported -> URL? in
+            let resolved = reported.standardizedFileURL.resolvingSymlinksInPath()
+            return resolved != outputURL.standardizedFileURL.resolvingSymlinksInPath()
+                && FileStamp.regularFile(resolved) != nil ? resolved : nil
+        }
+        if noPages || reportedElsewhere != nil {
+            let outputExists = fileManager.fileExists(atPath: outputURL.path)
+            let isUnchanged = preexistingPDF.exists ? unchanged(preexistingPDF, at: outputURL) : !outputExists
+            if let reportedElsewhere, !outputExists || isUnchanged {
+                let disposition = try await restoreForBuild(
+                    id: id,
+                    previous: &preexistingPDF,
+                    syncTeX: preexistingSyncTeX,
+                    outputURL: outputURL,
+                    ownership: ownership,
+                    eventHandler: eventHandler
+                )
+                let lifecycle = BuildLifecycle.failed(exitCode: nil, finishedAtMilliseconds: nowMilliseconds())
+                _ = await finish(id: id, lifecycle: lifecycle, disposition: disposition, eventHandler: eventHandler)
+                let root = target.projectRoot.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+                let shown = reportedElsewhere.path.hasPrefix(root) ? String(reportedElsewhere.path.dropFirst(root.count)) : reportedElsewhere.path
+                throw BuildOrchestratorError.processError(
+                    "Build succeeded, but output was written to \(shown) instead of \(target.outputPDFPath)."
+                )
+            }
+            if noPages && isUnchanged {
+                let disposition = try await restoreForBuild(
+                    id: id,
+                    previous: &preexistingPDF,
+                    syncTeX: preexistingSyncTeX,
+                    outputURL: outputURL,
+                    ownership: ownership,
+                    eventHandler: eventHandler
+                )
+                let lifecycle = BuildLifecycle.failed(exitCode: nil, finishedAtMilliseconds: nowMilliseconds())
+                _ = await finish(id: id, lifecycle: lifecycle, disposition: disposition, eventHandler: eventHandler)
+                throw BuildOrchestratorError.missingPDF
+            }
         }
         // Above the cap the PDF stays on disk and no bytes are kept. An
         // empty or non-%PDF file is no PDF (MAC-23, R6M-84).
@@ -805,6 +850,20 @@ public actor BuildOrchestrator {
     }
 
     private func scanProvenanceLine(_ line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.lowercased().contains("no pages of output.") { active?.noPages = true }
+        // Where TeX, or latexmk finding nothing to do, says the PDF is (R11M-09).
+        var reported: Substring?
+        let written = "Output written on ", upToDate = "Latexmk: All targets ("
+        if trimmed.hasPrefix(written), let end = trimmed.range(of: " (", options: .backwards) {
+            reported = trimmed[..<end.lowerBound].dropFirst(written.count)
+        } else if trimmed.hasPrefix(upToDate), let end = trimmed.range(of: ") are up-to-date") {
+            let path = trimmed[..<end.lowerBound].dropFirst(upToDate.count)
+            if !path.contains(" ") { reported = path }
+        }
+        if let raw = reported?.trimmingCharacters(in: CharacterSet(charactersIn: "\" ")), !raw.isEmpty, let directory = active?.logDirectory {
+            active?.reportedOutputPDF = raw.hasPrefix("/") ? URL(fileURLWithPath: raw) : directory.appendingPathComponent(raw)
+        }
         guard let outputName = active?.outputPDFName, !outputName.isEmpty else { return }
         func matchesOutput(_ raw: Substring) -> Bool {
             let trimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "'\"")))
@@ -1387,6 +1446,12 @@ public actor BuildOrchestrator {
         var currentStageIsLatexmk = false
         var latexmkMovedOutput = false
         var loggedOutputWritten = false
+        /// Where the running stage's log names relative paths from.
+        var logDirectory: URL?
+        /// TeX said it wrote no pages.
+        var noPages = false
+        /// The last PDF TeX or latexmk named in the log.
+        var reportedOutputPDF: URL?
     }
 
     private struct IssueKey: Hashable, Sendable {

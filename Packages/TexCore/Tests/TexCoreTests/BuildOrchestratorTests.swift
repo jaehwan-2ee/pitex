@@ -1410,6 +1410,89 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: synctexURL), Data("synctex-v1".utf8))
     }
 
+    /// R11M-09: TeX wrote no pages and the PDF is the one from before the
+    /// build, so the build has no PDF; latexmk finding nothing to do keeps it.
+    func testNoPagesWithTheOldPDFIsNoPDFButNothingToDoIsASuccess() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let executor = FakeExecutor(behaviors: [
+            .success(chunks: [], pdf: Data("%PDF-old".utf8)),
+            .success(chunks: [chunk("No pages of output.\nTranscript written on main.log.\n")], pdf: nil),
+            .success(chunks: [chunk("Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n")], pdf: nil),
+        ])
+        let orchestrator = BuildOrchestrator(executor: executor)
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.latexmk))
+        _ = try await orchestrator.build(id: try BuildID(rawValue: "old"))
+
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "no-pages"))) {
+            XCTAssertEqual($0 as? BuildOrchestratorError, .missingPDF)
+        }
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-old".utf8))
+
+        let outcome = try await orchestrator.build(id: try BuildID(rawValue: "up-to-date"))
+        XCTAssertEqual(outcome.lifecycle.exitCode, 0)
+    }
+
+    /// R11M-09: a PDF written to another folder (`$out_dir`) is not this
+    /// build's output: the build fails naming where it went, whether or not
+    /// an old PDF is at the output.
+    func testAPDFWrittenElsewhereFailsTheBuild() async throws {
+        for hasOldPDF in [true, false] {
+            let fixture = try Fixture()
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            if hasOldPDF { try Data("%PDF-old".utf8).write(to: fixture.outputURL) }
+            let elsewhere = fixture.resolved("build/main.pdf")
+            try FileManager.default.createDirectory(at: elsewhere.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("%PDF-new".utf8).write(to: elsewhere)
+            let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+                .success(chunks: [chunk("Output written on build/main.pdf (1 page, 8 bytes).\n")], pdf: nil),
+            ]))
+            try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.latexmk))
+            await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "outdir"))) {
+                XCTAssertEqual($0 as? BuildOrchestratorError,
+                               .processError("Build succeeded, but output was written to build/main.pdf instead of main.pdf."), "old PDF \(hasOldPDF)")
+            }
+            XCTAssertEqual(try? Data(contentsOf: fixture.outputURL), hasOldPDF ? Data("%PDF-old".utf8) : nil)
+        }
+    }
+
+    /// R11M-09 with the installed latexmk: a LuaLaTeX run that prints no
+    /// page and a `.latexmkrc` `$out_dir` both leave the old PDF in place,
+    /// and neither build succeeds on it.
+    func testRealLatexmkWithoutANewPDFFails() async throws {
+        let searchPath = "/Library/TeX/texbin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+        for tool in ["latexmk", "lualatex", "pdflatex"] where !searchPath.split(separator: ":").contains(where: {
+            FileManager.default.isExecutableFile(atPath: "\($0)/\(tool)")
+        }) { throw XCTSkip("\(tool) is not installed") }
+        let paper = "\\documentclass{article}\\begin{document}Paper\\end{document}\n"
+        for (name, stage, second, rc) in [
+            ("zero pages", BuildToolStage.latexmkLuaLaTeX, "\\documentclass{article}\\begin{document}\\end{document}\n", nil),
+            ("out_dir", BuildToolStage.latexmk, paper.replacingOccurrences(of: "Paper", with: "Revised"), "$out_dir = 'build';\n"),
+        ] as [(String, BuildToolStage, String, String?)] {
+            let fixture = try Fixture()
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            try Data(paper.utf8).write(to: fixture.sourceURL)
+            let orchestrator = BuildOrchestrator(executor: RunnerExecutor(searchPath: searchPath))
+            try await orchestrator.select(target: fixture.target, pipeline: .singlePass(stage))
+            _ = try await orchestrator.build(id: try BuildID(rawValue: "first"))
+            let old = try Data(contentsOf: fixture.outputURL)
+            if let rc { try Data(rc.utf8).write(to: fixture.root.appendingPathComponent(".latexmkrc")) }
+            try Data(second.utf8).write(to: fixture.sourceURL)
+            do {
+                _ = try await orchestrator.build(id: try BuildID(rawValue: "second"))
+                XCTFail("\(name): the build succeeded on the old PDF")
+            } catch {}
+            XCTAssertEqual(try Data(contentsOf: fixture.outputURL), old, name)
+            // Building again without a change: latexmk has nothing to do.
+            if rc == nil {
+                try Data(paper.utf8).write(to: fixture.sourceURL)
+                _ = try await orchestrator.build(id: try BuildID(rawValue: "third"))
+                let outcome = try await orchestrator.build(id: try BuildID(rawValue: "unchanged"))
+                XCTAssertEqual(outcome.lifecycle.exitCode, 0, name)
+            }
+        }
+    }
+
     /// R11M-38: a SyncTeX file too large to keep in memory is left as the
     /// build found it when the build fails, not deleted as if it had been absent.
     func testFailedBuildLeavesASyncTeXCompanionOverTheCapInPlace() async throws {
@@ -1533,7 +1616,7 @@ private func restoreFiles(next output: URL) throws -> [String] {
 }
 
 /// The macOS executor's launch path: the real runner, an engine-less PATH,
-/// and a spawn failure reported as the engine message.
+/// a spawn failure reported as the engine message, and the output streamed.
 private struct RunnerExecutor: BuildProcessExecuting {
     let searchPath: String
 
@@ -1550,7 +1633,11 @@ private struct RunnerExecutor: BuildProcessExecuting {
                     environment: .inherit(overrides: ["PATH": searchPath])
                 ),
                 projectRoot: request.projectRoot,
-                sourceDirectory: request.sourceDirectory
+                sourceDirectory: request.sourceDirectory,
+                outputHandler: { chunk in
+                    await output(BuildProcessOutput(
+                        channel: chunk.channel == .standardOutput ? .standardOutput : .standardError, bytes: chunk.bytes))
+                }
             )
             guard case let .exited(code) = result.termination else { return BuildProcessResult(exitCode: 1) }
             return BuildProcessResult(exitCode: code)
