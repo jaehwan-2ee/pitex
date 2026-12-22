@@ -63,6 +63,29 @@ final class AgentToolDetailTests: XCTestCase {
         XCTAssertNil(shell.badge(phrase: phrase))
     }
 
+    /// R11L-99: a shell card names the folder only when the command leaves the project folder.
+    func testACommandNamesAFolderOtherThanTheProject() throws {
+        func folder(_ cwd: String?, root: URL?) -> String? {
+            var tool = AgentToolDetail(kind: .shell)
+            tool.cwd = cwd
+            return tool.otherFolder(root: root)
+        }
+        XCTAssertNil(folder(nil, root: root))
+        for same in ["/p", "/p/", "/p/chapters/..", ".", "./"] { XCTAssertNil(folder(same, root: root), same) }
+        for other in ["/", "/home/me", "/p/chapters", "/project", "chapters", ".."] { XCTAssertEqual(folder(other, root: root), other) }
+        XCTAssertEqual(folder("/p", root: nil), "/p", "no project open: the folder is always named")
+
+        let real = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-cwd-\(UUID().uuidString)")
+        let link = real.appendingPathExtension("link")
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: false)
+        defer {
+            try? FileManager.default.removeItem(at: link)
+            try? FileManager.default.removeItem(at: real)
+        }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        XCTAssertNil(folder(real.path, root: link), "the same folder through a link")
+    }
+
     func testAnUntypedUpdateNeverReplacesATypedKind() throws {
         var detail = try XCTUnwrap(AgentToolDetail(["kind": "edit", "path": "/p/a.tex"]))
         detail.merge(try XCTUnwrap(AgentToolDetail(["kind": "other", "label": "edit"])))

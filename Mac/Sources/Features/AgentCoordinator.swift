@@ -1714,10 +1714,8 @@ final class AgentCoordinator: ObservableObject {
         for message in messages {
             switch message["role"] as? String {
             case "user":
-                let text = Self.userPromptText(message)
-                if !text.isEmpty {
-                    entries.append(AgentTranscriptEntry(role: .user, title: "You", text: text))
-                }
+                // Also a prompt with images only: Fork and Rewind count the rows as the backend does.
+                entries.append(AgentTranscriptEntry(role: .user, title: "You", text: Self.userPromptText(message)))
             case "assistant":
                 // The model that wrote it, when the backend saved one (Claude), not the picker's alias.
                 let title = (message["modelName"] as? String).flatMap { $0.isEmpty ? nil : "Pitex Agent · \($0)" } ?? assistantTitle
@@ -2394,7 +2392,7 @@ final class AgentCoordinator: ObservableObject {
             droppedPrompts = 0
             transcript = transcriptEntries(from: messages)
             // Prompts the history limit left out still count for Fork and Rewind.
-            let prompts = messages.filter { $0["role"] as? String == "user" && !Self.userPromptText($0).isEmpty }.count
+            let prompts = messages.filter { $0["role"] as? String == "user" }.count
             droppedPrompts = max(0, prompts - transcript.filter { $0.role == .user }.count)
             if let notice = noticeAfterReload {
                 noticeAfterReload = nil

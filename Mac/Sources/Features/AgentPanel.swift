@@ -1100,9 +1100,16 @@ private struct AgentEntryRow: View {
                 Spacer(minLength: 32)
                 messageMenuButton
                 VStack(alignment: .trailing, spacing: 6) {
-                    Text(verbatim: entry.text)
-                        .font(.system(size: fontSize))
-                        .textSelection(.enabled)
+                    if entry.text.isEmpty, entry.images.isEmpty {
+                        // A reopened chat keeps no picture of an image-only prompt.
+                        Text("assistant.image.label")
+                            .font(.system(size: fontSize))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(verbatim: entry.text)
+                            .font(.system(size: fontSize))
+                            .textSelection(.enabled)
+                    }
                     if !entry.images.isEmpty {
                         HStack(spacing: 6) {
                             ForEach(entry.images) { image in
@@ -1515,6 +1522,12 @@ private struct AgentToolCard: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if let folder = tool.otherFolder(root: projectRoot) {
+                Text(verbatim: folder)
+                    .font(monoFont)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
         case .edit, .write:
             if let diff = tool.diff {
                 diffView(diff)
@@ -1775,6 +1788,12 @@ private struct AgentApprovalCard: View {
             }
             .frame(maxHeight: 220)
             .fixedSize(horizontal: false, vertical: true)
+            if let folder = approval.toolDetail?.otherFolder(root: projectRoot) {
+                Text(verbatim: folder)
+                    .font(monoFont)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
         } else if let tool = approval.toolDetail, tool.kind == .edit || tool.kind == .write, let diff = tool.diff {
             Text(verbatim: tool.displayPath(root: projectRoot))
                 .font(monoFont)

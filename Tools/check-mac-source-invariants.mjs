@@ -331,6 +331,8 @@ function functionBodyRule() {
     [app, 'addTodo', [/\beditableTextView\b/, /NSRange\(location:\s*textView\.selectedRange\(\)\.location,\s*length:\s*0\)/, /replaceCharacters\(in:\s*caret\b/], null, 'R11M-29: the TODO + button replaced the selected text'],
     ['Mac/Sources/Features/EditorFolding.swift', 'attach', [/revealEditedLines\(\)/, /recomputeTask\s*=\s*Task/], null, 'R11M-30: Backspace at the start of the line below a folded block hid that line and the caret'],
     ['Mac/Sources/Features/EditorFolding.swift', 'revealEditedLines', [/hidesRange\(/, /reveal\(carets\)/], null, 'R11M-30: Backspace at the start of the line below a folded block hid that line and the caret'],
+    ['Mac/Sources/Features/AgentCoordinator.swift', 'transcriptEntries', [/case "user":\s*entries\.append\(/], null, 'R11L-39: a reopened chat dropped image-only prompts, so Fork and Rewind sent another prompt count than the backend\'s and were refused'],
+    ['Mac/Sources/Features/AgentCoordinator.swift', 'handleResponse', [/let\s+prompts\s*=\s*messages\.filter\s*\{\s*\$0\["role"\]\s*as\?\s*String\s*==\s*"user"\s*\}\.count/], null, 'R11L-39: a reopened chat dropped image-only prompts, so Fork and Rewind sent another prompt count than the backend\'s and were refused'],
     [app, 'countWords', [/split\(whereSeparator:\s*\\\.isWhitespace\)/], null, 'R11M-31: a CRLF is one Character, so splitting at "\\n" counted the words around it as one'],
   ];
   for (const [file, name, must, mustNot, reason] of checks) {
@@ -353,6 +355,9 @@ function propertyRule() {
     ['Mac/Sources/Features/PiAgentProcess.swift', /static\s+var\s+directory:\s*URL\s*\{\s*PiPaths\.managedDirectory\.appendingPathComponent\("node"/, 'R11M-36: with PI_CODING_AGENT_DIR set, installing Node deleted the user\'s node folder beside it'],
     ['Mac/Sources/Features/PiAuthStore.swift', /var\s+managedDirectory:\s*URL\s*\{[\s\S]*?"PI_CODING_AGENT_DIR"[\s\S]*?agentDirectory\.appendingPathComponent\("\.pitex-managed"/, 'R11M-36: with PI_CODING_AGENT_DIR set, installing Node deleted the user\'s node folder beside it'],
     ['Mac/Sources/Features/AgentPanel.swift', /if\s+let\s+command\s*=\s*approval\.command\s*\{\s*ScrollView\s*\{/, 'R11M-04: the approval card cut a long command without saying so; it shows the whole command in a scroll area'],
+    ['Mac/Sources/Features/AgentPanel.swift', /if\s+let\s+folder\s*=\s*approval\.toolDetail\?\.otherFolder\(root:\s*projectRoot\)\s*\{\s*Text\(verbatim:\s*folder\)/, 'R11L-99: the approval card did not say that a command runs outside the project folder'],
+    ['Mac/Sources/Features/AgentPanel.swift', /if\s+let\s+folder\s*=\s*tool\.otherFolder\(root:\s*projectRoot\)\s*\{\s*Text\(verbatim:\s*folder\)/, 'R11L-99: the tool card did not say that a command ran outside the project folder'],
+    ['Mac/Sources/Features/AgentPanel.swift', /if\s+entry\.text\.isEmpty,\s*entry\.images\.isEmpty\s*\{\s*Text\("assistant\.image\.label"\)/, 'R11L-39: a reopened image-only prompt was an empty bubble'],
   ];
   for (const [file, re, reason] of checks) if (!re.test(code(file))) fail('property', file, `no match for ${re}`, reason);
 }
