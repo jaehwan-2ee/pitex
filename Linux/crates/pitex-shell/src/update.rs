@@ -1,9 +1,9 @@
 //! Self-update — check GitHub Releases for a newer tag, download the
 //! platform asset, and hand it to the platform installer.
 //!
-//! `curl` does the HTTP work on every platform (it ships with
-//! ubuntu-standard, macOS, and Windows 10+), so the feature needs no extra
-//! crate and follows the same process-run model as the rest of the app.
+//! `curl` does the HTTP work on every platform (the .deb depends on it;
+//! macOS and Windows 10+ ship it), so the feature needs no extra crate and
+//! follows the same process-run model as the rest of the app.
 //! Everything here is blocking — callers always run it on a worker thread,
 //! never the GTK main loop.
 
