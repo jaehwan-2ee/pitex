@@ -7445,6 +7445,9 @@ impl WorkspaceModel {
         if let Some(pinned) = self.pinned_build_target.clone() {
             if let Some(new_pinned) = remap_path(&pinned) {
                 self.pinned_build_target = Some(new_pinned);
+                // The helper session runs under the main's old name.
+                self.invalidate_live();
+                self.reset_embedded_context_for_target_change();
             }
         }
 
@@ -8078,14 +8081,14 @@ impl WorkspaceModel {
             .into_iter()
             .filter_map(|(path, hash, text)| Some((path, hash, text?)))
             .collect();
-        let build_command = store.settings.build.build_command(&self.build_command_text);
+        let program = self.exact_equation_profile(store).map(|profile| profile.engine.raw_value());
         let outcome = self.embedded.flush(crate::embedded_preview::UpdateContext {
             root: &root,
             main_relative: &main,
             buffers,
             identity,
             sink,
-            program: crate::embedded_preview::preview_program(build_command),
+            program,
         });
         // A skipped flush gets no `idle` reply: bind SyncTeX here, as the `idle` outcome would.
         if outcome == crate::embedded_preview::FlushOutcome::Skipped && self.displaying_editing_preview() {
