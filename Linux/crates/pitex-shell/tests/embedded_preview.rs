@@ -76,9 +76,10 @@ struct Fixture {
 impl Fixture {
     fn open(tag: &str, command: &str) -> Self {
         let dir = TempDir::new(tag);
+        // The build commands copy the source as the "PDF": it needs the header.
         std::fs::write(
             dir.join("main.tex"),
-            "\\documentclass{article}\n\\begin{document}\nhello\n\\end{document}\n",
+            "%PDF\n\\documentclass{article}\n\\begin{document}\nhello\n\\end{document}\n",
         )
         .unwrap();
         let mut store = SettingsStore::new(Preferences::standard());

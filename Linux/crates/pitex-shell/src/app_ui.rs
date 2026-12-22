@@ -8683,6 +8683,7 @@ impl AppState {
                     let session = opened.session.clone();
                     self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
                     self.model.apply_open(&mut self.store, opened);
+                    self.sync_build_entries();
                     self.attach_session(session);
                     self.install_watchers();
                     self.refresh_phase();

@@ -134,9 +134,10 @@ impl Fixture {
     /// `open` plus `extra` project files written before the scan.
     fn open_with(tag: &str, main: &str, command: &str, extra: &[(&str, &str)]) -> Self {
         let dir = TempDir::new(tag);
+        // Most commands here copy the source as the "PDF": it needs the header.
         write(
             &dir.join(main),
-            "\\documentclass{article}\n\\begin{document}\nhello\n\\end{document}\n",
+            "%PDF\n\\documentclass{article}\n\\begin{document}\nhello\n\\end{document}\n",
         );
         for (path, text) in extra {
             write(&dir.join(path), text);
@@ -264,6 +265,10 @@ fn live_compile_scenarios() {
     low_power_floors_both_preview_windows();
     a_failed_build_keeps_its_output();
     closing_the_project_drops_its_build_diagnostics();
+    each_project_opens_with_its_own_commands();
+    closing_the_project_ends_its_build();
+    the_tectonic_preset_builds_a_file_with_any_name();
+    a_live_run_without_a_main_document_leaves_the_console_alone();
 }
 
 /// A failed compiler run keeps the output it streamed, the failure text
@@ -323,6 +328,121 @@ fn closing_the_project_drops_its_build_diagnostics() {
     let _ = fx.finish_next();
     assert!(has_main_issue(&fx.model), "{:?}", fx.model.build_issues);
     assert!(fx.model.build_log_text.contains("Undefined control sequence."));
+}
+
+/// A project folder with `main.tex` and nothing else.
+fn small_project(tag: &str) -> TempDir {
+    let dir = TempDir::new(tag);
+    write(&dir.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n");
+    dir
+}
+
+fn open_project(fx: &mut Fixture, root: &Path) {
+    fx.model.open(root.to_path_buf(), fx.tx.clone());
+    loop {
+        match fx.rx.recv_timeout(Duration::from_secs(20)).expect("the project opens") {
+            WorkspaceMessage::OpenFinished { result, .. } => {
+                let opened = result.unwrap_or_else(|_| panic!("open {}", root.display()));
+                return fx.model.apply_open(&mut fx.store, opened);
+            }
+            // The closed project's build can end first.
+            WorkspaceMessage::BuildFinished { build, outcome, output_pdf } => {
+                fx.model.apply_build_finished(build, outcome, &output_pdf, &fx.store, "en");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The commands stored for a project come back with it, and never run in
+/// another one, which starts with the defaults from Settings.
+fn each_project_opens_with_its_own_commands() {
+    let mut fx = Fixture::open("commands-a", "main.tex", "unused");
+    fx.model.build_command_text = "pdflatex {file}".into();
+    fx.model.custom_command_text = "rm -rf build".into();
+    fx.model.persist_commands(&mut fx.store);
+    fx.store.set_default_build_command("lualatex {file}");
+    fx.store.set_default_custom_command("make");
+    let (a, b) = (fx._dir.path().to_path_buf(), small_project("commands-b"));
+
+    let commands = |fx: &Fixture| (fx.model.build_command_text.clone(), fx.model.custom_command_text.clone());
+    open_project(&mut fx, b.path());
+    assert_eq!(commands(&fx), ("lualatex {file}".into(), "make".into()));
+    open_project(&mut fx, &a);
+    assert_eq!(commands(&fx), ("pdflatex {file}".into(), "rm -rf build".into()));
+}
+
+/// Close Project stops the build that is running, so the next project in the
+/// window builds at once.
+fn closing_the_project_ends_its_build() {
+    let mut fx = Fixture::open("close-building", "main.tex", ": > started; sleep 30");
+    fx.model.start_build(&fx.store, "en");
+    let started = fx._dir.join("started");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the build never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let b = small_project("close-next");
+    open_project(&mut fx, b.path());
+    fx.model.build_command_text = "printf '%%PDF-b' > main.pdf".into();
+    let pressed = Instant::now();
+    fx.model.start_build(&fx.store, "en");
+    while !b.join("main.pdf").exists() {
+        assert!(pressed.elapsed() < Duration::from_secs(15), "the closed project's build is still in the way");
+        // The closed project's run ends first and frees the slot.
+        if let Ok(WorkspaceMessage::BuildFinished { build, outcome, output_pdf }) = fx.rx.recv_timeout(Duration::from_millis(50)) {
+            fx.model.apply_build_finished(build, outcome, &output_pdf, &fx.store, "en");
+        }
+    }
+}
+
+/// The shipped Tectonic preset has no quotes around `{file}`: Pitex quotes
+/// the name, or the shell would split it at a space and run `$( )` in it.
+fn the_tectonic_preset_builds_a_file_with_any_name() {
+    let bin = TempDir::new("tectonic-bin");
+    let seen = bin.join("arguments");
+    let tectonic = bin.join("tectonic");
+    write(&tectonic, &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", seen.display()));
+    std::fs::set_permissions(&tectonic, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let profile = bin.join("home");
+    write(&profile.join(".profile"), &format!("PATH='{}':$PATH\n", bin.path().display()));
+    let home = std::env::var_os("HOME");
+    std::env::set_var("HOME", &profile);
+
+    let name = "R&D $(touch pwned) report.tex";
+    let mut fx = Fixture::open("tectonic-name", name, WorkspaceModel::TECTONIC_PRESET_COMMAND);
+    fx.store.set_custom_shell_executable("/bin/sh");
+    fx.model.start_build(&fx.store, "en");
+    let _ = fx.finish_next();
+    match home {
+        Some(home) => std::env::set_var("HOME", home),
+        None => std::env::remove_var("HOME"),
+    }
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), format!("--synctex\n{name}\n"), "{}", fx.model.build_log_text);
+    assert!(!fx._dir.join("pwned").exists());
+}
+
+/// A live run that finds no main document reports it without taking the
+/// console panel or its section from the user; Build shows the log.
+fn a_live_run_without_a_main_document_leaves_the_console_alone() {
+    let mut fx = Fixture::open_with(
+        "live-no-main",
+        "main.tex",
+        "true",
+        &[("chapter.tex", "% !TeX root = missing.tex\ntext\n")],
+    );
+    fx.activate("chapter.tex");
+    fx.model.console_section = ConsoleSection::Terminal;
+    fx.model.bottom_panel_visible = true;
+    fx.edit("chapter.tex", "word\n");
+    fx.fire();
+    assert!(matches!(fx.model.build_state, WorkspaceBuildState::Failed(_)), "{:?}", fx.model.build_state);
+    assert_eq!((fx.model.console_section, fx.model.bottom_panel_visible), (ConsoleSection::Terminal, true));
+
+    fx.model.start_build(&fx.store, "en");
+    assert_eq!((fx.model.console_section, fx.model.bottom_panel_visible), (ConsoleSection::Log, true));
 }
 
 fn has_main_issue(model: &WorkspaceModel) -> bool {
@@ -1194,7 +1314,7 @@ fn custom_without_outdir_rejected() {
     // non-modal error and the scheduler slot is free.
     assert!(fx.model.active_run.is_none());
     assert!(matches!(fx.model.build_state, WorkspaceBuildState::Failed(_)));
-    assert_eq!(fx.model.console_section, ConsoleSection::Log);
+    assert_eq!(fx.model.console_section, ConsoleSection::Assistant, "the section the user chose stays");
     assert!(!fx.model.bottom_panel_visible);
     assert!(fx.model.live.active().is_none());
     // And the scheduler still accepts the next edit.

@@ -3356,6 +3356,7 @@ impl WorkspaceModel {
             self.workspace_executor.use_remote(Some(workspace.executor.clone()));
             self.remote = Some(*workspace);
         }
+        self.load_project_commands(store, &opened.root);
         self.project_url = Some(opened.root.clone());
         self.project_files = opened.files;
         self.project_dirs = opened.directories;
@@ -4302,6 +4303,8 @@ impl WorkspaceModel {
         // workspace. Only local writes may still need to finish here.
         self.wait_for_pending_writes();
         self.writes.own().clear();
+        // While the executor still reaches the device the build runs on.
+        self.cancel_build();
         self.end_remote_session();
         // Release the capability lease first — `endAccess(capabilityLease)`.
         if let Some(lease) = self.capability_lease.take() {
@@ -8231,8 +8234,11 @@ impl WorkspaceModel {
             bail!(
                 self.build_state = WorkspaceBuildState::Failed(reason.clone());
                 self.build_log_text = reason;
-                self.console_section = ConsoleSection::Log;
-                self.bottom_panel_visible = token.kind == LiveRunKind::Manual;
+                // A live run never takes the console from the user.
+                if token.kind == LiveRunKind::Manual {
+                    self.console_section = ConsoleSection::Log;
+                    self.bottom_panel_visible = true;
+                }
             );
         };
         // The build target or command changed since the edit was noted —
@@ -8386,7 +8392,6 @@ impl WorkspaceModel {
                         bail!(
                             self.build_state = WorkspaceBuildState::Failed(reason.clone());
                             self.build_log_text = reason;
-                            self.console_section = ConsoleSection::Log;
                         );
                     }
                 }
@@ -8408,7 +8413,10 @@ impl WorkspaceModel {
             let command = if token.kind == LiveRunKind::Live {
                 Self::substitute_placeholders_for_source(&relative_source, &effective, out_dir, &shell, true)
             } else {
-                Self::substitute_placeholders_for_source(&relative_source, &effective, "", &shell, false)
+                // Values go verbatim into the user's own command, which can
+                // quote them itself. The shipped preset has no quotes.
+                let quoted = command_text == Self::TECTONIC_PRESET_COMMAND;
+                Self::substitute_placeholders_for_source(&relative_source, &effective, "", &shell, quoted)
             };
             let authority = match ShellAuthority::new(
                 ShellAuthoritySource::UserConfiguration,
@@ -8889,7 +8897,7 @@ impl WorkspaceModel {
 
     // ── Project commands persistence (verbatim key scheme) ──
 
-    pub fn load_project_commands(&mut self, store: &SettingsStore, root: &Path) {
+    fn load_project_commands(&mut self, store: &SettingsStore, root: &Path) {
         let key = format!("commands.{}", standardize(root.to_path_buf()).display());
         let stored = store.prefs().dictionary(&key).cloned();
         self.build_command_text = stored
