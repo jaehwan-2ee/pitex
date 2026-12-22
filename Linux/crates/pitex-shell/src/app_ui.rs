@@ -2232,11 +2232,13 @@ impl AppState {
         let (editor, fold) = (self.editor.take(), self.fold.take());
         if let (Some(path), Some(editor), Some(fold)) = (self.editor_path.take(), editor, fold) {
             let buffer = editor.buffer().clone();
-            // Replaced before its first layout, a view shows no line yet.
-            let top = self.first_top.take().filter(|top| !top.is_deleted()).unwrap_or_else(|| {
-                let line = editor.view().line_at_y(editor.view().visible_rect().y()).0;
-                buffer.create_mark(None, &line, true)
-            });
+            // Replaced before its first layout, a view shows no line yet: the
+            // line it was to show. That mark goes with the old view.
+            let line = match self.first_top.take().filter(|top| !top.is_deleted()) {
+                Some(top) => buffer.iter_at_mark(&top),
+                None => editor.view().line_at_y(editor.view().visible_rect().y()).0,
+            };
+            let top = buffer.create_mark(None, &line, true);
             self.kept_editors.insert(path, KeptEditor { buffer, top, folds: fold.take_folds() });
         }
         let open: HashSet<PathBuf> =
@@ -3479,6 +3481,11 @@ impl AppState {
             }
         };
         self.model.close_document(&url);
+        // Opened again, the file starts afresh, as after a restart.
+        self.kept_editors.remove(&std_url);
+        if self.editor_path.as_ref() == Some(&std_url) {
+            self.editor_path = None;
+        }
         self.closed_documents.retain(|closed| closed != &url);
         self.closed_documents.push(url);
         if let Some(other) = promote {
@@ -7152,6 +7159,9 @@ impl AppState {
         if action.closes_workspace() {
             self.stop_and_join_disk_rewrites();
             UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.set_sensitive(false)));
+            if let Some(agent) = self.agent.as_mut() {
+                agent.shutdown_and_wait();
+            }
             self.shutdown_agent();
             self.model.invalidate_live();
             self.model.cancel_build();
@@ -13349,10 +13359,17 @@ fn build_chrome(
     // Right inspector: PDF preview.
     let preview = crate::panes::build_preview_pane(state, ui);
     inner.set_end_child(Some(&preview));
-    // GTK clamps these positions to the children's minimum sizes: the sidebar
-    // starts at its own, and the preview gets what the editor leaves it.
-    inner.set_position(560);
+    // GTK clamps this to the sidebar's minimum size.
     outer.set_position(0);
+    // The preview starts at a readable width and the editor takes the rest of
+    // the window, whose width is known only once the panes are laid out.
+    let placed = Cell::new(false);
+    inner.connect_max_position_notify(move |inner| {
+        if !placed.replace(true) {
+            let editor = inner.width() - 430;
+            inner.set_position(editor.clamp(inner.min_position(), inner.max_position()));
+        }
+    });
 
     outer.set_vexpand(true);
     toolbar_view.append(&outer);
@@ -21270,6 +21287,11 @@ mod fold_multi_cursor_tests {
     }
 
     fn open(name: &str, source: &str) -> (Rc<RefCell<AppState>>, std::path::PathBuf) {
+        open_at_width(name, source, None)
+    }
+
+    /// `width`: what the window manager gives the window from the start.
+    fn open_at_width(name: &str, source: &str, width: Option<i32>) -> (Rc<RefCell<AppState>>, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("pitex-fold-mc-test-{}", crate::model::uuid_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let main = root.join("main.tex");
@@ -21279,6 +21301,9 @@ mod fold_multi_cursor_tests {
         let app = adw::Application::builder().application_id(format!("app.pitex.FoldMultiCursorTest.{name}")).build();
         app.register(None::<&gio::Cancellable>).unwrap();
         build_window(&app, "fold-mc-test");
+        if let Some(width) = width {
+            UI.with(|ui| ui.window.borrow().as_ref().unwrap().set_default_size(width, 850));
+        }
         let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
         state.borrow_mut().open_selected(main);
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -21318,6 +21343,8 @@ mod fold_multi_cursor_tests {
         a_minute_tick_keeps_the_commit_rows();
         save_right_after_a_key_writes_that_key();
         a_tab_switch_and_a_rename_keep_undo_caret_scroll_and_folds();
+        folding_switched_off_shows_the_folds_of_other_tabs();
+        a_document_opened_again_has_no_undo_history();
         jumps_and_find_open_the_fold_they_land_in();
         replace_all_reaches_folded_text();
         a_block_typed_above_takes_no_fold_over();
@@ -21407,6 +21434,19 @@ mod fold_multi_cursor_tests {
         assert_eq!(text(editor(&state).buffer()), "other\n");
         show("main.tex");
         check("tab switch");
+        // Left again before its first layout has scrolled it.
+        show("other.tex");
+        let main = crate::model::standardize(root.join("main.tex"));
+        let tx = state.borrow().tx.clone().unwrap();
+        state.borrow_mut().model.activate_document(main.clone(), tx);
+        while state.borrow().editor_path.as_ref() != Some(&main) {
+            glib::MainContext::default().iteration(true);
+        }
+        assert!(state.borrow().first_top.is_some());
+        show("other.tex");
+        settled_top(&state);
+        show("main.tex");
+        check("a tab left at once");
         show("other.tex");
         state.borrow_mut().open_at(crate::model::standardize(root.join("main.tex")), 100, 0);
         drive_until("a jump from another tab lands on screen", || {
@@ -21442,6 +21482,68 @@ mod fold_multi_cursor_tests {
         show("third.tex");
         drive_until("the closed document's buffer is freed", || kept.upgrade().is_none());
         close(state, root);
+    }
+
+    /// Folding switched off while another tab is shown: no text stays hidden
+    /// in the tab that comes back, where nothing could unfold it.
+    fn folding_switched_off_shows_the_folds_of_other_tabs() {
+        let (state, root) = open("FoldingOff", "\\section{A}\nhidden\n\\section{B}\nlast\n");
+        std::fs::write(root.join("other.tex"), "other\n").unwrap();
+        state.borrow_mut().model.rescan_project();
+        let fold = state.borrow().fold.clone().unwrap();
+        fold.recompute();
+        fold.toggle(0);
+        let shown = || {
+            let buffer = editor(&state).buffer().clone();
+            text_shown(&buffer)
+        };
+        assert!(!shown().contains("hidden"));
+        activate(&state, &root, "other.tex");
+        state.borrow_mut().store.set_code_folding(false);
+        state.borrow_mut().apply_editor_preferences();
+        activate(&state, &root, "main.tex");
+        let after = shown();
+        // The preferences are this process's, not this window's.
+        state.borrow_mut().store.set_code_folding(true);
+        assert!(after.contains("hidden"), "{after:?}");
+        close(state, root);
+    }
+
+    /// A tab closed and opened again starts with no undo history, so Undo
+    /// cannot take back what was saved before the close.
+    fn a_document_opened_again_has_no_undo_history() {
+        let (state, root) = open("CloseReopen", "saved\n");
+        std::fs::write(root.join("other.tex"), "other\n").unwrap();
+        state.borrow_mut().model.rescan_project();
+        let main = crate::model::standardize(root.join("main.tex"));
+        for last_tab in [false, true] {
+            let buffer = editor(&state).buffer().clone();
+            buffer.insert(&mut buffer.start_iter(), "more ");
+            assert!(buffer.can_undo());
+            assert_eq!(state.borrow_mut().model.persist_dirty_sessions(), None);
+            if last_tab {
+                state.borrow_mut().close_document_after_save(crate::model::standardize(root.join("other.tex")));
+            } else {
+                activate(&state, &root, "other.tex");
+            }
+            state.borrow_mut().close_document_after_save(main.clone());
+            drain();
+            activate(&state, &root, "main.tex");
+            assert!(!editor(&state).buffer().can_undo(), "closed as the last tab: {last_tab}");
+        }
+        close(state, root);
+    }
+
+    fn activate(state: &Rc<RefCell<AppState>>, root: &Path, name: &str) {
+        let url = crate::model::standardize(root.join(name));
+        let tx = state.borrow().tx.clone().unwrap();
+        state.borrow_mut().model.activate_document(url.clone(), tx);
+        drive_until(name, || state.borrow().editor_path.as_ref() == Some(&url));
+    }
+
+    /// The text of `buffer` without what folds hide.
+    fn text_shown(buffer: &impl IsA<gtk4::TextBuffer>) -> String {
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string()
     }
 
     fn jumps_and_find_open_the_fold_they_land_in() {
@@ -21630,6 +21732,16 @@ mod fold_multi_cursor_tests {
         let widths = [outer.start_child().unwrap(), inner.start_child().unwrap(), inner.end_child().unwrap()].map(|w| w.width());
         let [sidebar, editor, preview] = widths;
         assert!(sidebar <= 320 && editor >= 500 && preview >= 380, "sidebar, editor, preview: {widths:?}");
+        close(state, root);
+
+        // A window manager that gives the window more: the editor takes it.
+        let (state, root) = open_at_width("WideFirstWindow", "x\n", Some(1580));
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        window.present();
+        drive_until("the window has the width it was given", || window.width() >= 1500);
+        let inner = UI.with(|ui| ui.inner_paned.borrow().clone().unwrap());
+        let widths = [inner.start_child().unwrap(), inner.end_child().unwrap()].map(|w| w.width());
+        assert!(widths[0] >= 750 && widths[1] >= 380, "editor, preview: {widths:?}");
         close(state, root);
     }
 

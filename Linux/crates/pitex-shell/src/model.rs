@@ -2559,12 +2559,14 @@ impl TeXProjectResolver {
                 root = wider;
             }
         }
-        // The opened file is always inside, in its own folder if need be.
-        let selected = Self::canonical(selected);
-        root = covering(&root, &selected);
-        match selected.parent() {
-            Some(own) if too_wide(&root) => own.to_path_buf(),
-            _ => root,
+        // The opened file is always inside, in its own folder if need be. One
+        // opened through a link has its real name in the project, and a folder
+        // over that and the paper holds files of neither.
+        let file = Self::canonical(selected);
+        let wider = covering(&root, &file);
+        match file.parent() {
+            Some(own) if too_wide(&wider) || (wider != root && selected.is_symlink()) => own.to_path_buf(),
+            _ => wider,
         }
     }
 
@@ -4473,7 +4475,11 @@ impl WorkspaceModel {
         if let Some(root) = self.project_url.clone() {
             if Self::relative_path(&url, &root).is_ok_and(|rel| rel == snapshot.path) {
                 let own = root.join(snapshot.path.raw_value());
-                return self.persist_dirty_sessions_matching(|file| file == own);
+                let problem = self.persist_dirty_sessions_matching(|file| file == own);
+                if problem.is_none() && self.remote.is_some() {
+                    self.pending_disk_uploads.insert(own);
+                }
+                return problem;
             }
         }
         {

@@ -253,6 +253,9 @@ pub struct ExactEquationRenderer {
     pub profile: ExactEquationProfile,
     /// The main document's directory. TeX runs there, as the build does, so
     /// `\input{./macros}` resolves; it writes only to the request directory.
+    /// With `-shell-escape` the preamble's own commands would write there too
+    /// (minted's cache folder): that job runs in the request directory, and
+    /// finds the main document's files by plain names only.
     pub main_directory: PathBuf,
     /// Host additions (PATH to the TeX distribution).
     pub environment: HashMap<String, String>,
@@ -385,9 +388,15 @@ impl ExactEquationRenderer {
             .to_str()
             .ok_or(ExactEquationRenderError::TemporaryDirectoryFailed)?
             .to_owned();
+        let (working_directory, main) = match self.profile.shell_escape {
+            // A folder whose name is not UTF-8 is left out: its lossy name
+            // could name a sibling project.
+            ExactEquationShellEscape::Enabled => (directory, self.main_directory.to_str()),
+            _ => (self.main_directory.as_path(), Some(".")),
+        };
         overrides.insert(
             "TEXINPUTS".to_string(),
-            texinputs(&directory_string, inherited.as_deref()),
+            texinputs(&directory_string, main, inherited.as_deref()),
         );
         // Paranoid writes: \openout stays inside the request directory even
         // if a user texmf.cnf relaxed it.
@@ -405,7 +414,7 @@ impl ExactEquationRenderer {
         )
         .map_err(|error| ExactEquationRenderError::RunnerFailed { detail: error.to_string() })?;
         let result = ProcessRunner::default()
-            .run(&plan, &self.main_directory, None, Some(self.timeout), cancel, None)
+            .run(&plan, working_directory, None, Some(self.timeout), cancel, None)
             .map_err(|error: ProcessRunnerError| ExactEquationRenderError::RunnerFailed {
                 detail: error.to_string(),
             })?;
@@ -454,15 +463,20 @@ impl ExactEquationRenderer {
 }
 
 /// The request directory first, so the job reads its own source and never a
-/// project file of that name, then the working directory (the main
-/// document's). Kpathsea uses a semicolon on Windows (drive letters contain
-/// colons); the trailing empty component preserves the distribution's defaults.
-fn texinputs(request_directory: &str, inherited: Option<&str>) -> String {
+/// project file of that name, then the main document's. Kpathsea uses a
+/// semicolon on Windows (drive letters contain colons); the trailing empty
+/// component preserves the distribution's defaults.
+fn texinputs(request_directory: &str, main_directory: Option<&str>, inherited: Option<&str>) -> String {
     #[cfg(windows)]
     const SEPARATOR: char = ';';
     #[cfg(not(windows))]
     const SEPARATOR: char = ':';
-    format!("{request_directory}{SEPARATOR}.{SEPARATOR}{}", inherited.unwrap_or_default())
+    let mut path = format!("{request_directory}{SEPARATOR}");
+    if let Some(folder) = main_directory {
+        path.push_str(folder);
+        path.push(SEPARATOR);
+    }
+    path + inherited.unwrap_or_default()
 }
 
 /// 0700 like the Swift `posixPermissions` attribute.
@@ -498,14 +512,15 @@ mod tests {
         #[cfg(windows)]
         {
             let request = r"C:\Users\user\AppData\Local\pitex\equation-preview\t\1-0";
-            assert_eq!(texinputs(request, None), format!("{request};.;"));
-            assert_eq!(texinputs(request, Some(r"D:\texmf;")), format!(r"{request};.;D:\texmf;"));
+            assert_eq!(texinputs(request, Some("."), None), format!("{request};.;"));
+            assert_eq!(texinputs(request, Some("."), Some(r"D:\texmf;")), format!(r"{request};.;D:\texmf;"));
         }
         #[cfg(unix)]
         {
             let request = "/run/user/1000/pitex-equation/t/1-0";
-            assert_eq!(texinputs(request, None), format!("{request}:.:"));
-            assert_eq!(texinputs(request, Some("/opt/texmf:")), format!("{request}:.:/opt/texmf:"));
+            assert_eq!(texinputs(request, Some("."), None), format!("{request}:.:"));
+            assert_eq!(texinputs(request, Some("."), Some("/opt/texmf:")), format!("{request}:.:/opt/texmf:"));
+            assert_eq!(texinputs(request, None, Some("/opt/texmf:")), format!("{request}:/opt/texmf:"));
         }
     }
 }

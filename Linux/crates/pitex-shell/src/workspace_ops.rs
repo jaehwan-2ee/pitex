@@ -1243,7 +1243,7 @@ pub fn execute_remote_copy_in(
     if created.is_empty() {
         return ((created, first_error), None);
     }
-    let mut files = Vec::new();
+    let (mut files, mut folders) = (Vec::new(), Vec::new());
     let mut pending = created.clone();
     while let Some(path) = pending.pop() {
         let rel = match remote_rel(&path, root) {
@@ -1257,13 +1257,7 @@ pub fn execute_remote_copy_in(
             files.push(rel);
             continue;
         }
-        match sync.push_directory(&rel) {
-            Ok(()) => {}
-            Err(error) => {
-                first_error.get_or_insert(remote_error(error));
-                continue;
-            }
-        }
+        folders.push(rel);
         if let Ok(entries) = std::fs::read_dir(&path) {
             pending.extend(
                 entries
@@ -1271,6 +1265,15 @@ pub fn execute_remote_copy_in(
                     .filter(|e| !is_sync_excluded(e))
                     .map(|entry| entry.path()),
             );
+        }
+    }
+    // The upload makes the folders above each file; only an empty one needs a
+    // request of its own.
+    let parents: HashSet<&Path> =
+        files.iter().chain(&folders).filter_map(|rel| Path::new(rel).parent()).collect();
+    for folder in folders.iter().filter(|folder| !parents.contains(Path::new(folder))) {
+        if let Err(error) = sync.push_directory(folder) {
+            first_error.get_or_insert(remote_error(error));
         }
     }
     let pushed = sync
@@ -1941,8 +1944,8 @@ pub struct ReferenceUpdatePlan {
 
 /// Scans `.tex` files for references to any moved/renamed file or directory and
 /// produces updated file texts without touching comments or verbatim blocks.
-/// A file's names are read from the folder of each main document (one with
-/// `\documentclass` no other main reads) that reads it, and changed only
+/// A file's names are read from the folder of each main document (one that
+/// has or reads a `\documentclass`, and that no other reads) that reads it, and changed only
 /// where every such main reads the moved file through them and gets the
 /// same new text. A file no main reads is read from `build_root_dir`.
 /// Either way the file's own folder comes next.
@@ -2097,25 +2100,27 @@ pub fn plan_reference_updates(
             .collect()
     };
 
-    // The mains (files with `\documentclass`) that read each file, itself
-    // included. A main another main reads is one of its chapters
-    // (subfiles, standalone): a file's names are read from the folders of
-    // the other mains that read it.
+    // The mains (files with `\documentclass`, in a preamble file they read or
+    // their own) that read each file, itself included. A main another main
+    // reads is one of its chapters (subfiles, standalone) or that preamble: a
+    // file's names are read from the folders of the other mains that read it.
+    let has_class: Vec<bool> = tex_files
+        .iter()
+        .zip(&excluded_per_file)
+        .map(|((_, text), excluded)| text.match_indices("\\documentclass").any(|(at, _)| !is_excluded(at, excluded)))
+        .collect();
     let mut read_by: Vec<Vec<usize>> = vec![Vec::new(); tex_files.len()];
-    for (main, (_, text)) in tex_files.iter().enumerate() {
-        let excluded = &excluded_per_file[main];
-        if !text.match_indices("\\documentclass").any(|(at, _)| !is_excluded(at, excluded)) {
-            continue;
-        }
-        let root = &file_dirs[main];
+    for main in 0..tex_files.len() {
         let mut seen = HashSet::from([main]);
-        let mut pending = vec![main];
-        while let Some(idx) = pending.pop() {
-            read_by[idx].push(main);
-            for (_, child) in children(idx, root) {
-                if seen.insert(child) {
-                    pending.push(child);
-                }
+        let mut read = vec![main];
+        let mut next = 0;
+        while let Some(&idx) = read.get(next) {
+            next += 1;
+            read.extend(children(idx, &file_dirs[main]).into_iter().map(|(_, child)| child).filter(|child| seen.insert(*child)));
+        }
+        if read.iter().any(|&idx| has_class[idx]) {
+            for idx in read {
+                read_by[idx].push(main);
             }
         }
     }
@@ -3582,6 +3587,32 @@ mod tests {
         assert_eq!(
             updates[0].updated_text,
             text.replacen("\\lstinline|50%| \\includegraphics{plot}", "\\lstinline|50%| \\includegraphics{chart}", 1)
+        );
+    }
+
+    /// A preamble file with the `\documentclass` is read from the folder of the
+    /// main that inputs it, as TeX reads it.
+    #[test]
+    fn reference_updates_read_a_preamble_file_from_its_mains_folder() {
+        let dir = TempDir::new("ref-preamble");
+        let root = dir.0.canonicalize().unwrap();
+        let main = "\\input{setup/preamble}\n\\begin{document}\n\\end{document}\n";
+        let preamble = "\\documentclass{article}\n\\input{setup/macros}\n\\includegraphics{figures/logo}\n";
+        write(&root.join("setup/commands.tex"), "macros");
+        write(&root.join("figures/brand.png"), "png");
+        let moves = [
+            (root.join("setup/macros.tex"), root.join("setup/commands.tex")),
+            (root.join("figures/logo.png"), root.join("figures/brand.png")),
+        ];
+        let files = [
+            (root.join("main.tex"), main.to_string()),
+            (root.join("setup/preamble.tex"), preamble.to_string()),
+        ];
+        let updates = plan_reference_updates(&moves, &root, &files).updates;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0].updated_text,
+            "\\documentclass{article}\n\\input{setup/commands}\n\\includegraphics{figures/brand}\n"
         );
     }
 

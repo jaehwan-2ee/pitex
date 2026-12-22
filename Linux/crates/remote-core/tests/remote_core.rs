@@ -2928,6 +2928,43 @@ fn an_output_put_back_after_a_failed_build_is_not_an_edit() {
     assert_eq!(read(&remote.join("main.pdf")).as_deref(), Some("%PDF-replaced by hand"));
 }
 
+/// A bibliography corrected by hand again, after a device build wrote over
+/// the correction, is an edit like any other: only the PDF and its SyncTeX
+/// data are ever put back by a build.
+#[cfg(unix)]
+#[test]
+fn a_correction_made_again_after_a_device_build_is_uploaded() {
+    let directory = TempDir::new("corrected-output");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    write(&remote.join("main.bbl"), "Smith, corrected");
+    let (mirror, sync) = pulled_mirror(&directory, &remote);
+    let sync = Arc::new(sync);
+    let executor = RemoteBuildExecutor::new(sync.clone());
+    executor.set_outputs(vec!["main.pdf".to_string(), "main.bbl".to_string()], Some("main.pdf".to_string()));
+    let plan = build_core::DirectCommandPlan::new(
+        "/bin/sh",
+        vec!["-c".to_string(), "printf '%s' '%PDF-new' > main.pdf; printf 'Smth, regenerated' > main.bbl".to_string()],
+        build_core::WorkingDirectoryPolicy::ProjectRoot,
+        build_core::EnvironmentPolicy::Inherit { overrides: HashMap::new() },
+    )
+    .unwrap();
+    let request = build_core::BuildProcessRequest {
+        build_id: build_core::BuildID::new("bbl").unwrap(),
+        stage_index: 0,
+        command: build_core::BuildProcessCommand::Direct(plan),
+        project_root: mirror.root(),
+        source_directory: mirror.root(),
+    };
+    let result = build_core::BuildProcessExecuting::execute(&executor, &request, &mut |_| {}).unwrap();
+    assert_eq!(result.exit_code, 0);
+    let local = mirror.root().join("main.bbl");
+    assert_eq!(read(&local).as_deref(), Some("Smth, regenerated"));
+    write(&local, "Smith, corrected");
+    assert_eq!(sync.push().unwrap().uploaded, ["main.bbl"]);
+    assert_eq!(read(&remote.join("main.bbl")).as_deref(), Some("Smith, corrected"));
+}
+
 /// R8LW-07: a pull during a remote build (from the Git panel) writes the
 /// half-written output into the mirror with its manifest hash. That copy is
 /// the sync's, not the user's edit, so the finished output replaces it.

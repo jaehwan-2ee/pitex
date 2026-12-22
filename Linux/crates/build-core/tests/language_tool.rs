@@ -21,22 +21,36 @@ fn annotation_reconstructs_source_byte_for_byte() {
     assert_eq!(reconstructed, source);
 }
 
-#[test]
-fn annotation_sends_the_words_of_a_paragraph_as_one_text() {
+/// The items `annotation_json` sends for the prose of `source`, and what
+/// LanguageTool checks: the text, and each markup as it interprets it.
+fn checked(source: &str) -> (Vec<serde_json::Value>, String) {
     use language_core::{DeterministicTeXLexer, ProseText, TeXDialect};
-    let source = "\\begin{document}\r\nThis are a 😀 simple \\emph{very short} test,\r\nwith $x$ math.\r\n\r\nNext % note\r\n\r\npara.\r\n\\end{document}\r\n";
     let ranges: Vec<_> = ProseText::ranges(&DeterministicTeXLexer::tokenize(source, TeXDialect::Latex), source)
         .iter()
         .map(|r| r.utf8_offset as usize..r.end_utf8_offset() as usize)
         .collect();
     let json: serde_json::Value = serde_json::from_str(&annotation_json(source, &ranges)).unwrap();
-    let items = json["annotation"].as_array().unwrap();
-    let field = |item: &serde_json::Value, name: &str| item.get(name).and_then(|v| v.as_str()).map(str::to_string);
-    let reconstructed: String = items.iter().filter_map(|v| field(v, "text").or_else(|| field(v, "markup"))).collect();
+    let items = json["annotation"].as_array().unwrap().clone();
+    let read = items.iter().filter_map(|v| v.get("text").or_else(|| v.get("interpretAs"))?.as_str()).collect();
+    (items, read)
+}
+
+#[test]
+fn annotation_sends_the_words_of_a_paragraph_as_one_text() {
+    let source = "\\begin{document}\r\nThis are a 😀 simple \\emph{very short} test,\r\nwith $x$ math.\r\n\r\nNext % note\r\n\r\npara.\r\n\\end{document}\r\n";
+    let (items, read) = checked(source);
+    let reconstructed: String =
+        items.iter().filter_map(|v| v.get("text").or_else(|| v.get("markup"))?.as_str()).collect();
     assert_eq!(reconstructed, source);
-    // What LanguageTool checks: the text, and each markup as it interprets it.
-    let read: String = items.iter().filter_map(|v| field(v, "text").or_else(|| field(v, "interpretAs"))).collect();
     assert_eq!(read, "This are a 😀 simple very short test,\r\nwith math.\r\n\r\nNext\n\npara.");
+}
+
+/// No space before the full stop or comma after math or a citation, which
+/// LanguageTool would report in most sentences of a paper.
+#[test]
+fn a_sentence_that_ends_in_math_or_a_citation_keeps_its_punctuation() {
+    assert_eq!(checked("We prove it for all $x$.\n").1, "We prove it for all.");
+    assert_eq!(checked("This was shown in \\cite{knuth}, and later.\n").1, "This was shown in, and later.");
 }
 
 #[test]

@@ -467,7 +467,9 @@ fn project_root_stays_with_the_links_of_a_paper() {
     std::os::unix::fs::symlink(base.join("library/refs.bib"), paper.join("refs.bib")).unwrap();
     std::os::unix::fs::symlink(base.join("library/shared.tex"), paper.join("chapters/one.tex")).unwrap();
     let mut resolver = TeXProjectResolver::new();
-    assert_eq!(resolver.project_root(&main), standardize(paper));
+    assert_eq!(resolver.project_root(&main), standardize(paper.clone()));
+    // The linked chapter itself opens as the file it is, not with both folders.
+    assert_eq!(resolver.project_root(&paper.join("chapters/one.tex")), standardize(base.join("library")));
     let _ = std::fs::remove_dir_all(base);
 }
 

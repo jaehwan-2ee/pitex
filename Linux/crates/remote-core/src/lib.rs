@@ -3001,10 +3001,12 @@ impl RemoteSync {
                 // track them as synced files.
                 if !RemoteSyncRules::is_excluded_path(path) {
                     inner.manifest.insert(path.clone(), file.hash.clone());
-                    // shortcut: a copy made here by hand of exactly the output
-                    // this build replaced is not uploaded either, until the
-                    // next download or upload of the path.
-                    if let Some(before) = before.filter(|before| *before != file.hash) {
+                    // Only what a rollback puts back. shortcut: a copy made
+                    // here by hand of exactly the PDF this build replaced is
+                    // not uploaded either, until the next download or upload
+                    // of the path.
+                    let restorable = [".pdf", ".synctex", ".synctex.gz"].iter().any(|end| path.ends_with(end));
+                    if let Some(before) = before.filter(|before| restorable && *before != file.hash) {
                         lock(&sync.replaced_outputs).insert(path.clone(), (before, file.hash.clone()));
                     }
                 }

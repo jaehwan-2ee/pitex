@@ -84,7 +84,10 @@ pub fn annotation_json(source: &str, prose_ranges: &[Range<usize>]) -> String {
                     let mut markup = serde_json::json!({ "markup": &source[cursor..start] });
                     if has_blank_line(gap) {
                         markup["interpretAs"] = "\n\n".into();
-                    } else if is_space(gap[0]) || is_space(gap[gap.len() - 1]) {
+                    } else if (is_space(gap[0]) || is_space(gap[gap.len() - 1]))
+                        // "for all $x$." must not read as "for all .".
+                        && !source[start..].starts_with(['.', ',', ';', ':', '!', '?', ')', ']'])
+                    {
                         markup["interpretAs"] = " ".into();
                     }
                     items.push(markup);

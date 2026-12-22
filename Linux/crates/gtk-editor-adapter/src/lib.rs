@@ -960,6 +960,10 @@ impl Drop for GtkEditorAdapter {
         for id in self.buffer_handlers.drain(..) {
             self.buffer.disconnect(id);
         }
+        for (start, end) in self.shared.tagged.take().into_iter().chain(self.shared.inserted.take()) {
+            self.buffer.delete_mark(&start);
+            self.buffer.delete_mark(&end);
+        }
         for (_, handlers) in self.shared.views.borrow().iter() {
             for (object, id) in handlers.borrow_mut().drain(..) {
                 if let Some(object) = object.upgrade() {

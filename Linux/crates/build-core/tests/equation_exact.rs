@@ -192,9 +192,8 @@ fn files_under(root: &Path) -> Vec<PathBuf> {
         let path = entry.unwrap().path();
         if path.is_dir() {
             files.extend(files_under(&path));
-        } else {
-            files.push(path);
         }
+        files.push(path);
     }
     files.sort();
     files
@@ -229,6 +228,14 @@ fn preamble_inputs_resolve_from_the_main_folder() {
         }
     }
     assert_eq!(files_under(&project), before, "the job wrote into the project");
+
+    // With -shell-escape a package runs commands where TeX runs.
+    let mut escaping = renderer(&token, paper);
+    escaping.profile.shell_escape = ExactEquationShellEscape::Enabled;
+    let preamble = "\\documentclass{article}\n\\usepackage{amssymb}\n\\immediate\\write18{mkdir _cache}\n\\input{macros}\n";
+    let document = ExactEquationDocument::make(Some(preamble), &[], &[], "$x \\in \\R$");
+    assert!(escaping.render(&document, None).is_ok_and(|pdf| pdf.starts_with(b"%PDF-")));
+    assert_eq!(files_under(&project), before, "the preamble's command wrote into the project");
     ExactEquationRenderer::remove_workspace_artifacts("pitex", &token);
     let _ = std::fs::remove_dir_all(&project);
 }

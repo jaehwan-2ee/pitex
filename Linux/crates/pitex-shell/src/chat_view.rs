@@ -708,7 +708,11 @@ mod tests {
         let (runs, pdf) = (bin.join("runs"), bin.join("formula.pdf"));
         std::fs::write(&pdf, inked_pdf()).unwrap();
         let tex = |works: bool| {
-            let then = if works { format!("cp '{}' pitex-equation.pdf", pdf.display()) } else { "exit 1".into() };
+            let then = if works {
+                format!("for a; do case $a in -output-directory=*) cp '{}' \"${{a#*=}}/pitex-equation.pdf\";; esac; done", pdf.display())
+            } else {
+                "exit 1".into()
+            };
             let script = format!("#!/bin/sh\necho run >> '{}'\n{then}\n", runs.display());
             crate::write_test_executable(&bin.join("pdflatex"), &script, 0o755);
         };

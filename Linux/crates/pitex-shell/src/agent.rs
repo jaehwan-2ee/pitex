@@ -1388,6 +1388,9 @@ pub struct PiAgentProcess {
     pub events: Arc<Mutex<Receiver<PiRPCEvent>>>,
     /// Fires once when the process exits (sent from the reader thread).
     pub exited: Arc<Mutex<Receiver<()>>>,
+    /// The agent is being ended: what is left of its process group goes with it.
+    #[cfg(unix)]
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     _stdout_thread: std::thread::JoinHandle<()>,
     _stderr_thread: std::thread::JoinHandle<()>,
     _exit_thread: std::thread::JoinHandle<()>,
@@ -1498,6 +1501,10 @@ impl PiAgentProcess {
             }
         });
         let exit_child = child_arc.clone();
+        #[cfg(unix)]
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(unix)]
+        let exit_stopping = stopping.clone();
         let exit_thread = std::thread::spawn(move || {
             // Wait in the OS without holding the Child mutex used by send/kill.
             // WNOWAIT leaves reaping to Child, which retains the exit status.
@@ -1508,6 +1515,9 @@ impl PiAgentProcess {
                 loop {
                     let result = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
                     if result == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted { break; }
+                }
+                if exit_stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    signal_group(&exit_child, libc::SIGKILL);
                 }
             }
             #[cfg(windows)]
@@ -1534,6 +1544,8 @@ impl PiAgentProcess {
             stderr_tail,
             events: Arc::new(Mutex::new(event_rx)),
             exited: Arc::new(Mutex::new(exit_rx)),
+            #[cfg(unix)]
+            stopping,
             _stdout_thread: stdout_thread,
             _stderr_thread: stderr_thread,
             _exit_thread: exit_thread,
@@ -1571,16 +1583,31 @@ impl PiAgentProcess {
     }
 
     /// Ends the agent without waiting for it. pi and the bridge stop the commands they run in
-    /// sessions of their own on SIGTERM; a group still led by the agent after `AGENT_STOP_GRACE`
-    /// gets SIGKILL.
+    /// sessions of their own on SIGTERM; what then still runs of their process group, or all of it
+    /// after `AGENT_STOP_GRACE`, gets SIGKILL.
     #[cfg(unix)]
     pub fn terminate(&self) {
-        signal_live_group(&self.child, libc::SIGTERM);
+        self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        signal_group(&self.child, libc::SIGTERM);
         let child = self.child.clone();
         std::thread::spawn(move || {
             std::thread::sleep(AGENT_STOP_GRACE);
-            signal_live_group(&child, libc::SIGKILL);
+            signal_group(&child, libc::SIGKILL);
         });
+    }
+
+    /// `terminate`, back once the agent and its process group are gone, within `AGENT_STOP_GRACE`.
+    pub fn terminate_and_wait(&self) {
+        self.terminate();
+        #[cfg(unix)]
+        {
+            let deadline = std::time::Instant::now() + AGENT_STOP_GRACE;
+            while leader_exited(&self.child.lock().unwrap()) == Some(false) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            signal_group(&self.child, libc::SIGKILL);
+            let _ = self.child.lock().unwrap().wait();
+        }
     }
 
     #[cfg(windows)]
@@ -1602,14 +1629,23 @@ impl PiAgentProcess {
 #[cfg(unix)]
 const AGENT_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Signals the agent's process group only while the agent itself runs: an unreaped leader keeps the
-/// group id from naming another group. It is reaped only through `child`, whose lock is held here.
+/// Signals the agent's process group until its leader is reaped, which happens only through
+/// `child`: until then no other group can have its id.
 #[cfg(unix)]
-fn signal_live_group(child: &Mutex<Child>, signal: libc::c_int) {
-    let mut guard = child.lock().unwrap();
-    if let Ok(None) = guard.try_wait() {
+fn signal_group(child: &Mutex<Child>, signal: libc::c_int) {
+    let guard = child.lock().unwrap();
+    if leader_exited(&guard).is_some() {
         unsafe { libc::kill(-(guard.id() as libc::pid_t), signal); }
     }
+}
+
+/// Whether the agent has exited; `None` once it is reaped.
+#[cfg(unix)]
+fn leader_exited(child: &Child) -> Option<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    let known = unsafe { libc::waitid(libc::P_PID, child.id(), &mut info, options) } == 0;
+    known.then(|| unsafe { info.si_pid() } != 0)
 }
 
 #[cfg(all(test, unix))]
@@ -1679,6 +1715,49 @@ mod process_group_tests {
         process.exited.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
         std::thread::sleep(Duration::from_millis(1000));
         assert!(!late.exists(), "the command the agent started went on writing after the agent ended");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// An agent that writes once more on SIGTERM, with a command in its group that ignores it.
+    fn agent_with_a_last_write(directory: &Path) -> (PiAgentProcess, PathBuf, PathBuf) {
+        std::fs::create_dir(directory).unwrap();
+        let [late, log, ready] = ["late", "log", "ready"].map(|name| directory.join(name));
+        let script = "trap 'sleep 0.2; printf late > \"$1\"; exit 0' TERM\n\
+                      (trap '' TERM; while :; do printf x >> \"$2\"; sleep 0.02; done) &\n\
+                      while [ ! -e \"$2\" ]; do sleep 0.01; done; printf ready > \"$3\"\n\
+                      while :; do sleep 0.02; done";
+        let mut arguments = vec!["-c".to_string(), script.into(), "agent".into()];
+        arguments.extend([&late, &log, &ready].map(|path| path.display().to_string()));
+        let process = PiAgentProcess::start(Path::new("/bin/sh"), directory, &arguments, &utf8_env_vars()).unwrap();
+        wait_for(&ready);
+        (process, late, log)
+    }
+
+    fn written(path: &Path) -> u64 {
+        std::fs::metadata(path).map_or(0, |meta| meta.len())
+    }
+
+    #[test]
+    fn an_agent_that_was_waited_for_writes_nothing_more() {
+        let directory = std::env::temp_dir().join(format!("pitex-agent-wait-{}", uuid_v4()));
+        let (process, late, log) = agent_with_a_last_write(&directory);
+        process.terminate_and_wait();
+        assert!(!process.is_running());
+        let at_return = (written(&late), written(&log));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!((written(&late), written(&log)), at_return, "the agent wrote after the wait");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_command_that_ignores_sigterm_goes_with_the_agent() {
+        let directory = std::env::temp_dir().join(format!("pitex-agent-group-{}", uuid_v4()));
+        let (process, _, log) = agent_with_a_last_write(&directory);
+        process.terminate();
+        process.exited.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        let at_exit = written(&log);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(written(&log), at_exit, "the command runs on without the agent");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -3081,6 +3160,16 @@ impl AgentCoordinator {
         self.ui_revision += 1;
     }
 
+    /// `shutdown`, back once the agent has stopped: a last write of its must not land between the
+    /// snapshot of an SSH project and its upload.
+    pub fn shutdown_and_wait(&mut self) {
+        let process = self.process.take();
+        self.shutdown();
+        if let Some(process) = process {
+            process.terminate_and_wait();
+        }
+    }
+
     /// Config-file reload: if a turn is running or about to, postpone the restart
     /// until `agent_end` so the active answer is not killed mid-stream.
     pub fn restart_when_idle(&mut self) {
@@ -4164,6 +4253,8 @@ impl AgentCoordinator {
         if self.send_restart_command(&command, Some(&id)) {
             self.chat_before_switch = Some((self.transcript.clone(), self.dropped_prompts));
             self.clear_transcript();
+            // The switch ends a message whose turn has not started.
+            self.prompt_in_flight = None;
             self.drain_after_reload = true;
             self.switch_request_id = Some(id);
             self.switch_failed = false;
@@ -8480,6 +8571,20 @@ mod session_history_tests {
         assert_eq!(user_rows(&agent), vec!["first question in A"]);
         assert_eq!(prompts(&agent).len(), 1, "nothing more went to chat A");
         assert!(agent.queue.paused && agent.queue.items[0].text == "for B");
+    }
+
+    /// The bridge drops a message whose turn has not started when it opens another chat, and sends
+    /// no turn events for it: the chat that opens takes messages all the same.
+    #[test]
+    fn a_history_chat_opened_before_a_sent_message_starts_takes_messages() {
+        let mut agent = queue_agent(false);
+        agent.submit("first", Vec::new(), false);
+        let sent = agent.prompt_in_flight.clone().unwrap();
+        agent.resume(Path::new("/s/b.jsonl"));
+        answer_switch(&mut agent, true, json!([]));
+        agent.handle(&response(json!({"type": "response", "id": sent, "command": "prompt", "success": true})));
+        agent.submit("second", Vec::new(), false);
+        assert_eq!(prompts(&agent).len(), 2, "{:?}", agent.queue.items.iter().map(|i| &i.text).collect::<Vec<_>>());
     }
 
     #[test]

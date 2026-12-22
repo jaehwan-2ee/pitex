@@ -24,6 +24,20 @@ struct Fixture {
     rx: Receiver<WorkspaceMessage>,
 }
 
+/// Writes a program from a child process: a write descriptor of this process
+/// can leak into another test's fork, and the program is then "busy".
+fn write_executable(path: &Path, body: &str) {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success(), "could not write {}", path.display());
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.base);
@@ -44,15 +58,13 @@ impl Fixture {
         }
         // The device's Trash stays inside the fixture.
         let fake_ssh = base.join("fake-ssh");
-        std::fs::write(
+        write_executable(
             &fake_ssh,
-            format!(
-                "#!/bin/sh\nexport HOME={0}\nexport XDG_DATA_HOME={0}/xdg\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+            &format!(
+                "#!/bin/sh\nexport HOME={0}\nexport XDG_DATA_HOME={0}/xdg\necho call >> {0}/ssh-calls\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
                 SshClient::quote(base.to_str().unwrap())
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_ssh, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        );
         let connection = SshConnection::new("lab", "unused.test", None, None, None);
         let mirror = RemoteMirror::prepare(
             RemoteProject::new(connection.clone(), device.to_str().unwrap()),
@@ -645,6 +657,20 @@ fn save_as_uploads_only_the_new_file() {
     assert_eq!(session.snapshot().save_state, document_session_core::DocumentSaveState::Dirty);
 }
 
+/// Save As under the document's own name is a Save: the device gets it too.
+#[test]
+fn save_as_under_its_own_name_uploads_the_file() {
+    let mut fx = Fixture::new("save-as-same", &[("main.tex", "original\n")]);
+    let main = fx.mirror("main.tex");
+    open_with_draft(&mut fx.model, &main, Some("second version\n"));
+    fx.model.document_snapshot = Some(fx.model.registered_sessions[0].snapshot());
+    let (tx, _activation) = channel();
+    assert_eq!(fx.model.save_as(main, tx), None);
+    fx.model.push_remote();
+    fx.wait_for_upload();
+    assert_eq!(fx.device("main.tex"), "second version\n");
+}
+
 /// Runs a remote Save and lands its result the way the GTK dispatch does.
 fn save(fx: &mut Fixture) -> Result<Vec<String>, String> {
     fx.model.save_remote_sources(None)?;
@@ -712,4 +738,24 @@ fn an_imported_empty_folder_is_made_on_the_device() {
     assert_eq!(fx.device("template/main.tex"), "template\n");
     assert!(fx.device.join("template/figures").is_dir());
     assert!(fx.device.join("scratch").is_dir());
+}
+
+/// The upload makes the folders of the files it sends: a dropped tree of
+/// many folders does not cost a request for each.
+#[test]
+fn an_imported_tree_is_sent_in_a_few_requests() {
+    let fx = Fixture::new("import-tree", &[("main.tex", "main\n")]);
+    let data = fx.base.join("external/data");
+    for i in 0..30 {
+        write(&data.join(format!("run{i}/seed/log.txt")), "x\n");
+    }
+    let calls = || std::fs::read_to_string(fx.base.join("ssh-calls")).unwrap().lines().count();
+    let root = fx.root();
+    let ops = workspace_ops::plan_copy_in(&[data], &root, &root).unwrap();
+    let before = calls();
+    let ((_, error), pushed) =
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip, &no_local_trash);
+    assert_eq!((error, pushed), (None, Some(Ok(Vec::new()))));
+    assert_eq!(fx.device("data/run29/seed/log.txt"), "x\n");
+    assert!(calls() - before < 10, "{} requests", calls() - before);
 }

@@ -191,9 +191,13 @@ impl FoldEngine {
         self.folded.take()
     }
 
-    /// Folds of an earlier engine on this buffer; the next recompute applies them.
+    /// Folds of an earlier engine on this buffer; the next recompute applies
+    /// them. With folding off meanwhile, their text is shown again.
     pub fn adopt_folds(&self, folds: FoldMarks) {
         self.folded.replace(folds);
+        if !self.enabled.get() {
+            self.apply_folds();
+        }
     }
 
     /// `isLineHidden` — exposed for parity; the gutter and line-number
