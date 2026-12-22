@@ -8502,6 +8502,9 @@ impl AppState {
 
     /// `FileSystemWatcher` — monitor every project file, coalesced 0.35s.
     pub(crate) fn install_watchers(&mut self) {
+        if self.file_op_running() {
+            return;
+        }
         self.watchers.clear();
         for url in &self.model.project_files {
             let file = gio::File::for_path(url);
@@ -8549,7 +8552,7 @@ impl AppState {
 
     /// Adopts files changed on disk, then refreshes the structure and the UI
     /// once for all of them.
-    fn apply_disk_changes(&mut self, paths: &HashSet<PathBuf>) {
+    pub(crate) fn apply_disk_changes(&mut self, paths: &HashSet<PathBuf>) {
         for path in paths {
             self.model.process_disk_change(path);
         }
