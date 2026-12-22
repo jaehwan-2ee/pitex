@@ -118,6 +118,30 @@ test("a slash command is a turn, as the live chat shows it, so cuts after it lan
   assert.deepEqual(shown.map((row) => (row.content as Json[])[0].text), ["hi", "/review main.tex", "do X"]);
 });
 
+const IMAGE = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } };
+const CONTEXT = "<editor-context>\nOpen file: main.tex\n</editor-context>\n";
+const said = (uuid: string, text: string) => ({ type: "assistant", uuid, message: { role: "assistant", content: [{ type: "text", text }] } });
+
+test("R11L-39: a prompt with only an image is a turn, and a replay keeps it", () => {
+  const rows: Json[] = [
+    // As the hosts send it (nothing after the editor context), and as Claude Code's own terminal saves one.
+    { type: "user", uuid: "u1", message: { role: "user", content: [IMAGE, { type: "text", text: CONTEXT }] } },
+    said("a1", "A plot"),
+    { type: "user", uuid: "u2", message: { role: "user", content: [IMAGE] } },
+    said("a2", "A table"),
+    { type: "user", uuid: "u3", message: { role: "user", content: "Thanks" } },
+  ];
+  assert.equal(claudePromptCount(rows), 3);
+  assert.deepEqual(claudeTurnCut(rows, 1), { keepUuid: "a1", dropPromptUuid: "u2" });
+  const shown = replayClaudeMessages(rows).transcript.filter((row) => row.role === "user").map((row) => row.content);
+  // The hosts find what the user typed after the context's last line break.
+  assert.deepEqual(shown, [
+    [{ type: "text", text: CONTEXT }, { type: "image", mimeType: "image/png" }],
+    [{ type: "text", text: "" }, { type: "image", mimeType: "image/png" }],
+    [{ type: "text", text: "Thanks" }],
+  ]);
+});
+
 test("only paths inside the project count as inside", () => {
   const root = mkdtempSync(join(tmpdir(), "pitex-inside-"));
   try {
@@ -275,6 +299,42 @@ test("fork_session copies the first turns into a new Claude session and switches
 
     await adapter.handleCommand({ type: "fork_session", id: "f0", keepTurns: 0 }, collected.host);
     assert.equal(reply("fork_session").success, false, "nothing to fork before the first message");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R11L-39: a chat with an image-only prompt reopens with it, and forks", async () => {
+  const { dir, adapter, forks, saved, collected, reply } = await twoTurns();
+  const images = [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }];
+  const user = async () => {
+    await adapter.handleCommand({ type: "get_messages", id: "m" }, collected.host);
+    return ((reply("get_messages").data as Json).messages as Json[]).filter((row) => row.role === "user").map((row) => row.content);
+  };
+  const seen = [[{ type: "text", text: "First" }], [{ type: "text", text: "Second" }], [{ type: "text", text: CONTEXT }, { type: "image", mimeType: "image/png" }]];
+  try {
+    await adapter.handleCommand({ type: "prompt", id: "i", message: CONTEXT, images }, collected.host);
+    await until(() => collected.events.filter((event) => event.type === "agent_end").length === 3);
+    saved["sess-1"] = [...SAVED, { type: "user", uuid: "u3", message: { role: "user", content: [IMAGE, { type: "text", text: CONTEXT }] } }, said("a3", "A plot")];
+    assert.deepEqual(await user(), seen);
+    const path = (reply("prompt").data as Json).sessionFile as string;
+    assert.doesNotMatch(readFileSync(path, "utf8"), /iVBORw0KGgo/, "the file keeps no image data");
+
+    // From Claude's record, and from the mirror when Claude has none.
+    for (const rows of [saved["sess-1"], []]) {
+      saved["sess-1"] = rows;
+      await adapter.handleCommand({ type: "switch_session", id: "sw", sessionPath: path }, collected.host);
+      assert.equal(reply("switch_session").success, true, String(reply("switch_session").error));
+      assert.deepEqual(await user(), seen);
+    }
+
+    saved["sess-1"] = [...SAVED, { type: "user", uuid: "u3", message: { role: "user", content: [IMAGE, { type: "text", text: CONTEXT }] } }, said("a3", "A plot")];
+    saved["forked-1"] = saved["sess-1"];
+    await adapter.handleCommand({ type: "fork_session", id: "f", keepTurns: 3, turns: 3 }, collected.host);
+    assert.equal(reply("fork_session").success, true, String(reply("fork_session").error));
+    assert.equal(forks.length, 1);
+    assert.match(readFileSync((reply("fork_session").data as Json).sessionPath as string, "utf8"), /"mimeType":"image\/png"/);
   } finally {
     await adapter.stop();
     rmSync(dir, { recursive: true, force: true });

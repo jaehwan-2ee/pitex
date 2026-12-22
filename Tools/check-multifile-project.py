@@ -635,7 +635,7 @@ import SyncTeXCore
             let main = figures.appendingPathComponent(order + ".tex")
             require(try compiles(figures, main.lastPathComponent), "\(order).tex must compile in place")
             var submission = TeXProjectResolver()
-            let (files, missing) = submission.submissionInputs(for: main)
+            let (files, missing, _, _) = submission.submissionInputs(for: main)
             require(missing.isEmpty, "\(order).tex has no missing figures, got \(missing)")
             var variants: [String?] = [nil]
             if let flattened = SubmissionBundle.flatten(root: figures, main: main, files: files, bbl: nil, path: texPath) {

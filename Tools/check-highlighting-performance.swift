@@ -461,9 +461,6 @@ do {
     // SyntaxHighlighting limits spelling to ProseText ranges.
     let core = try read(corePath) + "\n" + stripImports(try read("Packages/TexCore/Sources/LanguageCore/ProseText.swift")) + "\n"
         + stripImports(try read("Packages/TexCore/Sources/LanguageCore/TeXSyntaxIndex.swift")) + "\n"
-    let oldCore = try read("Fixtures/baselines/v1.4.2/\(corePath).txt")
-    let oldLexer = try slice(oldCore, from: "public enum DeterministicTeXLexer", to: "public enum OutlineKind")
-        .replacingOccurrences(of: "DeterministicTeXLexer", with: "BaselineTeXLexer")
     let path = "Mac/Sources/Features/SyntaxHighlighting.swift"
     let current = try read(path)
     // The editor helpers the spliced sources call, from LanguageCore, TexDomain and EditorFeature.
@@ -473,13 +470,15 @@ do {
             + "\n" + stripImports(try read("Packages/TexApp/Sources/EditorFeature/TeXCode.swift"))
             + "\n" + stripImports(try read("Packages/TexApp/Sources/EditorFeature/LineBlock.swift")) + "\n"
     let folding = try slice(read("Mac/Sources/Features/EditorFolding.swift"), from: "struct FoldRegion", to: "/// Paints the reference editor")
+    // The baseline highlighter lexes with the current lexer, so colors differ
+    // only where highlighting does; the TexCore tests pin the lexer itself,
+    // which prints listing bodies as text since R11M-14.
     let prior = try read("Fixtures/baselines/v1.4.2/\(path).txt")
         .replacingOccurrences(of: "SyntaxHighlighter", with: "BaselineSyntaxHighlighter")
-        .replacingOccurrences(of: "DeterministicTeXLexer", with: "BaselineTeXLexer")
     try temporary("pitex-highlighting-") { root in
         let source = root.appendingPathComponent("Check.swift")
         let executable = root.appendingPathComponent("check")
-        try write(core + oldLexer + stripImports(current) + stripImports(prior) + editorText + "\n" + folding + host, to: source)
+        try write(core + stripImports(current) + stripImports(prior) + editorText + "\n" + folding + host, to: source)
         try run(["swiftc", "-swift-version", "6", "-O", "-parse-as-library", source.path, "-o", executable.path])
         try run([executable.path, repoPath + "/Fixtures/projects/large/main.tex"], timeout: 120)
     }

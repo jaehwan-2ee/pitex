@@ -234,8 +234,13 @@ export function sessionTodosFor(sessionDir: string, sessionPath: string): TodoIt
   return storedTodos(findSessionRecord(loadIndex(sessionDir), sessionPath)?.todos);
 }
 
+/** A prompt as pi saves it. An image keeps only its type, so the hosts can tell an image-only prompt. */
+export function userMessage(text: string, images: readonly { mimeType: string }[] = []): Record<string, unknown> {
+  return { role: "user", content: [{ type: "text", text }, ...images.map(({ mimeType }) => ({ type: "image", mimeType }))] };
+}
+
 /** A pi-shaped session head so the existing history list can title the chat. */
-export function writeSessionPrelude(sessionPath: string, userText: string, cwd: string): void {
+export function writeSessionPrelude(sessionPath: string, userText: string, cwd: string, images: readonly { mimeType: string }[] = []): void {
   mkdirSync(dirname(sessionPath), { recursive: true });
   const source = sessionBackend(sessionPath);
   const header = {
@@ -247,10 +252,7 @@ export function writeSessionPrelude(sessionPath: string, userText: string, cwd: 
     // The backend that owns the conversation; hosts badge history rows from the file prefix.
     ...(source ? { source } : {}),
   };
-  const message = {
-    type: "message",
-    message: { role: "user", content: [{ type: "text", text: userText }] },
-  };
+  const message = { type: "message", message: userMessage(userText, images) };
   writeFileSync(sessionPath, `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`, "utf8");
 }
 
@@ -259,11 +261,8 @@ export function appendSessionMessage(sessionPath: string, message: Record<string
   writeFileSync(sessionPath, `${JSON.stringify(line)}\n`, { encoding: "utf8", flag: "a" });
 }
 
-export function appendUserMessage(sessionPath: string, userText: string): void {
-  appendSessionMessage(sessionPath, {
-    role: "user",
-    content: [{ type: "text", text: userText }],
-  });
+export function appendUserMessage(sessionPath: string, userText: string, images: readonly { mimeType: string }[] = []): void {
+  appendSessionMessage(sessionPath, userMessage(userText, images));
 }
 
 /**

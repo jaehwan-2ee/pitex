@@ -62,7 +62,7 @@ public enum DeterministicTeXLexer {
             func string(_ start: Int, _ end: Int) -> String {
                 String(decoding: UnsafeBufferPointer(rebasing: units[start..<end]), as: UTF8.self)
             }
-            scan(units, dialect: dialect, step: { _ in true }) { lexeme, start, end in
+            scan(units, dialect: dialect, step: { _, _ in true }) { lexeme, start, end in
                 let kind: LanguageTokenKind = switch lexeme {
                 case .controlSequence: .controlSequence(string(start + 1, end))
                 case .comment: .comment(string(start, end))
@@ -90,7 +90,7 @@ public enum DeterministicTeXLexer {
             var output: [UInt8] = []
             var copied = 0
             var sawComment = false
-            scan(buffer, dialect: .latex, step: { _ in true }) { lexeme, start, end in
+            scan(buffer, dialect: .latex, step: { _, _ in true }) { lexeme, start, end in
                 switch lexeme {
                 case .comment:
                     if !sawComment {
@@ -135,12 +135,40 @@ public enum DeterministicTeXLexer {
 
     /// The lexer over UTF-8 bytes or UTF-16 units: `emit` gets each token as
     /// unit offsets into `units`; a control sequence's name follows its `\`. `step` runs before every lexing step (a
-    /// position no token straddles) and stops the scan by returning false.
+    /// position no token straddles) with the verbatim environments the text so far declares, starting from
+    /// `declared`, and stops the scan by returning false. A verbatim environment's body and its `\end{…}` are
+    /// one step.
     static func scan<Unit: FixedWidthInteger & UnsignedInteger>(
-        _ units: UnsafeBufferPointer<Unit>, dialect: TeXDialect,
-        step: (Int) -> Bool, emit: (Lexeme, Int, Int) -> Void
+        _ units: UnsafeBufferPointer<Unit>, dialect: TeXDialect, declared initial: [String] = [],
+        step: (Int, [String]) -> Bool, emit: (Lexeme, Int, Int) -> Void
     ) {
         let count = units.count
+        var declared = initial
+        func isDeclared(_ range: Range<Int>) -> Bool {
+            declared.contains { name in
+                Unit.bitWidth == 8
+                    ? name.utf8.elementsEqual(units[range]) { Unit($0) == $1 }
+                    : name.utf16.elementsEqual(units[range]) { Unit($0) == $1 }
+            }
+        }
+        /// The `\end`, its `{` and its `}` of the first `\end{name}` (blanks
+        /// allowed before the `{`) at or after `from`.
+        func verbatimEnd(from: Int, name: Range<Int>) -> (end: Int, open: Int, close: Int)? {
+            let length = name.count
+            var p = from
+            while p + 5 + length < count {
+                if units[p] == 92, units[p + 1] == 101, units[p + 2] == 110, units[p + 3] == 100 {
+                    var q = p + 4
+                    while q < count, units[q] == 32 || units[q] == 9 { q += 1 }
+                    if q + length + 1 < count, units[q] == 123, units[q + length + 1] == 125,
+                       (0..<length).allSatisfy({ units[q + 1 + $0] == units[name.lowerBound + $0] }) {
+                        return (p, q, q + length + 1)
+                    }
+                }
+                p += 1
+            }
+            return nil
+        }
         /// Whether the control sequence in `start..<end` is `\` + ASCII `name`.
         func isName(_ start: Int, _ end: Int, _ name: StaticString) -> Bool {
             guard end - start == name.utf8CodeUnitCount + 1 else { return false }
@@ -170,7 +198,7 @@ public enum DeterministicTeXLexer {
         var missingMathClosers = Set<Unit>()
 
         var index = 0
-        while index < count, step(index) {
+        while index < count, step(index, declared) {
             let start = index
             let byte = units[index]
             if byte == 37 {
@@ -209,6 +237,12 @@ public enum DeterministicTeXLexer {
                     }
                 } else {
                     emit(.controlSequence, start, index)
+                    if dialect == .latex {
+                        for name in TeXSourceScan.verbatimDeclaration(units, name: (start + 1)..<index)
+                        where !declared.contains(name) {
+                            declared.append(name)
+                        }
+                    }
                     if let end = TeXSourceScan.literalEnd(units, name: (start + 1)..<index) {
                         // `\verb|…|`, `\lstinline{…}`: TeX reads the span as
                         // characters, so a `%`, `$` or `{` in it is text.
@@ -233,8 +267,29 @@ public enum DeterministicTeXLexer {
                             if cursor > probe + 1 {
                                 emit(.environmentName, probe + 1, cursor)
                             }
-                            // The closing brace is emitted by the main loop.
-                            index = cursor
+                            let name = (probe + 1)..<cursor
+                            if isName(start, index, "begin"), cursor < count, units[cursor] == 125, !name.isEmpty,
+                               TeXSourceScan.isVerbatimEnvironment(units, range: name) || isDeclared(name) {
+                                // TeX prints the body: it is one text token up
+                                // to `\end{name}`, or to the end of the text.
+                                emit(.rightBrace, cursor, cursor + 1)
+                                let body = cursor + 1
+                                guard let end = verbatimEnd(from: body, name: name) else {
+                                    if count > body { emit(.text, body, count) }
+                                    index = count
+                                    continue
+                                }
+                                if end.end > body { emit(.text, body, end.end) }
+                                emit(.controlSequence, end.end, end.end + 4)
+                                if end.open > end.end + 4 { emit(.whitespace, end.end + 4, end.open) }
+                                emit(.leftBrace, end.open, end.open + 1)
+                                emit(.environmentName, end.open + 1, end.close)
+                                emit(.rightBrace, end.close, end.close + 1)
+                                index = end.close + 1
+                            } else {
+                                // The closing brace is emitted by the main loop.
+                                index = cursor
+                            }
                         }
                     }
                 }

@@ -839,6 +839,41 @@ final class DocumentSessionPersistenceTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: nested, encoding: .utf8), "mine")
     }
 
+    /// R11M-10: a file that starts with a byte order mark is saved without a false conflict, and keeps
+    /// the mark. macOS 26 leaves the mark out of the text it reads and macOS 15 keeps it.
+    func testAByteOrderMarkIsNoConflictAndStaysInTheFile() async throws {
+        let mark: [UInt8] = [0xEF, 0xBB, 0xBF]
+        for (reader, prefix) in [("dropped", ""), ("kept", "\u{FEFF}")] {
+            for hardLinked in [false, true] {
+                let root = try makeTemporaryDirectory()
+                defer { try? FileManager.default.removeItem(at: root) }
+                let url = root.appendingPathComponent("main.tex")
+                try Data(mark + Array("one\n".utf8)).write(to: url)
+                if hardLinked { try FileManager.default.linkItem(at: url, to: root.appendingPathComponent("link.tex")) }
+                let registry = DocumentSessionRegistry()
+                let file = ProjectFile(
+                    documentID: try StableDocumentID(rawValue: "main"), path: try NormalizedRelativePath(rawValue: "main.tex")
+                )
+                let session = try await registry.open(projectRoot: root, file: file, diskText: prefix + "one\n")
+                var snapshot = await session.snapshot()
+                for text in ["two\n", "three\n"] {
+                    snapshot = try await session.apply(.replaceText(prefix + text), expectedRevision: snapshot.revision)
+                    guard case let .saved(document) = FoundationAtomicDocumentStore().save(
+                        text: snapshot.text, to: url, expectedBaselineHash: snapshot.diskBaselineHash
+                    ) else { return XCTFail("the mark \(reader) by the reader, hard link \(hardLinked): false conflict") }
+                    snapshot = try await session.apply(.commitSave(writtenDiskHash: document.hash), expectedRevision: snapshot.revision)
+                    XCTAssertEqual(snapshot.saveState, .clean)
+                    XCTAssertEqual([UInt8](try Data(contentsOf: url)), mark + Array(text.utf8), reader)
+                }
+                // An edit made by another program is still a conflict.
+                try Data(mark + Array("other\n".utf8)).write(to: url)
+                guard case .staleBaseline = FoundationAtomicDocumentStore().save(
+                    text: "four\n", to: url, expectedBaselineHash: snapshot.diskBaselineHash
+                ) else { return XCTFail("the outside edit was overwritten") }
+            }
+        }
+    }
+
     func testSavePreservesHardLinkedSiblingAndInode() throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

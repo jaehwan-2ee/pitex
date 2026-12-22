@@ -122,6 +122,29 @@ final class SyncTeXIndexTests: XCTestCase {
         }
     }
 
+    /// R11M-13: TeX records `\\input{../sections/intro}` with its `..`, which
+    /// the SyncTeX parser does not resolve: the input keeps that spelling
+    /// beside the cleaned path, and a forward query finds it only by it.
+    func testAnInputReachedThroughDotDotKeepsTheSpellingQueriesNeed() throws {
+        var corpus = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { corpus.deleteLastPathComponent() }
+        corpus.appendPathComponent("Fixtures/synctex/corpus/inputs")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pdf = directory.appendingPathComponent("main.pdf")
+        let recorded = "/tmp/pitex-synctex-corpus/inputs/./manuscript/../sections/intro.tex"
+        let synctex = String(decoding: try SyncTeXGzip.decompress(at: corpus.appendingPathComponent("main.synctex.gz")), as: UTF8.self)
+            .replacingOccurrences(of: "Input:12:/tmp/pitex-synctex-corpus/inputs/./sections/intro.tex", with: "Input:12:" + recorded)
+        try Data(synctex.utf8).write(to: directory.appendingPathComponent("main.synctex"))
+        let index = try XCTUnwrap(SyncTeXIndex(outputURL: pdf))
+        let input = try XCTUnwrap(try SyncTeXTextParser.parse(index.inputLines).inputs.first { $0.tag == 12 })
+        XCTAssertEqual(input.path.value, "/tmp/pitex-synctex-corpus/inputs/sections/intro.tex")
+        XCTAssertEqual(input.recordedPath, recorded)
+        XCTAssertEqual(index.view(input: input.path.value, line: 1, column: 0, outputLabel: "main.pdf"), "")
+        XCTAssertTrue(index.view(input: input.recordedPath, line: 1, column: 0, outputLabel: "main.pdf")?.contains("Page:1") == true)
+    }
+
     func testMissingSyncTeXFileYieldsNil() {
         let pdf = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString).appendingPathComponent("main.pdf")

@@ -226,7 +226,7 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
                 if exists {
                     copyPreservedMetadata(fromName: name, in: folder, to: descriptor, existingStat: existing)
                 }
-                try handle.write(contentsOf: Data(text.utf8))
+                try handle.write(contentsOf: Self.fileBytes(text, marked: exists && hasByteOrderMark(named: name, in: folder)))
                 try handle.synchronize()
                 try handle.close()
             } catch {
@@ -298,7 +298,7 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
             guard lseek(descriptor, 0, SEEK_SET) == 0 else {
                 throw POSIXPersistenceError(code: errno)
             }
-            let bytes = Array(text.utf8)
+            let bytes = Array(Self.fileBytes(text, marked: currentData.starts(with: DiskContentHash.byteOrderMark)))
             var offset = 0
             while offset < bytes.count {
                 let written = bytes.withUnsafeBytes { raw in
@@ -325,6 +325,20 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         } catch {
             return saveFailure(error, path: reportedPath)
         }
+    }
+
+    /// `text` as the file holds it: a byte order mark that reading left out of the text stays in the file.
+    private static func fileBytes(_ text: String, marked: Bool) -> Data {
+        let mark = DiskContentHash.byteOrderMark
+        return Data(marked && !text.utf8.starts(with: mark) ? mark : []) + Data(text.utf8)
+    }
+
+    private func hasByteOrderMark(named name: String, in folder: Int32) -> Bool {
+        let descriptor = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return false }
+        defer { _ = close(descriptor) }
+        var head = [UInt8](repeating: 0, count: DiskContentHash.byteOrderMark.count)
+        return read(descriptor, &head, head.count) == head.count && head == DiskContentHash.byteOrderMark
     }
 
     private func copyPreservedMetadata(

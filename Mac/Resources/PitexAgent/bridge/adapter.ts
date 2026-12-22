@@ -129,6 +129,45 @@ export async function createAdapter(id: string): Promise<CliAdapter> {
   }
 }
 
+/** Commands that connect an unavailable CLI again: the user may have signed in or installed it, or it died. */
+export const RECONNECTING_COMMANDS = new Set(["prompt", "steer", "new_session", "switch_session"]);
+
+/**
+ * Session changes run one at a time, and a prompt waits for the one under way:
+ * its message belongs to the conversation the user opened, not the one being left.
+ */
+export class SessionGate {
+  private change: Promise<void> | null = null;
+  private connecting: Promise<void> | null = null;
+
+  run(work: () => Promise<void>): Promise<void> {
+    const change = this.change ? this.change.then(work, work) : work();
+    this.change = change;
+    const settle = () => {
+      if (this.change === change) this.change = null;
+    };
+    change.then(settle, settle);
+    return change;
+  }
+
+  /** Connects once for all the commands that find the CLI unavailable; they go on in the order they came. */
+  reconnect(connect: () => Promise<void>): Promise<void> {
+    this.connecting ??= this.run(connect).finally(() => {
+      this.connecting = null;
+    });
+    return this.connecting;
+  }
+
+  /** The change under way, or null; rejects when that conversation did not open. */
+  opening(): Promise<void> | null {
+    return (
+      this.change?.catch(() => {
+        throw new Error("That conversation did not open, so the message was not sent.");
+      }) ?? null
+    );
+  }
+}
+
 /** How a turn ended, on pi's `agent_end` (`outcome`). */
 export type TurnOutcome = "completed" | "failed" | "canceled";
 /** What the hosts word a failed turn by (`agent_end.code`). */

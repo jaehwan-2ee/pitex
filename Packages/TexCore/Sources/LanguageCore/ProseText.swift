@@ -223,7 +223,7 @@ public enum ProseText {
             var skipUntil = 0
             var stopped = false
 
-            DeterministicTeXLexer.scan(bytes, dialect: .latex, step: { _ in !stopped }) { lexeme, start, end in
+            DeterministicTeXLexer.scan(bytes, dialect: .latex, step: { _, _ in !stopped }) { lexeme, start, end in
                 guard !stopped, start >= skipUntil else { return }
                 switch lexeme {
                 case .environmentName:

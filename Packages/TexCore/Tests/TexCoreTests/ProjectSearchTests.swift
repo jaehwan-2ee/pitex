@@ -46,6 +46,19 @@ final class ProjectSearchTests: XCTestCase {
         )
     }
 
+    /// R11M-27: a whole-word match that overlaps a rejected one is still
+    /// found, on every search path, and Replace All reaches it.
+    func testWholeWordFindsAMatchOverlappingARejectedOne() throws {
+        for options in [opts("a-a", wholeWord: true), opts("a-a", caseSensitive: true, wholeWord: true),
+                        opts("a.a", wholeWord: true, regex: true)] {
+            XCTAssertEqual(try ranges("xa-a-a", options), [[1, 3, 6]], "\(options)")
+            XCTAssertEqual(try ranges("é xa-a-a", options), [[1, 5, 8]], "\(options)")
+            XCTAssertEqual(try ProjectSearch.replaceAll("xa-a-a", options: options, with: "b").text, "xa-b", "\(options)")
+        }
+        XCTAssertEqual(try ranges("11 1 1", opts("1 1", wholeWord: true)), [[1, 3, 6]])
+        XCTAssertEqual(try ProjectSearch.replaceAll("11 1 1", options: opts("1 1", wholeWord: true), with: "2").count, 1)
+    }
+
     func testMatchesReportTheirLineAndLinePreview() throws {
         let found = try ProjectSearch.search("alpha\nbeta\ngamma beta", options: opts("beta"))
         XCTAssertEqual(found[0].line, 2)
@@ -281,13 +294,20 @@ final class ProjectSearchTests: XCTestCase {
             }
             var line = 1, lineStart = 0, scanned = 0
             var found: [ExpectedMatch] = []
-            for result in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            // A rejected whole-word match resumes one character after its start (R11M-27).
+            var start = 0
+            while start <= ns.length, let result = regex.firstMatch(
+                in: text, options: [.withTransparentBounds, .withoutAnchoringBounds],
+                range: NSRange(location: start, length: ns.length - start)
+            ) {
                 let r = result.range
-                guard r.length > 0 else { continue }
+                start = NSMaxRange(r)
+                guard r.length > 0 else { start += 1; continue }
                 if options.wholeWord {
                     let sw = after(r.location).map(isWord) ?? false
                     let ew = before(NSMaxRange(r)).map(isWord) ?? false
                     if (sw && (before(r.location).map(isWord) ?? false)) || (ew && (after(NSMaxRange(r)).map(isWord) ?? false)) {
+                        start = r.location + (UTF16.isLeadSurrogate(ns.character(at: r.location)) ? 2 : 1)
                         continue
                     }
                 }

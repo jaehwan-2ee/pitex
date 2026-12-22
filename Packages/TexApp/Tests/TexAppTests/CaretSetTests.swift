@@ -202,4 +202,31 @@ final class CaretSetTests: XCTestCase {
         let (forward, _) = CaretSet(r(2)).deletingForward(in: typed as NSString)
         XCTAssertEqual(forward, [CaretSet.Edit(range: r(2, 2), replacement: "")])
     }
+
+    /// R11M-20: a `\r\n` moves and deletes as one unit, so no edit leaves
+    /// half of it and no caret lands between its two units.
+    func testCRLFIsMovedAndDeletedAsOneUnit() {
+        let text = "foo\r\nfoo\r\nbar"
+        let ns = text as NSString
+        let atEnds = carets([3, 8])
+        let afterRight = atEnds.moving(.right, in: ns)
+        XCTAssertEqual(afterRight.ranges, [r(5), r(10)])
+        XCTAssertEqual(afterRight.moving(.left, in: ns).ranges, [r(3), r(8)])
+        var (edits, next) = afterRight.deletingBackward(in: ns)
+        XCTAssertEqual(apply(text, edits), "foofoobar")
+        XCTAssertEqual(next.ranges, [r(3), r(6)])
+        (edits, next) = atEnds.deletingForward(in: ns)
+        XCTAssertEqual(apply(text, edits), "foofoobar")
+        XCTAssertEqual(next.ranges, [r(3), r(6)])
+        // A caret between the two units takes both too, also next to a caret after them.
+        (edits, next) = carets([4, 5]).deletingBackward(in: ns)
+        XCTAssertEqual(apply(text, edits), "foofoo\r\nbar")
+        XCTAssertEqual(next.ranges, [r(3)])
+        XCTAssertEqual(apply(text, carets([4, 9]).deletingForward(in: ns).edits), "foofoobar")
+        XCTAssertEqual(carets([4, 9]).moving(.right, in: ns).ranges, [r(5), r(10)])
+        XCTAssertEqual(carets([4, 9]).moving(.left, in: ns).ranges, [r(3), r(8)])
+        // A lone CR or LF is one unit.
+        let lone = "a\rb\nc"
+        XCTAssertEqual(apply(lone, carets([2, 4]).deletingBackward(in: lone as NSString).edits), "abc")
+    }
 }

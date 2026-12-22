@@ -65,18 +65,20 @@ public enum CompletionContextDetector {
 
     /// Commands whose `{…}` argument holds a \label key.
     public static let referenceCommands: Set<String> = [
-        "ref", "pageref", "autoref", "autopageref", "eqref", "nameref", "Nameref",
-        "subref", "fullref",
+        "ref", "pageref", "autoref", "autopageref", "eqref", "nameref", "Nameref", "titleref",
+        "subref", "subpageref", "fullref",
         "cref", "Cref", "cpageref", "Cpageref", "labelcref", "labelcpageref",
         "namecref", "nameCref", "lcnamecref", "namecrefs", "nameCrefs", "lcnamecrefs",
-        "vref", "Vref", "vpageref", "Vpageref",
-        "fref", "Fref",
+        "vref", "Vref", "vpageref", "Vpageref", "reftextfaraway",
+        "zcref", "zcpageref", "zref", "zpageref",
+        "fref", "Fref", "tref", "Tref", "pref", "Pref",
     ]
 
     /// Reference commands that take two `{…}` label arguments (`\crefrange{a}{b}`).
     public static let referenceRangeCommands: Set<String> = [
         "crefrange", "Crefrange", "cpagerefrange", "Cpagerefrange",
-        "vrefrange", "vpagerefrange",
+        "vrefrange", "Vrefrange", "vpagerefrange", "Vpagerefrange",
+        "labelcrefrange", "labelcpagerefrange", "zcrefrange", "zcpagerefrange",
     ]
 
     /// Commands whose `{…}` argument names an environment.

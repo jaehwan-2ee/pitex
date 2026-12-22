@@ -114,6 +114,43 @@ final class LargeFixtureTests: XCTestCase {
                        "\\verb|%| \\input{a} \n\\lstinline{%}\\bibliography{refs}")
     }
 
+    /// R11M-14, R11M-26: TeX prints a listing's body, also of an environment
+    /// the file declares as one, so the lexer gives it as one text token up
+    /// to its `\end`; one that never ends runs to the end of the text.
+    func testLexerReadsAListingBodyAsOneTextToken() {
+        func kinds(_ source: String) -> [LanguageTokenKind] {
+            DeterministicTeXLexer.tokenize(source).map(\.kind)
+        }
+        let listing: [LanguageTokenKind] = [.leftBrace, .environmentName("lstlisting"), .rightBrace]
+        XCTAssertEqual(kinds("\\begin{lstlisting}[label=a]\n$ % \\end {x}\n\\end {lstlisting}$y$"),
+                       [.controlSequence("begin")] + listing + [.text("[label=a]\n$ % \\end {x}\n"),
+                        .controlSequence("end"), .whitespace(" ")] + listing + [.math("$y$")])
+        XCTAssertEqual(kinds("\\begin{verbatim}%\n"), [.controlSequence("begin"), .leftBrace, .environmentName("verbatim"),
+                                                      .rightBrace, .text("%\n")])
+        for (declaration, env) in [("\\lstnewenvironment{code}{}{}", "code"), ("\\DefineVerbatimEnvironment {code}{Verbatim}{}", "code"),
+                                   ("\\RecustomVerbatimEnvironment{code}{Verbatim}{}", "code"), ("\\newtcblisting[auto]{code}{}", "code"),
+                                   ("\\DeclareTCBListing{code}{}{}", "code"), ("\\newminted[code]{python}{}", "code*"),
+                                   ("\\newminted{py}{}", "pycode")] {
+            let tokens = DeterministicTeXLexer.tokenize(declaration + "\n\\begin{\(env)}$%\\end{\(env)}")
+            XCTAssertEqual(tokens.suffix(9).map(\.kind), [.controlSequence("begin"), .leftBrace, .environmentName(env), .rightBrace,
+                                                          .text("$%"), .controlSequence("end"), .leftBrace, .environmentName(env), .rightBrace],
+                           declaration)
+        }
+        // Before its declaration an environment is not a listing.
+        XCTAssertTrue(kinds("\\begin{code}$x$\\end{code}\\lstnewenvironment{code}{}{}").contains(.math("$x$")))
+    }
+
+    /// R11M-26: comment stripping keeps a listing's body, and a
+    /// `\documentclass` printed there makes no main file.
+    func testCommentStrippingKeepsAListingBodyAndSeesNoDocumentClassThere() {
+        let source = "\\chapter{How to}\n\\begin{verbatim}\n\\documentclass{article} % shown\n\\end{verbatim}\n"
+            + "% \\input{hidden}\n\\begin{lstlisting}\n% printed\n\\end{lstlisting}"
+        let result = DeterministicTeXLexer.stripCommentsAndDetectDocumentClass(source)
+        XCTAssertFalse(result.hasDocumentClass)
+        XCTAssertEqual(result.commentFree, "\\chapter{How to}\n\\begin{verbatim}\n\\documentclass{article} % shown\n\\end{verbatim}\n"
+            + "\n\\begin{lstlisting}\n% printed\n\\end{lstlisting}")
+    }
+
     private var repositoryRoot: URL {
         var url = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { url.deleteLastPathComponent() }

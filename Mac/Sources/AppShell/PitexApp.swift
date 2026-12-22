@@ -1147,8 +1147,7 @@ final class WorkspaceModel: ObservableObject {
 
     /// ⇧⌘] / ⇧⌘[ — the next or previous tab, wrapping around.
     func activateAdjacentDocument(offset: Int) {
-        let tabs = openDocuments.filter { $0 == activeDocumentURL || projectFiles.contains($0) }
-        guard let url = Self.adjacentDocument(in: tabs, from: activeDocumentURL, offset: offset) else { return }
+        guard let url = Self.adjacentDocument(in: openDocuments, from: activeDocumentURL, offset: offset) else { return }
         Task { await activateDocument(url) }
     }
 
@@ -1327,10 +1326,20 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    /// The editor an edit command changes; none while a commit diff covers it, so no hidden document is edited.
+    private var editableTextView: NSTextView? {
+        guard gitDiff == nil, let textView = environment?.editor.textView,
+              textView.isEditable, !textView.hasMarkedText() else { return nil }
+        return textView
+    }
+
+    /// Enables the edit commands of the menus.
+    var canEditActiveDocument: Bool { documentSaveState != nil && gitDiff == nil }
+
     /// Edit → Toggle Line Comment: inserts or removes a leading % on every
     /// line covered by the selection.
     func toggleLineComment() {
-        guard let textView = environment?.editor.textView else { return }
+        guard let textView = editableTextView else { return }
         let edit = EditorMacAdapter.lineCommentEdit(
             text: textView.string,
             selection: textView.selectedRange()
@@ -1384,9 +1393,7 @@ final class WorkspaceModel: ObservableObject {
     /// Format menu: wraps the selection in `prefix`/`suffix` (or unwraps it
     /// when it is already wrapped) as one undo step.
     func surroundSelection(prefix: String, suffix: String) {
-        guard let textView = environment?.editor.textView,
-              textView.isEditable,
-              !textView.hasMarkedText() else { return }
+        guard let textView = editableTextView else { return }
         let edit = EditorMacAdapter.surroundEdit(
             text: textView.string, selection: textView.selectedRange(), prefix: prefix, suffix: suffix
         )
@@ -1400,9 +1407,7 @@ final class WorkspaceModel: ObservableObject {
     /// Format → Wrap in Environment…: asks for the name, then wraps the
     /// selection in `\begin{name}` … `\end{name}`.
     func wrapInEnvironment() {
-        guard let textView = environment?.editor.textView,
-              textView.isEditable,
-              !textView.hasMarkedText() else { return }
+        guard editableTextView != nil else { return }
         let alert = NSAlert()
         alert.messageText = String(localized: "command.format_environment_name")
         alert.addButton(withTitle: String(localized: "command.format_wrap"))
@@ -1418,7 +1423,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     var canFormatActiveDocument: Bool {
-        guard documentSaveState != nil,
+        guard canEditActiveDocument,
               let ext = activeDocumentURL?.pathExtension.lowercased() else { return false }
         return ext == "tex" || ext == "sty" || ext == "cls"
     }
@@ -1510,8 +1515,7 @@ final class WorkspaceModel: ObservableObject {
                       !Task.isCancelled,
                       origin.isCurrent(generation: self.projectGeneration, snapshot: self.documentSnapshot),
                       self.activeDocumentURL == url,
-                      let textView = self.environment?.editor.textView,
-                      textView.isEditable,
+                      let textView = self.editableTextView,
                       textView.string.utf8.elementsEqual(source.utf8),
                       formatted != source else { return }
                 let caret = WritingTools.caretLocation(textView.selectedRange().location, in: source, formatted: formatted)
@@ -1841,7 +1845,9 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func activateDocument(_ url: URL) async {
-        guard let root = projectURL, let url = matchingProjectFile(for: url) else { return }
+        guard let root = projectURL,
+              // The tab of a file that vanished from disk still opens its buffer.
+              let url = matchingProjectFile(for: url) ?? (openDocuments.contains(url) ? url : nil) else { return }
         let activation = EditorSplit.activation(of: url, active: activeDocumentURL, split: splitPane?.split)
         guard activation != .none else { return }
         // Activating a real document dismisses a commit-diff overlay —
@@ -2083,6 +2089,16 @@ final class WorkspaceModel: ObservableObject {
     /// failures do not queue a stack of identical sheets.
     private var saveFailureSheets: Set<URL> = []
 
+    /// Documents a close under way leaves unsaved: a write queued before the answer skips them. They
+    /// retire only when the close goes through, so one the user backs out of leaves them savable.
+    private var discardedSessions: Set<UUID> = []
+
+    /// The user backed out of a close after answering Don't Save for some documents: they save again.
+    func resumeAutosaves() {
+        discardedSessions = []
+        for session in registeredSessions { rescheduleAutosave(for: session) }
+    }
+
     private func scheduleAutosave() {
         guard let snapshot = documentSnapshot,
               let session = registeredSessions.first(where: { $0.path == snapshot.path }) else { return }
@@ -2194,6 +2210,7 @@ final class WorkspaceModel: ObservableObject {
             var snapshot = await session.snapshot()
             guard !session.isRetired,
                   self?.registeredSessions.contains(where: { $0 === session }) == true,
+                  self?.isClosing != true || self?.discardedSessions.contains(session.instanceID) != true,
                   shouldWrite(snapshot) else {
                 return SessionWriteResult(kind: .skipped, snapshot: snapshot)
             }
@@ -2532,6 +2549,7 @@ final class WorkspaceModel: ObservableObject {
         if !insideFileOperation { await waitForFileOperations() }
         guard remote == nil, let root = projectURL else { return true }
         let generation = documentLoadGeneration
+        discardedSessions = []
         await flushEditors()
         guard projectURL == root, documentLoadGeneration == generation else { return false }
         var unsaved: [(path: String, name: String, state: DocumentSaveState)] = []
@@ -2550,12 +2568,11 @@ final class WorkspaceModel: ObservableObject {
         case .stayOpen:
             return false
         case .closeWithoutSaving:
-            // R6BM-48: retire discarded sessions immediately so no in-flight
-            // or queued autosave can still write them to disk.
+            // R6BM-48: no in-flight or queued autosave may still write them to disk.
             let discardPaths = Set(unsaved.map(\.path))
             for session in registeredSessions where discardPaths.contains(session.path.rawValue) {
-                autosaveTasks.removeValue(forKey: session.instanceID)?.cancel()
-                session.retire()
+                cancelAutosave(for: session)
+                discardedSessions.insert(session.instanceID)
             }
             return true
         case .saveThenClose:
@@ -2618,6 +2635,7 @@ final class WorkspaceModel: ObservableObject {
         if remote == nil {
             guard await confirmLocalClose(matching: url) else { return }
             guard projectURL == root, !isClosing else { return }
+            retireSession(for: url)
         }
         let context = projectGeneration
         let savingRemote = remote != nil
@@ -2659,7 +2677,7 @@ final class WorkspaceModel: ObservableObject {
         editorViewStates.removeValue(forKey: url.standardizedFileURL)
         paneLayout.remove(url)
         if activeDocumentURL == url {
-            if let next = openDocuments.first(where: { projectFiles.contains($0) }) {
+            if let next = openDocuments.first(where: { projectFiles.contains($0) }) ?? openDocuments.first {
                 activeDocumentURL = nil
                 await activateDocument(next)
             } else {
@@ -2669,6 +2687,12 @@ final class WorkspaceModel: ObservableObject {
                 documentProject = DocumentProject()
             }
         }
+    }
+
+    /// The document closes for certain: a write still queued for it must not land.
+    func retireSession(for url: URL) {
+        guard let root = projectURL, let path = try? Self.relativePath(for: url, root: root) else { return }
+        registeredSessions.first { $0.path == path }?.retire()
     }
 
     /// Quit prepares every remote workspace before any window is torn down.
@@ -2707,6 +2731,7 @@ final class WorkspaceModel: ObservableObject {
         guard terminationFrozen else { return }
         terminationFrozen = false
         isClosing = false
+        resumeAutosaves()
     }
 
     @discardableResult
@@ -2717,6 +2742,7 @@ final class WorkspaceModel: ObservableObject {
         if remote == nil {
             guard await confirmLocalClose(matching: nil) else { return nil }
             guard !isClosing else { return nil }
+            registeredSessions.forEach { $0.retire() }
         }
         isClosing = true
         let task = Task { @MainActor in
@@ -2961,7 +2987,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     nonisolated static func countWords(_ text: String, markdown: Bool) -> Int {
-        markdown ? text.split { $0 == " " || $0 == "\n" || $0 == "\t" }.count : ProseText.wordCount(text)
+        markdown ? text.split(whereSeparator: \.isWhitespace).count : ProseText.wordCount(text)
     }
 
     private func syncSelectionAttachment() {
@@ -3807,15 +3833,7 @@ final class WorkspaceModel: ObservableObject {
         Task { @MainActor [weak self] in
             // Dirty non-active buffers feed the language index, which is built
             // off-actor with the disk reads.
-            var buffers: [URL: String] = [:]
-            if let root {
-                for session in sessions {
-                    let open = await session.snapshot()
-                    guard open.saveState != .clean, open.documentID != snapshot?.documentID else { continue }
-                    let url = root.appendingPathComponent(open.path.rawValue)
-                    buffers[url.resolvingSymlinksInPath().standardizedFileURL] = open.text
-                }
-            }
+            let buffers = await Self.unsavedTexts(of: sessions, root: root, except: snapshot?.documentID)
             let (count, projectCount, disk) = await Task.detached(priority: .userInitiated) {
                 let wordCount = Self.countWords(text, markdown: markdown)
                 let activeTodoItems = activeTodo.map { Self.parseTodos(text, file: $0.1, url: $0.0) }
@@ -3848,6 +3866,21 @@ final class WorkspaceModel: ObservableObject {
             }
             refreshCompletionKeys(disk: disk)
         }
+    }
+
+    /// The unsaved text of every open document but `active`, by canonical file.
+    nonisolated private static func unsavedTexts(
+        of sessions: [DocumentSessionCore.DocumentSession], root: URL?, except active: StableDocumentID?
+    ) async -> [URL: String] {
+        guard let root else { return [:] }
+        var buffers: [URL: String] = [:]
+        for session in sessions {
+            let open = await session.snapshot()
+            guard open.saveState != .clean, open.documentID != active else { continue }
+            let url = root.appendingPathComponent(open.path.rawValue)
+            buffers[url.resolvingSymlinksInPath().standardizedFileURL] = open.text
+        }
+        return buffers
     }
 
     private struct IndexedStructure: Sendable {
@@ -3892,6 +3925,8 @@ final class WorkspaceModel: ObservableObject {
         var bibliographyKey: [String]
         /// nil when `bibliographyKey` matches the cached parse.
         var bibliography: [BibliographyItem]?
+        /// The entries of each .bib with unsaved edits in a background tab.
+        var unsavedBibliographies: [(url: URL, items: [BibliographyItem])]
         /// The settled disk version of every project .tex file.
         var stamps: [URL: FileStamp]
         var indexedStructure: IndexedStructure?
@@ -3936,6 +3971,9 @@ final class WorkspaceModel: ObservableObject {
         return ProjectDisk(
             project: project, projectWordCount: projectWordCount, diskCache: resolver.diskCache, bibliographyKey: key,
             bibliography: key == cachedBibliographyKey ? nil : parseBibliography(files: bibFiles, root: root),
+            unsavedBibliographies: bibFiles.compactMap { file in
+                bufferTexts[resolver.canonical(file)].map { (url: file, items: parseBibliographyItems(in: $0, url: file, root: root)) }
+            },
             stamps: stamps, indexedStructure: indexedStructure, bibtexCache: bibtexCache,
             todos: todos, projectLabels: labels
         )
@@ -3971,6 +4009,11 @@ final class WorkspaceModel: ObservableObject {
         var items: [DocumentTodoItem] = []
         for file in texFiles {
             let isActive = file == active
+            if !isActive, !resolver.bufferTexts.isEmpty, let text = resolver.bufferTexts[resolver.canonical(file)] {
+                // Unsaved edits in a background tab: neither the disk nor a parse of it has them.
+                items.append(contentsOf: parseTodos(text, file: todoFileName(file, root: root), url: file))
+                continue
+            }
             // Taken before the read below; an unsettled file is read and not kept.
             let stamp = stamps[file]
             let key = isActive ? "r\(activeRevision)" : stamp.map { "s\($0)" }
@@ -3978,8 +4021,7 @@ final class WorkspaceModel: ObservableObject {
                 items.append(contentsOf: entry.items)
                 continue
             }
-            let name = (try? relativePath(for: file, root: root ?? file.deletingLastPathComponent()).rawValue)
-                ?? file.lastPathComponent
+            let name = todoFileName(file, root: root)
             let parsed: [DocumentTodoItem]
             if isActive {
                 parsed = activeItems ?? activeText.map { parseTodos($0, file: name, url: file) } ?? []
@@ -3993,6 +4035,10 @@ final class WorkspaceModel: ObservableObject {
         let alive = Set(texFiles)
         cache = cache.filter { alive.contains($0.key) }
         return TodoScanResult(items: items, cache: cache)
+    }
+
+    nonisolated private static func todoFileName(_ file: URL, root: URL?) -> String {
+        (try? relativePath(for: file, root: root ?? file.deletingLastPathComponent()).rawValue) ?? file.lastPathComponent
     }
 
     nonisolated private static func scanProjectLabels(
@@ -4298,14 +4344,18 @@ final class WorkspaceModel: ObservableObject {
         // An open .bib lists its buffer entries (unsaved edits, current
         // lines) in place of its disk entries.
         var items = cache.items
+        var buffers = disk.unsavedBibliographies
         if let url = activeDocumentURL, url.pathExtension.lowercased() == "bib", let text = documentSnapshot?.text {
+            buffers.append((url, Self.parseBibliographyItems(in: text, url: url, root: projectURL)))
+        }
+        for buffer in buffers {
             // Resolve symlinks like the Linux shell, once per .bib file.
-            let target = url.resolvingSymlinksInPath()
-            let activeFiles = Set(items.map(\.url)).filter { $0.resolvingSymlinksInPath() == target }
-            let isActive = { (item: BibliographyItem) in activeFiles.contains(item.url) }
-            let index = items.firstIndex(where: isActive) ?? items.count
-            items.removeAll(where: isActive)
-            items.insert(contentsOf: Self.parseBibliographyItems(in: text, url: url, root: projectURL), at: index)
+            let target = buffer.url.resolvingSymlinksInPath()
+            let files = Set(items.map(\.url)).filter { $0.resolvingSymlinksInPath() == target }
+            let isBuffer = { (item: BibliographyItem) in files.contains(item.url) }
+            let index = items.firstIndex(where: isBuffer) ?? items.count
+            items.removeAll(where: isBuffer)
+            items.insert(contentsOf: buffer.items, at: index)
         }
         if bibliographyItems != items { bibliographyItems = items }
     }
@@ -4333,9 +4383,11 @@ final class WorkspaceModel: ObservableObject {
         let texFiles = files.filter { $0.pathExtension.lowercased() == "tex" }
         let diskCache = resolverDiskCache
         let existingCache = todoCache
+        let buffers = await Self.unsavedTexts(of: registeredSessions, root: root, except: docID)
         let scanned = await Task.detached(priority: .userInitiated) {
             var resolver = TeXProjectResolver()
             resolver.diskCache = diskCache
+            resolver.bufferTexts = buffers
             return Self.scanTodos(
                 texFiles: texFiles, active: active, activeText: activeText, activeRevision: revision,
                 activeItems: nil, stamps: Self.settledStamps(texFiles), root: root, resolver: &resolver, existingCache: existingCache
@@ -4357,17 +4409,20 @@ final class WorkspaceModel: ObservableObject {
     /// document (through the text view so undo and the session see it), or
     /// appends it to the build target when the active file isn't a source.
     var canAddTodo: Bool {
-        if activeDocumentURL?.pathExtension.lowercased() == "tex" { return true }
+        if activeDocumentURL?.pathExtension.lowercased() == "tex" { return gitDiff == nil }
         return buildSourceURL()?.pathExtension.lowercased() == "tex"
     }
 
     func addTodo() {
-        if let textView = environment?.editor.textView,
-           activeDocumentURL?.pathExtension.lowercased() == "tex" {
-            let range = textView.selectedRange()
-            guard textView.shouldChangeText(in: range, replacementString: "% TODO: ") else { return }
-            textView.replaceCharacters(in: range, with: "% TODO: ")
+        if activeDocumentURL?.pathExtension.lowercased() == "tex" {
+            guard let textView = editableTextView else { return }
+            let marker = "% TODO: "
+            // At the start of a selection, which stays in the document.
+            let caret = NSRange(location: textView.selectedRange().location, length: 0)
+            guard textView.shouldChangeText(in: caret, replacementString: marker) else { return }
+            textView.replaceCharacters(in: caret, with: marker)
             textView.didChangeText()
+            textView.setSelectedRange(NSRange(location: caret.location + marker.utf16.count, length: 0))
             return
         }
         guard let target = buildSourceURL(),
@@ -5994,32 +6049,42 @@ final class WorkspaceModel: ObservableObject {
                 root.appendingPathComponent(Self.livePDFPath(forSourcePath: $0.rawValue)).deletingPathExtension().appendingPathExtension("fls")
             }
             do {
-                let report = try await Task.detached(priority: .userInitiated) {
+                let (report, recorder) = try await Task.detached(priority: .userInitiated) {
                     var resolver = TeXProjectResolver()
-                    let (files, missing) = resolver.submissionInputs(for: main, recorders: liveRecorder.map { [$0] } ?? [])
-                    return try SubmissionBundle.export(
+                    let found = resolver.submissionInputs(for: main, recorders: liveRecorder.map { [$0] } ?? [])
+                    let report = try SubmissionBundle.export(
                         root: root,
                         main: main,
-                        files: files,
-                        missingFigures: missing,
+                        files: found.files,
+                        missingFigures: found.missingFigures,
                         destination: destination,
-                        path: pathEnv
+                        path: pathEnv,
+                        listings: found.listings
                     )
+                    return (report, found.recorder)
                 }.value
                 let alert = NSAlert()
-                alert.alertStyle = report.missingFigures.isEmpty ? .informational : .warning
                 let key = report.latexpand ? "submission.exported_flattened" : "submission.exported"
                 alert.messageText = String(
                     format: Bundle.main.localizedString(forKey: key, value: nil, table: nil),
                     String(report.files),
                     destination.lastPathComponent
                 )
+                var notes: [String] = []
                 if !report.missingFigures.isEmpty {
-                    alert.informativeText = String(
+                    notes.append(String(
                         format: String(localized: "submission.missing_figures"),
                         report.missingFigures.joined(separator: ", ")
-                    )
+                    ))
                 }
+                // R11M-05, R11M-08: say when the build's file list could not help.
+                switch recorder {
+                case .stale: notes.append(String(localized: "submission.recorder_stale"))
+                case .absent: notes.append(String(localized: "submission.recorder_absent"))
+                case .used: break
+                }
+                alert.alertStyle = notes.isEmpty ? .informational : .warning
+                if !notes.isEmpty { alert.informativeText = notes.joined(separator: "\n\n") }
                 alert.runModal()
             } catch {
                 let alert = NSAlert()
@@ -6499,7 +6564,7 @@ private struct WorkspaceCommandContent: Commands {
             Divider()
             Button("command.toggle_comment") { workspace.toggleLineComment() }
                 .keyboardShortcut(shortcut("comment"))
-                .disabled(workspace.documentSaveState == nil)
+                .disabled(!workspace.canEditActiveDocument)
             Button("command.toggle_fold") { workspace.toggleFoldAtCaret() }
                 .keyboardShortcut("[", modifiers: [.command, .option])
                 .disabled(workspace.documentSaveState == nil)
@@ -6549,11 +6614,11 @@ private struct WorkspaceCommandContent: Commands {
                     workspace.surroundSelection(prefix: command.prefix, suffix: command.suffix)
                 }
                 .keyboardShortcut(command.key.map { KeyboardShortcut(KeyEquivalent($0), modifiers: [.command, .shift]) })
-                .disabled(workspace.documentSaveState == nil)
+                .disabled(!workspace.canEditActiveDocument)
             }
             Divider()
             Button("command.format_environment") { workspace.wrapInEnvironment() }
-                .disabled(workspace.documentSaveState == nil)
+                .disabled(!workspace.canEditActiveDocument)
         }
         CommandMenu("command.insert_menu") {
             Button("command.insert_table") { workspace.insertTable() }

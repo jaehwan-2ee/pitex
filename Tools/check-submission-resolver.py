@@ -6,8 +6,8 @@ on Linux or macOS against the TexApp and TexCore packages, without AppKit:
 the struct is copied out of the source file into a throwaway SwiftPM package.
 It checks which files a submission takes for figures, linked sources,
 bibliographies, conditional and absent inputs and non-UTF-8 sources, Go to
-Definition's figure, that an unchanged unsaved tab is not parsed again, and
-that a same-size rewrite with its old timestamp is parsed again. Pass a scratch directory to reuse the package build.
+Definition's figure, the build target of an imported chapter, that an
+unchanged unsaved tab is not parsed again, and that a same-size rewrite with its old timestamp is parsed again. Pass a scratch directory to reuse the package build.
 """
 import re
 import subprocess
@@ -281,6 +281,77 @@ enum WorkspaceModel {
         require((try? trusted.resolve(active: chapterFile, files: staleFiles))?.lastPathComponent == "a.tex",
                 "MAC-28 a settled stamp reuses the parse")
 
+        func state(_ root: URL, recorders: [URL] = []) -> (listings: [String], recorder: SubmissionBundle.RecorderState) {
+            var resolver = TeXProjectResolver()
+            let found = resolver.submissionInputs(for: root.appendingPathComponent("main.tex"), recorders: recorders)
+            return (found.listings.map { String($0.path.dropFirst(root.path.count + 1)) }.sorted(), found.recorder)
+        }
+        func age(_ url: URL, _ seconds: Double) throws {
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -seconds)], ofItemAtPath: url.path)
+        }
+        // R11M-05: a recorder older than a source is not used: the line that
+        // read private-notes is gone. A recorder-only file that is gone now
+        // does not fail the export, and an old live recorder gives way to a
+        // newer final one.
+        let removed = try project("stale-recorder", [
+            "main.tex": head + "\\begin{document}\n\\input{ch1}\n\\end{document}\n", "ch1.tex": "One\n", "private-notes.tex": "secret\n",
+        ])
+        try age(try record(removed, ["./main.tex", "./ch1.tex", "./private-notes.tex"]), 100)
+        require(inputs(removed).files == ["ch1.tex", "main.tex"] && state(removed).recorder == .stale,
+                "R11M-05 a stale recorder is not used: \(inputs(removed)) \(state(removed))")
+        let renamed = try project("renamed-chapter", [
+            "main.tex": head + "\\begin{document}\n\\input{background}\n\\end{document}\n", "background.tex": "Background\n",
+        ])
+        let oldLive = try record(renamed, ["./main.tex", "./intro.tex"], as: ".pitex-live/main/main.fls")
+        try age(oldLive, 200)
+        try age(renamed.appendingPathComponent("main.tex"), 300)
+        try age(renamed.appendingPathComponent("background.tex"), 300)
+        _ = try record(renamed, ["./main.tex", "./background.tex", "./gone-macro-input.tex"])
+        require(inputs(renamed, recorders: [oldLive]).files == ["background.tex", "main.tex"] && state(renamed, recorders: [oldLive]).recorder == .used,
+                "R11M-05 only the newest recorder counts and a gone recorder-only file is dropped: \(inputs(renamed, recorders: [oldLive]))")
+
+        // R11M-08: an SSH build's recorder names the device's folder.
+        let device = try project("device", [
+            "main.tex": head + "\\newcommand\\dir{parts}\n\\begin{document}\n\\input{\\dir/intro}\n\\end{document}\n",
+            "parts/intro.tex": "Intro\n", "appendix.pdf": "%PDF",
+        ])
+        try (["PWD /pitex-no-such-device/home/me/paper", "INPUT ./main.tex", "INPUT ./parts/intro.tex",
+              "INPUT /pitex-no-such-device/home/me/paper/appendix.pdf", "INPUT /pitex-no-such-device/home/me/secret.tex", ""])
+            .joined(separator: "\n").write(to: device.appendingPathComponent("main.fls"), atomically: true, encoding: .utf8)
+        require(inputs(device).files == ["appendix.pdf", "main.tex", "parts/intro.tex"], "R11M-08 a device recorder moves onto the project: \(inputs(device))")
+        // Files the text names without any recorder, and names TeX reads without quotes or braces.
+        let named = try project("named", [
+            "main.tex": head + "\\usepackage{listings,overpic,glossaries,pgfplotstable,pdfpages}\n\\loadglsentries{terms}\n\\begin{document}\n"
+                + "\\includegraphics<2->{plot}\n\\begin{overpic}{base}\\end{overpic}\n\\pgfplotstabletypeset{data.csv}\n"
+                + "\\lstinputlisting{code.py}\n\\includepdf{appendix}\n\\includegraphics{\"my fig\"}\n\\includegraphics{{fig.v1}.png}\n"
+                + "\\input{\"space here\"}\n\\end{document}\n",
+            "terms.tex": "\\newglossaryentry{a}{name=a,description=b}\n", "plot.pdf": "%PDF", "base.png": "png", "data.csv": "1,2\n",
+            "code.py": "print(1) # 100%\n", "appendix.pdf": "%PDF", "my fig.pdf": "%PDF", "fig.v1.png": "png", "space here.tex": "Spaced\n",
+        ])
+        require(inputs(named) == (["appendix.pdf", "base.png", "code.py", "data.csv", "fig.v1.png", "main.tex", "my fig.pdf", "plot.pdf",
+                                   "space here.tex", "terms.tex"], []),
+                "R11M-08 every file the text names: \(inputs(named))")
+        require(state(named).listings == ["code.py"] && state(named).recorder == .absent, "R11M-06 the listing and no recorder: \(state(named))")
+
+        // R11M-22: with two mains, a chapter read by \import, \subimport or
+        // \InputIfFileExists, or a nested \subimport, has its main as the target.
+        for (name, line, chapter) in [
+            ("import", "\\import{chapters/}{intro}", "chapters/intro.tex"),
+            ("subimport", "\\subimport{chapters/}{intro}", "chapters/intro.tex"),
+            ("inputif", "\\InputIfFileExists{chapters/intro}{}{}", "chapters/intro.tex"),
+            ("nested", "\\import{chapters/}{intro}", "chapters/sec/part.tex"),
+        ] {
+            let owned = try project("owner-" + name, [
+                "a.tex": "\\documentclass{article}\n\\usepackage{import}\n\\begin{document}\n\(line)\n\\end{document}\n",
+                "b.tex": "\\documentclass{article}\n\\begin{document}\nB\n\\end{document}\n",
+                "chapters/intro.tex": "Intro\n\\subimport{sec/}{part}\n", "chapters/sec/part.tex": "Part\n",
+            ])
+            var resolver = TeXProjectResolver()
+            let target = try? resolver.resolve(active: owned.appendingPathComponent(chapter),
+                                               files: ["a.tex", "b.tex", "chapters/intro.tex", "chapters/sec/part.tex"].map { owned.appendingPathComponent($0) })
+            require(target?.lastPathComponent == "a.tex", "R11M-22 \(name): \(chapter) builds a.tex: \(String(describing: target))")
+        }
+
         // R5M-10: a .bib rewritten in place with its size and old time is parsed again;
         // an unchanged one is taken from the cache.
         let bibProject = try project("bib-stamp", [
@@ -312,7 +383,8 @@ enum WorkspaceModel {
 
         if failed { exit(1) }
         print("PASS submission resolver: lookup order, graphicspath per figure and group, linked names, draft parse cache, "
-              + "conditional and absent inputs gated on the build recorder, non-UTF-8 sources, stamped disk and .bib caches")
+              + "conditional and absent inputs gated on the build recorder, non-UTF-8 sources, stamped disk and .bib caches, "
+              + "build targets through imports")
     }
 }
 '''

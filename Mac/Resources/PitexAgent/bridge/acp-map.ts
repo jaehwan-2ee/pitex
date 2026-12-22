@@ -17,6 +17,7 @@
 import type { AcpProfile } from "./acp-profiles.ts";
 import { markOutcome, type ApprovalAction, type ErrorCode, type ModeState } from "./adapter.ts";
 import { cleanDetail, newTurnId, stampTurn, unifiedDiff, type ToolDetail, type ToolKind } from "./tool-detail.ts";
+import { userMessage } from "./session-index.ts";
 import { todosFromAcpPlan, type TodoItem } from "./todos.ts";
 
 export type Json = Record<string, unknown>;
@@ -419,6 +420,11 @@ function appendThinking(state: StreamState, key: string, delta: string, out: Jso
 function startTool(state: StreamState, id: string, update: Json, out: Json[]): void {
   if (state.toolStarted[id]) return;
   state.toolStarted[id] = true;
+  // Text after this call is a new segment (a new row on the hosts), also when the chunks name no message.
+  state.textIndexByKey = {};
+  state.thinkingIndexByKey = {};
+  state.assistantText = "";
+  state.thinkingParts = [];
   ensureTurn(state, out);
   out.push({
     type: "tool_execution_start",
@@ -515,6 +521,7 @@ export function closeTurn(state: StreamState, stopReason: string | null, errorMe
     });
   }
   const failed = stopReason === "cancelled" || stopReason === "refusal";
+  // pi's message_end is the last message: the text since the last tool, which the hosts already streamed.
   const content: Json[] = [];
   const thinking = state.thinkingParts.join("");
   if (thinking) content.push({ type: "thinking", thinking });
@@ -547,15 +554,16 @@ export function approvalFromPermission(id: string | number, params: Json, agentN
   const shape = approvalShape(tool);
   const title = asString(tool.title);
   const command = commandText(tool);
-  const detail = [command, locationText(tool), title && title !== shape.title && title !== command ? title : "", toolOutputText(tool)]
+  const toolDetail = acpToolDetail(tool);
+  const detail = [command, command ? toolDetail.cwd : "", locationText(tool), title && title !== shape.title && title !== command ? title : "", toolOutputText(tool)]
     .filter(Boolean)
     .join("\n");
-  const toolDetail = acpToolDetail(tool);
   return {
     id: String(id),
     kind: shape.kind,
     title: shape.title,
-    detail: bounded(detail || `${agentName} wants to use a tool.`, 4_000),
+    // The user approves the whole command, so the card gets all of it.
+    detail: command ? detail : bounded(detail || `${agentName} wants to use a tool.`, 4_000),
     ...(toolDetail.kind !== "other" ? { toolDetail } : {}),
   };
 }
@@ -595,15 +603,16 @@ export function permissionResultForAction(actionId: string | undefined, decision
 }
 
 /**
- * Same tool and same command or path. Keys the session-only "Always allow" fallback.
+ * Same tool and same command (in the same folder) or path. Keys the session-only "Always allow" fallback.
  * Empty when the request names neither, so one grant can never cover every call of a tool.
  */
 export function approvalKey(params: Json): string {
   const tool = asObject(params.toolCall) ?? {};
   const command = commandText(tool);
-  const path = locationText(tool) || acpToolDetail(tool).path || asString(toolArgs(tool).path) || "";
+  const { path: named, cwd } = acpToolDetail(tool);
+  const path = locationText(tool) || named || asString(toolArgs(tool).path) || "";
   if (!command && !path) return "";
-  return JSON.stringify([toolName(tool), command, path]);
+  return JSON.stringify([toolName(tool), command, path, cwd ?? ""]);
 }
 
 export function permissionOptions(params: Json): PermissionOption[] {
@@ -781,10 +790,10 @@ function commitTimeline(history: HistoryState): void {
   history.tools = {};
 }
 
-export function pushUserMessage(history: HistoryState, text: string): void {
+export function pushUserMessage(history: HistoryState, text: string, images: readonly { mimeType: string }[] = []): void {
   if (!text) return;
   commitTimeline(history);
-  history.messages.push({ role: "user", content: [{ type: "text", text }] });
+  history.messages.push(userMessage(text, images));
 }
 
 function rememberTool(history: HistoryState, update: Json): void {

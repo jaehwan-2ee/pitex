@@ -25,7 +25,7 @@ import { accessSync, constants as fsConstants, mkdirSync, mkdtempSync, readFileS
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, posix, resolve, win32 } from "node:path";
 
-import { mergeUsage, promptImages, statsFromUsage, usageEvent, type AdapterHost, type ErrorCode, type Usage, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
+import { mergeUsage, promptImages, RECONNECTING_COMMANDS, SessionGate, statsFromUsage, usageEvent, type AdapterHost, type ErrorCode, type Usage, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
 import type { AcpProfile } from "./acp-profiles.ts";
 import {
   approvalFromPermission,
@@ -192,7 +192,8 @@ export function cliLaunchSpec(
     }
     return {
       command: "cmd.exe",
-      args: ["/d", "/s", "/c", `${quoted} ${cmdArgs.join(" ")}`],
+      // /s strips the first and last quote of the line, so the whole of it gets a pair of its own.
+      args: ["/d", "/s", "/c", `"${quoted} ${cmdArgs.join(" ")}"`],
       windowsVerbatimArguments: true,
     };
   }
@@ -547,6 +548,7 @@ export class AcpAdapter implements CliAdapter {
   /** A prompt is waiting for session/new or the mode check before it is sent. */
   private starting = false;
   private turn = 0;
+  private readonly sessionGate = new SessionGate();
   /** Prompts sent while a turn runs. Each one starts after the turn before it ends. */
   private queue: { message: string; images: PiImage[] }[] = [];
   /** Foreground commands still running in this turn (deferTurnOnRunningTools). */
@@ -589,6 +591,8 @@ export class AcpAdapter implements CliAdapter {
     this.stopped = false;
     try {
       await this.connect(options.env);
+      // A CLI that dies before this fails connect() itself, which reports it once.
+      this.acceptClose = true;
       this.unavailableReason = null;
     } catch (error) {
       await this.stop();
@@ -607,7 +611,6 @@ export class AcpAdapter implements CliAdapter {
     const prepared = prepareCliSettings(profile, env, this.sessionDir);
     this.cliSettingsDir = prepared?.dir ?? null;
     this.editsAsk = Boolean(prepared);
-    this.acceptClose = true;
     const launch = cliLaunchSpec(profile, binary, process.platform, prepared?.args ?? []);
     const child = spawn(launch.command, launch.args, {
       cwd: this.cwd,
@@ -621,13 +624,17 @@ export class AcpAdapter implements CliAdapter {
     child.stderr.on("data", () => {
       // CLI diagnostics stay off the pi event stream.
     });
-    this.rpc = new AcpRpc(
+    const rpc = new AcpRpc(
       profile.displayName,
       child,
       (method, params) => this.onNotification(method, params),
       (method, id, params) => this.onServerRequest(method, id, params),
-      (message) => this.markClosed(message)
+      (message) => {
+        // A late error of a CLI already replaced says nothing about the new one.
+        if (this.rpc === rpc) this.markClosed(message);
+      }
     );
+    this.rpc = rpc;
     const init = asObject(
       await this.rpc.request("initialize", {
         protocolVersion: 1,
@@ -671,10 +678,9 @@ export class AcpAdapter implements CliAdapter {
       this.noticeShown = true;
       host.emit({ type: "extension_error", error: this.profile.notice });
     }
-    if (this.signInBlocked() && (command.type === "prompt" || command.type === "steer")) {
-      // The user may have signed in since the failure: connect again before giving up.
-      await this.reconnect();
-      if (this.signInBlocked()) {
+    if (this.unavailableReason && RECONNECTING_COMMANDS.has(command.type)) {
+      await this.sessionGate.reconnect(() => this.reconnect());
+      if (this.signInBlocked() && (command.type === "prompt" || command.type === "steer")) {
         // A failed turn (not a refused prompt), so the hosts show the sign-in row with Retry.
         host.respond(command.type, true, {}, undefined, command.id);
         for (const event of closeTurn(this.stream, "refusal", this.unavailableReason ?? undefined, "signed_out")) host.emit(event);
@@ -698,10 +704,10 @@ export class AcpAdapter implements CliAdapter {
           await this.abort(host, command.id);
           return;
         case "new_session":
-          await this.newSession(host, command.id);
+          await this.sessionGate.run(() => this.newSession(host, command.id));
           return;
         case "switch_session":
-          await this.switchSession(command, host);
+          await this.sessionGate.run(() => this.switchSession(command, host));
           return;
         case "get_messages":
           host.respond(
@@ -764,7 +770,7 @@ export class AcpAdapter implements CliAdapter {
     return reason !== null && (reason === this.profile.signedOut || reason === this.profile.keyringLocked);
   }
 
-  /** Starts the CLI again after a sign-in failure, back on the same conversation when it can load it. */
+  /** Starts the CLI again after a sign-in failure or its death, back on the same conversation when it can load it. */
   private async reconnect(): Promise<void> {
     const resume = this.loadSession ? this.sessionId : null;
     const path = this.sessionPath;
@@ -781,6 +787,7 @@ export class AcpAdapter implements CliAdapter {
       }
     }
     this.sessionPath = null;
+    this.history = createHistory();
   }
 
   async stop(): Promise<void> {
@@ -822,6 +829,8 @@ export class AcpAdapter implements CliAdapter {
       host.respond("prompt", false, undefined, `${this.displayName} does not accept images.`, command.id);
       return;
     }
+    const opening = this.sessionGate.opening();
+    if (opening) await opening;
     if (this.running || this.starting) {
       this.queue.push({ message, images });
       host.respond("prompt", true, { queued: true }, undefined, command.id);
@@ -846,12 +855,12 @@ export class AcpAdapter implements CliAdapter {
     if (turn !== this.turn) return;
     if (!this.sessionPath) {
       this.sessionPath = joinSession(this.sessionDir, `${this.profile.id}-${randomUUID()}.jsonl`);
-      writeSessionPrelude(this.sessionPath, message, this.cwd);
+      writeSessionPrelude(this.sessionPath, message, this.cwd, images);
       if (this.sessionId) this.remember();
     } else {
-      appendUserMessage(this.sessionPath, message);
+      appendUserMessage(this.sessionPath, message, images);
     }
-    pushUserMessage(this.history, message);
+    pushUserMessage(this.history, message, images);
     this.suppressUserChunks = true;
     this.ignoreUpdates = false;
     this.running = true;
@@ -1011,13 +1020,19 @@ export class AcpAdapter implements CliAdapter {
       this.rpc.notify("session/cancel", { sessionId: this.sessionId });
       this.completeTurn("cancelled");
     }
+    const saved = sessionModeFor(this.sessionDir, sessionPath);
+    const previousMode = this.selectedMode;
+    this.selectedMode = saved && this.profile.modes.includes(saved) ? saved : null;
+    try {
+      await this.openSession(sessionId);
+    } catch (error) {
+      this.selectedMode = previousMode;
+      throw error;
+    }
     this.allowRules.clear();
     this.asked.clear();
     this.toolKinds.clear();
-    const saved = sessionModeFor(this.sessionDir, sessionPath);
-    this.selectedMode = saved && this.profile.modes.includes(saved) ? saved : null;
     this.usage = {};
-    await this.openSession(sessionId);
     this.sessionPath = sessionPath;
     this.emitMode();
     host.respond("switch_session", true, { cancelled: false }, undefined, command.id);
@@ -1101,6 +1116,8 @@ export class AcpAdapter implements CliAdapter {
     if (!this.rpc) throw new Error(this.profile.missing);
     if (resumeId) {
       if (!this.loadSession) throw new Error(this.profile.noResume);
+      // A session that does not load leaves the conversation as it is.
+      const { sessionId, instructionsPending, history, stream } = this;
       this.suppressLive = true;
       this.history = createHistory();
       this.stream = createStreamState();
@@ -1121,14 +1138,16 @@ export class AcpAdapter implements CliAdapter {
         this.mergeCatalog(catalogFromAcp(result, this.profile));
         await this.waitForReplay();
         this.stripReplayedInstructions();
+        this.suppressLive = false;
+        if (this.profile.forceMode) await this.forceMode();
       } catch (error) {
+        Object.assign(this, { sessionId, instructionsPending, history, stream });
         const signedOut = authFailure(this.profile, error);
         if (signedOut) throw new Error(signedOut);
         throw error;
       } finally {
         this.suppressLive = false;
       }
-      if (this.profile.forceMode) await this.forceMode();
       return;
     }
     let result: unknown;
@@ -1454,6 +1473,11 @@ export class AcpAdapter implements CliAdapter {
   }
 
   private askPermission(id: string | number, params: Json): void {
+    // Sent before Stop reached the CLI: no turn is left to show the card in.
+    if (!this.running) {
+      this.rpc?.respond(id, cancelledPermission());
+      return;
+    }
     const toolCallId = asString(asObject(params.toolCall)?.toolCallId);
     if (toolCallId) this.asked.add(toolCallId);
     const options = permissionOptions(params);

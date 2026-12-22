@@ -420,4 +420,93 @@ final class ReferenceNavigationTests: XCTestCase {
         XCTAssertEqual(renamed.count, 10)
         XCTAssertFalse(renamed.text.contains("fig:left"))
     }
+
+    /// R11M-24: `label=` in the options of a listing or a box defines a
+    /// label; Rename Label rewrites it with every reference, `\zcref` too.
+    func testRenameLabelCoversOptionLabelKeysAndTheRustReferenceCommands() {
+        let source = """
+        \\begin{lstlisting}[language=Python, label=lst:code, caption={Demo}]
+        x = 1
+        \\end{lstlisting}
+        \\begin{tcolorbox}[label={box:a}]
+        Hi
+        \\end{tcolorbox}
+        \\lstinputlisting[label = lst:file]{a.py}
+        Panel \\subref{fig:a} on \\autopageref{fig:a}, \\Cpageref{fig:a}, \\vpageref{fig:a}, \\titleref{fig:a},
+        \\namecref{fig:a}, \\zcref{fig:a}, \\zcpageref{fig:a}, \\fullref{fig:a}, \\zcrefrange{fig:a}{fig:b}.
+        \\label{fig:a} \\ref{lst:code} \\ref{box:a} \\zref{lst:file}
+        """
+        let fig = ProjectLanguageIndex.renameLabel(in: source, from: "fig:a", to: "fig:panel")
+        XCTAssertEqual(fig.count, 11)
+        XCTAssertFalse(fig.text.contains("fig:a"), fig.text)
+        let listing = ProjectLanguageIndex.renameLabel(in: source, from: "lst:code", to: "lst:solver")
+        XCTAssertEqual(listing.count, 2)
+        XCTAssertTrue(listing.text.contains("label=lst:solver,"), listing.text)
+        XCTAssertTrue(listing.text.contains("\\ref{lst:solver}"), listing.text)
+        let box = ProjectLanguageIndex.renameLabel(in: source, from: "box:a", to: "box:b")
+        XCTAssertEqual(box.count, 2)
+        XCTAssertTrue(box.text.contains("[label={box:b}]"), box.text)
+        XCTAssertEqual(ProjectLanguageIndex.renameLabel(in: source, from: "lst:file", to: "lst:f").count, 2)
+    }
+
+    /// R11M-24: reading the options hides nothing else: a `\ref` in a theorem's or proof's optional argument
+    /// is still renamed, and a half-open interval at the start of an equation does not swallow the text after it.
+    func testReadingOptionLabelsKeepsWhatTheBracketsHold() throws {
+        let proof = """
+        \\begin{theorem}[Main result, see \\cite{knuth}]\\label{thm:a}
+        \\end{theorem}
+        \\begin{proof}[Proof of Theorem~\\ref{thm:a}]
+        \\end{proof}
+        See \\ref{thm:a}.
+        """
+        let renamed = ProjectLanguageIndex.renameLabel(in: proof, from: "thm:a", to: "thm:main")
+        XCTAssertEqual(renamed.count, 3)
+        XCTAssertFalse(renamed.text.contains("thm:a"), renamed.text)
+        let interval = """
+        \\begin{equation}
+          [0, 1) \\to R \\label{eq:map}
+        \\end{equation}
+        \\section{Results}
+        By \\eqref{eq:map} and \\cite{knuth}, $f(x) \\in (a, b]$.
+        """
+        let snapshot = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: interval)
+        XCTAssertEqual(snapshot.references.map(\.key), ["eq:map", "eq:map", "knuth"])
+        XCTAssertEqual(snapshot.outline.map(\.title), ["Results"])
+    }
+
+    /// R11M-24: the item marks of a list and the frame title of a printed file are text, not labels.
+    func testAPrintedLabelOptionIsNoLabel() throws {
+        let source = """
+        \\begin{itemize}[label=--]
+        \\item a
+        \\end{itemize}
+        \\begin{enumerate}[label=A]
+        \\item b
+        \\end{enumerate}
+        \\begin{steps}[label=$-$]
+        \\end{steps}
+        \\begin{minted}[label=demo.py]{python}
+        \\end{minted}
+        \\inputminted[label=demo.py]{python}{demo.py}
+        \\begin{theorem}[label=thm:a]
+        \\end{theorem}
+        """
+        let snapshot = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source)
+        XCTAssertEqual(snapshot.references.map(\.key), ["thm:a"])
+    }
+
+    /// R11M-24: an option label is defined for diagnostics, completion,
+    /// hover and Go to Definition.
+    func testOptionLabelsAreDefinedLabels() throws {
+        let source = "\\begin{lstlisting}[caption={A, b}, label=lst:code]\nprint(1)\n\\end{lstlisting}\nSee \\ref{lst:code} and \\zcref{lst:code}."
+        let snapshot = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source)
+        let index = try ProjectLanguageIndex(snapshots: [snapshot])
+        XCTAssertEqual(index.diagnostics, [])
+        XCTAssertEqual(index.completions(prefix: "lst").map(\.text), ["lst:code"])
+        let label = try XCTUnwrap(index.labelContext(key: "lst:code"))
+        XCTAssertEqual(label.context, "\\begin{lstlisting}[caption={A, b}, label=] print(1)")
+        let use = try XCTUnwrap(ReferenceToken.at(source: source, utf8Offset: source.utf8.count - 4))
+        XCTAssertEqual(use.command, "zcref")
+        XCTAssertEqual(index.definition(of: use, from: "main.tex", root: "/")?.range, label.location.range)
+    }
 }

@@ -133,6 +133,14 @@ public struct AgentToolDetail: Equatable, Sendable {
         return file.hasPrefix(base.hasSuffix("/") ? base : base + "/") ? url.standardizedFileURL : nil
     }
 
+    /// The folder a command runs in, when it is not the project folder.
+    public func otherFolder(root: URL?) -> String? {
+        guard let cwd, let root else { return cwd }
+        let folder = cwd.hasPrefix("/") ? URL(fileURLWithPath: cwd) : root.appendingPathComponent(cwd)
+        func resolved(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path }
+        return resolved(folder) == resolved(root) ? nil : cwd
+    }
+
     /// One-line card title, e.g. `Ran latexmk -pdf main.tex`,
     /// `Read main.tex (lines 10-40)`, `Searched "\cite" · 12 matches`.
     /// `phrase` returns the localized `%@` template for each phrase.

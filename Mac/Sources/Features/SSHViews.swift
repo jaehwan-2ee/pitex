@@ -386,7 +386,7 @@ struct RemoteFolderBrowser: View {
                     .accessibilityIdentifier("pitex.ssh.browse.up")
                 TextField("", text: $pathField)
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit { go(pathField) }
+                    .onSubmit { go(pathField.trimmingCharacters(in: .whitespaces)) }
                     .accessibilityIdentifier("pitex.ssh.browse.path")
             }
             Button("ssh.browse.use_current") { choose() }

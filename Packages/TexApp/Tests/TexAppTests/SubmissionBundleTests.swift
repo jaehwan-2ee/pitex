@@ -747,13 +747,16 @@ final class SubmissionBundleTests: XCTestCase {
     }
 
     /// R5M-01: what a build's recorder says TeX read, the gate for failing an export.
-    func testRecordedInputsResolveAgainstTheirWorkingDirectory() {
-        let fls = "PWD /p/paper\r\nINPUT ./chap.tex\r\nINPUT parts/../lost.tex\nOUTPUT main.pdf\n"
-            + "INPUT /usr/share/texmf/tex/latex/base/article.cls\nPWD /other\nINPUT  spaced name.tex\nINPUTX odd.tex\n"
-        XCTAssertEqual(SubmissionBundle.recordedInputs(fls), [
-            "/p/paper/chap.tex", "/p/paper/lost.tex", "/usr/share/texmf/tex/latex/base/article.cls", "/other/ spaced name.tex",
+    func testRecordedInputsResolveAgainstTheirWorkingDirectory() throws {
+        let root = try fixture()
+        let other = root.deletingLastPathComponent()
+        let fls = "PWD \(root.path)\r\nINPUT ./chap.tex\r\nINPUT parts/../lost.tex\nOUTPUT main.pdf\n"
+            + "INPUT /usr/share/texmf/tex/latex/base/article.cls\nPWD \(other.path)\nINPUT  spaced name.tex\nINPUTX odd.tex\n"
+        XCTAssertEqual(SubmissionBundle.recordedInputs(fls, root: root), [
+            root.appendingPathComponent("chap.tex").standardizedFileURL.path, root.appendingPathComponent("lost.tex").standardizedFileURL.path,
+            "/usr/share/texmf/tex/latex/base/article.cls", other.appendingPathComponent(" spaced name.tex").standardizedFileURL.path,
         ])
-        XCTAssertEqual(SubmissionBundle.recordedInputs(""), [])
+        XCTAssertEqual(SubmissionBundle.recordedInputs("", root: root), [])
     }
 
     // MARK: - Round-6 fixes
@@ -896,6 +899,137 @@ final class SubmissionBundleTests: XCTestCase {
         let result = SubmissionBundle.recordedProjectInputs(fls, root: root)
         XCTAssertEqual(result.inputs.map(\.lastPathComponent).sorted(), ["a.py", "main.tex"])
         XCTAssertEqual(result.missing.map(\.lastPathComponent), ["missing.pdf"])
+    }
+
+    // MARK: - Round-11 fixes
+
+    /// R11M-05: only the newest recorder counts, and none older than a
+    /// source: it may name a file the paper no longer reads.
+    func testTheNewestRecorderCountsUnlessASourceChangedSince() throws {
+        let root = try fixture()
+        let final = root.appendingPathComponent("main.fls"), live = root.appendingPathComponent(".pitex-live/main/main.fls")
+        let main = root.appendingPathComponent("main.tex")
+        try FileManager.default.createDirectory(at: live.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for (url, age) in [(main, 300.0), (live, 200.0), (final, 100.0)] {
+            try "x\n".write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)], ofItemAtPath: url.path)
+        }
+        XCTAssertEqual(SubmissionBundle.newestRecorder([final, live], sources: [main]).recorder, final)
+        XCTAssertEqual(SubmissionBundle.newestRecorder([live, final], sources: [main]).state, .used)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -50)], ofItemAtPath: main.path)
+        let stale = SubmissionBundle.newestRecorder([final, live], sources: [main])
+        XCTAssertNil(stale.recorder)
+        XCTAssertEqual(stale.state, .stale)
+        let none = SubmissionBundle.newestRecorder([root.appendingPathComponent("gone.fls")], sources: [main])
+        XCTAssertNil(none.recorder)
+        XCTAssertEqual(none.state, .absent)
+    }
+
+    /// R11M-08: an SSH build's recorder names the device's folder; its paths
+    /// move onto the project, and nothing outside the project is taken.
+    func testARecorderFromTheBuildDeviceMovesOntoTheProject() throws {
+        let root = try fixture()
+        let device = "/pitex-no-such-device/home/me/paper"
+        let fls = """
+        PWD \(device)
+        INPUT ./main.tex
+        INPUT sections/intro.tex
+        INPUT \(device)/figs/plot.pdf
+        INPUT \(device)/../elsewhere.tex
+        INPUT /usr/share/texlive/article.cls
+        OUTPUT \(device)/main.aux
+        INPUT \(device)/main.aux
+        """
+        let result = SubmissionBundle.recordedProjectInputs(fls, root: root)
+        let prefix = root.resolvingSymlinksInPath().path + "/"
+        XCTAssertEqual(result.inputs.map { String($0.path.dropFirst(prefix.count)) }.sorted(), ["figs/plot.pdf", "main.tex", "sections/intro.tex"])
+        XCTAssertEqual(result.missing, [])
+        XCTAssertTrue(SubmissionBundle.recordedInputs(fls, root: root).contains(root.appendingPathComponent("figs/plot.pdf").standardizedFileURL.path))
+    }
+
+    /// R11M-08: figures behind an overlay, pages, overpic and braced or
+    /// quoted names, listings, glossary and data files are named.
+    func testTheTextNamesEveryFileTheBuildReads() {
+        let figures = SubmissionBundle.graphics(in: """
+        \\includegraphics<2->[width=1cm]{plot}
+        \\includepdf[pages=-]{appendix}
+        \\begin{overpic}[width=5cm]{base}\\end{overpic}
+        \\includegraphics{{fig.v1}.png}
+        \\includegraphics{"my fig"}
+        """).references.map(\.name)
+        XCTAssertEqual(figures, ["plot", "appendix", "base", "{fig.v1}.png", "\"my fig\""])
+        let found = SubmissionBundle.references(in: """
+        \\lstinputlisting[language=Python]{code/a.py}
+        \\verbatiminput{notes.txt}
+        \\VerbatimInput{raw}
+        \\inputminted[linenos]{python}{script.py}
+        \\loadglsentries[main]{terms}
+        \\pgfplotstabletypeset[col sep=comma]{data.csv}
+        \\csvautotabular{table.csv}
+        % \\lstinputlisting{commented.py}
+        """)
+        XCTAssertEqual(found.listings, ["code/a.py", "notes.txt", "raw", "script.py"])
+        XCTAssertEqual(found.glossaries, ["terms"])
+        XCTAssertEqual(found.data, ["data.csv", "table.csv"])
+    }
+
+    /// R11M-06: a `.tex` file the paper prints as a listing ships as its
+    /// exact bytes, whether or not the paper was flattened.
+    func testAListingShipsAsWrittenFlattenedOrNot() throws {
+        let root = try fixture()
+        let main = root.appendingPathComponent("main.tex")
+        try "\\documentclass{article}\n\\usepackage{listings}\n\\begin{document}\n\\input{body}\n\\lstinputlisting{pitexdemo.tex}\n\\end{document}\n"
+            .write(to: main, atomically: true, encoding: .utf8)
+        try "Body % note\n".write(to: root.appendingPathComponent("body.tex"), atomically: true, encoding: .utf8)
+        let demo = "x = 1 % keep this comment\n% whole line kept\n"
+        try demo.write(to: root.appendingPathComponent("pitexdemo.tex"), atomically: true, encoding: .utf8)
+        let files = ["main.tex", "body.tex", "pitexdemo.tex"].map { root.appendingPathComponent($0) }
+        let listings = [root.appendingPathComponent("pitexdemo.tex")]
+        let unflattened = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: nil, bbl: nil, listings: listings))
+        XCTAssertEqual(unflattened["pitexdemo.tex"], demo)
+        XCTAssertEqual(unflattened["body.tex"], "Body %\n")
+        // latexpand inlines `\input` and leaves `\lstinputlisting` as it is.
+        let path = try fakeLatexpand("/usr/bin/sed 's/\\\\input{body}/Body/' main.tex", in: root)
+        let flattened = try XCTUnwrap(SubmissionBundle.flatten(root: root, main: main, files: files, bbl: nil, path: path))
+        let bundled = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: nil, listings: listings))
+        XCTAssertEqual(bundled.keys.sorted(), ["main.tex", "pitexdemo.tex"])
+        XCTAssertEqual(bundled["pitexdemo.tex"], demo)
+        // A paper that prints its own source: the flattened main ships, since `body.tex` is only in it.
+        let itself = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: nil, listings: [main]))
+        XCTAssertEqual(itself, ["main.tex": SubmissionBundle.stripComments(flattened)])
+    }
+
+    /// R11M-07: listing environments the project declares keep their `%`
+    /// lines in every file, and a `\url` argument keeps its `%` on the next line.
+    func testDeclaredListingEnvironmentsAndMultilineURLsKeepTheirPercentLines() throws {
+        XCTAssertEqual(SubmissionBundle.stripComments("See \\url{https://example.org/\nabc%20def} % note\n% gone\n"),
+                       "See \\url{https://example.org/\nabc%20def} %\n")
+        XCTAssertEqual(SubmissionBundle.stripComments("\\href{https://x.org/{a}\n%20b}{link} % note\n"),
+                       "\\href{https://x.org/{a}\n%20b}{link} %\n")
+        let root = try fixture()
+        let main = root.appendingPathComponent("main.tex")
+        try """
+        \\documentclass{article}
+        \\usepackage{listings,minted,fancyvrb}
+        \\lstnewenvironment{matlab}{}{}
+        \\newminted{python}{}
+        \\newminted[pybox]{python}{}
+        \\DefineVerbatimEnvironment{code}{Verbatim}{}
+        \\begin{document}
+        \\input{chapter}
+        \\end{document}
+
+        """.write(to: main, atomically: true, encoding: .utf8)
+        try "\\newtcblisting[auto counter]{box}{}\n".write(to: root.appendingPathComponent("localpkg.sty"), atomically: true, encoding: .utf8)
+        let bodies = ["matlab", "pythoncode", "pythoncode*", "pybox", "code", "box"].map {
+            "\\begin{\($0)}\n% normalise the rows\nx = 1; % note\n\\end{\($0)}\n"
+        }.joined()
+        try (bodies + "% private\n").write(to: root.appendingPathComponent("chapter.tex"), atomically: true, encoding: .utf8)
+        let files = ["main.tex", "chapter.tex", "localpkg.sty"].map { root.appendingPathComponent($0) }
+        let result = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: nil, bbl: nil))
+        XCTAssertEqual(result["chapter.tex"], bodies)
+        let flattened = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: bodies, bbl: nil))
+        XCTAssertEqual(flattened["main.tex"], bodies)
     }
 
     func testGraphicFilesSearchPrefixesWinOverRootFallback() {

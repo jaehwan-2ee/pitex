@@ -304,7 +304,7 @@ final class AgentCoordinator: ObservableObject {
     /// The new session listed models while a settings round trip was open.
     private var catalogCommitPending = false
     private var launchIdle = false
-    /// A connect reopened a chat: the queue drains once its messages are loaded.
+    /// A saved chat is being opened: messages wait in the queue until it is on screen, so they go to that chat.
     private var drainAfterReload = false
     @Published private(set) var catalogMenu = AssistantCatalog.Menu(
         rows: [], selection: nil, acceptsPicks: false, generation: 1
@@ -339,6 +339,8 @@ final class AgentCoordinator: ObservableObject {
     /// The file the chat on screen is saved in (`sessionFile` of `get_state`, or of a
     /// bridge's prompt reply): what a restart reopens so the chat keeps its context.
     private var sessionFile: String?
+    /// The `switch_session` under way, until its chat is on screen. A reply to an earlier one no longer settles the panel.
+    private var opening: (id: String, session: AgentSessionSummary)?
     /// The restart's own `switch_session` back to `sessionFile` is out; its failure stays silent.
     private var reopening = false
     /// The crash Retry's rewind of the cut-off turn: request id, first row of that turn.
@@ -418,7 +420,7 @@ final class AgentCoordinator: ObservableObject {
         // A fork or rewind the process takes with it never answers.
         forkRequest = nil
         rewindOffer = nil
-        reopening = false
+        abandonOpening()
         retryRewind = nil
         prepareGeneration &+= 1
         prepareTask?.cancel()
@@ -440,11 +442,7 @@ final class AgentCoordinator: ObservableObject {
     /// install hooks must not spawn pi for an unopened Assistant.
     func restart() {
         guard !retired else { return }
-        // The old chat stays on screen; the same backend reopens it so the next message keeps its context.
-        if !transcript.isEmpty, pendingResume == nil,
-           let path = AgentSessionHistory.reopenable(sessionFile: sessionFile, backend: Self.selectedAgentProvider()) {
-            pendingResume = AgentSessionSummary(url: URL(fileURLWithPath: path), date: Date(), title: "")
-        }
+        rememberChatToReopen()
         shutdown()
         connection = .idle
         intentionalStop = false
@@ -454,6 +452,27 @@ final class AgentCoordinator: ObservableObject {
         liveModelName = nil
         commands = []
         if wantsConnection { prepare() }
+    }
+
+    /// The process goes away. The same backend reopens the chat being opened, or the old chat that
+    /// stays on screen, so the next message keeps its context.
+    private func rememberChatToReopen() {
+        guard pendingResume == nil else { return }
+        let backend = Self.selectedAgentProvider()
+        if let opening {
+            if opening.session.source == backend { pendingResume = opening.session }
+        } else if !transcript.isEmpty,
+                  let path = AgentSessionHistory.reopenable(sessionFile: sessionFile, backend: backend) {
+            pendingResume = AgentSessionSummary(url: URL(fileURLWithPath: path), date: Date(), title: "")
+        }
+    }
+
+    private func abandonOpening() {
+        opening = nil
+        reopening = false
+        drainAfterReload = false
+        // The messages of a chat left behind may still be on their way.
+        messagesRequestID = nil
     }
 
     /// A cross-backend choice shuts the turn down before the next session starts.
@@ -882,17 +901,18 @@ final class AgentCoordinator: ObservableObject {
         pendingResume = nil
         guard session.url.path == sessionFile else {
             // The waiting messages belong to the chat being opened; resume() clears the queue as for
-            // a new chat, and they go out once its messages are loaded (or the reopen failed).
+            // a new chat, and they go out once its messages are loaded.
             let waiting = queue
             resume(session)
             queue = waiting
-            drainAfterReload = true
             return
         }
         // The same chat: the screen, `lastSent` and the Retry stay until its messages load.
         do {
             guard let process else { return resendRetry() }
-            try process.send(.switchSession(path: session.url.path))
+            let id = UUID().uuidString
+            try process.send(.switchSession(path: session.url.path), id: id)
+            opening = (id: id, session: session)
             reopening = true
             drainAfterReload = true
         } catch {
@@ -920,6 +940,7 @@ final class AgentCoordinator: ObservableObject {
     /// Otherwise what was typed while the agent started goes out; the queue follows a retried
     /// turn at its agent_end.
     private func resendRetry() {
+        opening = nil
         drainAfterReload = false
         if pendingRetry, let lastSent {
             pendingRetry = false
@@ -949,7 +970,8 @@ final class AgentCoordinator: ObservableObject {
         todos = []
         forkRequest = nil
         rewindOffer = nil
-        reopening = false
+        if !intentionalStop { rememberChatToReopen() }
+        abandonOpening()
         retryRewind = nil
         // A message cut off by the exit gets its final (non-streaming) render.
         finalizeEntries()
@@ -968,6 +990,12 @@ final class AgentCoordinator: ObservableObject {
             clearRetryOffers()
             pendingRetry = true
             restart()
+            return
+        }
+        // The crashed chat is being reopened already: the message follows once it is back.
+        if drainAfterReload {
+            clearRetryOffers()
+            pendingRetry = true
             return
         }
         dispatch(lastSent.text, images: lastSent.images, steer: false)
@@ -1032,7 +1060,8 @@ final class AgentCoordinator: ObservableObject {
         draftImages = []
         queue.paused = false
         // A drained or in-flight prompt not yet accepted counts as running: a second plain prompt would be refused.
-        let busy = isRunning || drainRequest != nil || pendingPromptDispatches > 0
+        // So does a chat being opened: the message is for that chat, not for the one the agent still holds.
+        let busy = isRunning || drainRequest != nil || pendingPromptDispatches > 0 || drainAfterReload
         switch AgentComposer.route(running: busy, approvalPending: pendingApproval != nil, now: now, canSteer: capabilities.steer && isRunning) {
         case .send: dispatch(trimmed, images: images, steer: false)
         case .steer: dispatch(trimmed, images: images, steer: true)
@@ -1044,7 +1073,8 @@ final class AgentCoordinator: ObservableObject {
     /// when idle (resumes a queue paused by Stop or a refused send).
     var canSendQueuedNow: Bool {
         // With no agent process yet, Send now would only move the row to the back of the queue.
-        pendingApproval == nil && process != nil && (isRunning ? capabilities.steer : (drainRequest == nil && pendingPromptDispatches == 0))
+        pendingApproval == nil && process != nil
+            && (isRunning ? capabilities.steer : (drainRequest == nil && pendingPromptDispatches == 0 && !drainAfterReload))
     }
 
     func sendQueuedNow(_ id: Int) {
@@ -1332,6 +1362,7 @@ final class AgentCoordinator: ObservableObject {
     private func clearTranscript() {
         flushDeltas()
         // A new or another chat: the queue belonged to this one.
+        abandonOpening()
         queue.clear()
         contextSent = [:]
         drainRequest = nil
@@ -1636,7 +1667,24 @@ final class AgentCoordinator: ObservableObject {
         showingSessionHistory = false
         guard let process, process.isRunning, !isRunning, !isBranching else { return }
         clearTranscript()
-        try? process.send(.switchSession(path: session.url.path))
+        let id = UUID().uuidString
+        guard (try? process.send(.switchSession(path: session.url.path), id: id)) != nil else { return }
+        opening = (id: id, session: session)
+        drainAfterReload = true
+    }
+
+    /// The chat did not open. A restart's own reopen goes on in the fresh session. For a picked row the
+    /// agent is still on the chat it had, which `resume` already blanked: draw that chat again (R10L-06),
+    /// and leave what was typed for the row in the queue for the user.
+    private func openingFailed() {
+        opening = nil
+        if reopening {
+            reopening = false
+            resendRetry()
+        } else {
+            queue.paused = true
+            requestMessages()
+        }
     }
 
     /// Title = the first non-empty prompt (or `"Image message"` for image-only chats);
@@ -1666,10 +1714,8 @@ final class AgentCoordinator: ObservableObject {
         for message in messages {
             switch message["role"] as? String {
             case "user":
-                let text = Self.userPromptText(message)
-                if !text.isEmpty {
-                    entries.append(AgentTranscriptEntry(role: .user, title: "You", text: text))
-                }
+                // Also a prompt with images only: Fork and Rewind count the rows as the backend does.
+                entries.append(AgentTranscriptEntry(role: .user, title: "You", text: Self.userPromptText(message)))
             case "assistant":
                 // The model that wrote it, when the backend saved one (Claude), not the picker's alias.
                 let title = (message["modelName"] as? String).flatMap { $0.isEmpty ? nil : "Pitex Agent · \($0)" } ?? assistantTitle
@@ -2213,6 +2259,10 @@ final class AgentCoordinator: ObservableObject {
             if isRunning { refreshRequestID = nil } else { listPastSessions() }
             return
         }
+        if event.responseCommand == "switch_session" {
+            // Another row or New chat came after it, and that request's reply settles the panel.
+            guard let request = opening, event.string("id") == request.id else { return }
+        }
         guard event.responseSucceeded else {
             if isModelSettingsResponse {
                 modelSettingsRequestID = nil
@@ -2229,19 +2279,14 @@ final class AgentCoordinator: ObservableObject {
             }
             // A restart's own reopen that fails leaves the chat as it was (a fresh session), without an error.
             let silent = event.responseCommand == "switch_session" && reopening
-            if event.responseCommand == "switch_session" { reopening = false }
             if !silent { statusMessage = message }
             if event.responseCommand == "set_mode" {
                 // The picker showed the refused pick; read the mode back.
                 sendModelSettings(.getState)
             }
-            if event.responseCommand == "switch_session" {
-                // The crashed chat cannot be reopened (no saved backend session): a fresh one gets the message.
-                resendRetry()
-                // R10L-06: a History row that fails to open leaves the agent on the chat it had,
-                // which `resume` already blanked: draw that chat again.
-                if !silent { requestMessages() }
-            }
+            if event.responseCommand == "switch_session" { openingFailed() }
+            // The chat is open but its messages did not load: what waits for it still goes out.
+            if event.responseCommand == "get_messages", event.string("id") == messagesRequestID, drainAfterReload { resendRetry() }
             if event.responseCommand == "prompt" || event.responseCommand == "steer" {
                 // A refused message never reached the session.
                 contextSent = [:]
@@ -2333,20 +2378,21 @@ final class AgentCoordinator: ObservableObject {
                 drainQueue()
             }
         case "switch_session":
-            reopening = false
             if event.responseData?["cancelled"] as? Bool != true {
+                reopening = false
                 requestMessages()
             } else {
-                resendRetry()
+                openingFailed()
             }
             sendModelSettings(.getState)
         case "get_messages":
             guard event.string("id") == messagesRequestID else { return }
+            opening = nil
             let messages = event.responseData?["messages"] as? [[String: Any]] ?? []
             droppedPrompts = 0
             transcript = transcriptEntries(from: messages)
             // Prompts the history limit left out still count for Fork and Rewind.
-            let prompts = messages.filter { $0["role"] as? String == "user" && !Self.userPromptText($0).isEmpty }.count
+            let prompts = messages.filter { $0["role"] as? String == "user" }.count
             droppedPrompts = max(0, prompts - transcript.filter { $0.role == .user }.count)
             if let notice = noticeAfterReload {
                 noticeAfterReload = nil
@@ -2356,10 +2402,10 @@ final class AgentCoordinator: ObservableObject {
             todos = AgentTodoItem.list(event.responseData?["todos"])
             if pendingRetry {
                 resendIntoReopenedChat()
-            } else if drainAfterReload, !isRunning {
-                // A running turn's agent_end drains instead.
+            } else if drainAfterReload {
                 drainAfterReload = false
-                drainQueue()
+                // A running turn's agent_end drains instead.
+                if !isRunning { drainQueue() }
             }
             sendSilently(.getSessionStats)
         default:

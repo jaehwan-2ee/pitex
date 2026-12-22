@@ -493,9 +493,10 @@ public enum ProjectSearch {
                 let pos = UnsafeRawPointer(hit) - UnsafeRawPointer(base)
                 if m == 1 || memcmp(base + pos + 1, needleBase + 1, m - 1) == 0 {
                     let end = pos + m
-                    if !wholeWord || matchesWholeWordUTF8(bytes, start: pos, end: end,
-                                                          startsWord: query.asciiStartsWord,
-                                                          endsWord: query.asciiEndsWord) {
+                    let accepted = !wholeWord || matchesWholeWordUTF8(bytes, start: pos, end: end,
+                                                                      startsWord: query.asciiStartsWord,
+                                                                      endsWord: query.asciiEndsWord)
+                    if accepted {
                         if count & 0x3FF == 0, Task.isCancelled { break }
                         count += 1
                         if found.count < limit {
@@ -527,7 +528,8 @@ public enum ProjectSearch {
                             ))
                         }
                     }
-                    cursor = end
+                    // A match overlapping a rejected one may still be a whole word.
+                    cursor = accepted ? end : pos + 1
                 } else {
                     cursor = pos + 1
                 }
@@ -578,9 +580,10 @@ public enum ProjectSearch {
                 }
                 if matched {
                     let end = pos + m
-                    if !wholeWord || matchesWholeWordASCII(bytes, start: pos, end: end,
-                                                           startsWord: query.asciiStartsWord,
-                                                           endsWord: query.asciiEndsWord) {
+                    let accepted = !wholeWord || matchesWholeWordASCII(bytes, start: pos, end: end,
+                                                                       startsWord: query.asciiStartsWord,
+                                                                       endsWord: query.asciiEndsWord)
+                    if accepted {
                         if count & 0x3FF == 0, Task.isCancelled { break }
                         count += 1
                         if found.count < limit {
@@ -595,7 +598,8 @@ public enum ProjectSearch {
                             ))
                         }
                     }
-                    cursor = end
+                    // A match overlapping a rejected one may still be a whole word.
+                    cursor = accepted ? end : pos + 1
                 } else {
                     cursor = pos + 1
                 }
@@ -708,32 +712,57 @@ public enum ProjectSearch {
     /// Calls `body` with each match in order until it returns false, without
     /// collecting them. Zero-length matches are dropped: they have nothing to
     /// show or replace. Whole word only checks an edge whose own character is
-    /// a word character, so `\section` still matches after a space.
+    /// a word character, so `\section` still matches after a space. After a
+    /// rejected match the search resumes inside it where a word can start, so
+    /// a whole word that overlaps it is still found.
     private static func forEachReportable(
         _ regex: NSRegularExpression, _ text: String, _ ns: NSString, wholeWord: Bool,
         _ body: (NSTextCheckingResult) -> Bool
     ) {
+        var start = 0
+        // Transparent bounds: a resumed search still sees the text before it.
+        let options: NSRegularExpression.MatchingOptions = [.reportProgress, .withTransparentBounds, .withoutAnchoringBounds]
         // Foundation on Linux declares the block escaping; it is not kept.
         withoutActuallyEscaping(body) { body in
-            regex.enumerateMatches(in: text, options: .reportProgress, range: NSRange(location: 0, length: ns.length)) { result, flags, stop in
-                if flags.contains(.progress) {
-                    if Task.isCancelled { stop.pointee = true }
-                    return
-                }
-                if Task.isCancelled { stop.pointee = true; return }
-                guard let result, result.range.length > 0 else { return }
-                if wholeWord {
-                    let range = result.range
-                    let startsWord = scalar(after: range.location, ns).map(isWord) ?? false
-                    let endsWord = scalar(before: NSMaxRange(range), ns).map(isWord) ?? false
-                    if (startsWord && (scalar(before: range.location, ns).map(isWord) ?? false))
-                        || (endsWord && (scalar(after: NSMaxRange(range), ns).map(isWord) ?? false)) {
+            while start <= ns.length {
+                var resume: Int?
+                regex.enumerateMatches(in: text, options: options, range: NSRange(location: start, length: ns.length - start)) { result, flags, stop in
+                    if flags.contains(.progress) {
+                        if Task.isCancelled { stop.pointee = true }
                         return
                     }
+                    if Task.isCancelled { stop.pointee = true; return }
+                    guard let result, result.range.length > 0 else { return }
+                    if wholeWord {
+                        let range = result.range
+                        let startsWord = scalar(after: range.location, ns).map(isWord) ?? false
+                        let endsWord = scalar(before: NSMaxRange(range), ns).map(isWord) ?? false
+                        if (startsWord && (scalar(before: range.location, ns).map(isWord) ?? false))
+                            || (endsWord && (scalar(after: NSMaxRange(range), ns).map(isWord) ?? false)) {
+                            // A new enumeration costs far more than the next match of this one.
+                            resume = wordStart(inside: range, ns)
+                            if resume != nil { stop.pointee = true }
+                            return
+                        }
+                    }
+                    if !body(result) { stop.pointee = true }
                 }
-                if !body(result) { stop.pointee = true }
+                guard let next = resume else { return }
+                start = next
             }
         }
+    }
+
+    /// The first offset inside `range`, past its start, that is not in the middle of a word: a match
+    /// that starts anywhere before it is rejected too.
+    private static func wordStart(inside range: NSRange, _ ns: NSString) -> Int? {
+        var at = range.location
+        while let previous = scalar(after: at, ns) {
+            at += UTF16.width(previous)
+            guard at < NSMaxRange(range) else { return nil }
+            if !isWord(previous) || !(scalar(after: at, ns).map(isWord) ?? false) { return at }
+        }
+        return nil
     }
 
     private static func isWord(_ scalar: Unicode.Scalar) -> Bool {

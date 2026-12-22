@@ -68,7 +68,7 @@ public struct TeXMagicComments: Equatable, Sendable {
         self.shellEscape = shellEscape
     }
 
-    // Only a newline ends a line, as in the Rust port's `lines()`.
+    // Only LF ends a line here; `parse` turns a lone CR into one first.
     private static let line = try! NSRegularExpression(
         pattern: #"(?im)^[ \t]*%[ \t]*![ \t]*(tex[ \t]+ts-program|tex[ \t]+program|bib[ \t]+program|tex[ \t]+spellcheck|tex[ \t]+options)[ \t]*=[ \t]*(.*?)[ \t\r]*$"#,
         options: .useUnixLineSeparators
@@ -78,9 +78,12 @@ public struct TeXMagicComments: Equatable, Sendable {
     /// `% !TEX spellcheck` on every update without reading a whole book.
     public static func parseHeader(_ text: String) -> TeXMagicComments {
         // Counted in UTF-8: a CRLF is one Character and would never equal "\n".
-        var end = text.utf8.endIndex
+        // LF, CRLF and a lone CR each end a line, as in the Rust port's `lines_with_breaks`.
+        let utf8 = text.utf8
+        var end = utf8.endIndex
         var lines = 0
-        for index in text.utf8.indices where text.utf8[index] == 0x0A {
+        for index in utf8.indices where utf8[index] == 0x0A
+            || (utf8[index] == 0x0D && (utf8.index(after: index) == utf8.endIndex || utf8[utf8.index(after: index)] != 0x0A)) {
             lines += 1
             if lines == 20 { end = index; break }
         }
@@ -91,6 +94,7 @@ public struct TeXMagicComments: Equatable, Sendable {
     public static func parse(_ text: String) -> TeXMagicComments {
         var result = TeXMagicComments()
         var seen: Set<String> = []
+        let text = text.replacingOccurrences(of: "\r", with: "\n")
         let source = text as NSString
         for match in line.matches(in: text, range: NSRange(location: 0, length: source.length)) {
             let key = source.substring(with: match.range(at: 1)).lowercased()
@@ -523,6 +527,7 @@ public actor BuildOrchestrator {
         defer {
             // Gone already when a restore moved it back into place.
             if let backup = preexistingPDF.backup { unlink(backup.path) }
+            for case let kept? in preexistingSyncTeX.map(\.kept) { unlink(kept.copy.path) }
         }
         var stageFailure: BuildOrchestratorError?
         // R6BM-03: custom commands no longer claim unrelated new inodes;
@@ -545,6 +550,7 @@ public actor BuildOrchestrator {
                     // R6M-26: latexmk runs with -cd in the main source's folder,
                     // so TeX reports log paths relative to stageSourceDir.
                     active?.parser.setWorkingDirectory(isLatexmk ? stageSourceDir : target.projectRoot)
+                    active?.logDirectory = isLatexmk ? stageSourceDir : target.projectRoot
                     let request = BuildProcessRequest(
                         buildID: id,
                         stageIndex: index,
@@ -575,6 +581,7 @@ public actor BuildOrchestrator {
                         : target.projectRoot.appendingPathComponent(path, isDirectory: true)
                 }
                 active?.parser.setWorkingDirectory(customWorkingDir)
+                active?.logDirectory = customWorkingDir
                 let request = BuildProcessRequest(
                     buildID: id,
                     stageIndex: 0,
@@ -629,6 +636,49 @@ public actor BuildOrchestrator {
             _ = await finish(id: id, lifecycle: lifecycle, disposition: disposition, eventHandler: eventHandler)
             throw stageFailure!
         }
+        // R11M-09: TeX's "no pages", or a PDF it wrote elsewhere, with the
+        // file from before the build still at the output is the old paper,
+        // not this run's; a latexmk run with nothing to do keeps its PDF.
+        let noPages = active?.noPages == true
+        let reportedElsewhere = active?.reportedOutput.flatMap { reported -> URL? in
+            let resolved = reported.standardizedFileURL.resolvingSymlinksInPath()
+            return resolved != outputURL.standardizedFileURL.resolvingSymlinksInPath()
+                && FileStamp.regularFile(resolved) != nil ? resolved : nil
+        }
+        if noPages || reportedElsewhere != nil {
+            let outputExists = fileManager.fileExists(atPath: outputURL.path)
+            let isUnchanged = preexistingPDF.exists ? unchanged(preexistingPDF, at: outputURL) : !outputExists
+            if let reportedElsewhere, !outputExists || isUnchanged {
+                let disposition = try await restoreForBuild(
+                    id: id,
+                    previous: &preexistingPDF,
+                    syncTeX: preexistingSyncTeX,
+                    outputURL: outputURL,
+                    ownership: ownership,
+                    eventHandler: eventHandler
+                )
+                let lifecycle = BuildLifecycle.failed(exitCode: nil, finishedAtMilliseconds: nowMilliseconds())
+                _ = await finish(id: id, lifecycle: lifecycle, disposition: disposition, eventHandler: eventHandler)
+                let root = target.projectRoot.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+                let shown = reportedElsewhere.path.hasPrefix(root) ? String(reportedElsewhere.path.dropFirst(root.count)) : reportedElsewhere.path
+                throw BuildOrchestratorError.processError(
+                    "Build succeeded, but output was written to \(shown) instead of \(target.outputPDFPath)."
+                )
+            }
+            if noPages && isUnchanged {
+                let disposition = try await restoreForBuild(
+                    id: id,
+                    previous: &preexistingPDF,
+                    syncTeX: preexistingSyncTeX,
+                    outputURL: outputURL,
+                    ownership: ownership,
+                    eventHandler: eventHandler
+                )
+                let lifecycle = BuildLifecycle.failed(exitCode: nil, finishedAtMilliseconds: nowMilliseconds())
+                _ = await finish(id: id, lifecycle: lifecycle, disposition: disposition, eventHandler: eventHandler)
+                throw BuildOrchestratorError.missingPDF
+            }
+        }
         // Above the cap the PDF stays on disk and no bytes are kept. An
         // empty or non-%PDF file is no PDF (MAC-23, R6M-84).
         guard let result = try? readBuildPDF(outputURL), hasPDFHeader(result, at: outputURL) else {
@@ -645,6 +695,16 @@ public actor BuildOrchestrator {
             throw BuildOrchestratorError.missingPDF
         }
 
+        // R11M-05: latexmk compared contents and ran nothing, so the recorder
+        // still describes these sources; date it now so a source saved again
+        // with the same text does not look newer to Export. With `$aux_dir`
+        // the recorder is elsewhere, and the one beside the PDF is a leftover.
+        if active?.latexmkUpToDate == true, !Self.latexmkrcUsesAuxDir([target.projectRoot, try? sourceDirectory(for: target)]) {
+            let recorder = outputURL.deletingPathExtension().appendingPathExtension("fls")
+            if FileStamp.regularFile(recorder) != nil {
+                try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: recorder.path)
+            }
+        }
         lastSuccessfulPDF = result.bytes
         lastSuccessfulPDFPath = outputURL
         let lifecycle = BuildLifecycle.succeeded(exitCode: 0, finishedAtMilliseconds: nowMilliseconds())
@@ -801,6 +861,23 @@ public actor BuildOrchestrator {
     }
 
     private func scanProvenanceLine(_ line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.lowercased().contains("no pages of output.") { active?.noPages = true }
+        if trimmed.hasPrefix("Latexmk: Nothing to do for ") { active?.latexmkUpToDate = true }
+        // Where TeX, or latexmk finding nothing to do, says the PDF is (R11M-09).
+        var reported: Substring?
+        let written = "Output written on ", upToDate = "Latexmk: All targets ("
+        if trimmed.hasPrefix(written), let end = trimmed.range(of: " (", options: .backwards) {
+            reported = trimmed[..<end.lowerBound].dropFirst(written.count)
+        } else if trimmed.hasPrefix(upToDate), let end = trimmed.range(of: ") are up-to-date") {
+            let path = trimmed[..<end.lowerBound].dropFirst(upToDate.count)
+            if !path.contains(" ") { reported = path }
+        }
+        if let raw = reported?.trimmingCharacters(in: CharacterSet(charactersIn: "\" ")), !raw.isEmpty, let directory = active?.logDirectory {
+            // XeTeX names its `main.xdv`; the PDF made from it lies beside it.
+            active?.reportedOutput = (raw.hasPrefix("/") ? URL(fileURLWithPath: raw) : directory.appendingPathComponent(raw))
+                .deletingPathExtension().appendingPathExtension("pdf")
+        }
         guard let outputName = active?.outputPDFName, !outputName.isEmpty else { return }
         func matchesOutput(_ raw: Substring) -> Bool {
             let trimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "'\"")))
@@ -873,13 +950,15 @@ public actor BuildOrchestrator {
     private func commandPlan(for tool: BuildToolStage, options: EngineOptions, target: BuildTarget) throws -> DirectCommandPlan {
         let engineFlags = (options.haltOnError ? ["-halt-on-error"] : []) + (options.shellEscape ? ["-shell-escape"] : [])
         let source = Self.pathArgument(target.sourcePath)
+        // TeX wraps its log at 79 columns, cutting a long `file:line:` error in two (R11M-25).
+        let texEnvironment = EnvironmentPolicy.inherit(overrides: ["max_print_line": "10000"])
         switch tool {
         case .xelatex:
-            return try DirectCommandPlan(executable: "xelatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source])
+            return try DirectCommandPlan(executable: "xelatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source], environment: texEnvironment)
         case .pdflatex:
-            return try DirectCommandPlan(executable: "pdflatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source])
+            return try DirectCommandPlan(executable: "pdflatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source], environment: texEnvironment)
         case .lualatex:
-            return try DirectCommandPlan(executable: "lualatex", arguments: ["-synctex=1", "--interaction=nonstopmode", "--file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source])
+            return try DirectCommandPlan(executable: "lualatex", arguments: ["-synctex=1", "--interaction=nonstopmode", "--file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source], environment: texEnvironment)
         case .latexmk, .latexmkXeLaTeX, .latexmkLuaLaTeX:
             // MAC-25: -cd, makeindex and bibtex each get the bare file name
             // from latexmk (4.83), so "./" cannot carry it through.
@@ -897,7 +976,7 @@ public actor BuildOrchestrator {
             // even when the workspace contains a nested manuscript directory.
             // R6M-65: pass `source` (with `./` when a leading folder starts
             // with `-`) so latexmk never reads `-notes/main.tex` as an option.
-            return try DirectCommandPlan(executable: "latexmk", arguments: [engine, "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + latexFlags + outdirArguments(for: target) + [source])
+            return try DirectCommandPlan(executable: "latexmk", arguments: [engine, "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + latexFlags + outdirArguments(for: target) + [source], environment: texEnvironment)
         case .bibtex:
             return try DirectCommandPlan(executable: "bibtex", arguments: [Self.pathArgument(jobName(for: target))])
         case .makeindex:
@@ -1105,22 +1184,49 @@ public actor BuildOrchestrator {
         return tail.range(of: Self.pdfEOF) != nil
     }
 
+    /// Whether a latexmk settings file in `directories`, or one of the user's own, sets `$aux_dir`.
+    private static func latexmkrcUsesAuxDir(_ directories: [URL?]) -> Bool {
+        let environment = ProcessInfo.processInfo.environment
+        let home = URL(fileURLWithPath: environment["HOME"] ?? NSHomeDirectory(), isDirectory: true)
+        let config = environment["XDG_CONFIG_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) } ?? home.appendingPathComponent(".config")
+        return (directories.compactMap { $0 } + [home, config.appendingPathComponent("latexmk")]).contains { directory in
+            [".latexmkrc", "latexmkrc"].contains { name in
+                guard let text = try? String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8) else { return false }
+                return text.split(whereSeparator: \.isNewline).contains { line in
+                    line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first?.contains("$aux_dir") == true
+                }
+            }
+        }
+    }
+
     /// Snapshot of a SyncTeX companion file (`.synctex.gz` / `.synctex`) taken
     /// before a build so a failed or cancelled build restores it alongside the
     /// PDF (R6M-68).
     private struct CompanionSnapshot: Sendable {
         let url: URL
-        let bytes: Data?
+        var bytes: Data? = nil
+        /// A file over the cap: a copy beside it, as for the PDF, and its
+        /// stamp, which tells whether the build wrote it (R11M-38).
+        var kept: (copy: URL, stamp: FileStamp)? = nil
+        /// Nothing was there. A file that could not be read is left alone.
+        var wasAbsent = false
     }
 
     private func snapshotSyncTeXCompanions(for outputURL: URL) -> [CompanionSnapshot] {
         let base = outputURL.deletingPathExtension()
         return ["synctex.gz", "synctex"].map { ext in
             let url = base.appendingPathExtension(ext)
+            removeAbandonedKeptPDFBackups(url)
             if let read = FileStamp.readRegularFile(url), read.data.count <= Self.maxBuildPDFBytes {
                 return CompanionSnapshot(url: url, bytes: read.data)
             }
-            return CompanionSnapshot(url: url, bytes: nil)
+            let found: FileStamp?
+            do { found = try FileStamp.of(url) } catch { return CompanionSnapshot(url: url) }
+            guard let stamp = found else { return CompanionSnapshot(url: url, wasAbsent: true) }
+            let copy = Self.keptPDFBackup(url)
+            unlink(copy.path)
+            guard stamp.isRegularFile, (try? fileManager.copyItem(at: url, to: copy)) != nil else { return CompanionSnapshot(url: url) }
+            return CompanionSnapshot(url: url, kept: (copy, stamp))
         }
     }
 
@@ -1133,7 +1239,11 @@ public actor BuildOrchestrator {
                 if (try? bytes.write(to: snapshot.url, options: .atomic)) == nil {
                     _ = unlink(snapshot.url.path)
                 }
-            } else if let current = try? FileStamp.of(snapshot.url), current.isRegularFile {
+            } else if let kept = snapshot.kept {
+                if (try? FileStamp.of(snapshot.url)) != kept.stamp, rename(kept.copy.path, snapshot.url.path) != 0 {
+                    _ = unlink(snapshot.url.path)
+                }
+            } else if snapshot.wasAbsent, let current = try? FileStamp.of(snapshot.url), current.isRegularFile {
                 _ = unlink(snapshot.url.path)
             }
         }
@@ -1375,6 +1485,14 @@ public actor BuildOrchestrator {
         var currentStageIsLatexmk = false
         var latexmkMovedOutput = false
         var loggedOutputWritten = false
+        /// Where the running stage's log names relative paths from.
+        var logDirectory: URL?
+        /// TeX said it wrote no pages.
+        var noPages = false
+        /// The PDF of the last output TeX or latexmk named in the log.
+        var reportedOutput: URL?
+        /// latexmk said "Nothing to do", so it ran no pass.
+        var latexmkUpToDate = false
     }
 
     private struct IssueKey: Hashable, Sendable {

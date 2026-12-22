@@ -527,6 +527,61 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertEqual(updates.first { $0.fileRelativePath == "chap.tex" }?.updatedText, "% !TEX root = thesis.tex\nBODY\n")
     }
 
+    /// R11M-15: a bare name found through `\\graphicspath` follows a rename
+    /// that keeps the file in that folder; a folder rename changes only the
+    /// `\\graphicspath` entry, and a name that reads another file stays.
+    func testReferenceUpdaterRenamesAFigureFoundThroughTheGraphicsPath() {
+        let files = [
+            "main.tex": "\\graphicspath{{figs/}}\n\\includegraphics{plot}\n\\input{chapters/one}\n",
+            "chapters/one.tex": "\\includegraphics[width=1cm]{plot.pdf}\n",
+        ]
+        let existing: Set<String> = ["main.tex", "chapters/one.tex", "figs/plot.pdf"]
+        XCTAssertEqual(plan(files, "figs/plot.pdf", "figs/chart.pdf", existing: existing).map(\.updatedText), [
+            "\\includegraphics[width=1cm]{chart.pdf}\n",
+            "\\graphicspath{{figs/}}\n\\includegraphics{chart}\n\\input{chapters/one}\n",
+        ])
+        XCTAssertEqual(plan(files, "figs", "images", isDirectory: true, existing: existing).map(\.updatedText), [
+            "\\graphicspath{{images/}}\n\\includegraphics{plot}\n\\input{chapters/one}\n",
+        ])
+        XCTAssertEqual(plan(files, "figs/plot.pdf", "figs/chart.pdf", existing: existing.union(["plot.pdf"])), [])
+    }
+
+    /// R11M-15: the other ways a paper reads a file follow a folder rename too.
+    func testReferenceUpdaterFollowsAFolderRenameThroughEveryInputCommand() {
+        let main = """
+        \\usepackage[opt]{amsmath, figs/style}
+        \\bibliographystyle{figs/natbib2}
+        \\includesvg[width=1cm]{figs/diagram}
+        \\inputminted[linenos]{python}{figs/code.py}
+        \\includegraphics<2->[width=1cm]{figs/slide}
+        \\includestandalone[mode=buildnew]{figs/tikz}
+        \\InputIfFileExists{figs/extra}{}{}
+        \\input figs/body
+        \\input{"figs/my notes"}
+
+        """
+        let existing: Set<String> = [
+            "main.tex", "figs/style.sty", "figs/natbib2.bst", "figs/diagram.svg", "figs/code.py", "figs/slide.png",
+            "figs/tikz.tex", "figs/extra.tex", "figs/body.tex", "figs/my notes.tex",
+        ]
+        let updates = plan(["main.tex": main], "figs", "images", isDirectory: true, existing: existing)
+        XCTAssertEqual(updates.first?.updatedText, main.replacingOccurrences(of: "figs/", with: "images/"))
+        XCTAssertEqual(updates.first?.replacementCount, 9)
+        // A renamed file keeps the extension implied where TeX adds it.
+        XCTAssertEqual(plan(["main.tex": main], "figs/style.sty", "figs/look.sty", existing: existing).first?.updatedText,
+                       main.replacingOccurrences(of: "figs/style}", with: "figs/look}"))
+        XCTAssertEqual(plan(["main.tex": main], "figs/diagram.svg", "figs/chart.svg", existing: existing).first?.updatedText,
+                       main.replacingOccurrences(of: "figs/diagram}", with: "figs/chart}"))
+    }
+
+    /// R11M-14: an environment the file declares as a listing prints its
+    /// body, so a rename leaves the `\\input` shown there alone.
+    func testReferenceUpdaterLeavesADeclaredListingAlone() {
+        let main = "\\lstnewenvironment{code}{}{}\n\\begin{code}\n\\input{old}\n\\end{code}\n\\input{old}\n"
+        XCTAssertEqual(plan(["main.tex": main], "old.tex", "new.tex", existing: ["main.tex", "old.tex"]).first?.updatedText,
+                       "\\lstnewenvironment{code}{}{}\n\\begin{code}\n\\input{old}\n\\end{code}\n\\input{new}\n")
+    }
+
     func testReferenceUpdaterRefusesTeXUnsafeNamesAndDropsDisplacedFiles() {
         XCTAssertEqual(
             plan(["main.tex": "\\input{results}\\input{other}\n"], "results.tex", "results 100%.tex", existing: ["main.tex", "results.tex", "other.tex"]),

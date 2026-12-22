@@ -69,8 +69,12 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
     /// with their exact UTF-8 spans, in order.
     public static func keySpans(source: String, commandRange: SourceRange) -> [(key: String, range: SourceRange)] {
         let bytes = Array(source.utf8)
-        guard commandRange.endUTF8Offset <= bytes.count,
-              let command = Command(bytes, at: commandRange.utf8Offset, limit: commandRange.endUTF8Offset) else { return [] }
+        guard commandRange.endUTF8Offset <= bytes.count else { return [] }
+        // A `label=key` option's record covers the key alone.
+        if commandRange.utf8Length > 0, bytes[commandRange.utf8Offset] != 92 {
+            return [(String(decoding: bytes[commandRange.utf8Offset..<commandRange.endUTF8Offset], as: UTF8.self), commandRange)]
+        }
+        guard let command = Command(bytes, at: commandRange.utf8Offset, limit: commandRange.endUTF8Offset) else { return [] }
         return command.spans.map { ($0.key, SourceRange.lexerRange(offset: $0.start, length: $0.end - $0.start)) }
     }
 

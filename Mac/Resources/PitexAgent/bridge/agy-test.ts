@@ -249,10 +249,14 @@ function prompt(msg) {
     });
     return;
   }
-  // "late": a reply chunk still arrives after the user stopped the turn.
+  // "late": a reply chunk and a permission request still arrive after the user stopped the turn.
   late = text.startsWith("late");
   update({ sessionUpdate: "session_info_update", title: "Touch a file" });
   update(runCommand("tc-1", "in_progress"));
+  askCommand();
+}
+
+function askCommand() {
   pendingPermission = permissionId++;
   pendingTool = null;
   send({
@@ -324,6 +328,10 @@ function handle(msg) {
       update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "plan", description: "Plan first" }] });
       return;
     case "session/load":
+      if (process.env.FAKE_LOAD_FAIL === "1") {
+        setTimeout(() => send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "No such session" } }), 60);
+        return;
+      }
       reply(sessionResult(msg.params.sessionId));
       // agy replays history after the load response.
       setTimeout(() => update({ sessionUpdate: "user_message_chunk", content: { type: "text", text: (noAppend ? "Be terse.\\n\\n" : "") + "Earlier question" } }), 60);
@@ -377,7 +385,10 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line
   if (!Object.prototype.hasOwnProperty.call(msg, "id")) {
     if (msg.method === "session/cancel") {
       finish("cancelled");
-      if (late) setTimeout(() => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after stop" } }), 30);
+      if (late) setTimeout(() => {
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after stop" } });
+        askCommand();
+      }, 30);
     }
     return;
   }
@@ -530,10 +541,12 @@ test("findCli and cliLaunchSpec use AGY_PATH and the fixed acp arguments", () =>
     assert.deepEqual(cliLaunchSpec(AGY, binary, "linux"), { command: binary, args: ["acp", "--sandbox", "--disable-telemetry"] });
     const cmd = join(dir, "agy.cmd");
     writeFileSync(cmd, "@ECHO off\r\n");
-    assert.deepEqual(cliLaunchSpec(AGY, cmd, "win32").args, ["/d", "/s", "/c", `"${cmd}" acp --sandbox --disable-telemetry`]);
+    // R11W-16: cmd.exe /s drops the first and the last quote, so the program path needs a pair of its own inside them.
+    const spaced = "C:\\Users\\Jane Doe\\AppData\\Roaming\\npm\\agy.cmd";
+    assert.deepEqual(cliLaunchSpec(AGY, spaced, "win32").args, ["/d", "/s", "/c", `""${spaced}" acp --sandbox --disable-telemetry"`]);
     assert.deepEqual(
       cliLaunchSpec(AGY, cmd, "win32", ["--cli_dir_name", "..\\..\\App Data\\pitex-agy-1"]).args,
-      ["/d", "/s", "/c", `"${cmd}" acp --sandbox --disable-telemetry --cli_dir_name "..\\..\\App Data\\pitex-agy-1"`]
+      ["/d", "/s", "/c", `""${cmd}" acp --sandbox --disable-telemetry --cli_dir_name "..\\..\\App Data\\pitex-agy-1""`]
     );
     assert.throws(
       () => cliLaunchSpec(AGY, cmd, "win32", ["--cli_dir_name", "..\\..\\bad%PATH%"]),
@@ -941,6 +954,115 @@ test("agy without systemPrompt.append gets the instructions once, ahead of the f
   }
 });
 
+test("R11M-04: an agy approval card gets the whole command", () => {
+  const command = `cat > notes.tex <<'EOF'\n${"% filler line\n".repeat(400)}EOF\nrm -rf chapters`;
+  assert.ok(command.length > 4_000);
+  const card = approvalFromPermission(1, { toolCall: { name: "run_command", kind: "execute", rawInput: { CommandLine: command } } });
+  assert.equal(card.toolDetail?.command, command);
+  assert.ok(card.detail.startsWith(command));
+});
+
+test("R11L-99: an agy approval names the folder of the command, and always allow covers that folder only", () => {
+  const run = (Cwd?: string) => ({ toolCall: { name: "run_command", kind: "execute", rawInput: { CommandLine: "rm -rf build", ...(Cwd ? { Cwd } : {}) } } });
+  const card = approvalFromPermission(1, run("/home/me/other"), AGY.displayName);
+  assert.equal(card.detail, "rm -rf build\n/home/me/other");
+  assert.equal(card.toolDetail?.cwd, "/home/me/other");
+  assert.equal(approvalFromPermission(2, run(), AGY.displayName).detail, "rm -rf build");
+  assert.equal(approvalKey(run("/a")), approvalKey(run("/a")));
+  assert.equal(new Set([run(), run("/a"), run("/b")].map(approvalKey)).size, 3);
+});
+
+test("R11M-02: an agy prompt sent while a History chat opens goes to that chat", { timeout: 20_000 }, async () => {
+  const prepared = prepare();
+  const listFile = join(prepared.dir, "listed.json");
+  writeFileSync(listFile, JSON.stringify([{ sessionId: "old-1", cwd: prepared.project, title: "Old one", updatedAt: "2026-01-01T00:00:00Z" }]));
+  prepared.env.FAKE_SESSIONS_FILE = listFile;
+  const booted = await boot(prepared);
+  const { adapter, host, events, responses, record } = booted;
+  const prompts = () => traffic(record).filter((line) => line.method === "session/prompt").map((line) => [line.params.sessionId, line.params.prompt.at(-1).text]);
+  const sessionPath = join(prepared.sessionDir, "agy-old-1.jsonl");
+  try {
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "usage one" }, host);
+    await waitUntil("first turn end", () => count(events, "agent_end") === 1);
+
+    const switching = adapter.handleCommand({ type: "switch_session", id: "sw", sessionPath }, host);
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "usage two" }, host);
+    await switching;
+    await waitUntil("second turn end", () => count(events, "agent_end") === 2);
+    assert.deepEqual(prompts(), [["new-1", "usage one"], ["old-1", "usage two"]]);
+    assert.deepEqual(responses.slice(-2).map((item) => [item.id, item.success]), [["sw", true], ["p2", true]]);
+    assert.match(readFileSync(sessionPath, "utf8"), /usage two/);
+
+    // A new chat picked before the row opened wins, and so does what is typed for it.
+    const reopening = adapter.handleCommand({ type: "switch_session", id: "sw2", sessionPath }, host);
+    const fresh = adapter.handleCommand({ type: "new_session", id: "n" }, host);
+    await adapter.handleCommand({ type: "prompt", id: "p3", message: "usage three" }, host);
+    await Promise.all([reopening, fresh]);
+    await waitUntil("third turn end", () => count(events, "agent_end") === 3);
+    assert.deepEqual(prompts().at(-1), ["new-2", "usage three"]);
+  } finally {
+    await shutdown(booted);
+  }
+});
+
+test("R11M-02: a prompt for a chat that does not open is refused, not sent to the chat before it", { timeout: 20_000 }, async () => {
+  const booted = await boot(prepare({ FAKE_LOAD_FAIL: "1" }));
+  const { adapter, host, events, responses, record, sessionDir } = booted;
+  const sessionPath = join(sessionDir, "agy-gone.jsonl");
+  writeSessionPrelude(sessionPath, "Old question", booted.project);
+  rememberSession(sessionDir, sessionPath, "gone");
+  const sent = () => traffic(record).filter((line) => line.method === "session/prompt").length;
+  try {
+    const switching = adapter.handleCommand({ type: "switch_session", id: "sw", sessionPath }, host);
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "usage one" }, host);
+    await switching;
+    assert.equal(response(responses, "sw").success, false);
+    assert.equal(response(responses, "p1").success, false);
+    assert.equal(sent(), 0);
+    // The chat that stayed open takes the next message.
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "usage two" }, host);
+    await waitUntil("turn end", () => count(events, "agent_end") === 1);
+    assert.equal(sent(), 1);
+  } finally {
+    await shutdown(booted);
+  }
+});
+
+test("R11L-91: a History chat that does not open leaves the open chat as it was", { timeout: 20_000 }, async () => {
+  const booted = await boot(prepare({ FAKE_LOAD_FAIL: "1" }));
+  const { adapter, host, events, responses, record, sessionDir } = booted;
+  const gone = join(sessionDir, "agy-gone.jsonl");
+  const read = async (id: string) => {
+    await adapter.handleCommand({ type: "get_messages", id: `${id}-m` }, host);
+    await adapter.handleCommand({ type: "get_state", id: `${id}-s` }, host);
+    await adapter.handleCommand({ type: "get_session_stats", id: `${id}-u` }, host);
+    return ["m", "s", "u"].map((part) => response(responses, `${id}-${part}`).data);
+  };
+  try {
+    await adapter.handleCommand({ type: "set_mode", id: "mode", modeId: "accept-edits" }, host);
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "usage one" }, host);
+    await waitUntil("first turn", () => count(events, "agent_end") === 1);
+    writeSessionPrelude(gone, "Old question", booted.project);
+    rememberSession(sessionDir, gone, "gone");
+    const before = await read("before");
+    assert.match(JSON.stringify(before[0]), /usage one.*Counted/);
+    assert.equal((before[1] as { mode: { id: string } }).mode.id, "accept-edits");
+
+    await adapter.handleCommand({ type: "switch_session", id: "sw", sessionPath: gone }, host);
+    assert.equal(response(responses, "sw").success, false);
+    assert.deepEqual(await read("after"), before);
+
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "usage two" }, host);
+    await waitUntil("second turn", () => count(events, "agent_end") === 2);
+    assert.equal(traffic(record).filter((line) => line.method === "session/prompt").at(-1)?.params.sessionId, "new-1");
+    const [messages] = await read("later");
+    assert.deepEqual((messages as { messages: { role: string }[] }).messages.map((row) => row.role), ["user", "assistant", "user", "assistant"]);
+    assert.doesNotMatch(readFileSync(gone, "utf8"), /usage two/);
+  } finally {
+    await shutdown(booted);
+  }
+});
+
 test("agy without systemPrompt.append: a session loaded at once gets no instructions; a failed first prompt keeps them", { timeout: 20_000 }, async () => {
   const prepared = prepare({ FAKE_NO_APPEND: "1" });
   const listFile = join(prepared.dir, "listed.json");
@@ -1113,6 +1235,12 @@ test("agy images go out as ACP image content ahead of the text; no image capabil
       { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
       { type: "text", text: "fswrite colour?" },
     ]);
+    // R11L-39: the chat and its History file say that the prompt had an image, without its data.
+    const saved = { role: "user", content: [{ type: "text", text: "fswrite colour?" }, { type: "image", mimeType: "image/png" }] };
+    await booted.adapter.handleCommand({ type: "get_messages", id: "m" }, booted.host);
+    assert.deepEqual((response(booted.responses, "m").data as { messages: unknown[] }).messages[0], saved);
+    const file = readdirSync(booted.sessionDir).find((name) => name.endsWith(".jsonl"))!;
+    assert.deepEqual(JSON.parse(readFileSync(join(booted.sessionDir, file), "utf8").split("\n")[1]).message, saved);
   } finally {
     await shutdown(booted);
   }
@@ -1290,6 +1418,36 @@ test("ACP session updates become pi transcript events", () => {
   assert.equal(open.isError, true);
 });
 
+test("R11L-38: text after a tool call is a segment of its own, below the tool card", () => {
+  const updates: Record<string, unknown>[] = [
+    { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Plan" } },
+    { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "I will build." } },
+    { sessionUpdate: "tool_call", toolCallId: "c1", kind: "execute", status: "in_progress", rawInput: { command: "latexmk" } },
+    // Updates of the same call split nothing.
+    { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "It" } },
+    { sessionUpdate: "tool_call_update", toolCallId: "c1", status: "completed", rawOutput: "ok" },
+    { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Check" } },
+    { sessionUpdate: "agent_message_chunk", content: { type: "text", text: " built." } },
+  ];
+  for (const messageId of [undefined, "msg-1"]) {
+    const state = createStreamState();
+    const events = [...updates.flatMap((update) => mapSessionUpdate(messageId ? { ...update, messageId } : update, state)), ...closeTurn(state, "end_turn")];
+    const shown = events.flatMap((event) => {
+      if (event.type === "tool_execution_start") return ["tool"];
+      const delta = event.assistantMessageEvent as { type: string; contentIndex: number; delta?: string } | undefined;
+      return delta ? [`${delta.type} ${delta.contentIndex}${delta.delta ? ` ${delta.delta}` : ""}`] : [];
+    });
+    assert.deepEqual(shown, [
+      "thinking_start 0", "thinking_delta 0 Plan", "text_start 1", "text_delta 1 I will build.",
+      "tool",
+      "text_start 2", "text_delta 2 It", "thinking_start 3", "thinking_delta 3 Check", "text_delta 2  built.",
+    ]);
+    // The hosts write message_end over the last segment.
+    const end = events.find((event) => event.type === "message_end")?.message as { content: unknown[] };
+    assert.deepEqual(end.content, [{ type: "thinking", thinking: "Check" }, { type: "text", text: "It built." }]);
+  }
+});
+
 test("permission decisions select an offered ACP option", () => {
   const options = [
     { optionId: "allow-once", kind: "allow_once" },
@@ -1427,6 +1585,66 @@ test("an agy that exits mid-turn still ends the turn and reports the failure", {
   }
 });
 
+test("R11L-37: after agy exits, the next message starts it again on the same chat", { timeout: 20_000 }, async () => {
+  const booted = await boot();
+  const { adapter, host, events, responses, record, sessionDir } = booted;
+  const sent = () => traffic(record).filter((line) => line.method === "session/prompt").map((line) => [line.params.sessionId, line.params.prompt.at(-1).text]);
+  const files = () => readdirSync(sessionDir).filter((name) => name.endsWith(".jsonl"));
+  try {
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "crash now" }, host);
+    await waitUntil("the crash", () => count(events, "extension_error") === 1 && count(events, "agent_end") === 1);
+    assert.notEqual(adapter.unavailableReason, null);
+    const [file] = files();
+
+    // Two sent at once wait for one restart.
+    await Promise.all([
+      adapter.handleCommand({ type: "prompt", id: "p2", message: "usage two" }, host),
+      adapter.handleCommand({ type: "prompt", id: "p3", message: "usage three" }, host),
+    ]);
+    await waitUntil("both turns", () => count(events, "agent_end") === 3);
+    assert.deepEqual([response(responses, "p2").success, response(responses, "p3").success], [true, true]);
+    assert.equal(adapter.unavailableReason, null);
+    assert.deepEqual(sent(), [["new-1", "crash now"], ["new-1", "usage two"], ["new-1", "usage three"]]);
+    assert.equal(traffic(record).filter((line) => line._spawn).length, 2);
+    assert.deepEqual(files(), [file], "the chat keeps its History row");
+    assert.match(readFileSync(join(sessionDir, file), "utf8"), /usage two/);
+    assert.equal(count(events, "extension_error"), 1);
+
+    // New chat works after an exit too.
+    await adapter.handleCommand({ type: "prompt", id: "p4", message: "crash again" }, host);
+    await waitUntil("the second crash", () => count(events, "extension_error") === 2 && count(events, "agent_end") === 4);
+    await adapter.handleCommand({ type: "new_session", id: "n" }, host);
+    assert.equal(response(responses, "n").success, true, String(response(responses, "n").error));
+    await adapter.handleCommand({ type: "get_messages", id: "m" }, host);
+    assert.deepEqual((response(responses, "m").data as { messages: unknown[] }).messages, []);
+  } finally {
+    await shutdown(booted);
+  }
+});
+
+test("R11L-37: an agy that cannot start again refuses the message and says why", { timeout: 20_000 }, async () => {
+  const booted = await boot();
+  const { adapter, host, events, responses, env } = booted;
+  try {
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "crash now" }, host);
+    await waitUntil("the crash", () => count(events, "extension_error") === 1 && count(events, "agent_end") === 1);
+    const binary = String(env.AGY_PATH);
+    writeFileSync(binary, "#!/usr/bin/env node\nprocess.exit(1);\n");
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "usage two" }, host);
+    assert.equal(response(responses, "p2").success, false);
+    assert.ok(response(responses, "p2").error);
+    assert.equal(count(events, "extension_error"), 1, "the refused message is the only new notice");
+    // Reading state never starts a CLI.
+    await adapter.handleCommand({ type: "get_state", id: "s" }, host);
+    assert.equal(response(responses, "s").success, false);
+    writeFileSync(binary, FAKE_AGY);
+    await adapter.handleCommand({ type: "prompt", id: "p3", message: "usage three" }, host);
+    assert.equal(response(responses, "p3").success, true, String(response(responses, "p3").error));
+  } finally {
+    await shutdown(booted);
+  }
+});
+
 test("the bridge stops its CLI and removes its temp folder on SIGTERM and SIGHUP", { skip: process.platform === "win32", timeout: 30_000 }, async () => {
   // The last case is an app quit: SIGTERM, then the host's exit closes stdin while
   // stop() still waits for the CLI. The EOF must not cut the cleanup short.
@@ -1512,6 +1730,25 @@ test("a session update after abort does not reopen the turn", { timeout: 20_000 
     assert.equal(JSON.stringify(events).includes("after stop"), false);
     const end = events.findLastIndex((event) => event.type === "agent_end");
     assert.equal(events.slice(end + 1).some((event) => event.type === "agent_start"), false);
+  } finally {
+    await shutdown(booted);
+  }
+});
+
+test("R11L-100: an approval request that arrives after Stop is cancelled, not shown", { timeout: 20_000 }, async () => {
+  const booted = await boot();
+  const { adapter, host, events, record } = booted;
+  const answers = () => traffic(record).filter((line) => !line.method && line.result?.outcome).map((line) => [line.id, line.result.outcome]);
+  try {
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "late card" }, host);
+    await waitUntil("approval", () => count(events, "approval_request") === 1);
+    await adapter.handleCommand({ type: "abort", id: "stop" }, host);
+    await waitUntil("both answers", () => answers().length === 2);
+    assert.deepEqual(answers(), [[500, { outcome: "cancelled" }], [501, { outcome: "cancelled" }]]);
+    assert.equal(count(events, "approval_request"), 1);
+    // The next turn asks as usual.
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "touch it" }, host);
+    await waitUntil("approval of the next turn", () => count(events, "approval_request") === 2);
   } finally {
     await shutdown(booted);
   }

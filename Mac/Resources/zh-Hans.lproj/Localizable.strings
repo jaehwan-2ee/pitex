@@ -776,6 +776,7 @@
 "remote.status.conflicts" = "%1$@ · %2$ld 个文件需要处理";
 "remote.error.open" = "无法打开 %1$@ 上的文件夹:%2$@";
 "remote.build.conflicts" = "构建前请先处理在本机和设备上都有改动的文件:%@";
+"remote.case_clashes" = "%@ 上有仅大小写不同的名称,此 Mac 的文件夹无法同时保存两者。在设备上重命名其中一个之前,以下文件不会同步:%@";
 "remote.build.upload_failed" = "无法上传编辑内容,设备将构建旧版本,已停止构建:%@";
 "remote.recent_title" = "%1$@(%2$@)";
 "remote.conflict.title" = "这些文件在本机和 %@ 上都有改动";
@@ -951,6 +952,8 @@
 "submission.failed" = "导出失败：%@";
 "submission.stale_bibliography" = "%@ 早于参考文献文件，且无法自动更新。请选择“清理生成的文件”，构建项目，然后重新导出。";
 "submission.unreadable_input" = "无法读取 %@。请确认该文件仍然存在，然后重新导出。";
+"submission.recorder_stale" = "上次构建后源文件有改动，因此包中只有源文件里写明的文件。要包含构建读取的所有文件，请构建项目，然后重新导出。";
+"submission.recorder_absent" = "未找到构建生成的文件列表（.fls），因此包中只有源文件里写明的文件。要包含构建读取的所有文件，请构建项目，然后重新导出。";
 "submission.unsaved_title" = "导出前保存更改？";
 "submission.unsaved_detail" = "部分打开的文档有未保存的编辑。保存后，投稿打包将包含您的最新更改。";
 "submission.save_and_export" = "保存并导出";

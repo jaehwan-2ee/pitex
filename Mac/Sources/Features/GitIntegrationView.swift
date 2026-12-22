@@ -38,9 +38,13 @@ enum GitRunner {
             return Result(code: -1, stdout: "", stderr: "git is not installed")
         }
         do {
+            // R11M-35: C locale, so "not a git repository" reads the same
+            // in every language. An app opened from the Finder has no LANG
+            // and ran git (and its hooks) in this locale already.
             let env = await StreamingBuildExecutor.buildEnvironment(.inherit(overrides: [
                 "GIT_TERMINAL_PROMPT": "0",
                 "GCM_INTERACTIVE": "never",
+                "LC_ALL": "C",
             ]))
             // Drain both pipes concurrently with the shared runner; a verbose
             // Git hook must not deadlock while stdout is being read first.
@@ -289,6 +293,8 @@ final class GitPanelRuntime {
     var refreshID = UUID()
     var refreshProject: UUID?
     var refreshPending = false
+    /// The error the last status read put in `gitError` (R11M-16).
+    var statusError: String?
     var operationTask: Task<Void, Never>?
     var operationID = UUID()
     var suggestTask: Task<Void, Never>?
@@ -424,11 +430,15 @@ extension WorkspaceModel {
                     // transport errors (-1) surface as errors instead of
                     // offering Initialize.
                     let text = failed.errorText
-                    gitError = text.isEmpty && failed.code == 127
+                    let readError = text.isEmpty && failed.code == 127
                         ? "git was not found on \(deviceName ?? "this computer")" : text
+                    gitError = GitSupport.errorAfterStatusRead(
+                        shown: gitError, lastReadError: gitRuntime.statusError, readError: readError)
+                    gitRuntime.statusError = readError
                     return
                 }
-                gitError = nil
+                gitError = GitSupport.errorAfterStatusRead(shown: gitError, lastReadError: gitRuntime.statusError, readError: nil)
+                gitRuntime.statusError = nil
                 gitStatus = nil
                 activeGitHeadText = nil
                 gitCommits = []
@@ -443,7 +453,8 @@ extension WorkspaceModel {
                     || gitCommits.first(where: \.isHead)?.fullHash != snapshot.commits.first(where: \.isHead)?.fullHash {
                     closeGitDiff()
                 }
-                if remoteSync != nil { gitError = nil }
+                gitError = GitSupport.errorAfterStatusRead(shown: gitError, lastReadError: gitRuntime.statusError, readError: nil)
+                gitRuntime.statusError = nil
                 if gitStatus != snapshot.status { gitStatus = snapshot.status }
                 if gitBranches != snapshot.branches { gitBranches = snapshot.branches }
                 if gitCommits != snapshot.commits { gitCommits = snapshot.commits }
@@ -479,6 +490,7 @@ extension WorkspaceModel {
     /// A generation change includes close/reopen of the identical path.
     func cancelGitRequests() {
         cancelGitRefresh()
+        gitRuntime.statusError = nil
         gitRuntime.clearHistory()
         gitRuntime.operationTask?.cancel()
         gitRuntime.operationTask = nil
@@ -641,31 +653,11 @@ extension WorkspaceModel {
         }
     }
 
-    /// Tries argv candidates in order until one exits 0 (e.g. `restore
-    /// --staged` → `reset HEAD` → `rm --cached` on a no-commit repo).
-    func gitOperationAny(_ candidates: [[String]]) {
-        let remoteSync = remote?.sync
-        runGit(pullRemoteChanges: candidates.contains(where: GitSupport.changesWorktree)) { root in
-            await Self.firstSuccess(candidates, in: root, remote: remoteSync)
-        }
-    }
-
-    private nonisolated static func firstSuccess(_ candidates: [[String]], in root: URL, remote: RemoteSync?) async -> String? {
-        var lastError: String?
-        for args in candidates {
-            guard !Task.isCancelled else { return "Git request cancelled" }
-            let result = await GitRunner.run(args, in: root, remote: remote)
-            if result.code == 0 { return nil }
-            lastError = result.errorText
-        }
-        return lastError
-    }
-
     /// Every Changes row action: `GitSupport.rowRefusal` checks the row
     /// against the repository that runs it before any step, and a refusal
-    /// runs nothing else. `anyOf` tries the steps as alternatives instead
-    /// of in sequence.
-    private func gitRowOperation(_ change: GitChange, _ steps: [[String]], rollback: [String]? = nil, anyOf: Bool = false) {
+    /// runs nothing else. With `noHead` the steps are alternatives, and
+    /// `noHead` runs only in a repository without a commit (`GitSupport.unstage`).
+    private func gitRowOperation(_ change: GitChange, _ steps: [[String]], rollback: [String]? = nil, noHead: [String]? = nil) {
         let remoteSync = remote?.sync
         let rewritesWorktree = steps.contains(where: GitSupport.changesWorktree)
         runGit(pullRemoteChanges: rewritesWorktree) { root in
@@ -674,7 +666,9 @@ extension WorkspaceModel {
             if let refusal = GitSupport.rowRefusal(change, probe: probe.stdout, rewritesWorktree: rewritesWorktree) {
                 return refusal
             }
-            if anyOf { return await Self.firstSuccess(steps, in: root, remote: remoteSync) }
+            if let noHead {
+                return await GitSupport.unstage(steps, noHead: noHead) { await GitRunner.run($0, in: root, remote: remoteSync) }
+            }
             return await GitRunner.runSteps(steps, rollback: rollback, in: root, remote: remoteSync)
         }
     }
@@ -719,8 +713,7 @@ extension WorkspaceModel {
         gitRowOperation(change, [
             GitSupport.unstageArgs(change),
             GitSupport.unstageFallbackArgs(change),
-            GitSupport.unstageNoHeadArgs(change.path),
-        ], anyOf: true)
+        ], noHead: GitSupport.unstageNoHeadArgs(change.path))
     }
 
     func stageAllGit() {
@@ -736,7 +729,9 @@ extension WorkspaceModel {
                     return GitSupport.unstageAllInProgressError
                 }
             }
-            return await Self.firstSuccess([GitSupport.unstageAllArgs(), GitSupport.unstageAllNoHeadArgs()], in: root, remote: remoteSync)
+            return await GitSupport.unstage([GitSupport.unstageAllArgs()], noHead: GitSupport.unstageAllNoHeadArgs()) {
+                await GitRunner.run($0, in: root, remote: remoteSync)
+            }
         }
     }
 

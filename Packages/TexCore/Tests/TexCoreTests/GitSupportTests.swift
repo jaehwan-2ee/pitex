@@ -299,9 +299,10 @@ final class GitSupportTests: XCTestCase {
             try act(change, GitSupport.discardSteps(change), rollback: GitSupport.discardRollbackArgs(change))
         }
         func stage(_ change: GitChange) throws { try act(change, [GitSupport.stageArgs(change.path)]) }
+        /// `GitSupport.unstage` adds `rm --cached` only without a HEAD; every
+        /// repository these rows are unstaged in has one.
         func unstage(_ change: GitChange) throws {
-            try act(change, [GitSupport.unstageArgs(change), GitSupport.unstageFallbackArgs(change),
-                             GitSupport.unstageNoHeadArgs(change.path)], anyOf: true)
+            try act(change, [GitSupport.unstageArgs(change), GitSupport.unstageFallbackArgs(change)], anyOf: true)
         }
         func resolve(_ change: GitChange, ours: Bool) throws {
             let checkout = ours ? GitSupport.checkoutOursArgs(change.path) : GitSupport.checkoutTheirsArgs(change.path)
@@ -321,6 +322,69 @@ final class GitSupportTests: XCTestCase {
         }
         func commit() throws { try git(["add", "--all"]); try git(["commit", "-qm", "base"]) }
         func status() throws -> String { try git(["status", "--porcelain"]) }
+    }
+
+    /// R11M-16: a good status read clears only the error a read put in the
+    /// pane. SSH projects read status right after every operation, which
+    /// wiped a failed Push at once.
+    func testStatusReadClearsOnlyItsOwnError() {
+        XCTAssertEqual(GitSupport.errorAfterStatusRead(shown: "no upstream branch", lastReadError: nil, readError: nil),
+                       "no upstream branch")
+        XCTAssertNil(GitSupport.errorAfterStatusRead(shown: "ssh: timed out", lastReadError: "ssh: timed out", readError: nil))
+        XCTAssertEqual(GitSupport.errorAfterStatusRead(shown: nil, lastReadError: nil, readError: "ssh: timed out"), "ssh: timed out")
+        XCTAssertEqual(GitSupport.errorAfterStatusRead(shown: "rejected", lastReadError: "ssh: timed out", readError: nil), "rejected")
+        XCTAssertNil(GitSupport.errorAfterStatusRead(shown: nil, lastReadError: nil, readError: nil))
+    }
+
+    /// R11M-23: Unstage drops index entries (`rm --cached`) only in a
+    /// repository with no commit yet. Any other failure of `git reset` (an
+    /// `index.lock` another tool let go of a moment later, a dropped ssh
+    /// connection) is reported, and nothing is staged for deletion.
+    func testUnstageDropsIndexEntriesOnlyWithoutAHead() async throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        func run(_ arguments: [String]) -> GitCommandResult {
+            let process = Process(), stdout = Pipe(), stderr = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            process.arguments = arguments
+            process.currentDirectoryURL = repo.root
+            process.standardOutput = stdout
+            process.standardError = stderr
+            guard (try? process.run()) != nil else { return GitCommandResult(code: -1, stdout: "", stderr: "no git") }
+            let out = stdout.fileHandleForReading.readDataToEndOfFile()
+            let err = stderr.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return GitCommandResult(code: process.terminationStatus, stdout: String(decoding: out, as: UTF8.self),
+                                    stderr: String(decoding: err, as: UTF8.self))
+        }
+        try repo.write("a.tex", "a\n")
+        try repo.git(["add", "--all"])
+        var error = await GitSupport.unstage([GitSupport.unstageAllArgs()], noHead: GitSupport.unstageAllNoHeadArgs(), run: run)
+        XCTAssertNil(error)
+        XCTAssertEqual(try repo.status(), "?? a.tex\n")
+
+        try repo.commit()
+        try repo.write("a.tex", "edited\n")
+        try repo.git(["add", "--all"])
+        let lock = repo.root.appendingPathComponent(".git/index.lock")
+        try Data().write(to: lock)
+        error = await GitSupport.unstage([GitSupport.unstageAllArgs()], noHead: GitSupport.unstageAllNoHeadArgs()) { arguments in
+            defer { try? FileManager.default.removeItem(at: lock) }
+            return run(arguments)
+        }
+        XCTAssertNotNil(error)
+        XCTAssertEqual(try repo.status(), "M  a.tex\n")
+
+        let row = GitChange(path: "a.tex", originalPath: nil, kind: .modified, staged: true)
+        var ran: [[String]] = []
+        error = await GitSupport.unstage([GitSupport.unstageArgs(row), GitSupport.unstageFallbackArgs(row)],
+                                         noHead: GitSupport.unstageNoHeadArgs(row.path)) { arguments in
+            ran.append(arguments)
+            return GitCommandResult(code: -1, stdout: "", stderr: "Could not connect over SSH: timed out")
+        }
+        XCTAssertEqual(error, "Could not connect over SSH: timed out")
+        XCTAssertFalse(ran.contains(GitSupport.unstageNoHeadArgs(row.path)))
+        XCTAssertEqual(try repo.status(), "M  a.tex\n")
     }
 
     func testChangesRowsLeaveFilesMatchingTheNameAsAPatternAlone() throws {

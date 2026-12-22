@@ -51,7 +51,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { promptImages, statsFromUsage, type AdapterHost, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
+import { promptImages, RECONNECTING_COMMANDS, SessionGate, statsFromUsage, type AdapterHost, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
 import {
   allowKey,
   cancelOpenTools,
@@ -91,6 +91,7 @@ import {
   sessionResumeAtFor,
   sessionTodosFor,
   threadIdFor,
+  userMessage,
   writeSessionPrelude,
 } from "./session-index.ts";
 import { withoutTodoTools } from "./todos.ts";
@@ -384,6 +385,7 @@ export function findClaude(env: NodeJS.ProcessEnv, platform = process.platform):
  * (EINVAL, CVE-2024-27980), and the SDK passes JSON arguments a cmd.exe line
  * cannot carry. An npm install leaves only such a shim, so follow it to the
  * file it starts: the last `"%dp0%\…"` path in it (npm's cmd-shim format).
+ * Yarn's global shim starts a second one, so follow that too.
  * Elsewhere, and for any other file, the binary is returned as it is.
  */
 export function resolveClaudeShim(
@@ -391,19 +393,22 @@ export function resolveClaudeShim(
   platform = process.platform,
   read: (path: string) => string = (path) => readFileSync(path, "utf8")
 ): string {
-  if (platform !== "win32" || !/\.(cmd|bat)$/i.test(binary)) return binary;
-  let text = "";
-  try {
-    text = read(binary);
-  } catch {
-    // Reported below like a shim without a target.
+  if (platform !== "win32") return binary;
+  let path = binary;
+  for (let hops = 0; hops < 5; hops += 1) {
+    if (!/\.(cmd|bat)$/i.test(path)) return path;
+    let text = "";
+    try {
+      text = read(path);
+    } catch {
+      // Reported below like a shim without a target.
+    }
+    const targets = [...text.matchAll(/"%~?dp0%?\\([^"%]+)"/gi)].map((match) => match[1]);
+    const target = targets.at(-1);
+    if (!target || /^node\.exe$/i.test(target)) break;
+    path = win32.join(win32.dirname(path), target);
   }
-  const targets = [...text.matchAll(/"%~?dp0%?\\([^"%]+)"/gi)].map((match) => match[1]);
-  const target = targets.at(-1);
-  if (!target || /^node\.exe$/i.test(target)) {
-    throw new Error(`Claude Code at ${binary} is a launcher Pitex cannot follow. Set CLAUDE_PATH to its claude.exe or cli.js.`);
-  }
-  return win32.join(win32.dirname(binary), target);
+  throw new Error(`Claude Code at ${binary} is a launcher Pitex cannot follow. Set CLAUDE_PATH to its claude.exe or cli.js.`);
 }
 
 /** A JavaScript entry (a followed npm shim) runs with this process's runtime, as the SDK runs it with node or bun. */
@@ -582,6 +587,8 @@ export class ClaudeAdapter implements CliAdapter {
   /** A rewound conversation resumes at this message until the next prompt branches from it. */
   private resumeAt: string | null = null;
   private rememberedRecord: string | null = null;
+  private readonly sessionGate = new SessionGate();
+  private startOptions: AdapterStartOptions | null = null;
   private readonly deps: ClaudeAdapterDeps;
 
   constructor(deps: ClaudeAdapterDeps = {}) {
@@ -589,6 +596,7 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   async start(options: AdapterStartOptions): Promise<void> {
+    this.startOptions = options;
     this.catalogProbe = options.env.PITEX_CATALOG_PROBE === "1";
     this.cwd = options.cwd;
     this.sessionDir = options.sessionDir;
@@ -618,6 +626,7 @@ export class ClaudeAdapter implements CliAdapter {
   async handleCommand(command: PiCommand, host: AdapterHost): Promise<void> {
     this.host = host;
     this.deliverSignedOut();
+    if (this.unavailableReason && RECONNECTING_COMMANDS.has(command.type)) await this.sessionGate.reconnect(() => this.restart());
     if (this.unavailableReason && command.type !== "abort") {
       host.respond(command.type, false, undefined, this.unavailableReason, command.id);
       return;
@@ -632,10 +641,10 @@ export class ClaudeAdapter implements CliAdapter {
           await this.abort(host, command.id);
           return;
         case "new_session":
-          await this.newSession(host, command.id);
+          await this.sessionGate.run(() => this.newSession(host, command.id));
           return;
         case "switch_session":
-          await this.switchSession(command, host);
+          await this.sessionGate.run(() => this.switchSession(command, host));
           return;
         case "get_messages":
           host.respond("get_messages", true, this.messagesData(), undefined, command.id);
@@ -703,6 +712,13 @@ export class ClaudeAdapter implements CliAdapter {
       const message = error instanceof Error ? error.message : "Claude Code request failed.";
       host.respond(command.type, false, undefined, publicClaudeError(message), command.id);
     }
+  }
+
+  /** The user may have signed in or installed Claude Code since it could not start. */
+  private async restart(): Promise<void> {
+    if (!this.startOptions) return;
+    await this.start(this.startOptions);
+    if (!this.unavailableReason) this.emitMode();
   }
 
   async stop(): Promise<void> {
@@ -873,9 +889,11 @@ export class ClaudeAdapter implements CliAdapter {
       return;
     }
     const images = promptImages(command);
+    const opening = this.sessionGate.opening();
+    if (opening) await opening;
     if (!this.query || !this.pump) await this.openQuery(this.sessionId);
     if (!this.pump) throw new Error(CLAUDE_MISSING);
-    this.noteUserMessage(message);
+    this.noteUserMessage(message, images);
     this.running = true;
     this.pump.push(message, images);
     // The CLI writes this prompt after the rewind point, so the conversation now resumes from its own end.
@@ -960,6 +978,8 @@ export class ClaudeAdapter implements CliAdapter {
 
   private async openSession(sessionPath: string, threadId: string): Promise<void> {
     this.endOpenTurnAsCanceled();
+    // A late message of the old CLI must not put its session id on this file.
+    this.closeActiveQuery();
     this.allowKeys.clear();
     this.sessionPath = sessionPath;
     this.sessionId = threadId;
@@ -1145,16 +1165,15 @@ export class ClaudeAdapter implements CliAdapter {
     this.host?.emit({ type: "mode_changed", mode: this.modeState() });
   }
 
-  private noteUserMessage(text: string): void {
-    const userMessage: Json = { role: "user", content: [{ type: "text", text }] };
+  private noteUserMessage(text: string, images: PiImage[]): void {
     if (!this.sessionPath) {
       this.sessionPath = joinSession(this.sessionDir, `claude-${randomUUID()}.jsonl`);
-      writeSessionPrelude(this.sessionPath, text, this.cwd);
+      writeSessionPrelude(this.sessionPath, text, this.cwd, images);
       this.stream.transcript = readPiMessages(this.sessionPath);
       this.persistedTranscript = this.stream.transcript.length;
     } else {
-      appendUserMessage(this.sessionPath, text);
-      this.stream.transcript.push(userMessage);
+      appendUserMessage(this.sessionPath, text, images);
+      this.stream.transcript.push(userMessage(text, images));
       this.persistedTranscript = this.stream.transcript.length;
     }
     this.remember();
@@ -1435,8 +1454,10 @@ export function insideProject(root: string, path: string): boolean {
 /** A Pitex mirror holding `messages` (the first must be the opening prompt, as in every mirror). */
 function writeMirror(sessionPath: string, messages: Json[], cwd: string): void {
   const [first, ...rest] = messages;
-  const text = ((first?.content as Json[] | undefined) ?? []).map((block) => (typeof block.text === "string" ? block.text : "")).join("");
-  writeSessionPrelude(sessionPath, text || "Untitled conversation", cwd);
+  const blocks = (first?.content as Json[] | undefined) ?? [];
+  const text = blocks.map((block) => (typeof block.text === "string" ? block.text : "")).join("");
+  const images = blocks.filter((block) => block.type === "image").map((block) => ({ mimeType: String(block.mimeType) }));
+  writeSessionPrelude(sessionPath, text || (images.length > 0 ? "" : "Untitled conversation"), cwd, images);
   for (const message of rest) appendPiMessage(sessionPath, message);
 }
 

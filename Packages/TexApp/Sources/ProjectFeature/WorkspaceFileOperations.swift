@@ -253,6 +253,12 @@ public enum TeXReferenceUpdater {
         case directFile
         case pdfInclude
         case importPair(isRelative: Bool)
+        /// `\inputminted[…]{language}{file}`: a direct file in the second group.
+        case mintedFile
+        case svg
+        /// `\usepackage` names `.sty` files; a comma list.
+        case package
+        case bibliographyStyle
     }
 
     private static let commands: [String: CommandKind] = [
@@ -274,6 +280,12 @@ public enum TeXReferenceUpdater {
         "subimport": .importPair(isRelative: true),
         "subincludefrom": .importPair(isRelative: true),
         "subinputfrom": .importPair(isRelative: true),
+        "inputminted": .mintedFile,
+        "includesvg": .svg,
+        "includestandalone": .texInclude,
+        "InputIfFileExists": .texInclude,
+        "usepackage": .package,
+        "bibliographystyle": .bibliographyStyle,
     ]
 
     private static let verbatimEnvironments: Set<String> = SubmissionBundle.verbatimEnvs
@@ -347,10 +359,13 @@ public enum TeXReferenceUpdater {
                 return SubmissionBundle.graphicFiles(
                     target, mainDirectory: baseDir, graphicsPaths: graphicsPaths, exists: exists
                 )
-            case .directFile:
+            case .directFile, .mintedFile:
                 return resolve(target, relativeTo: baseDir).flatMap { exists($0) ? [$0] : nil } ?? []
-            case .pdfInclude:
-                let names = target.lowercased().hasSuffix(".pdf") ? [target] : [target + ".pdf", target]
+            case .package, .bibliographyStyle:
+                return resolve(target + (kind == .package ? ".sty" : ".bst"), relativeTo: baseDir).flatMap { exists($0) ? [$0] : nil } ?? []
+            case .pdfInclude, .svg:
+                let ext = kind == .svg ? ".svg" : ".pdf"
+                let names = target.lowercased().hasSuffix(ext) ? [target] : [target + ext, target]
                 return names.compactMap { resolve($0, relativeTo: baseDir) }.first(where: exists).map { [$0] } ?? []
             case .graphicsPath, .importPair:
                 return []
@@ -377,9 +392,10 @@ public enum TeXReferenceUpdater {
                 let baseAfter = baseDirs[step + 1]
                 let baseChanged = baseBefore != baseAfter
                 if !baseChanged {
-                    // Only the name as written, or it plus the extension TeX adds, can be rewritten.
+                    // Only the name as written, or it plus the extension TeX adds, can be rewritten,
+                    // or a figure's name under a `\graphicspath` folder.
                     guard move.isDirectory ? direct.hasPrefix(move.oldPath + "/")
-                              : move.oldPath == direct || move.oldPath.hasPrefix(direct + ".") else { continue }
+                              : move.oldPath == direct || move.oldPath.hasPrefix(direct + ".") || kind == .graphics else { continue }
                 }
                 let before = reads(current, kind, before: step, baseDir: baseBefore)
                 guard !before.isEmpty else { continue }
@@ -403,8 +419,16 @@ public enum TeXReferenceUpdater {
                     continue
                 }
                 let dotSlash = current.hasPrefix("./")
-                if let next = choices.map({ formatReplacement($0, relativeTo: baseAfter, dotSlash: dotSlash) })
-                    .first(where: { reads($0, kind, before: step + 1, baseDir: baseAfter) == after }),
+                var names = choices.map { formatReplacement($0, relativeTo: baseAfter, dotSlash: dotSlash) }
+                if choices.isEmpty, kind == .graphics, let found = file.range(of: "/" + current, options: .backwards),
+                   case let added = file[found.upperBound...], added.isEmpty || (added.hasPrefix(".") && !added.contains("/")),
+                   case let folder = String(file[...found.lowerBound]), after[0].hasPrefix(folder) {
+                    // Found through a `\graphicspath` folder: the new name in that folder.
+                    let renamed = String(after[0].dropFirst(folder.count))
+                    if !added.isEmpty, renamed.lowercased().hasSuffix(added.lowercased()) { names.append(String(renamed.dropLast(added.count))) }
+                    names.append(renamed)
+                }
+                if let next = names.first(where: { reads($0, kind, before: step + 1, baseDir: baseAfter) == after }),
                    let resolved = resolve(next, relativeTo: baseAfter) {
                     current = next
                     direct = resolved
@@ -525,7 +549,7 @@ public enum TeXReferenceUpdater {
             switch scalar {
             case "%", "#", "{", "}", "\\", "\n", "\r":
                 return false
-            case "," where kind == .bibliographyList || kind == .texIncludeList:
+            case "," where kind == .bibliographyList || kind == .texIncludeList || kind == .package:
                 return false
             default:
                 continue
@@ -718,6 +742,7 @@ public enum TeXReferenceUpdater {
         var edits: [TeXReferenceEdit] = []
         var index = 0
         var line = 1
+        var declaredVerbatim: Set<String> = []
 
         func advance(to target: Int) {
             while index < target {
@@ -776,12 +801,13 @@ public enum TeXReferenceUpdater {
                 continue
             }
             let command = String(decoding: bytes[nameStart..<index], as: UTF8.self)
+            declaredVerbatim.formUnion(TeXSourceScan.verbatimDeclaration(bytes, name: nameStart..<index))
             if command == "begin" {
                 if let group = parseGroup(after: index, bytes: bytes) {
                     let env = String(decoding: bytes[group.contentStart..<group.contentEnd], as: UTF8.self)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     advance(to: group.end)
-                    if verbatimEnvironments.contains(env) {
+                    if verbatimEnvironments.contains(env) || declaredVerbatim.contains(env) {
                         let endMarker = Array(("\\end{" + env + "}").utf8)
                         if let found = findSubsequence(endMarker, in: bytes, from: index) {
                             advance(to: found + endMarker.count)
@@ -795,16 +821,42 @@ public enum TeXReferenceUpdater {
             guard let kind = commands[command] else { continue }
             let commandLine = line
             if index < bytes.count, bytes[index] == 42 { index += 1 } // optional *
-            let afterOptions = skipOptionalArguments(after: index, bytes: bytes)
+            var afterOptions = index
+            while true {
+                var next = skipOptionalArguments(after: afterOptions, bytes: bytes)
+                // Beamer's `\includegraphics<2->[…]{…}`: an overlay spec around the options.
+                if kind == .graphics { next = skipOverlay(after: next, bytes: bytes) }
+                if next == afterOptions { break }
+                afterOptions = next
+            }
             advance(to: afterOptions)
-            guard let group = parseGroup(after: index, bytes: bytes) else { continue }
+            guard var group = parseGroup(after: index, bytes: bytes) else {
+                // Plain TeX `\input figs/body`: the name runs to a blank, `%`, `\`, `{` or `}`.
+                guard command == "input" else { continue }
+                var start = index
+                while start < bytes.count, bytes[start] == 32 || bytes[start] == 9 { start += 1 }
+                var end = start
+                while end < bytes.count, !isWhitespace(bytes[end]), ![37, 92, 123, 125].contains(bytes[end]) { end += 1 }
+                guard end > start else { continue }
+                let target = String(decoding: bytes[start..<end], as: UTF8.self)
+                if let replacement = rewrite(target, kind), replacement != target, !replacement.contains(" ") {
+                    appendEdit(start: start, end: end, oldTarget: target, newTarget: replacement, at: commandLine)
+                }
+                advance(to: end)
+                continue
+            }
+            if kind == .mintedFile {
+                advance(to: group.end)
+                guard let file = parseGroup(after: index, bytes: bytes) else { continue }
+                group = file
+            }
 
             let contentStart = group.contentStart
             let contentEnd = group.contentEnd
             let rawContent = String(decoding: bytes[contentStart..<contentEnd], as: UTF8.self)
 
             switch kind {
-            case .bibliographyList, .texIncludeList:
+            case .bibliographyList, .texIncludeList, .package:
                 var tokenStart = contentStart
                 var cursor = contentStart
                 while cursor <= contentEnd {
@@ -870,11 +922,16 @@ public enum TeXReferenceUpdater {
                 }
                 advance(to: secondGroup.end)
 
-            case .texInclude, .graphics, .bibResource, .directFile, .pdfInclude:
+            case .texInclude, .graphics, .bibResource, .directFile, .pdfInclude, .mintedFile, .svg, .bibliographyStyle:
                 var trimStart = contentStart
                 var trimEnd = contentEnd
                 while trimStart < trimEnd, isWhitespace(bytes[trimStart]) { trimStart += 1 }
                 while trimEnd > trimStart, isWhitespace(bytes[trimEnd - 1]) { trimEnd -= 1 }
+                // `\input{"my file"}`: TeX reads the name between the quotes.
+                if trimEnd - trimStart >= 2, bytes[trimStart] == 34, bytes[trimEnd - 1] == 34 {
+                    trimStart += 1
+                    trimEnd -= 1
+                }
                 if trimStart < trimEnd, !rawContent.contains("\\") {
                     let target = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
                     if let replacement = rewrite(target, kind), replacement != target {
@@ -942,6 +999,15 @@ public enum TeXReferenceUpdater {
             guard cursor < bytes.count else { return index }
             index = cursor + 1
         }
+    }
+
+    /// Past a Beamer overlay spec `<…>` on its line after optional whitespace, or `start`.
+    private static func skipOverlay(after start: Int, bytes: [UInt8]) -> Int {
+        var cursor = start
+        while cursor < bytes.count, isWhitespace(bytes[cursor]) { cursor += 1 }
+        guard cursor < bytes.count, bytes[cursor] == 60,
+              let close = bytes[cursor..<TeXSourceScan.contentEnd(bytes, from: cursor)].firstIndex(of: 62) else { return start }
+        return close + 1
     }
 
     private static func parseGroup(after start: Int, bytes: [UInt8]) -> (contentStart: Int, contentEnd: Int, end: Int)? {

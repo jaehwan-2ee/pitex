@@ -295,6 +295,7 @@ public struct BuildLogParser: Sendable {
 
         let boxLine = firstPositiveInteger(after: "at lines ", in: lower)
             ?? firstPositiveInteger(after: "at line ", in: lower)
+            ?? firstPositiveInteger(after: "on input line ", in: lower)
         return PendingIssue(
             severity: severity,
             message: line,

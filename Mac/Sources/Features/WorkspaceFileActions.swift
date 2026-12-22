@@ -1077,8 +1077,11 @@ extension WorkspaceModel {
             }
         }
         for url in affected {
-            guard await resolveConflictsBeforeClose(matching: url, insideFileOperation: insideFileOperation) else { return false }
-            guard await confirmLocalClose(matching: url, insideFileOperation: insideFileOperation) else { return false }
+            guard await resolveConflictsBeforeClose(matching: url, insideFileOperation: insideFileOperation),
+                  await confirmLocalClose(matching: url, insideFileOperation: insideFileOperation) else {
+                resumeAutosaves()
+                return false
+            }
         }
         guard projectURL == root, !isClosing else { return false }
         for url in affected {
@@ -1316,6 +1319,7 @@ extension WorkspaceModel {
     }
 
     private func closeDocumentSilently(_ url: URL, root: URL) async {
+        retireSession(for: url)
         await closePanes(showing: url)
         stopWatcher(for: url)
         await waitForPendingWrite(for: url)

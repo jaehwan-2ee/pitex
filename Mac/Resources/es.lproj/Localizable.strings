@@ -776,6 +776,7 @@
 "remote.status.conflicts" = "%1$@ · %2$ld archivos requieren atención";
 "remote.error.open" = "No se pudo abrir la carpeta en %1$@: %2$@";
 "remote.build.conflicts" = "Resuelve los archivos que cambiaron aquí y en el dispositivo antes de compilar: %@";
+"remote.case_clashes" = "En %@ hay nombres que solo se diferencian por mayúsculas y minúsculas, y la carpeta de este Mac no puede contener ambos. Estos archivos no se sincronizan hasta que cambies allí el nombre de uno de ellos: %@";
 "remote.build.upload_failed" = "No se pudieron subir los cambios y el dispositivo compilaría una versión anterior: %@";
 "remote.recent_title" = "%1$@ (%2$@)";
 "remote.conflict.title" = "Estos archivos cambiaron aquí y en %@";
@@ -951,6 +952,8 @@
 "submission.failed" = "Error al exportar: %@";
 "submission.stale_bibliography" = "%@ es anterior a la bibliografía y no se pudo actualizar. Elige «Limpiar archivos generados», compila el proyecto y vuelve a exportar.";
 "submission.unreadable_input" = "No se pudo leer %@. Comprueba que todavía existe y vuelve a exportar.";
+"submission.recorder_stale" = "Una fuente cambió después de la última compilación, así que el paquete solo incluye los archivos que nombran las fuentes. Compila el proyecto y vuelve a exportar para incluir todos los archivos que lee la compilación.";
+"submission.recorder_absent" = "No se encontró la lista de archivos de una compilación (.fls), así que el paquete solo incluye los archivos que nombran las fuentes. Compila el proyecto y vuelve a exportar para incluir todos los archivos que lee la compilación.";
 "submission.unsaved_title" = "¿Guardar cambios antes de exportar?";
 "submission.unsaved_detail" = "Algunos documentos abiertos tienen cambios sin guardar. Guárdalos para que el paquete de envío incluya tus últimos cambios.";
 "submission.save_and_export" = "Guardar y exportar";

@@ -34,6 +34,9 @@ struct SyncTeXBinding: Sendable, Equatable {
     /// folder. The synctex CLI runs with this as its working directory.
     let sourceRoot: URL
     let sourcePaths: [String: URL]
+    /// Normalized `Input:` path → the spelling the engine recorded, which
+    /// forward queries pass: the SyncTeX parser does not resolve `..`.
+    let recordedInputs: [String: String]
     /// File stamps of every mapped source input at binding time so on-disk
     /// source edits invalidate stale SyncTeX navigation.
     let sourceStamps: [URL: [Int64]]
@@ -45,6 +48,7 @@ struct SyncTeXBinding: Sendable, Equatable {
         projectRoot: URL,
         sourceRoot: URL,
         sourcePaths: [String: URL],
+        recordedInputs: [String: String] = [:],
         sourceStamps: [URL: [Int64]] = [:]
     ) {
         self.revision = revision
@@ -53,6 +57,7 @@ struct SyncTeXBinding: Sendable, Equatable {
         self.projectRoot = projectRoot
         self.sourceRoot = sourceRoot
         self.sourcePaths = sourcePaths
+        self.recordedInputs = recordedInputs
         self.sourceStamps = sourceStamps
     }
 }
@@ -223,6 +228,7 @@ actor SyncTeXRunner {
             SyncTeXSourceMapper.recordedProjectRoot(originalMain: $0, mainRelative: mainRelativePath)
         }
         var sourcePaths: [String: URL] = [:]
+        var recordedInputs: [String: String] = [:]
         var sourceStamps: [URL: [Int64]] = [:]
         for input in inputs {
             let path = input.path.value
@@ -237,6 +243,7 @@ actor SyncTeXRunner {
             guard mapped.path.hasPrefix(root.path + "/"),
                   FileManager.default.isReadableFile(atPath: mapped.path) else { continue }
             sourcePaths[path] = mapped
+            if recordedInputs[path] == nil { recordedInputs[path] = input.recordedPath }
             if sourceStamps[mapped] == nil, let stamp = try? Self.fileStamp(mapped) {
                 sourceStamps[mapped] = stamp
             }
@@ -255,6 +262,7 @@ actor SyncTeXRunner {
                 (mainRelativePath as NSString).deletingLastPathComponent
             ).standardizedFileURL,
             sourcePaths: sourcePaths,
+            recordedInputs: recordedInputs,
             sourceStamps: sourceStamps
         )
     }
@@ -272,7 +280,7 @@ actor SyncTeXRunner {
         guard let matchedInput = binding.sourcePaths.first(where: { Self.sameFile($0.value, resolvedSource) }) else {
             throw SyncTeXSupportError.noResult
         }
-        let inputPath = matchedInput.key
+        let inputPath = binding.recordedInputs[matchedInput.key] ?? matchedInput.key
         let canonicalSource = matchedInput.value
         let output = try await synctexOutput(
             binding: binding,

@@ -428,6 +428,15 @@ final class BibliographyImportTests: XCTestCase {
         XCTAssertEqual(cite("😀 \\cite{}", 9), "😀 \\cite{b}")
     }
 
+    /// R11M-28: a caret inside a key adds after that key, never splitting it.
+    func testCitationWithTheCaretInsideAKeyGoesAfterThatKey() {
+        XCTAssertEqual(cite("\\cite{smith}", 8, ["jones"]), "\\cite{smith,jones}")
+        XCTAssertEqual(cite("\\cite{smith,doe}", 8, ["jones"]), "\\cite{smith,jones,doe}")
+        XCTAssertEqual(cite("\\cite{smith}", 6, ["jones"]), "\\cite{jones,smith}")
+        XCTAssertEqual(cite("\\cite{smith}", 11, ["jones"]), "\\cite{smith,jones}")
+        XCTAssertEqual(cite("\\cite{smith,doe}", 12, ["jones"]), "\\cite{smith,jones,doe}")
+    }
+
     func testCitationOutsideAGroupPicksTheCommandFromLoadedPackages() {
         XCTAssertEqual(cite("See ", nil, ["a", "b"]), "See \\cite{a,b}")
         XCTAssertEqual(cite("See ", nil, ["a", "b"], packages: ["natbib"]), "See \\citep{a,b}")
