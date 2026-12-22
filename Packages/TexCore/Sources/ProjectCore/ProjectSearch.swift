@@ -712,8 +712,8 @@ public enum ProjectSearch {
     /// Calls `body` with each match in order until it returns false, without
     /// collecting them. Zero-length matches are dropped: they have nothing to
     /// show or replace. Whole word only checks an edge whose own character is
-    /// a word character, so `\section` still matches after a space. A
-    /// rejected match resumes the search one character after its start, so
+    /// a word character, so `\section` still matches after a space. After a
+    /// rejected match the search resumes inside it where a word can start, so
     /// a whole word that overlaps it is still found.
     private static func forEachReportable(
         _ regex: NSRegularExpression, _ text: String, _ ns: NSString, wholeWord: Bool,
@@ -739,8 +739,9 @@ public enum ProjectSearch {
                         let endsWord = scalar(before: NSMaxRange(range), ns).map(isWord) ?? false
                         if (startsWord && (scalar(before: range.location, ns).map(isWord) ?? false))
                             || (endsWord && (scalar(after: NSMaxRange(range), ns).map(isWord) ?? false)) {
-                            resume = range.location + (UTF16.isLeadSurrogate(ns.character(at: range.location)) ? 2 : 1)
-                            stop.pointee = true
+                            // A new enumeration costs far more than the next match of this one.
+                            resume = wordStart(inside: range, ns)
+                            if resume != nil { stop.pointee = true }
                             return
                         }
                     }
@@ -750,6 +751,18 @@ public enum ProjectSearch {
                 start = next
             }
         }
+    }
+
+    /// The first offset inside `range`, past its start, that is not in the middle of a word: a match
+    /// that starts anywhere before it is rejected too.
+    private static func wordStart(inside range: NSRange, _ ns: NSString) -> Int? {
+        var at = range.location
+        while let previous = scalar(after: at, ns) {
+            at += UTF16.width(previous)
+            guard at < NSMaxRange(range) else { return nil }
+            if !isWord(previous) || !(scalar(after: at, ns).map(isWord) ?? false) { return at }
+        }
+        return nil
     }
 
     private static func isWord(_ scalar: Unicode.Scalar) -> Bool {
