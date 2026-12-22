@@ -1899,6 +1899,14 @@ impl ToolDetail {
         canonical(&path).starts_with(canonical(root)).then_some(path)
     }
 
+    /// The folder a command runs in, when it is not `root`, the folder the agent runs in.
+    pub fn other_folder(&self, root: Option<&Path>) -> Option<&str> {
+        let cwd = self.cwd.as_deref()?;
+        let Some(root) = root else { return Some(cwd) };
+        use crate::model::standardize;
+        (standardize(root.join(cwd)) != standardize(root.to_path_buf())).then_some(cwd)
+    }
+
     /// One-line card title, e.g. `Ran latexmk -pdf main.tex`,
     /// `Read main.tex (lines 10-40)`, `Searched "\cite" · 12 matches`.
     pub fn title(&self, fallback: &str, root: Option<&Path>, lang: &str) -> String {
@@ -7752,6 +7760,36 @@ mod session_history_tests {
         let capped = detail(json!({"kind": "write", "diff": huge})).diff.unwrap();
         assert!(capped.len() <= TOOL_DIFF_CAP + 20);
         assert!(capped.ends_with("\\ diff truncated"));
+    }
+
+    /// A command's folder is named when it is not the folder the agent runs
+    /// in, however that one is spelled.
+    #[test]
+    fn a_command_names_a_folder_other_than_the_project() {
+        let folder = |cwd: &str, root: Option<&Path>| {
+            let tool = ToolDetail { kind: "shell".into(), cwd: Some(cwd.into()), ..Default::default() };
+            tool.other_folder(root).map(String::from)
+        };
+        let root = Some(Path::new("/p"));
+        assert_eq!(ToolDetail { kind: "shell".into(), ..Default::default() }.other_folder(root), None);
+        for same in ["/p", "/p/", "/p/chapters/..", ".", "./"] {
+            assert_eq!(folder(same, root), None, "{same}");
+        }
+        for other in ["/", "/home/me", "/p/chapters", "/project", "chapters", ".."] {
+            assert_eq!(folder(other, root).as_deref(), Some(other));
+        }
+        assert_eq!(folder("/p", None).as_deref(), Some("/p"), "no project open");
+        #[cfg(unix)]
+        {
+            let real = std::env::temp_dir().join(format!("pitex-folder-{}", std::process::id()));
+            let link = real.with_extension("link");
+            std::fs::create_dir_all(&real).unwrap();
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(folder(real.to_str().unwrap(), Some(&link)), None, "the same folder through a link");
+            let _ = std::fs::remove_file(&link);
+            let _ = std::fs::remove_dir_all(&real);
+        }
     }
 
     #[test]

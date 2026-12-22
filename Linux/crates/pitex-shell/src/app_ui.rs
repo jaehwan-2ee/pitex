@@ -6283,14 +6283,19 @@ impl AppState {
     }
 
     /// Edit on a queued row: its text back in the composer (ahead of any draft), its images back as chips.
+    /// A row whose images do not all fit beside the chips stays queued, and the status line says why.
     pub fn edit_queued(&mut self, id: u64) {
+        let lang = self.language;
         let Some(agent) = self.agent.as_mut() else { return };
-        let Some(item) = agent.take_queued(id) else { return };
-        for image in item.images {
-            if agent.draft_images.len() < crate::composer::MAX_IMAGES {
-                agent.draft_images.push(image);
-            }
+        let images = agent.queue.items.iter().find(|item| item.id == id).map_or(0, |item| item.images.len());
+        if agent.draft_images.len() + images > crate::composer::MAX_IMAGES {
+            agent.status_message = Some(tr(lang, crate::composer::ImageError::TooMany.key()));
+            agent.ui_revision += 1;
+            self.refresh_assistant();
+            return;
         }
+        let Some(item) = agent.take_queued(id) else { return };
+        agent.draft_images.extend(item.images);
         let draft = Self::composer_text();
         Self::set_composer_text(&if draft.trim().is_empty() { item.text } else { format!("{}\n{}", item.text, draft) });
         self.refresh_assistant();
@@ -6350,24 +6355,25 @@ impl AppState {
         let (images, paths): (Vec<String>, Vec<String>) = paths
             .into_iter()
             .partition(|p| images_ok && crate::composer::image_mime(p).is_some());
+        let mut refused = None;
         for path in &images {
             let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // Refuse an oversized file before reading it all on the UI thread.
             if std::fs::metadata(path).is_ok_and(|m| m.len() > crate::composer::MAX_IMAGE_BYTES as u64) {
-                if let Some(agent) = self.agent.as_mut() {
-                    agent.status_message = Some(tr(self.language, crate::composer::ImageError::TooLarge.key()));
-                }
+                refused = Some(tr(self.language, crate::composer::ImageError::TooLarge.key()));
                 continue;
             }
             // A regular file only: a dropped pipe would block the UI thread.
             match document_session_core::read_regular_file(Path::new(path), crate::composer::MAX_IMAGE_BYTES as u64) {
                 Ok(bytes) => self.attach_image_bytes(&name, crate::composer::image_mime(path).unwrap_or("image/png"), &bytes),
-                Err(error) => {
-                    if let Some(agent) = self.agent.as_mut() {
-                        agent.status_message = Some(error.to_string());
-                    }
-                }
+                Err(error) => refused = Some(error.to_string()),
             }
+        }
+        // Shown last, so an image attached after it does not clear it.
+        if let (Some(message), Some(agent)) = (refused, self.agent.as_mut()) {
+            agent.status_message = Some(message);
+            agent.ui_revision += 1;
+            self.refresh_assistant();
         }
         if paths.is_empty() {
             return;
@@ -11627,6 +11633,11 @@ fn tool_card(
             if let Some(command) = &tool.command {
                 body.append(&mono_label(&format!("$ {command}"), caption_size));
             }
+            if let Some(folder) = tool.other_folder(root) {
+                let label = mono_label(folder, caption_size);
+                label.add_css_class("dim-label");
+                body.append(&label);
+            }
         }
         "edit" | "write" => {
             if let Some(diff) = &tool.diff {
@@ -11930,6 +11941,11 @@ fn approval_card(
                 // The whole command, however long, with the buttons still in view (R11M-04).
                 let command = mono_label(&format!("$ {}", tool.and_then(|t| t.command.as_deref()).unwrap_or_default()), caption_size);
                 card.append(&scrolled(command.upcast_ref(), 220));
+                if let Some(folder) = tool.and_then(|t| t.other_folder(root)) {
+                    let label = mono_label(folder, caption_size);
+                    label.add_css_class("dim-label");
+                    card.append(&label);
+                }
             }
             Some("edit" | "write") if tool.and_then(|t| t.diff.as_ref()).is_some() => {
                 let tool = tool.unwrap();
@@ -16199,6 +16215,112 @@ mod assistant_close_tests {
         assert!(status.contains("not a regular file"), "{status}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The window's state with an agent that never starts a process, and the
+    /// status line and the composer it draws into.
+    fn assistant() -> (Rc<RefCell<AppState>>, gtk4::Label, gtk4::TextView) {
+        adw::init().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut state = AppState::new(
+            crate::settings::SettingsStore::new(crate::settings::Preferences::standard()),
+            tx,
+            "test".into(),
+        );
+        state.model.bottom_panel_visible = false;
+        let (label, composer) = (gtk4::Label::new(None), gtk4::TextView::new());
+        UI.with(|ui| {
+            ui.agent_status_label.replace(Some(label.clone()));
+            ui.agent_composer.replace(Some(composer.clone()));
+        });
+        state.ensure_agent();
+        state.agent.as_mut().unwrap().capabilities.images = true;
+        let state = Rc::new(RefCell::new(state));
+        STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
+        (state, label, composer)
+    }
+
+    fn close(state: Rc<RefCell<AppState>>) {
+        STATE.with(|slot| slot.borrow_mut().take());
+        state.borrow_mut().shutdown_agent();
+    }
+
+    /// The status line once a throttled render has run.
+    fn shown(label: &gtk4::Label, expected: &str) -> (String, bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while label.text() != expected && std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (label.text().to_string(), label.is_visible())
+    }
+
+    fn png(n: u8) -> crate::composer::AgentImage {
+        crate::composer::AgentImage::new(&format!("shot{n}.png"), "image/png", &[n, 2, 3], 0).unwrap()
+    }
+
+    /// Edit on a queued message whose images do not all fit beside the
+    /// composer's stays queued and says why; one that fits comes back whole.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn a_queued_message_whose_images_do_not_fit_stays_queued() {
+        let (state, label, composer) = assistant();
+        let text = |view: &gtk4::TextView| view.buffer().text(&view.buffer().start_iter(), &view.buffer().end_iter(), false).to_string();
+        let id = {
+            let mut st = state.borrow_mut();
+            let agent = st.agent.as_mut().unwrap();
+            agent.draft_images = (0..6).map(png).collect();
+            agent.queue.enqueue("compare these figures", vec![png(20), png(21), png(22)])
+        };
+        composer.buffer().set_text("my draft");
+        state.borrow_mut().edit_queued(id);
+        {
+            let st = state.borrow();
+            let agent = st.agent.as_ref().unwrap();
+            assert_eq!(agent.queue.items.len(), 1, "the message left the queue");
+            assert_eq!(agent.queue.items[0].images.len(), 3);
+            assert_eq!(agent.draft_images.len(), 6);
+        }
+        assert_eq!(text(&composer), "my draft");
+        let why = tr(state.borrow().language, "assistant.image.too_many");
+        assert_eq!(shown(&label, &why), (why.clone(), true));
+
+        state.borrow_mut().agent.as_mut().unwrap().draft_images.pop();
+        state.borrow_mut().edit_queued(id);
+        {
+            let st = state.borrow();
+            let agent = st.agent.as_ref().unwrap();
+            assert!(agent.queue.items.is_empty());
+            assert_eq!(agent.draft_images.len(), crate::composer::MAX_IMAGES);
+        }
+        assert_eq!(text(&composer), "compare these figures\nmy draft");
+        close(state);
+    }
+
+    /// A picked image that is too large or unreadable says why at once, also
+    /// when another picked image is attached.
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn a_refused_image_says_why_at_once() {
+        let (state, label, _) = assistant();
+        let dir = std::env::temp_dir().join(format!("pitex-attach-large-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (big, small) = (dir.join("scan.png"), dir.join("small.png"));
+        std::fs::write(&big, vec![0u8; crate::composer::MAX_IMAGE_BYTES + 1]).unwrap();
+        std::fs::write(&small, [1u8, 2, 3]).unwrap();
+        let why = tr(state.borrow().language, "assistant.image.too_large");
+        for picked in [vec![&big], vec![&big, &small]] {
+            label.set_text("");
+            state.borrow_mut().attach_files_action(picked.iter().map(|p| p.to_string_lossy().into_owned()).collect());
+            assert_eq!(shown(&label, &why), (why.clone(), true), "{picked:?}");
+        }
+        assert_eq!(state.borrow().agent.as_ref().unwrap().draft_images.len(), 1);
+        close(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -18389,6 +18511,46 @@ mod approval_card_tests {
         question_card_submits_only_when_every_question_is_answered();
         plan_and_edit_cards_show_their_content_and_buttons();
         a_long_command_scrolls_and_leaves_the_buttons_in_view();
+        a_command_names_the_folder_it_runs_in_outside_the_project();
+    }
+
+    /// A command's card names the folder it runs in when that is not the
+    /// project folder, where the agent runs (an SSH project's mirror).
+    fn a_command_names_the_folder_it_runs_in_outside_the_project() {
+        let root = std::env::temp_dir().join(format!("pitex-command-folder-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("chapters")).unwrap();
+        let labels = |card: &gtk4::Widget| -> Vec<String> {
+            widgets(card).into_iter().filter_map(|w| w.downcast::<gtk4::Label>().ok()).map(|l| l.text().to_string()).collect()
+        };
+        let request = |cwd: Option<&str>| {
+            let mut detail = serde_json::json!({"kind": "shell", "command": "rm -rf build"});
+            if let Some(cwd) = cwd {
+                detail["cwd"] = cwd.into();
+            }
+            let request = serde_json::json!({"id": "c", "kind": "command", "title": "Run a command", "toolDetail": detail});
+            AgentApprovalRequest::decode(request.as_object().unwrap())
+        };
+        let other = root.join("chapters").to_string_lossy().into_owned();
+        let same = format!("{}/", root.display());
+        for (cwd, named) in [(Some(other.as_str()), true), (Some("chapters"), true), (Some(same.as_str()), false), (Some("."), false), (None, false)] {
+            let texts = labels(&approval_card(&request(cwd), 13.0, Some(&root), &Default::default()));
+            assert!(texts.contains(&"$ rm -rf build".to_string()), "{texts:?}");
+            assert_eq!(cwd.is_some_and(|cwd| texts.contains(&cwd.to_string())), named, "{cwd:?}: {texts:?}");
+        }
+        let entry = crate::agent::AgentTranscriptEntry {
+            role: crate::agent::TranscriptRole::Tool,
+            title: "bash".into(),
+            text: String::new(),
+            detail: String::new(),
+            status: crate::agent::TranscriptStatus::Done,
+            tool: request(Some(&other)).tool,
+            images: Vec::new(),
+            meta: crate::agent::EntryMeta::None,
+        };
+        let card = tool_card(&entry, entry.tool.as_ref().unwrap(), 13.0, Some(&root));
+        card.downcast_ref::<gtk4::Expander>().unwrap().set_expanded(true);
+        assert!(labels(&card).contains(&other), "{:?}", labels(&card));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// R11M-04: the bridge sends the whole command, so the end of a long one is on the card.
