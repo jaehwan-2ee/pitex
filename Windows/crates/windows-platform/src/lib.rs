@@ -492,6 +492,10 @@ fn recycle(paths: &[String]) -> Result<(), PlatformPortError> {
         feature: "Recycle Bin".to_string(),
         platform: format!("Windows (0x{:08x})", hr as u32),
     };
+    // Two windows that recycle a drive's first item both make its bin, and the
+    // shell refuses one of them.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let hr_init = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
     if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
         return Err(unavailable(hr_init));
@@ -894,6 +898,33 @@ mod windows_platform_tests {
         let canonical = file.canonicalize().unwrap();
         opener.trash_items(std::slice::from_ref(&canonical)).unwrap();
         assert!(!file.exists(), "recycled file should leave its directory");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn items_recycled_at_the_same_moment_all_go() {
+        use app_ports::WorkspaceOpening;
+        let root = std::env::temp_dir().join(format!("pitex-recycle-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let files: Vec<_> = (0..8).map(|n| root.join(format!("{n}.tex"))).collect();
+        for file in &files {
+            std::fs::write(file, "recycle me").unwrap();
+        }
+        let start = std::sync::Barrier::new(files.len());
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let calls: Vec<_> = files
+                .iter()
+                .map(|file| {
+                    scope.spawn(|| {
+                        start.wait();
+                        WindowsWorkspaceOpener.trash_items(std::slice::from_ref(file))
+                    })
+                })
+                .collect();
+            calls.into_iter().map(|call| call.join().unwrap()).collect()
+        });
+        assert_eq!(results, vec![Ok(()); files.len()]);
+        assert!(files.iter().all(|file| !file.exists()));
         let _ = std::fs::remove_dir_all(&root);
     }
 
