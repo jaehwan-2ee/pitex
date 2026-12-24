@@ -1709,6 +1709,9 @@ final class BuildOrchestratorTests: XCTestCase {
                 "main.fdb_latexmk": "# Fdb version 4\n[\"pdflatex\"] 0 \"main.tex\" \"main.pdf\" \"main\" 0 0\n  \"main.tex\" 0 6 c0ffee \"\"\n  (generated)\n  \"main.log\"\n",
                 "main.log": "This is pdfTeX, Version 3.14 (TeX Live 2023)\n(./main.tex\n\nLaTeX Warning: Reference `r' on page 1 undefined on input line \(line).\n\n)\n",
             ] { try Data(text.utf8).write(to: directory.appendingPathComponent(file)) }
+            // Both papers were built before.
+            let pdf = directory.appendingPathComponent("main.pdf").path
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: pdf)
         }
         let target = try BuildTarget(projectRoot: fixture.root, sourcePath: "sub/main.tex", outputPDFPath: "sub/main.pdf", declaredGeneratedPaths: ["sub/main.pdf"])
         let log = chunk("Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n")

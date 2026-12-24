@@ -2704,6 +2704,9 @@ fn logs_of_another_paper_are_not_read() {
         ] {
             std::fs::write(directory.join(file), text).unwrap();
         }
+        // Both papers were built before.
+        let pdf = std::fs::File::options().write(true).open(directory.join("main.pdf")).unwrap();
+        pdf.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
     }
     let target = BuildTarget::new(&fixture.root, "sub/main.tex", "sub/main.pdf", HashSet::from(["sub/main.pdf".to_string()]), None).unwrap();
     let command = LoginShellCommandPlan::new(

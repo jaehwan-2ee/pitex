@@ -337,7 +337,8 @@ final class GitRepositoryReaderTests: XCTestCase {
     }
 
     /// R12M-57: a worktree whose repository was moved away answers `not a git
-    /// repository: <path>`, and `git init` fails on it with the same words.
+    /// repository: <path>` (git 2.56: `gitfile does not point to a valid
+    /// repository`), and `git init` fails on it with the same words.
     func testAWorktreeWhoseRepositoryWasMovedIsAnErrorNotAMissingRepository() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -351,7 +352,7 @@ final class GitRepositoryReaderTests: XCTestCase {
         let result = await GitRepositoryReader().read(in: paper.path, scope: "moved") { args, path in await commands.run(args, in: path) }
         guard case let .failure(output, detectingRepository) = result else { return XCTFail("\(result)") }
         XCTAssertTrue(detectingRepository)
-        XCTAssertTrue(output.errorText.contains("not a git repository: "), output.errorText)
+        XCTAssertTrue(output.errorText.contains("fatal: "), output.errorText)
         XCTAssertFalse(GitSupport.isNotRepositoryError(output))
         let initialized = await commands.run(GitSupport.initArgs, in: paper.path)
         XCTAssertNotEqual(initialized.code, 0)

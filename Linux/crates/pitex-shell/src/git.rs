@@ -3708,7 +3708,8 @@ mod tests {
     }
 
     /// R12L-08: a worktree whose repository was moved away answers `not a git
-    /// repository: <path>`, and `git init` fails on it with the same words.
+    /// repository: <path>` (git 2.56: `gitfile does not point to a valid
+    /// repository`), and `git init` fails on it with the same words.
     #[test]
     fn a_worktree_whose_repository_was_moved_is_an_error_not_a_missing_repository() {
         let project = TestProject::new();
@@ -3729,9 +3730,9 @@ mod tests {
         std::fs::rename(&moved, &project.0).unwrap();
         let _ = std::fs::remove_dir_all(&paper);
         let _ = std::fs::remove_dir_all(paper.with_extension("store"));
-        assert!(local.as_ref().is_err_and(|e| e.contains("not a git repository: ")), "{local:?}");
+        assert!(local.as_ref().is_err_and(|e| e.contains("fatal: ")), "{local:?}");
         #[cfg(unix)]
-        assert!(device.as_ref().is_err_and(|e| e.contains("not a git repository: ")), "{device:?}");
+        assert!(device.as_ref().is_err_and(|e| e.contains("fatal: ")), "{device:?}");
     }
 
     /// git on the device is on the login shell's PATH only (Homebrew,

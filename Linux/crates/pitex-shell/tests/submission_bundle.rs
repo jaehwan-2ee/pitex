@@ -2239,16 +2239,25 @@ fn export_ships_what_the_build_read_from_bibtex_and_makeindex() {
 fn a_bundle_with_several_bibliographies_and_an_index_prints_the_paper() {
     let bib = "@article{a,author={A. Kim},title={Alpha},journal={J},year=2020}\n@article{b,author={B. Lee},title={Beta},journal={J},year=2021}\n";
     let cite = "\\bibliographystyle{plain}\n\\bibliography{refs}\n";
+    let chapterbib = "\\documentclass{article}\n\\usepackage{chapterbib,makeidx}\n\\makeindex\n\\begin{document}\n\\include{c1}\n\\include{c2}\n\\printindex\n\\end{document}\n";
+    let (c1, c2) = (format!("One \\cite{{a}}.\\index{{word}}\n{cite}"), format!("Two \\cite{{b}}.\n{cite}"));
     let multibib = format!(
-        "\\documentclass{{article}}\n\\usepackage{{multibib,makeidx}}\n\\newcites{{s}}{{Second}}\n\\makeindex\n\\begin{{document}}\nSee \\cite{{a}} and \\cites{{b}}.\\index{{word}}\n{cite}\\bibliographystyles{{plain}}\n\\bibliographys{{refs}}\n\\printindex\n\\end{{document}}\n"
+        "\\documentclass{{article}}\n\\usepackage{{multibib}}\n\\newcites{{s}}{{Second}}\n\\begin{{document}}\nSee \\cite{{a}} and \\cites{{b}}.\n{cite}\\bibliographystyles{{plain}}\n\\bibliographys{{refs}}\n\\end{{document}}\n"
     );
-    let chapterbib = "\\documentclass{article}\n\\usepackage{chapterbib}\n\\begin{document}\n\\include{c1}\n\\include{c2}\n\\end{document}\n";
-    let (c1, c2) = (format!("One \\cite{{a}}.\n{cite}"), format!("Two \\cite{{b}}.\n{cite}"));
-    let papers: [(Vec<(&str, &str)>, &[(&str, &str)]); 2] = [
-        (vec![("refs.bib", bib), ("main.tex", &multibib)], &[("bibtex", "main"), ("bibtex", "s"), ("makeindex", "main")]),
-        (vec![("refs.bib", bib), ("main.tex", chapterbib), ("c1.tex", &c1), ("c2.tex", &c2)], &[("bibtex", "c1"), ("bibtex", "c2")]),
+    let papers: [(&str, Vec<(&str, &str)>, &[(&str, &str)]); 2] = [
+        (
+            "chapterbib.sty",
+            vec![("refs.bib", bib), ("main.tex", chapterbib), ("c1.tex", &c1), ("c2.tex", &c2)],
+            &[("bibtex", "c1"), ("bibtex", "c2"), ("makeindex", "main")],
+        ),
+        ("multibib.sty", vec![("refs.bib", bib), ("main.tex", &multibib)], &[("bibtex", "main"), ("bibtex", "s")]),
     ];
-    for (sources, tools) in papers {
+    for (package, sources, tools) in papers {
+        // Ubuntu's basic TeX packages have no multibib.
+        if !Command::new("kpsewhich").arg(package).output().is_ok_and(|found| found.status.success()) {
+            eprintln!("skipped: {package} is not installed");
+            continue;
+        }
         let (dir, main) = project("several-bibliographies", &sources);
         let tex = || run(&dir.0, "pdflatex", &["-interaction=nonstopmode", "-recorder", "main.tex"]);
         if tex().is_none() {
