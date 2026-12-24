@@ -624,10 +624,14 @@ export class ClaudeAdapter implements CliAdapter {
     }
   }
 
-  async handleCommand(command: PiCommand, host: AdapterHost): Promise<void> {
+  handleCommand(command: PiCommand, host: AdapterHost): Promise<void> {
+    return this.sessionGate.track(command.type, () => this.runCommand(command, host));
+  }
+
+  private async runCommand(command: PiCommand, host: AdapterHost): Promise<void> {
     this.host = host;
     this.deliverSignedOut();
-    if (this.unavailableReason && RECONNECTING_COMMANDS.has(command.type)) await this.sessionGate.reconnect(() => this.restart());
+    if (this.unavailableReason && RECONNECTING_COMMANDS.has(command.type)) await this.sessionGate.reconnect(() => this.restart(), host);
     if (this.unavailableReason && command.type !== "abort") {
       host.respond(command.type, false, undefined, this.unavailableReason, command.id);
       return;
@@ -715,11 +719,13 @@ export class ClaudeAdapter implements CliAdapter {
     }
   }
 
-  /** The user may have signed in or installed Claude Code since it could not start. */
-  private async restart(): Promise<void> {
-    if (!this.startOptions) return;
+  /** The user may have signed in or installed Claude Code since it could not start; true when it runs now. */
+  private async restart(): Promise<boolean> {
+    if (!this.startOptions) return false;
     await this.start(this.startOptions);
-    if (!this.unavailableReason) this.emitMode();
+    if (this.unavailableReason) return false;
+    this.emitMode();
+    return true;
   }
 
   async stop(): Promise<void> {

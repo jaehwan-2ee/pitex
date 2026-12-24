@@ -707,6 +707,58 @@ test("R11L-36: a Claude Code signed out at the start works once the user has sig
   }
 });
 
+test("R12L-03: signing in later tells the host once, and the waiting message runs on the model it then sets", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-reconnected-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  let loggedIn = false;
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery(opened, "record"),
+    authStatus: async () => ({ stdout: JSON.stringify({ loggedIn }), code: 0 }),
+  });
+  const order: string[] = [];
+  const { host: recorder, responses } = collect();
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 60));
+  const host: AdapterHost = {
+    emit(event) {
+      if (event.type !== "backend_reconnected") return;
+      order.push("reconnected");
+      // The apps ask again as after a launch, then set the saved model; each step takes a UI loop.
+      void (async () => {
+        await pause();
+        // Typed meanwhile: it follows the message that woke Claude.
+        void adapter.handleCommand({ type: "prompt", id: "p3", message: "again" }, host);
+        for (const type of ["get_state", "get_available_models", "get_commands"]) await adapter.handleCommand({ type, id: type }, host);
+        await pause();
+        await adapter.handleCommand({ type: "set_model", id: "set_model", provider: "claude", modelId: "opus" }, host);
+        order.push(`model set before ${opened[0].query.received.length} messages`);
+      })();
+    },
+    respond(command, success, data, error, id) {
+      if (command === "prompt") order.push(success ? "prompt accepted" : "prompt refused");
+      recorder.respond(command, success, data, error, id);
+    },
+  };
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "still signed out" }, host);
+    loggedIn = true;
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "hello" }, host);
+    await waitUntil(() => opened[0].query.received.length === 2, "both messages");
+    assert.deepEqual(opened[0].query.received.map((message) => (message.message as Json).content), ["hello", "again"]);
+    assert.deepEqual(order, ["prompt refused", "reconnected", "model set before 0 messages", "prompt accepted", "prompt accepted"]);
+    assert.deepEqual(opened[0].query.modelsSet, ["opus"]);
+    const state = responses.find((item) => item.id === "get_state")?.data as { capabilities: Json };
+    assert.equal(state.capabilities.images, true);
+    assert.equal((responses.find((item) => item.id === "get_available_models")?.data as { models: unknown[] }).models.length, 1);
+    assert.equal((responses.find((item) => item.id === "get_commands")?.data as { commands: unknown[] }).commands.length, 2);
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("claude auth_status errors do not copy CLI output", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pitex-claude-auth-event-"));
   const binary = join(dir, "claude");

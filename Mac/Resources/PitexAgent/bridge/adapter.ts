@@ -4,6 +4,8 @@
 // apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts.
 // Pitex does not vendor T3's managed ChatGPT OAuth broker.
 
+import { win32 } from "node:path";
+
 export interface PiCommand {
   type: string;
   id?: string;
@@ -71,6 +73,16 @@ export function promptImages(command: PiCommand): PiImage[] {
   return images.map((image) => ({ mimeType: image.mimeType, data: image.data }));
 }
 
+/**
+ * A Windows system program by its full path. By its bare name, `spawn` would run a file of that
+ * name in the project folder, the bridge's working folder, first.
+ */
+export function windowsSystemProgram(name: string, env: NodeJS.ProcessEnv = process.env): string {
+  // Windows variable names have no case; a copied environment does.
+  const root = Object.entries(env).find(([key, value]) => key.toLowerCase() === "systemroot" && value)?.[1];
+  return win32.join(root ?? "C:\\Windows", "System32", name);
+}
+
 /** One button on an approval card (`approval_request.actions`). Hosts localize known ids. */
 export interface ApprovalAction {
   id: string;
@@ -132,6 +144,11 @@ export async function createAdapter(id: string): Promise<CliAdapter> {
 /** Commands that connect an unavailable CLI again: the user may have signed in or installed it, or it died. */
 export const RECONNECTING_COMMANDS = new Set(["prompt", "steer", "new_session", "switch_session"]);
 
+/** After `backend_reconnected`, a host that sends nothing for this long has the settings it wants. */
+const HOST_QUIET_MS = 500;
+/** ... or after this long, whatever it still waits for. */
+const HOST_SETTLE_LIMIT_MS = 5_000;
+
 /**
  * Session changes run one at a time, and a prompt waits for the one under way:
  * its message belongs to the conversation the user opened, not the one being left.
@@ -139,6 +156,9 @@ export const RECONNECTING_COMMANDS = new Set(["prompt", "steer", "new_session", 
 export class SessionGate {
   private change: Promise<void> | null = null;
   private connecting: Promise<void> | null = null;
+  /** Host commands under way that do not wait at this gate, and when the last one came or was answered. */
+  private asking = 0;
+  private askedAt = 0;
 
   run(work: () => Promise<void>): Promise<void> {
     const change = this.change ? this.change.then(work, work) : work();
@@ -150,9 +170,35 @@ export class SessionGate {
     return change;
   }
 
-  /** Connects once for all the commands that find the CLI unavailable; they go on in the order they came. */
-  reconnect(connect: () => Promise<void>): Promise<void> {
-    this.connecting ??= this.run(connect).finally(() => {
+  /** Runs one host command where `reconnect` can see it. */
+  async track(type: string, work: () => Promise<void>): Promise<void> {
+    if (RECONNECTING_COMMANDS.has(type)) return work();
+    this.asking += 1;
+    this.askedAt = Date.now();
+    try {
+      await work();
+    } finally {
+      this.asking -= 1;
+      this.askedAt = Date.now();
+    }
+  }
+
+  /**
+   * Connects once for all the commands that find the CLI unavailable; they go on in the order they
+   * came. `connect` says whether it worked: the host then hears `backend_reconnected`, asks for the
+   * state, models and commands again and sets the user's saved model. The commands wait for that, so
+   * the message that woke the CLI runs on that model.
+   */
+  reconnect(connect: () => Promise<boolean>, host: AdapterHost): Promise<void> {
+    this.connecting ??= this.run(async () => {
+      if (!(await connect())) return;
+      host.emit({ type: "backend_reconnected" });
+      const started = Date.now();
+      this.askedAt = started;
+      while (Date.now() - started < HOST_SETTLE_LIMIT_MS && (this.asking > 0 || Date.now() - this.askedAt < HOST_QUIET_MS)) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }).finally(() => {
       this.connecting = null;
     });
     return this.connecting;
@@ -160,10 +206,13 @@ export class SessionGate {
 
   /** The change under way, or null; rejects when that conversation did not open. */
   opening(): Promise<void> | null {
-    return (
-      this.change?.catch(() => {
+    if (!this.connecting && !this.change) return null;
+    // `connecting` settles after its change, so a prompt stays behind those that wait for it.
+    return Promise.all([this.connecting, this.change]).then(
+      () => {},
+      () => {
         throw new Error("That conversation did not open, so the message was not sent.");
-      }) ?? null
+      }
     );
   }
 }

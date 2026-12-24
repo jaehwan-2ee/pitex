@@ -25,7 +25,7 @@ import { accessSync, constants as fsConstants, mkdirSync, mkdtempSync, readFileS
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, posix, resolve, win32 } from "node:path";
 
-import { mergeUsage, promptImages, RECONNECTING_COMMANDS, SessionGate, statsFromUsage, usageEvent, type AdapterHost, type ErrorCode, type Usage, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
+import { mergeUsage, promptImages, RECONNECTING_COMMANDS, SessionGate, statsFromUsage, usageEvent, windowsSystemProgram, type AdapterHost, type ErrorCode, type Usage, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
 import type { AcpProfile } from "./acp-profiles.ts";
 import {
   approvalFromPermission,
@@ -70,6 +70,8 @@ const LOAD_TIMEOUT_MS = 120_000;
 const LIST_TIMEOUT_MS = 10_000;
 /** Longest wait for a load replay to go quiet. */
 const REPLAY_WAIT_LIMIT_MS = 10_000;
+/** Longest wait for the CLI to answer a prompt that Stop cancelled. */
+const CANCEL_WAIT_LIMIT_MS = 10_000;
 /** After a deferred end_turn and its commands, close this long after the follow-up reply's usage_update. */
 const DEFER_SETTLE_MS = 500;
 /** ... or this long after the last update while no finished reply has arrived (agy asks the model again first). */
@@ -191,7 +193,7 @@ export function cliLaunchSpec(
       throw new Error(`${profile.displayName} arguments cannot be launched through cmd.exe.`);
     }
     return {
-      command: "cmd.exe",
+      command: windowsSystemProgram("cmd.exe"),
       // /s strips the first and last quote of the line, so the whole of it gets a pair of its own.
       args: ["/d", "/s", "/c", `"${quoted} ${cmdArgs.join(" ")}"`],
       windowsVerbatimArguments: true,
@@ -431,7 +433,7 @@ export function forceKillPlan(
   platform = process.platform
 ): { command: string; args: string[] } | { signal: "SIGKILL" } {
   if (platform === "win32" && Number.isInteger(pid) && pid > 0) {
-    return { command: "taskkill", args: ["/PID", String(pid), "/T", "/F"] };
+    return { command: windowsSystemProgram("taskkill.exe"), args: ["/PID", String(pid), "/T", "/F"] };
   }
   return { signal: "SIGKILL" };
 }
@@ -518,6 +520,10 @@ export class AcpAdapter implements CliAdapter {
   private history: HistoryState = createHistory();
   private host: AdapterHost | null = null;
   private sessionId: string | null = null;
+  /** The session a session/load is opening. */
+  private loadingId: string | null = null;
+  /** The last session/prompt; `answered` settles once the CLI has answered it. */
+  private lastPrompt: { sessionId: string | null; answered: Promise<void> } | null = null;
   private sessionPath: string | null = null;
   private modelId: string | null = null;
   private modelTouched = false;
@@ -672,14 +678,18 @@ export class AcpAdapter implements CliAdapter {
     this.host?.emit({ type: "extension_error", error: message });
   }
 
-  async handleCommand(command: PiCommand, host: AdapterHost): Promise<void> {
+  handleCommand(command: PiCommand, host: AdapterHost): Promise<void> {
+    return this.sessionGate.track(command.type, () => this.runCommand(command, host));
+  }
+
+  private async runCommand(command: PiCommand, host: AdapterHost): Promise<void> {
     this.host = host;
     if (this.profile.notice && !this.noticeShown && !this.unavailableReason) {
       this.noticeShown = true;
       host.emit({ type: "extension_error", error: this.profile.notice });
     }
     if (this.unavailableReason && RECONNECTING_COMMANDS.has(command.type)) {
-      await this.sessionGate.reconnect(() => this.reconnect());
+      await this.sessionGate.reconnect(() => this.reconnect(), host);
       if (this.signInBlocked() && (command.type === "prompt" || command.type === "steer")) {
         // A failed turn (not a refused prompt), so the hosts show the sign-in row with Retry.
         host.respond(command.type, true, {}, undefined, command.id);
@@ -770,24 +780,33 @@ export class AcpAdapter implements CliAdapter {
     return reason !== null && (reason === this.profile.signedOut || reason === this.profile.keyringLocked);
   }
 
-  /** Starts the CLI again after a sign-in failure or its death, back on the same conversation when it can load it. */
-  private async reconnect(): Promise<void> {
-    const resume = this.loadSession ? this.sessionId : null;
-    const path = this.sessionPath;
+  /**
+   * Starts the CLI again after a sign-in failure or its death, back on the same conversation when it
+   * can load it; true when it runs now.
+   */
+  private async reconnect(): Promise<boolean> {
+    const { sessionId, sessionPath: path } = this;
+    const resume = this.loadSession ? sessionId : null;
     await this.stop();
+    // The updates of the new process are for the session it is about to name.
+    this.sessionId = null;
     await this.start({ cwd: this.cwd, sessionDir: this.sessionDir, developerInstructions: this.developerInstructions, env: this.env });
-    if (this.unavailableReason) return;
+    if (this.unavailableReason) {
+      this.sessionId = sessionId;
+      return false;
+    }
     if (resume) {
       try {
         await this.openSession(resume);
         this.sessionPath = path;
-        return;
+        return true;
       } catch {
         // The old session did not load; the next prompt starts a new conversation file.
       }
     }
     this.sessionPath = null;
     this.history = createHistory();
+    return true;
   }
 
   async stop(): Promise<void> {
@@ -844,6 +863,9 @@ export class AcpAdapter implements CliAdapter {
     const turn = ++this.turn;
     this.starting = true;
     try {
+      // The cancelled turn's last updates come before the answer to its prompt (ACP), so they end there.
+      const last = this.lastPrompt;
+      if (last && last.sessionId === this.sessionId) await settledWithin(last.answered, CANCEL_WAIT_LIMIT_MS);
       if (!this.sessionId) await this.openSession(null);
       // The CLI's mode can change mid-session (`/plan`, its settings, an update dropped after an
       // abort), so set the selected one before every turn instead of trusting the cached value.
@@ -880,7 +902,7 @@ export class AcpAdapter implements CliAdapter {
       },
       PROMPT_TIMEOUT_MS
     );
-    void pending
+    const answered = pending
       ?.then((result) => {
         // Spend the instructions only once agy accepted the prompt (a cancelled turn still resolves here).
         if (prefixed && promptSession === this.sessionId) this.instructionsPending = false;
@@ -900,6 +922,7 @@ export class AcpAdapter implements CliAdapter {
         const text = error instanceof Error ? error.message : `${this.displayName} request failed.`;
         this.completeTurn("refusal", text);
       });
+    this.lastPrompt = answered ? { sessionId: promptSession, answered } : null;
   }
 
   /** agy can send end_turn while a foreground command still runs; the turn stays open until it ends. */
@@ -1119,6 +1142,7 @@ export class AcpAdapter implements CliAdapter {
       // A session that does not load leaves the conversation as it is.
       const { sessionId, instructionsPending, history, stream } = this;
       this.suppressLive = true;
+      this.loadingId = resumeId;
       this.history = createHistory();
       this.stream = createStreamState();
       try {
@@ -1147,6 +1171,7 @@ export class AcpAdapter implements CliAdapter {
         throw error;
       } finally {
         this.suppressLive = false;
+        this.loadingId = null;
       }
       return;
     }
@@ -1352,14 +1377,23 @@ export class AcpAdapter implements CliAdapter {
     });
   }
 
+  /** Sent for a chat the user has left: New chat and History do not wait for the CLI to finish its turn. */
+  private forAnotherChat(params: Json): boolean {
+    const id = asString(params.sessionId);
+    const open = this.loadingId ?? this.sessionId;
+    return id !== null && open !== null && id !== open;
+  }
+
   private onNotification(method: string, params: Json): void {
     if (this.ignoreUpdates) return;
     if (method !== "session/update") return;
     const update = asObject(params.update);
     if (!update) return;
     const kind = update.sessionUpdate;
-    if (kind === "usage_update") this.noteUsage(update);
+    // The commands are the CLI's, whichever of its sessions names them.
     if (kind === "available_commands_update") this.noteCommands(update);
+    if (this.forAnotherChat(params)) return;
+    if (kind === "usage_update") this.noteUsage(update);
     if (kind === "config_option_update" || kind === "current_mode_update") {
       this.mergeCatalog(catalogFromAcp(update, this.profile));
     }
@@ -1473,8 +1507,8 @@ export class AcpAdapter implements CliAdapter {
   }
 
   private askPermission(id: string | number, params: Json): void {
-    // Sent before Stop reached the CLI: no turn is left to show the card in.
-    if (!this.running) {
+    // Sent before Stop reached the CLI, or for the chat before: no turn is left to show the card in.
+    if (!this.running || this.forAnotherChat(params)) {
       this.rpc?.respond(id, cancelledPermission());
       return;
     }
@@ -1525,6 +1559,12 @@ export class AcpAdapter implements CliAdapter {
     if (always && !offersAlways && pending.key) this.allowRules.add(pending.key);
     this.rpc.respond(pending.rpcId, permissionResultForAction(command.actionId, command.decision, pending.options));
   }
+}
+
+async function settledWithin(work: Promise<void>, limitMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([work, new Promise<void>((resolve) => (timer = setTimeout(resolve, limitMs)))]);
+  clearTimeout(timer);
 }
 
 function joinSession(sessionDir: string, name: string): string {

@@ -15,7 +15,7 @@ import { basename, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import type { AdapterHost } from "./adapter.ts";
+import { windowsSystemProgram, type AdapterHost } from "./adapter.ts";
 import { AcpAdapter, AcpRpc, MAX_LINE_CHARS, cliLaunchSpec, cliSettingsRelativePath, findCli } from "./acp-adapter.ts";
 import {
   approvalFromPermission,
@@ -63,7 +63,9 @@ appendFileSync(record, JSON.stringify({ _spawn: { argv: process.argv.slice(2), c
 // FAKE_SESSIONS_FILE is re-read on each session/list, so a test can add a session mid-run.
 const listed = () => JSON.parse(process.env.FAKE_SESSIONS_FILE ? readFileSync(process.env.FAKE_SESSIONS_FILE, "utf8") : process.env.FAKE_SESSIONS || "[]");
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
-const update = (u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s", update: u } });
+let session = "";
+const update = (u, sessionId = session) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
+const streams = {};
 let mode = process.env.FAKE_START_MODE || "default";
 let model = "gemini-x";
 let effort = "high";
@@ -121,6 +123,7 @@ const runCommand = (id, status) => ({
 
 function prompt(msg) {
   promptId = msg.id;
+  session = msg.params.sessionId;
   // An agy without systemPrompt.append gets the instructions ahead of the first prompt.
   const text = msg.params.prompt.find((block) => block.type === "text").text.replace(/^Be terse\\.\\n\\n/, "");
   if (text.startsWith("fail")) {
@@ -143,6 +146,22 @@ function prompt(msg) {
     }, 900);
     return;
   }
+  if (text.startsWith("stream")) {
+    // After session/cancel the updates still pending come first, then the answer (ACP).
+    promptId = null;
+    const { sessionId } = msg.params;
+    const run = (streams[sessionId] = { left: 200, stopReason: "end_turn" });
+    const timer = setInterval(() => {
+      if (run.left-- > 0) {
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "[" + text + "]" } }, sessionId);
+        return;
+      }
+      clearInterval(timer);
+      send({ jsonrpc: "2.0", id: 900 + msg.id, method: "session/request_permission", params: { sessionId, toolCall: runCommand("tc-1", "pending"), options: [{ optionId: "allow", kind: "allow_once" }] } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: run.stopReason } });
+    }, 20);
+    return;
+  }
   if (text.startsWith("crash")) {
     update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Partial" } });
     setTimeout(() => process.exit(1), 30);
@@ -157,7 +176,7 @@ function prompt(msg) {
     return;
   }
   if (text.startsWith("fswrite")) {
-    send({ jsonrpc: "2.0", id: 900, method: "fs/write_text_file", params: { sessionId: "s", path: process.cwd() + "/sneaky.txt", content: "x" } });
+    send({ jsonrpc: "2.0", id: 900, method: "fs/write_text_file", params: { sessionId: session, path: process.cwd() + "/sneaky.txt", content: "x" } });
     finish("end_turn");
     return;
   }
@@ -239,7 +258,7 @@ function prompt(msg) {
       id: pendingPermission,
       method: "session/request_permission",
       params: {
-        sessionId: "s",
+        sessionId: session,
         toolCall: { ...editTool("pending"), sessionUpdate: "tool_call", content },
         options: [
           { optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -264,7 +283,7 @@ function askCommand() {
     id: pendingPermission,
     method: "session/request_permission",
     params: {
-      sessionId: "s",
+      sessionId: session,
       toolCall: runCommand("tc-1", "pending"),
       options: [
         { optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -319,6 +338,7 @@ function handle(msg) {
         return;
       }
       created += 1;
+      session = "new-" + created;
       if (newDelay) {
         const id = "new-" + created;
         setTimeout(() => reply(sessionResult(id)), newDelay);
@@ -332,7 +352,8 @@ function handle(msg) {
         setTimeout(() => send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "No such session" } }), 60);
         return;
       }
-      reply(sessionResult(msg.params.sessionId));
+      session = msg.params.sessionId;
+      reply(sessionResult(session));
       // agy replays history after the load response.
       setTimeout(() => update({ sessionUpdate: "user_message_chunk", content: { type: "text", text: (noAppend ? "Be terse.\\n\\n" : "") + "Earlier question" } }), 60);
       setTimeout(() => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Restored answer" } }), 160);
@@ -385,6 +406,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line
   if (!Object.prototype.hasOwnProperty.call(msg, "id")) {
     if (msg.method === "session/cancel") {
       finish("cancelled");
+      if (streams[msg.params.sessionId]) Object.assign(streams[msg.params.sessionId], { left: 8, stopReason: "cancelled" });
       if (late) setTimeout(() => {
         update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after stop" } });
         askCommand();
@@ -543,6 +565,8 @@ test("findCli and cliLaunchSpec use AGY_PATH and the fixed acp arguments", () =>
     writeFileSync(cmd, "@ECHO off\r\n");
     // R11W-16: cmd.exe /s drops the first and the last quote, so the program path needs a pair of its own inside them.
     const spaced = "C:\\Users\\Jane Doe\\AppData\\Roaming\\npm\\agy.cmd";
+    // R12W-12: by its full path, never a cmd.exe that lies in the project folder.
+    assert.equal(cliLaunchSpec(AGY, spaced, "win32").command, windowsSystemProgram("cmd.exe"));
     assert.deepEqual(cliLaunchSpec(AGY, spaced, "win32").args, ["/d", "/s", "/c", `""${spaced}" acp --sandbox --disable-telemetry"`]);
     assert.deepEqual(
       cliLaunchSpec(AGY, cmd, "win32", ["--cli_dir_name", "..\\..\\App Data\\pitex-agy-1"]).args,
@@ -1002,6 +1026,59 @@ test("R12M-02: an agy card for a tool of an MCP server shows every argument, and
   assert.ok(long.detail.endsWith("y\n[5 more characters not shown]"));
 });
 
+/** The answer text the host showed from event `from` on. */
+const answerText = (events: Record<string, unknown>[], from: number) =>
+  events
+    .slice(from)
+    .map((event) => (event.assistantMessageEvent as { type?: string; delta?: string } | undefined) ?? {})
+    .filter((inner) => inner.type === "text_delta")
+    .map((inner) => inner.delta)
+    .join("");
+
+for (const leave of ["new_session", "abort"]) {
+  test(`R12M-45: what agy still sends for a turn left by ${leave} stays out of the next answer`, { timeout: 20_000 }, async () => {
+    const booted = await boot();
+    const { adapter, host, events, responses, record, sessionDir } = booted;
+    try {
+      await adapter.handleCommand({ type: "prompt", id: "p1", message: "stream one" }, host);
+      await waitUntil("the first answer", () => answerText(events, 0).length > 0);
+      await adapter.handleCommand({ type: leave, id: "leave" }, host);
+      const left = events.length;
+      await adapter.handleCommand({ type: "prompt", id: "p2", message: "stream two" }, host);
+      await waitUntil("the second answer", () => answerText(events, left).length > "[stream two]".length * 20);
+      assert.equal(answerText(events, left).replaceAll("[stream two]", ""), "");
+      assert.equal(events.slice(left).some((event) => event.type === "approval_request"), false, "no card of the turn before");
+      assert.ok(traffic(record).some((line) => line.result?.outcome?.outcome === "cancelled"));
+      await adapter.handleCommand({ type: "get_messages", id: "m" }, host);
+      const messages = (response(responses, "m").data as { messages: unknown[] }).messages;
+      assert.equal(JSON.stringify(messages.at(-1)).includes("stream one"), false);
+      assert.equal(readdirSync(sessionDir).filter((name) => name.endsWith(".jsonl")).length, leave === "abort" ? 1 : 2);
+    } finally {
+      await shutdown(booted);
+    }
+  });
+}
+
+test("R12M-45: a History chat opened over a running answer replays without that answer", { timeout: 20_000 }, async () => {
+  const booted = await boot();
+  const { adapter, host, events, responses, sessionDir } = booted;
+  try {
+    const saved = join(sessionDir, "agy-saved.jsonl");
+    writeSessionPrelude(saved, "Earlier question", booted.project);
+    rememberSession(sessionDir, saved, "saved-1");
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "stream one" }, host);
+    await waitUntil("the first answer", () => answerText(events, 0).length > 0);
+    await adapter.handleCommand({ type: "switch_session", id: "open", sessionPath: saved }, host);
+    assert.equal(response(responses, "open").success, true);
+    await adapter.handleCommand({ type: "get_messages", id: "m" }, host);
+    const messages = JSON.stringify((response(responses, "m").data as { messages: unknown[] }).messages);
+    assert.match(messages, /Restored answer/);
+    assert.equal(messages.includes("stream one"), false, messages);
+  } finally {
+    await shutdown(booted);
+  }
+});
+
 test("R11M-02: an agy prompt sent while a History chat opens goes to that chat", { timeout: 20_000 }, async () => {
   const prepared = prepare();
   const listFile = join(prepared.dir, "listed.json");
@@ -1237,12 +1314,30 @@ test("a signed-out agy prompt ends as a signed_out turn, and works once the user
     assert.equal(response(responses, "p1").success, true);
     const failed = events.find((event) => event.type === "agent_end");
     assert.deepEqual([failed?.outcome, failed?.code], ["failed", "signed_out"]);
+    assert.equal(count(events, "backend_reconnected"), 0);
     // The user signs in; Retry connects again and the turn runs.
     writeFileSync(authFile, "ok");
-    await adapter.handleCommand({ type: "prompt", id: "p2", message: "usage please" }, host);
+    // R12L-03: the host hears it, asks again and sets the saved model before the message goes out.
+    const asking: AdapterHost = {
+      emit(event) {
+        host.emit(event);
+        if (event.type !== "backend_reconnected") return;
+        setTimeout(async () => {
+          await adapter.handleCommand({ type: "get_available_models", id: "models" }, host);
+          setTimeout(() => void adapter.handleCommand({ type: "set_model", id: "model", modelId: "orch" }, host), 60);
+        }, 60);
+      },
+      respond: host.respond,
+    };
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "usage please" }, asking);
     assert.equal(response(responses, "p2").success, true);
     assert.equal(adapter.unavailableReason, null);
+    assert.equal(count(events, "backend_reconnected"), 1);
+    assert.equal((response(responses, "models").data as { models: unknown[] }).models.length, 2);
     await waitUntil("second turn end", () => count(events, "agent_end") === 2);
+    const wire = traffic(prepared.record);
+    const chosen = wire.findIndex((line) => line.method === "session/set_config_option" && line.params.value === "orch");
+    assert.ok(chosen >= 0 && chosen < wire.findIndex((line) => line.method === "session/prompt"), "the model is set before the prompt");
     assert.equal(events.filter((event) => event.type === "agent_end").at(-1)?.outcome, "completed");
   } finally {
     await shutdown(booted);
