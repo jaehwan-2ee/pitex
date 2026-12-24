@@ -76,7 +76,9 @@ public actor RemoteBuildExecutor: BuildProcessExecuting {
         case let .replace(values):
             overrides = ["-i"] + values.filter { $0.key != "PATH" }.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
         }
-        let words = overrides.isEmpty ? command : ["env"] + overrides + command
+        let spelled = deviceSpelling(for: request)
+        let words = overrides.isEmpty ? command.map(spelled) : ["env"] + overrides + command.map(spelled)
+        let outputs = outputs.map(spelled)
         let client = sync.client
         let setup = outputSetupDirectories(for: request)
         let task = Task<Int32, Error> {
@@ -99,7 +101,7 @@ public actor RemoteBuildExecutor: BuildProcessExecuting {
                 guard result.status == 0 else {
                     let refused = result.stdoutText.split(whereSeparator: \.isNewline)
                         .first { $0.hasPrefix("R/") }.map { ": " + $0.dropFirst(2) + " redirected" }
-                        ?? ": " + (SSHClient.firstLine(result.stderrText) ?? "mkdir failed")
+                        ?? ": " + (SSHClient.reason(result.stderrText) ?? "mkdir failed")
                     throw SSHError.remote(status: result.status,
                                           message: "The remote build output directory could not be prepared\(refused).")
                 }
@@ -148,6 +150,29 @@ public actor RemoteBuildExecutor: BuildProcessExecuting {
 
     public func cancel(buildID: BuildID) async {
         running[buildID]?.cancel()
+    }
+
+    /// Spells the target's folder and file name inside a command word or an
+    /// output path as the device does: the mirror, and so the command, may
+    /// hold them in another Unicode normalization, and TeX there finds a
+    /// file by its bytes (R12M-14). A live output tree keeps one spelling
+    /// for the directories made there, the command and the fetch.
+    private func deviceSpelling(for request: BuildProcessRequest) -> (String) -> String {
+        guard outputDirectory == nil else { return { $0 } }
+        var names: [(here: String, device: String)] = []
+        if let stem = requiredOutput.map({ ($0 as NSString).deletingPathExtension }) {
+            names.append((stem, String(sync.deviceSpelling(of: stem + ".tex").dropLast(4))))
+        }
+        if let folder = Self.relativePath(request.sourceDirectory, under: request.projectRoot) {
+            names.append((folder, sync.deviceSpelling(of: folder)))
+        }
+        names.removeAll { $0.here.utf8.allSatisfy { $0 < 0x80 } }
+        return { word in
+            names.reduce(word) { word, name in
+                [name.here, name.here.precomposedStringWithCanonicalMapping, name.here.decomposedStringWithCanonicalMapping]
+                    .reduce(word) { $0.replacingOccurrences(of: $1, with: name.device, options: .literal) }
+            }
+        }
     }
 
     /// The directory args for `RemoteScripts.makeDirectories`, or nil

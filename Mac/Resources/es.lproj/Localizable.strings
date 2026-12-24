@@ -776,7 +776,7 @@
 "remote.status.conflicts" = "%1$@ · %2$ld archivos requieren atención";
 "remote.error.open" = "No se pudo abrir la carpeta en %1$@: %2$@";
 "remote.build.conflicts" = "Resuelve los archivos que cambiaron aquí y en el dispositivo antes de compilar: %@";
-"remote.case_clashes" = "En %@ hay nombres que solo se diferencian por mayúsculas y minúsculas, y la carpeta de este Mac no puede contener ambos. Estos archivos no se sincronizan hasta que cambies allí el nombre de uno de ellos: %@";
+"remote.case_clashes" = "En %@ hay nombres que solo se diferencian por mayúsculas y minúsculas o por la forma Unicode, y la carpeta de este Mac no puede contener ambos. Estos archivos no se sincronizan hasta que cambies allí el nombre de uno de ellos: %@";
 "remote.build.upload_failed" = "No se pudieron subir los cambios y el dispositivo compilaría una versión anterior: %@";
 "remote.recent_title" = "%1$@ (%2$@)";
 "remote.conflict.title" = "Estos archivos cambiaron aquí y en %@";

@@ -56,9 +56,11 @@ public enum SSHConfigParser {
     }
 
     private static func collect(url: URL, depth: Int, into hosts: inout [SSHHostEntry], seen: inout Set<String>) {
-        guard depth < 8, let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        // ssh reads bytes: a comment in a legacy encoding must not hide the hosts (R12M-34).
+        func read(_ url: URL) -> String? { (try? Data(contentsOf: url)).map { String(decoding: $0, as: UTF8.self) } }
+        guard depth < 8, let text = read(url) else { return }
         parse(text, include: { argument in
-            expandInclude(argument).compactMap { try? String(contentsOf: $0, encoding: .utf8) }
+            expandInclude(argument).compactMap(read)
         }, into: &hosts, seen: &seen, depth: depth)
     }
 
