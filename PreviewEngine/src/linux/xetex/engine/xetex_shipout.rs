@@ -1270,13 +1270,12 @@ unsafe extern "C" fn hlist_out() {
                                             len = (*mem.offset((p + 4 as int32_t) as isize)).b16.s1
                                                 as int32_t;
                                             dvi_two(len as UTF16_code);
+                                            let text = crate::xetex_engine_xetex_ext::native_word_visual_text(
+                                                mem.offset(p as isize).cast(),
+                                            );
                                             k = 0 as ::core::ffi::c_int as int32_t;
                                             while k < len {
-                                                dvi_two(
-                                                    *(mem.offset((p + NATIVE_NODE_SIZE as int32_t) as isize)
-                                                        as *mut memory_word as *mut ::core::ffi::c_ushort)
-                                                        .offset(k as isize) as UTF16_code,
-                                                );
+                                                dvi_two(text[k as usize]);
                                                 k += 1;
                                             }
                                             len = makeXDVGlyphArrayData(

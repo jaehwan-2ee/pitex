@@ -338,6 +338,14 @@ extern "C" {
         pLogicalStart: *mut int32_t,
         pLength: *mut int32_t,
     ) -> UBiDiDirection;
+    #[link_name = concat!("ubidi_writeReordered_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
+    fn ubidi_writeReordered_74(
+        pBiDi: *mut UBiDi,
+        dest: *mut UChar,
+        destSize: int32_t,
+        options: uint16_t,
+        pErrorCode: *mut UErrorCode,
+    ) -> int32_t;
     #[link_name = concat!("ubrk_open_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
     fn ubrk_open_74(
         type_0: UBreakIteratorType,
@@ -2725,6 +2733,28 @@ pub unsafe extern "C" fn store_justified_native_glyphs(
         }
         (*node.offset(width_offset as isize)).b32.s1 = savedWidth as int32_t;
     }
+}
+/// The word's text for /ActualText, in the order its glyphs run from left to right. Poppler, which
+/// shows the Linux preview, spreads /ActualText from left to right like glyphs and turns
+/// right-to-left words around afterwards, so text in reading order was found and copied backwards.
+/// PDFKit has not been checked; the macOS engine still ships the text in reading order.
+pub unsafe fn native_word_visual_text(node: *mut memory_word) -> Vec<uint16_t> {
+    let info = (*node.offset(native_info_offset as isize)).b16;
+    let text = std::slice::from_raw_parts(node.offset(NATIVE_NODE_SIZE as isize) as *const uint16_t, info.s1 as usize);
+    let mut visual = text.to_vec();
+    if *font_area.offset(info.s2 as isize) as ::core::ffi::c_uint != OTGR_FONT_FLAG {
+        return visual;
+    }
+    let bidi = ubidi_open_74();
+    let mut error: UErrorCode = U_ZERO_ERROR;
+    // The same analysis as measure_native_node, which laid the glyphs out.
+    let direction = getDefaultDirection(*font_layout_engine.offset(info.s2 as isize) as XeTeXLayoutEngine);
+    ubidi_setPara_74(bidi, text.as_ptr().cast(), text.len() as int32_t, direction as UBiDiLevel, std::ptr::null_mut(), &raw mut error);
+    if ubidi_getDirection_74(bidi) != UBIDI_LTR {
+        ubidi_writeReordered_74(bidi, visual.as_mut_ptr().cast(), visual.len() as int32_t, 0, &raw mut error);
+    }
+    ubidi_close_74(bidi);
+    if error > U_ZERO_ERROR { text.to_vec() } else { visual }
 }
 #[no_mangle]
 pub unsafe extern "C" fn measure_native_node(

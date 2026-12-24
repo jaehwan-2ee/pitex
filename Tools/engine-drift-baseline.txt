@@ -679,6 +679,7 @@ xetex/engine/xetex_ext.rs	fn map_char_to_glyph	7defe8a317
 xetex/engine/xetex_ext.rs	fn map_glyph_to_index	2b3de6f477
 xetex/engine/xetex_ext.rs	fn measure_native_glyph	77489b2121
 xetex/engine/xetex_ext.rs	fn measure_native_node	23b09ab913 4e68a2ccb0 5141af45fb 6a0b4dd77c 6a0b4dd77c 6a0b4dd77c 704a1d181f 74ee78e792 7d67b96a5b 809c7f7871 a13e47e0b9 b59dab8d92 d92e542b8a fbaf0098f5 fbaf0098f5
+xetex/engine/xetex_ext.rs	fn native_word_visual_text	2a0a0f7059
 xetex/engine/xetex_ext.rs	fn print_glyph_name	61ff0362fb
 xetex/engine/xetex_ext.rs	fn real_get_native_glyph_italic_correction	b20750c8f6
 xetex/engine/xetex_ext.rs	fn real_get_native_italic_correction	fa0f974d0e
@@ -698,6 +699,7 @@ xetex/engine/xetex_ext.rs	fn ubidi_open_74	b8b434d04e
 xetex/engine/xetex_ext.rs	fn ubidi_open_78	25f63cddc8
 xetex/engine/xetex_ext.rs	fn ubidi_setPara_74	bd2b9d39a2
 xetex/engine/xetex_ext.rs	fn ubidi_setPara_78	7f8ccd1174
+xetex/engine/xetex_ext.rs	fn ubidi_writeReordered_74	d2ce6c2f62
 xetex/engine/xetex_ext.rs	fn ubrk_close_74	793b886ab7
 xetex/engine/xetex_ext.rs	fn ubrk_close_78	b7a1ff29ab
 xetex/engine/xetex_ext.rs	fn ubrk_next_74	af144e0266
@@ -1083,6 +1085,7 @@ xetex/engine/xetex_pic.rs	type uint16_t'	f5113ea4a7
 xetex/engine/xetex_scaledmath.rs	const NULL'	5531c13e02
 xetex/engine/xetex_scaledmath.rs	type int32_t'	47da50339c
 xetex/engine/xetex_shipout.rs	const NULL'	5531c13e02
+xetex/engine/xetex_shipout.rs	fn hlist_out	35a4f717b7 615b315bbf 64dea22c38
 xetex/engine/xetex_shipout.rs	fn length	75f8e0fe5d
 xetex/engine/xetex_shipout.rs	fn synctex_current	f19928677b
 xetex/engine/xetex_shipout.rs	type int32_t'	47da50339c
