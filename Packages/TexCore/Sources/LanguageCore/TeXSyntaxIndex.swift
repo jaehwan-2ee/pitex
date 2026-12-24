@@ -92,14 +92,19 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
         return proseTokens.filter { $0.lowerBound > window.lowerBound && $0.lowerBound < window.upperBound }
     }
 
-    /// Whether `range` lies inside one prose range.
-    public func isProse(_ range: Range<Int>) -> Bool {
+    /// Whether the word at `range` lies inside one prose range and is not
+    /// a piece of a word that TeX accents split, which no dictionary holds.
+    /// `units(range)` returns the lexed text's units in `range`.
+    public func isProse(_ range: Range<Int>, units: (Range<Int>) -> [UInt16]) -> Bool {
         let window = proseWindow
         let index = Self.firstIndex(in: proseTokens, atOrAfter: range.lowerBound + 1, \.lowerBound) - 1
         guard index >= 0 else { return false }
         let token = proseTokens[index]
-        return token.lowerBound > window.lowerBound && token.lowerBound < window.upperBound
-            && range.upperBound <= token.upperBound
+        guard token.lowerBound > window.lowerBound, token.lowerBound < window.upperBound,
+              range.upperBound <= token.upperBound else { return false }
+        // An accent macro and its group reach no further than this.
+        let near = max(0, range.lowerBound - 24)..<min(length, range.upperBound + 4)
+        return !ProseText.touchesAccentMacro(units(near), range.lowerBound - near.lowerBound..<range.upperBound - near.lowerBound)
     }
 
     /// Prose starts after the last `\begin{document}` before the first

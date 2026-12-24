@@ -279,12 +279,16 @@ impl ProseText {
             let mut open = l - 1;
             while open > limit {
                 open -= 1;
-                if matches!(bytes[open], b'\n' | b'\r' | b' ') {
+                if matches!(bytes[open], b'\n' | b'\r') {
                     break;
                 }
                 if bytes[open] == b'{' {
-                    // `{\"o}` style: accent symbol right after `{`.
-                    if open + 2 < l && bytes[open + 1] == b'\\' && is_accent_sym(bytes[open + 2]) {
+                    // `{\"o}` or `{\c c}` style: accent macro right after `{`.
+                    if open + 3 < l
+                        && bytes[open + 1] == b'\\'
+                        && (is_accent_sym(bytes[open + 2])
+                            || is_accent_cmd(bytes[open + 2]) && matches!(bytes[open + 3], b'{' | b' '))
+                    {
                         return true;
                     }
                     // `\"{o}` or `\c{c}` style: accent macro right before `{`.
@@ -298,11 +302,15 @@ impl ProseText {
                 }
             }
         }
-        // `na\"\i ve`: space(s) after `\i` or `\j` preceded by an accent symbol.
         let mut s = l;
         while s > 0 && bytes[s - 1] == b' ' {
             s -= 1;
         }
+        // `Fran\c cois`: space(s) after an accent command.
+        if s < l && s >= 2 && is_accent_cmd(bytes[s - 1]) && odd_backslashes(s - 1) {
+            return true;
+        }
+        // `na\"\i ve`: space(s) after `\i` or `\j` preceded by an accent symbol.
         if s < l
             && s >= 4
             && matches!(bytes[s - 1], b'i' | b'j')
