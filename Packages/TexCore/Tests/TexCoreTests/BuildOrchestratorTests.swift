@@ -1621,6 +1621,8 @@ final class BuildOrchestratorTests: XCTestCase {
             ("the command changed to the folder", "sub/", ["main.pdf": 500], upToDate("main.pdf"), nil),
             ("copied from the build folder", "", ["build/main.pdf": 50], upToDate("build/main.pdf"), nil),
             ("the source is newer than the PDF", "", ["main.tex": 10, "paper.pdf": 0], "Output written on paper.pdf (1 page, 8 bytes).\n", "paper.pdf"),
+            ("this document died without a PDF", "", ["supplement.pdf": 0],
+             "!  ==> Fatal error occurred, no output PDF file produced!\nOutput written on supplement.pdf (1 page, 8 bytes).\n", "supplement.pdf"),
             ("a chapter is newer than the PDF", "", ["main.fls": 50, "ch/a.tex": 10, "paper.pdf": 0], "Output written on paper.pdf (1 page, 8 bytes).\n", "paper.pdf"),
             ("the new PDF went to another folder", "", ["main.tex": 10, "build/main.pdf": 0], "Output written on build/main.pdf (1 page, 8 bytes).\n", "build/main.pdf"),
         ] as [(String, String, [String: Double], String, String?)] {
@@ -1659,6 +1661,7 @@ final class BuildOrchestratorTests: XCTestCase {
              "Latexmk: All targets (aux/main.xdv main.pdf) are up-to-date\n", both),
             ("BibTeX was skipped", "", 6, .latexmk,
              "This is pdfTeX, Version 3.14 (TeX Live 2023)\n(./main.tex)\nTranscript written on main.log.\nLatexmk: All targets (main.pdf) are up-to-date\n", Array(both.prefix(2))),
+            ("latexmk went by way of DVI", "", 6, .latexmk, nothingToDo.replacingOccurrences(of: "(main.pdf)", with: "(main.dvi main.ps main.pdf)"), both),
             ("logs of other sources", "", 7, .latexmk, nothingToDo, []),
         ] as [(String, String, Int, BuildToolStage, String, [String])] {
             let fixture = try Fixture()
@@ -1691,6 +1694,30 @@ final class BuildOrchestratorTests: XCTestCase {
             XCTAssertEqual(outcome.issues.map(\.message), expected, name)
             XCTAssertEqual(outcome.issues.map(\.file), expected.map { $0 == citation ? "main.tex" : $0 == both[0] ? "refs.bib" : nil }, name)
         }
+    }
+
+    /// R12M-09: `cd sub && latexmk main.tex` finds nothing to do for the paper in
+    /// `sub`; the logs of another `main.tex`, in the project folder, are not its.
+    func testLogsOfAnotherPaperAreNotRead() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        for (folder, line) in [("", 3), ("sub/", 5)] {
+            let directory = fixture.root.appendingPathComponent(folder)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for (file, text) in [
+                "main.tex": "source", "main.pdf": "%PDF-\(line)",
+                "main.fdb_latexmk": "# Fdb version 4\n[\"pdflatex\"] 0 \"main.tex\" \"main.pdf\" \"main\" 0 0\n  \"main.tex\" 0 6 c0ffee \"\"\n  (generated)\n  \"main.log\"\n",
+                "main.log": "This is pdfTeX, Version 3.14 (TeX Live 2023)\n(./main.tex\n\nLaTeX Warning: Reference `r' on page 1 undefined on input line \(line).\n\n)\n",
+            ] { try Data(text.utf8).write(to: directory.appendingPathComponent(file)) }
+        }
+        let target = try BuildTarget(projectRoot: fixture.root, sourcePath: "sub/main.tex", outputPDFPath: "sub/main.pdf", declaredGeneratedPaths: ["sub/main.pdf"])
+        let log = chunk("Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n")
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [.success(chunks: [log], pdf: nil)]))
+        let authority = try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "Test-approved custom build")
+        let command = try LoginShellCommandPlan(shellExecutable: "/bin/sh", command: "cd sub && latexmk -pdf main.tex", authority: authority)
+        try await orchestrator.select(target: target, pipeline: .custom(command))
+        let outcome = try await orchestrator.build(id: try BuildID(rawValue: "sub"))
+        XCTAssertEqual(outcome.issues.map { "\($0.file ?? "-"):\($0.line ?? 0)" }, ["sub/main.tex:5"])
     }
 
     /// R12M-10: the build ends with what the last run of the document said, and

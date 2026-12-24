@@ -2840,6 +2840,8 @@ struct ActiveBuild {
     log_carry: HashMap<BuildLogChannel, Vec<u8>>,
     /// TeX said it wrote no pages: an unchanged PDF is then the old paper.
     no_pages: bool,
+    /// A TeX run ended at a fatal error: a PDF this build did not touch may be the one it was to make.
+    lost_pdf: bool,
     /// Lowercased end of the log so far, so `NO_PAGES` split across chunks is found.
     log_tail: String,
     /// Line buffer for detecting `Output written on <path>` and latexmk aux moves.
@@ -3077,6 +3079,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 event_handler,
                 log_carry: HashMap::new(),
                 no_pages: false,
+                lost_pdf: false,
                 log_tail: String::new(),
                 output_scan_line: String::new(),
                 log_directory: LogDirectory::new(&target.project_root, &target.project_root, &target.project_root),
@@ -3310,7 +3313,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             (
                 active.is_some_and(|a| a.no_pages),
                 active.is_some_and(|a| a.latexmk_up_to_date),
-                active.and_then(|a| output_elsewhere(&a.reported_outputs, &output_url, &preexisting, &target, started)),
+                active.and_then(|a| output_elsewhere(&a.reported_outputs, a.lost_pdf, &output_url, &preexisting, &target, started)),
             )
         };
         // Only these two cases ask, and the PDF is already in `read`.
@@ -3557,15 +3560,24 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
     /// latexmk runs only the tools whose files changed. What the others said is
     /// in the logs of their last run, which describe the same sources (R12M-09).
     fn read_logs_of_skipped_tools(&self, id: &BuildID, target: &BuildTarget, pipeline: &BuildPipeline) {
-        let runs = match self.state.lock().unwrap().active.as_mut() {
-            Some(active) if active.id == *id && !active.cancellation_requested => std::mem::take(&mut active.latexmk_runs),
+        let (runs, launch) = match self.state.lock().unwrap().active.as_mut() {
+            Some(active) if active.id == *id && !active.cancellation_requested => {
+                (std::mem::take(&mut active.latexmk_runs), active.log_directory.launch.clone())
+            }
             _ => return,
         };
+        let output = target.url(&target.output_pdf_path).unwrap_or_default();
         let command = match pipeline {
             BuildPipeline::Custom(plan) => Some(plan.command.as_str()),
             BuildPipeline::Stages(_) => None,
         };
-        for run in runs {
+        for mut run in runs {
+            // `cd sub && latexmk main.tex` names `main.pdf` in a folder the log
+            // does not tell; another paper's logs may lie where it started.
+            let pdf = Path::new(&run.pdf_path);
+            if run.directory == launch && pdf.is_relative() && output.ends_with(pdf) {
+                run.directory = output.ancestors().nth(pdf.components().count()).unwrap_or(&launch).to_path_buf();
+            }
             let auxiliary = auxiliary_directory(command, &[&run.directory, &target.project_root]);
             for log in run.logs_of_skipped_tools(auxiliary) {
                 let is_small = std::fs::metadata(&log).is_ok_and(|m| m.is_file() && m.len() <= MAX_BUILD_PDF_BYTES);
@@ -4404,8 +4416,9 @@ fn scan_build_output_line(active: &mut ActiveBuild, line: &str) {
     if let Some((name, _)) = trimmed.strip_prefix("Output written on ").and_then(|rest| rest.rsplit_once(" (")) {
         report(name);
     } else if let Some((targets, _)) = trimmed.strip_prefix("Latexmk: All targets (").and_then(|rest| rest.split_once(") are up-to-date")) {
-        // `main.pdf`, or `aux/main.xdv main.pdf`.
+        // `main.pdf`, `aux/main.xdv main.pdf`, or `main.dvi main.ps main.pdf`.
         let (intermediate, name) = targets.split_once(".xdv ").map_or((None, targets), |(xdv, pdf)| (Some(xdv), pdf));
+        let name = [".dvi ", ".ps "].iter().fold(name, |name, made| name.split_once(made).map_or(name, |(_, pdf)| pdf));
         report(name);
         active.latexmk_runs.push(LatexmkRun {
             directory: active.log_directory.current.clone(),
@@ -4420,6 +4433,9 @@ fn scan_build_output_line(active: &mut ActiveBuild, line: &str) {
             let name = last_component(name.trim_matches('"'));
             active.shown_logs.insert(if end == ".aux" { format!("{name}.blg") } else { name.to_string() });
         }
+    }
+    if trimmed.ends_with("no output PDF file produced!") {
+        active.lost_pdf = true;
     }
     if trimmed.starts_with("Latexmk: Nothing to do for ") {
         active.latexmk_up_to_date = true;
@@ -4438,6 +4454,7 @@ fn last_component(path: &str) -> &str {
 /// and find this one up to date (R12M-08).
 fn output_elsewhere(
     reported: &[(String, PathBuf)],
+    lost_pdf: bool,
     output_url: &Path,
     found: &PdfSnapshot,
     target: &BuildTarget,
@@ -4469,7 +4486,7 @@ fn output_elsewhere(
         return None;
     }
     // Another document's PDF: this one may still be older than its sources.
-    if url.file_name() != output.file_name() && !has_newer_source(current, &output, target) {
+    if url.file_name() != output.file_name() && !lost_pdf && !has_newer_source(current, &output, target) {
         return None;
     }
     Some(url)

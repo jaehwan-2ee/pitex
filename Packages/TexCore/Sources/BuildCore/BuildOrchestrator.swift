@@ -810,7 +810,13 @@ public actor BuildOrchestrator {
         guard let runs = active?.latexmkRuns, !runs.isEmpty, active?.cancellationRequested == false else { return }
         var command: String?
         if case let .custom(plan) = pipeline { command = plan.command }
-        for run in runs {
+        let launch = active?.logDirectory.launch, output = try? target.url(for: target.outputPDFPath)
+        for var run in runs {
+            // `cd sub && latexmk main.tex` names `main.pdf` in a folder the log
+            // does not tell; another paper's logs may lie where it started.
+            if run.directory == launch, !run.pdfPath.hasPrefix("/"), let output, output.path.hasSuffix("/" + run.pdfPath) {
+                run.directory = URL(fileURLWithPath: String(output.path.dropLast(run.pdfPath.count)), isDirectory: true)
+            }
             let auxiliary = LatexmkRun.auxiliaryDirectory(command: command, settingsIn: [run.directory, target.projectRoot])
             for log in run.logsOfSkippedTools(auxiliaryDirectory: auxiliary) {
                 guard let read = FileStamp.readFollowingLinks(log, maxBytes: Self.maxBuildPDFBytes), let data = read.data else { continue }
@@ -840,7 +846,8 @@ public actor BuildOrchestrator {
         if current.modified > elsewhere.stamp.modified { return nil }
         if let bytes = found.bytes, (try? Data(contentsOf: elsewhere.url)) == bytes { return nil }
         // Another document's PDF: this one may still be older than its sources.
-        if elsewhere.url.lastPathComponent != output.lastPathComponent, !hasNewerSource(than: current, output: output, target: target) { return nil }
+        if elsewhere.url.lastPathComponent != output.lastPathComponent, active?.lostPDF != true,
+           !hasNewerSource(than: current, output: output, target: target) { return nil }
         return elsewhere.url
     }
 
@@ -921,6 +928,7 @@ public actor BuildOrchestrator {
     private func scanProvenanceLine(_ line: String) {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.lowercased().contains("no pages of output.") { active?.noPages = true }
+        if trimmed.hasSuffix("no output PDF file produced!") { active?.lostPDF = true }
         if trimmed.hasPrefix("Latexmk: Nothing to do for ") { active?.latexmkUpToDate = true }
         active?.logDirectory.read(line)
         guard let directory = active?.logDirectory else { return }
@@ -935,12 +943,15 @@ public actor BuildOrchestrator {
         if trimmed.hasPrefix(written), let end = trimmed.range(of: " (", options: .backwards) {
             report(trimmed[..<end.lowerBound].dropFirst(written.count))
         } else if trimmed.hasPrefix(finished), let end = trimmed.range(of: ") are up-to-date") {
-            // `main.pdf`, or `aux/main.xdv main.pdf`.
+            // `main.pdf`, `aux/main.xdv main.pdf`, or `main.dvi main.ps main.pdf`.
             var name = trimmed[..<end.lowerBound].dropFirst(finished.count)
             var auxiliaryDirectory: String?
             if let intermediate = name.range(of: ".xdv ") {
                 auxiliaryDirectory = (String(name[..<intermediate.lowerBound]) as NSString).deletingLastPathComponent
                 name = name[intermediate.upperBound...]
+            }
+            for made in [".dvi ", ".ps "] {
+                if let intermediate = name.range(of: made) { name = name[intermediate.upperBound...] }
             }
             report(name)
             let run = LatexmkRun(directory: directory.current, pdfPath: String(name), auxiliaryDirectory: auxiliaryDirectory, shownLogs: active?.shownLogs ?? [])
@@ -1570,6 +1581,8 @@ public actor BuildOrchestrator {
         var logDirectory: LogDirectory
         /// TeX said it wrote no pages.
         var noPages = false
+        /// A TeX run ended at a fatal error: a PDF this build did not touch may be the one it was to make.
+        var lostPDF = false
         /// The PDFs TeX and latexmk named in the log, as named and in full.
         var reportedOutputs: [(path: String, url: URL)] = []
         /// The documents latexmk finished, and the logs shown since the last one.
@@ -1599,7 +1612,7 @@ public actor BuildOrchestrator {
 /// A document latexmk finished: it prints `All targets (main.pdf) are
 /// up-to-date` after it built one, and after it found nothing to do.
 struct LatexmkRun: Sendable {
-    let directory: URL
+    var directory: URL
     let pdfPath: String
     /// Where XeLaTeX's `.xdv` is, which is with the logs.
     let auxiliaryDirectory: String?

@@ -2558,7 +2558,8 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
     let now = std::time::SystemTime::now();
     // Files with their age in seconds; the source is 100 and its PDF 50 seconds old.
     type Case<'a> = (&'a str, &'a str, &'a [(&'a str, u64)], String, Option<&'a str>);
-    let cases: [Case; 8] = [
+    let died = "!  ==> Fatal error occurred, no output PDF file produced!\n".to_string();
+    let cases: [Case; 9] = [
         ("another document was built", "", &[("supplement.pdf", 0)], written("supplement.pdf"), None),
         ("both are up to date", "", &[("supplement.pdf", 40)], up_to_date("main.pdf") + &up_to_date("supplement.pdf"), None),
         (
@@ -2571,6 +2572,7 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
         ("the command changed to the folder", "sub/", &[("main.pdf", 500)], up_to_date("main.pdf"), None),
         ("copied from the build folder", "", &[("build/main.pdf", 50)], up_to_date("build/main.pdf"), None),
         ("the source is newer than the PDF", "", &[("main.tex", 10), ("paper.pdf", 0)], written("paper.pdf"), Some("paper.pdf")),
+        ("this document died without a PDF", "", &[("supplement.pdf", 0)], died + &written("supplement.pdf"), Some("supplement.pdf")),
         (
             "a chapter is newer than the PDF",
             "",
@@ -2631,11 +2633,13 @@ fn logs_of_tools_latexmk_skipped_keep_their_issues() {
     let both = [("Repeated entry", Some("refs.bib")), ("(There was 1 error message)", None), (citation, Some("main.tex"))];
     let pdftex = "This is pdfTeX, Version 3.14 (TeX Live 2023)\n(./main.tex)\nTranscript written on main.log.\nLatexmk: All targets (main.pdf) are up-to-date\n";
     let xelatex = "Latexmk: All targets (aux/main.xdv main.pdf) are up-to-date\n";
+    let dvi = "Latexmk: All targets (main.dvi main.ps main.pdf) are up-to-date\n";
     for (name, folder, source_size, stage, log, expected) in [
         ("nothing to do", "", 6, BuildToolStage::Latexmk, nothing_to_do, &both[..]),
         ("the logs lie in $aux_dir", "aux/", 6, BuildToolStage::Latexmk, nothing_to_do, &both[..]),
         ("XeLaTeX names the folder of the logs", "aux/", 6, BuildToolStage::LatexmkXeLaTeX, xelatex, &both[..]),
         ("BibTeX was skipped", "", 6, BuildToolStage::Latexmk, pdftex, &both[..2]),
+        ("latexmk went by way of DVI", "", 6, BuildToolStage::Latexmk, dvi, &both[..]),
         ("logs of other sources", "", 7, BuildToolStage::Latexmk, nothing_to_do, &[]),
     ] {
         let fixture = Fixture::new(&[]);
@@ -2670,6 +2674,53 @@ fn logs_of_tools_latexmk_skipped_keep_their_issues() {
         let issues: Vec<_> = outcome.issues.iter().map(|issue| (issue.message.as_str(), issue.file.as_deref())).collect();
         assert_eq!(issues, expected, "{name}");
     }
+}
+
+/// R12M-09: `cd sub && latexmk main.tex` finds nothing to do for the paper in
+/// `sub`; the logs of another `main.tex`, in the project folder, are not its.
+#[test]
+fn logs_of_another_paper_are_not_read() {
+    let fixture = Fixture::new(&[]);
+    for (folder, line) in [("", 3), ("sub", 5)] {
+        let directory = fixture.root.join(folder);
+        std::fs::create_dir_all(&directory).unwrap();
+        for (file, text) in [
+            ("main.tex", "source".to_string()),
+            ("main.pdf", format!("%PDF-{line}")),
+            (
+                "main.fdb_latexmk",
+                r#"# Fdb version 4
+["pdflatex"] 0 "main.tex" "main.pdf" "main" 0 0
+  "main.tex" 0 6 c0ffee ""
+  (generated)
+  "main.log"
+"#
+                .to_string(),
+            ),
+            (
+                "main.log",
+                format!("This is pdfTeX, Version 3.14 (TeX Live 2023)\n(./main.tex\n\nLaTeX Warning: Reference `r' on page 1 undefined on input line {line}.\n\n)\n"),
+            ),
+        ] {
+            std::fs::write(directory.join(file), text).unwrap();
+        }
+    }
+    let target = BuildTarget::new(&fixture.root, "sub/main.tex", "sub/main.pdf", HashSet::from(["sub/main.pdf".to_string()]), None).unwrap();
+    let command = LoginShellCommandPlan::new(
+        "/bin/sh",
+        "cd sub && latexmk -pdf main.tex",
+        WorkingDirectoryPolicy::ProjectRoot,
+        EnvironmentPolicy::Inherit { overrides: Default::default() },
+        ShellAuthority::new(ShellAuthoritySource::UserConfiguration, true, "Test-approved custom build").unwrap(),
+    )
+    .unwrap();
+    let log = "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n";
+    let fake = FakeExecutor::new(vec![Behavior::Success { chunks: vec![chunk(log, BuildLogChannel::StandardOutput)], pdf: None }]);
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+    orchestrator.select(target, BuildPipeline::Custom(command)).unwrap();
+    let outcome = orchestrator.build(BuildID::new("sub").unwrap(), EventRecorder::new().handler()).unwrap();
+    let places: Vec<_> = outcome.issues.iter().map(|issue| (issue.file.as_deref(), issue.line)).collect();
+    assert_eq!(places, [(Some("sub/main.tex"), Some(5))]);
 }
 
 /// R12M-10: the build ends with what the last run of the document said, and

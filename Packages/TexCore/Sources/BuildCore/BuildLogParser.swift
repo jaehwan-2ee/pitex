@@ -757,7 +757,7 @@ public struct BuildLogParser: Sendable {
 /// The folder a command's log names relative paths from.
 struct LogDirectory: Sendable {
     private let projectRoot: URL
-    private let launch: URL
+    let launch: URL
     private(set) var current: URL
 
     init(projectRoot: URL, current: URL, launch: URL? = nil) {
