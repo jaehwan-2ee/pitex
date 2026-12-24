@@ -342,6 +342,16 @@ fn undrawable_figures(bin: &Path, work: &Path) -> Result<()> {
             }
         }
         println!("PASS: undrawable figures are skipped for {program}");
+        // Deleted while TeX is on its way to the figure: an error, not the end of the session.
+        let count = "\\count1=4000000 \\loop\\ifnum\\count1>0 \\advance\\count1-1 \\repeat ";
+        let slow = source("figure.pdf").replace("Before.", count);
+        session.send(&json!({"op":"update","generation":8,"files":[{"path":root.join("main.tex"),"text":&slow}],"closed":[]}))?;
+        std::thread::sleep(Duration::from_millis(300));
+        fs::remove_file(root.join("figure.pdf"))?;
+        session.wait_published(8, TIMEOUT)?;
+        fs::copy(work.join("figure.pdf"), root.join("figure.pdf"))?;
+        preview(&mut session, &root, 9, &slow.replace("GENERATION", "9"))?;
+        println!("PASS: a figure deleted meanwhile keeps the session for {program}");
     }
     Ok(())
 }

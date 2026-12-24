@@ -1418,24 +1418,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                                     ::core::ptr::null_mut::<stat>(),
                                 );
                             }
-                            if fs_path.is_null() {
-                                if (*e).edit_data.is_null() {
-                                    fprintf(
-                                        __stderrp,
-                                        b"Aborting from driver/engine_tex.c:591\npath: %s\nmode:%c\n\0"
-                                            as *const u8 as *const ::core::ffi::c_char,
-                                        open_path,
-                                        if (*q).tag as ::core::ffi::c_uint
-                                            == Q_OPRD as ::core::ffi::c_int as ::core::ffi::c_uint
-                                        {
-                                            'r' as i32
-                                        } else {
-                                            'w' as i32
-                                        },
-                                    );
-                                    print_backtrace();
-                                    abort();
-                                }
+                            if fs_path.is_null() && !(*e).edit_data.is_null() {
                                 (*e).saved.level = FILE_READ;
                                 memset(
                                     &raw mut (*e).fs_stat as *mut ::core::ffi::c_void,
@@ -1447,8 +1430,13 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                                 if fs_path == open_path {
                                     fs_path = (*e).path;
                                 }
-                                let mut data: *mut tbuf = tbuf_read_file(fs_path);
+                                // Null: deleted since the last scan, which had read it.
+                                let mut data: *mut tbuf = if fs_path.is_null() { ::core::ptr::null_mut() } else { tbuf_read_file(fs_path) };
                                 if data.is_null() {
+                                    // As scan_entry leaves a missing file, to see when it is back.
+                                    tbuf_drop((*e).fs_data);
+                                    (*e).fs_data = ::core::ptr::null_mut::<tbuf>();
+                                    (*e).fs_stat.st_ino = 0;
                                     log_filecell((*self_0).log, cell);
                                     (*cell).entry = ::core::ptr::null_mut::<fileentry_t>();
                                     record_seen(self_0, e, INT_MAX, (*q).time);
