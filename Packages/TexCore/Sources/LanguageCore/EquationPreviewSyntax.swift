@@ -335,6 +335,8 @@ private struct Scanner {
             if let (contentStart, contentEnd, end) = balancedGroup() {
                 appendInclude(identifier(contentStart, contentEnd), at: start)
                 i = end
+            } else if string(nameStart, nameEnd) == "input" {
+                bareInputName(at: start)
             }
         case .importFile, .subimport:
             skipInterArgumentSpace()
@@ -357,6 +359,23 @@ private struct Scanner {
             i = end
         case .par, .textArgument: break
         }
+    }
+
+    /// The primitive's `\input macros`: the name runs to white space, `%`,
+    /// `\` or a brace, and quotes, which TeX drops, keep a space in it.
+    mutating func bareInputName(at start: Int) {
+        var name: [UInt8] = []
+        var quoted = false
+        loop: while i < count {
+            switch b[i] {
+            case 0x22: quoted.toggle()
+            case space where !quoted, tab where !quoted: break loop
+            case newline, carriageReturn, percent, backslash, lbrace, rbrace: break loop
+            default: name.append(b[i])
+            }
+            i += 1
+        }
+        appendInclude(String(decoding: name, as: UTF8.self), at: start)
     }
 
     mutating func appendInclude(_ target: String, at offset: Int) {
