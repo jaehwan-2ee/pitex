@@ -1800,10 +1800,9 @@ final class WorkspaceModel: ObservableObject {
             // Only a file of this project activates; opening anything else
             // would reload the workspace and stop the agent.
             coordinator.openFile = { [weak self] url, line in
-                guard let self else { return }
-                // The agent may report /private/tmp/... for a project opened as /tmp/...
-                let target = url.resolvingSymlinksInPath()
-                guard let file = self.projectFile(resolvedTo: target) else { return }
+                // The agent may report /private/tmp/... for a project opened as /tmp/..., or a Korean
+                // name composed where the disk has it decomposed (R12M-43).
+                guard let self, let file = self.matchingProjectFile(for: url) else { return }
                 Task {
                     await self.activateDocument(file)
                     // A newer load can overtake this one: jump only in the file asked for.

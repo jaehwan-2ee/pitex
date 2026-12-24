@@ -54,6 +54,31 @@ final class AgentTurnStateTests: XCTestCase {
         XCTAssertEqual(AgentErrorCode.cliName(provider: "apple-fm"), "Apple Foundation Models")
     }
 
+    /// R12M-44: what a bridge sends for the turn New chat cut off leaves nothing in the new chat.
+    func testEventsOfTheTurnNewChatCutOffDoNotReachTheNewChat() {
+        func step(_ type: String, newChat: Bool = true) -> AgentLeftTurn.Step { AgentLeftTurn.step(eventType: type, newChat: newChat) }
+        for newChat in [true, false] {
+            for type in ["message_start", "message_update", "message_end", "turn_end", "tool_execution_update", "todo_update",
+                         "auto_retry_start", "auto_retry_end", "compaction_start", "compaction_end"] {
+                XCTAssertEqual(step(type, newChat: newChat), .drop, type)
+            }
+            XCTAssertEqual(step("agent_start", newChat: newChat), .started)
+            XCTAssertEqual(step("agent_end", newChat: newChat), .ended, "Stop goes away, and the files it wrote are read")
+            XCTAssertEqual(step("tool_execution_start", newChat: newChat), .tool)
+            XCTAssertEqual(step("tool_execution_end", newChat: newChat), .tool)
+            XCTAssertEqual(step("approval_request", newChat: newChat), .deny, "no card asks for a chat that is gone")
+            // The answers and what is not a turn's go on.
+            for type in ["response", "mode_changed", "backend_reconnected", "extension_ui_request", "extension_error", "approval_resolved"] {
+                XCTAssertEqual(step(type, newChat: newChat), .handle, type)
+            }
+        }
+        // A backend that loads a History row reports that chat's usage, and the lost line can be its messages.
+        XCTAssertEqual(step("usage_update"), .drop)
+        XCTAssertEqual(step("usage_update", newChat: false), .handle)
+        XCTAssertEqual(step("line_too_long"), .ended)
+        XCTAssertEqual(step("line_too_long", newChat: false), .handle)
+    }
+
     func testRetryPayloadKeepsTheImages() throws {
         let image = try AgentImage(name: "a.png", mimeType: "image/png", data: Data([1, 2, 3]), attached: 0)
         let payload = AgentRetryPayload(text: "fix the bib", images: [image])

@@ -142,6 +142,14 @@ struct AgentPanel: View {
                 coordinator.pendingComposerInsertion = nil
             }
         }
+        // `initial`: a message can come back while another console tab hides the panel.
+        .onChange(of: coordinator.returnedDraft, initial: true) { _, returned in
+            if let returned {
+                draft = AgentComposer.returned(returned, to: draft)
+                draftSelection = nil
+                coordinator.returnedDraft = nil
+            }
+        }
         .onChange(of: coordinator.composerReplacement) { _, replacement in
             // A forked or rewound prompt, or a quoted chat, replaces the draft.
             if let replacement {
@@ -277,7 +285,7 @@ struct AgentPanel: View {
             Image(systemName: "trash")
         }
         .buttonStyle(.borderless)
-        .disabled(coordinator.connection != .ready)
+        // Also with no agent up (it crashed): the next one then starts a new chat.
         .help(String(localized: "assistant.clear"))
         .accessibilityIdentifier("pitex.agent.newSession")
 
@@ -627,8 +635,7 @@ struct AgentPanel: View {
                     }
                     queueButton("pencil", "assistant.queue.edit", item) {
                         if let taken = coordinator.takeQueued(item.id) {
-                            let rest = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            draft = rest.isEmpty ? taken.text : taken.text + "\n" + draft
+                            draft = AgentComposer.returned(taken.text, to: draft)
                             draftSelection = nil
                             composerFocused = true
                         }
@@ -1813,11 +1820,16 @@ private struct AgentApprovalCard: View {
             .frame(maxHeight: 220)
             .fixedSize(horizontal: false, vertical: true)
         } else if !approval.detail.isEmpty {
-            Text(verbatim: approval.detail)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(6)
-                .textSelection(.enabled)
+            // Whole and scrollable too: an MCP call lists every argument.
+            ScrollView {
+                Text(verbatim: approval.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 220)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
