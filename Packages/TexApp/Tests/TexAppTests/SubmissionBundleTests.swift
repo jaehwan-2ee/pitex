@@ -1168,12 +1168,14 @@ final class SubmissionBundleTests: XCTestCase {
                 }
             }
         }
-        // A REVTeX bibliography changes catcodes for its own addresses only.
-        let root = try project([("main.tex", "Text % note\n\\input{list.bbl}\n"), ("list.bbl", "\\def\\x{\\catcode`\\%12\\relax}\n")])
-        let main = root.appendingPathComponent("main.tex")
-        let bundle = entries(try SubmissionBundle.bundleEntries(
-            root: root, main: main, files: [main, root.appendingPathComponent("list.bbl")], flattened: nil, bbl: nil))
-        XCTAssertEqual(bundle["main.tex"], "Text %\n\\input{list.bbl}\n")
+        // A REVTeX bibliography changes catcodes for its own addresses only, and a Matplotlib figure inside each label.
+        for (name, text) in [("list.bbl", "\\def\\x{\\catcode`\\%12\\relax}\n"), ("plot.pgf", "{\\catcode`\\%=\\active\\def%{\\%}50\\%}%\n")] {
+            let root = try project([("main.tex", "Text % note\n\\input{\(name)}\n"), (name, text)])
+            let main = root.appendingPathComponent("main.tex")
+            let bundle = entries(try SubmissionBundle.bundleEntries(
+                root: root, main: main, files: [main, root.appendingPathComponent(name)], flattened: nil, bbl: nil))
+            XCTAssertEqual(bundle, ["main.tex": "Text %\n\\input{\(name)}\n", name: text])
+        }
     }
 
     /// R12M-06: a copy of a style TeX's own tree has (algorithm2e, revtex)

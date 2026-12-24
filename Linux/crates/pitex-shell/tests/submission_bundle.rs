@@ -2367,6 +2367,15 @@ fn export_strips_no_comment_when_a_percent_may_print() {
             }
         }
     }
+    // A Matplotlib figure changes catcodes inside each label only.
+    let figure = "{\\catcode`\\%=\\active\\def%{\\%}50\\%}%\n";
+    let main_text = "\\documentclass{article}\n\\begin{document}\nText % note\n\\input{plot.pgf}\n\\end{document}\n";
+    let (dir, main) = project("matplotlib-figure", &[("main.tex", main_text), ("plot.pgf", figure)]);
+    let zip = dir.0.join("out.zip");
+    export(&dir.0, &main, &zip).unwrap();
+    let Some(read) = read_zip(&zip) else { return };
+    assert_eq!(read.get("plot.pgf").map(Vec::as_slice), Some(figure.as_bytes()));
+    assert_eq!(read["main.tex"], main_text.replace(" % note", " %").into_bytes());
     // A REVTeX bibliography changes catcodes for its own addresses only, and
     // BibTeX puts an address on the line after its `\href`.
     let bbl = "\\begin{thebibliography}{1}%\n\\providecommand\\@sanitize@url[0]{\\catcode`\\%12\\relax}%\n\\bibitem{a} \\href\n  {http://x.y/a%20b} {A}.\n\\end{thebibliography}\n";

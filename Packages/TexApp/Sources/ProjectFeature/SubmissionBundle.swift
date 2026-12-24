@@ -549,7 +549,7 @@ public enum SubmissionBundle {
     /// tell which `%` starts a comment, and every source must ship as written.
     /// A copy of a style TeX's own tree has says nothing about the paper: the
     /// styles of that tree change catcodes for their own use, as the `.bbl` of
-    /// a REVTeX paper does.
+    /// a REVTeX paper and each label of a Matplotlib `.pgf` figure do.
     private static func mayPrintPercent(_ files: [URL], printed: Set<URL> = [], verbatimEnvironments: Set<String>, path: String) -> Bool {
         let bodies = try? NSRegularExpression(pattern: #"\\begin\s*\{("#
             + verbatimEnvs.union(verbatimEnvironments).map(NSRegularExpression.escapedPattern).joined(separator: "|")
@@ -557,7 +557,7 @@ public enum SubmissionBundle {
         func matches(_ regex: NSRegularExpression?, _ text: String) -> Bool {
             regex?.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
         }
-        let textless = figureExtensions.union(toolOutputExtensions).union(["bib", "bst"])
+        let textless = citationFreeExtensions.union(["bib", "bst"])
         for url in files where !printed.contains(url) && !textless.contains(url.pathExtension.lowercased()) {
             guard let data = try? Data(contentsOf: url.resolvingSymlinksInPath()) else { continue }
             let text = String(decoding: data, as: UTF8.self)

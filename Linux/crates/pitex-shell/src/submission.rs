@@ -59,13 +59,14 @@ fn has_unclassifiable_comment_syntax(source: &str) -> bool {
 /// comment, in its own text or in another file's. Then only TeX can tell which
 /// `%` starts a comment, and every source must ship as written. A copy of a
 /// style TeX's own tree has says nothing about the paper: the styles of that
-/// tree change catcodes for their own use, as the `.bbl` of a REVTeX paper does.
+/// tree change catcodes for their own use, as the `.bbl` of a REVTeX paper and
+/// each label of a Matplotlib `.pgf` figure do.
 /// shortcut: a personal style also installed under TEXMFHOME counts as TeX's.
 fn may_print_percent(layout: &Layout, path_env: &str) -> bool {
     layout.members.iter().any(|(name, target)| {
         let rel = Path::new(name);
         if layout.listings.contains(name)
-            || has_extension(rel, &["bib", "bst"])
+            || has_extension(rel, &["bib", "bst", "pgf", "pdf_tex"])
             || has_extension(rel, TOOL_OUTPUT_EXTENSIONS)
             || has_extension(rel, &FIGURE_EXTENSIONS)
         {
