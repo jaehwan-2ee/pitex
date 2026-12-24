@@ -6049,10 +6049,12 @@ final class WorkspaceModel: ObservableObject {
             let liveRecorder = (try? Self.relativePath(for: main, root: root)).map {
                 root.appendingPathComponent(Self.livePDFPath(forSourcePath: $0.rawValue)).deletingPathExtension().appendingPathExtension("fls")
             }
+            // R12M-24: an SSH project's builds run on the device, whose folders may exist here too.
+            let onDevice = remote != nil
             do {
                 let (report, recorder) = try await Task.detached(priority: .userInitiated) {
                     var resolver = TeXProjectResolver()
-                    let found = resolver.submissionInputs(for: main, recorders: liveRecorder.map { [$0] } ?? [])
+                    let found = resolver.submissionInputs(for: main, recorders: liveRecorder.map { [$0] } ?? [], onDevice: onDevice)
                     let report = try SubmissionBundle.export(
                         root: root,
                         main: main,

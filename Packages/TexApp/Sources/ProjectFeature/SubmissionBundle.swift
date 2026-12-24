@@ -41,11 +41,15 @@ public enum SubmissionBundle {
         }
     }
 
+    /// What TeX itself writes, and the index and bibliography logs.
     private static let generatedRecorderExtensions: Set<String> = [
         "aux", "log", "fls", "fdb_latexmk", "toc", "lof", "lot", "out", "nav", "snm", "vrb",
-        "bbl", "bcf", "blg", "idx", "ilg", "ind", "glo", "gls", "glg", "acn", "acr", "alg",
+        "bcf", "blg", "idx", "ilg", "glo", "glg", "acn", "alg",
         "synctex", "xdv", "dvi",
     ]
+    /// What BibTeX, makeindex and makeglossaries write for TeX to read: a
+    /// bundle typeset without those programs needs it (R12M-05).
+    private static let toolOutputExtensions: Set<String> = ["bbl", "ind", "gls", "acr", "nls"]
 
     /// What the export took from the last build's recorder (`.fls`).
     public enum RecorderState: Equatable, Sendable {
@@ -71,10 +75,11 @@ public enum SubmissionBundle {
 
     /// The `INPUT` and `OUTPUT` paths of a recorder, absolute and
     /// standardized, relative ones resolved against the `PWD` line before
-    /// them. A `PWD` that is no folder here is the build device's (an SSH
-    /// project), where the build ran in the folder `root` mirrors: its paths
+    /// them. A `PWD` that is no folder here, or any when the project's builds
+    /// run `onDevice` (SSH; the same path may exist here too, R12M-24), is the
+    /// device's, where the build ran in the folder `root` mirrors: its paths
     /// move onto `root` (R11M-08).
-    private static func recorderPaths(_ fls: String, root: URL) -> (inputs: [String], outputs: Set<String>) {
+    private static func recorderPaths(_ fls: String, root: URL, onDevice: Bool) -> (inputs: [String], outputs: Set<String>) {
         let local = URL(fileURLWithPath: root.path, isDirectory: true)
         var directory = URL(fileURLWithPath: "/", isDirectory: true)
         var device: String?
@@ -91,7 +96,7 @@ public enum SubmissionBundle {
             if line.hasPrefix("PWD ") {
                 let pwd = URL(fileURLWithPath: String(line.dropFirst(4)), isDirectory: true).standardizedFileURL
                 var isDirectory: ObjCBool = false
-                if FileManager.default.fileExists(atPath: pwd.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                if !onDevice, FileManager.default.fileExists(atPath: pwd.path, isDirectory: &isDirectory), isDirectory.boolValue {
                     (directory, device) = (pwd, nil)
                 } else {
                     (directory, device) = (local, pwd.path)
@@ -105,12 +110,16 @@ public enum SubmissionBundle {
         return (inputs, outputs)
     }
 
-    /// The project files under `root` that a TeX recorder (`.fls`) lists as `INPUT`,
-    /// excluding files written as `OUTPUT` and standard generated auxiliary files.
-    public static func recordedProjectInputs(_ fls: String, root: URL) -> (inputs: [URL], missing: [URL]) {
-        let (rawInputs, outputs) = recorderPaths(fls, root: root)
-        let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
-        let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
+    /// The project files under `root`, or beside the `recorder` itself (a live
+    /// build's folder), that this TeX recorder (`.fls`) lists as `INPUT`,
+    /// excluding files written as `OUTPUT`, standard generated auxiliary files
+    /// and the paper's own `.bbl`, which `bblURL` picks.
+    public static func recordedProjectInputs(
+        _ fls: String, root: URL, recorder: URL? = nil, onDevice: Bool = false
+    ) -> (inputs: [URL], missing: [URL]) {
+        let (rawInputs, outputs) = recorderPaths(fls, root: root, onDevice: onDevice)
+        let folders = [root, recorder?.deletingLastPathComponent()].compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL }
+        let ownBBL = recorder.map { $0.deletingPathExtension().lastPathComponent + ".bbl" }
         var seen = Set<String>()
         var existing: [URL] = []
         var missing: [URL] = []
@@ -118,7 +127,8 @@ public enum SubmissionBundle {
             let url = URL(fileURLWithPath: path)
             let resolvedParent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
             let canonicalURL = resolvedParent.appendingPathComponent(url.lastPathComponent).standardizedFileURL
-            guard canonicalURL.path.hasPrefix(rootPrefix) else { continue }
+            guard folders.contains(where: { isInside(canonicalURL, directory: $0) }) else { continue }
+            if canonicalURL.lastPathComponent == ownBBL, folders.contains(where: { $0.path == resolvedParent.path }) { continue }
             let lower = canonicalURL.lastPathComponent.lowercased()
             let ext = canonicalURL.pathExtension.lowercased()
             if generatedRecorderExtensions.contains(ext) || lower.hasSuffix(".run.xml") || lower.hasSuffix(".synctex.gz") {
@@ -138,8 +148,26 @@ public enum SubmissionBundle {
     /// recorder file (`.fls`, which latexmk writes by default): each
     /// `INPUT` line, relative ones resolved against the `PWD` line before
     /// it, a device's moved onto `root` (see `recorderPaths`).
-    public static func recordedInputs(_ fls: String, root: URL) -> Set<String> {
-        Set(recorderPaths(fls, root: root).inputs)
+    public static func recordedInputs(_ fls: String, root: URL, onDevice: Bool = false) -> Set<String> {
+        Set(recorderPaths(fls, root: root, onDevice: onDevice).inputs)
+    }
+
+    /// What the bundle cannot take from `read`, the files only the
+    /// `recorder` names: a tool's output that is not here (an SSH live build
+    /// does not fetch every one), and a bibliography (multibib, chapterbib)
+    /// whose `.bib` or `.bst` in `files` changed after both BibTeX and the
+    /// build behind the `recorder` ran, so it holds the old entries. A latexmk
+    /// that needed no TeX run writes only its `.fdb_latexmk`.
+    public static func unusableToolOutputs(
+        _ read: (inputs: [URL], missing: [URL]), recorder: URL, files: [URL]
+    ) -> (absent: [URL], outdated: [URL]) {
+        let absent = read.missing.filter { toolOutputExtensions.contains($0.pathExtension.lowercased()) }
+        let entries = files.filter { ["bib", "bst"].contains($0.pathExtension.lowercased()) }.compactMap(modified).max()
+        let built = [recorder, recorder.deletingPathExtension().appendingPathExtension("fdb_latexmk")].compactMap(modified).max()
+        guard let entries, entries > built ?? .distantPast else { return (absent, []) }
+        return (absent, read.inputs.filter {
+            $0.pathExtension.lowercased() == "bbl" && entries > modified($0) ?? .distantPast
+        })
     }
 
     /// The `\graphicspath` list in force where a figure is included, as far
@@ -165,11 +193,17 @@ public enum SubmissionBundle {
         }
     }
 
-    /// `\includegraphics` (with a beamer overlay `<2->`), `\includepdf` and
-    /// an `overpic` environment read a figure; a name may hold a braced
-    /// part (`{fig.v1}.png`).
+    /// The start of a pgfplots `\addplot`, `\addplot+` or `\addplot3` up to
+    /// the keyword (`table`, `file`, `graphics`), with its options.
+    private static let addplot = #"\\addplot3?\s*\+?"# + plotOptions + #"\s*(?:plot"# + plotOptions + #"\s*)?"#
+    private static let plotOptions = #"(?:\s*\[(?:[^\[\]{}]|\{(?:[^{}]|\{[^{}]*\})*\}|\[[^\[\]]*\])*\])?"#
+
+    /// `\includegraphics` (with a beamer overlay `<2->`), `\includepdf`, an
+    /// `overpic` environment and `\addplot graphics` read a figure; a name may
+    /// hold a braced part (`{fig.v1}.png`).
     private static let includegraphicsRegex = try? NSRegularExpression(
-        pattern: #"(?:\\includegraphics\*?(?:\s*<[^>]*>)?|\\includepdf|\\begin\s*\{overpic\})(?:\s*\[[^\]]*\])?\s*\{((?:[^{}]|\{[^{}]*\})+)\}"#
+        pattern: #"(?:\\includegraphics\*?(?:\s*<[^>]*>)?|\\includepdf|\\begin\s*\{overpic\}|"# + addplot
+            + #"graphics)(?:\s*\[[^\]]*\])?\s*\{((?:[^{}]|\{[^{}]*\})+)\}"#
     )
     private static let graphicspathRegex = try? NSRegularExpression(pattern: #"\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}"#)
     private static let bracedPathRegex = try? NSRegularExpression(pattern: #"\{([^}]+)\}"#)
@@ -406,10 +440,14 @@ public enum SubmissionBundle {
     private static let glossaryRegex = try? NSRegularExpression(
         pattern: #"\\loadglsentries(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#
     )
-    /// Data files pgfplotstable and csvsimple read.
-    private static let dataRegex = try? NSRegularExpression(
-        pattern: #"\\(?:pgfplotstable(?:typeset|read)|csv(?:autotabular|reader))\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#
-    )
+    /// Data files pgfplotstable, csvsimple, pgfplots and datatool read. A
+    /// `\addplot table` with a line break or a `\` in its braces holds the
+    /// data itself, or a macro (R12M-25).
+    private static let dataRegexes = [
+        #"\\(?:pgfplotstable(?:typeset|read)|csv(?:autotabular|reader))\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#,
+        addplot + #"(?:table|file)"# + plotOptions + #"\s*(?:from\s*)?\{([^{}\\\r\n]+)\}"#,
+        #"\\DTLload(?:raw)?db"# + plotOptions + #"\s*\{[^{}]*\}\s*\{([^{}]+)\}"#,
+    ].map { try? NSRegularExpression(pattern: $0) }
 
     /// The imports, the `.sty`/`.cls`/`.bst` names, the literal names a
     /// conditional input tests, the listings, glossary files and data files
@@ -445,7 +483,7 @@ public enum SubmissionBundle {
             group(match, match.range(at: 1).location == NSNotFound ? 2 : 1)
         }
         let glossaries = (glossaryRegex?.matches(in: stripped, range: full) ?? []).map { group($0, 1) }
-        let data = (dataRegex?.matches(in: stripped, range: full) ?? []).map { group($0, 1) }
+        let data = dataRegexes.flatMap { ($0?.matches(in: stripped, range: full) ?? []).map { group($0, 1) } }
         return (imports, styles, conditionals, listings, glossaries, data)
     }
 
@@ -488,6 +526,66 @@ public enum SubmissionBundle {
             names.formUnion(declaredVerbatimEnvironments(in: String(decoding: data, as: UTF8.self)))
         }
         return names
+    }
+
+    /// What may make a `%` print where `stripComments` sees a comment: a
+    /// short verbatim character (shortvrb, fancyvrb, listings), a command or
+    /// environment that reads verbatim text (minted, newverbs, a `v` argument,
+    /// `\endverbatim` in a definition), and a new catcode for `%` (R12M-06). The
+    /// same list as `submission.rs`.
+    private static let printedPercentRegex = try? NSRegularExpression(
+        pattern: #"\\(?:(?:Make|Delete|Define|Undefine)ShortVerb|lst(?:Make|Delete)ShortInline|newmint(?:inline)?|(?:new|renew|provide)verbcommand|end(?:verbatim|Verbatim|alltt)|VerbatimEnvironment|dospecials|@sanitize)(?:[^a-zA-Z@]|$)"#
+            + #"|\\catcode\s*(?:`\\?%|37(?:[^0-9]|$)|"25(?:[^0-9A-F]|$)|'45(?:[^0-7]|$))|\\@makeother\s*\{?\s*\\%"#
+            + #"|\\(?:New|Renew|Provide|Declare)(?:DocumentCommand|DocumentEnvironment|(?:Total)?TCBox)\s*(?:\[[^\]]*\]\s*)?\{?\s*\\?[^\s{}\[\\]+\s*\}?\s*\{(?:[^{}v]|\{(?:[^{}]|\{[^{}]*\})*\})*v"#
+    )
+
+    /// A `%` between two texts on one line.
+    private static let percentInLineRegex = try? NSRegularExpression(
+        pattern: #"(?m)^[ \t]*(?:[^\\%\s]|\\.)(?:[^\\%\r\n]|\\.)*%[ \t]*\S"#
+    )
+
+    /// Whether some source among `files` may print a `%` this code would take
+    /// for a comment, in its own text or in another file's. Then only TeX can
+    /// tell which `%` starts a comment, and every source must ship as written.
+    /// A copy of a style TeX's own tree has says nothing about the paper: the
+    /// styles of that tree change catcodes for their own use, as the `.bbl` of
+    /// a REVTeX paper does.
+    private static func mayPrintPercent(_ files: [URL], printed: Set<URL> = [], verbatimEnvironments: Set<String>, path: String) -> Bool {
+        let bodies = try? NSRegularExpression(pattern: #"\\begin\s*\{("#
+            + verbatimEnvs.union(verbatimEnvironments).map(NSRegularExpression.escapedPattern).joined(separator: "|")
+            + #")\}[\s\S]*?\\end\s*\{\1\}"#)
+        func matches(_ regex: NSRegularExpression?, _ text: String) -> Bool {
+            regex?.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+        }
+        let textless = figureExtensions.union(toolOutputExtensions).union(["bib", "bst"])
+        for url in files where !printed.contains(url) && !textless.contains(url.pathExtension.lowercased()) {
+            guard let data = try? Data(contentsOf: url.resolvingSymlinksInPath()) else { continue }
+            let text = String(decoding: data, as: UTF8.self)
+            // Most sources name none of these at all.
+            guard matches(printedPercentRegex, text) else { continue }
+            let code = NSMutableString(string: stripComments(text, verbatimEnvironments: verbatimEnvironments))
+            _ = bodies?.replaceMatches(in: code, range: NSRange(location: 0, length: code.length), withTemplate: "")
+            guard matches(printedPercentRegex, blankingLiterals(code as String)) else { continue }
+            if ["sty", "cls"].contains(url.pathExtension.lowercased()), isInTeXTree(url.lastPathComponent, path: path) { continue }
+            return true
+        }
+        return false
+    }
+
+    /// Whether TeX's own tree has `name`; the search does not start in the project.
+    /// shortcut: a personal style also installed under TEXMFHOME counts as TeX's.
+    private static func isInTeXTree(_ name: String, path: String) -> Bool {
+        guard let kpsewhich = executable("kpsewhich", path: path) else { return false }
+        let process = Process()
+        process.executableURL = kpsewhich
+        process.arguments = ["-format=tex", "--", name]
+        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return false }
+        process.waitUntilExit()
+        return process.terminationStatus == 0
     }
 
     /// TeX-aware, idempotent comment stripper:
@@ -679,6 +777,26 @@ public enum SubmissionBundle {
         return String(decoding: out, as: UTF8.self)
     }
 
+    /// The folder the live preview's build of `main` writes to:
+    /// `.pitex-live/<rel-dir>/<stem>`. Both URLs are standardized.
+    private static func liveDirectory(main: URL, root: URL) -> URL {
+        var live = root.appendingPathComponent(".pitex-live", isDirectory: true)
+        let mainDir = main.deletingLastPathComponent().path
+        let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        if mainDir.hasPrefix(rootPrefix) {
+            live = live.appendingPathComponent(String(mainDir.dropFirst(rootPrefix.count)), isDirectory: true)
+        }
+        return live.appendingPathComponent(main.deletingPathExtension().lastPathComponent, isDirectory: true)
+    }
+
+    /// Where `file` lies for the paper: what a live build left in its own
+    /// folder is read beside `main` by a plain TeX run (R12M-05).
+    private static func place(of file: URL, main: URL, root: URL) -> URL {
+        let live = liveDirectory(main: main, root: root)
+        guard isInside(file, directory: live) else { return file }
+        return main.deletingLastPathComponent().appendingPathComponent(String(file.path.dropFirst(live.path.count + 1)))
+    }
+
     /// Finds the newest `<stem>.bbl` next to `main` or in
     /// `.pitex-live/<rel-dir>/<stem>/<stem>.bbl` that is not older than
     /// `main` or any input in `files` that can change it: any source the
@@ -699,15 +817,7 @@ public enum SubmissionBundle {
         }
         let stem = mainStd.deletingPathExtension().lastPathComponent
         let beside = mainStd.deletingLastPathComponent().appendingPathComponent("\(stem).bbl")
-        let mainDir = mainStd.deletingLastPathComponent().path
-        var live = rootStd.appendingPathComponent(".pitex-live", isDirectory: true)
-        if mainDir.hasPrefix(rootPrefix) {
-            let relDir = String(mainDir.dropFirst(rootPrefix.count))
-            if !relDir.isEmpty {
-                live = live.appendingPathComponent(relDir, isDirectory: true)
-            }
-        }
-        live = live.appendingPathComponent(stem, isDirectory: true).appendingPathComponent("\(stem).bbl")
+        let live = liveDirectory(main: mainStd, root: rootStd).appendingPathComponent("\(stem).bbl")
         let candidates = [beside, live].filter(insideRoot)
             .sorted { (modified($0) ?? .distantPast) > (modified($1) ?? .distantPast) }
         let inputs = [main] + files.filter { !citationFreeExtensions.contains($0.pathExtension.lowercased()) }
@@ -771,8 +881,9 @@ public enum SubmissionBundle {
     }
 
     /// What the paper reads that holds no citation: every other input in
-    /// the resolved graph counts, whatever its extension.
-    private static let citationFreeExtensions = figureExtensions.union(["pdf_tex", "pgf"])
+    /// the resolved graph counts, whatever its extension. A tool's output is
+    /// written from the sources, often after the `.bbl`.
+    private static let citationFreeExtensions = figureExtensions.union(["pdf_tex", "pgf"]).union(toolOutputExtensions)
 
     /// Reruns the program that wrote `bbl` (its `.blg` names it) on the last
     /// build's output beside it. Works in a private staging directory and returns
@@ -1127,8 +1238,9 @@ public enum SubmissionBundle {
     /// private staging directory containing only validated in-root inputs, with
     /// `TEXINPUTS=.` so external files cannot be read. Returns `nil` when
     /// confinement cannot be guaranteed, `latexpand` is unavailable, a
-    /// `.tex` source or the result is not UTF-8, or the result would still
-    /// need one of the other `.tex` files.
+    /// `.tex` source or the result is not UTF-8, a `%` may be printed text
+    /// (`mayPrintPercent`), or the paper would still need one of the other
+    /// `.tex` files, by its text or by its name.
     public static func flatten(root: URL, main: URL, files: [URL], bbl: URL?, path: String) -> String? {
         let fm = FileManager.default
         guard let exe = executable("latexpand", path: path) else { return nil }
@@ -1145,9 +1257,12 @@ public enum SubmissionBundle {
         if !inRoot.contains(mainStd) {
             inRoot.append(mainStd)
         }
+        let environments = declaredVerbatimEnvironments(in: inRoot)
+        guard !mayPrintPercent(inRoot, verbatimEnvironments: environments, path: path) else { return nil }
 
+        let places = inRoot.map { place(of: $0, main: mainStd, root: rootStd) }
         var baseDir = mainStd.deletingLastPathComponent()
-        for url in inRoot {
+        for url in places {
             while !isInside(url, directory: baseDir) {
                 let parent = baseDir.deletingLastPathComponent()
                 if !isInside(parent, directory: rootStd) && parent.path != rootStd.path {
@@ -1163,7 +1278,6 @@ public enum SubmissionBundle {
         let mainRel = String(mainStd.path.dropFirst(basePrefix.count))
         let mainRelDir = (mainRel as NSString).deletingLastPathComponent
         let mainName = mainStd.lastPathComponent
-        let environments = declaredVerbatimEnvironments(in: inRoot)
 
         var stagedTex: [(rel: String, text: String, data: Data)] = []
         for url in inRoot where url.pathExtension.lowercased() == "tex" {
@@ -1177,6 +1291,12 @@ public enum SubmissionBundle {
             guard !hasDirectiveInLiteralSpan(text, verbatimEnvironments: environments) else { return nil }
             stagedTex.append((rel, text, data))
         }
+
+        // chapterbib reads a chapter's own `.bbl` by the name of the file
+        // `\include` runs, and a flattened paper runs none.
+        let otherBBLs = places.filter { $0.pathExtension.lowercased() == "bbl" }.map { $0.deletingPathExtension().path }
+            .filter { $0 != mainStd.deletingPathExtension().path }
+        guard !stagedTex.contains(where: { otherBBLs.contains(basePrefix + ($0.rel as NSString).deletingPathExtension) }) else { return nil }
 
         let stage = fm.temporaryDirectory.appendingPathComponent("pitex-flatten-\(UUID().uuidString)", isDirectory: true)
         do {
@@ -1197,7 +1317,13 @@ public enum SubmissionBundle {
                   let bblData = try? Data(contentsOf: bblStd) else {
                 return nil
             }
-            if !isBibLaTeX(bblData: bblData, sources: stagedTex.map { ($0.rel, $0.text) }) {
+            // multibib counts the entries of the main bibliography in `\bibliography` itself.
+            // A `.bbl` with a `%` inside a line (an address: BibTeX may put it on the line after
+            // its `\href`) is not stripped with the flattened text either (R12M-06).
+            let bblText = String(decoding: bblData, as: UTF8.self)
+            let inlines = otherBBLs.isEmpty
+                && percentInLineRegex?.firstMatch(in: bblText, range: NSRange(location: 0, length: (bblText as NSString).length)) == nil
+            if inlines, !isBibLaTeX(bblData: bblData, sources: stagedTex.map { ($0.rel, $0.text) }) {
                 let target = stage.appendingPathComponent("__pitex_staged.bbl")
                 do {
                     try bblData.write(to: target)
@@ -1280,15 +1406,18 @@ public enum SubmissionBundle {
     /// files are comment-stripped, unless they are not UTF-8, which ship as
     /// they are; when `flattened` is provided, only `main` is emitted as
     /// `.tex` (stripped). A file of `listings`, which the build prints, ships
-    /// as written, whatever its suffix. Throws `UnreadableInputError` when
-    /// `main`, a file or `bbl` cannot be read, so no bundle lacks one.
+    /// as written, whatever its suffix, and so does every source when a `%`
+    /// may be printed text (`mayPrintPercent`, which asks the `kpsewhich` on
+    /// `path`). Throws `UnreadableInputError` when `main`, a file or `bbl`
+    /// cannot be read, so no bundle lacks one.
     public static func bundleEntries(
         root: URL,
         main: URL,
         files: [URL],
         flattened: String?,
         bbl: URL?,
-        listings: [URL] = []
+        listings: [URL] = [],
+        path: String = ""
     ) throws -> [(path: String, content: BundleContent)] {
         let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
         let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
@@ -1300,8 +1429,9 @@ public enum SubmissionBundle {
             .filter { $0.path.hasPrefix(rootPrefix) && !leavesRoot($0, root) }
         if !inRoot.contains(mainStd) { inRoot.append(mainStd) }
 
+        let places = inRoot.map { place(of: $0, main: mainStd, root: rootStd) }
         var baseDir = mainStd.deletingLastPathComponent()
-        for url in inRoot {
+        for url in places {
             while !isInside(url, directory: baseDir) {
                 let parent = baseDir.deletingLastPathComponent()
                 if !isInside(parent, directory: rootStd) && parent.path != rootStd.path {
@@ -1322,13 +1452,14 @@ public enum SubmissionBundle {
 
         let environments = declaredVerbatimEnvironments(in: inRoot)
         let printed = Set(listings.map(\.standardizedFileURL))
+        let asWritten = flattened == nil && mayPrintPercent(inRoot, printed: printed, verbatimEnvironments: environments, path: path)
         var map: [String: BundleContent] = [:]
         if let flattened, let rel = relativePath(for: mainStd) {
             map[rel] = .data(Data(stripComments(flattened, verbatimEnvironments: environments).utf8))
         }
 
-        for std in inRoot {
-            guard let rel = relativePath(for: std) else { continue }
+        for (std, place) in zip(inRoot, places) {
+            guard let rel = relativePath(for: place) else { continue }
             // A listing is printed as written, so it is no TeX source here (R11M-06). A flattened
             // paper that prints itself still ships the flattened main: only that one has the chapters.
             let isTeX = std.pathExtension.lowercased() == "tex"
@@ -1342,8 +1473,8 @@ public enum SubmissionBundle {
                   FileManager.default.isReadableFile(atPath: source.path) else { throw UnreadableInputError(path: rel) }
             if isTeX {
                 guard let raw = try? Data(contentsOf: source) else { throw UnreadableInputError(path: rel) }
-                // Text that is not UTF-8 (a Latin-1 chapter) ships unchanged.
-                if let text = String(data: raw, encoding: .utf8) {
+                // Text that is not UTF-8 (a Latin-1 chapter), or whose `%` may print, ships unchanged.
+                if !asWritten, let text = String(data: raw, encoding: .utf8) {
                     map[rel] = .data(Data(stripComments(text, verbatimEnvironments: environments).utf8))
                 } else {
                     map[rel] = .data(raw)
@@ -1407,7 +1538,7 @@ public enum SubmissionBundle {
             }
         }
         let flattened = flatten(root: root, main: main, files: files, bbl: bbl, path: path)
-        let entries = try bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl, listings: listings)
+        let entries = try bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl, listings: listings, path: path)
         // A link inside the root to a file outside it is left out of the bundle.
         let leaving = files.map(\.standardizedFileURL).filter { $0.path.hasPrefix(rootPrefix) && leavesRoot($0, root) }
 

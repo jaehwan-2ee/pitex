@@ -2194,3 +2194,222 @@ fn export_maps_the_device_folders_of_an_ssh_recorder_onto_the_project() {
         assert!(read.contains_key("parts/one.tex") && read.contains_key("parts/two.tex"), "{:?}", read.keys());
     }
 }
+
+/// R12M-05: what BibTeX, makeindex and makeglossaries wrote and the build read
+/// ships beside `main`, also when a live build left it in its own folder; what
+/// TeX itself wrote stays out, and the paper's own `.bbl` keeps its own rules.
+#[test]
+fn export_ships_what_the_build_read_from_bibtex_and_makeindex() {
+    for (paper, output) in [("", ""), ("paper/", "paper/"), ("", ".pitex-live/main/"), ("paper/", ".pitex-live/paper/main/")] {
+        let (dir, _) = project(
+            "tool-output",
+            &[
+                (&format!("{paper}main.tex"), "\\documentclass{article}\n\\begin{document}\n\\cite{a}\n\\bibliography{refs}\n\\end{document}\n"),
+                (&format!("{paper}refs.bib"), "@misc{a, title={A}}\n"),
+                ("other/main.ind", "not read"),
+            ],
+        );
+        let built = dir.0.join(output);
+        std::fs::create_dir_all(&built).unwrap();
+        let tools = ["s.bbl", "main.ind", "main.gls", "main.acr", "main.nls"];
+        let mut fls = format!("PWD {}\nINPUT ./main.tex\n", dir.0.join(paper).display());
+        for name in tools.iter().chain(&["main.bbl", "main.aux", "main.toc", "main.out", "main.idx"]) {
+            std::fs::write(built.join(name), format!("{name}\n")).unwrap();
+            fls += &format!("INPUT {}\n", built.join(name).display());
+        }
+        for name in ["main.aux", "main.toc", "main.out", "main.idx", "main.pdf"] {
+            fls += &format!("OUTPUT {}\n", built.join(name).display());
+        }
+        std::fs::write(built.join("main.fls"), fls).unwrap();
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &dir.0.join(format!("{paper}main.tex")), &zip).unwrap();
+        assert!(report.missing_figures.is_empty(), "{report:?}");
+        let Some(read) = read_zip(&zip) else { return };
+        let mut expected = vec!["main.bbl", "main.tex", "refs.bib"];
+        expected.extend(tools);
+        expected.sort_unstable();
+        assert_eq!(read.keys().collect::<Vec<_>>(), expected, "main in {paper:?}, built in {output:?}");
+        assert_eq!(read["s.bbl"], b"s.bbl\n");
+    }
+}
+
+/// R12M-05: the unpacked bundle prints the paper with pdfLaTeX alone, citation
+/// numbers, chapter bibliographies and index included.
+#[test]
+fn a_bundle_with_several_bibliographies_and_an_index_prints_the_paper() {
+    let bib = "@article{a,author={A. Kim},title={Alpha},journal={J},year=2020}\n@article{b,author={B. Lee},title={Beta},journal={J},year=2021}\n";
+    let cite = "\\bibliographystyle{plain}\n\\bibliography{refs}\n";
+    let multibib = format!(
+        "\\documentclass{{article}}\n\\usepackage{{multibib,makeidx}}\n\\newcites{{s}}{{Second}}\n\\makeindex\n\\begin{{document}}\nSee \\cite{{a}} and \\cites{{b}}.\\index{{word}}\n{cite}\\bibliographystyles{{plain}}\n\\bibliographys{{refs}}\n\\printindex\n\\end{{document}}\n"
+    );
+    let chapterbib = "\\documentclass{article}\n\\usepackage{chapterbib}\n\\begin{document}\n\\include{c1}\n\\include{c2}\n\\end{document}\n";
+    let (c1, c2) = (format!("One \\cite{{a}}.\n{cite}"), format!("Two \\cite{{b}}.\n{cite}"));
+    let papers: [(Vec<(&str, &str)>, &[(&str, &str)]); 2] = [
+        (vec![("refs.bib", bib), ("main.tex", &multibib)], &[("bibtex", "main"), ("bibtex", "s"), ("makeindex", "main")]),
+        (vec![("refs.bib", bib), ("main.tex", chapterbib), ("c1.tex", &c1), ("c2.tex", &c2)], &[("bibtex", "c1"), ("bibtex", "c2")]),
+    ];
+    for (sources, tools) in papers {
+        let (dir, main) = project("several-bibliographies", &sources);
+        let tex = || run(&dir.0, "pdflatex", &["-interaction=nonstopmode", "-recorder", "main.tex"]);
+        if tex().is_none() {
+            return eprintln!("skipped: pdflatex is not installed");
+        }
+        for (tool, job) in tools {
+            if run(&dir.0, tool, &[job]).is_none() {
+                return eprintln!("skipped: {tool} is not installed");
+            }
+        }
+        tex();
+        tex();
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some((text, log)) = read_zip(&zip).and_then(|read| compiled_twice(&read)) else { return };
+        assert_eq!(text, pdf_text(&dir.0.join("main.pdf")), "{log}");
+        assert!(!text.contains('?') && !log.contains("No file main.ind"), "{text}");
+    }
+}
+
+/// R12M-05: a chapter's bibliography is out of date once the `.bib` changed
+/// after both BibTeX and the last build, and Export asks for a build. One that
+/// build read and that is not here (an SSH live build) is reported.
+#[test]
+fn export_never_ships_an_outdated_second_bibliography_or_drops_one_silently() {
+    let (dir, main) = project(
+        "second-bibliography",
+        &[
+            ("main.tex", "\\documentclass{article}\n\\usepackage{chapterbib}\n\\begin{document}\n\\include{c1}\n\\end{document}\n"),
+            ("c1.tex", "One \\cite{a}. % note\n\\bibliography{refs}\n"),
+            ("refs.bib", "@misc{a, title={A}}\n"),
+            ("c1.bbl", "\\begin{thebibliography}{1}\n\\bibitem{a} A.\n\\end{thebibliography}\n"),
+        ],
+    );
+    std::fs::write(dir.0.join("main.fls"), format!("PWD {}\nINPUT ./main.tex\nINPUT ./c1.tex\nINPUT ./c1.bbl\n", dir.0.display())).unwrap();
+    let age = |name: &str, seconds: u64| {
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        std::fs::File::options().write(true).open(dir.0.join(name)).unwrap().set_modified(time).unwrap();
+    };
+    for (name, seconds) in [("main.tex", 500), ("c1.tex", 500), ("c1.bbl", 400), ("main.fls", 300), ("refs.bib", 200)] {
+        age(name, seconds);
+    }
+    let zip = dir.0.join("out.zip");
+    match export(&dir.0, &main, &zip) {
+        Err(ExportError::Failed(detail)) => assert!(detail.contains("c1.bbl") && detail.contains("Build the project"), "{detail}"),
+        other => panic!("an outdated bibliography must not ship: {other:?}"),
+    }
+    // BibTeX ran again, the build found nothing to do and renewed its
+    // recorder, or latexmk ran BibTeX for another list only.
+    std::fs::write(dir.0.join("main.fdb_latexmk"), "").unwrap();
+    for current in ["c1.bbl", "main.fls", "main.fdb_latexmk"] {
+        age("main.fdb_latexmk", 300);
+        age(current, 100);
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        assert!(read.contains_key("c1.bbl"), "{:?}", read.keys());
+        // Flattened, the paper would read `main.bbl`.
+        assert_eq!(String::from_utf8_lossy(&read["c1.tex"]), "One \\cite{a}. %\n\\bibliography{refs}\n");
+        age("c1.bbl", 400);
+        age("main.fls", 300);
+    }
+    age("refs.bib", 600);
+    std::fs::remove_file(dir.0.join("c1.bbl")).unwrap();
+    assert_eq!(export(&dir.0, &main, &zip).unwrap().missing_figures, ["c1.bbl"]);
+}
+
+/// (declaration, whether a `%` may print after it) — the same table as
+/// SubmissionBundleTests.swift.
+const PERCENT_DECLARATIONS: &[(&str, bool)] = &[
+    ("\\MakeShortVerb{\\|}", true),
+    ("\\DeleteShortVerb\\|", true),
+    ("\\DefineShortVerb[fontsize=\\small]{\\|}", true),
+    ("\\lstMakeShortInline[columns=fixed]|", true),
+    ("\\newmintinline{python}{}", true),
+    ("\\newverbcommand{\\code}{}{}", true),
+    ("\\newenvironment{code}{\\verbatim}{\\endverbatim}", true),
+    ("\\newenvironment{code}{\\small\\alltt}{\\endalltt}", true),
+    ("\\newenvironment{code}{\\VerbatimEnvironment\\begin{Verbatim}}{\\end{Verbatim}}", true),
+    ("\\AtBeginDocument{\\catcode`\\%=12 }", true),
+    ("\\catcode 37=12", true),
+    ("\\catcode\"25 12", true),
+    ("\\@makeother\\%", true),
+    ("\\def\\code{\\begingroup\\let\\do\\@makeother\\dospecials\\codeaux}", true),
+    ("\\NewDocumentCommand{\\code}{O{x} v}{\\texttt{#2}}", true),
+    ("\\DeclareTotalTCBox{\\code}{ s v }{}{#2}", true),
+    ("% \\MakeShortVerb{\\|}", false),
+    ("\\verb|\\MakeShortVerb|", false),
+    ("\\begin{verbatim}\n\\MakeShortVerb{\\|}\n\\end{verbatim}", false),
+    ("\\makeatletter\\renewcommand\\verbatim@font{\\small\\ttfamily}\\makeatother", false),
+    ("\\NewDocumentCommand{\\code}{O{v} m}{value #2}", false),
+    ("\\newcommand{\\cover}{\\catcode`\\@=11 \\verbatiminput{x}}", false),
+];
+
+/// R12M-06: with a command in any file of the paper that lets a `%` print,
+/// every source ships byte for byte; without one, comments still go.
+#[test]
+fn export_strips_no_comment_when_a_percent_may_print() {
+    let main_text = "\\documentclass{article} % note\n\\usepackage{pitexdefs}\n\\input{defs}\n\\begin{document}\n\\input{ch}\n\\end{document}\n";
+    let chapter = "Type |50 % done| and more. % note\n% whole line\n";
+    for (declaration, prints) in PERCENT_DECLARATIONS {
+        for holder in ["pitexdefs.sty", "defs.tex"] {
+            let mut sources = vec![("main.tex", main_text), ("ch.tex", chapter), ("pitexdefs.sty", "\n"), ("defs.tex", "\n")];
+            let text = format!("{declaration}\n");
+            sources.push((holder, &text));
+            let (dir, main) = project("printed-percent", &sources);
+            let zip = dir.0.join("out.zip");
+            export(&dir.0, &main, &zip).unwrap();
+            let Some(read) = read_zip(&zip) else { return };
+            if *prints {
+                for name in ["main.tex", "ch.tex", "pitexdefs.sty", "defs.tex"] {
+                    assert_eq!(read.get(name), Some(&std::fs::read(dir.0.join(name)).unwrap()), "{declaration} in {holder}: {name}");
+                }
+            } else {
+                assert!(!read.iter().any(|(name, bytes)| name.ends_with(".tex") && String::from_utf8_lossy(bytes).contains("note")),
+                        "{declaration} in {holder}: comments stay");
+            }
+        }
+    }
+    // A REVTeX bibliography changes catcodes for its own addresses only, and
+    // BibTeX puts an address on the line after its `\href`.
+    let bbl = "\\begin{thebibliography}{1}%\n\\providecommand\\@sanitize@url[0]{\\catcode`\\%12\\relax}%\n\\bibitem{a} \\href\n  {http://x.y/a%20b} {A}.\n\\end{thebibliography}\n";
+    for (command, name) in [("\\bibliography{refs}", "main.bbl"), ("\\input{list.bbl}", "list.bbl")] {
+        let main_text = format!("\\documentclass{{article}}\n\\begin{{document}}\nText % note\n{command}\n\\end{{document}}\n");
+        let (dir, main) = project("revtex-bibliography", &[("refs.bib", ""), ("main.tex", &main_text), (name, bbl)]);
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        assert_eq!(read.get(name).map(Vec::as_slice), Some(bbl.as_bytes()), "{name}");
+        let text = String::from_utf8_lossy(&read["main.tex"]);
+        assert!(!text.contains("note"), "{name}: comments stay");
+        assert!(text.contains(command), "{name}: a stripped copy of the bibliography would lose its address: {text}");
+    }
+}
+
+/// (body, the data files and figures it names) — the same table as
+/// SubmissionBundleTests.swift.
+const PLOTTED_FILES: &[(&str, &[&str])] = &[
+    ("\\addplot table {data/x.dat};", &["data/x.dat"]),
+    ("\\addplot+[mark=none] table [x=x, y expr={\\thisrow{y}*2}]\n  {data/x.dat};", &["data/x.dat"]),
+    ("\\addplot +[red] plot[mark=none] table[row sep=newline] from {data/x.dat};", &["data/x.dat"]),
+    ("\\addplot3[nodes near coords={[yshift=1pt]\\pgfplotspointmeta}, % c\n  surf] file[skip first] {data/x.dat};", &["data/x.dat"]),
+    ("\\addplot graphics [xmin=0,xmax=1] {figs/bg};", &["figs/bg.pdf"]),
+    ("\\addplot3+[red] graphics {figs/bg.pdf};", &["figs/bg.pdf"]),
+    ("\\DTLloaddb[noheader,keys={a,b}]{d}{data/x.dat}", &["data/x.dat"]),
+    ("\\DTLloadrawdb{d}{data/x.dat}", &["data/x.dat"]),
+    ("\\addplot table {\nx y\n0 0\n1 1\n};", &[]),
+    ("\\addplot table[row sep=\\\\] {x y\\\\ 0 0\\\\};", &[]),
+    ("\\addplot table[x=a] {\\loaded};\\addplot coordinates {(0,0) (1,1)};\\addplot {x^2};", &[]),
+];
+
+/// R12M-25: the data files and figures pgfplots and datatool read ship without
+/// a recorder too; a table that holds its data names no file.
+#[test]
+fn submission_inputs_collect_what_pgfplots_and_datatool_read() {
+    for (body, expected) in PLOTTED_FILES {
+        let main_text = format!("\\documentclass{{article}}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
+        let (dir, main) = project("plotted", &[("main.tex", &main_text), ("data/x.dat", "x y\n0 0\n"), ("figs/bg.pdf", "%PDF-1.4\n")]);
+        let inputs = TeXProjectResolver::new().submission_inputs(&main);
+        let mut names = relative(&dir.0, &inputs.files);
+        names.retain(|name| name != "main.tex");
+        assert_eq!(names, *expected, "{body}");
+        assert!(inputs.missing_figures.is_empty() && inputs.missing_inputs.is_empty(), "{body}: {inputs:?}");
+    }
+}

@@ -440,8 +440,10 @@ struct TeXProjectResolver {
     /// by name when a build's `recorders` (`.fls`) show TeX read it there; one
     /// only the text names (`\iffalse`, a false `\ifdraft`) is reported missing.
     /// Only the newest recorder counts, and none older than a source (R11M-05);
-    /// `recorder` says which. `listings` are the files the build prints.
-    mutating func submissionInputs(for main: URL, recorders: [URL] = []) -> (
+    /// `recorder` says which, and is `.stale` too when a `.bib` changed after a
+    /// second bibliography was made. `listings` are the files the build prints.
+    /// `onDevice` says that the builds run on an SSH project's device (R12M-24).
+    mutating func submissionInputs(for main: URL, recorders: [URL] = [], onDevice: Bool = false) -> (
         files: [URL], missingFigures: [String], listings: [URL], recorder: SubmissionBundle.RecorderState
     ) {
         struct Visit: Hashable { let file: URL, path: URL }
@@ -555,12 +557,14 @@ struct TeXProjectResolver {
         // text holds may sit in a branch TeX skips, so it is only reported.
         // An older recorder than a source may name a file the paper no longer
         // reads, or miss one it now reads (R11M-05).
-        let recorder = SubmissionBundle.newestRecorder(
+        var recorder = SubmissionBundle.newestRecorder(
             [main.deletingPathExtension().appendingPathExtension("fls")] + recorders, sources: sources.map { $0.file }
         )
-        let read = recordedInputs(recorder.recorder.map { [$0] } ?? [], root: base)
+        let read = recordedInputs(recorder.recorder.map { [$0] } ?? [], root: base, onDevice: onDevice)
+        var recorded: (inputs: [URL], missing: [URL]) = ([], [])
         if let url = recorder.recorder, let data = try? RegularFile.read(url, maxBytes: WorkspaceModel.maxTextBytes) {
-            let recorded = SubmissionBundle.recordedProjectInputs(String(decoding: data, as: UTF8.self), root: base)
+            recorded = SubmissionBundle.recordedProjectInputs(String(decoding: data, as: UTF8.self), root: base, recorder: url, onDevice: onDevice)
+            recorded.inputs.removeAll { fileSet.contains($0) }
             recorded.inputs.forEach(push)
             // A file only the recorder names that is gone now is no longer read.
             recorded.missing.filter { FileManager.default.fileExists(atPath: $0.path) }.forEach(push)
@@ -599,15 +603,23 @@ struct TeXProjectResolver {
                 }
             }
         }
+        if let url = recorder.recorder {
+            let unusable = SubmissionBundle.unusableToolOutputs(recorded, recorder: url, files: files)
+            missing += unusable.absent.map(\.lastPathComponent).filter { !missing.contains($0) }
+            if !unusable.outdated.isEmpty {
+                files.removeAll { unusable.outdated.contains($0) }
+                recorder.state = .stale
+            }
+        }
         return (files, missing, listings, recorder.state)
     }
 
     /// The files the runs behind `recorders` read, as canonical paths.
-    private mutating func recordedInputs(_ recorders: [URL], root: URL) -> Set<String> {
+    private mutating func recordedInputs(_ recorders: [URL], root: URL, onDevice: Bool) -> Set<String> {
         var read = Set<String>()
         for recorder in recorders {
             guard let data = try? RegularFile.read(recorder, maxBytes: WorkspaceModel.maxTextBytes) else { continue }
-            for path in SubmissionBundle.recordedInputs(String(decoding: data, as: UTF8.self), root: root) {
+            for path in SubmissionBundle.recordedInputs(String(decoding: data, as: UTF8.self), root: root, onDevice: onDevice) {
                 let file = URL(fileURLWithPath: path)
                 read.insert(canonical(file.deletingLastPathComponent()).appendingPathComponent(file.lastPathComponent).path)
             }

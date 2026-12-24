@@ -60,9 +60,9 @@ enum WorkspaceModel {
             }
             return root
         }
-        func inputs(_ root: URL, _ main: String = "main.tex", recorders: [URL] = []) -> (files: [String], missing: [String]) {
+        func inputs(_ root: URL, _ main: String = "main.tex", recorders: [URL] = [], onDevice: Bool = false) -> (files: [String], missing: [String]) {
             var resolver = TeXProjectResolver()
-            let found = resolver.submissionInputs(for: root.appendingPathComponent(main), recorders: recorders)
+            let found = resolver.submissionInputs(for: root.appendingPathComponent(main), recorders: recorders, onDevice: onDevice)
             let prefix = root.path + "/"
             return (found.files.map { $0.path.hasPrefix(prefix) ? String($0.path.dropFirst(prefix.count)) : $0.path }.sorted(),
                     found.missingFigures.sorted())
@@ -321,6 +321,32 @@ enum WorkspaceModel {
               "INPUT /pitex-no-such-device/home/me/paper/appendix.pdf", "INPUT /pitex-no-such-device/home/me/secret.tex", ""])
             .joined(separator: "\n").write(to: device.appendingPathComponent("main.fls"), atomically: true, encoding: .utf8)
         require(inputs(device).files == ["appendix.pdf", "main.tex", "parts/intro.tex"], "R11M-08 a device recorder moves onto the project: \(inputs(device))")
+        // R12M-24: the device's folder exists on this Mac too (same account and path).
+        let twin = try project("device-twin", ["main.tex": "Another copy\n", "parts/intro.tex": "Another copy\n"])
+        try "PWD \(twin.path)\nINPUT ./main.tex\nINPUT ./parts/intro.tex\n"
+            .write(to: device.appendingPathComponent("main.fls"), atomically: true, encoding: .utf8)
+        require(inputs(device, onDevice: true).files == ["main.tex", "parts/intro.tex"],
+                "R12M-24 a device recorder whose folder exists here: \(inputs(device, onDevice: true))")
+        // R12M-05: what BibTeX and makeindex wrote ships, from the live build's
+        // folder too; the paper's own .bbl is not taken from the recorder. A second
+        // bibliography older than its .bib stays out and asks for a build, and one
+        // that is not here is reported.
+        for folder in ["", ".pitex-live/main/"] {
+            let tools = try project("tools-" + (folder.isEmpty ? "beside" : "live"), [
+                "main.tex": head + "\\begin{document}\n\\cite{a}\\bibliography{refs}\n\\end{document}\n", "refs.bib": "@misc{a}\n",
+                folder + "main.bbl": "", folder + "s.bbl": "", folder + "main.ind": "", folder + "main.gls": "", folder + "main.aux": "",
+            ])
+            let fls = try record(tools, ["./main.tex"] + ["main.bbl", "s.bbl", "main.ind", "main.gls", "main.aux", "gone.bbl"].map { "./" + folder + $0 },
+                                 as: folder + "main.fls")
+            let shipped = ["main.gls", "main.ind", "s.bbl"].map { folder + $0 } + ["main.tex", "refs.bib"]
+            require(inputs(tools, recorders: [fls]) == (shipped.sorted(), ["gone.bbl"]) && state(tools, recorders: [fls]).recorder == .used,
+                    "R12M-05 the tools' output in '\(folder)': \(inputs(tools, recorders: [fls]))")
+            for (name, seconds) in [("main.tex", 500.0), (folder + "s.bbl", 400), (folder + "main.fls", 300), ("refs.bib", 200)] {
+                try age(tools.appendingPathComponent(name), seconds)
+            }
+            require(!inputs(tools, recorders: [fls]).files.contains(folder + "s.bbl") && state(tools, recorders: [fls]).recorder == .stale,
+                    "R12M-05 an outdated second bibliography in '\(folder)': \(inputs(tools, recorders: [fls])) \(state(tools, recorders: [fls]))")
+        }
         // Files the text names without any recorder, and names TeX reads without quotes or braces.
         let named = try project("named", [
             "main.tex": head + "\\usepackage{listings,overpic,glossaries,pgfplotstable,pdfpages}\n\\loadglsentries{terms}\n\\begin{document}\n"
@@ -334,6 +360,16 @@ enum WorkspaceModel {
                                    "space here.tex", "terms.tex"], []),
                 "R11M-08 every file the text names: \(inputs(named))")
         require(state(named).listings == ["code.py"] && state(named).recorder == .absent, "R11M-06 the listing and no recorder: \(state(named))")
+
+        // R12M-25: what pgfplots and datatool read; inline data names no file and is not missing.
+        let plotted = try project("plotted", [
+            "main.tex": head + "\\usepackage{pgfplots,datatool}\n\\DTLloaddb{d}{data/d.csv}\n\\begin{document}\n"
+                + "\\addplot+[mark=none] table [x=x] {data/x.dat};\n\\addplot3 file {data/z.dat};\n\\addplot graphics [xmin=0] {figs/bg};\n"
+                + "\\addplot table[row sep=\\\\] {x y\\\\ 0 0\\\\};\n\\addplot table {\nx y\n0 0\n};\n\\end{document}\n",
+            "data/d.csv": "1\n", "data/x.dat": "x\n", "data/z.dat": "z\n", "figs/bg.pdf": "%PDF",
+        ])
+        require(inputs(plotted) == (["data/d.csv", "data/x.dat", "data/z.dat", "figs/bg.pdf", "main.tex"], []),
+                "R12M-25 pgfplots and datatool files: \(inputs(plotted))")
 
         // R11M-22: with two mains, a chapter read by \import, \subimport or
         // \InputIfFileExists, or a nested \subimport, has its main as the target.

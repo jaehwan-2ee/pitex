@@ -30,24 +30,58 @@ pub enum ExportError {
 /// the line still joins the next. Magic `% !TeX` lines at the top stay.
 /// Printed text (`language_core::TexCommentScan`) is never cut.
 pub fn strip_comments(source: &str) -> String {
-    strip_comments_with_declarations(source, &[])
-}
-
-/// Whether `source` redefines `%`'s catcode or activates short-verb delimiters
-/// outside inert spans so `%` cannot be safely classified as a comment.
-fn has_unclassifiable_comment_syntax(source: &str) -> bool {
-    let active = language_core::blank_inert(source);
-    if active.contains("\\MakeShortVerb") {
-        return true;
-    }
-    let re_catcode = regex::Regex::new(r"\\catcode\s*(?:`\\?%|37\b)").unwrap();
-    re_catcode.is_match(&active)
-}
-
-fn strip_comments_with_declarations(source: &str, decl_lines: &[String]) -> String {
     if has_unclassifiable_comment_syntax(source) {
         return source.to_string();
     }
+    strip_comments_with_declarations(source, &[])
+}
+
+/// What may make a `%` print where `strip_comments` sees a comment: a short
+/// verbatim character (shortvrb, fancyvrb, listings), a command or environment
+/// that reads verbatim text (minted, newverbs, a `v` argument, `\endverbatim`
+/// in a definition), and a new catcode for `%` (R12M-06). The same list as
+/// `SubmissionBundle.swift`.
+const PRINTED_PERCENT: &str = concat!(
+    r"\\(?:(?:Make|Delete|Define|Undefine)ShortVerb|lst(?:Make|Delete)ShortInline|newmint(?:inline)?|(?:new|renew|provide)verbcommand|end(?:verbatim|Verbatim|alltt)|VerbatimEnvironment|dospecials|@sanitize)(?:[^a-zA-Z@]|$)",
+    r#"|\\catcode\s*(?:`\\?%|37(?:[^0-9]|$)|"25(?:[^0-9A-F]|$)|'45(?:[^0-7]|$))|\\@makeother\s*\{?\s*\\%"#,
+    r"|\\(?:New|Renew|Provide|Declare)(?:DocumentCommand|DocumentEnvironment|(?:Total)?TCBox)\s*(?:\[[^\]]*\]\s*)?\{?\s*\\?[^\s{}\[\\]+\s*\}?\s*\{(?:[^{}v]|\{(?:[^{}]|\{[^{}]*\})*\})*v",
+);
+
+/// Whether `source` has a `PRINTED_PERCENT` command outside inert spans, so
+/// that a `%` after it cannot be safely classified as a comment.
+fn has_unclassifiable_comment_syntax(source: &str) -> bool {
+    let pattern = regex::Regex::new(PRINTED_PERCENT).unwrap();
+    // Most sources name none of these at all.
+    pattern.is_match(source) && pattern.is_match(&language_core::blank_inert(source))
+}
+
+/// Whether some source in `layout` may print a `%` this code would take for a
+/// comment, in its own text or in another file's. Then only TeX can tell which
+/// `%` starts a comment, and every source must ship as written. A copy of a
+/// style TeX's own tree has says nothing about the paper: the styles of that
+/// tree change catcodes for their own use, as the `.bbl` of a REVTeX paper does.
+/// shortcut: a personal style also installed under TEXMFHOME counts as TeX's.
+fn may_print_percent(layout: &Layout, path_env: &str) -> bool {
+    layout.members.iter().any(|(name, target)| {
+        let rel = Path::new(name);
+        if layout.listings.contains(name)
+            || has_extension(rel, &["bib", "bst"])
+            || has_extension(rel, TOOL_OUTPUT_EXTENSIONS)
+            || has_extension(rel, &FIGURE_EXTENSIONS)
+        {
+            return false;
+        }
+        read_file(target).is_ok_and(|bytes| has_unclassifiable_comment_syntax(&String::from_utf8_lossy(&bytes)))
+            && !(has_extension(rel, &["sty", "cls"])
+                && rel.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                    kpsewhich_finds(&std::env::temp_dir(), name, path_env) == Some(true)
+                }))
+    })
+}
+
+/// `strip_comments` for a source of a paper that prints no other `%`
+/// (`may_print_percent`), with the verbatim environments its files declare.
+fn strip_comments_with_declarations(source: &str, decl_lines: &[String]) -> String {
     let mut scan = language_core::TexCommentScan::default();
     for decl in decl_lines {
         let _ = scan.comment_start(decl);
@@ -177,6 +211,13 @@ fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// The folder the live preview's build of `main` writes to:
+/// `.pitex-live/<rel-dir>/<stem>`. Both paths are canonical.
+fn live_directory(root: &Path, main: &Path) -> PathBuf {
+    let rel = main.strip_prefix(root).unwrap_or(Path::new(main.file_name().unwrap_or_default()));
+    root.join(".pitex-live").join(rel.with_extension(""))
+}
+
 /// The bytes of the newest `<stem>.bbl` next to `main` or in
 /// `.pitex-live/<rel-dir>/<stem>/<stem>.bbl` that is not older than any of
 /// the TeX `sources` or a `.bib`/`.bst` in `files`, whose citations and
@@ -203,13 +244,7 @@ pub fn bbl_bytes(
     let inside_root = |p: &Path| {
         p.is_file() && std::fs::canonicalize(p).ok().is_some_and(|c| c.starts_with(&root_canon))
     };
-    let mut live = root_canon.join(".pitex-live");
-    if let Ok(rel_dir) = main_dir.strip_prefix(&root_canon) {
-        if !rel_dir.as_os_str().is_empty() {
-            live = live.join(rel_dir);
-        }
-    }
-    let mut candidates = vec![main_dir.join(&name), live.join(stem).join(&name)];
+    let mut candidates = vec![main_dir.join(&name), live_directory(&root_canon, &main_canon).join(&name)];
     candidates.retain(|p| inside_root(p));
     let modified = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     candidates.sort_by_key(|p| std::cmp::Reverse(modified(p)));
@@ -531,6 +566,10 @@ fn create_private_stage_dir() -> std::io::Result<PathBuf> {
 
 const FIGURE_EXTENSIONS: [&str; 6] = ["pdf", "png", "jpg", "jpeg", "eps", "svg"];
 
+/// What BibTeX, makeindex and makeglossaries write for TeX to read: a bundle
+/// typeset without those programs needs it (R12M-05).
+const TOOL_OUTPUT_EXTENSIONS: &[&str] = &["bbl", "ind", "gls", "acr", "nls"];
+
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .is_some_and(|e| extensions.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
@@ -548,16 +587,20 @@ pub struct Layout {
     /// `.tex` members flattening cannot inline: shipped, comment-stripped,
     /// beside the flattened `main`.
     unflattened: HashSet<String>,
+    /// A `%` may be printed text (`may_print_percent`): no comment is
+    /// stripped, and every source ships as written.
+    as_written: bool,
     /// Figures that resolve outside the project, which the bundle leaves out.
     pub external_figures: Vec<String>,
 }
 
 /// Lays out `inputs` for `main` in `root`. A file keeps the name the build
 /// reads it by and holds the bytes of the file that name resolves to; the
-/// name and the file must both lie in `root`. A nested manuscript's
-/// `../plot.pdf` widens the archive base to their common ancestor inside
-/// `root`. Fails when `main` is gone or outside `root`, when a file to ship
-/// is gone, or when an input resolves outside `root`: the bundle would lack it.
+/// name and the file must both lie in `root`. What a live build left in its
+/// own folder is named beside `main`, where a plain TeX run reads it. A nested
+/// manuscript's `../plot.pdf` widens the archive base to their common ancestor
+/// inside `root`. Fails when `main` is gone or outside `root`, when a file to
+/// ship is gone, or when an input resolves outside `root`: the bundle would lack it.
 pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Layout, ExportError> {
     let failed =
         |path: &Path, e: std::io::Error| ExportError::Failed(format!("{}: {e}", path.display()));
@@ -572,15 +615,16 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
         return Err(outside(main));
     }
     let main_dir = main_canon.parent().unwrap_or(&root_canon).to_path_buf();
+    let live = live_directory(&root_canon, &main_canon);
     let sources: HashSet<&PathBuf> = inputs.sources.iter().collect();
-    let mut shipped: Vec<(&PathBuf, PathBuf)> = Vec::new();
+    let mut shipped: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut external_figures = Vec::new();
     for file in &inputs.files {
         let target = std::fs::canonicalize(file)
             .map(standardize)
             .map_err(|e| failed(file, e))?;
         if file.starts_with(&root_canon) && target.starts_with(&root_canon) {
-            shipped.push((file, target));
+            shipped.push((file.strip_prefix(&live).map_or_else(|_| file.clone(), |rest| main_dir.join(rest)), target));
         } else if sources.contains(file) {
             return Err(outside(file));
         } else if has_extension(file, &FIGURE_EXTENSIONS) {
@@ -593,7 +637,7 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
         }
     }
 
-    let mut base = main_dir;
+    let mut base = main_dir.clone();
     for (file, _) in &shipped {
         while !file.starts_with(&base) {
             let Some(parent) = base.parent() else { break };
@@ -618,11 +662,11 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
     let mut listings = HashSet::new();
     let mut unflattened = HashSet::new();
     for (file, target) in shipped {
-        if let Some(name) = name_of(file) {
-            if inputs.listings.contains(file) {
+        if let Some(name) = name_of(&file) {
+            if inputs.listings.contains(&file) {
                 listings.insert(name.clone());
             }
-            if inputs.unflattened.contains(file) {
+            if inputs.unflattened.contains(&file) {
                 unflattened.insert(name.clone());
             }
             members.entry(name).or_insert(target);
@@ -633,6 +677,7 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
         members: members.into_iter().collect(),
         listings,
         unflattened,
+        as_written: false,
         external_figures,
     })
 }
@@ -641,10 +686,23 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
 /// private staging directory that holds the `.tex` members of `layout` under
 /// their archive names, with `TEXINPUTS=.` so external files cannot be read.
 /// Returns `None` when confinement cannot be guaranteed, `latexpand` is
-/// unavailable, or the result would still need one of the other `.tex` files.
+/// unavailable, a `%` may be printed text, or the paper would still need one
+/// of the other `.tex` files, by its text or by its name.
 pub fn flatten(layout: &Layout, bbl: Option<&[u8]>, path_env: &str) -> Option<String> {
+    if layout.as_written {
+        return None;
+    }
     let main_rel = Path::new(&layout.main_name);
     let main_rel_dir = main_rel.parent().unwrap_or(Path::new(""));
+    // The other bibliographies the paper reads, without their `.bbl`.
+    let other_bbls: Vec<PathBuf> = layout
+        .members
+        .iter()
+        .map(|(name, _)| Path::new(name))
+        .filter(|rel| has_extension(rel, &["bbl"]))
+        .map(|rel| rel.with_extension(""))
+        .filter(|stem| *stem != main_rel.with_extension(""))
+        .collect();
     let decl_lines = collect_verbatim_declarations(layout);
     let mut staged_tex: Vec<(&str, Vec<u8>)> = Vec::new();
     let mut uses_biblatex = false;
@@ -652,6 +710,11 @@ pub fn flatten(layout: &Layout, bbl: Option<&[u8]>, path_env: &str) -> Option<St
         let rel = Path::new(name);
         if !has_extension(rel, &["tex"]) {
             continue;
+        }
+        // chapterbib reads a chapter's own `.bbl` by the name of the file
+        // `\include` runs, and a flattened paper runs none.
+        if other_bbls.contains(&rel.with_extension("")) {
+            return None;
         }
         let bytes = read_file(target).ok()?;
         let text = std::str::from_utf8(&bytes).ok()?;
@@ -672,7 +735,17 @@ pub fn flatten(layout: &Layout, bbl: Option<&[u8]>, path_env: &str) -> Option<St
         }
         staged_tex.push((name, bytes));
     }
-    let mut bbl = bbl.filter(|bytes| !uses_biblatex && is_bibtex_bbl(bytes));
+    // multibib counts the entries of the main bibliography in `\bibliography`
+    // itself. A `.bbl` with a `%` inside a line (an address: BibTeX may put it
+    // on the line after its `\href`) is not stripped with the flattened text
+    // either (R12M-06).
+    let percent_in_line = regex::Regex::new(r"(?m)^[ \t]*(?:[^\\%\s]|\\.)(?:[^\\%\r\n]|\\.)*%[ \t]*\S").unwrap();
+    let mut bbl = bbl.filter(|bytes| {
+        other_bbls.is_empty()
+            && !uses_biblatex
+            && is_bibtex_bbl(bytes)
+            && !percent_in_line.is_match(&String::from_utf8_lossy(bytes))
+    });
     let bibliography = regex::Regex::new(r"\\(?:bibliography|bibselect)\{").unwrap();
     for (name, bytes) in &mut staged_tex {
         // latexpand inlines the `.bbl` at a commented-out `\bibliography`
@@ -788,7 +861,8 @@ impl Member {
 /// The archive members of `layout`: the comment-stripped flattened `main`
 /// in place of every `.tex` member when there is one, the other members,
 /// and `bbl` as `main`'s `.bbl`. A listing the build prints keeps its exact
-/// bytes, whatever its suffix. Fails when `main` has no entry.
+/// bytes, whatever its suffix, and so does every source when a `%` may be
+/// printed text. Fails when `main` has no entry.
 pub fn bundle_entries(
     layout: &Layout,
     flattened: Option<&str>,
@@ -803,7 +877,7 @@ pub fn bundle_entries(
         );
     }
     for (name, target) in &layout.members {
-        let is_tex = has_extension(Path::new(name), &["tex"]) && !layout.listings.contains(name);
+        let is_tex = has_extension(Path::new(name), &["tex"]) && !layout.listings.contains(name) && !layout.as_written;
         if flattened.is_some() && is_tex && !layout.unflattened.contains(name) {
             continue;
         }
@@ -985,6 +1059,11 @@ pub fn write_zip(destination: &Path, entries: &[(String, Member)]) -> std::io::R
 /// Whether TeX finds `name`, an input no project directory has, in its own
 /// tree. Without `kpsewhich` only a bare name can be such a file.
 fn supplied_by_tex(directory: &Path, name: &str, path_env: &str) -> bool {
+    kpsewhich_finds(directory, name, path_env).unwrap_or_else(|| !name.contains('/'))
+}
+
+/// Whether TeX run in `directory` finds `name`; `None` without `kpsewhich`.
+fn kpsewhich_finds(directory: &Path, name: &str, path_env: &str) -> Option<bool> {
     let mut cmd = Command::new("kpsewhich");
     cmd.args(["-format=tex", name])
         .current_dir(directory)
@@ -997,12 +1076,8 @@ fn supplied_by_tex(directory: &Path, name: &str, path_env: &str) -> bool {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    match cmd.output() {
-        Ok(output) => {
-            output.status.success() && output.stdout.iter().any(|b| !b.is_ascii_whitespace())
-        }
-        Err(_) => !name.contains('/'),
-    }
+    let output = cmd.output().ok()?;
+    Some(output.status.success() && output.stdout.iter().any(|b| !b.is_ascii_whitespace()))
 }
 
 /// What the last build's recorder read beyond the files the sources name.
@@ -1013,23 +1088,26 @@ struct RecorderInputs {
     /// A later build wrote the PDF but not this recorder (a recipe without
     /// one), so building again cannot refresh it.
     orphaned: bool,
+    /// A bibliography, index or glossary that build read and that is not here:
+    /// an SSH live build does not fetch every output.
+    absent: Vec<String>,
 }
 
 /// Reads the newest `<stem>.fls` recorder file from the last build (next to
 /// `main` or under `.pitex-live/`) and returns project input files it read
-/// that `existing_files` does not yet include, excluding build outputs and
-/// auxiliary artifacts.
+/// that `existing_files` does not yet include, excluding build outputs,
+/// auxiliary artifacts and the paper's own `.bbl`, which `bbl_bytes` picks.
 fn fls_extra_inputs(
     main: &Path,
     root: &Path,
     sources: &[PathBuf],
     existing_files: &[PathBuf],
 ) -> RecorderInputs {
-    let none = || RecorderInputs { files: Vec::new(), stale: false, orphaned: false };
+    let none = || RecorderInputs { files: Vec::new(), stale: false, orphaned: false, absent: Vec::new() };
     const BUILD_ARTIFACT_EXTS: &[&str] = &[
-        "aux", "log", "out", "toc", "lof", "lot", "fls", "fdb_latexmk", "bbl", "bcf", "blg",
-        "synctex", "gz", "nav", "snm", "vrb", "idx", "ilg", "ind", "glo", "gls", "glg", "acn",
-        "acr", "alg", "ist", "xdv", "dvi", "xml",
+        "aux", "log", "out", "toc", "lof", "lot", "fls", "fdb_latexmk", "bcf", "blg",
+        "synctex", "gz", "nav", "snm", "vrb", "idx", "ilg", "glo", "glg", "acn",
+        "alg", "ist", "xdv", "dvi", "xml",
     ];
     let root_canon = std::fs::canonicalize(root)
         .map(standardize)
@@ -1041,13 +1119,8 @@ fn fls_extra_inputs(
         return none();
     };
     let name = format!("{}.fls", stem.to_string_lossy());
-    let mut live = root_canon.join(".pitex-live");
-    if let Ok(rel_dir) = main_dir.strip_prefix(&root_canon) {
-        if !rel_dir.as_os_str().is_empty() {
-            live = live.join(rel_dir);
-        }
-    }
-    let mut candidates = vec![main_dir.join(&name), live.join(stem).join(&name)];
+    let live = live_directory(&root_canon, &main_canon);
+    let mut candidates = vec![main_dir.join(&name), live.join(&name)];
     candidates.retain(|p| {
         p.is_file()
             && std::fs::canonicalize(p)
@@ -1121,15 +1194,24 @@ fn fls_extra_inputs(
         .collect();
     let live_root = root_canon.join(".pitex-live");
     let git_root = root_canon.join(".git");
+    let own_bbl = Path::new(&name).with_extension("bbl");
+    let own_bbls = [main_dir.join(&own_bbl), live.join(&own_bbl)];
     let mut seen = HashSet::new();
     let mut extras = Vec::new();
+    let mut absent = Vec::new();
     for raw in raw_inputs {
         let Some(canon) = resolve(raw) else {
+            let file = Path::new(raw).file_name().unwrap_or_default();
+            let label = file.to_string_lossy().into_owned();
+            if has_extension(Path::new(raw), TOOL_OUTPUT_EXTENSIONS) && *file != *own_bbl && !absent.contains(&label) {
+                absent.push(label);
+            }
             continue;
         };
         if !canon.is_file()
             || !canon.starts_with(&root_canon)
-            || canon.starts_with(&live_root)
+            || (canon.starts_with(&live_root) && !canon.starts_with(&live))
+            || own_bbls.contains(&canon)
             || canon.starts_with(&git_root)
             || outputs.contains(&canon)
             || existing.contains(&canon)
@@ -1140,7 +1222,13 @@ fn fls_extra_inputs(
         }
         extras.push(canon);
     }
-    RecorderInputs { files: extras, stale, orphaned }
+    // A second bibliography (multibib, chapterbib) holds the old entries once a
+    // `.bib` or `.bst` changed after both BibTeX and that build ran. A latexmk
+    // that needed no TeX run writes only its `.fdb_latexmk`.
+    let newest_bib = existing_files.iter().filter(|p| has_extension(p, &["bib", "bst"])).filter_map(modified).max();
+    let outdated = newest_bib > modified(&fls_path).max(modified(&fls_path.with_extension("fdb_latexmk")))
+        && extras.iter().any(|p| has_extension(p, &["bbl"]) && newest_bib > modified(p));
+    RecorderInputs { files: extras, stale: stale || outdated, orphaned, absent }
 }
 
 /// Full submission bundle export for `main` in `root` to `destination`.
@@ -1203,13 +1291,17 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
             missing.join(", ")
         )));
     }
-    let layout = layout(root, main, &inputs)?;
+    let mut layout = layout(root, main, &inputs)?;
+    layout.as_written = may_print_percent(&layout, &path_env);
     let bbl = bbl_bytes(main, root, &inputs.sources, &inputs.files, &path_env)?;
     let flattened = flatten(&layout, bbl.as_deref(), &path_env);
     let entries = bundle_entries(&layout, flattened.as_deref(), bbl.as_deref())?;
     write_zip(destination, &entries).map_err(|e| ExportError::Failed(e.to_string()))?;
     let mut missing_figures = inputs.missing_figures;
     missing_figures.extend(layout.external_figures);
+    if !recorded.stale {
+        missing_figures.extend(recorded.absent);
+    }
     Ok(ExportReport {
         files: entries.len(),
         latexpand: flattened.is_some(),
@@ -1403,6 +1495,26 @@ mod tests {
             );
             assert!(flat.contains("\\bibliography{refs}"), "{flat}");
         }
+    }
+
+    /// R12M-06: a copy of a style TeX's own tree has (algorithm2e, revtex)
+    /// changes catcodes for its own use and keeps no comment in the bundle.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_of_a_public_style_does_not_stop_comment_stripping() {
+        let dir = TempDir::new("public-style");
+        let main = dir.0.join("main.tex");
+        std::fs::write(&main, "\\documentclass{article}\\usepackage{public}\n").unwrap();
+        let style = dir.0.join("public.sty");
+        std::fs::write(&style, "\\def\\x{\\let\\do\\@makeother\\dospecials}\n").unwrap();
+        let tool = dir.0.join("bin/kpsewhich");
+        std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        let script = "#!/bin/sh\nfor name; do :; done\n[ \"$name\" = public.sty ] && echo /texmf/public.sty\n";
+        crate::write_test_executable(&tool, script, 0o755);
+        let inputs = SubmissionInputs { sources: vec![main.clone()], files: vec![main.clone(), style], ..Default::default() };
+        let lay = layout(&dir.0, &main, &inputs).unwrap();
+        assert!(!may_print_percent(&lay, &tool.parent().unwrap().to_string_lossy()));
+        assert!(may_print_percent(&lay, "/nonexistent"), "a style TeX does not know may be the paper's own");
     }
 
     /// R6-29: fresh `.fls` recorder files supply project inputs read by

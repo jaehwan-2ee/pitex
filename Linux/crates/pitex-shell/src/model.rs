@@ -1323,6 +1323,21 @@ pub struct SubmissionInputs {
     pub unreadable_sources: Vec<PathBuf>,
 }
 
+/// An optional `[…]` whose values may hold braces and brackets.
+macro_rules! plot_options {
+    () => {
+        r"(?:\s*\[(?:[^\[\]{}]|\{(?:[^{}]|\{[^{}]*\})*\}|\[[^\[\]]*\])*\])?"
+    };
+}
+
+/// The start of a pgfplots `\addplot`, `\addplot+` or `\addplot3` up to the
+/// keyword (`table`, `file`, `graphics`), with its options.
+macro_rules! addplot {
+    () => {
+        concat!(r"\\addplot3?\s*\+?", plot_options!(), r"\s*(?:plot", plot_options!(), r"\s*)?")
+    };
+}
+
 #[derive(Clone)]
 pub struct TeXProjectResolver {
     /// Parsed files with the disk stamp taken before the read (`None` for
@@ -1938,15 +1953,20 @@ impl TeXProjectResolver {
                 (r"\\includepdf\s*(?:\[[^\]]*\])?", Some("pdf")),
                 (r"\\includesvg\s*(?:\[[^\]]*\])?", Some("svg")),
                 (r"\\begin\s*\{overpic\}\s*(?:\[[^\]]*\])?", None),
+                (concat!(addplot!(), r"graphics\s*(?:\[[^\]]*\])?"), None),
             ] {
                 page_figures.extend(Self::balanced_arg_captures_at(pattern, &stripped).into_iter().map(|(at, name)| {
                     (index, name, Self::scope_at(&scan.graphics_path_decls, at), ext)
                 }));
             }
-            // Data files read by pgfplotstable / csvsimple commands.
+            // Data files read by pgfplotstable, csvsimple, pgfplots and
+            // datatool commands. An `\addplot table` with a line break or a
+            // `\` in its braces holds the data itself, or a macro (R12M-25).
             for pattern in [
                 r"\\pgfplotstable(?:typeset|read)\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}",
                 r"\\csv(?:autotabular|reader)\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}",
+                concat!(addplot!(), "(?:table|file)", plot_options!(), r"\s*(?:from\s*)?\{([^{}\\\r\n]+)\}"),
+                concat!(r"\\DTLload(?:raw)?db", plot_options!(), r"\s*\{[^{}]*\}\s*\{([^{}]+)\}"),
             ] {
                 for name in Self::captures(pattern, &stripped) {
                     let ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("");

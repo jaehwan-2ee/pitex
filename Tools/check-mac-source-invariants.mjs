@@ -504,7 +504,15 @@ function round12BuildRule() {
       'R12M-56: a paper that reads a file from another folder of a USB drive opened the whole drive as its project');
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule, round12BuildRule];
+function round12ExportRule() {
+  const file = 'Mac/Sources/AppShell/PitexApp.swift';
+  const reason = 'R12M-24: the .fls of an SSH build names the device\'s folder; when this Mac has a folder of that path too, only the app can say that the build did not run in it';
+  const body = functionBody(code(file), 'exportSubmissionBundle') ?? '';
+  if (!/let\s+onDevice\s*=\s*remote\s*!=\s*nil/.test(body) || !/submissionInputs\s*\([^\n]*onDevice\s*:\s*onDevice\s*\)/.test(body))
+    fail('export-says-build-on-device', file, 'exportSubmissionBundle does not tell the resolver that an SSH project builds on the device', reason);
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule, round12BuildRule, round12ExportRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }
