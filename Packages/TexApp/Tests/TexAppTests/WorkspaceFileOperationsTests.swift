@@ -698,6 +698,12 @@ final class WorkspaceFileOperationsTests: XCTestCase {
                  ("paper/figs/a.tex", "paper/figs/b.tex", false), existing: ["paper/figs/a.tex"], folds: true),
             ["\\input{figs/b}\n"]
         )
+        // A paper that moves with everything it reads needs no edit, however its names are spelled.
+        XCTAssertEqual(
+            plan(["paper/main.tex": "\\documentclass{article}\n\\input{Body}\n\\includegraphics{Figs/A}\n"],
+                 ("paper", "drafts/paper", true), existing: ["paper/body.tex", "paper/figs/a.pdf"], folds: true),
+            []
+        )
     }
 
     /// R12M-29: a drop leaves out a file whose name TeX cannot read, and names it.

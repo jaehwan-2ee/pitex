@@ -528,7 +528,7 @@ public enum TeXReferenceUpdater {
             }
             guard current != target else { return nil }
             // A reference spelled as on disk stays so after a case-only rename.
-            let exact = caseInsensitive && !reads(target, kind, before: 0, baseDir: baseDirs[0], exact: true).isEmpty
+            let exact = caseInsensitive && !lookup(target, kind, before: 0, baseDir: baseDirs[0], exact: true).isEmpty
             if let finalAfter, reads(target, kind, before: moves.count, baseDir: baseDirs[moves.count], exact: exact) == finalAfter {
                 return nil
             }
