@@ -343,7 +343,7 @@ impl app_ports::WorkspaceOpening for WindowsWorkspaceOpener {
             }
             clean_paths.push(clean);
         }
-        recycle_with_ifileoperation(&clean_paths)
+        recycle(&clean_paths)
     }
 }
 
@@ -383,15 +383,7 @@ fn fixed_drive_root(clean_path: &str) -> Option<String> {
     }
 }
 
-const FOF_SILENT: u32 = 0x0004;
-const FOF_NOCONFIRMATION: u32 = 0x0010;
-const FOF_ALLOWUNDO: u32 = 0x0040;
-const FOF_NOERRORUI: u32 = 0x0400;
-const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
-const FOFX_EARLYFAILURE: u32 = 0x0010_0000;
-const FOFX_ADDUNDORECORD: u32 = 0x2000_0000;
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
-const CLSCTX_INPROC_SERVER: u32 = 0x1;
 const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 
 #[repr(C)]
@@ -402,18 +394,25 @@ struct Guid {
     data4: [u8; 8],
 }
 
-const CLSID_FILE_OPERATION: Guid = Guid {
-    data1: 0x3ad0_5575,
-    data2: 0x8857,
-    data3: 0x4850,
-    data4: [0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09],
+const FOLDERID_RECYCLE_BIN_FOLDER: Guid = Guid {
+    data1: 0xb753_4046,
+    data2: 0x3ecb,
+    data3: 0x4c18,
+    data4: [0xbe, 0x4e, 0x64, 0xcd, 0x4c, 0xb7, 0xd6, 0xac],
 };
 
-const IID_IFILE_OPERATION: Guid = Guid {
-    data1: 0x947a_ab5f,
-    data2: 0x0a5c,
-    data3: 0x4c13,
-    data4: [0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8],
+const BHID_TRANSFER: Guid = Guid {
+    data1: 0xd5e3_46a1,
+    data2: 0xf753,
+    data3: 0x4932,
+    data4: [0xb4, 0x03, 0x45, 0x74, 0x80, 0x0e, 0x24, 0x98],
+};
+
+const IID_ITRANSFER_SOURCE: Guid = Guid {
+    data1: 0x00ad_b003,
+    data2: 0xbde9,
+    data3: 0x45c6,
+    data4: [0x8e, 0x29, 0xd0, 0x9f, 0x93, 0x53, 0xe1, 0x08],
 };
 
 const IID_ISHELL_ITEM: Guid = Guid {
@@ -423,17 +422,12 @@ const IID_ISHELL_ITEM: Guid = Guid {
     data4: [0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe],
 };
 
+type RawObject = *mut std::ffi::c_void;
+
 #[link(name = "ole32")]
 extern "system" {
     fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
     fn CoUninitialize();
-    fn CoCreateInstance(
-        rclsid: *const Guid,
-        p_unk_outer: *mut std::ffi::c_void,
-        dw_cls_context: u32,
-        riid: *const Guid,
-        ppv: *mut *mut std::ffi::c_void,
-    ) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -442,24 +436,50 @@ extern "system" {
         psz_path: *const u16,
         pbc: *mut std::ffi::c_void,
         riid: *const Guid,
-        ppv: *mut *mut std::ffi::c_void,
+        ppv: *mut RawObject,
+    ) -> i32;
+    fn SHGetKnownFolderItem(
+        rfid: *const Guid,
+        flags: u32,
+        token: *mut std::ffi::c_void,
+        riid: *const Guid,
+        ppv: *mut RawObject,
     ) -> i32;
 }
 
-unsafe fn com_release(obj: *mut std::ffi::c_void) {
-    if obj.is_null() {
-        return;
+/// A COM reference, released on drop.
+struct ComObject(RawObject);
+impl ComObject {
+    /// The object a call wrote to its last argument, or the call's error code.
+    fn from_call(call: impl FnOnce(*mut RawObject) -> i32) -> Result<Self, i32> {
+        let mut object: RawObject = std::ptr::null_mut();
+        let hr = call(&mut object);
+        if hr < 0 || object.is_null() {
+            return Err(hr);
+        }
+        Ok(Self(object))
     }
-    let vtbl = *(obj as *const *const usize);
-    let release: extern "system" fn(*mut std::ffi::c_void) -> u32 =
-        std::mem::transmute(*vtbl.add(2));
-    release(obj);
+
+    /// The entry `index` of the vtable, for the caller to give its type.
+    unsafe fn entry(&self, index: usize) -> usize {
+        *(*(self.0 as *const *const usize)).add(index)
+    }
+}
+impl Drop for ComObject {
+    fn drop(&mut self) {
+        unsafe {
+            let release: extern "system" fn(RawObject) -> u32 = std::mem::transmute(self.entry(2));
+            release(self.0);
+        }
+    }
 }
 
-/// Uses Vista+ `IFileOperation` with `FOFX_RECYCLEONDELETE` so Windows fails
-/// closed instead of permanently deleting when Recycle Bin is disabled or
-/// unavailable for a path.
-fn recycle_with_ifileoperation(paths: &[String]) -> Result<(), PlatformPortError> {
+/// Moves each item into the Recycle Bin with `ITransferSource::RecycleItem`,
+/// which only recycles: an item it cannot take stays where it is (R12W-03).
+/// `IFileOperation::DeleteItem` deletes such an item for good and reports
+/// success: one larger than the bin allows, one on a USB drive and one on a
+/// network drive, where not even `FOF_WANTNUKEWARNING` makes it ask.
+fn recycle(paths: &[String]) -> Result<(), PlatformPortError> {
     struct ComGuard(bool);
     impl Drop for ComGuard {
         fn drop(&mut self) {
@@ -468,102 +488,61 @@ fn recycle_with_ifileoperation(paths: &[String]) -> Result<(), PlatformPortError
             }
         }
     }
+    let unavailable = |hr: i32| PlatformPortError::Unavailable {
+        feature: "Recycle Bin".to_string(),
+        platform: format!("Windows (0x{:08x})", hr as u32),
+    };
     let hr_init = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
     if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
-        return Err(PlatformPortError::ProcessLaunchFailed {
-            executable: PathBuf::from("IFileOperation"),
-            reason: format!("COM initialization failed (0x{:08x}).", hr_init as u32),
-        });
+        return Err(unavailable(hr_init));
     }
     let _com = ComGuard(hr_init >= 0);
-
-    let mut file_op: *mut std::ffi::c_void = std::ptr::null_mut();
-    let hr_create = unsafe {
-        CoCreateInstance(
-            &CLSID_FILE_OPERATION,
-            std::ptr::null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &IID_IFILE_OPERATION,
-            &mut file_op,
-        )
-    };
-    if hr_create < 0 || file_op.is_null() {
-        return Err(PlatformPortError::ProcessLaunchFailed {
-            executable: PathBuf::from("IFileOperation"),
-            reason: format!("Could not create IFileOperation (0x{:08x}).", hr_create as u32),
-        });
-    }
-    struct ReleaseGuard(*mut std::ffi::c_void);
-    impl Drop for ReleaseGuard {
-        fn drop(&mut self) {
-            unsafe { com_release(self.0) };
+    let bin = ComObject::from_call(|out| unsafe {
+        SHGetKnownFolderItem(&FOLDERID_RECYCLE_BIN_FOLDER, 0, std::ptr::null_mut(), &IID_ISHELL_ITEM, out)
+    })
+    .map_err(unavailable)?;
+    for path in paths {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let item = ComObject::from_call(|out| unsafe {
+            SHCreateItemFromParsingName(wide.as_ptr(), std::ptr::null_mut(), &IID_ISHELL_ITEM, out)
+        })
+        .map_err(|_| PlatformPortError::AccessDenied(PathBuf::from(path)))?;
+        let hr = recycle_item(&item, &bin).err().unwrap_or(0);
+        // Some of the shell's success codes mean that it left the item alone.
+        if hr < 0 || std::fs::symlink_metadata(path).is_ok() {
+            return Err(recycle_refused(path, hr));
         }
     }
-    let _op_guard = ReleaseGuard(file_op);
+    Ok(())
+}
 
+/// `item` goes to `bin` through the transfer source of the folder it is in.
+fn recycle_item(item: &ComObject, bin: &ComObject) -> Result<(), i32> {
     unsafe {
-        let vtbl = *(file_op as *const *const usize);
-        let set_flags: extern "system" fn(*mut std::ffi::c_void, u32) -> i32 =
-            std::mem::transmute(*vtbl.add(5));
-        let delete_item: extern "system" fn(
-            *mut std::ffi::c_void,
-            *mut std::ffi::c_void,
-            *mut std::ffi::c_void,
-        ) -> i32 = std::mem::transmute(*vtbl.add(18));
-        let perform: extern "system" fn(*mut std::ffi::c_void) -> i32 =
-            std::mem::transmute(*vtbl.add(21));
-        let aborted_fn: extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32 =
-            std::mem::transmute(*vtbl.add(22));
-
-        let flags = FOF_ALLOWUNDO
-            | FOF_NOCONFIRMATION
-            | FOF_NOERRORUI
-            | FOF_SILENT
-            | FOFX_RECYCLEONDELETE
-            | FOFX_ADDUNDORECORD
-            | FOFX_EARLYFAILURE;
-        let hr = set_flags(file_op, flags);
-        if hr < 0 {
-            return Err(PlatformPortError::ProcessLaunchFailed {
-                executable: PathBuf::from("IFileOperation"),
-                reason: format!("SetOperationFlags failed (0x{:08x}).", hr as u32),
-            });
-        }
-
-        for path in paths {
-            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut item: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hr = SHCreateItemFromParsingName(
-                wide.as_ptr(),
-                std::ptr::null_mut(),
-                &IID_ISHELL_ITEM,
-                &mut item,
-            );
-            if hr < 0 || item.is_null() {
-                return Err(PlatformPortError::AccessDenied(PathBuf::from(path)));
-            }
-            let _item_guard = ReleaseGuard(item);
-            let hr = delete_item(file_op, item, std::ptr::null_mut());
-            if hr < 0 {
-                return Err(PlatformPortError::ProcessLaunchFailed {
-                    executable: PathBuf::from("IFileOperation"),
-                    reason: format!("DeleteItem failed (0x{:08x}).", hr as u32),
-                });
-            }
-        }
-
-        let hr = perform(file_op);
-        let mut aborted = 0i32;
-        let _ = aborted_fn(file_op, &mut aborted);
-        if hr >= 0 && aborted == 0 {
-            Ok(())
-        } else {
-            Err(PlatformPortError::Unavailable {
-                feature: "Recycle Bin".to_string(),
-                platform: format!("Windows (0x{:08x})", hr as u32),
-            })
-        }
+        // IShellItem: BindToHandler is 3, GetParent 4; ITransferSource: RecycleItem is 8.
+        let get_parent: extern "system" fn(RawObject, *mut RawObject) -> i32 = std::mem::transmute(item.entry(4));
+        let folder = ComObject::from_call(|out| get_parent(item.0, out))?;
+        let bind: extern "system" fn(RawObject, RawObject, *const Guid, *const Guid, *mut RawObject) -> i32 =
+            std::mem::transmute(folder.entry(3));
+        let source = ComObject::from_call(|out| {
+            bind(folder.0, std::ptr::null_mut(), &BHID_TRANSFER, &IID_ITRANSFER_SOURCE, out)
+        })?;
+        let recycle: extern "system" fn(RawObject, RawObject, RawObject, u32, *mut RawObject) -> i32 =
+            std::mem::transmute(source.entry(8));
+        ComObject::from_call(|out| recycle(source.0, item.0, bin.0, 0, out)).map(drop)
     }
+}
+
+/// Why the shell left `path` where it is. Windows has no text of its own for
+/// the codes of its copy engine (`COPYENGINE_E_RECYCLE_*`, sherrors.h).
+fn recycle_refused(path: &str, hr: i32) -> PlatformPortError {
+    let platform = match hr as u32 {
+        0x8027_0036 | 0x8027_003a => "this drive".to_string(),
+        0x8027_0037 => "this drive for an item this large".to_string(),
+        0x8027_0038 => "this drive for a path this long".to_string(),
+        code => format!("Windows (0x{code:08x})"),
+    };
+    PlatformPortError::Unavailable { feature: format!("Moving {path} to the Recycle Bin"), platform }
 }
 
 #[link(name = "shell32")]
@@ -916,6 +895,33 @@ mod windows_platform_tests {
         opener.trash_items(std::slice::from_ref(&canonical)).unwrap();
         assert!(!file.exists(), "recycled file should leave its directory");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R12W-03: what the Recycle Bin cannot take was deleted for good and
+    /// reported as moved. The file is sparse: 1 TiB long, nothing on disk.
+    #[test]
+    fn an_item_too_large_for_the_recycle_bin_stays_where_it_is() {
+        use app_ports::WorkspaceOpening;
+        let file = std::env::temp_dir().join(format!("pitex-too-large-{}.bin", Uuid::new_v4()));
+        std::fs::write(&file, "keep me").unwrap();
+        let _ = std::process::Command::new("fsutil").args(["sparse", "setflag"]).arg(&file).output();
+        std::fs::File::options().write(true).open(&file).unwrap().set_len(1 << 40).unwrap();
+        let result = WindowsWorkspaceOpener.trash_items(std::slice::from_ref(&file));
+        let kept = std::fs::remove_file(&file).is_ok();
+        assert!(kept, "the file is gone: {result:?}");
+        assert!(matches!(result, Err(PlatformPortError::Unavailable { .. })), "{result:?}");
+    }
+
+    #[test]
+    fn a_refused_item_is_named_with_the_reason() {
+        for (code, message) in [
+            (0x8027_0036u32, r"Moving E:\fig.pdf to the Recycle Bin is not available on this drive."),
+            (0x8027_003a, r"Moving E:\fig.pdf to the Recycle Bin is not available on this drive."),
+            (0x8027_0037, r"Moving E:\fig.pdf to the Recycle Bin is not available on this drive for an item this large."),
+            (0x8027_0021, r"Moving E:\fig.pdf to the Recycle Bin is not available on Windows (0x80270021)."),
+        ] {
+            assert_eq!(recycle_refused(r"E:\fig.pdf", code as i32).to_string(), message);
+        }
     }
 }
 

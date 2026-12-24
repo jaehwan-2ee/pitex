@@ -1092,11 +1092,11 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
     // Not derived from the destination's name, which may already fill the
     // filesystem's 255-byte limit for one name.
     let temporary = parent.join(format!(".pitex-{}.tmp", uuid_v4()));
-    let temp_file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-    {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    adopt_attributes(&mut options, url);
+    let temp_file = match options.open(&temporary) {
         Ok(file) => file,
         Err(error) => {
             let classified = classify_io(error);
@@ -1110,7 +1110,7 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
         {
             use std::io::Write;
             let mut file = temp_file;
-            adopt_permissions(&file, url)?;
+            adopt_permissions(&file, &temporary, url)?;
             file.write_all(bytes).map_err(classify_io)?;
             file.sync_all().map_err(classify_io)?;
         }
@@ -1222,35 +1222,87 @@ fn publish(temporary: &Path, url: &Path, absent: bool) -> Result<bool, StoreErro
 /// and user attributes, so the rename does not widen a private file's access,
 /// drop its executable bits, reset its group ownership or take the file from
 /// the people it is shared with.
-/// Windows has only a read-only flag, which would block removing a failed temp.
-fn adopt_permissions(temporary: &std::fs::File, destination: &Path) -> Result<(), StoreError> {
-    #[cfg(not(unix))]
+fn adopt_permissions(file: &std::fs::File, temporary: &Path, destination: &Path) -> Result<(), StoreError> {
+    #[cfg(windows)]
     {
-        let _ = (temporary, destination);
+        let _ = file;
+        copy_access_list(temporary, destination);
         Ok(())
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::io::AsRawFd;
+        let _ = temporary;
         match std::fs::metadata(destination) {
             Ok(metadata) => {
                 // Best-effort group preservation: succeeds when the process
                 // belongs to the destination's group; ignored on EPERM.
                 let _ = unsafe {
-                    libc::fchown(temporary.as_raw_fd(), libc::uid_t::MAX, metadata.gid())
+                    libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, metadata.gid())
                 };
-                temporary
+                file
                     .set_permissions(metadata.permissions())
                     .map_err(classify_io)?;
                 #[cfg(target_os = "linux")]
-                copy_extended_attributes(temporary, destination);
+                copy_extended_attributes(file, destination);
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(classify_io(error)),
         }
     }
+}
+
+/// R12W-10: a new file starts with the folder's attributes; the one replacing
+/// `destination` stays hidden, or encrypted, if that was. Not read-only: a
+/// read-only file is refused, and the flag would block removing a failed temp.
+#[cfg(windows)]
+fn adopt_attributes(options: &mut std::fs::OpenOptions, destination: &Path) {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        FILE_ATTRIBUTE_SYSTEM,
+    };
+    const KEPT: u32 = FILE_ATTRIBUTE_ARCHIVE
+        | FILE_ATTRIBUTE_ENCRYPTED
+        | FILE_ATTRIBUTE_HIDDEN
+        | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+        | FILE_ATTRIBUTE_SYSTEM;
+    if let Ok(meta) = std::fs::symlink_metadata(destination) {
+        options.attributes(meta.file_attributes() & KEPT);
+    }
+}
+
+/// Copies the access list, best effort: a file system without them has none
+/// to copy. `ReplaceFileW` would do it too, but it moves the old file away
+/// before the new one has the name, so a crash or a refused second step
+/// leaves no file there; the rename that follows this has no such moment.
+#[cfg(windows)]
+fn copy_access_list(temporary: &Path, destination: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::{
+        GetFileSecurityW, SetFileSecurityW, DACL_SECURITY_INFORMATION, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ,
+    };
+    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
+    // A self-relative security descriptor, aligned as its header wants.
+    let read = |path: &Path| -> Option<Vec<u32>> {
+        let path = wide(path);
+        let mut size = 0;
+        unsafe { GetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, std::ptr::null_mut(), 0, &mut size) };
+        let mut descriptor = vec![0u32; (size as usize).div_ceil(4)];
+        let read = unsafe {
+            GetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, descriptor.as_mut_ptr().cast(), size, &mut size)
+        };
+        (read != 0 && size > 0).then_some(descriptor)
+    };
+    let Some(mut descriptor) = read(destination).filter(|theirs| read(temporary).as_ref() != Some(theirs)) else { return };
+    // The control word is the header's second half. Entries that came from the
+    // folder stay marked as inherited only when the request bit goes with them.
+    if (descriptor[0] >> 16) as u16 & SE_DACL_AUTO_INHERITED != 0 {
+        descriptor[0] |= u32::from(SE_DACL_AUTO_INHERIT_REQ) << 16;
+    }
+    unsafe { SetFileSecurityW(wide(temporary).as_ptr(), DACL_SECURITY_INFORMATION, descriptor.as_mut_ptr().cast()) };
 }
 
 /// Copies the ACL and the `user.*` attributes, best effort: a filesystem
