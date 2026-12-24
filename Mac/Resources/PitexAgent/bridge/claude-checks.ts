@@ -763,6 +763,39 @@ test("R12L-03: signing in later tells the host once, and the waiting message run
   }
 });
 
+test("R12L-03: New chat while the apps ask again leaves the message before it in the chat it was sent in", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-reconnected-new-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  let loggedIn = false;
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery(opened, "record"),
+    authStatus: async () => ({ stdout: JSON.stringify({ loggedIn }), code: 0 }),
+  });
+  const { host: recorder, responses } = collect();
+  let left: Promise<void> | undefined;
+  const host: AdapterHost = {
+    emit(event) {
+      if (event.type === "backend_reconnected") left = adapter.handleCommand({ type: "new_session", id: "new" }, recorder);
+    },
+    respond: recorder.respond,
+  };
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    loggedIn = true;
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "for the first chat" }, host);
+    await left;
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "for the new chat" }, host);
+    await waitUntil(() => opened.at(-1)!.query.received.length > 0, "the second message");
+    assert.deepEqual(responses.map((item) => [item.id, item.success]), [["p1", true], ["new", true], ["p2", true]]);
+    assert.deepEqual(opened.map(({ query }) => query.received.map((message) => (message.message as Json).content)), [["for the first chat"], ["for the new chat"]]);
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("claude auth_status errors do not copy CLI output", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pitex-claude-auth-event-"));
   const binary = join(dir, "claude");

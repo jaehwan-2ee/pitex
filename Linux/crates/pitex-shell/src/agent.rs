@@ -4590,7 +4590,10 @@ impl AgentCoordinator {
                 }
             }
             // It could not start (signed out, not installed) and refused these when it was launched (R12L-03).
-            "backend_reconnected" => self.ask_backend(),
+            "backend_reconnected" => {
+                self.status_message = None;
+                self.ask_backend();
+            }
             "extension_ui_request" => self.handle_extension_ui(event),
             "approval_request" => self.note_approval(AgentApprovalRequest::decode(&event.object)),
             "approval_resolved" => self.approval_resolved(&event.string("id").unwrap_or_default()),
@@ -9896,8 +9899,10 @@ now please"), "the envelope wraps the text");
             agent.handle(&response(json!({"type": "response", "command": command, "success": false, "error": signed_out})));
         }
         assert_eq!(agent.catalog_reasons.get("claude"), Some(&Some(signed_out.to_string())));
+        assert_eq!(agent.status_message.as_deref(), Some(signed_out));
 
         agent.handle(&response(json!({"type": "backend_reconnected"})));
+        assert_eq!(agent.status_message, None, "New chat and History wake it too, without a message that clears this");
         let asked = sent(4);
         assert_eq!(types(&asked), ["get_state", "get_available_models", "get_session_stats", "get_commands"]);
         let id = asked[0]["id"].clone();

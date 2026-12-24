@@ -155,7 +155,8 @@ const HOST_SETTLE_LIMIT_MS = 5_000;
  */
 export class SessionGate {
   private change: Promise<void> | null = null;
-  private connecting: Promise<void> | null = null;
+  /** The reconnect under way, also while the host asks again. */
+  connecting: Promise<void> | null = null;
   /** Host commands under way that do not wait at this gate, and when the last one came or was answered. */
   private asking = 0;
   private askedAt = 0;
@@ -184,10 +185,10 @@ export class SessionGate {
   }
 
   /**
-   * Connects once for all the commands that find the CLI unavailable; they go on in the order they
-   * came. `connect` says whether it worked: the host then hears `backend_reconnected`, asks for the
-   * state, models and commands again and sets the user's saved model. The commands wait for that, so
-   * the message that woke the CLI runs on that model.
+   * Connects once for all the commands that find the CLI unavailable or `connecting`; they go on in
+   * the order they came. `connect` says whether it worked: the host then hears `backend_reconnected`,
+   * asks for the state, models and commands again and sets the user's saved model. The commands wait
+   * for that, so the message that woke the CLI runs on that model, in the chat it was sent in.
    */
   reconnect(connect: () => Promise<boolean>, host: AdapterHost): Promise<void> {
     this.connecting ??= this.run(async () => {
@@ -206,13 +207,10 @@ export class SessionGate {
 
   /** The change under way, or null; rejects when that conversation did not open. */
   opening(): Promise<void> | null {
-    if (!this.connecting && !this.change) return null;
-    // `connecting` settles after its change, so a prompt stays behind those that wait for it.
-    return Promise.all([this.connecting, this.change]).then(
-      () => {},
-      () => {
+    return (
+      this.change?.catch(() => {
         throw new Error("That conversation did not open, so the message was not sent.");
-      }
+      }) ?? null
     );
   }
 }

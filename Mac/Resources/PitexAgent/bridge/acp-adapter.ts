@@ -688,7 +688,7 @@ export class AcpAdapter implements CliAdapter {
       this.noticeShown = true;
       host.emit({ type: "extension_error", error: this.profile.notice });
     }
-    if (this.unavailableReason && RECONNECTING_COMMANDS.has(command.type)) {
+    if ((this.unavailableReason || this.sessionGate.connecting) && RECONNECTING_COMMANDS.has(command.type)) {
       await this.sessionGate.reconnect(() => this.reconnect(), host);
       if (this.signInBlocked() && (command.type === "prompt" || command.type === "steer")) {
         // A failed turn (not a refused prompt), so the hosts show the sign-in row with Retry.

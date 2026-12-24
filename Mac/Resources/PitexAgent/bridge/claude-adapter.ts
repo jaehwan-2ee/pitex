@@ -631,7 +631,7 @@ export class ClaudeAdapter implements CliAdapter {
   private async runCommand(command: PiCommand, host: AdapterHost): Promise<void> {
     this.host = host;
     this.deliverSignedOut();
-    if (this.unavailableReason && RECONNECTING_COMMANDS.has(command.type)) await this.sessionGate.reconnect(() => this.restart(), host);
+    if ((this.unavailableReason || this.sessionGate.connecting) && RECONNECTING_COMMANDS.has(command.type)) await this.sessionGate.reconnect(() => this.restart(), host);
     if (this.unavailableReason && command.type !== "abort") {
       host.respond(command.type, false, undefined, this.unavailableReason, command.id);
       return;
