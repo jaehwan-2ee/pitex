@@ -589,7 +589,7 @@ enum LanguageParser {
             verbatimNames.formUnion(TeXSourceScan.verbatimDeclaration(bytes, name: nameStart..<index))
             if definitionCommands.contains(command) {
                 index = skipDefinition(after: index, bytes: bytes)
-                if !result.definesHiddenLabels { result.definesHiddenLabels = makesLabel(bytes, commandStart..<index) }
+                if !result.definesHiddenLabels { result.definesHiddenLabels = makesLabel(Array(bytes[commandStart..<index]), printed: printedLabels) }
                 continue
             }
             if command == "hyperref" {
@@ -628,8 +628,8 @@ enum LanguageParser {
                     }
                 } else if command == "newlist", let name = group(after: index, bytes: bytes) {
                     printedLabels.insert(trimmed(groupText(bytes, name.contentStart, name.contentEnd)))
-                } else if labelMakers.contains(command)
-                            || boxDeclarations.contains(command) && makesLabel(bytes, index..<skipDefinition(after: index, bytes: bytes)) {
+                } else if labelMakers.contains(command) || boxDeclarations.contains(command)
+                            && makesLabel(Array(bytes[index..<skipDefinition(after: index, bytes: bytes)]), printed: printedLabels) {
                     result.definesHiddenLabels = true
                 }
                 // `\lstinputlisting[label=lst:a]{…}`: a `label=` option defines a label.
@@ -874,34 +874,45 @@ enum LanguageParser {
         "NewTCBListing", "RenewTCBListing", "ProvideTCBListing", "DeclareTCBListing",
     ]
 
-    /// Whether the definition in `range` holds a command or an option that makes a label.
-    private static func makesLabel(_ bytes: [UInt8], _ range: Range<Int>) -> Bool {
-        var index = range.lowerBound
-        while index < range.upperBound {
+    /// Whether the text of a definition holds a command or an option that makes a label.
+    /// The options of a `printed` environment or of `\node` hold none, as in document text.
+    private static func makesLabel(_ definition: [UInt8], printed: Set<String>) -> Bool {
+        var index = 0, printedEnd = 0
+        while index < definition.count {
             let start = index
-            while index < range.upperBound, isLetter(bytes[index]) { index += 1 }
-            let word = start..<index
-            if start > 0, bytes[start - 1] == 92 {
-                if ["label", "newlabel", "externaldocument"].contains(text(bytes, start, index)) { return true }
-            } else if TeXSourceScan.matches(bytes, word, "label") {
-                while index < range.upperBound, isWhitespace(bytes[index]) { index += 1 }
-                if index < range.upperBound, bytes[index] == 61 { return true }
+            while index < definition.count, isLetter(definition[index]) { index += 1 }
+            guard index > start else { index += 1; continue }
+            let isCommand = start > 0 && definition[start - 1] == 92
+            let word = text(definition, start, index)
+            if isCommand, ["label", "newlabel", "externaldocument"].contains(word) { return true }
+            if !isCommand, word == "label" {
+                while index < definition.count, isWhitespace(definition[index]) { index += 1 }
+                if start >= printedEnd, index < definition.count, definition[index] == 61 { return true }
+            } else if isCommand, word == "begin", let name = group(after: index, bytes: definition) {
+                if printed.contains(trimmed(groupText(definition, name.contentStart, name.contentEnd))) {
+                    printedEnd = max(printedEnd, skipOptionalArguments(after: name.end, bytes: definition))
+                }
+            } else if !isCommand || !labelOptionCommands.contains(word) {
+                printedEnd = max(printedEnd, skipOptionalArguments(after: index, bytes: definition))
             }
-            index = max(index, start + 1)
         }
         return false
     }
 
     /// Whether the control word at `name` starts a conditional that a `\fi`
-    /// ends. `\iff` is a relation, and any word but `\iffalse` before a `{`
-    /// takes arguments (`\ifthenelse{…}{…}{…}`). In doubt this says no: a block
-    /// that ends too early hides less.
+    /// ends. `\iff` is a relation; a word before two groups
+    /// (`\ifthenelse{…}{…}{…}`) and etoolbox's `\ifdefempty\x{…}{…}` take
+    /// arguments. In doubt this says no: a block that ends too early hides less.
     private static func opensConditional(_ bytes: [UInt8], name: Range<Int>) -> Bool {
-        guard name.count > 1, bytes[name.lowerBound] == 105, bytes[name.lowerBound + 1] == 102,
-              !TeXSourceScan.matches(bytes, name, "iff") else { return false }
+        guard name.count > 1, bytes[name.lowerBound] == 105, bytes[name.lowerBound + 1] == 102 else { return false }
+        let word = text(bytes, name.lowerBound, name.upperBound)
+        if word == "iff" || word == "ifundef" || word.hasPrefix("ifdef") && word != "ifdefined" { return false }
         var next = name.upperBound
         while next < bytes.count, isWhitespace(bytes[next]) { next += 1 }
-        return (next == bytes.count || bytes[next] != 123 || TeXSourceScan.matches(bytes, name, "iffalse")) && !isOperand(bytes, at: name.lowerBound - 1)
+        if word != "iffalse", next < bytes.count, bytes[next] == 123 {
+            guard let first = group(after: next, bytes: bytes), group(after: first.end, bytes: bytes) == nil else { return false }
+        }
+        return !isOperand(bytes, at: name.lowerBound - 1)
     }
 
     /// Whether the control word at `start` is only named there, not run:

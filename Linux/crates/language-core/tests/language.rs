@@ -965,6 +965,9 @@ fn conditionals_decide_which_labels_meet() {
         ("\\iflong\\label{q}\\else\\label{q}\\fi\\label{q}", &["q"], &[]),
         ("\\iflong\\else\\label{q}\\label{q}\\fi", &["q"], &[]),
         ("\\iflong\\label{q}\\fi\\ifdraft\\else\\label{q}\\fi", &["q"], &[]),
+        ("\\label{q}\\iffalse \\ifdefempty\\x{a}{b}\\label{q}\\fi \\label{r}\\ifdraft{x}\\fi \\ref{r}", &[], &[]),
+        ("\\iffalse \\ifpaper x\\fi \\label{r}\\ifdraft{x}\\else{y}\\fi \\ref{r}", &[], &[]),
+        ("\\iflong{\\label{q}}\\else{\\label{q}}\\fi \\ref{q}", &[], &[]),
     ];
     for (source, duplicate, missing) in cases {
         let found = label_verdict(source);
@@ -1001,6 +1004,9 @@ fn macro_made_labels_silence_undefined_references() {
         "\\newtcbtheorem{mythm}{T}{}{th}",
         "\\newtcolorbox[auto counter]{bx}[2][]{title=B, label=#2, #1}",
         "\\lstnewenvironment{py}[2][]{\\lstset{caption=x, label = #2, #1}}{}",
+        "\\newcommand{\\code}[2]{\\lstinputlisting[caption=\\textbf{#1}, label=#2]{#1}}",
+        "\\newenvironment{note}[1]{\\begin{tcolorbox}[label=#1]}{\\end{tcolorbox}}",
+        "\\newcommand{\\sub}[2]{\\subfloat[#1\\label{#2}]{x}}",
         "\\externaldocument[E-]{other}",
         "\\newcommand*{\\myexternaldocument}[1]{\\externaldocument{#1}}",
     ] {
@@ -1010,6 +1016,10 @@ fn macro_made_labels_silence_undefined_references() {
         "\\newcommand{\\secref}[1]{Section~\\ref{sec:#1}}",
         "\\newcommand{\\marks}{\\renewcommand{\\labelenumi}{(a)}\\begin{axis}[xlabel=x]\\end{axis}}",
         "\\newtcolorbox{bx}{title=B}",
+        "\\newenvironment{steps}{\\begin{enumerate}[label=(\\arabic*)]}{\\end{enumerate}}",
+        "\\newlist{parts}{enumerate}{1}\\newenvironment{steps}{\\begin{parts}[label=A]}{\\end{parts}}",
+        "\\newcommand{\\vertex}[2]{\\node[circle, draw, label=above:#1] (#2) {};}",
+        "\\newcommand{\\arrow}[1]{\\draw (0,0) -- (1,0) node[label=above:#1] {};}",
         "\\lstnewenvironment{py}{}{}",
     ] {
         assert_eq!(missing(preamble), 1, "{preamble}");

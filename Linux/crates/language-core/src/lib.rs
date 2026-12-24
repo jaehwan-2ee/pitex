@@ -1569,7 +1569,7 @@ mod language_parser {
                     | "edef" | "xdef" | "let"
             ) {
                 index = skip_definition(index, bytes);
-                result.defines_hidden_labels = result.defines_hidden_labels || makes_label(&bytes[command_start..index]);
+                result.defines_hidden_labels = result.defines_hidden_labels || makes_label(&bytes[command_start..index], &custom_lists);
                 continue;
             }
             if command == "hyperref" {
@@ -1638,7 +1638,7 @@ mod language_parser {
                     } else if command == "newlist" {
                         custom_lists.extend(group_after(index, bytes).map(|g| trimmed(&group_text(bytes, g.0, g.1)).to_string()));
                     } else if LABEL_MAKERS.contains(&command)
-                        || BOX_DECLARATIONS.contains(&command) && makes_label(&bytes[index..skip_definition(index, bytes)])
+                        || BOX_DECLARATIONS.contains(&command) && makes_label(&bytes[index..skip_definition(index, bytes)], &custom_lists)
                     {
                         result.defines_hidden_labels = true;
                     }
@@ -1751,9 +1751,7 @@ mod language_parser {
                     let options_end = if verbatim && !same_line {
                         index
                     } else {
-                        let defines = !PRINTED_LABEL_ENVIRONMENTS.contains(&value.as_str())
-                            && !custom_lists.iter().any(|name| name == &value);
-                        collect_option_labels(bytes, index, defines, &mut result)?
+                        collect_option_labels(bytes, index, !prints_label(&value, &custom_lists), &mut result)?
                     };
                     if verbatim {
                         if let Some(end) = super::find_verbatim_end(bytes, options_end, &value) {
@@ -2212,41 +2210,64 @@ mod language_parser {
     }
 
     /// Whether the text of a definition holds a command or an option that makes a label.
-    fn makes_label(definition: &[u8]) -> bool {
-        let mut index = 0;
+    /// The options of a list, a picture or `\node` hold none, as in document text.
+    fn makes_label(definition: &[u8], custom_lists: &[String]) -> bool {
+        let (mut index, mut printed_end) = (0, 0);
         while index < definition.len() {
             let start = index;
             while index < definition.len() && is_letter(definition[index]) {
                 index += 1;
             }
-            let word = &definition[start..index];
-            if start > 0 && definition[start - 1] == b'\\' {
-                if matches!(word, b"label" | b"newlabel" | b"externaldocument") {
-                    return true;
-                }
-            } else if word == b"label" {
+            if index == start {
+                index += 1;
+                continue;
+            }
+            let word = std::str::from_utf8(&definition[start..index]).unwrap_or("");
+            let is_command = start > 0 && definition[start - 1] == b'\\';
+            if is_command && matches!(word, "label" | "newlabel" | "externaldocument") {
+                return true;
+            }
+            let environment = if is_command && word == "begin" { group_after(index, definition) } else { None };
+            if !is_command && word == "label" {
                 while index < definition.len() && is_whitespace(definition[index]) {
                     index += 1;
                 }
-                if definition.get(index) == Some(&b'=') {
+                if start >= printed_end && definition.get(index) == Some(&b'=') {
                     return true;
                 }
+            } else if let Some((from, to, end)) = environment {
+                if prints_label(trimmed(&group_text(definition, from, to)), custom_lists) {
+                    printed_end = printed_end.max(skip_optional_arguments(end, definition));
+                }
+            } else if !is_command || !LABEL_OPTION_COMMANDS.contains(&word) {
+                printed_end = printed_end.max(skip_optional_arguments(index, definition));
             }
-            index = index.max(start + 1);
         }
         false
     }
 
+    /// Whether the `label=` option of environment `name` is no `\label`.
+    fn prints_label(name: &str, custom_lists: &[String]) -> bool {
+        PRINTED_LABEL_ENVIRONMENTS.contains(&name) || custom_lists.iter().any(|list| list == name)
+    }
+
     /// Whether the control word `name` at `start` starts a conditional that a
-    /// `\fi` ends. `\iff` is a relation, and any word but `\iffalse` before a
-    /// `{` takes arguments (`\ifthenelse{…}{…}{…}`). In doubt this says no: a block
-    /// that ends too early hides less.
+    /// `\fi` ends. `\iff` is a relation; a word before two groups
+    /// (`\ifthenelse{…}{…}{…}`) and etoolbox's `\ifdefempty\x{…}{…}` take
+    /// arguments. In doubt this says no: a block that ends too early hides less.
     fn opens_conditional(bytes: &[u8], start: usize, name: &str) -> bool {
-        if !name.starts_with("if") || name == "iff" {
+        if !name.starts_with("if")
+            || matches!(name, "iff" | "ifundef")
+            || name.starts_with("ifdef") && name != "ifdefined"
+        {
             return false;
         }
-        let next = bytes[start + 1 + name.len()..].iter().find(|b| !is_whitespace(**b));
-        (next != Some(&b'{') || name == "iffalse") && !is_operand(bytes, start)
+        let end = start + 1 + name.len();
+        let before_group = bytes[end..].iter().find(|b| !is_whitespace(**b)) == Some(&b'{');
+        let takes_arguments = name != "iffalse"
+            && before_group
+            && group_after(end, bytes).map_or(true, |first| group_after(first.2, bytes).is_some());
+        !takes_arguments && !is_operand(bytes, start)
     }
 
     /// Whether the control word at `start` is only named there, not run:
