@@ -48,7 +48,7 @@ public struct TeXReferencePlan: Sendable {
     /// What to tell the user about `unwritable`.
     public var unwritableNotice: String? {
         guard !unwritable.isEmpty else { return nil }
-        return "References in \(unwritable.joined(separator: ", ")) keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma or a space this command does not take."
+        return "References in \(unwritable.joined(separator: ", ")) keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma, a space or an = this command does not take."
     }
 
     /// The plan for `done`, the moves that actually happened, in order.

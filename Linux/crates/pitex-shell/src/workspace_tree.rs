@@ -1637,7 +1637,7 @@ impl AppState {
                         .map(|f| workspace_ops::relative_posix_path(f, &root).unwrap_or_else(|| f.display().to_string()))
                         .collect();
                     st.toast(&format!(
-                        "References in {} keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma or a space this command does not take.",
+                        "References in {} keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma, a space or an = this command does not take.",
                         names.join(", ")
                     ));
                 }

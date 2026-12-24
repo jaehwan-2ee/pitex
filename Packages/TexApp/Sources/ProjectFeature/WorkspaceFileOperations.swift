@@ -276,6 +276,8 @@ public enum TeXReferenceUpdater {
         case directFile
         /// A direct file whose name ends at a space: fancyvrb, csvsimple and `\addplot file`.
         case unspacedFile
+        /// csvsimple's ready-made tables, which read the name as a pgfkeys value.
+        case csvTable
         case pdfInclude
         case importPair(isRelative: Bool)
         /// `\inputminted[…]{language}{file}`: a direct file in the second group.
@@ -289,11 +291,12 @@ public enum TeXReferenceUpdater {
         case plot
 
         /// What the command cannot read in a name on top of `isTeXArgument`'s:
-        /// a comma splits a list, and BibTeX and `\usepackage` drop a space.
+        /// a comma splits a list (and ends a pgfkeys value), and BibTeX and `\usepackage` drop a space.
         var lost: String {
             switch self {
             case .bibliographyList, .package: ", "
-            case .texIncludeList: ","
+            case .texIncludeList, .pdfInclude: ","
+            case .csvTable: " ,="
             case .bibliographyStyle, .unspacedFile: " "
             default: ""
             }
@@ -335,12 +338,12 @@ public enum TeXReferenceUpdater {
         "pgfplotstableread": .directFile,
         "pgfplotstabletypeset": .directFile,
         "csvreader": .unspacedFile,
-        "csvautotabular": .unspacedFile,
-        "csvautolongtable": .unspacedFile,
-        "csvautobooktabular": .unspacedFile,
-        "csvautobooklongtable": .unspacedFile,
-        "csvautotabularray": .unspacedFile,
-        "csvautolongtabularray": .unspacedFile,
+        "csvautotabular": .csvTable,
+        "csvautolongtable": .csvTable,
+        "csvautobooktabular": .csvTable,
+        "csvautobooklongtable": .csvTable,
+        "csvautotabularray": .csvTable,
+        "csvautolongtabularray": .csvTable,
     ]
     private static let plotSources: [String: CommandKind] = [
         "table": .directFile, "file": .unspacedFile, "graphics": .graphics,
@@ -438,7 +441,7 @@ public enum TeXReferenceUpdater {
                 return SubmissionBundle.graphicFiles(
                     target, mainDirectory: baseDir, graphicsPaths: graphicsPaths, exists: { onDisk($0) != nil }
                 ).compactMap(onDisk)
-            case .directFile, .unspacedFile, .mintedFile:
+            case .directFile, .unspacedFile, .csvTable, .mintedFile:
                 return first([target])
             case .package:
                 return first([target + ".sty"])
@@ -1033,7 +1036,7 @@ public enum TeXReferenceUpdater {
                     }
                 }
 
-            case .texInclude, .graphics, .bibResource, .directFile, .unspacedFile, .pdfInclude, .mintedFile, .svg,
+            case .texInclude, .graphics, .bibResource, .directFile, .unspacedFile, .csvTable, .pdfInclude, .mintedFile, .svg,
                  .documentClass, .bibliographyStyle:
                 var trimStart = contentStart
                 var trimEnd = contentEnd

@@ -1652,21 +1652,22 @@ const IMG_EXTS: &[&str] = &[
 /// What the command `name` reads as a file: the extensions it adds, the
 /// characters it cannot read on top of `is_tex_argument`'s (a comma splits a
 /// list; BibTeX, `\usepackage`, fancyvrb, csvsimple and `\addplot file` lose
-/// a space), and whether it looks in the `\graphicspath` folders. The Swift
-/// twin is `TeXReferenceUpdater.commands`: keep the two lists equal.
+/// a space; csvsimple's ready-made tables read the name as a pgfkeys value),
+/// and whether it looks in the `\graphicspath` folders. The Swift twin is
+/// `TeXReferenceUpdater.commands`: keep the two lists equal.
 fn file_command(name: &str) -> Option<(&'static [&'static str], &'static str, bool)> {
     Some(match name {
         "input" | "include" | "subfile" | "includestandalone" | "InputIfFileExists" | "IfFileExists"
         | "loadglsentries" => (&["tex"], "", false),
         "includeonly" => (&["tex"], ",", false),
         "includegraphics" | "addplot graphics" => (IMG_EXTS, "", true),
-        "includepdf" => (&["pdf"], "", true),
+        "includepdf" => (&["pdf"], ",", true),
         "includesvg" => (&["svg"], "", true),
         "lstinputlisting" | "verbatiminput" | "inputminted" | "addplot table" | "pgfplotstableread"
         | "pgfplotstabletypeset" => (&[], "", false),
-        "VerbatimInput" | "addplot file" | "csvreader" | "csvautotabular" | "csvautolongtable"
-        | "csvautobooktabular" | "csvautobooklongtable" | "csvautotabularray"
-        | "csvautolongtabularray" => (&[], " ", false),
+        "VerbatimInput" | "addplot file" | "csvreader" => (&[], " ", false),
+        "csvautotabular" | "csvautolongtable" | "csvautobooktabular" | "csvautobooklongtable"
+        | "csvautotabularray" | "csvautolongtabularray" => (&[], " ,=", false),
         "bibliography" => (&["bib"], ", ", false),
         "addbibresource" => (&["bib"], "", false),
         "bibliographystyle" => (&["bst"], " ", false),

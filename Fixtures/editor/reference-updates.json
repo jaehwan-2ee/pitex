@@ -241,6 +241,34 @@
    "unwritable": true
   },
   {
+   "name": "a comma csvautotabular cannot read",
+   "source": "\\csvautotabular{a.csv}\n",
+   "move": [
+    "a.csv",
+    "run,1.csv"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "an equals sign csvautotabular cannot read, but csvreader can",
+   "source": "\\csvautotabular{a.csv}\n\\csvreader{a.csv}{}{\\csvcoli}\n",
+   "move": [
+    "a.csv",
+    "lr=1.csv"
+   ],
+   "expected": "\\csvautotabular{a.csv}\n\\csvreader{lr=1.csv}{}{\\csvcoli}\n",
+   "unwritable": true
+  },
+  {
+   "name": "a comma includepdf cannot read",
+   "source": "\\includepdf[pages=-]{img/a.pdf}\n",
+   "move": [
+    "img/a.pdf",
+    "img/a,b.pdf"
+   ],
+   "unwritable": true
+  },
+  {
    "name": "a space addplot file cannot read",
    "source": "\\addplot file {a.dat};\n",
    "move": [
