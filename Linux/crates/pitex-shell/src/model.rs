@@ -2541,18 +2541,20 @@ impl TeXProjectResolver {
                 .map(|p| standardize(p.to_path_buf()))
                 .unwrap_or_default();
         };
-        // The home folder and what is above it are nobody's paper.
+        // The home folder and what is above it are nobody's paper, and neither
+        // is a whole drive (R12W-05).
         let home = dirs::home_dir().map(standardize);
+        let paper = Self::canonical(&main).parent().map(Path::to_path_buf).unwrap_or_default();
         let too_wide = |folder: &Path| {
-            folder == Path::new("/") || home.as_ref().is_some_and(|home| home.starts_with(folder))
+            folder == Path::new("/")
+                || home.as_ref().is_some_and(|home| home.starts_with(folder))
+                || !home.as_ref().is_some_and(|home| folder.starts_with(home))
+                    && paper.ancestors().take_while(|inner| inner.starts_with(folder)).any(is_volume_root)
         };
         let covering = |root: &Path, file: &Path| {
             root.ancestors().find(|folder| file.starts_with(folder)).map(Path::to_path_buf).unwrap_or_default()
         };
-        let mut root = Self::canonical(&main)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
+        let mut root = paper.clone();
         for file in self.named_dependencies(&main) {
             let wider = covering(&root, &file);
             if wider == root || !too_wide(&wider) {
@@ -2602,6 +2604,19 @@ pub(crate) fn pdf_identity(bytes: &[u8]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
+}
+
+/// Whether a volume is mounted at `folder`: `D:\`, `\\server\share`, a USB drive.
+#[cfg(unix)]
+fn is_volume_root(folder: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| std::fs::metadata(path).ok().map(|m| m.dev());
+    folder.parent().map_or(true, |parent| device(folder) != device(parent))
+}
+
+#[cfg(not(unix))]
+fn is_volume_root(folder: &Path) -> bool {
+    folder.parent().is_none()
 }
 
 fn is_readable_file(path: &Path) -> bool {

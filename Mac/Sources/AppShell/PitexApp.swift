@@ -1639,14 +1639,16 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// R6M-05: defense-in-depth clamp so opening a single file never widens
-    /// the project root up to the home folder or filesystem root.
+    /// the project root up to the home folder, a whole drive (R12M-56) or the
+    /// filesystem root.
     private nonisolated static func clampedProjectRoot(resolved: URL, selectedFile: URL) -> URL {
         let resolvedDir = resolved.standardizedFileURL
         let selectedDir = selectedFile.deletingLastPathComponent().standardizedFileURL
         if resolvedDir == selectedDir { return resolvedDir }
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
         let resolvedPath = resolvedDir.path
-        if resolvedPath == "/" || resolvedPath == home.path || home.path.hasPrefix(resolvedPath + "/") {
+        if resolvedPath == "/" || resolvedPath == home.path || home.path.hasPrefix(resolvedPath + "/")
+            || !resolvedPath.hasPrefix(home.path + "/") && FileStamp.crossesVolumeRoot(from: resolvedDir, to: resolvedDir) {
             return selectedDir
         }
         return resolvedDir

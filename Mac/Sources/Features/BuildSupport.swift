@@ -361,17 +361,11 @@ struct TeXProjectResolver {
         var hasHint = false
         while let next = rootHint(file) {
             hasHint = true
-            // R6BM-08: a verified main naming itself in `% !TeX root` is a
-            // terminal root directive, not a cycle.
-            if next == file {
-                guard isMain(file), Self.isReadableFile(file) else {
-                    throw ResolutionError.invalidRoot
-                }
-                return file
-            }
-            guard seen.insert(next).inserted, Self.isReadableFile(next) else {
-                throw ResolutionError.invalidRoot
-            }
+            guard Self.isReadableFile(next) else { throw ResolutionError.invalidRoot }
+            // R6BM-08: a file naming itself in `% !TeX root` declares itself the
+            // root, not a cycle; its `\documentclass` may be in a file it reads (R12M-22).
+            if next == file { return file }
+            guard seen.insert(next).inserted else { throw ResolutionError.invalidRoot }
             file = next
         }
         return hasHint ? file : nil
@@ -981,8 +975,14 @@ struct TeXProjectResolver {
             while !file.path.hasPrefix(candidate.path == "/" ? "/" : candidate.path + "/"), candidate.path != "/" {
                 candidate.deleteLastPathComponent()
             }
-            if candidate.path == "/" { continue }
-            if insideHome, !candidate.path.hasPrefix(homePrefix) { continue }
+            if candidate.path == root.path { continue }
+            // A drive holds more than this paper, as the home folder does (R12M-56).
+            if candidate.path == "/" || insideHome && !candidate.path.hasPrefix(homePrefix)
+                || !candidate.path.hasPrefix(homePrefix) && FileStamp.crossesVolumeRoot(from: root, to: candidate) {
+                // The opened file is always inside, in its own folder if need be.
+                if file == selectedLexical { return selectedDir }
+                continue
+            }
             root = candidate
         }
         return root

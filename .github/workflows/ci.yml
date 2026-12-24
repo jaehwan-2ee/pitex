@@ -864,6 +864,10 @@ jobs:
       - name: SyncTeX path mapping
         run: "cargo test -p pitex-shell --lib synctex::"
         working-directory: Windows
+      # Drive letters exist only here.
+      - name: Project folder of a paper on another drive
+        run: cargo test -p pitex-shell --test tex_project_resolver project_root_never
+        working-directory: Windows
       # In-process queries replay the CLI's recorded output byte for byte.
       - name: In-process SyncTeX golden corpus
         run: cargo test --manifest-path ../Linux/Cargo.toml -p synctex-core --test native

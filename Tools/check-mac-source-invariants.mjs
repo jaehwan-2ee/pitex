@@ -491,7 +491,20 @@ function round12AssistSwiftRule() {
     fail('round12-assistant', app, 'openFile does not look the file up with matchingProjectFile(for: url)', link);
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule];
+function round12BuildRule() {
+  const support = 'Mac/Sources/Features/BuildSupport.swift';
+  const events = functionBody(code(support), 'handleBuildEvent') ?? '';
+  if (!/case\s+let\s+\.issuesReplaced\s*\(\s*issues\s*\)\s*:\s*pendingBuildIssues\s*=\s*\[\]\s*buildIssues\s*=\s*issues\b/.test(events))
+    fail('build-issues-of-last-run', support, 'handleBuildEvent does not put the issues of .issuesReplaced in place of the listed and the waiting ones',
+      'R12M-10: warnings of a first LaTeX run that a later run settled stayed in the Issues list');
+  const app = 'Mac/Sources/AppShell/PitexApp.swift';
+  const clamp = functionBody(code(app), 'clampedProjectRoot') ?? '';
+  if (!/\|\|\s*!resolvedPath\.hasPrefix\(home\.path\s*\+\s*"\/"\)\s*&&\s*FileStamp\.crossesVolumeRoot\(from:\s*resolvedDir,\s*to:\s*resolvedDir\)[^{]*\{\s*return\s+selectedDir\b/.test(clamp))
+    fail('project-root-not-a-drive', app, 'clampedProjectRoot takes a volume root such as /Volumes/USB for a project',
+      'R12M-56: a paper that reads a file from another folder of a USB drive opened the whole drive as its project');
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule, round12BuildRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }

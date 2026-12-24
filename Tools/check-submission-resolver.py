@@ -6,8 +6,10 @@ on Linux or macOS against the TexApp and TexCore packages, without AppKit:
 the struct is copied out of the source file into a throwaway SwiftPM package.
 It checks which files a submission takes for figures, linked sources,
 bibliographies, conditional and absent inputs and non-UTF-8 sources, Go to
-Definition's figure, the build target of an imported chapter, that an
-unchanged unsaved tab is not parsed again, and that a same-size rewrite with its old timestamp is parsed again. Pass a scratch directory to reuse the package build.
+Definition's figure, the build target of an imported chapter and of a main that
+names itself, that a whole drive is never the project, that an unchanged
+unsaved tab is not parsed again, and that a same-size rewrite with its old
+timestamp is parsed again. Pass a scratch directory to reuse the package build.
 """
 import re
 import subprocess
@@ -352,6 +354,43 @@ enum WorkspaceModel {
             require(target?.lastPathComponent == "a.tex", "R11M-22 \(name): \(chapter) builds a.tex: \(String(describing: target))")
         }
 
+        // R12M-22: a main that names itself as the root is the build target, also
+        // when a file it reads holds its \documentclass; a root that is gone is not.
+        let selfRoot = try project("self-root", [
+            "main.tex": "% !TeX root = main.tex\n\\input{preamble}\n\\begin{document}\n\\input{ch/intro}\n\\end{document}\n",
+            "preamble.tex": "\\documentclass{article}\n", "ch/intro.tex": "% !TeX root = ../main.tex\nIntro\n", "lost.tex": "% !TeX root = gone.tex\n",
+        ])
+        for (file, expected) in [("main.tex", "main.tex"), ("ch/intro.tex", "main.tex"), ("lost.tex", nil)] as [(String, String?)] {
+            var resolver = TeXProjectResolver()
+            let target = try? resolver.resolve(active: selfRoot.appendingPathComponent(file),
+                                               files: ["main.tex", "preamble.tex", "ch/intro.tex", "lost.tex"].map { selfRoot.appendingPathComponent($0) })
+            require(target?.lastPathComponent == expected, "R12M-22 \(file) builds \(expected ?? "nothing"): \(String(describing: target))")
+        }
+
+        // R12M-56: a whole drive is never the project, whatever a paper on it
+        // reads; a folder below it is. /dev/shm is the one every Linux has.
+        let drive = URL(fileURLWithPath: "/dev/shm", isDirectory: true)
+        let work = drive.appendingPathComponent("pitex-drive-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        if (try? fm.createDirectory(at: work, withIntermediateDirectories: false)) != nil {
+            defer { try? fm.removeItem(at: work) }
+            for (path, text) in [
+                "one/paper/main.tex": head + "\\begin{document}\n\\input{../shared/intro}\n\\input{../../../\(work.lastPathComponent)-macros}\n\\end{document}\n",
+                "one/shared/intro.tex": "Intro\n", "one/paper/ch/a.tex": "% !TeX root = ../main.tex\n",
+            ] {
+                let url = work.appendingPathComponent(path)
+                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try text.write(to: url, atomically: true, encoding: .utf8)
+            }
+            let macros = drive.appendingPathComponent("\(work.lastPathComponent)-macros.tex")
+            defer { try? fm.removeItem(at: macros) }
+            try "Macros\n".write(to: macros, atomically: true, encoding: .utf8)
+            for file in ["one/paper/main.tex", "one/paper/ch/a.tex"] {
+                var resolver = TeXProjectResolver()
+                let root = resolver.projectRoot(for: work.appendingPathComponent(file))
+                require(root.path == work.appendingPathComponent("one").path, "R12M-56 the project of \(file) on a drive: \(root.path)")
+            }
+        }
+
         // R5M-10: a .bib rewritten in place with its size and old time is parsed again;
         // an unchanged one is taken from the cache.
         let bibProject = try project("bib-stamp", [
@@ -384,7 +423,7 @@ enum WorkspaceModel {
         if failed { exit(1) }
         print("PASS submission resolver: lookup order, graphicspath per figure and group, linked names, draft parse cache, "
               + "conditional and absent inputs gated on the build recorder, non-UTF-8 sources, stamped disk and .bib caches, "
-              + "build targets through imports")
+              + "build targets through imports and self-named roots, projects on a drive")
     }
 }
 '''
