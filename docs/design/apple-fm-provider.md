@@ -74,7 +74,7 @@ The model sees three tools.
 | `write_file` | Approval, kind `file`, title `Write file`. |
 | `run_command` | Approval, kind `command`, title `Run command`. |
 
-Any other tool name is refused. `approve` runs the action once. `always_allow` remembers that kind for the session. Any other wire decision is a deny. Paths must be relative, without a NUL, a leading slash or backslash, a colon, or a `..` component. Commands run with the project directory as the working directory, after approval, and stop after 30 seconds. Read output is capped at 8000 bytes. Command output is capped at 4000 bytes. A write larger than 256000 bytes is refused.
+Any other tool name is refused. `approve` runs the action once. `always_allow` also remembers what the card named, that exact command or that file (`AppleFMTools.grantKey`), and lets only it run again without a card. New chat forgets it. A call that names no command or file inside the project is never remembered. Any other wire decision is a deny. Paths must be relative, without a NUL, a leading slash or backslash, a colon, or a `..` component. Commands run with the project directory as the working directory, after approval, and stop after 30 seconds. Read output is capped at 8000 bytes. Command output is capped at 4000 bytes. A write larger than 256000 bytes is refused.
 
 The panel already queues `approval_request` and answers with `approval_response`. Stop denies queued approvals, then sends `abort`.
 
@@ -82,7 +82,7 @@ The panel already queues `approval_request` and answers with `approval_response`
 
 `streamResponse` yields cumulative snapshots. `AppleFMStreamCursor` turns a snapshot that extends the previous text into a `text_delta` for the new suffix. A snapshot that does not extend the previous text updates the stored reply and emits no delta. `message_end` then carries the stored reply, and the panel replaces the row from that message. The turn then emits `turn_end` and `agent_end`. A thrown generation error becomes `agent_end` with `stopReason` `error` and the framework's localized description.
 
-`abort` cancels the generation task, stops a running command, resumes approval waiters as deny, and closes an open turn once. A second prompt while a turn is open fails with a sentence. The model does not start a second generation on top of the first. `new_session` drops the `LanguageModelSession`. `switch_session` answers `cancelled: true` so the host does not load a pi transcript this model does not have. `get_commands` is empty. The host adds `/resume` itself.
+`abort` cancels the generation task, stops a running command, resumes approval waiters as deny, and closes an open turn once. A second prompt while a turn is open fails with a sentence. The model does not start a second generation on top of the first. `new_session` drops the `LanguageModelSession` and the remembered approvals. `switch_session` answers `cancelled: true` so the host does not load a pi transcript this model does not have. `get_commands` is empty. The host adds `/resume` itself.
 
 A provider switch calls `shutdown` while a turn is open. `shutdown` clears the turn flag, retires `processEpoch`, drops the pending approval, and calls `terminate` on the session. `terminate` cancels the Apple FM generation task. `connect(_:)` watches that epoch for every session. Apple FM does not launch a process, so `connect` mints the token when the caller did not. An event whose token is no longer current is ignored, including a late snapshot from the cancelled stream.
 

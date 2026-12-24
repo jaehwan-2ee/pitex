@@ -133,20 +133,29 @@ public enum AppleFMTools {
     public static let write = "write_file"
     public static let run = "run_command"
 
-    public static func permission(for name: String, rememberedKinds: Set<String> = []) -> AppleFMToolPermission {
+    /// What one "Always allow" covers for the rest of the chat: this exact command, or this file.
+    /// nil when the call names neither, so a grant can never cover every call of a tool (R12M-03).
+    public static func grantKey(for name: String, arguments: [String: String]) -> String? {
         switch name {
-        case read:
-            return .allow
-        case write where rememberedKinds.contains("file"):
-            return .allow
         case write:
-            return .ask(kind: "file", title: "Write file")
-        case run where rememberedKinds.contains("command"):
-            return .allow
+            return AppleFMPaths.relative(arguments["path"] ?? "").map { "\(write)\n\($0)" }
         case run:
-            return .ask(kind: "command", title: "Run command")
+            let command = (arguments["command"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return command.isEmpty ? nil : "\(run)\n\(command)"
         default:
-            return .refuse
+            return nil
+        }
+    }
+
+    public static func permission(
+        for name: String, arguments: [String: String] = [:], granted: Set<String> = []
+    ) -> AppleFMToolPermission {
+        if let key = grantKey(for: name, arguments: arguments), granted.contains(key) { return .allow }
+        switch name {
+        case read: return .allow
+        case write: return .ask(kind: "file", title: "Write file")
+        case run: return .ask(kind: "command", title: "Run command")
+        default: return .refuse
         }
     }
 
