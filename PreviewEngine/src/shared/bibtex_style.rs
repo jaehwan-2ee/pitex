@@ -505,13 +505,22 @@ fn change_case(s: &str, mode: &str) -> String {
     }
     out
 }
+/// BibTeX's purify$: letters, digits and spaces. Only a {\...} group loses the
+/// name of its command, and with it its spaces.
 fn purify(s: &str) -> String {
     let mut out = String::new();
     let mut i = 0;
-    while i < s.len() {
-        let c = s[i..].chars().next().unwrap();
+    let mut depth = 0;
+    let mut special = false;
+    while let Some(c) = s[i..].chars().next() {
         i += c.len_utf8();
-        if c == '\\' {
+        if c == '{' {
+            depth += 1;
+            special |= depth == 1 && s[i..].starts_with('\\');
+        } else if c == '}' {
+            depth -= 1;
+            special &= depth > 0;
+        } else if c == '\\' && special {
             let start = i;
             while i < s.len() && s.as_bytes()[i].is_ascii_alphabetic() {
                 i += 1;
@@ -522,11 +531,9 @@ fn purify(s: &str) -> String {
             } else if ["aa", "AA"].contains(&cmd) {
                 out.push_str(&cmd[1..]);
             }
-            continue;
-        }
-        if c.is_alphanumeric() || c.is_whitespace() {
+        } else if c.is_alphanumeric() || c.is_whitespace() && !special {
             out.push(c);
-        } else if c == '~' || c == '-' {
+        } else if "~-".contains(c) && !special {
             out.push(' ');
         }
     }
@@ -1013,6 +1020,9 @@ mod tests {
     #[test]
     fn commands_count_and_sort_as_in_bibtex() {
         assert_eq!(purify(r"{\AA}str{\'o}m Garc{\'\i}a {\OE}"), "Astrom Garcia OE");
+        assert_eq!(purify(r"{\v S}ime {\c C}elik-Erd\H{o}s"), "Sime Celik ErdHos");
+        assert_eq!(purify(r"\emph{In} {\it vitro-A}~B"), "emphIn vitroA B");
+        assert_eq!(purify(r"\AA ngstrom {{\v S}x} {\ss y-z{a b}} q"), "AA ngstrom v Sx ssyzab q");
         for (text, expected) in [
             (r"{\etalchar{+}}", 778),
             (r"{\'A}", 750),
