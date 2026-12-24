@@ -605,6 +605,16 @@ enum Echo {
     Context,
     ContextEnd,
     Help,
+    /// What a macro read for want of a `}`, on the line below `Runaway argument?`.
+    Runaway,
+}
+
+/// Which TeX a run is: each cuts its lines in its own way.
+#[derive(Clone, Copy)]
+enum Engine {
+    PdfTeX,
+    XeTeX,
+    Other,
 }
 
 pub struct BuildLogParser {
@@ -622,6 +632,7 @@ pub struct BuildLogParser {
     /// A TeX run printed a line longer than its default width: it cuts none
     /// (`max_print_line`), so a line of that width is a whole one.
     is_wide: bool,
+    engine: Engine,
     echo: Echo,
     /// The last line that reported nothing: BibTeX names the place of an error on the next one.
     unreported_line: String,
@@ -660,6 +671,7 @@ impl BuildLogParser {
             cut_line: None,
             cut_opening: None,
             is_wide: false,
+            engine: Engine::Other,
             echo: Echo::None,
             unreported_line: String::new(),
             pending_warning: None,
@@ -760,10 +772,17 @@ impl BuildLogParser {
     }
 
     fn parse(&mut self, line: &str, data: &[u8]) -> Vec<BuildIssueRecord> {
-        if self.run.is_some() && !self.is_wide && !line.starts_with("This is ") && line_width(data) > 80 {
+        // LuaTeX leaves the text of a wide box longer than that in its log.
+        if self.run.is_some()
+            && !self.is_wide
+            && self.echo == Echo::None
+            && !line.starts_with("This is ")
+            && data.len() > 80
+            && line_width(data) > 80
+        {
             self.is_wide = true;
         }
-        let is_full = !self.is_wide && is_full_line(data);
+        let is_full = !self.is_wide && is_full_line(data, self.engine);
         let cut_start = self.cut_line.take();
         self.directory.read(line);
         if let Some(records) = self.read_run_boundary(line, data, is_full) {
@@ -829,10 +848,19 @@ impl BuildLogParser {
             self.run = None;
             return Some(self.flush_pending());
         }
+        // It may build a document of the same name in another folder.
+        if line.starts_with("Latexmk: This is Latexmk") || line.starts_with("make") && line.contains(": Entering directory ") {
+            self.finished_runs.clear();
+        }
         // A TeX that starts inside a run belongs to it: TikZ externalization.
         if self.run.is_none() && line.starts_with("This is ") && line.contains("TeX, Version ") {
             let waiting = self.flush_pending();
             self.run = Some(Vec::new());
+            self.engine = match line {
+                _ if line.contains("pdfTeX") => Engine::PdfTeX,
+                _ if line.contains("XeTeX") => Engine::XeTeX,
+                _ => Engine::Other,
+            };
             self.file_stack.clear();
             self.parenthesis_stack.clear();
             self.cut_opening = None;
@@ -851,8 +879,8 @@ impl BuildLogParser {
 
     /// `Transcript written on main.log.` ends a run: what an earlier run of the
     /// same document said no longer holds.
-    /// shortcut: two documents of one name count as one unless latexmk names
-    /// their folders; read `make`'s and the shell's folder changes if that matters.
+    /// shortcut: two documents of one name count as one when the shell goes from
+    /// folder to folder and runs TeX itself; tell them apart if that matters.
     fn end_run(&mut self, line: &str) -> bool {
         let Some(name) = line.strip_prefix(TRANSCRIPT).and_then(|name| name.strip_suffix('.')) else {
             return false;
@@ -869,6 +897,10 @@ impl BuildLogParser {
 
     /// The records of a line that echoes the document, None for any other line.
     fn read_echo(&mut self, line: &str, is_full: bool) -> Option<Vec<BuildIssueRecord>> {
+        if ["Runaway argument?", "Runaway definition?", "Runaway preamble?", "Runaway text?"].contains(&line) {
+            self.echo = Echo::Runaway;
+            return Some(vec![]);
+        }
         let rest = if is_full { Echo::BoxRest } else { Echo::None };
         match self.echo {
             Echo::None => None,
@@ -905,6 +937,10 @@ impl BuildLogParser {
                 if line.is_empty() {
                     self.echo = Echo::None;
                 }
+                Some(vec![])
+            }
+            Echo::Runaway => {
+                self.echo = Echo::None;
                 Some(vec![])
             }
         }
@@ -1030,6 +1066,9 @@ impl BuildLogParser {
         };
         if let Some((message, _)) = line.split_once("---while reading file ") {
             return Some(vec![error(message, None)]);
+        }
+        if line.starts_with("A bad cross reference---entry ") {
+            return Some(vec![error(line, None)]);
         }
         let (message, place) = line.rsplit_once("---line ")?;
         let place = self.bibliography_place(place)?;
@@ -1372,17 +1411,16 @@ fn opened_file(text: &[char]) -> (Option<usize>, bool) {
 
 /// Whether TeX may have cut `line` here: pdfTeX writes 79 bytes to a line,
 /// XeTeX 79 characters, and LuaTeX up to 80 bytes, never half a character.
-fn is_full_line(line: &[u8]) -> bool {
-    (77..=80).contains(&line.len()) || line_width(line) == 79
+fn is_full_line(line: &[u8], engine: Engine) -> bool {
+    match engine {
+        Engine::PdfTeX => line.len() == 79,
+        Engine::XeTeX => line.len() >= 79 && line_width(line) == 79,
+        Engine::Other => (77..=80).contains(&line.len()) || line.len() > 80 && line_width(line) == 79,
+    }
 }
 
-/// Characters in a line longer than any TeX cuts by bytes.
 fn line_width(line: &[u8]) -> usize {
-    if line.len() > 80 {
-        String::from_utf8_lossy(line).chars().count()
-    } else {
-        line.len()
-    }
+    String::from_utf8_lossy(line).chars().count()
 }
 
 fn log_text(line: &[u8]) -> String {

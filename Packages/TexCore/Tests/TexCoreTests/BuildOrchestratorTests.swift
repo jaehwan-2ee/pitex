@@ -1398,7 +1398,8 @@ final class BuildOrchestratorTests: XCTestCase {
             for chunk in [log.count, 1, 61] { XCTAssertEqual(issues(log, chunk: chunk), test.issues, "\(test.name), chunks of \(chunk)") }
             guard test.wraps == true else { continue }
             for tex in ["pdfTeX", "XeTeX", "LuaTeX"] {
-                let cut = test.log.split(separator: "\n", omittingEmptySubsequences: false).map { line -> Data in
+                let log = test.log.replacingOccurrences(of: "This is pdfTeX", with: "This is \(tex)")
+                let cut = log.split(separator: "\n", omittingEmptySubsequences: false).map { line -> Data in
                     if line.hasPrefix("This is ") { return Data(line.utf8) }
                     var pieces = [Data()]
                     var width = 0

@@ -518,6 +518,145 @@
     ]
    ],
    "wraps": true
+  },
+  {
+   "name": "what a macro without its closing brace read is not a report",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n(./ch/a.tex\nRunaway argument?\n{see (www.example.com and a) \\par More text (main.py of the next \\ETC.\n! Paragraph ended before \\textbf was complete.\n<to be read again> \n                   \\par \nl.4 \n    \n\nLaTeX Warning: Reference `n' on page 1 undefined on input line 6.\n\n)\nLaTeX Warning: Reference `last' on page 1 undefined on input line 5.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "error",
+     "Paragraph ended before \\textbf was complete.",
+     "ch/a.tex",
+     4
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `n' on page 1 undefined on input line 6.",
+     "ch/a.tex",
+     6
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 5.",
+     "main.tex",
+     5
+    ]
+   ]
+  },
+  {
+   "name": "the text of a box that nearly fills its line ends there",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n(./ch/a.tex\nOverfull \\hbox (9.0pt too wide) in paragraph at lines 3--4\n\\OT1/cmr/m/n/10 A line of the text that is as wide as the log is, but for a l.\n)\nLaTeX Warning: Reference `last' on page 1 undefined on input line 5.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "warning",
+     "Overfull \\hbox (9.0pt too wide) in paragraph at lines 3--4",
+     "ch/a.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 5.",
+     "main.tex",
+     5
+    ]
+   ]
+  },
+  {
+   "name": "XeTeX fills a line with 79 characters, not bytes",
+   "log": "This is XeTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n(./ch/a.tex\nOverfull \\hbox (9.0pt too wide) in paragraph at lines 3--4\n\\TU/kr/m/n/10 한글 text that is as wide as the log, but only in bytes, not c.\n)\nLaTeX Warning: Reference `last' on page 1 undefined on input line 5.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "warning",
+     "Overfull \\hbox (9.0pt too wide) in paragraph at lines 3--4",
+     "ch/a.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 5.",
+     "main.tex",
+     5
+    ]
+   ]
+  },
+  {
+   "name": "LuaTeX's log cuts a path, but not the text of every box",
+   "log": "This is LuaHBTeX, Version 1.17.0 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n\nOverfull \\hbox (9.0pt too wide) in paragraph at lines 3--4\n\\TU/lmr/m/n/10 (a \\TU/lmr/bx/n/10 bold word \\TU/lmr/m/n/10 and one more \\TU/lmr/m/it/10 in italics) here []\n []\n\n(./chapters/introduction-and-related-work/section-on-previous-approaches-and-th\neir-limits.tex\n./chapters/introduction-and-related-work/section-on-previous-approaches-and-the\nir-limits.tex:3: Undefined control sequence.\nl.3 \\undefinedx\n               \nThe control sequence at the end of the top line\n\n\nLaTeX Warning: Reference `n' on page 1 undefined on input line 7.\n\n)\nLaTeX Warning: Reference `last' on page 1 undefined on input line 5.\n\n)\n",
+   "issues": [
+    [
+     "warning",
+     "Overfull \\hbox (9.0pt too wide) in paragraph at lines 3--4",
+     "main.tex",
+     3
+    ],
+    [
+     "error",
+     "Undefined control sequence.",
+     "chapters/introduction-and-related-work/section-on-previous-approaches-and-their-limits.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `n' on page 1 undefined on input line 7.",
+     "chapters/introduction-and-related-work/section-on-previous-approaches-and-their-limits.tex",
+     7
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 5.",
+     "main.tex",
+     5
+    ]
+   ],
+   "file": "log"
+  },
+  {
+   "name": "another latexmk or make may build a document of the same name",
+   "log": "Latexmk: This is Latexmk, John Collins, 31 Jan. 2024. Version 4.83.\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n\nLaTeX Warning: Reference `early' on page 1 undefined on input line 3.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n\nLaTeX Warning: Reference `paper' on page 1 undefined on input line 3.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nLatexmk: This is Latexmk, John Collins, 31 Jan. 2024. Version 4.83.\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n\nLaTeX Warning: Reference `supplement' on page 1 undefined on input line 3.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nmake: Entering directory '/work/project/letter'\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n\nLaTeX Warning: Reference `letter' on page 1 undefined on input line 3.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nmake: Leaving directory '/work/project/letter'\n",
+   "issues": [
+    [
+     "warning",
+     "LaTeX Warning: Reference `paper' on page 1 undefined on input line 3.",
+     "main.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `supplement' on page 1 undefined on input line 3.",
+     "main.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `letter' on page 1 undefined on input line 3.",
+     "main.tex",
+     3
+    ]
+   ]
+  },
+  {
+   "name": "a BibTeX cross reference to no entry is an error",
+   "log": "This is BibTeX, Version 0.99d (TeX Live 2023/Debian)\nThe top-level auxiliary file: main.aux\nThe style file: plain.bst\nDatabase file #1: refs.bib\nA bad cross reference---entry \"b\"\nrefers to entry \"c\", which doesn't exist\nWarning--empty booktitle in b\n(There was 1 error message)\n",
+   "issues": [
+    [
+     "error",
+     "A bad cross reference---entry \"b\"",
+     null,
+     null
+    ],
+    [
+     "warning",
+     "Warning--empty booktitle in b",
+     null,
+     null
+    ],
+    [
+     "error",
+     "(There was 1 error message)",
+     null,
+     null
+    ]
+   ]
   }
  ]
 }

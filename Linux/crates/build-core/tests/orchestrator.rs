@@ -2888,6 +2888,7 @@ fn logs_of_the_real_tools_leave_the_right_issues() {
                 }
                 cut
             };
+            let log = log.replace("This is pdfTeX", &format!("This is {tex}"));
             let cut = log.split('\n').map(cut_line).collect::<Vec<_>>().join(&b'\n');
             // The end of a message on the next line stays there.
             let places = |issues: Vec<Issue>| issues.into_iter().map(|(severity, _, file, line)| (severity, file, line)).collect::<Vec<_>>();

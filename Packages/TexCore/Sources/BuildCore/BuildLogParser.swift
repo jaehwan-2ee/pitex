@@ -130,6 +130,8 @@ public struct BuildLogParser: Sendable {
     /// A TeX run printed a line longer than its default width: it cuts none
     /// (`max_print_line`), so a line of that width is a whole one.
     private var isWide = false
+    /// Which TeX the run is: each cuts its lines in its own way.
+    private var engine = Engine.other
     private var echo = Echo.none
     /// The last line that reported nothing: BibTeX names the place of an error on the next one.
     private var unreportedLine = ""
@@ -146,6 +148,8 @@ public struct BuildLogParser: Sendable {
     /// Reading a `.log` file, which holds more than TeX prints to the terminal.
     private var isLogFile = false
 
+    private enum Engine { case pdfTeX, xeTeX, other }
+
     /// Lines in which TeX prints the document's own text: they report nothing,
     /// and their parentheses open and close no file (R12M-18).
     private enum Echo {
@@ -155,6 +159,8 @@ public struct BuildLogParser: Sendable {
         /// Below an error, up to its `l.<line>` line and the one after that;
         /// a log file goes on with TeX's help text up to an empty line.
         case context, contextEnd, help
+        /// What a macro read for want of a `}`, on the line below `Runaway argument?`.
+        case runaway
     }
 
     public init(projectRoot: URL, workingDirectory: URL? = nil) {
@@ -246,8 +252,9 @@ public struct BuildLogParser: Sendable {
     }
 
     private mutating func parse(_ line: String, data: Data) -> [BuildIssueRecord] {
-        if run != nil, !isWide, !line.hasPrefix("This is "), Self.width(data) > 80 { isWide = true }
-        let isFull = !isWide && Self.isFull(data)
+        // LuaTeX leaves the text of a wide box longer than that in its log.
+        if run != nil, !isWide, echo == .none, !line.hasPrefix("This is "), data.count > 80, Self.width(data) > 80 { isWide = true }
+        let isFull = !isWide && isFull(data)
         let cutStart = cutLine
         cutLine = nil
         directory.read(line)
@@ -297,10 +304,15 @@ public struct BuildLogParser: Sendable {
             run = nil
             return flushPending()
         }
+        // It may build a document of the same name in another folder.
+        if line.hasPrefix("Latexmk: This is Latexmk") || line.hasPrefix("make") && line.contains(": Entering directory ") {
+            finishedRuns = [:]
+        }
         // A TeX that starts inside a run belongs to it: TikZ externalization.
         if run == nil, line.hasPrefix("This is "), line.contains("TeX, Version ") {
             let waiting = flushPending()
             run = []
+            engine = line.contains("pdfTeX") ? .pdfTeX : line.contains("XeTeX") ? .xeTeX : .other
             fileStack = []
             parenthesisStack = []
             cutOpening = nil
@@ -317,8 +329,8 @@ public struct BuildLogParser: Sendable {
 
     /// `Transcript written on main.log.` ends a run: what an earlier run of the
     /// same document said no longer holds.
-    /// shortcut: two documents of one name count as one unless latexmk names
-    /// their folders; read `make`'s and the shell's folder changes if that matters.
+    /// shortcut: two documents of one name count as one when the shell goes from
+    /// folder to folder and runs TeX itself; tell them apart if that matters.
     private mutating func endRun(_ line: String) -> Bool {
         guard line.hasPrefix(Self.transcript), line.hasSuffix(".") else { return false }
         echo = .none
@@ -334,6 +346,10 @@ public struct BuildLogParser: Sendable {
 
     /// The records of a line that echoes the document, nil for any other line.
     private mutating func readEcho(_ line: String, isFull: Bool) -> [BuildIssueRecord]? {
+        if Self.runaways.contains(line) {
+            echo = .runaway
+            return []
+        }
         switch echo {
         case .none:
             return nil
@@ -367,8 +383,13 @@ public struct BuildLogParser: Sendable {
         case .help:
             if line.isEmpty { echo = .none }
             return []
+        case .runaway:
+            echo = .none
+            return []
         }
     }
+
+    private static let runaways = ["argument", "definition", "preamble", "text"].map { "Runaway \($0)?" }
 
     private mutating func parseFreshLine(
         _ line: String,
@@ -491,6 +512,9 @@ public struct BuildLogParser: Sendable {
     private func parseBibTeXError(_ line: String, previousLine: String) -> [PendingIssue]? {
         if let dashes = line.range(of: "---while reading file ") {
             return [PendingIssue(severity: .error, message: String(line[..<dashes.lowerBound]), file: nil, line: nil, column: nil)]
+        }
+        if line.hasPrefix("A bad cross reference---entry ") {
+            return [PendingIssue(severity: .error, message: line, file: nil, line: nil, column: nil)]
         }
         guard let dashes = line.range(of: "---line ", options: .backwards), let place = bibliographyPlace(line[dashes.upperBound...]) else { return nil }
         var message = String(line[..<dashes.lowerBound])
@@ -695,13 +719,16 @@ public struct BuildLogParser: Sendable {
 
     /// Whether TeX may have cut `line` here: pdfTeX writes 79 bytes to a line,
     /// XeTeX 79 characters, and LuaTeX up to 80 bytes, never half a character.
-    private static func isFull(_ line: Data) -> Bool {
-        (77...80).contains(line.count) || width(line) == 79
+    private func isFull(_ line: Data) -> Bool {
+        switch engine {
+        case .pdfTeX: line.count == 79
+        case .xeTeX: line.count >= 79 && Self.width(line) == 79
+        case .other: (77...80).contains(line.count) || line.count > 80 && Self.width(line) == 79
+        }
     }
 
-    /// Characters in a line longer than any TeX cuts by bytes.
     private static func width(_ line: Data) -> Int {
-        line.count > 80 ? String(decoding: line, as: UTF8.self).unicodeScalars.count : line.count
+        String(decoding: line, as: UTF8.self).unicodeScalars.count
     }
 
     private static func text(_ line: Data) -> String {
