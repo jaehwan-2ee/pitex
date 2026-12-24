@@ -529,7 +529,26 @@ function round12RefsRule() {
     fail('drop-names-left-out-files', file, 'dropSnippetForEditor does not name the files it left out', 'R12M-29: a dropped file whose name TeX cannot read broke the build, or vanished without a word');
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule, round12BuildRule, round12ExportRule, round12RefsRule];
+function round12SshRule() {
+  const app = 'Mac/Sources/AppShell/PitexApp.swift';
+  const src = code(app);
+  const alone = 'R12M-01: Save As in an SSH project saved and uploaded every open document, so the original lost its earlier text on the device; only the new file goes up';
+  const saveAs = functionBody(src, 'saveAs') ?? '';
+  if (count(saveAs, /uploadSavedAs\(url\)/) !== 2 || !/==\s*snapshot\.path\s*\{\s*if\s+let\s+problem\s*=\s*await\s+persistDirtySessions\(onlyPaths:\s*\[snapshot\.path\.rawValue\]\)/.test(saveAs)
+      || /saveAll\s*\(|saveRemoteSources\s*\(|pushRemote\s*\(/.test(saveAs) || !/uploadDiskEdits\(\[url\]\)/.test(functionBody(src, 'uploadSavedAs') ?? ''))
+    fail('ssh-save-as-uploads-one-file', app, 'saveAs does not upload exactly the file it wrote', alone);
+  const kept = 'R12M-31: with an Assistant that would not stop, "Close Without Uploading" dropped unsaved text that was in neither copy, and a quit its recovery copy too';
+  const may = functionBody(src, 'mayCloseWithoutUploading') ?? '';
+  if (!/flushEditors\(\)\s*if\s+let\s+unsaved\s*=\s*await\s+persistDirtySessions\(\)\s*\{\s*showSaveFailure\(unsaved\)\s*return\s+false\s*\}\s*return\s+confirmCloseWithoutUploading\(/.test(may))
+    fail('ssh-close-keeps-unsaved-text', app, 'mayCloseWithoutUploading does not write the unsaved text to the local copy before it asks', kept);
+  for (const name of ['closeDocument', 'prepareForTermination', 'close']) {
+    const body = functionBody(src, name) ?? '';
+    if (count(body, /if\s+await\s+!(?:self\.)?mayCloseWithoutUploading\(problem:\s*problem\)/) !== 2 || /confirmCloseWithoutUploading\s*\(/.test(body))
+      fail('ssh-close-keeps-unsaved-text', app, `${name}() closes without uploading before the unsaved text is in the local copy`, kept);
+  }
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule, round12BuildRule, round12ExportRule, round12RefsRule, round12SshRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }
