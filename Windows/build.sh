@@ -6,7 +6,7 @@
 #
 # Requires: mingw-w64-ucrt-x86_64-{gcc,rust,pkgconf,gtk4,libadwaita,
 # gtksourceview5,poppler,librsvg,adwaita-icon-theme,hicolor-icon-theme,
-# enchant,hunspell-en}
+# enchant,hunspell-en,vulkan-loader} and node
 #
 # Layout (everything resolves relative to the DLLs — no env, no installer):
 #   dist/pitex/bin/pitex.exe + *.dll
@@ -98,6 +98,9 @@ cp "$PREFIX/share/hunspell/en_US.aff" "$PREFIX/share/hunspell/en_US.dic" "$DIST/
 # link) through GLib's spawn helper, which GLib looks for beside its DLL.
 # Outside MSYS2 nothing else provides it (R9W-03).
 cp "$PREFIX/bin/gspawn-win64-helper.exe" "$PREFIX/bin/gspawn-win64-helper-console.exe" "$BIN/"
+# GTK does not start without the Vulkan loader. ldd below names the copy a
+# graphics driver put into System32, where a PC without one has none (R12W-01).
+cp "$PREFIX/bin/vulkan-1.dll" "$BIN/"
 
 # Seed the dependency closure with executables and dynamically loaded
 # modules, then include the dependencies of every newly copied DLL.
@@ -149,6 +152,7 @@ cp "$HERE/../LICENSE" "$NOTICES/LICENSE"
 cp "$PREFIX/share/licenses/hunspell-en/Copyright_en_US" "$NOTICES/hunspell-en_US-COPYRIGHT"
 cp "$PREFIX/share/licenses/enchant/COPYING.LIB" "$NOTICES/enchant-COPYING.LIB"
 cp "$PREFIX/share/licenses/hunspell/COPYING.LESSER" "$NOTICES/hunspell-COPYING.LESSER"
+cp "$PREFIX/share/licenses/vulkan-loader/LICENSE" "$NOTICES/vulkan-loader-LICENSE"
 cp "$HERE/../PreviewEngine/Windows/README.md" "$NOTICES/editing-preview.md"
 cp "$HERE/../PreviewEngine/Windows/THIRD-PARTY-NOTICES.txt" "$NOTICES/editing-preview-THIRD-PARTY-NOTICES.txt"
 cp "$HERE/../PreviewEngine/licenses/Rust-MIT.txt" \
@@ -185,6 +189,9 @@ cat > "$DIST/etc/fonts/fonts.conf" <<'EOF'
   <cachedir>~/.cache/fontconfig</cachedir>
 </fontconfig>
 EOF
+
+echo "==> checking the bundle's imports"
+node "$HERE/bundle-imports.mjs" "$DIST"
 
 # The bundle's own file list. An upgrade (installer or in-app update)
 # deletes what the installed list names and this one does not.
