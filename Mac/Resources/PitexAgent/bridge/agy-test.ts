@@ -992,6 +992,7 @@ test("R11L-99: an agy approval names the folder of the command, and always allow
   assert.equal(card.detail, "rm -rf build\n/home/me/other");
   assert.equal(card.toolDetail?.cwd, "/home/me/other");
   assert.equal(approvalFromPermission(2, run(), AGY.displayName).detail, "rm -rf build");
+  assert.equal(approvalFromPermission(3, run("/home/me/\u202eother"), AGY.displayName).toolDetail?.cwd, "/home/me/\\u{202e}other", "as on Claude's cards");
   assert.equal(approvalKey(run("/a")), approvalKey(run("/a")));
   assert.equal(new Set([run(), run("/a"), run("/b")].map(approvalKey)).size, 3);
 });

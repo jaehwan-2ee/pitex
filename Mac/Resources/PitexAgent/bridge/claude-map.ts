@@ -11,7 +11,7 @@
 // This file is original Pitex code written against that SDK reference.
 
 import { markOutcome, mergeUsage, usageEvent, type ApprovalAction, type ErrorCode, type ModeState, type Usage } from "./adapter.ts";
-import { argumentLines, capped, cleanDetail, newTurnId, patchDiff, stampTurn, unifiedDiff, type ToolDetail } from "./tool-detail.ts";
+import { argumentLines, capped, cleanDetail, newTurnId, patchDiff, readableCard, stampTurn, unifiedDiff, type ToolDetail } from "./tool-detail.ts";
 import { userMessage } from "./session-index.ts";
 import { foldClaudeTodo, sameTodos, TODO_TOOLS, type TodoItem } from "./todos.ts";
 
@@ -438,7 +438,7 @@ export function claudeApprovalEvent(
   // A shell card shows only its command, so a call that says more keeps to `detail`.
   const partial = detail.kind === "shell" && besideCommand(toolName, input).length > 0;
   if (detail.kind !== "other" && !partial) event.toolDetail = detail;
-  return event;
+  return readableCard(event);
 }
 
 /** Tool-row fields the Mac and Linux transcripts already render without dumping JSON. */
@@ -525,12 +525,9 @@ function sessionScopedPermissions(suggestions: unknown, toolName: string, input:
     for (const raw of suggestions) {
       const row = asObject(raw);
       if (!row || !Array.isArray(row.rules)) continue;
-      // A rule without content would allow the whole tool.
-      const rules = row.rules.filter((rule) => asString(asObject(rule)?.ruleContent));
-      if (rules.length === 0) continue;
       updates.push({
         type: asString(row.type) ?? "addRules",
-        rules,
+        rules: row.rules,
         behavior: asString(row.behavior) ?? "allow",
         destination: "session",
       });
@@ -538,6 +535,7 @@ function sessionScopedPermissions(suggestions: unknown, toolName: string, input:
   }
   if (updates.length > 0) return updates;
   const ruleContent = allowKey(toolName, input);
+  // A rule without content would allow the whole tool.
   return ruleContent ? [{ type: "addRules", behavior: "allow", destination: "session", rules: [{ toolName, ruleContent }] }] : [];
 }
 

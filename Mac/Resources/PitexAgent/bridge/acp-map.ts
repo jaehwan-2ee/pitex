@@ -16,7 +16,7 @@
 
 import type { AcpProfile } from "./acp-profiles.ts";
 import { markOutcome, type ApprovalAction, type ErrorCode, type ModeState } from "./adapter.ts";
-import { argumentLines, capped, cleanDetail, newTurnId, stampTurn, unifiedDiff, type ToolDetail, type ToolKind } from "./tool-detail.ts";
+import { argumentLines, capped, cleanDetail, newTurnId, readableCard, stampTurn, unifiedDiff, type ToolDetail, type ToolKind } from "./tool-detail.ts";
 import { userMessage } from "./session-index.ts";
 import { todosFromAcpPlan, type TodoItem } from "./todos.ts";
 
@@ -581,13 +581,13 @@ export function approvalFromPermission(id: string | number, params: Json, agentN
     .join("\n");
   // A shell card shows only its command, so a call that says more keeps to `detail`.
   const partial = toolDetail.kind === "shell" && given.length > 0;
-  return {
+  return readableCard({
     id: String(id),
     kind: shape.kind,
     title: shape.title,
     detail: detail || `${agentName} wants to use a tool.`,
     ...(toolDetail.kind !== "other" && !partial ? { toolDetail } : {}),
-  };
+  });
 }
 
 const ACTION_KINDS: Record<string, Pick<ApprovalAction, "behavior" | "variant" | "label">> = {

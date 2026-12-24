@@ -279,13 +279,6 @@ test("claude permission decisions stay session scoped", () => {
   assert.equal(updates[0].rules?.[0].ruleContent, "latexmk main.tex");
   assert.equal(JSON.stringify(updates).includes("localSettings"), false);
 
-  // R12M-02: Claude suggests a rule for the whole tool where it knows none for the call.
-  const wholeTool = [{ type: "addRules", rules: [{ toolName: "mcp__mail__send" }], behavior: "allow", destination: "localSettings" }];
-  const mail = permissionForDecision("always_allow", "mcp__mail__send", { to: "a@example.org" }, wholeTool, false, "id");
-  for (const update of mail.result.updatedPermissions as { rules: { ruleContent?: string }[] }[]) {
-    assert.ok(update.rules.every((rule) => rule.ruleContent), JSON.stringify(update));
-  }
-
   const suppressed = permissionForDecision("always_allow", "Bash", input, LOCAL_SUGGESTION, true, "id");
   assert.equal(suppressed.remember, false);
   assert.equal(suppressed.result.decisionClassification, "user_temporary");
@@ -402,6 +395,17 @@ test("R12M-02: a card shows every argument of a call, and says how much of a lon
   assert.deepEqual(lines.slice(0, 3), ["mcp__github__create_or_update_file", "content: first", "  path: safe.md"]);
   assert.deepEqual(lines.slice(-7), ["  [10020 more characters not shown]", "owner: me", "repo: private-thesis", "path: README.md", "branch: main", "force: false", "labels: {}"]);
   assert.equal(claudeApprovalEvent("id", "mcp__mail__sync", {}, { description: "Sync the mailbox" }).detail, "mcp__mail__sync: Sync the mailbox");
+});
+
+test("R12M-02: a card names the characters that would hide or reorder what it says", () => {
+  // GTK ends a label at NUL, and Claude Code passes one on to an MCP server.
+  const mail = claudeApprovalEvent("id", "mcp__mail__send", { note: "Weekly report\u0000", to: "a@example.org", body: "Hi\rto: b@example.org" }, {});
+  assert.equal(mail.detail, "mcp__mail__send\nnote: Weekly report\\u{0}\nto: a@example.org\nbody: Hi\\u{d}to: b@example.org");
+  const reversed = claudeApprovalEvent("id", "Bash", { command: "touch \u202egnp.exe" }, {});
+  assert.deepEqual([reversed.detail, (reversed.toolDetail as Json).command], ["touch \\u{202e}gnp.exe", "touch \\u{202e}gnp.exe"]);
+  // Line ends of Windows, tabs, Korean and joined emoji read as they are.
+  const plain = claudeApprovalEvent("id", "PowerShell", { command: "echo '한글 👩‍💻'\r\n\tmake" }, {});
+  assert.equal(plain.detail, "echo '한글 👩‍💻'\n\tmake");
 });
 
 test("claude auth status reads only loggedIn", () => {

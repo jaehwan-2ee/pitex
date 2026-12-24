@@ -207,6 +207,16 @@ export function argumentLines(input: Json, prefix = ""): string[] {
   });
 }
 
+/** What a label leaves out, ends at (NUL on GTK), breaks a line at, or orders the text around it by (bidi). */
+const UNSEEN = /(?![\n\t\u200c\u200d])[\p{Cc}\p{Cf}\u2028\u2029]/gu;
+
+/** An approval card that names each such character, so the user reads the call that runs. */
+export function readableCard<T>(card: T): T {
+  const readable = (text: string) =>
+    text.replace(/\r(?=\n|$)/g, "").replace(UNSEEN, (char) => `\\u{${char.codePointAt(0)?.toString(16)}}`);
+  return JSON.parse(JSON.stringify(card), (key, value) => (typeof value === "string" && key !== "id" ? readable(value) : value));
+}
+
 export function newTurnId(): string {
   return randomUUID();
 }
