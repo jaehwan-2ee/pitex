@@ -264,6 +264,7 @@ fn live_compile_scenarios() {
     blank_build_command_runs_fallback();
     low_power_floors_both_preview_windows();
     a_failed_build_keeps_its_output();
+    a_failed_build_lists_the_issues_of_its_last_run();
     closing_the_project_drops_its_build_diagnostics();
     each_project_opens_with_its_own_commands();
     closing_the_project_ends_its_build();
@@ -298,6 +299,18 @@ fn a_failed_build_keeps_its_output() {
     let log = &fx.model.build_log_text;
     assert!(log.ends_with(&outcome.expect_err("the command exits 12")), "{log:?}");
     assert!(!log.starts_with('\n') && !log.contains("BrokenFirst"), "{log:?}");
+}
+
+/// R12M-10: LaTeX runs again until its references are right; what an earlier
+/// run said and the last one did not is no longer listed.
+fn a_failed_build_lists_the_issues_of_its_last_run() {
+    let run = "echo 'This is pdfTeX, Version 3.14'; echo '(./main.tex'; echo \"./main.tex:$line: Undefined.\"; echo ')'; echo 'Transcript written on main.log.'";
+    let mut fx = Fixture::open("last-run", "main.tex", &format!("for line in 4 3; do {run}; done; exit 12"));
+    fx.model.start_build(&fx.store, "en");
+    let _ = fx.finish_next();
+    assert!(matches!(fx.model.build_state, WorkspaceBuildState::Failed(_)));
+    let lines: Vec<_> = fx.model.build_issues.iter().map(|issue| issue.line).collect();
+    assert_eq!(lines, [Some(3)], "{}", fx.model.build_log_text);
 }
 
 /// Closing a project after a failed build takes its issues and log with

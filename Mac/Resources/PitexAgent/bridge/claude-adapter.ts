@@ -73,6 +73,7 @@ import {
   replayClaudeMessages,
   reportedPermissionMode,
   sessionIdOf,
+  SHELL_TOOLS,
   statsFromResult,
   visibleClaudeModels,
   type ClaudeStreamState,
@@ -623,10 +624,14 @@ export class ClaudeAdapter implements CliAdapter {
     }
   }
 
-  async handleCommand(command: PiCommand, host: AdapterHost): Promise<void> {
+  handleCommand(command: PiCommand, host: AdapterHost): Promise<void> {
+    return this.sessionGate.track(command.type, () => this.runCommand(command, host));
+  }
+
+  private async runCommand(command: PiCommand, host: AdapterHost): Promise<void> {
     this.host = host;
     this.deliverSignedOut();
-    if (this.unavailableReason && RECONNECTING_COMMANDS.has(command.type)) await this.sessionGate.reconnect(() => this.restart());
+    if ((this.unavailableReason || this.sessionGate.connecting) && RECONNECTING_COMMANDS.has(command.type)) await this.sessionGate.reconnect(() => this.restart(), host);
     if (this.unavailableReason && command.type !== "abort") {
       host.respond(command.type, false, undefined, this.unavailableReason, command.id);
       return;
@@ -714,11 +719,13 @@ export class ClaudeAdapter implements CliAdapter {
     }
   }
 
-  /** The user may have signed in or installed Claude Code since it could not start. */
-  private async restart(): Promise<void> {
-    if (!this.startOptions) return;
+  /** The user may have signed in or installed Claude Code since it could not start; true when it runs now. */
+  private async restart(): Promise<boolean> {
+    if (!this.startOptions) return false;
     await this.start(this.startOptions);
-    if (!this.unavailableReason) this.emitMode();
+    if (this.unavailableReason) return false;
+    this.emitMode();
+    return true;
   }
 
   async stop(): Promise<void> {
@@ -794,8 +801,7 @@ export class ClaudeAdapter implements CliAdapter {
       persistSession: !this.catalogProbe,
       env: this.childEnv,
       enableFileCheckpointing: !this.catalogProbe,
-      // Every shell tool the CLI has (PowerShell is an opt-in preview on Windows).
-      hooks: { PreToolUse: [{ matcher: "Bash|PowerShell|Monitor", hooks: [async () => this.shellHook()] }] },
+      hooks: { PreToolUse: [{ matcher: SHELL_TOOLS.join("|"), hooks: [async () => this.shellHook()] }] },
     };
     if (isolated) {
       options.strictMcpConfig = true;

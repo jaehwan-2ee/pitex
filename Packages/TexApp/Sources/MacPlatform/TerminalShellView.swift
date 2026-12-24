@@ -242,10 +242,7 @@ public final class TerminalSession: ObservableObject {
         )
         currentDirectory = resolvedDirectory
         shellProject = projectDirectory
-        var environment = ProcessInfo.processInfo.environment
-        environment["TERM"] = "xterm-256color"
-        environment["COLORTERM"] = "truecolor"
-        environment["TERM_PROGRAM"] = "Pitex"
+        let environment = TerminalEnvironment.variables(from: ProcessInfo.processInfo.environment)
         respawnPolicy.recordStart(at: ProcessInfo.processInfo.systemUptime)
         view.startProcess(
             executable: shell,

@@ -442,6 +442,8 @@ impl<'a> Scanner<'a> {
                 if let Some((content_start, content_end, end)) = self.balanced_group() {
                     self.append_include(self.identifier(content_start, content_end), start);
                     self.i = end;
+                } else if &self.b[name_start..name_end] == b"input" {
+                    self.bare_input_name(start);
                 }
             }
             Keyword::ImportFile | Keyword::SubImport => {
@@ -476,6 +478,23 @@ impl<'a> Scanner<'a> {
             }
             Keyword::Par | Keyword::TextArgument => {}
         }
+    }
+
+    /// The primitive's `\input macros`: the name runs to white space, `%`,
+    /// `\` or a brace, and quotes, which TeX drops, keep a space in it.
+    fn bare_input_name(&mut self, start: usize) {
+        let mut name = Vec::new();
+        let mut quoted = false;
+        while self.i < self.count() {
+            match self.b[self.i] {
+                b'"' => quoted = !quoted,
+                SPACE | TAB if !quoted => break,
+                NEWLINE | CARRIAGE_RETURN | PERCENT | BACKSLASH | LBRACE | RBRACE => break,
+                byte => name.push(byte),
+            }
+            self.i += 1;
+        }
+        self.append_include(String::from_utf8_lossy(&name).into_owned(), start);
     }
 
     fn append_include(&mut self, target: String, offset: usize) {

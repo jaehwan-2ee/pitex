@@ -31,7 +31,8 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
     private var turnToken = 0
     private var turn: Task<Void, Never>?
     private var cursor = AppleFMStreamCursor()
-    private var remembered: Set<String> = []
+    /// What "Always allow" covers in this chat (`AppleFMTools.grantKey`).
+    private var granted: Set<String> = []
     private var waiters: [String: CheckedContinuation<AppleFMApprovalDecision, Never>] = [:]
     private var command: Task<BuildCore.ProcessResult, Error>?
     private var estimatedTokens = 0
@@ -83,6 +84,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
             emit(AppleFMEvents.response(command: "set_mode", id: id, success: false))
         case .newSession:
             cancelTurn()
+            forgetGrants()
             models.reset()
             emit(AppleFMEvents.response(command: "new_session", id: id, success: true))
         case .switchSession:
@@ -239,15 +241,22 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
         lock.unlock()
     }
 
-    fileprivate func rememberedKinds() -> Set<String> {
+    fileprivate func grants() -> Set<String> {
         lock.lock()
         defer { lock.unlock() }
-        return remembered
+        return granted
     }
 
-    fileprivate func remember(kind: String) {
+    /// A grant of a turn that New chat ended is not the new chat's.
+    fileprivate func grant(_ key: String, token: Int) {
         lock.lock()
-        remembered.insert(kind)
+        if generation == token { granted.insert(key) }
+        lock.unlock()
+    }
+
+    private func forgetGrants() {
+        lock.lock()
+        granted = []
         lock.unlock()
     }
 
@@ -635,7 +644,7 @@ final class AppleFMWork: @unchecked Sendable {
         }
         let callID = UUID().uuidString
         host.emitDuringTurn(AppleFMEvents.toolStart(id: callID, name: name, arguments: arguments), token: token)
-        let permission = AppleFMTools.permission(for: name, rememberedKinds: host.rememberedKinds())
+        let permission = AppleFMTools.permission(for: name, arguments: arguments, granted: host.grants())
         switch permission {
         case .refuse:
             let text = "That tool is not available in Apple Foundation Models."
@@ -657,8 +666,8 @@ final class AppleFMWork: @unchecked Sendable {
                 host.emitDuringTurn(AppleFMEvents.toolEnd(id: callID, text: text, isError: true), token: token)
                 return text
             }
-            if decision == .alwaysAllow {
-                host.remember(kind: kind)
+            if decision == .alwaysAllow, let key = AppleFMTools.grantKey(for: name, arguments: arguments) {
+                host.grant(key, token: token)
             }
             return await perform(name: name, arguments: arguments, callID: callID, host: host, token: token)
         }

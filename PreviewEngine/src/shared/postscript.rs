@@ -67,7 +67,7 @@ impl<'a> Reader<'a> {
         while self.pos < self.bytes.len() {
             match self.bytes[self.pos] {
                 b'%' => {
-                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b'\n' | b'\r') {
                         self.pos += 1;
                     }
                 }
@@ -522,8 +522,9 @@ impl Interpreter {
                 }
             }
         }
+        // Files from older Mac programs end their lines with CR alone.
         let bbox = text
-            .lines()
+            .split(['\n', '\r'])
             .filter_map(|l| {
                 l.strip_prefix("%%HiResBoundingBox:")
                     .or_else(|| l.strip_prefix("%%BoundingBox:"))
@@ -538,11 +539,13 @@ impl Interpreter {
             .unwrap_or(vec![0., 0., 100., 100.]);
         // Like xdvipdfmx, which converts with Ghostscript's -dEPSCrop, the
         // given box is relative to the lower left of the file's BoundingBox.
-        // Ghostscript does not see a box at the end of the file.
-        let at_end = text
-            .lines()
-            .find_map(|l| l.strip_prefix("%%BoundingBox:"))
-            .is_some_and(|l| l.trim() == "(atend)");
+        // Ghostscript does not see a box at the end of the file; epstopdf, which
+        // pdfLaTeX runs (its specials say so), does.
+        let at_end = !args.split_whitespace().any(|w| w == "epstopdf")
+            && text
+                .split(['\n', '\r'])
+                .find_map(|l| l.strip_prefix("%%BoundingBox:"))
+                .is_some_and(|l| l.trim() == "(atend)");
         let (left, bottom) = if at_end { (0., 0.) } else { (bbox[0], bbox[1]) };
         let l = left + opts.get("llx").copied().unwrap_or(0.);
         let b = bottom + opts.get("lly").copied().unwrap_or(0.);
@@ -2215,6 +2218,11 @@ mod tests {
         let mut i = Interpreter::new();
         let p = i.special("PSfile=\"g.eps\" llx=0 lly=0 urx=360 ury=262", 10., 20., |_| Some(eps.to_vec())).unwrap().unwrap();
         assert!(p.contains("60.000000 60.000000 m"), "{p}");
+        let p = i.special("PSfile=\"g.eps\" clip epstopdf", 10., 20., |_| Some(eps.to_vec())).unwrap().unwrap();
+        assert!(p.contains("10.000000 20.000000 m"), "{p}");
+        let eps = b"%!PS-Adobe-3.0 EPSF-3.0\r%%BoundingBox: 50 40 410 302\r%%EndComments\r50 40 180 262 rectfill\r";
+        let p = i.special("PSfile=\"g.eps\"", 10., 20., |_| Some(eps.to_vec())).unwrap().unwrap();
+        assert!(p.contains("10.000000 20.000000 m"), "{p}");
     }
     #[test]
     fn bounded_execution() {

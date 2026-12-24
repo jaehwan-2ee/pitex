@@ -176,7 +176,9 @@ fn user_trees_follow_kpathsea_order_and_notice_new_files() {
     assert_eq!(trees.find(b"g.sty", system_has("system/tex/generic/g.sty")), at("home/tex/generic/g.sty"));
     assert_eq!(trees.find(b"g.sty", system_has("system/tex/latex/g.sty")), None, "tex/latex precedes tex/generic in every tree");
     assert_eq!(trees.find(b"G.sty", missing), at("home/tex/generic/g.sty"), "case is ignored when nothing else matches");
-    assert_eq!(trees.find(b"sub/D.STY", missing), at("flat/sub/d.sty"));
+    // A disk that ignores letter case, as on macOS, finds the file under the name asked for.
+    let asked = if root.join("flat/sub/D.STY").is_file() { "flat/sub/D.STY" } else { "flat/sub/d.sty" };
+    assert_eq!(trees.find(b"sub/D.STY", missing), at(asked));
     assert_eq!(trees.find(b"G.sty", system_has("system/tex/latex/G.sty")), None);
     for name in [b"only-doc.sty" as &[u8], b"hidden.sty", b"ls-R", b"./c.sty"] {
         assert_eq!(trees.find(name, missing), None);

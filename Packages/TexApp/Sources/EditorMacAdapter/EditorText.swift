@@ -55,7 +55,14 @@ public struct SurroundCommand: Sendable {
     ]
 }
 
-enum EditorText {
+public enum EditorText {
+    /// Where the character at `offset` is after an edit that left `edited`
+    /// in the new text; nil when the edit replaced it.
+    public static func offset(_ offset: Int, afterEdit edited: NSRange, changeInLength delta: Int) -> Int? {
+        if offset >= NSMaxRange(edited) - delta { return offset + delta }
+        return offset < edited.location ? offset : nil
+    }
+
     /// Wraps the selection in `prefix`/`suffix` and keeps it selected; an
     /// empty selection leaves the caret between them. A selection already
     /// wrapped (from outside or inside) is unwrapped.

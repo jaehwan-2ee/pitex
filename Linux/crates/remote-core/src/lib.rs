@@ -865,7 +865,7 @@ impl SshClient {
         };
         if result.status == 255 {
             return Err(SshError::Connection(
-                Self::last_line(&result.stderr_text())
+                Self::reason(&result.stderr_text())
                     .unwrap_or_else(|| "ssh exited with status 255".to_string()),
             ));
         }
@@ -884,7 +884,7 @@ impl SshClient {
         if result.status != 0 {
             return Err(SshError::Remote {
                 status: result.status,
-                message: Self::first_line(&result.stderr_text()).unwrap_or_default(),
+                message: Self::reason(&result.stderr_text()).unwrap_or_default(),
             });
         }
         Ok(result)
@@ -1083,20 +1083,15 @@ impl SshClient {
         Ok(result)
     }
 
-    fn first_line(text: &str) -> Option<String> {
-        split_newlines(text)
-            .into_iter()
-            .map(|line| line.trim().to_string())
-            .find(|line| !line.is_empty())
-    }
-
-    /// ssh prints why it failed last, after any login banner or warning box.
-    fn last_line(text: &str) -> Option<String> {
+    /// Why a command failed, from its stderr: the last line, after any login
+    /// banner or warning box ssh printed (R12M-33). GNU and BSD tar close
+    /// with a summary that names no reason.
+    fn reason(text: &str) -> Option<String> {
         split_newlines(text)
             .into_iter()
             .rev()
             .map(|line| line.trim().to_string())
-            .find(|line| !line.is_empty())
+            .find(|line| !line.is_empty() && !(line.starts_with("tar: ") && line.contains("previous errors")))
     }
 }
 
@@ -1106,7 +1101,9 @@ const LOGIN_READY: &str = "pitex-login-ready-6b0f2c";
 /// git with its argv in `$@`, never prompting. The ssh command is the one
 /// git itself would pick (`GIT_SSH_COMMAND`, `core.sshCommand`, `GIT_SSH`,
 /// then `ssh`) with BatchMode added; git's own shell expands `$GIT_SSH`.
-const GIT_EXEC: &str = r#"c=${GIT_SSH_COMMAND:-$(git config core.sshCommand)}; [ -n "$c" ] || [ -z "$GIT_SSH" ] || c='"$GIT_SSH"'; export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${c:-ssh} -o BatchMode=yes"; exec git "$@""#;
+/// `plink` spells that option `-batch`, and a "simple" ssh takes none.
+/// The text is the Swift `RemoteScripts.gitExec`.
+const GIT_EXEC: &str = r#"c=${GIT_SSH_COMMAND:-$(git config core.sshCommand)}; w=${c%% -*}; [ -n "$c" ] || [ -z "$GIT_SSH" ] || { c='"$GIT_SSH"'; w=$GIT_SSH; }; v=${GIT_SSH_VARIANT:-$(git config ssh.variant)}; case $v in ''|auto) v=${w##*/} ;; esac; case $v in plink|plink[\"\']) o=' -batch'; export GIT_SSH_VARIANT=plink ;; simple) o= ;; *) o=' -o BatchMode=yes' ;; esac; export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${c:-ssh}$o"; exec git "$@""#;
 
 /// Lexical POSIX normalization for device paths git reports
 /// (`rev-parse --show-toplevel`, `remote_root`): collapses `//`, resolves
@@ -1186,6 +1183,7 @@ fn last_path_component(path: &str) -> String {
 /// <store>/<slug>/remote-stats.json        — device stat → hash, to skip rehashing
 /// <store>/<slug>/work/                    — transfer staging
 /// <store>/<slug>/project/<folder name>/   — the project root the editor opens
+///                                           (a name Windows can hold there)
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RemoteMirror {
@@ -1195,7 +1193,25 @@ pub struct RemoteMirror {
 
 impl RemoteMirror {
     pub fn root(&self) -> PathBuf {
-        self.directory.join("project").join(self.project.folder_name())
+        let parent = self.directory.join("project");
+        let name = self.project.folder_name();
+        #[cfg(windows)]
+        {
+            // R12W-15: Windows makes `Smith et al.` as `Smith et al`. A
+            // folder an earlier version could make under the device's own
+            // name (`a\b`) stays in use; `canonicalize` gives a verbatim
+            // path, which Windows looks up without that trimming. A name
+            // that is a path out of here (`\Users`) never was a mirror.
+            let safe = RemoteSyncRules::local_folder_name(&name);
+            let held = || {
+                Path::new(&name).components().all(|part| matches!(part, Component::Normal(_)))
+                    && std::fs::canonicalize(&parent).is_ok_and(|real| real.join(&name).is_dir())
+            };
+            if safe != name && !held() {
+                return parent.join(safe);
+            }
+        }
+        parent.join(name)
     }
 
     /// Reverse of `RemoteSync::remote_path` for git output: the device
@@ -1480,6 +1496,20 @@ impl RemoteSyncRules {
         path.split('/').all(Self::is_supported_local_component)
     }
 
+    /// R12W-15: a device folder's name as Windows can hold it. The device's
+    /// own path stays in `remote_root`, and the mirror directory's digest of
+    /// it keeps two such folders apart.
+    #[cfg(any(windows, test))]
+    fn local_folder_name(name: &str) -> String {
+        let mapped: String =
+            name.chars().map(|c| if c < ' ' || "<>:\"|?*\\".contains(c) { '-' } else { c }).collect();
+        match mapped.trim_end_matches(['.', ' ']) {
+            "" => "root".to_string(),
+            safe if Self::is_supported_local_component(safe) => safe.to_string(),
+            reserved => format!("_{reserved}"),
+        }
+    }
+
     #[cfg(any(windows, test))]
     fn is_supported_local_component(name: &str) -> bool {
         if name.ends_with('.') || name.ends_with(' ') {
@@ -1553,62 +1583,138 @@ impl RemoteSyncRules {
     }
 }
 
+/// Every file of `paths` and every folder above one, by case-folded name.
+/// A folder ends in `/`, so a file never lends its spelling to a folder.
+/// `None`: two spellings share the name.
+#[cfg(any(windows, test))]
+fn spellings<'a>(paths: impl Iterator<Item = &'a String>) -> HashMap<String, Option<&'a str>> {
+    let mut known: HashMap<String, Option<&str>> = HashMap::new();
+    for path in paths {
+        for end in path.match_indices('/').map(|(slash, _)| slash + 1).chain([path.len()]) {
+            let name = &path[..end];
+            let spelled = known.entry(name.to_uppercase()).or_insert(Some(name));
+            if *spelled != Some(name) {
+                *spelled = None;
+            }
+        }
+    }
+    known
+}
+
+/// `path` as `known` spells it and the folders above it.
+#[cfg(any(windows, test))]
+fn respelled(path: &str, known: &HashMap<String, Option<&str>>) -> String {
+    let mut spelled = String::new();
+    for part in path.split_inclusive('/') {
+        spelled.push_str(part);
+        if let Some(Some(name)) = known.get(&spelled.to_uppercase()) {
+            spelled = name.to_string();
+        }
+    }
+    spelled
+}
+
 /// R9W-12: the mirror folder on disk may be spelled `Sub` while the
 /// manifest knows `sub/b.tex`; on a case-insensitive filesystem that is the
-/// same file, so it keeps the manifest's spelling instead of uploading as
-/// a new one.
+/// same folder, so its files keep the manifest's spelling instead of
+/// uploading as new ones beside it.
 #[cfg(any(windows, test))]
 fn manifest_spelling(local: HashMap<String, String>, manifest: &HashMap<String, String>) -> HashMap<String, String> {
-    let known: HashMap<String, &String> = manifest.keys().map(|path| (path.to_uppercase(), path)).collect();
+    let known = spellings(manifest.keys());
     local
         .into_iter()
-        .map(|(path, hash)| match known.get(&path.to_uppercase()) {
-            Some(spelled) => ((*spelled).clone(), hash),
-            None => (path, hash),
-        })
+        .map(|(path, hash)| if manifest.contains_key(&path) { (path, hash) } else { (respelled(&path, &known), hash) })
         .collect()
 }
 
 /// R10W-04: a case-only rename on the device (manifest `Main.tex`, device
-/// `main.tex`) is the same file in a case-insensitive mirror. While the
-/// local copy is unchanged, the manifest takes the device's spelling, so the
-/// pair is not a clash and later device edits arrive.
+/// `main.tex`) is the same file in a case-insensitive mirror. The manifest,
+/// the conflicts and `local` take the device's spelling (`known`), so the
+/// pair is not a clash and later device edits arrive. An edit here stays an
+/// edit: the device still has to hold the manifest's bytes to take it.
 #[cfg(any(windows, test))]
 fn adopt_case_renames(
     remote: &HashMap<String, String>,
+    known: &HashMap<String, Option<&str>>,
     manifest: &mut HashMap<String, String>,
-    conflicts: &BTreeSet<String>,
+    conflicts: &mut BTreeSet<String>,
     local: &mut HashMap<String, String>,
 ) {
-    let mut by_fold: HashMap<String, Vec<&String>> = HashMap::new();
-    for path in remote.keys() {
-        by_fold.entry(path.to_uppercase()).or_default().push(path);
-    }
     let renamed: Vec<(String, String)> = manifest
-        .iter()
-        .filter(|(old, hash)| !remote.contains_key(*old) && !conflicts.contains(*old) && local.get(*old) == Some(*hash))
-        .filter_map(|(old, _)| match by_fold.get(&old.to_uppercase())?.as_slice() {
-            [new] if !manifest.contains_key(*new) => Some((old.clone(), (*new).clone())),
-            _ => None,
-        })
+        .keys()
+        .filter(|old| !remote.contains_key(*old))
+        .map(|old| (old.clone(), respelled(old, known)))
         .collect();
     for (old, new) in renamed {
+        if manifest.contains_key(&new) {
+            continue;
+        }
         if let Some(hash) = manifest.remove(&old) {
-            local.remove(&old);
-            local.insert(new.clone(), hash.clone());
-            manifest.insert(new, hash);
+            manifest.insert(new.clone(), hash);
+        }
+        if conflicts.remove(&old) {
+            conflicts.insert(new.clone());
+        }
+        if let Some(hash) = local.remove(&old) {
+            local.insert(new, hash);
         }
     }
 }
 
+/// R12W-07: gives the files and folders below `root` the device's spelling,
+/// where only the case differs: a build, the Trash and an upload name the
+/// device's entry by the name it has here. Returns the renamed entries (the
+/// mirror path before and after, the inside of a folder before the folder)
+/// and the ones that stayed because a program holds something there open.
+#[cfg(any(windows, test))]
+fn take_device_case(root: &Path, known: &HashMap<String, Option<&str>>) -> (Vec<(String, String)>, Vec<String>) {
+    let mut renamed = Vec::new();
+    let mut held = Vec::new();
+    let mut folders = vec![(root.to_path_buf(), String::new())];
+    while let Some((folder, prefix)) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        let entries: Vec<(String, bool)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+                let name = entry.file_name().into_string().ok()?;
+                (!is_reparse_point(&meta) && (meta.is_dir() || meta.is_file()) && !RemoteSyncRules::is_excluded(&name))
+                    .then(|| (name, meta.is_dir()))
+            })
+            .collect();
+        for (name, is_dir) in &entries {
+            let slash = if *is_dir { "/" } else { "" };
+            let old = format!("{prefix}{name}{slash}");
+            let new = respelled(&old, known);
+            let leaf = new.trim_end_matches('/').rsplit('/').next().unwrap_or(name);
+            let mut url = folder.join(name);
+            // An entry of that very name is another file (`straße`, `strasse`).
+            if leaf != name && !entries.iter().any(|(other, _)| other == leaf) {
+                let to = folder.join(leaf);
+                match rename_case(&url, &to) {
+                    Ok(()) => {
+                        renamed.push((old.trim_end_matches('/').to_string(), new.trim_end_matches('/').to_string()));
+                        url = to;
+                    }
+                    Err(_) => held.push(new.trim_end_matches('/').to_string()),
+                }
+            }
+            if *is_dir {
+                folders.push((url, old));
+            }
+        }
+    }
+    renamed.sort_by(|a, b| b.cmp(a));
+    (renamed, held)
+}
+
 /// R10W-03: the manifest's spelling of one path, as `manifest_spelling`.
 #[cfg(any(windows, test))]
-fn manifest_key<'a>(path: &'a str, manifest: &'a HashMap<String, String>) -> &'a str {
+fn manifest_key(path: &str, manifest: &HashMap<String, String>) -> String {
     if manifest.contains_key(path) {
-        return path;
+        return path.to_string();
     }
-    let upper = path.to_uppercase();
-    manifest.keys().find(|known| known.to_uppercase() == upper).map_or(path, String::as_str)
+    respelled(path, &spellings(manifest.keys()))
 }
 
 /// Pure pull decisions over three hash maps (path → SHA-256): the remote
@@ -1684,11 +1790,17 @@ pub struct SyncReport {
     /// Paths that could not be updated or whose transfer did not settle in
     /// this sync (partial-sync diagnostics).
     pub failed: Vec<String>,
+    /// Entries of the local copy whose name took the case the device uses
+    /// (Windows), before and after; the inside of a folder before the folder.
+    pub renamed: Vec<(String, String)>,
+    /// Those whose name stayed, because a program holds something there open.
+    /// They are in `failed` too, and the next pull tries again.
+    pub held: Vec<String>,
 }
 
 impl SyncReport {
     pub fn changed_locally(&self) -> bool {
-        !self.downloaded.is_empty() || !self.deleted.is_empty()
+        !self.downloaded.is_empty() || !self.deleted.is_empty() || !self.renamed.is_empty()
     }
 
     pub fn is_partial(&self) -> bool {
@@ -2403,9 +2515,14 @@ impl RemoteSync {
             }
         }
         #[cfg(windows)]
+        let device_names: Vec<String> =
+            remote.keys().cloned().chain(remote_dirs.iter().map(|dir| format!("{dir}/"))).collect();
+        #[cfg(windows)]
+        let device_spellings = spellings(device_names.iter());
+        #[cfg(windows)]
         {
             let inner = &mut *inner;
-            adopt_case_renames(&remote, &mut inner.manifest, &inner.conflicts, &mut local);
+            adopt_case_renames(&remote, &device_spellings, &mut inner.manifest, &mut inner.conflicts, &mut local);
         }
         let mut plan = SyncPlanner::pull(&remote, &inner.manifest, &local);
         // `local` omits a path that is absent and one that is present but
@@ -2527,6 +2644,12 @@ impl RemoteSync {
         let unlisted = if unlisted.is_empty() { HashMap::new() } else { self.probe(&unlisted)? };
         let mut failed: Vec<String> = Vec::new();
         self.commit_locally(&mut inner, |sync, inner| {
+            // Before anything is written below a renamed folder.
+            #[cfg(windows)]
+            {
+                (report.renamed, report.held) = take_device_case(&sync.mirror.root(), &device_spellings);
+                failed.extend(report.held.iter().cloned());
+            }
             // Apply deletions first so a file <-> folder type change on the
             // device clears the untouched local entry before placing the new
             // one.
@@ -2672,7 +2795,7 @@ impl RemoteSync {
         #[cfg(windows)]
         let spelled: Vec<String> = {
             let inner = lock(&self.inner);
-            paths.iter().map(|p| manifest_key(p, &inner.manifest).to_owned()).collect()
+            paths.iter().map(|p| manifest_key(p, &inner.manifest)).collect()
         };
         #[cfg(windows)]
         let paths = &spelled[..];
@@ -3933,7 +4056,7 @@ impl RemoteSync {
         if size == 0 {
             return Err(SshError::Remote {
                 status: result.status,
-                message: SshClient::first_line(&result.stderr_text())
+                message: SshClient::reason(&result.stderr_text())
                     .unwrap_or_else(|| "Download failed.".to_string()),
             });
         }
@@ -4104,7 +4227,7 @@ impl RemoteSync {
                 status => {
                     return Err(SshError::Remote {
                         status,
-                        message: SshClient::first_line(&hashed.stderr_text()).unwrap_or_default(),
+                        message: SshClient::reason(&hashed.stderr_text()).unwrap_or_default(),
                     })
                 }
             }
@@ -4263,7 +4386,7 @@ impl RemoteSync {
                 continue;
             }
             #[cfg(windows)]
-            let known = manifest.get(manifest_key(path, &manifest));
+            let known = manifest.get(&manifest_key(path, &manifest));
             #[cfg(not(windows))]
             let known = manifest.get(path);
             if self.local_hash(path).as_deref() != known.map(String::as_str) {
@@ -5043,6 +5166,81 @@ mod windows_tests {
         }
     }
 
+    /// R12W-07: after a case-only rename on the device the local copy has
+    /// the device's names, so a build names an entry the device has, the
+    /// Trash and Replace find the uploaded bytes, and an edit stays pending.
+    #[test]
+    fn a_case_only_device_rename_reaches_the_local_copy() {
+        let (_store, sync) = mirror("case-rename");
+        let root = sync.mirror.root();
+        std::fs::create_dir_all(root.join("Figures")).unwrap();
+        for (path, text) in [("Main.tex", "main"), ("Edited.tex", "mine"), ("Figures/Plot.pdf", "plot")] {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|(path, text)| (path.to_string(), sha256_hex(text.as_bytes()))).collect()
+        };
+        let remote = map(&[("main.tex", "main"), ("edited.tex", "base"), ("figures/plot.pdf", "plot")]);
+        let mut manifest = map(&[("Main.tex", "main"), ("Edited.tex", "base"), ("Figures/Plot.pdf", "plot")]);
+        let mut local: HashMap<String, String> = remote
+            .keys()
+            .chain(manifest.keys())
+            .filter_map(|path| Some((path.clone(), sync.local_hash(path)?)))
+            .collect();
+        // As pull() runs them.
+        let known = spellings(remote.keys());
+        adopt_case_renames(&remote, &known, &mut manifest, &mut BTreeSet::new(), &mut local);
+        assert_eq!(SyncPlanner::pull(&remote, &manifest, &local), PullPlan::default());
+        let (renamed, held) = take_device_case(&root, &known);
+        assert_eq!((renamed.len(), held.len()), (4, 0), "{renamed:?} {held:?}");
+        {
+            let mut inner = lock(&sync.inner);
+            inner.manifest = manifest;
+            sync.save_manifest(&mut inner).unwrap();
+        }
+        let mut on_disk: Vec<String> = sync.local_hashes().into_keys().collect();
+        on_disk.sort();
+        assert_eq!(on_disk, ["edited.tex", "figures/plot.pdf", "main.tex"]);
+        assert_eq!(std::fs::read_to_string(root.join("edited.tex")).unwrap(), "mine");
+        assert!(!sync.has_unsynced_changes(["main.tex", "figures/plot.pdf"]));
+        assert!(sync.has_unsynced_changes(["edited.tex"]));
+        let inner = lock(&sync.inner);
+        assert_eq!(sync.unuploaded_mirror_files(&inner, "main.tex"), Vec::<String>::new());
+        assert_eq!(sync.unuploaded_mirror_files(&inner, "figures"), Vec::<String>::new());
+        assert_eq!(sync.unuploaded_mirror_files(&inner, "edited.tex"), ["edited.tex"]);
+    }
+
+    /// R12W-15: a device folder whose name Windows trims or refuses opens as
+    /// an SSH project, in a folder of its own; one that an earlier version
+    /// could make under the device's name keeps its files.
+    #[test]
+    fn a_device_folder_windows_cannot_name_opens_as_an_ssh_project() {
+        let store = TempDir::new("names");
+        let prepare = |name: &str| {
+            let connection = SshConnection::new("dev", "example.local", None, None, None);
+            RemoteMirror::prepare(RemoteProject::new(connection, format!("/home/me/{name}")), store.path())
+                .unwrap_or_else(|error| panic!("{name:?}: {error}"))
+        };
+        let names = ["paper", "Smith et al.", "Smith et al", "notes ", "paper:v2", "draft?", "aux", "a\\b", "\\Users"];
+        let mut roots = HashSet::new();
+        for name in names {
+            let mirror = prepare(name);
+            let root = mirror.root();
+            std::fs::write(root.join("main.tex"), name).unwrap();
+            let known = RemoteMirror::containing(&root.join("main.tex"), store.path());
+            assert_eq!(known.as_ref().map(|known| &known.project), Some(&mirror.project), "{name:?} at {root:?}");
+            assert_eq!(known.unwrap().project.remote_root, format!("/home/me/{name}"));
+            assert!(std::fs::canonicalize(&root).unwrap().starts_with(std::fs::canonicalize(store.path()).unwrap()));
+            assert!(roots.insert(std::fs::canonicalize(&root).unwrap()), "{name:?} shares {root:?}");
+        }
+        let old = prepare("x\\y");
+        std::fs::remove_dir(old.root()).unwrap();
+        std::fs::create_dir_all(old.directory.join("project").join("x").join("y")).unwrap();
+        std::fs::write(old.directory.join("project").join("x").join("y").join("main.tex"), "kept").unwrap();
+        assert_eq!(std::fs::read_to_string(prepare("x\\y").root().join("main.tex")).unwrap(), "kept");
+        assert!(RemoteMirror::containing(&old.root(), store.path()).is_some());
+    }
+
     #[test]
     fn verbatim_prefixed_paths_still_resolve() {
         let (store, sync) = mirror("verbatim");
@@ -5520,27 +5718,154 @@ mod git_tests {
         assert!(RemoteSyncRules::case_clashing_groups(type_change.iter()).is_empty());
     }
 
-    /// R10W-04: a case-only rename on the device re-keys an unchanged local
-    /// entry (a file or every file of a folder), so nothing clashes; an
-    /// edited local copy is left to the clash report.
+    fn hashes(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// R10W-04, R12W-07: a case-only rename on the device re-keys the local
+    /// entry (a file or every file of a folder), so nothing clashes and the
+    /// device's edits arrive. An edit here stays one: Save uploads it over
+    /// the bytes it was made from, or it conflicts with newer ones.
     #[test]
     fn case_only_device_rename_adopts_the_new_spelling() {
-        let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
-            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
-        };
-        let remote = map(&[("main.tex", "h2"), ("figures/a.png", "a"), ("edited.tex", "e")]);
-        let mut manifest = map(&[("Main.tex", "h1"), ("Figures/a.png", "a"), ("Edited.tex", "e")]);
-        let mut local = map(&[("Main.tex", "h1"), ("main.tex", "h1"), ("Figures/a.png", "a"), ("Edited.tex", "mine")]);
-        adopt_case_renames(&remote, &mut manifest, &BTreeSet::new(), &mut local);
-        assert_eq!(manifest, map(&[("main.tex", "h1"), ("figures/a.png", "a"), ("Edited.tex", "e")]));
-        assert_eq!(local.get("main.tex").map(String::as_str), Some("h1"));
-        let keys: Vec<&String> = remote.keys().chain(manifest.keys()).collect();
+        let remote = hashes(&[("main.tex", "h2"), ("figures/a.png", "a"), ("edited.tex", "e"), ("both.tex", "theirs")]);
+        let mut manifest = hashes(&[
+            ("Main.tex", "h1"),
+            ("Figures/a.png", "a"),
+            ("Figures/gone.png", "g"),
+            ("Edited.tex", "e"),
+            ("Both.tex", "b"),
+        ]);
+        let mut local = hashes(&[
+            ("Main.tex", "h1"),
+            ("main.tex", "h1"),
+            ("Figures/a.png", "a"),
+            ("Figures/gone.png", "g"),
+            ("Edited.tex", "mine"),
+            ("Both.tex", "mine"),
+        ]);
+        let mut conflicts = BTreeSet::from(["Both.tex".to_string()]);
+        adopt_case_renames(&remote, &spellings(remote.keys()), &mut manifest, &mut conflicts, &mut local);
         assert_eq!(
-            RemoteSyncRules::case_clashing_groups(keys.into_iter()),
-            vec![vec!["Edited.tex".to_string(), "edited.tex".to_string()]]
+            manifest,
+            hashes(&[
+                ("main.tex", "h1"),
+                ("figures/a.png", "a"),
+                ("figures/gone.png", "g"),
+                ("edited.tex", "e"),
+                ("both.tex", "b"),
+            ])
         );
+        assert_eq!(conflicts, BTreeSet::from(["both.tex".to_string()]));
+        assert!(RemoteSyncRules::case_clashing_groups(remote.keys().chain(manifest.keys())).is_empty());
         let plan = SyncPlanner::pull(&remote, &manifest, &local);
-        assert!(plan.download.contains(&"main.tex".to_string()), "the device's edit arrives");
+        assert_eq!(plan.download, ["main.tex"], "the device's edit arrives");
+        assert_eq!(plan.delete, ["figures/gone.png"], "removed with the rename");
+        assert_eq!(plan.conflicts, ["both.tex"]);
+        assert_eq!(local.get("edited.tex").map(String::as_str), Some("mine"), "the edit waits for Save");
+    }
+
+    /// Two device names that fold together stay a clash; neither is adopted.
+    #[test]
+    fn case_twins_on_the_device_are_not_adopted() {
+        let remote = hashes(&[("Main.tex", "a"), ("MAIN.tex", "b")]);
+        let mut manifest = hashes(&[("main.tex", "a")]);
+        adopt_case_renames(
+            &remote,
+            &spellings(remote.keys()),
+            &mut manifest,
+            &mut BTreeSet::new(),
+            &mut hashes(&[("main.tex", "a")]),
+        );
+        assert_eq!(manifest, hashes(&[("main.tex", "a")]));
+    }
+
+    /// R12W-07: the local copy takes the device's case on disk: a file, a
+    /// folder, and a file inside a renamed folder. What only this computer
+    /// has (an edit, a new file) comes along, and no file replaces another.
+    #[test]
+    fn a_case_only_device_rename_reaches_the_files_here() {
+        let root = &std::env::temp_dir().join(format!("pitex-device-case-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Figures/Old")).unwrap();
+        for (path, text) in [
+            ("Main.tex", "edited here"),
+            ("Figures/Plot.pdf", "plot"),
+            ("Figures/new.tex", "only here"),
+            ("Figures/Old/a.tex", "a"),
+            ("same.tex", "same"),
+            ("straße.tex", "sharp"),
+            ("strasse.tex", "double"),
+        ] {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let device: Vec<String> =
+            ["main.tex", "figures/plot.pdf", "figures/Old/a.tex", "same.tex", "strasse.tex", "Empty/"].map(String::from).to_vec();
+        let (renamed, held) = take_device_case(root, &spellings(device.iter()));
+        let renamed: Vec<(&str, &str)> = renamed.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
+        assert_eq!(
+            renamed,
+            [("Main.tex", "main.tex"), ("Figures/Plot.pdf", "figures/plot.pdf"), ("Figures", "figures")],
+            "the inside of a folder comes before the folder"
+        );
+        assert!(held.is_empty(), "{held:?}");
+        let names = |folder: &str| {
+            let mut names: Vec<String> = std::fs::read_dir(root.join(folder))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(""), ["figures", "main.tex", "same.tex", "strasse.tex", "straße.tex"]);
+        assert_eq!(names("figures"), ["Old", "new.tex", "plot.pdf"]);
+        let text = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+        assert_eq!(text("main.tex"), "edited here");
+        assert_eq!(text("figures/new.tex"), "only here");
+        assert_eq!((text("straße.tex"), text("strasse.tex")), ("sharp".into(), "double".into()));
+        let again = take_device_case(root, &spellings(device.iter()));
+        assert_eq!(again, (Vec::new(), Vec::new()), "nothing is left to rename");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// R12W-07: a file made in a folder the manifest spells another way goes
+    /// into the device's folder, not into a second one beside it.
+    #[test]
+    fn a_new_file_uploads_into_the_devices_folder() {
+        let manifest = hashes(&[("figures/a.tex", "a")]);
+        assert_eq!(
+            manifest_spelling(hashes(&[("Figures/new.tex", "n")]), &manifest),
+            hashes(&[("figures/new.tex", "n")])
+        );
+        assert_eq!(manifest_key("Figures/new.tex", &manifest), "figures/new.tex");
+    }
+
+    /// R12W-15: names Windows trims or refuses get one it can hold.
+    #[test]
+    fn a_device_folder_gets_a_name_windows_can_hold() {
+        for (device, here) in [
+            ("paper", "paper"),
+            ("Smith et al.", "Smith et al"),
+            ("notes ", "notes"),
+            ("paper:v2", "paper-v2"),
+            ("draft?", "draft-"),
+            ("aux", "_aux"),
+            ("con.old", "_con.old"),
+            ("a\\b", "a-b"),
+            ("\\Users\\Public", "-Users-Public"),
+            (". .", "root"),
+            ("논문 1", "논문 1"),
+        ] {
+            assert_eq!(RemoteSyncRules::local_folder_name(device), here, "{device:?}");
+            assert!(RemoteSyncRules::is_supported_local_path(here), "{here:?}");
+        }
+    }
+
+    /// The text both apps run (`testRemoteScriptsMatchTheGoldenFixtures`).
+    #[test]
+    fn git_runs_the_script_the_mac_app_runs() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../Fixtures/expected/remote-scripts/gitExec.sh");
+        assert_eq!(GIT_EXEC, std::fs::read_to_string(fixture).unwrap());
     }
 
     #[test]

@@ -168,6 +168,8 @@ final class AgentCoordinator: ObservableObject {
     @Published private(set) var queue = AgentMessageQueue()
     /// Images attached to the draft, shown as chips above the composer.
     @Published var draftImages: [AgentImage] = []
+    /// The text of a message that could not go out, once, for the composer (its images are in `draftImages`).
+    @Published var returnedDraft: String?
     /// The `prompt` id of the queued message in flight, and that message's queue id.
     private var drainRequest: (id: String, item: Int)?
     @Published private(set) var models: [PiModelDescriptor] = []
@@ -278,8 +280,11 @@ final class AgentCoordinator: ObservableObject {
         return (writtenPaths.sorted(), ranFileChangingTool)
     }
 
-    private func noteTool(name: String, detail: AgentToolDetail?) {
+    private func noteTool(name: String, args: [String: Any]?, detail: AgentToolDetail?) {
         if AgentToolDetail.mayChangeFiles(toolName: name, detail: detail) { ranFileChangingTool = true }
+        if let path = AgentToolDetail.writtenPath(toolName: name, args: args, detail: detail) {
+            writtenPaths.insert(path)
+        }
     }
 
     private var process: (any AgentSession)?
@@ -304,8 +309,13 @@ final class AgentCoordinator: ObservableObject {
     /// The new session listed models while a settings round trip was open.
     private var catalogCommitPending = false
     private var launchIdle = false
-    /// A saved chat is being opened: messages wait in the queue until it is on screen, so they go to that chat.
+    /// A saved chat is being opened, or a new one started: until its messages are on screen (or `new_session`
+    /// answered) messages wait in the queue, so they go to that chat, and turn events are the previous chat's.
     private var drainAfterReload = false
+    /// The `new_session` under way.
+    private var newChatRequest: String?
+    /// Counts the chats on screen, so a message still being saved does not go to the next one.
+    private var chatGeneration: UInt64 = 0
     @Published private(set) var catalogMenu = AssistantCatalog.Menu(
         rows: [], selection: nil, acceptsPicks: false, generation: 1
     )
@@ -412,6 +422,7 @@ final class AgentCoordinator: ObservableObject {
         pendingDeferredConfigRestart = false
         stopCatalogProbes()
         flushDeltas()
+        finishTurnRows()
         approvalQueue.clear()
         pendingApproval = nil
         permissionMode = nil
@@ -468,6 +479,7 @@ final class AgentCoordinator: ObservableObject {
     }
 
     private func abandonOpening() {
+        newChatRequest = nil
         opening = nil
         reopening = false
         drainAfterReload = false
@@ -886,12 +898,17 @@ final class AgentCoordinator: ObservableObject {
                 self.handle(event)
             }
         }
+        requestBackendState()
+        SubscriptionUsageStore.shared.refresh(provider: currentModel?.provider)
+        openPendingSession()
+    }
+
+    /// Asked at a launch, and again when a backend that could not start is back (the user signed in).
+    private func requestBackendState() {
         sendModelSettings(.getState)
         sendSilently(.getAvailableModels)
         sendSilently(.getSessionStats)
         sendSilently(.getCommands)
-        SubscriptionUsageStore.shared.refresh(provider: currentModel?.provider)
-        openPendingSession()
     }
 
     /// After a connect: reopen the chat on screen (a crash Retry resends once it is back),
@@ -973,8 +990,8 @@ final class AgentCoordinator: ObservableObject {
         if !intentionalStop { rememberChatToReopen() }
         abandonOpening()
         retryRewind = nil
-        // A message cut off by the exit gets its final (non-streaming) render.
-        finalizeEntries()
+        // What the exit cut off gets its final render.
+        finishTurnRows()
         guard !intentionalStop else { return }
         connection = .failed("The agent process exited unexpectedly.")
         if !transcript.isEmpty {
@@ -1062,7 +1079,7 @@ final class AgentCoordinator: ObservableObject {
         // A drained or in-flight prompt not yet accepted counts as running: a second plain prompt would be refused.
         // So does a chat being opened: the message is for that chat, not for the one the agent still holds.
         let busy = isRunning || drainRequest != nil || pendingPromptDispatches > 0 || drainAfterReload
-        switch AgentComposer.route(running: busy, approvalPending: pendingApproval != nil, now: now, canSteer: capabilities.steer && isRunning) {
+        switch AgentComposer.route(running: busy, approvalPending: pendingApproval != nil, now: now, canSteer: capabilities.steer && isRunning && !drainAfterReload) {
         case .send: dispatch(trimmed, images: images, steer: false)
         case .steer: dispatch(trimmed, images: images, steer: true)
         case .queue: queue.enqueue(trimmed, images: images)
@@ -1073,8 +1090,8 @@ final class AgentCoordinator: ObservableObject {
     /// when idle (resumes a queue paused by Stop or a refused send).
     var canSendQueuedNow: Bool {
         // With no agent process yet, Send now would only move the row to the back of the queue.
-        pendingApproval == nil && process != nil
-            && (isRunning ? capabilities.steer : (drainRequest == nil && pendingPromptDispatches == 0 && !drainAfterReload))
+        pendingApproval == nil && process != nil && !drainAfterReload && !isBranching
+            && (isRunning ? capabilities.steer : (drainRequest == nil && pendingPromptDispatches == 0))
     }
 
     func sendQueuedNow(_ id: Int) {
@@ -1155,7 +1172,7 @@ final class AgentCoordinator: ObservableObject {
     /// One queued message per agent_end. A refused send goes back to the front
     /// (`handleResponse`) and the queue waits for the user.
     private func drainQueue() {
-        guard pendingApproval == nil, drainRequest == nil, let item = queue.takeNext() else { return }
+        guard pendingApproval == nil, drainRequest == nil, !drainAfterReload, let item = queue.takeNext() else { return }
         let id = UUID().uuidString
         drainRequest = (id, item.id)
         dispatch(item.text, images: item.images, steer: false, id: id)
@@ -1164,96 +1181,72 @@ final class AgentCoordinator: ObservableObject {
     /// Persist dirty sessions first, then envelope + prompt (or steer).
     private func dispatch(_ trimmed: String, images: [AgentImage], steer: Bool, id: String? = nil) {
         guard !retired else { return }
-        // No agent yet (starting, failed, not installed or every backend off): the message waits in
-        // the queue, where it can be edited or deleted, and resendRetry() sends it once the agent runs.
         if id == nil, !steer, process == nil {
-            queue.enqueue(trimmed, images: images)
-            // A new message replaces a crash Retry still waiting for the relaunch.
-            pendingRetry = false
-            clearRetryOffers()
-            switch connection {
-            case .piMissing:
-                statusMessage = "Pitex Agent is not installed yet — it installs automatically on launch; see Settings → AI. Your message waits in the queue."
-            case .failed(let message) where !message.isEmpty:
-                statusMessage = message
-            default:
-                statusMessage = nil
-            }
-            prepare()
+            waitForAgent(trimmed, images: images)
             return
         }
         switch connection {
         case .piMissing:
             statusMessage = "Pitex Agent is not installed yet — it installs automatically on launch; see Settings → AI."
-            refuseDrain(id)
+            refuse(trimmed, images: images, id: id)
             return
         default:
             break
         }
         // The fork or rewind would close the query this message went to.
         guard !isBranching else {
-            refuseDrain(id)
+            refuse(trimmed, images: images, id: id)
             return
         }
-        flushDeltas()
-        // A drained message gets its bubble once the backend accepts it (`handleResponse`),
-        // so a refused one, back at the front of the queue, does not leave a duplicate.
-        if id == nil {
-            transcript.append(AgentTranscriptEntry(role: .user, title: "You", text: trimmed, images: images))
-        }
         if !steer {
-            lastSent = AgentRetryPayload(text: trimmed, images: images)
             // A new message replaces a crash Retry still waiting for the relaunch.
             pendingRetry = false
             clearRetryOffers()
+            lastSent = nil
+            pendingPromptDispatches += 1
         }
         statusMessage = nil
-        if !steer { pendingPromptDispatches += 1 }
+        let chat = chatGeneration
         Task {
+            // A chat that replaced this one has settled the counter already.
             let releasePending: () -> Void = {
-                if !steer { self.pendingPromptDispatches = max(0, self.pendingPromptDispatches - 1) }
+                if !steer, chat == self.chatGeneration { self.pendingPromptDispatches = max(0, self.pendingPromptDispatches - 1) }
             }
-            if let problem = await persistDirtySessions() {
+            let problem = await persistDirtySessions()
+            // Slash commands go raw so pi expands /skill:name and extension
+            // commands itself; the editor-context envelope is for prose.
+            let message = problem != nil || trimmed.hasPrefix("/") ? trimmed : await envelope(for: trimmed)
+            guard !retired else {
+                releasePending()
+                return
+            }
+            // New chat or a History row came meanwhile: the message was not for that chat.
+            guard chat == chatGeneration else {
+                contextSent = [:]
+                refuse(trimmed, images: images, id: id)
+                return
+            }
+            if let problem {
                 flushDeltas()
                 transcript.append(AgentTranscriptEntry(
                     role: .notice, title: "Assistant",
                     text: problem, status: .failed
                 ))
                 releasePending()
-                refuseDrain(id)
+                refuse(trimmed, images: images, id: id)
                 return
             }
-            guard !retired else {
+            // A drained message is back in the queue once its agent went away, or gone with Clear.
+            guard id == nil || drainRequest?.id == id else {
+                contextSent = [:]
                 releasePending()
                 return
             }
-            if process == nil {
-                // Sending counts as wanting the agent. Await an in-flight
-                // prepare rather than racing a second spawn; a post-
-                // shutdown `.ready` still prepares directly, as before.
-                prepare()
-                if let prepareTask {
-                    await prepareTask.value
-                }
-            }
-            guard !retired, let process, process.isRunning else {
-                if !retired {
-                    if connection == .idle { connection = .connecting }
-                    if case .failed(let message) = connection, !message.isEmpty {
-                        statusMessage = message
-                    } else {
-                        statusMessage = "The agent is not running."
-                    }
-                }
+            guard let process, process.isRunning, !drainAfterReload else {
+                // The agent went away meanwhile, or is back and still reopens this chat.
+                contextSent = [:]
                 releasePending()
-                refuseDrain(id)
-                return
-            }
-            // Slash commands go raw so pi expands /skill:name and extension
-            // commands itself; the editor-context envelope is for prose.
-            let message = trimmed.hasPrefix("/") ? trimmed : await envelope(for: trimmed)
-            guard !retired else {
-                releasePending()
+                if id == nil { waitForAgent(trimmed, images: images) } else { refuseDrain(id) }
                 return
             }
             do {
@@ -1270,9 +1263,49 @@ final class AgentCoordinator: ObservableObject {
                 // The envelope never reached the session.
                 contextSent = [:]
                 releasePending()
-                refuseDrain(id)
+                refuse(trimmed, images: images, id: id)
+                return
             }
+            // The bubble comes once the message is out: Fork and Rewind count the bubbles as the
+            // backend's prompts (R12M-49). A drained message gets its bubble when the backend accepts
+            // it (`handleResponse`), so a refused one does not leave a duplicate.
+            if id == nil {
+                flushDeltas()
+                transcript.append(AgentTranscriptEntry(role: .user, title: "You", text: trimmed, images: images))
+            }
+            if !steer { lastSent = AgentRetryPayload(text: trimmed, images: images) }
         }
+    }
+
+    /// No agent yet (starting, failed, not installed or every backend off): the message waits in
+    /// the queue, where it can be edited or deleted, and resendRetry() sends it once the agent runs.
+    private func waitForAgent(_ text: String, images: [AgentImage]) {
+        queue.enqueue(text, images: images)
+        // A new message replaces a crash Retry still waiting for the relaunch.
+        pendingRetry = false
+        clearRetryOffers()
+        switch connection {
+        case .piMissing:
+            statusMessage = "Pitex Agent is not installed yet — it installs automatically on launch; see Settings → AI. Your message waits in the queue."
+        case .failed(let message) where !message.isEmpty:
+            statusMessage = message
+        default:
+            statusMessage = nil
+        }
+        prepare()
+    }
+
+    /// Nothing went out: a drained message goes back to the front of the queue, any other one, with its
+    /// images, into the composer.
+    private func refuse(_ text: String, images: [AgentImage], id: String?) {
+        guard id == nil else { return refuseDrain(id) }
+        // More images than one message takes would be refused too: it waits in the queue instead.
+        guard draftImages.count + images.count <= AgentComposer.maxImages else {
+            queue.failed(queue.enqueue(text, images: images))
+            return
+        }
+        draftImages = images + draftImages
+        returnedDraft = AgentComposer.returned(text, to: returnedDraft ?? "")
     }
 
     /// The process went away with a queued message in flight: it goes back to the front.
@@ -1318,9 +1351,16 @@ final class AgentCoordinator: ObservableObject {
     func newSession() {
         guard !isBranching else { return }
         denyQueuedApprovals()
-        guard let process, process.isRunning else { return }
         clearTranscript()
-        try? process.send(.newSession)
+        pendingResume = nil
+        let id = UUID().uuidString
+        guard let process, (try? process.send(.newSession, id: id)) != nil else {
+            // No agent (crashed, starting or off): the next one starts a new chat, not the one that was on screen.
+            sessionFile = nil
+            return
+        }
+        newChatRequest = id
+        drainAfterReload = true
     }
 
     /// Answers card `id` with a button, question answers, or feedback. A card
@@ -1361,8 +1401,11 @@ final class AgentCoordinator: ObservableObject {
 
     private func clearTranscript() {
         flushDeltas()
-        // A new or another chat: the queue belonged to this one.
+        // A new or another chat: the queue belonged to this one, and so did a message on its way.
+        chatGeneration &+= 1
+        pendingPromptDispatches = 0
         abandonOpening()
+        retryRewind = nil
         queue.clear()
         contextSent = [:]
         drainRequest = nil
@@ -1431,7 +1474,7 @@ final class AgentCoordinator: ObservableObject {
     func messageMenu(_ index: Int) -> AgentMessageMenu? {
         guard connection == .ready, let cut = turnCut(index) else { return nil }
         let busy = String(localized: "assistant.message.busy")
-        let blocked = isRunning || isBranching
+        let blocked = isRunning || pendingPromptDispatches > 0 || isBranching
         let rewindBlocked: String?
         if blocked {
             rewindBlocked = busy
@@ -1453,7 +1496,7 @@ final class AgentCoordinator: ObservableObject {
     /// "Fork from here": the bridge copies the first turns into a new chat when it can;
     /// otherwise a new chat starts with those turns quoted into the draft.
     func fork(from index: Int) {
-        guard !isRunning, !isBranching, let cut = turnCut(index), let process, process.isRunning else { return }
+        guard !isRunning, pendingPromptDispatches == 0, !isBranching, let cut = turnCut(index), let process, process.isRunning else { return }
         if cut.keep > 0, capabilities.fork {
             let id = UUID().uuidString
             if (try? process.send(.forkSession(keepTurns: cut.keep, turns: promptCount), id: id)) != nil {
@@ -1480,7 +1523,7 @@ final class AgentCoordinator: ObservableObject {
 
     /// "Rewind to here": opens the confirmation after a dry run lists the files a file rewind would restore.
     func requestRewind(_ index: Int) {
-        guard !isRunning, !isBranching, capabilities.rewindConversation, let cut = turnCut(index), cut.keep < promptCount else { return }
+        guard !isRunning, pendingPromptDispatches == 0, !isBranching, capabilities.rewindConversation, let cut = turnCut(index), cut.keep < promptCount else { return }
         var offer = AgentRewindOffer(keepTurns: cut.keep, draft: cut.draft)
         if capabilities.rewindFiles, let process {
             let id = UUID().uuidString
@@ -1498,7 +1541,7 @@ final class AgentCoordinator: ObservableObject {
     /// The confirmation's buttons: the conversation, and the files when `files`.
     func confirmRewind(files: Bool) {
         // One request at a time: a reply to the dry run must not be read as the rewind's.
-        guard !isRunning, var offer = rewindOffer, offer.requestID == nil, let process else { return }
+        guard !isRunning, pendingPromptDispatches == 0, var offer = rewindOffer, offer.requestID == nil, let process else { return }
         let id = UUID().uuidString
         if (try? process.send(.rewind(keepTurns: offer.keepTurns, turns: promptCount, conversation: true, files: files, dryRun: false), id: id)) != nil {
             offer.requestID = id
@@ -1612,8 +1655,10 @@ final class AgentCoordinator: ObservableObject {
 
     private func listPastSessions() {
         refreshRequestID = nil
-        let expectedRoot = contextProvider().projectRoot?.standardizedFileURL.path
-        let directory = sessionDirectory
+        let root = contextProvider().projectRoot
+        let expectedRoot = root?.standardizedFileURL.path
+        // Also before the agent is up and has named the folder, and for a backend without one (Apple).
+        let directory = sessionDirectory ?? root.map { Self.sessionDirectory(for: $0) }
         // Reading every chat's head is file I/O, so the list opens once it is ready.
         pastSessionsTask?.cancel()
         pastSessionsTask = Task { [weak self] in
@@ -1665,17 +1710,24 @@ final class AgentCoordinator: ObservableObject {
     /// messages (`switch_session` → `get_messages`).
     func resume(_ session: AgentSessionSummary) {
         showingSessionHistory = false
-        guard let process, process.isRunning, !isRunning, !isBranching else { return }
+        guard !isRunning, !isBranching else { return }
         clearTranscript()
+        guard let process, process.isRunning else {
+            // No agent (crashed, starting or off): the next one opens this chat, not the one that was on screen.
+            sessionFile = nil
+            pendingResume = session
+            prepare()
+            return
+        }
         let id = UUID().uuidString
         guard (try? process.send(.switchSession(path: session.url.path), id: id)) != nil else { return }
         opening = (id: id, session: session)
         drainAfterReload = true
     }
 
-    /// The chat did not open. A restart's own reopen goes on in the fresh session. For a picked row the
-    /// agent is still on the chat it had, which `resume` already blanked: draw that chat again (R10L-06),
-    /// and leave what was typed for the row in the queue for the user.
+    /// The chat did not open. A restart's own reopen goes on in the fresh session. For a picked row, or
+    /// New chat, the agent is still on the chat it had, which is already blanked: draw that chat again
+    /// (R10L-06), and leave what was typed for the other one in the queue for the user.
     private func openingFailed() {
         opening = nil
         if reopening {
@@ -2092,6 +2144,7 @@ final class AgentCoordinator: ObservableObject {
     private func handle(_ event: PiRPCEvent) {
         // Buffered deltas land before anything else rewrites the transcript.
         if event.type != "message_update" { flushDeltas() }
+        if drainAfterReload, absorbLeftTurn(event) { return }
         switch event.type {
         case "response":
             handleResponse(event)
@@ -2104,7 +2157,7 @@ final class AgentCoordinator: ObservableObject {
             noteTurnDuration()
             isRunning = false
             pendingPromptDispatches = 0
-            finalizeEntries()
+            finishTurnRows()
             noteTurnEnd(event)
             sendSilently(.getSessionStats)
             SubscriptionUsageStore.shared.refresh(provider: currentModel?.provider)
@@ -2178,6 +2231,10 @@ final class AgentCoordinator: ObservableObject {
             showApprovalHead()
         case "mode_changed":
             permissionMode = AgentPermissionMode(event.object["mode"])
+        case "backend_reconnected":
+            // The reason it could not start no longer holds.
+            statusMessage = nil
+            requestBackendState()
         case "todo_update":
             noteTodos(AgentTodoItem.list(event.object["items"]))
         case "extension_error":
@@ -2190,6 +2247,32 @@ final class AgentCoordinator: ObservableObject {
         }
     }
 
+    /// While the backend leaves the chat before the one on screen: true for an event of that chat's turn,
+    /// which draws nothing. What the turn did to the project's files still counts.
+    private func absorbLeftTurn(_ event: PiRPCEvent) -> Bool {
+        switch AgentLeftTurn.step(eventType: event.type, newChat: newChatRequest != nil) {
+        case .handle:
+            return false
+        case .drop:
+            break
+        case .started:
+            isRunning = true
+        case .tool:
+            noteTool(name: event.string("toolName") ?? "tool", args: event.nested("args"), detail: AgentToolDetail(event.nested("detail")))
+        case .deny:
+            try? process?.send(.approvalResponse(id: event.string("id") ?? "", answer: AgentApprovalAnswer(decision: "deny")))
+        case .ended:
+            isRunning = false
+            let activity = takeActivity()
+            Task { await agentActivityDidFinish(activity.written, activity.mayHaveChangedFiles) }
+            if pendingDeferredConfigRestart {
+                pendingDeferredConfigRestart = false
+                restart()
+            }
+        }
+        return true
+    }
+
     /// A line past the stdout cap was dropped, most likely the `agent_end` or `get_messages` reply:
     /// the turn would never end, so end it here as failed.
     private func handleLineTooLong(_ event: PiRPCEvent) {
@@ -2199,7 +2282,7 @@ final class AgentCoordinator: ObservableObject {
         noteTurnDuration()
         isRunning = false
         pendingPromptDispatches = 0
-        finalizeEntries()
+        finishTurnRows()
         messagesRequestID = nil
         statusMessage = message
         if wasRunning || !transcript.isEmpty {
@@ -2223,6 +2306,8 @@ final class AgentCoordinator: ObservableObject {
         if isModelSettingsResponse {
             guard let id = modelSettingsRequestID, event.string("id") == id else { return }
         }
+        // It answers a message of the chat being left.
+        if drainAfterReload, event.responseCommand == "prompt" || event.responseCommand == "steer" { return }
         if event.responseCommand == "prompt", let drain = drainRequest, event.string("id") == drain.id {
             drainRequest = nil
             if event.responseSucceeded {
@@ -2263,6 +2348,10 @@ final class AgentCoordinator: ObservableObject {
             // Another row or New chat came after it, and that request's reply settles the panel.
             guard let request = opening, event.string("id") == request.id else { return }
         }
+        if event.responseCommand == "new_session" {
+            guard let request = newChatRequest, event.string("id") == request else { return }
+            newChatRequest = nil
+        }
         guard event.responseSucceeded else {
             if isModelSettingsResponse {
                 modelSettingsRequestID = nil
@@ -2285,6 +2374,7 @@ final class AgentCoordinator: ObservableObject {
                 sendModelSettings(.getState)
             }
             if event.responseCommand == "switch_session" { openingFailed() }
+            if event.responseCommand == "new_session" { openingFailed() }
             // The chat is open but its messages did not load: what waits for it still goes out.
             if event.responseCommand == "get_messages", event.string("id") == messagesRequestID, drainAfterReload { resendRetry() }
             if event.responseCommand == "prompt" || event.responseCommand == "steer" {
@@ -2358,10 +2448,13 @@ final class AgentCoordinator: ObservableObject {
         case "set_model", "set_thinking_level":
             sendModelSettings(.getState, id: modelSettingsRequestID)
         case "new_session":
-            isRunning = false
-            pendingPromptDispatches = 0
-            turnStarted = nil
             sendModelSettings(.getState)
+            // A pi extension can keep the chat, and its turn then goes on.
+            guard event.responseData?["cancelled"] as? Bool != true else { return openingFailed() }
+            isRunning = false
+            sessionFile = nil
+            drainAfterReload = false
+            drainQueue()
         case "prompt":
             // A bridge creates the file with the first prompt; pi named it in get_state.
             if let file = event.responseData?["sessionFile"] as? String { sessionFile = file }
@@ -2542,10 +2635,7 @@ final class AgentCoordinator: ObservableObject {
         let name = event.string("toolName") ?? "tool"
         var tool = AgentToolDetail(event.nested("detail"))
         tool?.parentCallID = event.string("parentToolCallId")
-        noteTool(name: name, detail: tool)
-        if let path = AgentToolDetail.writtenPath(toolName: name, args: event.nested("args"), detail: tool) {
-            writtenPaths.insert(path)
-        }
+        noteTool(name: name, args: event.nested("args"), detail: tool)
         // A typed card shows its fields in the body; untyped (pi, MCP) and
         // sub-agent cards have no such fields, so they keep the args summary.
         let untyped = tool.map { $0.kind == .other || $0.kind == .subAgent } ?? true
@@ -2574,10 +2664,7 @@ final class AgentCoordinator: ObservableObject {
         transcript[index].status = toolStatus(event) ?? (event.bool("isError") ? .failed : .done)
         mergeToolDetail(event, at: index)
         // A card typed only by its result still names the file it wrote.
-        noteTool(name: transcript[index].title, detail: transcript[index].tool)
-        if let path = AgentToolDetail.writtenPath(toolName: transcript[index].title, args: nil, detail: transcript[index].tool) {
-            writtenPaths.insert(path)
-        }
+        noteTool(name: transcript[index].title, args: nil, detail: transcript[index].tool)
         if let text = toolResultText(event.nested("result")) {
             transcript[index].detail = bounded(text, limit: 4_000)
         }
@@ -2713,6 +2800,14 @@ final class AgentCoordinator: ObservableObject {
         thinkingEntryIndex = nil
         textContentIndex = nil
         thinkingContentIndex = nil
+    }
+
+    /// The turn is over (it ended, or the agent went away): a tool card that never heard its end was cut off.
+    private func finishTurnRows() {
+        finalizeEntries()
+        for index in transcript.indices where transcript[index].role == .tool && transcript[index].status == .running {
+            transcript[index].status = .canceled
+        }
     }
 
     /// The model that answered when the backend says (Claude's "Default" alias hides it),

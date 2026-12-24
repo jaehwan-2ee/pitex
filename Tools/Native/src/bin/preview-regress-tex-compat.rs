@@ -162,6 +162,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                     return Err(format!("{actual:?}, {reference_text:?}").into());
                 }
             }
+            if name == "right-to-left" {
+                // R12L-22: found and copied in reading order. Poppler adds
+                // marks around the runs and between words of the two scripts.
+                let copied = text.replace(|c| matches!(c, '\u{202a}'..='\u{202e}'), "");
+                for word in ["שלום", "שָׁלוֹם", "(עם", "123", "السلام", "لا", "مُحَمَّد", "١٢٣", "(٤٥٦)", "(12)", "office"] {
+                    if !copied.contains(word) {
+                        return Err(format!("{name}: {word} was not copied: {copied:?}").into());
+                    }
+                }
+            }
             if matches!(name, "bibliography" | "natbib") {
                 if !text.contains("Doe") || !text.contains("2025") {
                     return Err(text.into());
@@ -226,6 +236,11 @@ const CASES: &[(&str, &str, &str)] = &[
         r##"shaped-text"##,
         r##"\XeTeXgenerateactualtext=1\usepackage{fontspec}\setmainfont{lmroman10-regular.otf}\newfontfamily\mathtext{latinmodern-math.otf}"##,
         r##"office affinity café naïve. \textit{office} {\mathtext 𝐀}"##,
+    ),
+    (
+        r##"right-to-left"##,
+        r##"\TeXXeTstate=1\usepackage{fontspec}\setmainfont{DejaVu Sans}\newfontfamily\arabictext[Script=Arabic]{DejaVu Sans}"##,
+        r##"office {\beginR שלום עולם, 123 שָׁלוֹם (עם סוגריים)\endR} {\arabictext\beginR السلام عليكم، ١٢٣ (٤٥٦) (12) لا مُحَمَّد\endR}"##,
     ),
     (
         r##"korean"##,

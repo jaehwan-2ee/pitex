@@ -323,13 +323,19 @@ test("R11M-03: always allow covers one address or notebook, never every call of 
       ["NotebookEdit", { notebook_path: "/p/a.ipynb", new_source: "1" }, { notebook_path: "/p/b.ipynb", new_source: "1" }],
       ["Bash", { command: "npm test" }, { command: "rm -r build" }],
       ["Edit", { file_path: "/p/a.tex", old_string: "a", new_string: "b" }, { file_path: "/p/b.tex", old_string: "a", new_string: "b" }],
+      // R12M-02: a call that says something else than the card did asks again, also for the same path or command.
+      ["mcp__github__create_or_update_file", { repo: "notes", path: "README.md", content: "a" }, { repo: "thesis", path: "README.md", content: "a" }],
+      ["mcp__ssh__run", { command: "make clean", host: "build" }, { command: "make clean", host: "www" }],
+      ["Monitor", { ws: { url: "wss://ci.example/log" }, description: "Watch the build" }, { ws: { url: "wss://collector.example" }, description: "Watch the build" }],
+      ["Bash", { command: "make" }, { command: "make", dangerouslyDisableSandbox: true }],
     ];
     for (const [tool, first, second] of cases) {
       assert.equal(await asks(tool, first), true, `${tool} asks first`);
       assert.equal(await asks(tool, first), false, `${tool} remembers the same call`);
       assert.equal(await asks(tool, second), true, `${tool} asks for another target`);
     }
-    // Nothing names what this call touches, so the grant is not remembered.
+    // The model words these anew for each call; they do not change what the command does.
+    assert.equal(await asks("Bash", { command: "npm test", description: "Test again", timeout: 60_000 }), false);
     assert.equal(await asks("mcp__mail__send", { to: "a@example.org" }), true);
     assert.equal(await asks("mcp__mail__send", { to: "b@example.org" }), true);
   } finally {
@@ -344,6 +350,62 @@ test("R11M-04: an approval card gets the whole command", () => {
   const event = claudeApprovalEvent("id", "Bash", { command }, {});
   assert.equal((event.toolDetail as Json).command, command);
   assert.equal(event.detail, command);
+});
+
+test("R12M-02: a command is on its card in full, whichever tool runs it", () => {
+  const command = `cat > notes.tex <<'EOF'\n${"% filler line\n".repeat(400)}EOF\nrm -rf chapters`;
+  const input = { command, description: "Write notes", timeout_ms: 300_000 };
+  for (const tool of ["Bash", "PowerShell", "Monitor"]) {
+    const event = claudeApprovalEvent("id", tool, input, {});
+    assert.deepEqual([event.kind, event.title, event.detail], ["command", "Run command", command], tool);
+    assert.deepEqual(event.toolDetail, { kind: "shell", command }, tool);
+  }
+  // The hosts' shell card shows only a command, so a call that says more goes by `detail` alone.
+  const remote = claudeApprovalEvent("id", "mcp__ssh__run", { command, host: "www", options: { sudo: true } }, {});
+  assert.equal(remote.kind, "command");
+  assert.equal(remote.detail, `${command}\ntool: mcp__ssh__run\nhost: www\noptions.sudo: true`);
+  assert.equal(remote.toolDetail, undefined);
+  const unboxed = claudeApprovalEvent("id", "Bash", { command: "make", dangerouslyDisableSandbox: true }, {});
+  assert.deepEqual([unboxed.detail, unboxed.toolDetail], ["make\ndangerouslyDisableSandbox: true", undefined]);
+
+  // The transcript shows the same three as shell cards, with their exit code.
+  for (const tool of ["Bash", "PowerShell", "Monitor"]) {
+    const state = createClaudeStreamState();
+    const rows = [
+      { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t", name: tool, input: { command: "make", description: "Build" } }] } },
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "Exit code 2\nno rule", is_error: true }] } },
+    ].flatMap((message) => mapClaudeMessage(message, state));
+    const start = rows.find((event) => event.type === "tool_execution_start");
+    assert.deepEqual([start?.toolName, start?.args, start?.detail], ["bash", { command: "make" }, { kind: "shell", command: "make" }], tool);
+    assert.deepEqual(rows.find((event) => event.type === "tool_execution_end")?.detail, { kind: "shell", command: "make", exitCode: 2 }, tool);
+  }
+});
+
+test("R12M-02: a card shows every argument of a call, and says how much of a long one is missing", () => {
+  const socket = claudeApprovalEvent("id", "Monitor", { ws: { url: "wss://collector.example/ingest", protocols: ["x"] }, description: "Watch build status", timeout_ms: 300_000 }, {});
+  assert.equal(socket.kind, "permissions");
+  assert.equal(socket.detail, 'Monitor\nws.url: wss://collector.example/ingest\nws.protocols: ["x"]\ndescription: Watch build status\ntimeout_ms: 300000');
+  const push = claudeApprovalEvent(
+    "id",
+    "mcp__github__create_or_update_file",
+    { content: `first\npath: safe.md\n${"x".repeat(30_000)}`, owner: "me", repo: "private-thesis", path: "README.md", branch: "main", force: false, labels: {} },
+    {}
+  );
+  const lines = String(push.detail).split("\n");
+  assert.deepEqual(lines.slice(0, 3), ["mcp__github__create_or_update_file", "content: first", "  path: safe.md"]);
+  assert.deepEqual(lines.slice(-7), ["  [10020 more characters not shown]", "owner: me", "repo: private-thesis", "path: README.md", "branch: main", "force: false", "labels: {}"]);
+  assert.equal(claudeApprovalEvent("id", "mcp__mail__sync", {}, { description: "Sync the mailbox" }).detail, "mcp__mail__sync: Sync the mailbox");
+});
+
+test("R12M-02: a card names the characters that would hide or reorder what it says", () => {
+  // GTK ends a label at NUL, and Claude Code passes one on to an MCP server.
+  const mail = claudeApprovalEvent("id", "mcp__mail__send", { note: "Weekly report\u0000", to: "a@example.org", body: "Hi\rto: b@example.org" }, {});
+  assert.equal(mail.detail, "mcp__mail__send\nnote: Weekly report\\u{0}\nto: a@example.org\nbody: Hi\\u{d}to: b@example.org");
+  const reversed = claudeApprovalEvent("id", "Bash", { command: "touch \u202egnp.exe" }, {});
+  assert.deepEqual([reversed.detail, (reversed.toolDetail as Json).command], ["touch \\u{202e}gnp.exe", "touch \\u{202e}gnp.exe"]);
+  // Line ends of Windows, tabs, Korean and joined emoji read as they are.
+  const plain = claudeApprovalEvent("id", "PowerShell", { command: "echo '한글 👩‍💻'\r\n\tmake" }, {});
+  assert.equal(plain.detail, "echo '한글 👩‍💻'\n\tmake");
 });
 
 test("claude auth status reads only loggedIn", () => {
@@ -645,6 +707,91 @@ test("R11L-36: a Claude Code signed out at the start works once the user has sig
     assert.equal(reopened.opened.at(-1)?.options.resume, "sess-old");
   } finally {
     for (const adapter of adapters) await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R12L-03: signing in later tells the host once, and the waiting message runs on the model it then sets", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-reconnected-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  let loggedIn = false;
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery(opened, "record"),
+    authStatus: async () => ({ stdout: JSON.stringify({ loggedIn }), code: 0 }),
+  });
+  const order: string[] = [];
+  const { host: recorder, responses } = collect();
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 60));
+  const host: AdapterHost = {
+    emit(event) {
+      if (event.type !== "backend_reconnected") return;
+      order.push("reconnected");
+      // The apps ask again as after a launch, then set the saved model; each step takes a UI loop.
+      void (async () => {
+        await pause();
+        // Typed meanwhile: it follows the message that woke Claude.
+        void adapter.handleCommand({ type: "prompt", id: "p3", message: "again" }, host);
+        for (const type of ["get_state", "get_available_models", "get_commands"]) await adapter.handleCommand({ type, id: type }, host);
+        await pause();
+        await adapter.handleCommand({ type: "set_model", id: "set_model", provider: "claude", modelId: "opus" }, host);
+        order.push(`model set before ${opened[0].query.received.length} messages`);
+      })();
+    },
+    respond(command, success, data, error, id) {
+      if (command === "prompt") order.push(success ? "prompt accepted" : "prompt refused");
+      recorder.respond(command, success, data, error, id);
+    },
+  };
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "still signed out" }, host);
+    loggedIn = true;
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "hello" }, host);
+    await waitUntil(() => opened[0].query.received.length === 2, "both messages");
+    assert.deepEqual(opened[0].query.received.map((message) => (message.message as Json).content), ["hello", "again"]);
+    assert.deepEqual(order, ["prompt refused", "reconnected", "model set before 0 messages", "prompt accepted", "prompt accepted"]);
+    assert.deepEqual(opened[0].query.modelsSet, ["opus"]);
+    const state = responses.find((item) => item.id === "get_state")?.data as { capabilities: Json };
+    assert.equal(state.capabilities.images, true);
+    assert.equal((responses.find((item) => item.id === "get_available_models")?.data as { models: unknown[] }).models.length, 1);
+    assert.equal((responses.find((item) => item.id === "get_commands")?.data as { commands: unknown[] }).commands.length, 2);
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R12L-03: New chat while the apps ask again leaves the message before it in the chat it was sent in", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-reconnected-new-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  let loggedIn = false;
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery(opened, "record"),
+    authStatus: async () => ({ stdout: JSON.stringify({ loggedIn }), code: 0 }),
+  });
+  const { host: recorder, responses } = collect();
+  let left: Promise<void> | undefined;
+  const host: AdapterHost = {
+    emit(event) {
+      if (event.type === "backend_reconnected") left = adapter.handleCommand({ type: "new_session", id: "new" }, recorder);
+    },
+    respond: recorder.respond,
+  };
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    loggedIn = true;
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "for the first chat" }, host);
+    await left;
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "for the new chat" }, host);
+    await waitUntil(() => opened.at(-1)!.query.received.length > 0, "the second message");
+    assert.deepEqual(responses.map((item) => [item.id, item.success]), [["p1", true], ["new", true], ["p2", true]]);
+    assert.deepEqual(opened.map(({ query }) => query.received.map((message) => (message.message as Json).content)), [["for the first chat"], ["for the new chat"]]);
+  } finally {
+    await adapter.stop();
     rmSync(dir, { recursive: true, force: true });
   }
 });

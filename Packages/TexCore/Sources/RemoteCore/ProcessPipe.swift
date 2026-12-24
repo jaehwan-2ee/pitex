@@ -46,6 +46,23 @@ enum ProcessPipe {
         }
     }
 
+    /// A process that gets `arguments` byte for byte. On a Mac Foundation
+    /// decomposes them, and `논문` then names no folder on a Linux device
+    /// (R12M-14). So a shell gets the command line in ASCII and becomes it.
+    private static func makeProcess(_ executable: URL, _ arguments: [String]) -> Process {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        let command = ([executable.path] + arguments).map(SSHClient.quote).joined(separator: " ")
+        guard command.utf8.contains(where: { $0 >= 0x80 }) else { return process }
+        let ascii = command.utf8.map { byte in
+            byte < 0x80 && byte != UInt8(ascii: "\\") ? String(UnicodeScalar(byte)) : String(format: "\\0%03o", Int(byte))
+        }
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", #"eval "exec $(printf %b "$0")""#, ascii.joined()]
+        return process
+    }
+
     static func run(
         executable: URL,
         arguments: [String],
@@ -62,9 +79,7 @@ enum ProcessPipe {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SSHCommandResult, Error>) in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let process = Process()
-                    process.executableURL = executable
-                    process.arguments = arguments
+                    let process = makeProcess(executable, arguments)
                     if let currentDirectory { process.currentDirectoryURL = currentDirectory }
                     if !environment.isEmpty {
                         process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
@@ -196,9 +211,7 @@ enum ProcessPipe {
         _ = ignoreSigpipe
         let box = Box()
         let (chunks, sink) = AsyncStream<(Data, Bool)>.makeStream()
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
+        let process = makeProcess(executable, arguments)
         let stdout = Pipe(), stderr = Pipe()
         process.standardOutput = stdout
         process.standardError = stderr

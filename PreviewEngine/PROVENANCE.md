@@ -146,7 +146,9 @@ their upstream paths and notices.
 - **Source text in PDFs** (`xetex-ini.c`): new formats enable the existing
   `\XeTeXgenerateactualtext` option by default. The Pitex XDV writer preserves
   the UTF-16 text in opcode 254 as PDF `/ActualText`, so shaped ligatures
-  retain their source characters when copied or searched.
+  retain their source characters when copied or searched. The Linux engine
+  ships a right-to-left word in the left-to-right order of its glyphs, because
+  Poppler reverses such words when it reads the page.
 - **Process lifetime** (`fork.c`, `engine_tex.c`): a checkpoint parent now
   closes its copies of the new child's socket pair before blocking, so a
   checkpoint chain sees EOF and exits when the driver dies; the exec'd root

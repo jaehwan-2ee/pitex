@@ -8,7 +8,7 @@ import TexDomain
 /// indexes are 0-based; `hiddenLines` are the lines collapsed when folded
 /// (everything after the header line through the closing line inclusive).
 struct FoldRegion {
-    let headerLine: Int
+    var headerLine: Int
     let hiddenLineRange: ClosedRange<Int>
     /// `begin:<environment>` or `section:<command>`.
     let command: String
@@ -17,6 +17,9 @@ struct FoldRegion {
     /// fold even when offsets shift. Filled in only for folded regions.
     var signature = ""
     var folded = false
+    /// UTF-16 offset of the header's command. While folded, edits move it,
+    /// and one that replaces the command clears it.
+    var headerStart: Int?
 }
 
 /// Computes fold regions and collapses their lines by driving the layout
@@ -103,8 +106,7 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         // matched by signature since its text may have changed meanwhile.
         if let parked = Self.parkedFolds.object(forKey: textView) {
             Self.parkedFolds.removeObject(forKey: textView)
-            Self.carryFoldState(previous: parked.regions, into: &regions,
-                                signatureOf: { [self] region in self.signature(of: region) })
+            carryFolds(from: parked.regions, into: &regions)
             if regions.contains(where: \.folded) { applyFolds() }
         }
     }
@@ -122,7 +124,12 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         recomputeTask?.cancel()
         recomputeTask = nil
         if let textView {
-            let folded = regions.filter(\.folded)
+            // Disk and agent changes reach a background tab unseen: its offsets mean nothing then.
+            let folded = regions.filter(\.folded).map { region in
+                var region = region
+                region.headerStart = nil
+                return region
+            }
             if folded.isEmpty {
                 Self.parkedFolds.removeObject(forKey: textView)
             } else {
@@ -150,32 +157,36 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     // MARK: - Region discovery
 
     /// Re-reads the foldable regions from the shared lex. Folded state is
-    /// carried over 1-to-1 per signature (by occurrence when counts match,
-    /// else by nearest header line) so folding one `\begin{equation}` never
-    /// folds another identical environment.
+    /// carried over 1-to-1 per signature (see `carryFoldState`) so folding
+    /// one `\begin{equation}` never folds another identical environment.
     func recompute() {
         guard isEnabled, let textView, let storage = textView.textStorage else { return }
         let analysis = EditorAnalysis.shared(for: storage)
         let previousRegions = regions
         lineStarts = analysis.lineStarts
         var nextRegions = Self.findRegions(lineStarts: lineStarts, outline: analysis.syntax(.latex).outline)
-        if previousRegions.contains(where: \.folded) {
-            Self.carryFoldState(
-                previous: previousRegions,
-                into: &nextRegions,
-                signatureOf: { [self] region in self.signature(of: region) }
-            )
-        }
+        if previousRegions.contains(where: \.folded) { carryFolds(from: previousRegions, into: &nextRegions) }
         regions = nextRegions
         applyFolds()
         onChange?()
     }
 
+    /// `carryFoldState` with each header on the line it has now.
+    private func carryFolds(from previous: [FoldRegion], into next: inout [FoldRegion]) {
+        let moved = previous.map { region in
+            var region = region
+            if let start = region.headerStart { region.headerLine = lineStarts.partitioningIndex { $0 > start } - 1 }
+            return region
+        }
+        Self.carryFoldState(previous: moved, into: &next, signatureOf: { [self] region in self.signature(of: region) })
+    }
+
     /// Carries folded state from `previous` into `next` 1-to-1 per signature:
-    /// when a signature's occurrence count is unchanged, each occurrence keeps
-    /// its own fold bit; when regions were added or removed, each previously
-    /// folded region matches at most one unmatched new region with the nearest
-    /// header line.
+    /// a header the edits moved is on its own line, so a block typed above
+    /// takes no fold over. Where the edits replaced the header, as in a
+    /// reformatted text, each occurrence keeps its own fold bit when the
+    /// count is unchanged; else each folded region matches at most one
+    /// unmatched new region with the nearest header line.
     static func carryFoldState(
         previous: [FoldRegion],
         into next: inout [FoldRegion],
@@ -195,23 +206,21 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
             }
         }
         for (sig, oldList) in oldBySig {
-            guard oldList.contains(where: \.folded), let newIndices = newBySig[sig], !newIndices.isEmpty else { continue }
-            if oldList.count == newIndices.count {
-                for (oldRegion, newIndex) in zip(oldList, newIndices) where oldRegion.folded {
-                    next[newIndex].signature = sig
-                    next[newIndex].folded = true
+            guard let newIndices = newBySig[sig] else { continue }
+            for (occurrence, oldRegion) in oldList.enumerated() where oldRegion.folded {
+                let match: Int?
+                if oldRegion.headerStart != nil {
+                    match = newIndices.first { next[$0].headerLine == oldRegion.headerLine }
+                } else if oldList.count == newIndices.count {
+                    match = newIndices[occurrence]
+                } else {
+                    match = newIndices.filter { !next[$0].folded }.min {
+                        abs(next[$0].headerLine - oldRegion.headerLine) < abs(next[$1].headerLine - oldRegion.headerLine)
+                    }
                 }
-            } else {
-                var remaining = newIndices
-                for oldRegion in oldList where oldRegion.folded {
-                    guard let bestPos = remaining.indices.min(by: {
-                        abs(next[remaining[$0]].headerLine - oldRegion.headerLine)
-                            < abs(next[remaining[$1]].headerLine - oldRegion.headerLine)
-                    }) else { break }
-                    let matchedIndex = remaining.remove(at: bestPos)
-                    next[matchedIndex].signature = sig
-                    next[matchedIndex].folded = true
-                }
+                guard let index = match else { continue }
+                next[index].signature = sig
+                next[index].folded = true
             }
         }
     }
@@ -248,15 +257,15 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     static func findRegions(lineStarts: [Int], outline: [TeXSyntaxIndex.OutlineMark]) -> [FoldRegion] {
         let sectionNames = ["part", "chapter", "section", "subsection", "subsubsection", "paragraph"]
         var regions: [FoldRegion] = []
-        var environments: [(name: String, headerLine: Int)] = []
-        var openSections: [(level: Int, headerLine: Int)] = []
+        var environments: [(name: String, headerLine: Int, start: Int)] = []
+        var openSections: [(level: Int, headerLine: Int, start: Int)] = []
 
         func closeSections(atOrAbove level: Int, endLine: Int) {
             while let last = openSections.last, last.level >= level {
                 if last.headerLine < endLine - 1 {
                     regions.append(FoldRegion(headerLine: last.headerLine,
                                               hiddenLineRange: (last.headerLine + 1)...(endLine - 1),
-                                              command: "section:" + sectionNames[last.level]))
+                                              command: "section:" + sectionNames[last.level], headerStart: last.start))
                 }
                 openSections.removeLast()
             }
@@ -266,17 +275,17 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
             let line = lineStarts.partitioningIndex { $0 > mark.start } - 1
             switch mark.kind {
             case .begin(let name):
-                environments.append((name, line))
+                environments.append((name, line, mark.start))
             case .end(let name):
                 guard let match = environments.lastIndex(where: { $0.name == name }) else { continue }
                 let entry = environments.remove(at: match)
                 if entry.headerLine < line - 1 {
                     regions.append(FoldRegion(headerLine: entry.headerLine, hiddenLineRange: (entry.headerLine + 1)...line,
-                                              command: "begin:" + name))
+                                              command: "begin:" + name, headerStart: entry.start))
                 }
             case .section(let level):
                 closeSections(atOrAbove: level, endLine: line)
-                openSections.append((level, line))
+                openSections.append((level, line, mark.start))
             }
         }
         closeSections(atOrAbove: -1, endLine: lineStarts.count)
@@ -530,9 +539,13 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     }
 
     /// Folds `range` (post-edit offsets) into the edits since the last apply,
-    /// moving the earlier span by the edit's length change.
+    /// moving the earlier span and the folded headers by the edit's length change.
     private func noteEdit(_ range: NSRange, changeInLength delta: Int, length: Int) {
         guard range.location != NSNotFound else { return }
+        for index in regions.indices where regions[index].folded {
+            regions[index].headerStart = regions[index].headerStart
+                .flatMap { EditorText.offset($0, afterEdit: range, changeInLength: delta) }
+        }
         guard let previous = editedSinceApply else {
             editedSinceApply = range
             return

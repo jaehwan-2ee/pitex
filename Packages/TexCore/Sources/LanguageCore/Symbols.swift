@@ -70,7 +70,7 @@ public enum TexSymbolCatalogue {
         s("ρ", "\\rho", .greekLetters), s("ϱ", "\\varrho", .greekLetters),
         s("σ", "\\sigma", .greekLetters), s("ς", "\\varsigma", .greekLetters),
         s("τ", "\\tau", .greekLetters), s("υ", "\\upsilon", .greekLetters),
-        s("φ", "\\phi", .greekLetters), s("ϕ", "\\varphi", .greekLetters),
+        s("ϕ", "\\phi", .greekLetters), s("φ", "\\varphi", .greekLetters),
         s("χ", "\\chi", .greekLetters), s("ψ", "\\psi", .greekLetters),
         s("ω", "\\omega", .greekLetters),
         s("Γ", "\\Gamma", .greekLetters), s("Δ", "\\Delta", .greekLetters),

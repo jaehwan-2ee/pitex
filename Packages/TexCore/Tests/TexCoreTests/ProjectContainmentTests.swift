@@ -148,6 +148,43 @@ final class ProjectContainmentTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent("ch.tex"), encoding: .utf8), "outside")
     }
 
+    /// R12M-16: SMB, NFS and FAT volumes answer ENOTSUP or EINVAL to an
+    /// exclusive rename. The item still moves, and never onto another one.
+    func testRenameWithoutAnExclusiveRenameStillReplacesNothing() throws {
+        func rename(_ from: String, _ to: String, answers: Int32? = nil) throws {
+            let source = try XCTUnwrap(ProjectContainment.openParent(of: from, in: root))
+            let target = try XCTUnwrap(ProjectContainment.openParent(of: to, in: root))
+            if let answers {
+                try ProjectContainment.rename(source, to: target, exclusive: { _, _ in answers })
+            } else {
+                try ProjectContainment.rename(source, to: target)
+            }
+        }
+        func assertFails(_ expected: Int32, _ body: () throws -> Void, line: UInt = #line) {
+            XCTAssertThrowsError(try body(), line: line) { XCTAssertEqual(($0 as NSError).code, Int(expected), line: line) }
+        }
+        try write("other", "taken.tex")
+        try fm.createSymbolicLink(at: url("dangling.tex"), withDestinationURL: outside.appendingPathComponent("missing.tex"))
+        for answers in [nil, ENOTSUP, EINVAL] {
+            try rename("part/ch.tex", "moved.tex", answers: answers)
+            XCTAssertEqual(try read("moved.tex"), "chapter")
+            XCTAssertFalse(fm.fileExists(atPath: url("part/ch.tex").path))
+            for taken in ["taken.tex", "dangling.tex", "part"] {
+                assertFails(EEXIST) { try rename("moved.tex", taken, answers: answers) }
+            }
+            XCTAssertEqual(try read("taken.tex"), "other")
+            // Undo is the same rename back, and a folder moves with what it holds.
+            try rename("moved.tex", "part/ch.tex", answers: answers)
+            try rename("part", "folder", answers: answers)
+            XCTAssertEqual(try read("folder/ch.tex"), "chapter")
+            try rename("folder", "part", answers: answers)
+            assertFails(ENOENT) { try rename("missing.tex", "new.tex", answers: answers) }
+        }
+        // Any other failure is the answer: nothing is tried a second way.
+        assertFails(EACCES) { try rename("part/ch.tex", "moved.tex", answers: EACCES) }
+        XCTAssertEqual(try read("part/ch.tex"), "chapter")
+    }
+
     func testAVeryDeepProjectPathStillResolves() throws {
         let deep = (0..<100).map { "d\($0)" }.joined(separator: "/")
         try fm.createDirectory(at: url(deep), withIntermediateDirectories: true)

@@ -1323,6 +1323,21 @@ pub struct SubmissionInputs {
     pub unreadable_sources: Vec<PathBuf>,
 }
 
+/// An optional `[…]` whose values may hold braces and brackets.
+macro_rules! plot_options {
+    () => {
+        r"(?:\s*\[(?:[^\[\]{}]|\{(?:[^{}]|\{[^{}]*\})*\}|\[[^\[\]]*\])*\])?"
+    };
+}
+
+/// The start of a pgfplots `\addplot`, `\addplot+` or `\addplot3` up to the
+/// keyword (`table`, `file`, `graphics`), with its options.
+macro_rules! addplot {
+    () => {
+        concat!(r"\\addplot3?\s*\+?", plot_options!(), r"\s*(?:plot", plot_options!(), r"\s*)?")
+    };
+}
+
 #[derive(Clone)]
 pub struct TeXProjectResolver {
     /// Parsed files with the disk stamp taken before the read (`None` for
@@ -1938,15 +1953,20 @@ impl TeXProjectResolver {
                 (r"\\includepdf\s*(?:\[[^\]]*\])?", Some("pdf")),
                 (r"\\includesvg\s*(?:\[[^\]]*\])?", Some("svg")),
                 (r"\\begin\s*\{overpic\}\s*(?:\[[^\]]*\])?", None),
+                (concat!(addplot!(), r"graphics\s*(?:\[[^\]]*\])?"), None),
             ] {
                 page_figures.extend(Self::balanced_arg_captures_at(pattern, &stripped).into_iter().map(|(at, name)| {
                     (index, name, Self::scope_at(&scan.graphics_path_decls, at), ext)
                 }));
             }
-            // Data files read by pgfplotstable / csvsimple commands.
+            // Data files read by pgfplotstable, csvsimple, pgfplots and
+            // datatool commands. An `\addplot table` with a line break or a
+            // `\` in its braces holds the data itself, or a macro (R12M-25).
             for pattern in [
                 r"\\pgfplotstable(?:typeset|read)\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}",
                 r"\\csv(?:autotabular|reader)\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}",
+                concat!(addplot!(), "(?:table|file)", plot_options!(), r"\s*(?:from\s*)?\{([^{}\\\r\n]+)\}"),
+                concat!(r"\\DTLload(?:raw)?db", plot_options!(), r"\s*\{[^{}]*\}\s*\{([^{}]+)\}"),
             ] {
                 for name in Self::captures(pattern, &stripped) {
                     let ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -2541,18 +2561,20 @@ impl TeXProjectResolver {
                 .map(|p| standardize(p.to_path_buf()))
                 .unwrap_or_default();
         };
-        // The home folder and what is above it are nobody's paper.
+        // The home folder and what is above it are nobody's paper, and neither
+        // is a whole drive (R12W-05).
         let home = dirs::home_dir().map(standardize);
+        let paper = Self::canonical(&main).parent().map(Path::to_path_buf).unwrap_or_default();
         let too_wide = |folder: &Path| {
-            folder == Path::new("/") || home.as_ref().is_some_and(|home| home.starts_with(folder))
+            folder == Path::new("/")
+                || home.as_ref().is_some_and(|home| home.starts_with(folder))
+                || !home.as_ref().is_some_and(|home| folder.starts_with(home))
+                    && paper.ancestors().take_while(|inner| inner.starts_with(folder)).any(is_volume_root)
         };
         let covering = |root: &Path, file: &Path| {
             root.ancestors().find(|folder| file.starts_with(folder)).map(Path::to_path_buf).unwrap_or_default()
         };
-        let mut root = Self::canonical(&main)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
+        let mut root = paper.clone();
         for file in self.named_dependencies(&main) {
             let wider = covering(&root, &file);
             if wider == root || !too_wide(&wider) {
@@ -2602,6 +2624,19 @@ pub(crate) fn pdf_identity(bytes: &[u8]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
+}
+
+/// Whether a volume is mounted at `folder`: `D:\`, `\\server\share`, a USB drive.
+#[cfg(unix)]
+fn is_volume_root(folder: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| std::fs::metadata(path).ok().map(|m| m.dev());
+    folder.parent().map_or(true, |parent| device(folder) != device(parent))
+}
+
+#[cfg(not(unix))]
+fn is_volume_root(folder: &Path) -> bool {
+    folder.parent().is_none()
 }
 
 fn is_readable_file(path: &Path) -> bool {
@@ -7415,9 +7450,13 @@ impl WorkspaceModel {
             // holds (a hard link, an edited Replace target), keeps this tab
             // and its draft under the old name rather than dropping either.
             let Ok(new_file) = Self::project_file(&new_url, &root) else { continue };
-            let old_pos = Self::relative_path(url, &root).ok().and_then(|rel| {
-                self.registered_sessions.iter().position(|s| s.path() == &rel)
-            });
+            // R12W-07: on Windows both spellings of a case-only rename
+            // resolve to the new name, so the session is found by its file.
+            let norm = standardize(url.clone());
+            let old_pos = self
+                .registered_sessions
+                .iter()
+                .position(|s| standardize(root.join(s.path().raw_value())) == norm);
             let old_session = old_pos.map(|pos| self.registered_sessions[pos].clone());
             let (text, baseline_hash) = match &old_session {
                 Some(session) => {
@@ -7488,13 +7527,17 @@ impl WorkspaceModel {
     }
 
     /// Reads every `.tex` file in the project, using open buffer text when open.
-    /// Every project `.tex` file with its open session's text; a closed
-    /// file's text is read by the returned closure, off the GTK thread.
+    /// Every project `.tex`, `.cls` and `.sty` file with its open session's
+    /// text; a closed file's text is read by the returned closure, off the
+    /// GTK thread.
     pub fn project_tex_texts(&self) -> impl FnOnce() -> Vec<(PathBuf, String)> + Send + 'static {
         let sources: Vec<(PathBuf, Option<String>)> = self
             .project_files
             .iter()
-            .filter(|url| Self::is_tex(url))
+            .filter(|url| {
+                let ext = url.extension().and_then(|e| e.to_str()).unwrap_or_default();
+                ["tex", "cls", "sty"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+            })
             .map(|url| (url.clone(), self.open_session_snapshot(url).map(|s| s.text.to_string())))
             .collect();
         move || {
@@ -8590,6 +8633,7 @@ impl WorkspaceModel {
         match event {
             BuildEvent::Log(entry) => append_build_log(&mut self.build_log_text, &entry.text),
             BuildEvent::Issue(record) => self.build_issues.push(record),
+            BuildEvent::IssuesReplaced(issues) => self.build_issues = issues,
             BuildEvent::Lifecycle(_) | BuildEvent::StageStarted { .. } => {}
         }
     }
@@ -10741,6 +10785,51 @@ mod wave2a_fixes {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// R12W-07: a pull gave files and a folder another case on disk. Open
+    /// tabs follow, with their unsaved text: Windows resolves the old name
+    /// to the new one, so no session is found under the resolved name.
+    #[cfg(windows)]
+    #[test]
+    fn a_case_only_rename_on_disk_keeps_the_unsaved_text_of_open_tabs() {
+        let root = temp_dir("case-only");
+        std::fs::create_dir_all(root.join("Parts")).unwrap();
+        for name in ["Main.tex", "Parts/Intro.tex", "Parts/plain.tex"] {
+            std::fs::write(root.join(name), "disk\n").unwrap();
+        }
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        for name in ["Main.tex", "Parts/Intro.tex", "Parts/plain.tex"] {
+            let session = open_session(&mut model, &root, name, "disk\n");
+            let revision = session.snapshot().revision;
+            session.apply(DocumentMutation::ReplaceText(format!("edited {name}\n")), revision).unwrap();
+            model.open_documents.push(standardize(root.join(name)));
+        }
+        model.project_files = model.open_documents.clone();
+        model.active_document_url = Some(model.open_documents[0].clone());
+        let moves = [("Main.tex", "main.tex"), ("Parts/Intro.tex", "parts/intro.tex"), ("Parts", "parts")]
+            .map(|(old, new)| (root.join(old), root.join(new)));
+        for (from, to) in [("Main.tex", "main.tex"), ("Parts/Intro.tex", "Parts/intro.tex"), ("Parts", "parts")] {
+            std::fs::rename(root.join(from), root.join("moving")).unwrap();
+            std::fs::rename(root.join("moving"), root.join(to)).unwrap();
+        }
+        assert!(model.adopt_moved_paths(&moves));
+        let tabs: Vec<(String, String)> = model
+            .open_documents
+            .iter()
+            .map(|url| {
+                let session = model.session_for_url(url).expect("a session per tab");
+                assert_eq!(session.snapshot().save_state, DocumentSaveState::Dirty);
+                (session.path().raw_value().to_string(), session.snapshot().text.to_string())
+            })
+            .collect();
+        let expected = [("main.tex", "Main.tex"), ("parts/intro.tex", "Parts/Intro.tex"), ("parts/plain.tex", "Parts/plain.tex")]
+            .map(|(path, old)| (path.to_string(), format!("edited {old}\n")));
+        assert_eq!(tabs, expected);
+        assert_eq!(model.registered_sessions.len(), 3, "no session is left under an old name");
+        assert_eq!(model.active_document_url.as_ref(), Some(&model.open_documents[0]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn r6_16_tab_missing_from_listing_stays_selectable_and_kept_across_rescan() {
         let root = temp_dir("r6-16");
@@ -10859,6 +10948,7 @@ mod wave2a_fixes {
             deleted: vec!["old-name.tex".into()],
             conflicts: Vec::new(),
             failed: vec!["notes".into()],
+            ..Default::default()
         };
         let changed = model.apply_remote_pull(&mirror_dir, Ok(report));
         assert!(changed, "changed_locally must still be true on partial pull");

@@ -804,6 +804,42 @@ final class EditorMacAdapterMutationTests: XCTestCase {
         await assertSession(session, equals: original)
     }
 
+    /// R12M-50: accepting a merge side or updating references edits only what
+    /// differs, as one undo step, and the caret stays where the user was.
+    @MainActor
+    func testReplaceChangedTextKeepsTheCaretAndIsOneUndoStep() async throws {
+        let original = "톱 text\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> b\nend of the text\n"
+        let resolved = "톱 text\nours\nend of the text\n"
+        func offset(_ needle: String, in text: String) -> Int { (text as NSString).range(of: needle).location }
+        for (caret, expected) in [
+            (2, 2),
+            (offset("theirs", in: original), offset("\nend", in: resolved)),
+            (offset("of the", in: original), offset("of the", in: resolved)),
+        ] {
+            let session = GatedEditorSession(text: original)
+            await session.releaseAll()
+            let (adapter, window) = try await mount(session)
+            defer { window.orderOut(nil) }
+            let view = adapter.textView
+            view.setSelectedRange(NSRange(location: caret, length: 0))
+            XCTAssertTrue(EditorMacAdapter.replaceChangedText(of: view, with: resolved))
+            assertNative(view, resolved, caret: expected)
+            try await waitUntil("the session holds the resolved text") { await session.currentText == resolved }
+            adapter.nativeUndoManager.undo()
+            XCTAssertEqual(view.string, original)
+        }
+
+        // Between two updated references the caller names the caret's place.
+        let session = GatedEditorSession(text: "\\input{a}\nmiddle\n\\input{a}\n")
+        await session.releaseAll()
+        let (adapter, window) = try await mount(session)
+        defer { window.orderOut(nil) }
+        let updated = "\\input{sec/a}\nmiddle\n\\input{sec/a}\n"
+        adapter.textView.setSelectedRange(NSRange(location: 13, length: 0))
+        XCTAssertTrue(EditorMacAdapter.replaceChangedText(of: adapter.textView, with: updated, caret: 17))
+        assertNative(adapter.textView, updated, caret: 17)
+    }
+
     @MainActor
     private func assertSession(_ session: GatedEditorSession, equals text: String,
                                file: StaticString = #filePath, line: UInt = #line) async {

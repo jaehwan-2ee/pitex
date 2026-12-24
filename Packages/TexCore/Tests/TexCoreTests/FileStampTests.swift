@@ -121,4 +121,20 @@ final class FileStampTests: XCTestCase {
         XCTAssertEqual(second.modified, .max)
         XCTAssertNotEqual(first, second)
     }
+
+    /// R12M-56: `/dev` is a volume of its own on macOS and Linux; a folder on
+    /// its parent's disk, or one that is not there, is none.
+    func testAVolumeRootIsFoundOnTheWayUp() throws {
+        let manager = FileManager.default
+        let paper = manager.temporaryDirectory.appendingPathComponent("pitex-stamp-\(UUID().uuidString)", isDirectory: true)
+        let chapters = paper.appendingPathComponent("text/ch", isDirectory: true)
+        try manager.createDirectory(at: chapters, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: paper) }
+        let (root, dev) = (URL(fileURLWithPath: "/", isDirectory: true), URL(fileURLWithPath: "/dev", isDirectory: true))
+        XCTAssertTrue(FileStamp.crossesVolumeRoot(from: dev, to: dev))
+        XCTAssertTrue(FileStamp.crossesVolumeRoot(from: dev, to: root))
+        XCTAssertFalse(FileStamp.crossesVolumeRoot(from: root, to: root))
+        XCTAssertFalse(FileStamp.crossesVolumeRoot(from: chapters, to: paper))
+        XCTAssertFalse(FileStamp.crossesVolumeRoot(from: paper.appendingPathComponent("gone/ch"), to: paper))
+    }
 }

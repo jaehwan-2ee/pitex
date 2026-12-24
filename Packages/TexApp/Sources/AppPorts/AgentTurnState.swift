@@ -156,6 +156,39 @@ public struct AgentRetryPayload: Equatable, Sendable {
     }
 }
 
+/// New chat or a History row is on screen while the backend may still be in the chat before it. Until it has
+/// left that chat (`new_session` answered, the row's messages loaded), a turn's events are that chat's (R12M-44).
+public enum AgentLeftTurn {
+    public enum Step: Equatable, Sendable {
+        /// Not the turn's: handled as always.
+        case handle
+        /// Nothing on screen changes.
+        case drop
+        case started
+        /// No card, but the files the tool writes still count.
+        case tool
+        /// Its card has no chat to show in.
+        case deny
+        case ended
+    }
+
+    /// `newChat`: `new_session` is under way, not the opening of a History row.
+    public static func step(eventType: String, newChat: Bool) -> Step {
+        switch eventType {
+        case "agent_start": .started
+        case "agent_end": .ended
+        case "approval_request": .deny
+        case "tool_execution_start", "tool_execution_end": .tool
+        case "message_start", "message_update", "message_end", "turn_end", "tool_execution_update",
+             "auto_retry_start", "auto_retry_end", "compaction_start", "compaction_end", "todo_update": .drop
+        // A backend that loads a row reports that chat's usage, and the lost line can be its messages.
+        case "usage_update": newChat ? .drop : .handle
+        case "line_too_long": newChat ? .ended : .handle
+        default: .handle
+        }
+    }
+}
+
 public enum AgentThinking {
     /// A thinking block is open while it streams, then closed, unless the user toggled it.
     public static func isExpanded(streaming: Bool, userChoice: Bool?) -> Bool {

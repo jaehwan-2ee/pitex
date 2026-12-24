@@ -584,6 +584,23 @@
    ]
   },
   {
+   "name": "brace-less input",
+   "source": "\\input macros\n\\input ch/one.tex % note\n\\input \"my macros\"\\relax\n\\input\n  next\n{\\input group }\n\\input a\"b c\"%x\n",
+   "expected": [
+    "macros",
+    "ch/one.tex",
+    "my macros",
+    "next",
+    "group",
+    "ab c"
+   ]
+  },
+  {
+   "name": "brace-less input that names no file",
+   "source": "\\let\\oldinput\\input\n\\def\\x{\\input}\n% \\input no\n\\verb|\\input no|\n\\begin{verbatim}\n\\input no\n\\end{verbatim}\n\\include no\n\\input\n\nno",
+   "expected": []
+  },
+  {
    "name": "comments inside argument lists",
    "source": "\\usepackage{%\n  amsmath, % trailing note\n  hyperref}\n\\input{dir% comment ends here\n}\n\\input{path% no newline\n}",
    "expected": [

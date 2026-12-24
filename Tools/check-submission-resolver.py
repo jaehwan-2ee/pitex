@@ -6,8 +6,10 @@ on Linux or macOS against the TexApp and TexCore packages, without AppKit:
 the struct is copied out of the source file into a throwaway SwiftPM package.
 It checks which files a submission takes for figures, linked sources,
 bibliographies, conditional and absent inputs and non-UTF-8 sources, Go to
-Definition's figure, the build target of an imported chapter, that an
-unchanged unsaved tab is not parsed again, and that a same-size rewrite with its old timestamp is parsed again. Pass a scratch directory to reuse the package build.
+Definition's figure, the build target of an imported chapter and of a main that
+names itself, that a whole drive is never the project, that an unchanged
+unsaved tab is not parsed again, and that a same-size rewrite with its old
+timestamp is parsed again. Pass a scratch directory to reuse the package build.
 """
 import re
 import subprocess
@@ -58,9 +60,9 @@ enum WorkspaceModel {
             }
             return root
         }
-        func inputs(_ root: URL, _ main: String = "main.tex", recorders: [URL] = []) -> (files: [String], missing: [String]) {
+        func inputs(_ root: URL, _ main: String = "main.tex", recorders: [URL] = [], onDevice: Bool = false) -> (files: [String], missing: [String]) {
             var resolver = TeXProjectResolver()
-            let found = resolver.submissionInputs(for: root.appendingPathComponent(main), recorders: recorders)
+            let found = resolver.submissionInputs(for: root.appendingPathComponent(main), recorders: recorders, onDevice: onDevice)
             let prefix = root.path + "/"
             return (found.files.map { $0.path.hasPrefix(prefix) ? String($0.path.dropFirst(prefix.count)) : $0.path }.sorted(),
                     found.missingFigures.sorted())
@@ -319,6 +321,32 @@ enum WorkspaceModel {
               "INPUT /pitex-no-such-device/home/me/paper/appendix.pdf", "INPUT /pitex-no-such-device/home/me/secret.tex", ""])
             .joined(separator: "\n").write(to: device.appendingPathComponent("main.fls"), atomically: true, encoding: .utf8)
         require(inputs(device).files == ["appendix.pdf", "main.tex", "parts/intro.tex"], "R11M-08 a device recorder moves onto the project: \(inputs(device))")
+        // R12M-24: the device's folder exists on this Mac too (same account and path).
+        let twin = try project("device-twin", ["main.tex": "Another copy\n", "parts/intro.tex": "Another copy\n"])
+        try "PWD \(twin.path)\nINPUT ./main.tex\nINPUT ./parts/intro.tex\n"
+            .write(to: device.appendingPathComponent("main.fls"), atomically: true, encoding: .utf8)
+        require(inputs(device, onDevice: true).files == ["main.tex", "parts/intro.tex"],
+                "R12M-24 a device recorder whose folder exists here: \(inputs(device, onDevice: true))")
+        // R12M-05: what BibTeX and makeindex wrote ships, from the live build's
+        // folder too; the paper's own .bbl is not taken from the recorder. A second
+        // bibliography older than its .bib stays out and asks for a build, and one
+        // that is not here is reported.
+        for folder in ["", ".pitex-live/main/"] {
+            let tools = try project("tools-" + (folder.isEmpty ? "beside" : "live"), [
+                "main.tex": head + "\\begin{document}\n\\cite{a}\\bibliography{refs}\n\\end{document}\n", "refs.bib": "@misc{a}\n",
+                folder + "main.bbl": "", folder + "s.bbl": "", folder + "main.ind": "", folder + "main.gls": "", folder + "main.aux": "",
+            ])
+            let fls = try record(tools, ["./main.tex"] + ["main.bbl", "s.bbl", "main.ind", "main.gls", "main.aux", "gone.bbl"].map { "./" + folder + $0 },
+                                 as: folder + "main.fls")
+            let shipped = ["main.gls", "main.ind", "s.bbl"].map { folder + $0 } + ["main.tex", "refs.bib"]
+            require(inputs(tools, recorders: [fls]) == (shipped.sorted(), ["gone.bbl"]) && state(tools, recorders: [fls]).recorder == .used,
+                    "R12M-05 the tools' output in '\(folder)': \(inputs(tools, recorders: [fls]))")
+            for (name, seconds) in [("main.tex", 500.0), (folder + "s.bbl", 400), (folder + "main.fls", 300), ("refs.bib", 200)] {
+                try age(tools.appendingPathComponent(name), seconds)
+            }
+            require(!inputs(tools, recorders: [fls]).files.contains(folder + "s.bbl") && state(tools, recorders: [fls]).recorder == .stale,
+                    "R12M-05 an outdated second bibliography in '\(folder)': \(inputs(tools, recorders: [fls])) \(state(tools, recorders: [fls]))")
+        }
         // Files the text names without any recorder, and names TeX reads without quotes or braces.
         let named = try project("named", [
             "main.tex": head + "\\usepackage{listings,overpic,glossaries,pgfplotstable,pdfpages}\n\\loadglsentries{terms}\n\\begin{document}\n"
@@ -332,6 +360,16 @@ enum WorkspaceModel {
                                    "space here.tex", "terms.tex"], []),
                 "R11M-08 every file the text names: \(inputs(named))")
         require(state(named).listings == ["code.py"] && state(named).recorder == .absent, "R11M-06 the listing and no recorder: \(state(named))")
+
+        // R12M-25: what pgfplots and datatool read; inline data names no file and is not missing.
+        let plotted = try project("plotted", [
+            "main.tex": head + "\\usepackage{pgfplots,datatool}\n\\DTLloaddb{d}{data/d.csv}\n\\begin{document}\n"
+                + "\\addplot+[mark=none] table [x=x] {data/x.dat};\n\\addplot3 file {data/z.dat};\n\\addplot graphics [xmin=0] {figs/bg};\n"
+                + "\\addplot table[row sep=\\\\] {x y\\\\ 0 0\\\\};\n\\addplot table {\nx y\n0 0\n};\n\\end{document}\n",
+            "data/d.csv": "1\n", "data/x.dat": "x\n", "data/z.dat": "z\n", "figs/bg.pdf": "%PDF",
+        ])
+        require(inputs(plotted) == (["data/d.csv", "data/x.dat", "data/z.dat", "figs/bg.pdf", "main.tex"], []),
+                "R12M-25 pgfplots and datatool files: \(inputs(plotted))")
 
         // R11M-22: with two mains, a chapter read by \import, \subimport or
         // \InputIfFileExists, or a nested \subimport, has its main as the target.
@@ -350,6 +388,43 @@ enum WorkspaceModel {
             let target = try? resolver.resolve(active: owned.appendingPathComponent(chapter),
                                                files: ["a.tex", "b.tex", "chapters/intro.tex", "chapters/sec/part.tex"].map { owned.appendingPathComponent($0) })
             require(target?.lastPathComponent == "a.tex", "R11M-22 \(name): \(chapter) builds a.tex: \(String(describing: target))")
+        }
+
+        // R12M-22: a main that names itself as the root is the build target, also
+        // when a file it reads holds its \documentclass; a root that is gone is not.
+        let selfRoot = try project("self-root", [
+            "main.tex": "% !TeX root = main.tex\n\\input{preamble}\n\\begin{document}\n\\input{ch/intro}\n\\end{document}\n",
+            "preamble.tex": "\\documentclass{article}\n", "ch/intro.tex": "% !TeX root = ../main.tex\nIntro\n", "lost.tex": "% !TeX root = gone.tex\n",
+        ])
+        for (file, expected) in [("main.tex", "main.tex"), ("ch/intro.tex", "main.tex"), ("lost.tex", nil)] as [(String, String?)] {
+            var resolver = TeXProjectResolver()
+            let target = try? resolver.resolve(active: selfRoot.appendingPathComponent(file),
+                                               files: ["main.tex", "preamble.tex", "ch/intro.tex", "lost.tex"].map { selfRoot.appendingPathComponent($0) })
+            require(target?.lastPathComponent == expected, "R12M-22 \(file) builds \(expected ?? "nothing"): \(String(describing: target))")
+        }
+
+        // R12M-56: a whole drive is never the project, whatever a paper on it
+        // reads; a folder below it is. /dev/shm is the one every Linux has.
+        let drive = URL(fileURLWithPath: "/dev/shm", isDirectory: true)
+        let work = drive.appendingPathComponent("pitex-drive-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        if (try? fm.createDirectory(at: work, withIntermediateDirectories: false)) != nil {
+            defer { try? fm.removeItem(at: work) }
+            for (path, text) in [
+                "one/paper/main.tex": head + "\\begin{document}\n\\input{../shared/intro}\n\\input{../../../\(work.lastPathComponent)-macros}\n\\end{document}\n",
+                "one/shared/intro.tex": "Intro\n", "one/paper/ch/a.tex": "% !TeX root = ../main.tex\n",
+            ] {
+                let url = work.appendingPathComponent(path)
+                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try text.write(to: url, atomically: true, encoding: .utf8)
+            }
+            let macros = drive.appendingPathComponent("\(work.lastPathComponent)-macros.tex")
+            defer { try? fm.removeItem(at: macros) }
+            try "Macros\n".write(to: macros, atomically: true, encoding: .utf8)
+            for file in ["one/paper/main.tex", "one/paper/ch/a.tex"] {
+                var resolver = TeXProjectResolver()
+                let root = resolver.projectRoot(for: work.appendingPathComponent(file))
+                require(root.path == work.appendingPathComponent("one").path, "R12M-56 the project of \(file) on a drive: \(root.path)")
+            }
         }
 
         // R5M-10: a .bib rewritten in place with its size and old time is parsed again;
@@ -384,7 +459,7 @@ enum WorkspaceModel {
         if failed { exit(1) }
         print("PASS submission resolver: lookup order, graphicspath per figure and group, linked names, draft parse cache, "
               + "conditional and absent inputs gated on the build recorder, non-UTF-8 sources, stamped disk and .bib caches, "
-              + "build targets through imports")
+              + "build targets through imports and self-named roots, projects on a drive")
     }
 }
 '''

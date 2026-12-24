@@ -167,7 +167,9 @@ public struct SSHClient: Sendable {
     /// Full ssh argv for `script` with positional `arguments`.
     func arguments(script: String, arguments scriptArguments: [String], tty: Bool) throws -> [String] {
         if let problem = connection.validationError { throw SSHError.invalidConnection(problem) }
-        var argv = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15"]
+        // A config `RemoteCommand` makes ssh refuse any command line (R12M-32).
+        var argv = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
+                    "-o", "RemoteCommand=none"]
         if let controlDirectory, let directory = Self.usableControlDirectory(controlDirectory) {
             argv += ["-o", "ControlMaster=auto",
                      "-o", "ControlPath=\(directory.path)/%C",
@@ -211,7 +213,7 @@ public struct SSHClient: Sendable {
                                                input: input, inputFile: inputFile, outputFile: outputFile,
                                                timeout: timeout, maxStdoutBytes: maxStdoutBytes)
         if result.status == 255, !result.truncated {
-            throw SSHError.connection(Self.firstLine(result.stderrText) ?? "ssh exited with status 255")
+            throw SSHError.connection(Self.reason(result.stderrText) ?? "ssh exited with status 255")
         }
         return result
     }
@@ -229,16 +231,16 @@ public struct SSHClient: Sendable {
         let result = try await run(script, arguments: arguments, input: input, inputFile: inputFile,
                                    outputFile: outputFile, timeout: timeout)
         guard result.status == 0 else {
-            throw SSHError.remote(status: result.status, message: Self.firstLine(result.stderrText) ?? "")
+            throw SSHError.remote(status: result.status, message: Self.reason(result.stderrText) ?? "")
         }
         return result
     }
 
     /// `git args` on the device in `remoteDir`, through the same
     /// login-shell runner remote builds use so the device user's PATH and
-    /// git config apply. `GIT_TERMINAL_PROMPT=0` and a batch-mode
-    /// `GIT_SSH_COMMAND` make a fetch/pull/push that would prompt for
-    /// credentials fail with git's message instead of hanging the pane.
+    /// git config apply, and never prompting (`RemoteScripts.gitExec`), so
+    /// a fetch/pull/push that would ask for credentials fails with git's
+    /// message instead of hanging the pane.
     /// `timeout` nil lets a push or a slow hook run until the caller cancels;
     /// `maxStdoutBytes` cuts a large diff short.
     public func runGit(
@@ -247,15 +249,20 @@ public struct SSHClient: Sendable {
         timeout: TimeInterval? = defaultCommandTimeout,
         maxStdoutBytes: Int? = nil
     ) async throws -> SSHCommandResult {
-        try await run(RemoteScripts.loginExec, arguments: Self.gitExecArguments(remoteDir, arguments),
-                      timeout: timeout, maxStdoutBytes: maxStdoutBytes)
+        try await runAfterLogin(RemoteScripts.gitExec, arguments: arguments, in: remoteDir,
+                                timeout: timeout, maxStdoutBytes: maxStdoutBytes)
     }
 
     /// `git rev-parse --show-toplevel` in `remoteDir`, then status and
     /// show-ref in that root, in one ssh call (`RemoteScripts.gitState`):
     /// `[rev-parse]` when it fails or the script never ran, else all three.
+    /// R11M-35: in the C locale, so a device set to another language still
+    /// answers "not a git repository" in the words
+    /// `GitSupport.isNotRepositoryError` reads. The read prints porcelain
+    /// and raw file names only; Git commands the user runs keep the
+    /// device's language for their messages and hooks.
     public func readGitState(in remoteDir: String) async throws -> [SSHCommandResult] {
-        let result = try await run(RemoteScripts.loginExec, arguments: Self.gitStateArguments(remoteDir))
+        let result = try await runAfterLogin("LC_ALL=C; export LC_ALL; " + RemoteScripts.gitState, in: remoteDir)
         // Exit 127 with no frames: no such folder, or mktemp failed.
         if result.standardOutput.isEmpty, result.status != 0 { return [result] }
         guard let frames = RemoteScripts.parseGitState(result.standardOutput),
@@ -265,22 +272,26 @@ public struct SSHClient: Sendable {
         return frames
     }
 
-    /// `loginExec` positional arguments for `RemoteScripts.gitState` in
-    /// `remoteDir`. R11M-35: in the C locale, so a device set to another
-    /// language still answers "not a git repository" in the words
-    /// `GitSupport.isNotRepositoryError` reads. The read prints porcelain
-    /// and raw file names only; Git commands the user runs keep the
-    /// device's language for their messages and hooks.
-    static func gitStateArguments(_ remoteDir: String) -> [String] {
-        [remoteDir, "env", "LC_ALL=C", "/bin/sh", "-c", RemoteScripts.gitState, "sh"]
-    }
-
-    /// `loginExec` positional arguments for `git args` in `remoteDir` —
-    /// `env` carries the non-interactive credential guards, then the git
-    /// argv verbatim, so the runner script itself stays untouched.
-    static func gitExecArguments(_ remoteDir: String, _ arguments: [String]) -> [String] {
-        [remoteDir, "env", "GIT_TERMINAL_PROMPT=0",
-         "GIT_SSH_COMMAND=ssh -o BatchMode=yes", "git"] + arguments
+    /// Runs sh `script` with `arguments` in `remoteDir` through the login
+    /// shell. Its stdout is what the script printed: anything the device's
+    /// login profile printed comes before the `loginReady` line and is
+    /// dropped (R12M-12).
+    func runAfterLogin(
+        _ script: String,
+        arguments: [String] = [],
+        in remoteDir: String,
+        timeout: TimeInterval? = defaultCommandTimeout,
+        maxStdoutBytes: Int? = nil
+    ) async throws -> SSHCommandResult {
+        let ready = Data((RemoteScripts.loginReady + "\n").utf8)
+        let result = try await run(
+            RemoteScripts.loginExec,
+            arguments: [remoteDir, "/bin/sh", "-c", #"printf '%s\n' "$0"; "# + script, RemoteScripts.loginReady] + arguments,
+            timeout: timeout, maxStdoutBytes: maxStdoutBytes.map { $0 + ready.count })
+        // Without the line the script never ran.
+        let output = result.standardOutput.range(of: ready).map { Data(result.standardOutput[$0.upperBound...]) } ?? Data()
+        return SSHCommandResult(status: result.status, standardOutput: output,
+                                standardError: result.standardError, truncated: result.truncated)
     }
 
     /// Streams stdout/stderr chunks as they arrive (builds). With `tty`,
@@ -308,7 +319,7 @@ public struct SSHClient: Sendable {
     /// so csh/tcsh/fish remote login shells parse it safely.
     public func interactiveShellCommand(in remoteDirectory: String) throws -> String {
         if let problem = connection.validationError { throw SSHError.invalidConnection(problem) }
-        var argv = ["ssh", "-t"]
+        var argv = ["ssh", "-t", "-o", "RemoteCommand=none"]
         if let user = connection.user, !user.isEmpty { argv += ["-l", Self.quote(user)] }
         if let port = connection.port { argv += ["-p", String(port)] }
         if let identityFile = connection.identityFile, !identityFile.isEmpty {
@@ -322,9 +333,12 @@ public struct SSHClient: Sendable {
         return argv.joined(separator: " ")
     }
 
-    static func firstLine(_ text: String) -> String? {
+    /// Why a command failed, from its stderr: the last line, after any login
+    /// banner or warning box ssh printed (R12M-33). GNU and BSD tar close
+    /// with a summary that names no reason.
+    static func reason(_ text: String) -> String? {
         text.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
-            .first { !$0.isEmpty }
+            .last { !$0.isEmpty && !($0.hasPrefix("tar: ") && $0.contains("previous errors")) }
     }
 }

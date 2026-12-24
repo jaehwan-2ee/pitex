@@ -431,7 +431,176 @@ function gitStatusErrorRule() {
     fail('git-status-read-keeps-operation-error', file, 'refreshGit does not set gitError only through GitSupport.errorAfterStatusRead after each read', reason);
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, noTodoRule];
+function round12AssistSwiftRule() {
+  const coordinator = 'Mac/Sources/Features/AgentCoordinator.swift';
+  const panel = 'Mac/Sources/Features/AgentPanel.swift';
+  const apple = 'Mac/Sources/Features/AppleFMSession.swift';
+  const app = 'Mac/Sources/AppShell/PitexApp.swift';
+  const card = 'R12M-02: the general approval card showed six lines of a longer request, so the user approved what the card did not show';
+  const signIn = 'R12L-03: after a sign-in to Claude with the panel open, models, commands and capabilities stayed empty and the saved model was not applied';
+  const grants = 'R12M-03: "Always allow" on one Apple on-device command let every later shell command run without a card, also in a new chat';
+  const link = 'R12M-43: a file link whose name is composed otherwise than on disk did nothing';
+  const left = 'R12M-44: New chat during an answer brought the cut-off answer and its error into the new chat, and what was typed for it went to the old one';
+  const history = 'R12M-46: History said there are no conversations until the agent had started';
+  const tools = 'R12M-47: a tool card kept spinning after the agent died or the backend changed';
+  const crashed = 'R12M-48: after a crash New chat and History did nothing, and the next message went to the crashed chat';
+  const unsent = 'R12M-49: a message that could not be sent stayed as a bubble, and Fork and Rewind then counted one prompt too many';
+  // What the body of each function must hold, in this order.
+  const bodies = [
+    [coordinator, 'connect', [/requestBackendState\(\)/], signIn],
+    [coordinator, 'requestBackendState', [/\.getState\b/, /\.getAvailableModels\b/, /\.getSessionStats\b/, /\.getCommands\b/], signIn],
+    [coordinator, 'handle', [/if\s+drainAfterReload,\s*absorbLeftTurn\(event\)\s*\{\s*return\s*\}/, /switch\s+event\.type/], left],
+    [coordinator, 'handle', [/case\s+"backend_reconnected":[^}]*?\brequestBackendState\(\)/], signIn],
+    [coordinator, 'handle', [/case\s+"agent_end":/, /finishTurnRows\(\)/, /noteTurnEnd\(/], tools],
+    [coordinator, 'absorbLeftTurn', [/AgentLeftTurn\.step\(eventType:\s*event\.type,\s*newChat:\s*newChatRequest\s*!=\s*nil\)/, /noteTool\(/, /isRunning\s*=\s*false/, /agentActivityDidFinish\(/], left],
+    [coordinator, 'newSession', [/clearTranscript\(\)/, /pendingResume\s*=\s*nil/, /\.newSession,\s*id:\s*id\)/, /sessionFile\s*=\s*nil/], crashed],
+    [coordinator, 'newSession', [/newChatRequest\s*=\s*id/, /drainAfterReload\s*=\s*true/], left],
+    [coordinator, 'abandonOpening', [/newChatRequest\s*=\s*nil/], left],
+    [coordinator, 'drainQueue', [/guard\b[^\n]*!drainAfterReload\b/], left],
+    [coordinator, 'handleResponse', [/"new_session"\s*\{\s*guard\s+let\s+request\s*=\s*newChatRequest,\s*event\.string\("id"\)\s*==\s*request\s+else\s*\{\s*return\s*\}/,
+      /"new_session"\s*\{\s*openingFailed\(\)\s*\}/, /case\s+"new_session":/, /"cancelled"\][^\n]*openingFailed\(\)/, /drainAfterReload\s*=\s*false\s*drainQueue\(\)/], left],
+    [coordinator, 'listPastSessions', [/sessionDirectory\s*\?\?\s*root\.map\s*\{\s*Self\.sessionDirectory\(for:/], history],
+    [coordinator, 'finishTurnRows', [/finalizeEntries\(\)/, /\.role\s*==\s*\.tool\s*&&\s*transcript\[index\]\.status\s*==\s*\.running/, /\.status\s*=\s*\.canceled/], tools],
+    ...['processDidExit', 'shutdown', 'handleLineTooLong'].map((name) => [coordinator, name, [/finishTurnRows\(\)/], tools]),
+    [coordinator, 'resume', [/clearTranscript\(\)/, /guard\s+let\s+process,\s*process\.isRunning\s+else/, /pendingResume\s*=\s*session/, /prepare\(\)/], crashed],
+    [coordinator, 'dispatch', [/await\s+persistDirtySessions\(\)/, /chat\s*==\s*chatGeneration/, /if\s+let\s+problem\b/, /refuse\(/, /drainRequest\?\.id\s*==\s*id/, /process\.send\(\.prompt\(/, /role:\s*\.user\b/], unsent],
+    [coordinator, 'refuse', [/draftImages\s*=\s*images\s*\+\s*draftImages/, /returnedDraft\s*=/], unsent],
+    [apple, 'send', [/case\s+\.newSession:/, /cancelTurn\(\)/, /forgetGrants\(\)/], grants],
+    [apple, 'run', [/AppleFMTools\.permission\(for:\s*name,\s*arguments:\s*arguments,\s*granted:\s*host\.grants\(\)\)/, /AppleFMTools\.grantKey\(for:\s*name,\s*arguments:\s*arguments\)/, /host\.grant\(key,\s*token:/], grants],
+  ];
+  for (const [file, name, must, reason] of bodies) {
+    const src = code(file);
+    // One function of that name must hold them all: AppleFMSession.swift has two named `run`.
+    const missing = [...src.matchAll(new RegExp(`func\\s+${name}\\s*\\(`, 'g'))].map(({ index }) => {
+      let rest = src.slice(index, blockEnd(src, index));
+      return must.find((re) => {
+        const hit = rest.search(re);
+        rest = rest.slice(hit + 1);
+        return hit < 0;
+      }) ?? null;
+    });
+    if (!missing.includes(null)) fail('round12-assistant', file, missing.length ? `${name}() has no ${missing[0]} (in the order of this rule)` : `func ${name} not found`, reason);
+  }
+  const text = code(panel);
+  const general = text.slice(text.search(/private\s+var\s+toolBody\b/), text.search(/private\s+var\s+buttons\b/));
+  if (!/else\s+if\s+!approval\.detail\.isEmpty\s*\{\s*ScrollView\s*\{\s*Text\(verbatim:\s*approval\.detail\)/.test(general) || /\.lineLimit\s*\(/.test(general))
+    fail('round12-assistant', panel, 'the general approval card does not show the whole detail in a ScrollView', card);
+  if (/newSession\(\)\s*\}\s*label:\s*\{[^}]*\}[^}]*\.disabled\(\s*coordinator\.connection/.test(text)) fail('round12-assistant', panel, 'New chat is disabled without a live agent', crashed);
+  if (!/onChange\(of:\s*coordinator\.returnedDraft,\s*initial:\s*true\)/.test(text)) fail('round12-assistant', panel, 'the composer does not take a returned message, also when the panel comes back later', unsent);
+  if (!/coordinator\.openFile\s*=\s*\{\s*\[weak self\]\s*url,\s*line\s+in\s*guard\s+let\s+self,\s*let\s+file\s*=\s*self\.matchingProjectFile\(for:\s*url\)/.test(code(app)))
+    fail('round12-assistant', app, 'openFile does not look the file up with matchingProjectFile(for: url)', link);
+}
+
+function round12BuildRule() {
+  const support = 'Mac/Sources/Features/BuildSupport.swift';
+  const events = functionBody(code(support), 'handleBuildEvent') ?? '';
+  if (!/case\s+let\s+\.issuesReplaced\s*\(\s*issues\s*\)\s*:\s*pendingBuildIssues\s*=\s*\[\]\s*buildIssues\s*=\s*issues\b/.test(events))
+    fail('build-issues-of-last-run', support, 'handleBuildEvent does not put the issues of .issuesReplaced in place of the listed and the waiting ones',
+      'R12M-10: warnings of a first LaTeX run that a later run settled stayed in the Issues list');
+  const app = 'Mac/Sources/AppShell/PitexApp.swift';
+  const clamp = functionBody(code(app), 'clampedProjectRoot') ?? '';
+  if (!/\|\|\s*!resolvedPath\.hasPrefix\(home\.path\s*\+\s*"\/"\)\s*&&\s*FileStamp\.crossesVolumeRoot\(from:\s*resolvedDir,\s*to:\s*resolvedDir\)[^{]*\{\s*return\s+selectedDir\b/.test(clamp))
+    fail('project-root-not-a-drive', app, 'clampedProjectRoot takes a volume root such as /Volumes/USB for a project',
+      'R12M-56: a paper that reads a file from another folder of a USB drive opened the whole drive as its project');
+}
+
+function round12ExportRule() {
+  const file = 'Mac/Sources/AppShell/PitexApp.swift';
+  const reason = 'R12M-24: the .fls of an SSH build names the device\'s folder; when this Mac has a folder of that path too, only the app can say that the build did not run in it';
+  const body = functionBody(code(file), 'exportSubmissionBundle') ?? '';
+  if (!/let\s+onDevice\s*=\s*remote\s*!=\s*nil/.test(body) || !/submissionInputs\s*\([^\n]*onDevice\s*:\s*onDevice\s*\)/.test(body))
+    fail('export-says-build-on-device', file, 'exportSubmissionBundle does not tell the resolver that an SSH project builds on the device', reason);
+}
+
+function round12RefsRule() {
+  const file = 'Mac/Sources/Features/WorkspaceFileActions.swift';
+  const src = code(file);
+  const has = (name, res) => { const body = functionBody(src, name) ?? ''; return res.every((re) => re.test(body)); };
+  if (/renameatx_np/.test(src) || !has('containedRename', [/ProjectContainment\.rename\(from,\s*to:\s*to\)/]))
+    fail('rename-without-exclusive-flag', file, 'containedRename does not go through ProjectContainment.rename', 'R12M-16: SMB, NFS and FAT volumes have no RENAME_EXCL, so every rename and move there failed');
+  for (const name of ['renameWorkspaceItemNow', 'moveWorkspaceItemsNow', 'performReverseMoveNow'])
+    if (!has(name, [/noteUnwritableReferences\(/]))
+      fail('unwritable-references-reported', file, `${name} does not report the references TeX cannot follow`, 'R12M-26: a reference left at the old name breaks the next build, and nothing said so');
+  if (!has('planSequentialTeXReferenceUpdates', [/remote\s*==\s*nil[^\n]*volumeSupportsCaseSensitiveNamesKey/, /caseInsensitive:\s*caseInsensitive/]))
+    fail('references-fold-case-with-the-volume', file, 'the reference plan does not ask the volume about letter case', 'R12M-58: a reference that differed only in letter case kept the old name');
+  if (!has('planSequentialTeXReferenceUpdates', [/\["tex",\s*"cls",\s*"sty"\]/]))
+    fail('references-in-classes', file, 'the reference plan does not read local classes and styles', 'R12M-28: a class or style that a local class loads was never followed');
+  if (!has('dropSnippetForEditor', [/snippet\.leftOut/, /workspaceOperationNotice\s*=\s*notice/]))
+    fail('drop-names-left-out-files', file, 'dropSnippetForEditor does not name the files it left out', 'R12M-29: a dropped file whose name TeX cannot read broke the build, or vanished without a word');
+}
+
+function round12SshRule() {
+  const app = 'Mac/Sources/AppShell/PitexApp.swift';
+  const src = code(app);
+  const alone = 'R12M-01: Save As in an SSH project saved and uploaded every open document, so the original lost its earlier text on the device; only the new file goes up';
+  const saveAs = functionBody(src, 'saveAs') ?? '';
+  if (count(saveAs, /uploadSavedAs\(url\)/) !== 2 || !/==\s*snapshot\.path\s*\{\s*if\s+let\s+problem\s*=\s*await\s+persistDirtySessions\(onlyPaths:\s*\[snapshot\.path\.rawValue\]\)/.test(saveAs)
+      || /saveAll\s*\(|saveRemoteSources\s*\(|pushRemote\s*\(/.test(saveAs) || !/uploadDiskEdits\(\[url\]\)/.test(functionBody(src, 'uploadSavedAs') ?? ''))
+    fail('ssh-save-as-uploads-one-file', app, 'saveAs does not upload exactly the file it wrote', alone);
+  const kept = 'R12M-31: with an Assistant that would not stop, "Close Without Uploading" dropped unsaved text that was in neither copy, and a quit its recovery copy too';
+  const may = functionBody(src, 'mayCloseWithoutUploading') ?? '';
+  if (!/flushEditors\(\)\s*if\s+let\s+unsaved\s*=\s*await\s+persistDirtySessions\(\)\s*\{\s*showSaveFailure\(unsaved\)\s*return\s+false\s*\}\s*return\s+confirmCloseWithoutUploading\(/.test(may))
+    fail('ssh-close-keeps-unsaved-text', app, 'mayCloseWithoutUploading does not write the unsaved text to the local copy before it asks', kept);
+  for (const name of ['closeDocument', 'prepareForTermination', 'close']) {
+    const body = functionBody(src, name) ?? '';
+    if (count(body, /if\s+await\s+!(?:self\.)?mayCloseWithoutUploading\(problem:\s*problem\)/) !== 2 || /confirmCloseWithoutUploading\s*\(/.test(body))
+      fail('ssh-close-keeps-unsaved-text', app, `${name}() closes without uploading before the unsaved text is in the local copy`, kept);
+  }
+}
+
+function round12GitRule() {
+  const git = 'Mac/Sources/Features/GitIntegrationView.swift';
+  const files = 'Mac/Sources/Features/WorkspaceFileActions.swift';
+  const view = 'Mac/Sources/Features/WorkspaceView.swift';
+  const commits = 'R12M-04: with the staged list emptied elsewhere, Commit fell back to git commit -am and took files the user had not staged';
+  const covered = 'R12M-15: the merge banner changed the document hidden under a Git diff';
+  const caret = 'R12M-50: replacing the whole text sent the caret to the end of the file';
+  const engine = 'R12M-39: latexdiff ignored the document\'s % !TEX program and typeset with another engine than the build';
+  const whole = /shouldChangeText\(|replaceCharacters\(/;
+  const checks = [
+    [git, 'commitGit', [/let\s+status\s*=\s*gitStatus/, /GitSupport\.parseStatus\(fresh\.stdout/, /if\s+GitSupport\.commitScopeChanged\(shown:\s*status,\s*now:\s*freshStatus\)\s*\{\s*return\b/, /GitRunner\.runSteps\(steps/], null, commits],
+    [git, 'resolveEditorConflict', [/guard\s+let\s+textView\s*=\s*editableTextView\b/], /environment\?\.editor\.textView/, covered],
+    [git, 'resolveEditorConflict', [/EditorMacAdapter\.replaceChangedText\(of:\s*textView,\s*with:\s*resolved\)/], whole, caret],
+    [files, 'applyTeXReferenceUpdates', [/replaceReferences\(in:\s*textView,\s*with:\s*update\.updatedText\)/], whole, caret],
+    [files, 'revertRecordedReferenceUpdates', [/replaceReferences\(in:\s*textView,\s*with:\s*pair\.original\)/], whole, caret],
+    [files, 'replaceReferences', [/WritingTools\.caretLocation\(textView\.selectedRange\(\)\.location,\s*in:\s*textView\.string,\s*formatted:\s*text\)/, /EditorMacAdapter\.replaceChangedText\(of:\s*textView,\s*with:\s*text,\s*caret:\s*caret\)/], null, caret],
+    [git, 'latexdiffGit', [/buildCommand\(field:\s*buildCommandText\)/, /engineSettingStage/, /runLatexdiff\([\s\S]*?engineSetting:\s*engineSetting\)/], null, engine],
+    [git, 'runLatexdiff', [/TeXMagicComments\.parseHeader\(header\)\.engine/, /ExactEquationProfile\.resolve\(buildCommand:\s*buildCommand,\s*documentEngine:\s*document,\s*engineSetting:\s*engineSetting\)/, /GitSupport\.latexdiffEngine\(build:\s*build\?\.engine\.rawValue,\s*command:\s*buildCommand,\s*document:\s*document\?\.rawValue\)/, /latexdiffCompileArgs\(engine,/], null, engine],
+  ];
+  for (const [file, name, must, mustNot, reason] of checks) {
+    const body = functionBody(code(file), name) ?? '';
+    let at = 0;
+    for (const re of must) {
+      const hit = body.slice(at).search(re);
+      if (hit < 0) { fail('round12-git', file, `${name}() has no ${re} (in the order of this rule)`, reason); break; }
+      at += hit + 1;
+    }
+    if (mustNot?.test(body)) fail('round12-git', file, `${name}() has ${mustNot}`, reason);
+  }
+  const src = code(view);
+  const at = src.search(/var\s+mergeConflictBanner\b/);
+  if (at < 0 || !/\.disabled\(workspace\.gitDiff\s*!=\s*nil\)/.test(src.slice(at, blockEnd(src, at))))
+    fail('round12-git', view, 'mergeConflictBanner is not .disabled(workspace.gitDiff != nil)', covered);
+}
+
+function round12EditorRule() {
+  const folding = 'Mac/Sources/Features/EditorFolding.swift';
+  const moved = 'R12M-51: folds were matched by nearest header line without the edit, so text typed above a folded block opened it and folded its neighbour';
+  const src = code(folding);
+  const body = (name) => functionBody(src, name) ?? '';
+  if (!/\.headerStart\s*=[^;}]*\bEditorText\.offset\s*\(/.test(body('noteEdit')))
+    fail('folds-follow-edits', folding, 'noteEdit does not move the folded headers with EditorText.offset', moved);
+  if (count(body('findRegions'), /headerStart\s*:/) !== 2)
+    fail('folds-follow-edits', folding, 'findRegions does not record where every header starts', moved);
+  for (const name of ['attach', 'recompute'])
+    if (!/\bcarryFolds\s*\(\s*from\s*:/.test(body(name))) fail('folds-follow-edits', folding, `${name} does not carry the folds over with carryFolds`, moved);
+  const shell = 'Packages/TexApp/Sources/MacPlatform/TerminalShellView.swift';
+  if (!/environment\s*=\s*TerminalEnvironment\.variables\s*\(/.test(functionBody(code(shell), 'startShell') ?? ''))
+    fail('terminal-shell-locale', shell, 'startShell does not take its environment from TerminalEnvironment.variables',
+      'R12M-54: an app opened from Finder has no LANG, so the shell printed Korean file names as ???');
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule, round12BuildRule, round12ExportRule, round12RefsRule, round12SshRule, round12GitRule, round12EditorRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }

@@ -42,9 +42,36 @@ fn entries(bbl: &str) -> Vec<(String, String)> {
         })
         .collect()
 }
-fn requested_entries(oracle: &str, actual: &str) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+/// Everything an entry says, in one order. Biber's hashes are its own, and the
+/// preview leaves out what no style prints. In citation order Biber's sortinit
+/// is the number of the citation.
+fn facts(bbl: &str, sorted: bool) -> Vec<Vec<String>> {
+    let hash = regex::Regex::new(r",?hash=[0-9a-f]+").unwrap();
+    let ours = regex::Regex::new(
+        r"^\\(?:keyw|range|strng|true\{nocite|field\{(?:sortinithash|sortkey|extraname|\w*dateera))\b",
+    )
+    .unwrap();
+    bbl.split("\\entry{")
+        .skip(1)
+        .map(|entry| {
+            let mut facts = vec![String::new()];
+            for line in entry.split("\\endentry").next().unwrap().lines() {
+                let line = line.trim().trim_end_matches('%');
+                if line.starts_with('\\') {
+                    facts.push(String::new());
+                }
+                facts.last_mut().unwrap().push_str(&hash.replace(line, ""));
+            }
+            facts.retain(|fact| !ours.is_match(fact) && (sorted || !fact.starts_with("\\field{sortinit}")));
+            facts.sort();
+            facts
+        })
+        .collect()
+}
+/// The lists of the oracle that the preview wrote, too.
+fn requested_lists(oracle: &str, actual: &str) -> Result<String, Box<dyn Error>> {
     let header = regex::Regex::new(r"\\datalist\[entry\]\{([^}]+)\}")?;
-    let mut entries_in_lists = Vec::new();
+    let mut lists = String::new();
     for name in header
         .captures_iter(actual)
         .map(|capture| capture[1].to_string())
@@ -60,9 +87,9 @@ fn requested_entries(oracle: &str, actual: &str) -> Result<Vec<(String, String)>
             .find(r"\enddatalist")
             .ok_or("Unclosed oracle datalist")?
             + start;
-        entries_in_lists.extend(entries(&oracle[start..end]));
+        lists.push_str(&oracle[start..end]);
     }
-    Ok(entries_in_lists)
+    Ok(lists)
 }
 struct Case {
     name: &'static str,
@@ -81,7 +108,73 @@ fn cases() -> Vec<Case> {
 @book{upper,title={Alpha},author={Doe, Jane},year={2025},publisher={Press}}
 @book{accent,title={Álpha},author={Doe, Jane},year={2025},publisher={Press}}";
     let regex_bib = r"@book{a,title={Prefix Alpha Alpha suffix},author={Doe, Jane},year={2025},publisher={Press}}";
+    // Accents, brace groups, prefixes, "and others", lists of one to six names,
+    // and names and lists that only uniquename and uniquelist tell apart.
+    let tex_names = r"@article{a,title={EntryA},author={{\v S}ime Lee},year=2025}
+@article{b,title={EntryB},author={{\c C}elik, Ahmet and {\O}ksendal, Bernt},year=2025}
+@article{c,title={EntryC},author={{Abbott}, B.~P. and Paul Erd{\H o}s and Fran{\c c}ois Chollet},year=2025}
+@article{d,title={EntryD},author={d'Inverno, Ray and al-Khalili, Jim and bell hooks and others},year=2025}
+@article{e,title={EntryE},author={{\'A}lvarez, Jos{\'e} and John {Van Dyke}},year=2025}
+@article{f,title={EntryF},author={\'Alvarez, Jos\'e and others},year=2025}
+@article{g,title={EntryG},author={{World Health Organization} and {\'E}mile de la Vall{\'e}e Poussin},year=2025}
+@article{h,title={EntryH},author={Smith, John},year=2025}
+@article{i,title={EntryI},author={Smith, Jane},year=2025}
+@article{j,title={EntryJ},author={Smith, Adam},year=2025}
+@article{k,title={EntryK},author={Smith Jones, Adam},year=2024}
+@article{l,title={EntryL},author={Kim, A. and Lee, B. and Park, C. and Choi, D.},year=2025}
+@article{m,title={EntryM},author={Kim, A. and Lee, B. and Park, C. and Jung, E. and Han, F.},year=2025}
+@article{n,title={EntryN},author={Kim, A. and Lee, B. and Seo, C. and Jung, E. and Han, F. and Oh, G.},year=2025}
+@article{o,title={EntryO},author={Kim, A. and Lee, B. and Park, C. and Choi, D.},year=2025}
+@article{p,title={EntryP},author={Kim, A.},year=2024}
+@article{q,title={EntryQ},author={김, 철수 and Jean-Paul {de Gaulle}},year=2025}
+@article{r,title={EntryR},author={von der Berg, Jr., Hans-Peter and J.-P. Serre},year=2025}
+@misc{s,title={EntryS},year=2025}
+@misc{t,title={EntryT},year=2025}
+@misc{u,title={EntryU},author={Smith, John}}
+@article{v,title={EntryV},author={Garc\'\i a, D.\ E. and Juan Mart\'\i nez},year=2025}";
     vec![
+        Case {
+            name: "tex-names",
+            options: "",
+            preamble: "",
+            bib: tex_names,
+            body: r"\nocite{*}\printbibliography",
+        },
+        Case {
+            name: "unique-minimal",
+            options: "useprefix=true,maxcitenames=2,uniquename=minfull,uniquelist=minyear",
+            preamble: "",
+            bib: tex_names,
+            body: r"\nocite{*}\printbibliography",
+        },
+        Case {
+            name: "alphabetic-labels",
+            options: "labelalpha=true,sorting=anyt,singletitle=true,uniquename=init",
+            preamble: "",
+            bib: tex_names,
+            body: r"\nocite{*}\printbibliography",
+        },
+        Case {
+            name: "dates-pages-options",
+            options: "",
+            preamble: "",
+            bib: r"@article{a,title={EntryA},author={von Alpha, Ann},date={2025-05-03},pages={1-10},options={useprefix=true}}
+@article{b,title={EntryB},author={Doe, Ann},date={2019/2020-05},pages={12, 15--20},options={skiplab}}
+@article{c,title={EntryC},author={Doe, Ann},date={2019-01-02/2019-01-09},pages={{A-1}-{A-4}}}
+@article{d,title={EntryD},author={Doe, Ann},year={2019},pages={100-},month=5}
+@book{e,title={EntryE},author={Zebra, Zoe},editor={Berg, Bea},year={2025},options={useauthor=false}}
+@book{f,title={EntryF},author={Kim, A. and Lee, B. and Park, C.},year={2025},pages={33},options={maxnames=1}}
+@book{g,title={EntryG},author={Kim, A. and Lee, B.},year={2025},publisher={}}
+@online{h,title={EntryH},author={Roe, Bob},date={2015/..},urldate={2021-07-08}}",
+            body: r"\nocite{*}\printbibliography",
+        },
+        Case {
+            name: "empty-replacement",
+            options: "",
+            preamble: r"\DeclareSourcemap{\maps[datatype=bibtex]{\map{\step[fieldsource=title,match=\regexp{\s*\[preprint\]},replace={}]\step[fieldsource=note,match=\regexp{.+},replace={}]}}}",
+            bib: r"@book{a,title={EntryA [preprint]},author={Doe, Jane},year={2025},note={Dropped},publisher={Press}}",
+            body: r"\nocite{*}\printbibliography",
+        },
         Case {
             name: "lookarounds",
             options: "sorting=none",
@@ -396,9 +489,25 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .get("main.bbl")
                 .ok_or("embedded BBL missing")?;
             let actual_entries = entries(bbl);
-            let expected_entries = requested_entries(&expected, bbl)?;
+            let expected = requested_lists(&expected, bbl)?;
+            let expected_entries = entries(&expected);
             if actual_entries != expected_entries {
                 return Err(format!("{} generation {generation}: BBL mismatch\nexpected={expected_entries:?}\nactual={actual_entries:?}\nwarnings={:?}\nBCF tail={}\nactual BBL={bbl}",case.name,prepared.warnings,bcf.chars().rev().take(3500).collect::<String>().chars().rev().collect::<String>()).into());
+            }
+            let sorted = !case.options.contains("sorting=none") && !case.name.ends_with("citeorder");
+            for (((key, _), expected), actual) in
+                expected_entries.iter().zip(&facts(&expected, sorted)).zip(&facts(bbl, sorted))
+            {
+                if expected != actual {
+                    let only = |these: &[String], those: &[String]| {
+                        these.iter().filter(|fact| !those.contains(fact)).cloned().collect::<Vec<_>>().join("\n  ")
+                    };
+                    return Err(format!(
+                        "{} generation {generation}: entry {} differs\nonly Biber:\n  {}\nonly the preview:\n  {}",
+                        case.name, key, only(expected, actual), only(actual, expected)
+                    )
+                    .into());
+                }
             }
             if !prepared.warnings.is_empty() {
                 return Err(format!("{} warnings: {:?}", case.name, prepared.warnings).into());

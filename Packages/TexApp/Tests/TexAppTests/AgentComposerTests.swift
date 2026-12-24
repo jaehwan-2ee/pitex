@@ -76,6 +76,14 @@ final class AgentComposerTests: XCTestCase {
         XCTAssertTrue(queue.items.isEmpty)
     }
 
+    /// R12M-49: a message that could not go out comes back without losing what was typed since.
+    func testAReturnedMessageGoesBeforeTheDraft() {
+        XCTAssertEqual(AgentComposer.returned("fix the bib", to: ""), "fix the bib")
+        XCTAssertEqual(AgentComposer.returned("fix the bib", to: " \n"), "fix the bib")
+        XCTAssertEqual(AgentComposer.returned("fix the bib", to: "and the title"), "fix the bib\nand the title")
+        XCTAssertEqual(AgentComposer.returned("", to: "and the title"), "and the title", "a message of images only")
+    }
+
     func testEditDeleteAndSendNowTakeTheRowOut() {
         var queue = AgentMessageQueue()
         let a = queue.enqueue("one")

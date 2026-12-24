@@ -3,6 +3,7 @@
 //! references, but the rerun resumes the running engine at `\begin{document}`
 //! instead of launching a new one, and the parsed TeX Live `ls-R` index
 //! is cached in `--cache` so subsequent sessions make zero `kpsewhich` calls.
+//! A session that cannot start says which file it lacks.
 use pitex_native_tools::{
     preview_regression::{self, Session},
     TempDir,
@@ -66,6 +67,60 @@ fn cold_session(
         fs::read_to_string(out.join("driver.log"))?,
         calls,
     ))
+}
+
+/// R12L-21: TeX ends at a file that `\input` cannot find. In both formats the
+/// failure names the file, as the build does, and the next edit recovers.
+fn missing_input(bin: &Path, work: &Path, cache: &Path) -> Result<(), Box<dyn Error>> {
+    let source = |body: &str| format!("\\documentclass{{article}}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
+    for program in ["pdflatex", "xelatex"] {
+        let root = work.join(format!("missing-{program}"));
+        let out = root.join("preview");
+        fs::create_dir_all(&out)?;
+        let main = root.join("main.tex");
+        fs::write(&main, source("Start."))?;
+        fs::write(root.join("chap.tex"), "ChapterBody.\n")?;
+        let mut session = Session::spawn(
+            Command::new(bin.join("pitex-preview"))
+                .arg("--root")
+                .arg(&root)
+                .args(["--main", "main.tex", "--out"])
+                .arg(&out)
+                .arg("--cache")
+                .arg(cache)
+                .env("PITEX_PREVIEW_PROGRAM", program)
+                .stderr(Stdio::null()),
+            &out,
+        )?;
+        let mut generation = 0;
+        for (body, name) in [
+            (r"\input nosuch ", "`nosuch'"),
+            (r#"\makeatletter\@@input "no such"\relax"#, "`\"no such\"'"),
+            (r#"\input|"echo hi" "#, "`\"|echo hi\"'"),
+        ] {
+            generation += 1;
+            session.send(&json!({"op":"update","generation":generation,"files":[{"path":main,"text":source(body)}],"closed":[]}))?;
+            let reason = format!("I can't find file {name}");
+            let error = match session.wait_published(generation, TIMEOUT) {
+                Ok(event) => return Err(format!("{program}: {body} was published: {event}").into()),
+                Err(error) => error.to_string().replace("\\\"", "\""),
+            };
+            if !error.contains(&format!("\"message\":\"{reason}")) {
+                return Err(format!("{program}: {body} failed without {reason:?}: {error}").into());
+            }
+            generation += 1;
+            let found = source(&format!("Edit {generation}. \\input chap "));
+            session.send(&json!({"op":"update","generation":generation,"files":[{"path":main,"text":found}],"closed":[]}))?;
+            let event = session.wait_published(generation, TIMEOUT)?;
+            let pdf = event["pdf"].as_str().ok_or("PDF missing")?;
+            let text = preview_regression::output(Command::new("pdftotext").args([pdf, "-"]), None, true)?;
+            if event["errors"] != 0 || !String::from_utf8(text.stdout)?.contains("ChapterBody.") {
+                return Err(format!("{program}: no recovery after {body}: {event}").into());
+            }
+        }
+        println!("PASS: session-start: a missing \\input file is named for {program}");
+    }
+    Ok(())
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -147,6 +202,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     {
         return Err("preview wrote into the project".into());
     }
+    missing_input(&bin, &work, &cache)?;
     println!("PASS: session-start: cold AUX/TOC rerun resolved in one engine process, cached ls-R index reused with 0 kpsewhich calls");
     Ok(())
 }

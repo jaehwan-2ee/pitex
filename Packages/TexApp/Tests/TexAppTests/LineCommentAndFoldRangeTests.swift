@@ -120,6 +120,25 @@ final class LineCommentAndFoldRangeTests: XCTestCase {
         XCTAssertEqual(edit.selection, NSRange(location: 5, length: 0))
     }
 
+    /// R12M-51: a folded block's header moves with the text around it.
+    func testOffsetFollowsAnEdit() {
+        func start(_ offset: Int, _ edited: NSRange, _ delta: Int) -> Int? {
+            EditorText.offset(offset, afterEdit: edited, changeInLength: delta)
+        }
+        // Typed or pasted text above, and right before the character.
+        XCTAssertEqual(start(10, NSRange(location: 4, length: 3), 3), 13)
+        XCTAssertEqual(start(10, NSRange(location: 10, length: 5), 5), 15)
+        // Deleted text above, up to the line break before it.
+        XCTAssertEqual(start(10, NSRange(location: 4, length: 0), -6), 4)
+        // An edit after it leaves it.
+        XCTAssertEqual(start(10, NSRange(location: 11, length: 1), 1), 10)
+        XCTAssertEqual(start(10, NSRange(location: 40, length: 0), -8), 10)
+        // The character itself is gone: deleted, or in a replaced text.
+        XCTAssertNil(start(10, NSRange(location: 10, length: 0), -1))
+        XCTAssertNil(start(10, NSRange(location: 0, length: 90), 20))
+        XCTAssertNil(start(0, NSRange(location: 0, length: 7), 0))
+    }
+
     func testFoldRangePastTheBufferIsSkipped() {
         XCTAssertNil(EditorMacAdapter.clampedCharacterRange(start: 100, end: 120, limit: 10))
     }

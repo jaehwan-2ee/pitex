@@ -101,7 +101,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
                 for: ["chapters/intro.tex"],
                 baseDirectory: "",
                 activeDocumentRelativePath: "main.tex"
-            ),
+            ).text,
             "\\input{chapters/intro}"
         )
         XCTAssertEqual(
@@ -110,7 +110,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
                 baseDirectory: "",
                 activeDocumentRelativePath: "main.tex",
                 preferInclude: true
-            ),
+            ).text,
             "\\include{chapters/intro}"
         )
         XCTAssertEqual(
@@ -118,7 +118,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
                 for: ["figures/plot.pdf", "figures/photo.png"],
                 baseDirectory: "paper",
                 activeDocumentRelativePath: "paper/main.tex"
-            ),
+            ).text,
             "\\includegraphics{../figures/plot.pdf}\n\\includegraphics{../figures/photo.png}"
         )
         // R10M-08: a CRLF document gets CRLF between the dropped lines.
@@ -128,7 +128,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
                 baseDirectory: "paper",
                 activeDocumentRelativePath: "paper/main.tex",
                 activeDocumentText: "\\documentclass{article}\r\n"
-            ),
+            ).text,
             "\\includegraphics{../figures/plot.pdf}\r\n\\includegraphics{../figures/photo.png}"
         )
         XCTAssertEqual(
@@ -136,7 +136,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
                 for: ["refs/main.bib"],
                 baseDirectory: "",
                 activeDocumentRelativePath: "main.tex"
-            ),
+            ).text,
             "\\bibliography{refs/main}"
         )
         XCTAssertEqual(
@@ -145,7 +145,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
                 baseDirectory: "",
                 activeDocumentRelativePath: "main.tex",
                 activeDocumentText: "\\usepackage{biblatex}\n\\begin{document}"
-            ),
+            ).text,
             "\\addbibresource{refs/main.bib}"
         )
         // Dropping the active document onto itself produces nil.
@@ -154,7 +154,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
                 for: ["main.tex"],
                 baseDirectory: "",
                 activeDocumentRelativePath: "main.tex"
-            )
+            ).text
         )
         // Markdown active document inserts markdown links/images.
         XCTAssertEqual(
@@ -163,7 +163,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
                 baseDirectory: "docs",
                 activeDocumentRelativePath: "docs/readme.md",
                 activeDocumentIsMarkdown: true
-            ),
+            ).text,
             "![](../figures/chart.png)\n[ref.md](../notes/ref.md)"
         )
     }
@@ -180,7 +180,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
     ) -> [TeXReferenceFileUpdate] {
         TeXReferenceUpdater.planUpdates(
             files: files, moves: [(oldPath, newPath, isDirectory)], existingPaths: existing, buildRootDirectory: buildRoot
-        )
+        ).updates
     }
 
     func testReferenceUpdaterRewritesIncludesGraphicsAndBibWhileIgnoringCommentsAndVerbatim() {
@@ -367,7 +367,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
             ],
             existingPaths: existing,
             buildRootDirectory: ""
-        )
+        ).updates
         XCTAssertEqual(updates.map(\.updatedText), ["\\input{b}\n\\input{a}\n\\includegraphics{assets/q}\n"])
         XCTAssertEqual(updates.first?.edits.map(\.oldTarget), ["a", "b", "figs/p"])
     }
@@ -382,7 +382,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
             moves: names.map { ($0, "figures/" + $0, false) },
             existingPaths: Set(names + Array(files.keys)),
             buildRootDirectory: ""
-        )
+        ).updates
         XCTAssertEqual(updates.map(\.fileRelativePath), ["main.tex"])
         XCTAssertEqual(updates.first?.updatedText, "\\includegraphics{figures/fig7}\n")
     }
@@ -477,7 +477,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
             existingPaths: existing,
             buildRootDirectory: "paper",
             buildSourcePath: "paper/main.tex"
-        )
+        ).updates
         XCTAssertEqual(updates.map(\.fileRelativePath), ["paper/main.tex"])
         XCTAssertEqual(updates.first?.updatedText, "\\documentclass{article}\n\\input{sections/introduction}\n\\includegraphics{figures/arch}\n")
     }
@@ -515,7 +515,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
             existingPaths: existing,
             buildRootDirectory: "",
             buildSourcePath: "main.tex"
-        )
+        ).updates
         let mainOut = updates.first { $0.fileRelativePath == "main.tex" }?.updatedText ?? ""
         XCTAssertTrue(mainOut.contains("\\includeonly{chapters/background, chapters/method}"), mainOut)
         XCTAssertTrue(mainOut.contains("\\graphicspath{{figures/}{other/}}"), mainOut)
@@ -601,8 +601,144 @@ final class WorkspaceFileOperationsTests: XCTestCase {
             moves: [("a/x.tex", "z/x.tex", false), ("a/y.tex", "z/y.tex", false)],
             existingPaths: ["a/x.tex", "a/y.tex", "z/x.tex"],
             buildRootDirectory: ""
-        )
+        ).updates
         XCTAssertEqual(displaced.map(\.fileRelativePath), ["a/x.tex"])
         XCTAssertEqual(displaced.first?.updatedText, "A \\input{z/y}\n")
+    }
+
+    // MARK: - Round 12
+
+    /// R12M-26, R12M-27, R12M-28, R12L-10: the cases the Rust twin runs too.
+    func testSharedReferenceUpdateCases() throws {
+        let url = repositoryRoot.appendingPathComponent("Fixtures/editor/reference-updates.json")
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(fixture["cases"] as? [[String: Any]])
+        XCTAssertFalse(cases.isEmpty)
+        for entry in cases {
+            let name = try XCTUnwrap(entry["name"] as? String)
+            let source = try XCTUnwrap(entry["source"] as? String)
+            let move = try XCTUnwrap(entry["move"] as? [String])
+            let files = entry["files"] as? [String] ?? [move[0]]
+            let plan = TeXReferencePlan(
+                files: ["main.tex": source],
+                moves: [(move[0], move[1], !files.contains(move[0]))],
+                existingPaths: Set(files + ["main.tex"]),
+                buildRootDirectory: "",
+                buildSourcePath: "main.tex"
+            )
+            XCTAssertEqual(plan.updates.first?.updatedText ?? source, entry["expected"] as? String ?? source, name)
+            XCTAssertEqual(plan.unwritable, entry["unwritable"] as? Bool == true ? ["main.tex"] : [], name)
+        }
+    }
+
+    /// R12M-26: the notice names a file by its path after the moves, and only for the moves that happened.
+    func testAReferenceTeXCannotWriteIsReported() {
+        let plan = TeXReferencePlan(
+            files: ["ch/one.tex": "\\bibliography{refs}\n", "two.tex": "\\input{part}\n"],
+            moves: [("refs.bib", "my refs.bib", false), ("ch", "parts", true), ("part.tex", "50% part.tex", false)],
+            existingPaths: ["ch/one.tex", "two.tex", "refs.bib", "part.tex"],
+            buildRootDirectory: ""
+        )
+        XCTAssertEqual(plan.updates, [])
+        XCTAssertEqual(plan.unwritable, ["parts/one.tex", "two.tex"])
+        XCTAssertEqual(plan.unwritableNotice?.hasPrefix("References in parts/one.tex, two.tex keep the old name: TeX cannot read the new one"), true)
+        let done = plan.restricted(to: [("ch", "parts", true)])
+        XCTAssertEqual(done.unwritable, [])
+        XCTAssertNil(done.unwritableNotice)
+    }
+
+    /// R12M-58: a volume that folds case finds the file by another spelling, so the
+    /// reference follows the move; elsewhere the two spellings are two files.
+    func testReferenceUpdaterFollowsAnotherLetterCaseWhereTheVolumeDoes() {
+        func plan(
+            _ files: [String: String], _ move: TeXReferencePlan.Move, existing: Set<String>, folds: Bool
+        ) -> [String] {
+            TeXReferencePlan(
+                files: files, moves: [move], existingPaths: existing.union(files.keys), buildRootDirectory: "", caseInsensitive: folds
+            ).updates.map(\.updatedText)
+        }
+        let main = "\\graphicspath{{Figures/}}\n\\includegraphics{Figures/Plot}\n\\includegraphics{PLOT.pdf}\n\\input{Chapters/Intro}\n\\bibliography{Refs}\n"
+        let files = ["main.tex": main, "chapters/intro.tex": "\\input{Chapters/more}\n"]
+        let existing: Set<String> = ["figures/plot.pdf", "chapters/more.tex", "refs.bib"]
+        let cases: [(TeXReferencePlan.Move, [String])] = [
+            (("figures/plot.pdf", "figures/results.pdf", false),
+             [main.replacingOccurrences(of: "Figures/Plot", with: "figures/results").replacingOccurrences(of: "PLOT", with: "results")]),
+            (("figures", "figs", true),
+             [main.replacingOccurrences(of: "{Figures/}", with: "{figs/}").replacingOccurrences(of: "Figures/Plot", with: "figs/plot")]),
+            (("chapters/intro.tex", "chapters/first.tex", false), [main.replacingOccurrences(of: "Chapters/Intro", with: "chapters/first")]),
+            (("chapters", "parts", true),
+             ["\\input{parts/more}\n", main.replacingOccurrences(of: "Chapters/Intro", with: "parts/intro")]),
+            (("refs.bib", "library.bib", false), [main.replacingOccurrences(of: "{Refs}", with: "{library}")]),
+        ]
+        for (move, expected) in cases {
+            XCTAssertEqual(plan(files, move, existing: existing, folds: true), expected, move.oldPath)
+            XCTAssertEqual(plan(files, move, existing: existing, folds: false), [], move.oldPath)
+        }
+        XCTAssertEqual(
+            plan(["main.tex": "\\import{Chapters/}{Intro}\n"], ("chapters/intro.tex", "chapters/first.tex", false),
+                 existing: ["chapters/intro.tex"], folds: true),
+            ["\\import{Chapters/}{first}\n"]
+        )
+        // Two files that differ only in case, where the volume tells them apart.
+        XCTAssertEqual(
+            plan(["main.tex": "\\input{Intro}\n\\input{intro}\n"], ("intro.tex", "first.tex", false),
+                 existing: ["Intro.tex", "intro.tex"], folds: false),
+            ["\\input{Intro}\n\\input{first}\n"]
+        )
+        // A case-only rename still offers the new spelling, which a Linux build needs.
+        for folds in [true, false] {
+            XCTAssertEqual(
+                plan(["main.tex": "\\input{intro}\n"], ("intro.tex", "Intro.tex", false), existing: ["intro.tex"], folds: folds),
+                ["\\input{Intro}\n"]
+            )
+        }
+        // A chapter a main in another folder reads by another spelling is read from that main's folder.
+        XCTAssertEqual(
+            plan(["paper/main.tex": "\\documentclass{article}\n\\input Chapters/one\n", "paper/chapters/one.tex": "\\input{figs/a}\n"],
+                 ("paper/figs/a.tex", "paper/figs/b.tex", false), existing: ["paper/figs/a.tex"], folds: true),
+            ["\\input{figs/b}\n"]
+        )
+        // A paper that moves with everything it reads needs no edit, however its names are spelled.
+        XCTAssertEqual(
+            plan(["paper/main.tex": "\\documentclass{article}\n\\input{Body}\n\\includegraphics{Figs/A}\n"],
+                 ("paper", "drafts/paper", true), existing: ["paper/body.tex", "paper/figs/a.pdf"], folds: true),
+            []
+        )
+    }
+
+    /// R12M-29: a drop leaves out a file whose name TeX cannot read, and names it.
+    func testADropLeavesOutAFileWhoseNameTeXCannotRead() {
+        let dropped = ["growth 50%.png", "refs,2026.bib", "my refs.bib", "notes#1.tex", "growth 50.png"]
+        let plain = WorkspaceDropSnippet.snippet(for: dropped, baseDirectory: "")
+        XCTAssertEqual(plain.text, "\\includegraphics{growth 50.png}")
+        XCTAssertEqual(plain.leftOut, Array(dropped[..<4]))
+        // biblatex reads one resource per command, with its comma or space.
+        let biblatex = WorkspaceDropSnippet.snippet(for: dropped, baseDirectory: "", activeDocumentText: "\\usepackage{biblatex}\n")
+        XCTAssertEqual(biblatex.text, "\\addbibresource{refs,2026.bib}\n\\addbibresource{my refs.bib}\n\\includegraphics{growth 50.png}")
+        XCTAssertEqual(biblatex.leftOut, ["growth 50%.png", "notes#1.tex"])
+        let none = WorkspaceDropSnippet.snippet(for: ["growth 50%.png"], baseDirectory: "")
+        XCTAssertNil(none.text)
+        XCTAssertEqual(none.leftOut, ["growth 50%.png"])
+    }
+
+    /// R12M-30: a target with a space or a parenthesis goes inside `<…>`.
+    func testAMarkdownDropWrapsATargetWithSpacesOrParenthesesInAngleBrackets() {
+        let dropped = ["Screenshot 2026-12-24 at 2.03.04\u{202F}PM.png", "plan (v2).txt", "a<b>.png", "a\\(1).png", "growth 50%.png", "figs/plot.png"]
+        let snippet = WorkspaceDropSnippet.snippet(for: dropped, baseDirectory: "", activeDocumentIsMarkdown: true)
+        XCTAssertEqual(snippet.text, """
+        ![](<Screenshot 2026-12-24 at 2.03.04\u{202F}PM.png>)
+        [plan (v2).txt](<plan (v2).txt>)
+        ![](<a\\<b\\>.png>)
+        ![](<a\\\\(1).png>)
+        ![](<growth 50%.png>)
+        ![](figs/plot.png)
+        """)
+        XCTAssertEqual(snippet.leftOut, [])
+    }
+
+    private var repositoryRoot: URL {
+        var url = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { url.deleteLastPathComponent() }
+        return url
     }
 }

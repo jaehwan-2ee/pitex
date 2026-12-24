@@ -479,6 +479,8 @@ struct WorkspaceView: View {
                 Button("git.conflict.accept_incoming") { workspace.resolveEditorConflict(.incoming) }
                 Button("git.conflict.accept_both") { workspace.resolveEditorConflict(.both) }
             }
+            // The buttons change the document the diff covers.
+            .disabled(workspace.gitDiff != nil)
             .buttonStyle(.bordered)
             .controlSize(.small)
             .foregroundStyle(.orange)

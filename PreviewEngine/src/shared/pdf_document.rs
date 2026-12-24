@@ -626,9 +626,10 @@ impl Document {
                 if let (Some(id),Some(page),Some(box_number),Some(filename)) = (id,page,box_number,filename) {
                     if let Ok(filename) = std::ffi::CString::new(filename) {
                         let image = get_image(c,filename.as_ptr());
-                        if !image.is_null() {
-                            let previous_count = (*c).nxobjs;
-                            let usage = use_xobject(c,image,page,box_number);
+                        let previous_count = (*c).nxobjs;
+                        let usage = if image.is_null() { std::ptr::null_mut() } else { use_xobject(c,image,page,box_number) };
+                        // Null: the figure cannot be drawn (encrypted, half-written); get_image has warned.
+                        if !usage.is_null() {
                             let name = format!("@pitexobj{}",id);
                             let alias = named_get(c,name.as_ptr().cast(),name.len(),true);
                             if (*c).nxobjs > previous_count { (*usage).obj = (*alias).obj; }

@@ -2882,16 +2882,22 @@ impl AgentCoordinator {
                 // A new process is a new session: the next message carries everything.
                 self.context_sent.clear();
                 self.open_pending_session();
-                self.send_model_settings(PiRPCCommand::GetState, None);
-                if let Some(process) = &self.process {
-                    self.send_to(process, &PiRPCCommand::GetAvailableModels);
-                    self.send_to(process, &PiRPCCommand::GetSessionStats);
-                    self.send_to(process, &PiRPCCommand::GetCommands);
-                }
+                self.ask_backend();
             }
             Err(e) => {
                 self.fail_connection(e.to_string());
             }
+        }
+    }
+
+    /// What the panel shows of the backend: its state, models, stats and commands. The replies also
+    /// apply the saved model.
+    fn ask_backend(&mut self) {
+        self.send_model_settings(PiRPCCommand::GetState, None);
+        if let Some(process) = &self.process {
+            self.send_to(process, &PiRPCCommand::GetAvailableModels);
+            self.send_to(process, &PiRPCCommand::GetSessionStats);
+            self.send_to(process, &PiRPCCommand::GetCommands);
         }
     }
 
@@ -4582,6 +4588,11 @@ impl AgentCoordinator {
                 if !self.is_updating_model_settings {
                     self.send_model_settings(PiRPCCommand::GetState, None);
                 }
+            }
+            // It could not start (signed out, not installed) and refused these when it was launched (R12L-03).
+            "backend_reconnected" => {
+                self.status_message = None;
+                self.ask_backend();
             }
             "extension_ui_request" => self.handle_extension_ui(event),
             "approval_request" => self.note_approval(AgentApprovalRequest::decode(&event.object)),
@@ -9852,6 +9863,67 @@ now please"), "the envelope wraps the text");
     fn start_script(script: &Path, dir: &Path) -> PiAgentProcess {
         let args = [script.to_string_lossy().into_owned()];
         PiAgentProcess::start(Path::new("/bin/sh"), dir, &args, &std::collections::HashMap::new()).unwrap()
+    }
+
+    /// R12L-03: Claude was signed out when the panel opened, so it refused what a launch asks. When the
+    /// bridge says it is back, the panel asks again and applies the saved model.
+    #[cfg(unix)]
+    #[test]
+    fn a_backend_that_comes_back_is_asked_again_and_gets_the_saved_model() {
+        let dir = std::env::temp_dir().join(format!("pitex-reconnected-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("agent.sh");
+        std::fs::write(&script, "while read -r line; do printf '%s\\n' \"$line\" >> wire; done\n").unwrap();
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        agent.agent_provider = "claude".into();
+        agent.process = Some(start_script(&script, &dir));
+        agent.connection = Connection::Ready;
+        agent.preferred_model_id = Some(crate::catalog::encode_model_preference("claude", "claude", "opus"));
+        // The commands since the last look, once `count` have come.
+        let read = std::cell::Cell::new(0);
+        let sent = |count: usize| -> Vec<Value> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let wire = std::fs::read_to_string(dir.join("wire")).unwrap_or_default();
+                let rows: Vec<Value> = wire.lines().skip(read.get()).filter_map(|line| serde_json::from_str(line).ok()).collect();
+                if rows.len() >= count || std::time::Instant::now() > deadline {
+                    read.set(read.get() + rows.len());
+                    return rows;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let types = |rows: &[Value]| rows.iter().map(|row| row["type"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        let signed_out = "Claude Code is not logged in.";
+        for command in ["get_available_models", "get_commands"] {
+            agent.handle(&response(json!({"type": "response", "command": command, "success": false, "error": signed_out})));
+        }
+        assert_eq!(agent.catalog_reasons.get("claude"), Some(&Some(signed_out.to_string())));
+        assert_eq!(agent.status_message.as_deref(), Some(signed_out));
+
+        agent.handle(&response(json!({"type": "backend_reconnected"})));
+        assert_eq!(agent.status_message, None, "New chat and History wake it too, without a message that clears this");
+        let asked = sent(4);
+        assert_eq!(types(&asked), ["get_state", "get_available_models", "get_session_stats", "get_commands"]);
+        let id = asked[0]["id"].clone();
+        let model = |id: &str| json!({"id": id, "provider": "claude", "name": id});
+        let capabilities = json!({"steer": false, "images": true, "fork": true, "rewind": {"conversation": true, "files": true}});
+        for (command, data) in [
+            ("get_state", json!({"model": model("default"), "thinkingLevel": "medium", "capabilities": capabilities})),
+            ("get_available_models", json!({"models": [model("default"), model("opus")]})),
+            ("get_commands", json!({"commands": [{"name": "review", "source": "claude"}]})),
+            ("get_available_thinking_levels", json!({"levels": ["medium"]})),
+        ] {
+            agent.handle(&response(json!({"type": "response", "id": id, "command": command, "success": true, "data": data})));
+        }
+        let follow_up = sent(2);
+        assert_eq!(types(&follow_up), ["get_available_thinking_levels", "set_model"]);
+        assert_eq!(follow_up[1]["modelId"], "opus");
+        assert!(agent.catalog_reasons.is_empty(), "the picker no longer says that Claude is signed out");
+        assert!(agent.capabilities.images && agent.capabilities.fork && agent.capabilities.rewind_conversation);
+        assert!(agent.commands.iter().any(|command| command.name == "review"));
+        agent.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Runs `lines` (JSONL) as a "claude" probe and returns the catalog notes it leaves.

@@ -766,6 +766,97 @@ fn saves_fit_beside_names_at_the_component_limit() {
     assert_eq!(entry_names(&root).len(), 4, "{:?}", entry_names(&root));
 }
 
+/// Windows' own text for an access list, and the call that sets one from it.
+#[cfg(windows)]
+mod access_list {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows_sys::Win32::Security::{GetFileSecurityW, SetFileSecurityW, DACL_SECURITY_INFORMATION};
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text: *const u16, revision: u32, descriptor: *mut *mut c_void, size: *mut u32) -> i32;
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor: *mut c_void, revision: u32, information: u32, text: *mut *mut u16, length: *mut u32) -> i32;
+    }
+
+    fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
+        text.encode_wide().chain([0]).collect()
+    }
+
+    // Only the `\\?\` form of a path may have more than 260 characters.
+    fn wide_path(path: &Path) -> Vec<u16> {
+        wide(std::fs::canonicalize(path).unwrap().as_os_str())
+    }
+
+    pub fn set(path: &Path, text: &str) {
+        let mut descriptor = std::ptr::null_mut();
+        unsafe {
+            assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(text.as_ref()).as_ptr(), 1, &mut descriptor, std::ptr::null_mut()), 0);
+            assert_ne!(SetFileSecurityW(wide_path(path).as_ptr(), DACL_SECURITY_INFORMATION, descriptor), 0);
+        }
+    }
+
+    pub fn of(path: &Path) -> String {
+        let mut descriptor = [0u32; 1024];
+        let (mut text, mut length, mut size) = (std::ptr::null_mut(), 0, 0);
+        unsafe {
+            assert_ne!(GetFileSecurityW(wide_path(path).as_ptr(), DACL_SECURITY_INFORMATION, descriptor.as_mut_ptr().cast(), 4096, &mut size), 0);
+            assert_ne!(ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor.as_mut_ptr().cast(), 1, DACL_SECURITY_INFORMATION, &mut text, &mut length), 0);
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, length as usize)).trim_end_matches('\0').to_owned()
+        }
+    }
+}
+
+/// R12W-10: a file its folder would open to everyone stays closed, and a
+/// hidden one hidden, whichever way it is written.
+#[cfg(windows)]
+#[test]
+fn a_saved_file_keeps_its_access_list_and_attributes() {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const HIDDEN: u32 = 0x2;
+    // Deep enough for the temporary file's path to pass 260 characters.
+    let root = temp_root().join("a shared folder ".repeat(12).trim_end());
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("referee.tex");
+    std::fs::OpenOptions::new().write(true).create_new(true).attributes(HIDDEN).open(&file).unwrap();
+    let from_folder = access_list::of(&file);
+    // The system and the file's creator, nothing from the folder.
+    access_list::set(&file, "D:P(A;;FA;;;SY)(A;;FA;;;CO)(A;;FA;;;BU)");
+    let own = access_list::of(&file);
+    assert_ne!(own, from_folder);
+    let state = || (access_list::of(&file), std::fs::metadata(&file).unwrap().file_attributes() & HIDDEN);
+
+    let outcome = AtomicDocumentStore::new().save("saved", &file, Some(DiskContentHash::hashing("")));
+    assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
+    assert_eq!(state(), (own.clone(), HIDDEN), "after a save");
+    AtomicDocumentStore::replace_bytes(b"replaced", &file).unwrap();
+    assert_eq!(state(), (own, HIDDEN), "after an export over it");
+    assert_eq!(std::fs::read(&file).unwrap(), b"replaced");
+
+    // A file beside it still gets the folder's list.
+    let new = root.join("new.tex");
+    AtomicDocumentStore::replace_bytes(b"new", &new).unwrap();
+    assert_eq!(access_list::of(&new), from_folder);
+    assert_eq!(entry_names(&root).len(), 2, "{:?}", entry_names(&root));
+}
+
+/// A shared folder whose users write each other's files but delete only their
+/// own: the save cannot take the file's name, and leaves nothing behind.
+#[cfg(windows)]
+#[test]
+fn a_save_that_may_not_replace_the_file_leaves_no_temporary() {
+    let root = temp_root();
+    let file = root.join("main.tex");
+    std::fs::write(&file, "theirs").unwrap();
+    // Everyone reads and writes, without the right to delete.
+    access_list::set(&file, "D:P(A;;0x1201bf;;;WD)");
+    access_list::set(&root, "D:P(A;;0x1201bf;;;WD)(A;OICIIO;FA;;;CO)");
+    let saved = AtomicDocumentStore::replace_bytes(b"mine", &file);
+    access_list::set(&root, "D:P(A;OICI;FA;;;WD)");
+    assert_eq!(entry_names(&root), ["main.tex"], "{saved:?}");
+}
+
 #[test]
 fn offset_conversions_match_a_char_walk() {
     let text = "a\u{e9}한😀\n".repeat(80);

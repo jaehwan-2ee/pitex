@@ -188,6 +188,35 @@ export function cleanDetail(detail: ToolDetail): ToolDetail {
   return out as unknown as ToolDetail;
 }
 
+/** Longest single argument an approval card gets; a longer one says how much of it is missing. */
+export const ARGUMENT_CAP = 20_000;
+
+/** Cut text always says so: the user approves what the card shows. */
+export function capped(text: string, cap = ARGUMENT_CAP): string {
+  return text.length <= cap ? text : `${text.slice(0, cap)}\n[${text.length - cap} more characters not shown]`;
+}
+
+/** Every argument of a tool call for its approval card, one `name: value` each; nested ones read `ws.url: ...`. */
+export function argumentLines(input: Json, prefix = ""): string[] {
+  return Object.entries(input).flatMap(([key, value]) => {
+    const nested = value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : {};
+    if (Object.keys(nested).length > 0) return argumentLines(nested, `${prefix}${key}.`);
+    const text = typeof value === "string" ? value : (JSON.stringify(value) ?? "");
+    // Indented, so a line inside a value never reads as another argument.
+    return [`${prefix}${key}: ${capped(text)}`.replaceAll("\n", "\n  ")];
+  });
+}
+
+/** What a label leaves out, ends at (NUL on GTK), breaks a line at, or orders the text around it by (bidi). */
+const UNSEEN = /(?![\n\t\u200c\u200d])[\p{Cc}\p{Cf}\u2028\u2029]/gu;
+
+/** An approval card that names each such character, so the user reads the call that runs. */
+export function readableCard<T>(card: T): T {
+  const readable = (text: string) =>
+    text.replace(/\r(?=\n|$)/g, "").replace(UNSEEN, (char) => `\\u{${char.codePointAt(0)?.toString(16)}}`);
+  return JSON.parse(JSON.stringify(card), (key, value) => (typeof value === "string" && key !== "id" ? readable(value) : value));
+}
+
 export function newTurnId(): string {
   return randomUUID();
 }

@@ -19,6 +19,23 @@ private actor RemotePipeOutput {
 }
 
 final class RemoteProcessPipeTests: XCTestCase {
+    /// R12M-14: a Mac hands `Process.arguments` over decomposed.
+    func testArgumentsArriveByteForByte() async throws {
+        let sent = ["논문/장 1.tex".precomposedStringWithCanonicalMapping, "논문".decomposedStringWithCanonicalMapping,
+                    #"É ' "$HOME" `x` \n \0101 %s\#n"#, "", "plain", "끝\n"]
+        let sh = URL(fileURLWithPath: "/bin/sh"), script = #"printf '%s\000' "$@""#
+        let expected = Data(sent.map { $0 + "\0" }.joined().utf8)
+        let result = try await ProcessPipe.run(executable: sh, arguments: ["-c", script, "x"] + sent, input: nil, outputFile: nil)
+        XCTAssertEqual(result.standardOutput, expected)
+        let output = RemotePipeOutput()
+        let status = try await ProcessPipe.stream(executable: sh, arguments: ["-c", script, "x"] + sent) { bytes, isError in
+            await output.append(bytes, isError: isError)
+        }
+        let streamed = await output.stdout
+        XCTAssertEqual(status, 0)
+        XCTAssertEqual(streamed, expected)
+    }
+
     func testRapidExitStreamsDeliverBothPipesAndStatus() async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in
             for index in 0..<40 {

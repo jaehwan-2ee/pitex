@@ -502,3 +502,29 @@ fn project_root_never_reaches_the_home_folder() {
     let mut resolver = TeXProjectResolver::new();
     assert_eq!(resolver.project_root(&note), home.join("notes"));
 }
+
+/// R12W-05: neither does a whole drive that holds the paper and the files it
+/// reads: `/dev/shm` here, on Windows any drive but the home folder's.
+#[test]
+fn project_root_never_reaches_a_drive_root() {
+    let drives = if cfg!(windows) { ('D'..='Z').map(|letter| format!("{letter}:\\")).collect() } else { vec!["/dev/shm/".to_string()] };
+    let name = format!("pitex-drive-{}", std::process::id());
+    let Some(drive) = drives.iter().map(PathBuf::from).find(|drive| std::fs::create_dir(drive.join(&name)).is_ok()) else {
+        eprintln!("skipped: no second drive to write to");
+        return;
+    };
+    let base = drive.join(&name);
+    let shared = drive.join(format!("{name}-shared"));
+    let document = |inputs: &str| format!("\\documentclass{{article}}\n\\begin{{document}}\n{inputs}\n\\end{{document}}\n");
+    write(&shared.join("macros.tex"), "macros\n");
+    write(&base.join("shared/intro.tex"), "intro\n");
+    let chapter = write(&base.join("paper/ch/one.tex"), "one\n");
+    let paper = write(
+        &base.join("paper/main.tex"),
+        &document(&format!("\\input{{../../{name}-shared/macros}}\\input{{../shared/intro}}\\input{{ch/one}}")),
+    );
+    let roots = [&paper, &chapter].map(|file| TeXProjectResolver::new().project_root(file));
+    let _ = std::fs::remove_dir_all(&shared);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(roots, [standardize(base.clone()), standardize(base)], "a folder both share is fine below the drive");
+}

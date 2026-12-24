@@ -465,6 +465,42 @@ final class ProjectSearchTests: XCTestCase {
         }
     }
 
+    /// R12M-07: with case ignored `ß` is no `ss` and `ﬁ` no `fi`, whatever
+    /// the mode. Search, count, preview and replace agree, and every pair of
+    /// letters that differ in case alone still matches. The hits are the Rust port's.
+    func testIgnoredCaseComparesOneCharacterAtATime() throws {
+        let text = "\\documentclass{article}\nDie Straße, STRASSE und STRAẞE. Dass ﬁnal fine. σοφός ΣΟΦΟΣ Kelvin \u{212A} İi ıI ŉ ʼn\n"
+        func hits(_ query: String, wholeWord: Bool = false, regex: Bool = false) throws -> [String] {
+            let options = opts(query, wholeWord: wholeWord, regex: regex)
+            let compiled = try XCTUnwrap(try ProjectSearch.compile(options))
+            let found = ProjectSearch.search(text, query: compiled, limit: .max, replacement: "<>")
+            let matches = found.matches.map { (text as NSString).substring(with: NSRange($0.range)) }
+            let replaced = try ProjectSearch.replaceAll(text, options: options, with: "<>")
+            XCTAssertEqual([found.count, found.replacements.count, replaced.count], [Int](repeating: matches.count, count: 3), query)
+            XCTAssertEqual(replaced.text.components(separatedBy: "<>").count - 1, matches.count, query)
+            return matches
+        }
+        for regex in [false, true] {
+            XCTAssertEqual(try hits("ß", regex: regex), ["ß", "ẞ"])
+            XCTAssertEqual(try hits("ẞ", regex: regex), ["ß", "ẞ"])
+            XCTAssertEqual(try hits("ss", regex: regex), ["ss", "SS", "ss"])
+            XCTAssertEqual(try hits("straße", regex: regex), ["Straße", "STRAẞE"])
+            XCTAssertEqual(try hits("strasse", wholeWord: true, regex: regex), ["STRASSE"])
+            XCTAssertEqual(try hits("fi", regex: regex), ["fi"])
+            XCTAssertEqual(try hits("ﬁ", regex: regex), ["ﬁ"])
+            XCTAssertEqual(try hits("ŉ", regex: regex), ["ŉ"])
+            XCTAssertEqual(try hits("σοφοσ", regex: regex), ["ΣΟΦΟΣ"])
+            XCTAssertEqual(try hits("Σ", regex: regex), ["σ", "ς", "Σ", "Σ"])
+            XCTAssertEqual(try hits("k", regex: regex), ["K", "\u{212A}"])
+            XCTAssertEqual(try hits("ı", regex: regex), ["ı"])
+            XCTAssertEqual(try hits("İ", regex: regex), ["İ"])
+        }
+        XCTAssertEqual(try ProjectSearch.replaceAll(text, options: opts("ß"), with: "{\\ss}").text.prefix(23), "\\documentclass{article}\n".prefix(23))
+        XCTAssertEqual(try hits("stra(ß|ss)e", regex: true), ["Straße", "STRASSE", "STRAẞE"])
+        XCTAssertEqual(try hits(#"\\document(?<kind>cla[sß]+)"#, regex: true), ["\\documentclass"])
+        XCTAssertEqual(try hits(#"(?i)\bda[^a-r\]]s\b|\Qfine\E|\x53TRA\u1E9E\p{Lu}"#, regex: true), ["Straße", "STRAẞE", "Dass", "fine"])
+    }
+
     /// A cancelled search stops inside the file instead of scanning it all.
     func testCancelledSearchStopsWithinALargeFile() async throws {
         let text = String(repeating: "ab\n", count: 200_000)

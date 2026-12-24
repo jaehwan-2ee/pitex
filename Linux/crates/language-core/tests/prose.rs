@@ -142,3 +142,22 @@ fn touches_accent_macro_flags_split_word_fragments_only() {
         assert!(!touches(normal), "expected {normal:?} not to touch an accent macro");
     }
 }
+
+/// R12M-55: the Rust check missed the word after `\c c`. A piece is what
+/// pdfTeX prints inside a longer word.
+#[test]
+fn a_word_after_a_spaced_accent_command_is_a_piece() {
+    for (text, piece) in [
+        (r"Fran\c cois", "cois"),
+        (r"Fran{\c c}ois", "ois"),
+        (r"Erd\H os", "os"),
+        (r"{\v S}koda", "koda"),
+    ] {
+        let start = text.find(piece).unwrap();
+        assert!(ProseText::touches_accent_macro(text, start..start + piece.len()), "{text}");
+    }
+    for (text, word) in [(r"\bf bold", "bold"), (r"{\bf b}old", "old"), (r"line\\c cois", "cois"), (r"{a b}plain", "plain")] {
+        let start = text.find(word).unwrap();
+        assert!(!ProseText::touches_accent_macro(text, start..start + word.len()), "{text}");
+    }
+}

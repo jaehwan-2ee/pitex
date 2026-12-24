@@ -350,13 +350,14 @@ extension ProjectLanguageIndex {
 
     /// The UTF-8 spans of every `\label{key}` key and reference to it in one
     /// LaTeX file, in order: what Rename Label replaces. Citations,
-    /// comments, verbatim and macro definitions keep `key`.
+    /// comments, verbatim and macro definitions keep `key`; `\iffalse` text
+    /// follows, so it still fits when it comes back.
     public static func labelKeyRanges(in source: String, key: String) -> [SourceRange] {
-        guard let snapshot = try? LanguageFileSnapshot(sourceID: "rename", revision: 0, source: source, includeTokens: false) else {
+        guard let parsed = try? LanguageParser.parse(sourceID: "rename", source: source, dialect: .latex, readsInactive: true) else {
             return []
         }
         var rangesByStart: [Int: SourceRange] = [:]
-        for record in snapshot.references where (record.kind == .label || record.kind == .reference) && record.key == key {
+        for record in parsed.references where (record.kind == .label || record.kind == .reference) && record.key == key {
             for span in ReferenceToken.keySpans(source: source, commandRange: record.range) where span.key == key {
                 rangesByStart[span.range.utf8Offset] = span.range
             }

@@ -21,11 +21,19 @@ fn run() -> Result<(), Box<dyn Error>> {
 @book{corp,author={{Research Group}},title={Team Work},year={2024},publisher={Team Press}}
 @proceedings{parent,title={Parent Proceedings},booktitle={Parent Proceedings},editor={Editor, Edward},year={2022},publisher={Conference Press}}
 @inproceedings{child,author={Child, Clare},title={Child Paper},crossref={parent}}
+@article{accents,author={{\v S}ime Lee and {\c C}elik, Ahmet and {\O}ksendal, Bernt},title={Accents},journal={J},year={2021}}
+@article{braces,author={Paul Erd{\H o}s and {\'A}lvarez, Jos{\'e} and John {Van Dyke} and Fran{\c c}ois Chollet},title={Braces},journal={J},year={2021}}
+@article{tied,author={{Abbott}, B.~P. and al-Khalili, Jim and J.-P. Serre and {\relax Ch}ristos Papadimitriou and d'Inverno, Ray},title={Ties},journal={J},year={2021}}
+@article{more,author={Smith, John and others},title={More},journal={J},year={2021}}
+@article{same,author={Smith, Jane and Jones, Ann and others},title={Same},journal={J},year={2021}}
+@article{lower,author={bell hooks},title={Lower},journal={J},year={2021}}
+@article{only,author={d'Inverno, Ray},title={Only},journal={J},year={2021}}
+@article{six,author={Kim, A. and Lee, B. and Park, C. and Choi, D. and Jung, E. and Han, F.},title={Six},journal={J},year={2021}}
 "#;
     let custom = r#"ENTRY {author title year} {counter} {label}
 INTEGERS {n} STRINGS {s}
 FUNCTION {sorter} { cite$ 'sort.key$ := }
-FUNCTION {begin} { "\begin{thebibliography}{99}" write$ newline$ #0 'n := }
+FUNCTION {begin} { "pitex-custom version 1" top$ "\begin{thebibliography}{99}" write$ newline$ #0 'n := }
 FUNCTION {article} { "\bibitem{" cite$ * "}" * write$ newline$ title "t" change.case$ write$ " / " write$ author #1 "{ll}, {f.}" format.name$ write$ newline$ n #1 + 'n := }
 FUNCTION {default.type} { "\bibitem{" cite$ * "}" * write$ newline$ title write$ newline$ }
 FUNCTION {finish} { "\end{thebibliography}" write$ newline$ }
@@ -80,6 +88,10 @@ READ ITERATE {sorter} SORT EXECUTE {begin} ITERATE {call.type$} EXECUTE {finish}
             .ok_or("generated BBL missing")?;
         if normalized(actual) != normalized(&expected) {
             return Err(format!("{style}: generated BBL differs\nexpected:\n{expected}\nactual:\n{actual}\nwarnings:{:?}",prepared.warnings).into());
+        }
+        // The style's own warning$ texts aside, there is nothing to report.
+        if prepared.warnings.iter().any(|warning| warning.starts_with("Bibliography style")) {
+            return Err(format!("{style}: warnings {:?}", prepared.warnings).into());
         }
         println!("PASS: {style}, BBL matches BibTeX oracle across article/book/proceedings/misc and name/month formatting");
     }

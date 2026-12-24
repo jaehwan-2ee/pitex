@@ -421,6 +421,32 @@ func check(_ ok: Bool, _ message: String, line: Int = #line) {
         staleEngine.toggle(atLine: 3)
         staleEngine.recompute()
         check(staleEngine.regions.first { $0.headerLine == 3 }?.folded == true, "a fold made inside the debounce was lost")
+        // R12M-51: a block typed above a folded one with the same header
+        // stays open, and changing the folded header folds no other block.
+        let equation = "\\begin{equation}\nx\n\\end{equation}\n"
+        let twins = makeView("a\n" + equation + "b\n" + equation)
+        let twinsEngine = FoldEngine()
+        twinsEngine.attach(to: twins)
+        func editTwins(_ location: Int, _ length: Int, _ insert: String) -> [Int] {
+            twins.textStorage!.replaceCharacters(in: NSRange(location: location, length: length), with: insert)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.001))
+            twinsEngine.recompute()
+            return twinsEngine.regions.filter(\.folded).map(\.headerLine)
+        }
+        twinsEngine.toggle(atLine: 5)
+        check(editTwins(twinsEngine.lineStart(for: 5), 0, equation) == [8], "a block typed above a folded one took its fold")
+        check(editTwins(twinsEngine.lineStart(for: 1), (equation as NSString).length, "") == [5], "deleting a block above a folded one moved its fold")
+        check(editTwins(twinsEngine.lineStart(for: 5), 0, " \n") == [6], "a line break above a folded header lost the fold")
+        check(editTwins(twinsEngine.lineStart(for: 5), 2, "") == [5], "deleting the line above a folded header lost the fold")
+        check(editTwins(0, (twins.string as NSString).length, "c\n" + twins.string) == [6], "replacing the text lost the fold")
+        check(editTwins(twinsEngine.lineStart(for: 6) + 16, 0, "[y]") == [], "changing a folded header folded another block")
+        // A background tab's text changes while no engine watches it.
+        twinsEngine.toggle(atLine: 3)
+        twinsEngine.detach()
+        twins.textStorage!.replaceCharacters(in: NSRange(location: 0, length: 0), with: "agent\nedit\n")
+        let returnedEngine = FoldEngine()
+        returnedEngine.attach(to: twins)
+        check(returnedEngine.regions.filter(\.folded).map(\.headerLine) == [5], "a text change in a background tab lost its fold")
         // Fold All folds nested regions too and moves a caret it hides to the
         // outermost folded header; Unfold All shows every line again.
         let nested = makeView("\\section{A}\n\\begin{itemize}\n\\begin{enumerate}\n\\item x\n\\end{enumerate}\n\\end{itemize}\n\\section{B}\ny\n")

@@ -669,7 +669,8 @@ fn emphasis(s: &str, i: usize) -> Option<(Inline, usize)> {
     if !opener_ok || !has_fuel() {
         return None;
     }
-    let mut j = i + run + 1;
+    // The content may start with a code span; the rest of a longer run of `c` closes nothing.
+    let mut j = i + run + b[i + run..].iter().take_while(|&&x| x == c).count();
     while j < b.len() {
         if b[j] == b'`' {
             // Delimiters inside a code span do not close.
@@ -981,6 +982,22 @@ mod tests {
         assert_eq!(parse_inlines("[x] todo"), vec![text("[x] todo")]);
         // Images are not drawn: they stay their source.
         assert_eq!(parse_inlines("see ![img](x.png)"), vec![text("see ![img](x.png)")]);
+    }
+
+    /// R12M-41: what a chat answer writes with emphasis and code, as markdown-it reads it.
+    #[test]
+    fn emphasis_around_code() {
+        let code = |s: &str| Code(s.into());
+        assert_eq!(parse_inlines("**`x.tex`** `b`"), vec![Strong(vec![code("x.tex")]), text(" "), code("b")]);
+        assert_eq!(parse_inlines("*`x`* and `y`"), vec![Emphasis(vec![code("x")]), text(" and "), code("y")]);
+        assert_eq!(parse_inlines("***`x`*** `y`"), vec![Strong(vec![Emphasis(vec![code("x")])]), text(" "), code("y")]);
+        assert_eq!(parse_inlines("__`a_b`__: fixed `\\ref`"), vec![Strong(vec![code("a_b")]), text(": fixed "), code("\\ref")]);
+        assert_eq!(parse_inlines("**`a**b`** `c`"), vec![Strong(vec![code("a**b")]), text(" "), code("c")]);
+        // Nothing to close, or nothing inside.
+        assert_eq!(parse_inlines("**`x` `y`"), vec![text("**"), code("x"), text(" "), code("y")]);
+        for literal in ["****", "a ****** b", "a ******* b", "a _______ b", "** a**"] {
+            assert_eq!(parse_inlines(literal), vec![text(literal)]);
+        }
     }
 
     #[test]

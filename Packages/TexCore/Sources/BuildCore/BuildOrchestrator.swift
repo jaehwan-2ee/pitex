@@ -409,6 +409,8 @@ public enum BuildEvent: Sendable {
     case lifecycle(BuildLifecycle)
     case log(BuildLogEntry)
     case issue(BuildIssueRecord)
+    /// All issues of the build so far: a later LaTeX run replaced some of them.
+    case issuesReplaced([BuildIssueRecord])
     case stageStarted(index: Int, tool: BuildToolStage?)
 }
 
@@ -476,9 +478,10 @@ public actor BuildOrchestrator {
             cancellationRequested: false,
             parser: BuildLogParser(projectRoot: target.projectRoot),
             issues: [],
-            issueKeys: [],
+            issueKeys: [:],
             eventHandler: eventHandler,
-            outputPDFName: (target.outputPDFPath as NSString).lastPathComponent
+            outputPDFName: (target.outputPDFPath as NSString).lastPathComponent,
+            logDirectory: LogDirectory(projectRoot: target.projectRoot, current: target.projectRoot)
         )
         logSequence = 0
         await eventHandler(.lifecycle(.running(startedAtMilliseconds: started)))
@@ -549,8 +552,7 @@ public actor BuildOrchestrator {
                     active?.currentStageIsLatexmk = isLatexmk
                     // R6M-26: latexmk runs with -cd in the main source's folder,
                     // so TeX reports log paths relative to stageSourceDir.
-                    active?.parser.setWorkingDirectory(isLatexmk ? stageSourceDir : target.projectRoot)
-                    active?.logDirectory = isLatexmk ? stageSourceDir : target.projectRoot
+                    setLogDirectory(isLatexmk ? stageSourceDir : target.projectRoot, launchedFrom: target.projectRoot)
                     let request = BuildProcessRequest(
                         buildID: id,
                         stageIndex: index,
@@ -580,8 +582,7 @@ public actor BuildOrchestrator {
                     path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true)
                         : target.projectRoot.appendingPathComponent(path, isDirectory: true)
                 }
-                active?.parser.setWorkingDirectory(customWorkingDir)
-                active?.logDirectory = customWorkingDir
+                setLogDirectory(customWorkingDir, launchedFrom: customWorkingDir)
                 let request = BuildProcessRequest(
                     buildID: id,
                     stageIndex: 0,
@@ -607,6 +608,7 @@ public actor BuildOrchestrator {
         }
 
         await flushParser(for: id, eventHandler: eventHandler)
+        await readLogsOfSkippedTools(for: id, target: target, pipeline: pipeline, eventHandler: eventHandler)
         if active?.latexmkMovedOutput == true { ownership.noteLatexmkMovedOutput() }
         if active?.loggedOutputWritten == true { ownership.noteLoggedOutputWritten() }
         let cancelled = active?.cancellationRequested == true
@@ -640,11 +642,7 @@ public actor BuildOrchestrator {
         // file from before the build still at the output is the old paper,
         // not this run's; a latexmk run with nothing to do keeps its PDF.
         let noPages = active?.noPages == true
-        let reportedElsewhere = active?.reportedOutput.flatMap { reported -> URL? in
-            let resolved = reported.standardizedFileURL.resolvingSymlinksInPath()
-            return resolved != outputURL.standardizedFileURL.resolvingSymlinksInPath()
-                && FileStamp.regularFile(resolved) != nil ? resolved : nil
-        }
+        let reportedElsewhere = outputElsewhere(than: outputURL, found: preexistingPDF, target: target, startedAtMilliseconds: started)
         if noPages || reportedElsewhere != nil {
             let outputExists = fileManager.fileExists(atPath: outputURL.path)
             let isUnchanged = preexistingPDF.exists ? unchanged(preexistingPDF, at: outputURL) : !outputExists
@@ -699,7 +697,7 @@ public actor BuildOrchestrator {
         // still describes these sources; date it now so a source saved again
         // with the same text does not look newer to Export. With `$aux_dir`
         // the recorder is elsewhere, and the one beside the PDF is a leftover.
-        if active?.latexmkUpToDate == true, !Self.latexmkrcUsesAuxDir([target.projectRoot, try? sourceDirectory(for: target)]) {
+        if active?.latexmkUpToDate == true, LatexmkRun.auxiliaryDirectory(settingsIn: [target.projectRoot, try? sourceDirectory(for: target)]) == nil {
             let recorder = outputURL.deletingPathExtension().appendingPathExtension("fls")
             if FileStamp.regularFile(recorder) != nil {
                 try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: recorder.path)
@@ -775,12 +773,18 @@ public actor BuildOrchestrator {
         let text = decodeStreamingUTF8(output.bytes, channel: output.channel)
         scanProvenance(output.bytes, channel: output.channel)
         let parsed = self.active?.parser.consume(output.bytes, channel: output.channel) ?? []
+        let superseded = self.active?.parser.takeSuperseded() ?? []
         if !text.isEmpty {
             let log = BuildLogEntry(sequence: logSequence, channel: output.channel, text: text)
             logSequence += 1
             await eventHandler(.log(log))
         }
-        await emit(parsed, for: id, eventHandler: eventHandler)
+        await emit(parsed, superseding: superseded, for: id, eventHandler: eventHandler)
+    }
+
+    private func setLogDirectory(_ directory: URL, launchedFrom launch: URL) {
+        active?.parser.setWorkingDirectory(directory, launchedFrom: launch)
+        if let root = target?.projectRoot { active?.logDirectory = LogDirectory(projectRoot: root, current: directory, launch: launch) }
     }
 
     private func flushParser(for id: BuildID, eventHandler: EventHandler) async {
@@ -797,7 +801,68 @@ public actor BuildOrchestrator {
             }
         }
         let parsed = self.active?.parser.finish() ?? []
-        await emit(parsed, for: id, eventHandler: eventHandler)
+        await emit(parsed, superseding: self.active?.parser.takeSuperseded() ?? [], for: id, eventHandler: eventHandler)
+    }
+
+    /// latexmk runs only the tools whose files changed. What the others said is
+    /// in the logs of their last run, which describe the same sources (R12M-09).
+    private func readLogsOfSkippedTools(for id: BuildID, target: BuildTarget, pipeline: BuildPipeline, eventHandler: EventHandler) async {
+        guard let runs = active?.latexmkRuns, !runs.isEmpty, active?.cancellationRequested == false else { return }
+        var command: String?
+        if case let .custom(plan) = pipeline { command = plan.command }
+        let launch = active?.logDirectory.launch, output = try? target.url(for: target.outputPDFPath)
+        for var run in runs {
+            // `cd sub && latexmk main.tex` names `main.pdf` in a folder the log
+            // does not tell; another paper's logs may lie where it started.
+            if run.directory == launch, !run.pdfPath.hasPrefix("/"), let output, output.path.hasSuffix("/" + run.pdfPath) {
+                run.directory = URL(fileURLWithPath: String(output.path.dropLast(run.pdfPath.count)), isDirectory: true)
+            }
+            let auxiliary = LatexmkRun.auxiliaryDirectory(command: command, settingsIn: [run.directory, target.projectRoot])
+            for log in run.logsOfSkippedTools(auxiliaryDirectory: auxiliary) {
+                guard let read = FileStamp.readFollowingLinks(log, maxBytes: Self.maxBuildPDFBytes), let data = read.data else { continue }
+                active?.parser.setWorkingDirectory(run.directory)
+                await emit(active?.parser.readLogFile(data) ?? [], superseding: [], for: id, eventHandler: eventHandler)
+            }
+        }
+    }
+
+    /// The PDF the build wrote somewhere else than the output, when the one at
+    /// the output is not its paper (R11M-09). A command may also build other
+    /// documents and find this one up to date (R12M-08).
+    private func outputElsewhere(than outputURL: URL, found: PDFSnapshot, target: BuildTarget, startedAtMilliseconds started: UInt64) -> URL? {
+        let output = outputURL.standardizedFileURL.resolvingSymlinksInPath()
+        var elsewhere: (url: URL, stamp: FileStamp)?
+        for report in active?.reportedOutputs ?? [] {
+            let url = report.url.resolvingSymlinksInPath()
+            if url == output { return nil }
+            guard let stamp = FileStamp.regularFile(url) else { continue }
+            // `cd sub && latexmk main.tex` names `main.pdf` in a folder the log
+            // does not tell; the one here is another paper's, not written now.
+            if !report.path.hasPrefix("/"), output.path.hasSuffix("/" + report.path), stamp.modified < Int64(started) * 1_000_000 { return nil }
+            if elsewhere?.url.lastPathComponent != output.lastPathComponent { elsewhere = (url, stamp) }
+        }
+        guard let elsewhere, let current = FileStamp.regularFile(output) else { return elsewhere?.url }
+        // Made from the other one, as `cp build/main.pdf main.pdf` does.
+        if current.modified > elsewhere.stamp.modified { return nil }
+        if let bytes = found.bytes, (try? Data(contentsOf: elsewhere.url)) == bytes { return nil }
+        // Another document's PDF: this one may still be older than its sources.
+        if elsewhere.url.lastPathComponent != output.lastPathComponent, active?.lostPDF != true,
+           !hasNewerSource(than: current, output: output, target: target) { return nil }
+        return elsewhere.url
+    }
+
+    /// Whether the main file, or a file the recorder beside the PDF lists as
+    /// read, changed after the PDF was made. The document's own files such as
+    /// `main.bbl` can be written again without a new PDF.
+    private func hasNewerSource(than pdf: FileStamp, output: URL, target: BuildTarget) -> Bool {
+        guard let source = try? target.url(for: target.sourcePath) else { return false }
+        let recorder = (try? String(contentsOf: output.deletingPathExtension().appendingPathExtension("fls"), encoding: .utf8)) ?? ""
+        let job = output.deletingPathExtension().lastPathComponent
+        let read = recorder.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("INPUT ") }.map { line in
+            let path = String(line.dropFirst(6))
+            return path.hasPrefix("/") ? URL(fileURLWithPath: path) : source.deletingLastPathComponent().appendingPathComponent(path)
+        }.filter { $0.deletingPathExtension().lastPathComponent != job }
+        return ([source] + Set(read)).contains { (FileStamp.regularFile($0)?.modified ?? .min) > pdf.modified }
     }
 
     /// R6M-66: carries an incomplete trailing UTF-8 sequence (1–3 bytes) into
@@ -863,20 +928,41 @@ public actor BuildOrchestrator {
     private func scanProvenanceLine(_ line: String) {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.lowercased().contains("no pages of output.") { active?.noPages = true }
+        if trimmed.hasSuffix("no output PDF file produced!") { active?.lostPDF = true }
         if trimmed.hasPrefix("Latexmk: Nothing to do for ") { active?.latexmkUpToDate = true }
-        // Where TeX, or latexmk finding nothing to do, says the PDF is (R11M-09).
-        var reported: Substring?
-        let written = "Output written on ", upToDate = "Latexmk: All targets ("
-        if trimmed.hasPrefix(written), let end = trimmed.range(of: " (", options: .backwards) {
-            reported = trimmed[..<end.lowerBound].dropFirst(written.count)
-        } else if trimmed.hasPrefix(upToDate), let end = trimmed.range(of: ") are up-to-date") {
-            let path = trimmed[..<end.lowerBound].dropFirst(upToDate.count)
-            if !path.contains(" ") { reported = path }
-        }
-        if let raw = reported?.trimmingCharacters(in: CharacterSet(charactersIn: "\" ")), !raw.isEmpty, let directory = active?.logDirectory {
+        active?.logDirectory.read(line)
+        guard let directory = active?.logDirectory else { return }
+        // Where TeX and latexmk say the PDF is (R11M-09).
+        func report(_ name: Substring) {
             // XeTeX names its `main.xdv`; the PDF made from it lies beside it.
-            active?.reportedOutput = (raw.hasPrefix("/") ? URL(fileURLWithPath: raw) : directory.appendingPathComponent(raw))
-                .deletingPathExtension().appendingPathExtension("pdf")
+            let path = ((name.trimmingCharacters(in: CharacterSet(charactersIn: "\" ")) as NSString).deletingPathExtension as NSString)
+                .appendingPathExtension("pdf")
+            if let path { active?.reportedOutputs.append((path, directory.url(for: path))) }
+        }
+        let written = "Output written on ", finished = "Latexmk: All targets ("
+        if trimmed.hasPrefix(written), let end = trimmed.range(of: " (", options: .backwards) {
+            report(trimmed[..<end.lowerBound].dropFirst(written.count))
+        } else if trimmed.hasPrefix(finished), let end = trimmed.range(of: ") are up-to-date") {
+            // `main.pdf`, `aux/main.xdv main.pdf`, or `main.dvi main.ps main.pdf`.
+            var name = trimmed[..<end.lowerBound].dropFirst(finished.count)
+            var auxiliaryDirectory: String?
+            if let intermediate = name.range(of: ".xdv ") {
+                auxiliaryDirectory = (String(name[..<intermediate.lowerBound]) as NSString).deletingLastPathComponent
+                name = name[intermediate.upperBound...]
+            }
+            for made in [".dvi ", ".ps "] {
+                if let intermediate = name.range(of: made) { name = name[intermediate.upperBound...] }
+            }
+            report(name)
+            let run = LatexmkRun(directory: directory.current, pdfPath: String(name), auxiliaryDirectory: auxiliaryDirectory, shownLogs: active?.shownLogs ?? [])
+            active?.latexmkRuns.append(run)
+            active?.shownLogs = []
+        }
+        // The log of a tool whose output the build shows.
+        for (sign, end) in [("Transcript written on ", "."), ("The top-level auxiliary file: ", ".aux"), ("INFO - Logfile is '", "'")]
+        where trimmed.hasPrefix(sign) && trimmed.hasSuffix(end) {
+            let name = (trimmed.dropFirst(sign.count).dropLast(end.count).trimmingCharacters(in: ["\""]) as NSString).lastPathComponent
+            active?.shownLogs.insert(end == ".aux" ? name + ".blg" : name)
         }
         guard let outputName = active?.outputPDFName, !outputName.isEmpty else { return }
         func matchesOutput(_ raw: Substring) -> Bool {
@@ -907,6 +993,7 @@ public actor BuildOrchestrator {
 
     private func emit(
         _ records: [BuildIssueRecord],
+        superseding superseded: Set<UInt64>,
         for id: BuildID,
         eventHandler: EventHandler
     ) async {
@@ -916,10 +1003,24 @@ public actor BuildOrchestrator {
         for record in records {
             guard self.active?.id == id else { return }
             let key = IssueKey(record)
-            guard self.active?.issueKeys.insert(key).inserted == true else { continue }
+            let isKnown = self.active?.issueKeys[key] != nil
+            self.active?.issueKeys[key, default: []].insert(record.sequence)
+            guard !isKnown else { continue }
             self.active?.issues.append(record)
             await eventHandler(.issue(record))
         }
+        // An issue the later run reported again stays.
+        guard !superseded.isEmpty, var keys = self.active?.issueKeys, self.active?.id == id else { return }
+        for (key, sequences) in keys where !sequences.isDisjoint(with: superseded) {
+            let remaining = sequences.subtracting(superseded)
+            keys[key] = remaining.isEmpty ? nil : remaining
+        }
+        self.active?.issueKeys = keys
+        let before = self.active?.issues ?? []
+        let issues = before.filter { keys[IssueKey($0)] != nil }
+        guard issues.count < before.count else { return }
+        self.active?.issues = issues
+        await eventHandler(.issuesReplaced(issues))
     }
 
     private func finish(
@@ -1064,9 +1165,14 @@ public actor BuildOrchestrator {
     /// child — redirects artifacts outside the live output tree or back
     /// into the source tree, and is rejected before anything is written.
     private func requireUnredirected(_ candidate: URL, relativePath: String) throws {
-        let lexical = candidate.standardizedFileURL
-        guard lexical.resolvingSymlinksInPath().path == lexical.path else {
-            throw BuildOrchestratorError.pathTraversal(relativePath)
+        // Each component by itself: a resolved path is spelled as the folder is
+        // on disk, `Chapters` where the source now says `chapters` (R12M-23).
+        var component = candidate.standardizedFileURL
+        for _ in relativePath.split(separator: "/") {
+            if (try? fileManager.attributesOfItem(atPath: component.path))?[.type] as? FileAttributeType == .typeSymbolicLink {
+                throw BuildOrchestratorError.pathTraversal(relativePath)
+            }
+            component.deleteLastPathComponent()
         }
     }
 
@@ -1182,21 +1288,6 @@ public actor BuildOrchestrator {
         try? handle.seek(toOffset: tailStart)
         guard let tail = try? handle.readToEnd() else { return false }
         return tail.range(of: Self.pdfEOF) != nil
-    }
-
-    /// Whether a latexmk settings file in `directories`, or one of the user's own, sets `$aux_dir`.
-    private static func latexmkrcUsesAuxDir(_ directories: [URL?]) -> Bool {
-        let environment = ProcessInfo.processInfo.environment
-        let home = URL(fileURLWithPath: environment["HOME"] ?? NSHomeDirectory(), isDirectory: true)
-        let config = environment["XDG_CONFIG_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) } ?? home.appendingPathComponent(".config")
-        return (directories.compactMap { $0 } + [home, config.appendingPathComponent("latexmk")]).contains { directory in
-            [".latexmkrc", "latexmkrc"].contains { name in
-                guard let text = try? String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8) else { return false }
-                return text.split(whereSeparator: \.isNewline).contains { line in
-                    line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first?.contains("$aux_dir") == true
-                }
-            }
-        }
     }
 
     /// Snapshot of a SyncTeX companion file (`.synctex.gz` / `.synctex`) taken
@@ -1477,7 +1568,8 @@ public actor BuildOrchestrator {
         var cancellationRequested: Bool
         var parser: BuildLogParser
         var issues: [BuildIssueRecord]
-        var issueKeys: Set<IssueKey>
+        /// Every record of an issue, by sequence: it stays while one of them holds.
+        var issueKeys: [IssueKey: Set<UInt64>]
         let eventHandler: EventHandler
         let outputPDFName: String
         var logUTF8Carry: [BuildLogChannel: Data] = [:]
@@ -1486,11 +1578,16 @@ public actor BuildOrchestrator {
         var latexmkMovedOutput = false
         var loggedOutputWritten = false
         /// Where the running stage's log names relative paths from.
-        var logDirectory: URL?
+        var logDirectory: LogDirectory
         /// TeX said it wrote no pages.
         var noPages = false
-        /// The PDF of the last output TeX or latexmk named in the log.
-        var reportedOutput: URL?
+        /// A TeX run ended at a fatal error: a PDF this build did not touch may be the one it was to make.
+        var lostPDF = false
+        /// The PDFs TeX and latexmk named in the log, as named and in full.
+        var reportedOutputs: [(path: String, url: URL)] = []
+        /// The documents latexmk finished, and the logs shown since the last one.
+        var latexmkRuns: [LatexmkRun] = []
+        var shownLogs: Set<String> = []
         /// latexmk said "Nothing to do", so it ran no pass.
         var latexmkUpToDate = false
     }
@@ -1509,6 +1606,68 @@ public actor BuildOrchestrator {
             line = record.line
             column = record.column
         }
+    }
+}
+
+/// A document latexmk finished: it prints `All targets (main.pdf) are
+/// up-to-date` after it built one, and after it found nothing to do.
+struct LatexmkRun: Sendable {
+    var directory: URL
+    let pdfPath: String
+    /// Where XeLaTeX's `.xdv` is, which is with the logs.
+    let auxiliaryDirectory: String?
+    /// The names of the logs whose tools ran in this build.
+    let shownLogs: Set<String>
+
+    /// The logs of the tools latexmk did not run, as its database names them.
+    /// None when the database is one of other sources: a leftover beside the
+    /// PDF, or a copy the SSH device did not refresh.
+    func logsOfSkippedTools(auxiliaryDirectory configured: String?) -> [URL] {
+        let pdf = pdfPath as NSString
+        let name = ((pdf.lastPathComponent as NSString).deletingPathExtension as NSString).appendingPathExtension("fdb_latexmk") ?? ""
+        func url(_ path: String) -> URL {
+            path.hasPrefix("/") ? URL(fileURLWithPath: path) : directory.appendingPathComponent(path)
+        }
+        let folder = auxiliaryDirectory ?? configured ?? pdf.deletingLastPathComponent
+        guard let database = try? String(contentsOf: url((folder as NSString).appendingPathComponent(name)), encoding: .utf8) else { return [] }
+        var logs: [URL] = []
+        for line in database.split(whereSeparator: \.isNewline) where line.hasPrefix("  \"") {
+            // `  "ch/a.tex" <time> <size> <md5> "<rule that makes it>"`, or `  "main.log"` alone for a file a rule made.
+            let parts = line.split(separator: "\"", omittingEmptySubsequences: false)
+            guard parts.count >= 3 else { continue }
+            let path = String(parts[1])
+            if parts.count == 3 {
+                if path.hasSuffix(".log") || path.hasSuffix(".blg"), !shownLogs.contains((path as NSString).lastPathComponent) { logs.append(url(path)) }
+            } else if parts[3].isEmpty, !path.hasPrefix("/"),
+                      let size = parts[2].split(separator: " ").dropFirst().first.flatMap({ Int64($0) }),
+                      let stamp = FileStamp.regularFile(url(path)), stamp.size != size {
+                return []
+            }
+        }
+        // BibTeX and biber ran before the last LaTeX run.
+        return logs.filter { $0.pathExtension == "blg" } + logs.filter { $0.pathExtension == "log" }
+    }
+
+    /// The folder `command`, a latexmk settings file in `directories` or one of
+    /// the user's own keeps the auxiliary files in; nil when none sets one.
+    static func auxiliaryDirectory(command: String? = nil, settingsIn directories: [URL?]) -> String? {
+        if let command, let option = command.range(of: #"-aux-?dir(ectory)?=("[^"]*"|'[^']*'|\S+)"#, options: .regularExpression) {
+            return command[option].drop { $0 != "=" }.dropFirst().trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        }
+        let environment = ProcessInfo.processInfo.environment
+        let home = URL(fileURLWithPath: environment["HOME"] ?? NSHomeDirectory(), isDirectory: true)
+        let config = environment["XDG_CONFIG_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) } ?? home.appendingPathComponent(".config")
+        for directory in directories.compactMap({ $0 }) + [home, config.appendingPathComponent("latexmk")] {
+            for name in [".latexmkrc", "latexmkrc"] {
+                guard let text = try? String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8) else { continue }
+                for line in text.split(whereSeparator: \.isNewline) {
+                    let code = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+                    guard let setting = code.range(of: "$aux_dir") else { continue }
+                    return code[setting.upperBound...].prefix { $0 != ";" }.trimmingCharacters(in: CharacterSet(charactersIn: " \t='\""))
+                }
+            }
+        }
+        return nil
     }
 }
 

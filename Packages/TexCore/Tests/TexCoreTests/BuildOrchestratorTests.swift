@@ -734,6 +734,29 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: manualPDF), Data("manual".utf8))
     }
 
+    /// R12M-23: the folders an earlier build made keep their spelling when a
+    /// source folder or the main file is renamed only in letter case.
+    func testARenameInLetterCaseOnlyKeepsLiveBuildsWorking() async throws {
+        let fixture = try Fixture(liveSourcePath: "main.tex")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        guard FileManager.default.fileExists(atPath: fixture.resolved("MAIN.tex").path) else { throw XCTSkip("the disk tells letter case apart") }
+        try FileManager.default.createDirectory(at: fixture.resolved("Chapters"), withIntermediateDirectories: true)
+        try Data("chapter".utf8).write(to: fixture.resolved("Chapters/one.tex"))
+        func build(_ target: BuildTarget) async throws -> BuildArtifactDisposition {
+            let orchestrator = BuildOrchestrator(executor: FakeExecutor(
+                behaviors: [.success(chunks: [], pdf: Data("%PDF-live".utf8))], pdfPath: target.outputPDFPath
+            ))
+            try await orchestrator.select(target: target, pipeline: .singlePass(.latexmk))
+            return try await orchestrator.build(id: try BuildID(rawValue: "case")).artifactDisposition
+        }
+        let first = try await build(fixture.target)
+        XCTAssertEqual(first, .replacedWithSuccessfulPDF)
+        XCTAssertEqual(rename(fixture.resolved("Chapters").path, fixture.resolved("chapters").path), 0)
+        XCTAssertEqual(rename(fixture.resolved("main.tex").path, fixture.resolved("Main.tex").path), 0)
+        let renamed = try await build(try BuildTarget.live(projectRoot: fixture.root, sourcePath: "Main.tex"))
+        XCTAssertEqual(renamed, .replacedWithSuccessfulPDF)
+    }
+
     func testBuildDirectorySetupFailureClearsActiveForRetry() async throws {
         let fixture = try Fixture(liveSourcePath: "manuscript/main.tex")
         // A regular file where a directory must be created.
@@ -1325,6 +1348,80 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(stacked[1].line, 9)
     }
 
+    /// R12M-10, 11, 18, 19 and 20: logs of the real tools, read in one piece
+    /// and in small chunks, and with the lines cut as each TeX cuts them. The
+    /// Rust `build-core` reads the same `Fixtures/build-log/cases.json`.
+    func testLogsOfTheRealToolsLeaveTheRightIssues() throws {
+        struct Cases: Decodable {
+            struct Case: Decodable {
+                let name: String, log: String, issues: [Issue]
+                let file: String?, wraps: Bool?
+            }
+            struct Issue: Decodable, Equatable {
+                var severity: String, message: String, file: String?, line: Int?
+                init(_ record: BuildIssueRecord) {
+                    (severity, message, file, line) = (record.severity.rawValue, record.message, record.file, record.line)
+                }
+                init(from decoder: any Decoder) throws {
+                    var fields = try decoder.unkeyedContainer()
+                    severity = try fields.decode(String.self)
+                    message = try fields.decode(String.self)
+                    file = try fields.decodeIfPresent(String.self)
+                    line = try fields.decodeIfPresent(Int.self)
+                }
+            }
+            let cases: [Case]
+        }
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        let data = try Data(contentsOf: root.appendingPathComponent("Fixtures/build-log/cases.json"))
+        for test in try JSONDecoder().decode(Cases.self, from: data).cases {
+            func issues(_ log: Data, chunk: Int) -> [Cases.Issue] {
+                var parser = BuildLogParser(projectRoot: URL(fileURLWithPath: "/work/project"))
+                var records: [BuildIssueRecord] = []
+                if test.file != nil {
+                    records = parser.readLogFile(log)
+                } else {
+                    for start in stride(from: 0, to: log.count, by: chunk) {
+                        records += parser.consume(log[start..<min(start + chunk, log.count)], channel: .standardOutput)
+                    }
+                    records += parser.finish()
+                }
+                let superseded = parser.takeSuperseded()
+                var seen: [Cases.Issue] = []
+                for record in records where !superseded.contains(record.sequence) && !seen.contains(Cases.Issue(record)) {
+                    seen.append(Cases.Issue(record))
+                }
+                return seen
+            }
+            let log = Data(test.log.utf8)
+            for chunk in [log.count, 1, 61] { XCTAssertEqual(issues(log, chunk: chunk), test.issues, "\(test.name), chunks of \(chunk)") }
+            guard test.wraps == true else { continue }
+            for tex in ["pdfTeX", "XeTeX", "LuaTeX"] {
+                let log = test.log.replacingOccurrences(of: "This is pdfTeX", with: "This is \(tex)")
+                let cut = log.split(separator: "\n", omittingEmptySubsequences: false).map { line -> Data in
+                    if line.hasPrefix("This is ") { return Data(line.utf8) }
+                    var pieces = [Data()]
+                    var width = 0
+                    for scalar in line.unicodeScalars {
+                        let bytes = Array(String(scalar).utf8)
+                        // pdfTeX counts bytes and cuts between any two, XeTeX counts characters, LuaTeX bytes of whole characters.
+                        for part in tex == "pdfTeX" ? bytes.map({ [$0] }) : [bytes] {
+                            let step = tex == "XeTeX" ? 1 : part.count
+                            if width + step > 79 { pieces.append(Data()); width = 0 }
+                            pieces[pieces.count - 1].append(contentsOf: part)
+                            width += step
+                        }
+                    }
+                    return Data(pieces.joined(separator: Data("\n".utf8)))
+                }
+                // The end of a message on the next line stays there.
+                let places = issues(Data(cut.joined(separator: Data("\n".utf8))), chunk: 61).map { "\($0.severity) \($0.file ?? "-"):\($0.line ?? 0)" }
+                XCTAssertEqual(places, test.issues.map { "\($0.severity) \($0.file ?? "-"):\($0.line ?? 0)" }, "\(test.name), cut by \(tex)")
+            }
+        }
+    }
+
     /// R11M-25: a warning that ends "on input line N" links to that line.
     func testWarningOnInputLineCarriesItsLine() {
         let root = URL(fileURLWithPath: "/repo", isDirectory: true)
@@ -1508,6 +1605,144 @@ final class BuildOrchestratorTests: XCTestCase {
             XCTAssertEqual(failure, elsewhere
                 ? .processError("Build succeeded, but output was written to build/main.pdf instead of main.pdf.") : nil, reported)
         }
+    }
+
+    /// R12M-08: a command may build several documents, and find this one up to
+    /// date. Only a PDF older than its own sources is the wrong paper.
+    func testABuildOfAnotherDocumentKeepsAnUpToDatePDF() async throws {
+        let nothingToDo = "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (%@) are up-to-date\n"
+        func upToDate(_ pdf: String) -> String { nothingToDo.replacingOccurrences(of: "%@", with: pdf) }
+        // Files with their age in seconds; the source is 100 and its PDF 50 seconds old.
+        for (name, folder, files, log, elsewhere) in [
+            ("another document was built", "", ["supplement.pdf": 0], "Output written on supplement.pdf (1 page, 8 bytes).\n", nil),
+            ("both are up to date", "", ["supplement.pdf": 40], upToDate("main.pdf") + upToDate("supplement.pdf"), nil),
+            ("latexmk -cd names the folder", "sub/", ["main.pdf": 500],
+             "Latexmk: Changing directory to 'sub/'\n" + upToDate("main.pdf") + "Latexmk: Undoing directory change\n", nil),
+            ("the command changed to the folder", "sub/", ["main.pdf": 500], upToDate("main.pdf"), nil),
+            ("copied from the build folder", "", ["build/main.pdf": 50], upToDate("build/main.pdf"), nil),
+            ("the source is newer than the PDF", "", ["main.tex": 10, "paper.pdf": 0], "Output written on paper.pdf (1 page, 8 bytes).\n", "paper.pdf"),
+            ("this document died without a PDF", "", ["supplement.pdf": 0],
+             "!  ==> Fatal error occurred, no output PDF file produced!\nOutput written on supplement.pdf (1 page, 8 bytes).\n", "supplement.pdf"),
+            ("a chapter is newer than the PDF", "", ["main.fls": 50, "ch/a.tex": 10, "paper.pdf": 0], "Output written on paper.pdf (1 page, 8 bytes).\n", "paper.pdf"),
+            ("the new PDF went to another folder", "", ["main.tex": 10, "build/main.pdf": 0], "Output written on build/main.pdf (1 page, 8 bytes).\n", "build/main.pdf"),
+        ] as [(String, String, [String: Double], String, String?)] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("BuildOrchestratorTests-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let now = Date()
+            for (path, age) in [folder + "main.tex": 100, folder + "main.pdf": 50].merging(files, uniquingKeysWith: { $1 }) {
+                let url = root.appendingPathComponent(path)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let text = path.hasSuffix(".fls") ? "PWD /x\nINPUT ch/a.tex\nOUTPUT main.pdf\n" : path.hasSuffix("main.pdf") && elsewhere == nil && folder.isEmpty ? "%PDF-main" : "%PDF-\(path)"
+                try Data(text.utf8).write(to: url)
+                try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: url.path)
+            }
+            let target = try BuildTarget(projectRoot: root, sourcePath: folder + "main.tex", outputPDFPath: folder + "main.pdf", declaredGeneratedPaths: [folder + "main.pdf"])
+            let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [.success(chunks: [chunk(log)], pdf: nil)]))
+            let authority = try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "Test-approved custom build")
+            try await orchestrator.select(target: target, pipeline: .custom(try LoginShellCommandPlan(shellExecutable: "/bin/sh", command: "make", authority: authority)))
+            let failure: BuildOrchestratorError?
+            do { _ = try await orchestrator.build(id: try BuildID(rawValue: "two")); failure = nil } catch { failure = error as? BuildOrchestratorError }
+            XCTAssertEqual(failure, elsewhere.map { .processError("Build succeeded, but output was written to \($0) instead of main.pdf.") }, name)
+        }
+    }
+
+    /// R12M-09: latexmk does not run a tool whose files did not change; its last
+    /// log says what is still wrong. The log of another state of the sources is
+    /// not read, and one whose tool ran is not read twice.
+    func testLogsOfToolsLatexmkSkippedKeepTheirIssues() async throws {
+        let citation = "LaTeX Warning: Citation `k' on page 1 undefined on input line 3."
+        let nothingToDo = "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n"
+        let blg = "This is BibTeX, Version 0.99d (TeX Live 2023/Debian)\nRepeated entry---line 2 of file refs.bib\n(There was 1 error message)\n"
+        let both = ["Repeated entry", "(There was 1 error message)", citation]
+        for (name, folder, sourceSize, stage, log, expected) in [
+            ("nothing to do", "", 6, .latexmk, nothingToDo, both),
+            ("the logs lie in $aux_dir", "aux/", 6, .latexmk, nothingToDo, both),
+            ("XeLaTeX names the folder of the logs", "aux/", 6, .latexmkXeLaTeX,
+             "Latexmk: All targets (aux/main.xdv main.pdf) are up-to-date\n", both),
+            ("BibTeX was skipped", "", 6, .latexmk,
+             "This is pdfTeX, Version 3.14 (TeX Live 2023)\n(./main.tex)\nTranscript written on main.log.\nLatexmk: All targets (main.pdf) are up-to-date\n", Array(both.prefix(2))),
+            ("latexmk went by way of DVI", "", 6, .latexmk, nothingToDo.replacingOccurrences(of: "(main.pdf)", with: "(main.dvi main.ps main.pdf)"), both),
+            ("logs of other sources", "", 7, .latexmk, nothingToDo, []),
+        ] as [(String, String, Int, BuildToolStage, String, [String])] {
+            let fixture = try Fixture()
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            try Data("%PDF-old".utf8).write(to: fixture.outputURL)
+            if !folder.isEmpty { try Data("$aux_dir = 'aux';\n".utf8).write(to: fixture.root.appendingPathComponent(".latexmkrc")) }
+            let logs = fixture.root.appendingPathComponent(folder)
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            for (file, text) in [
+                "main.fdb_latexmk": """
+                # Fdb version 4
+                ["bibtex \(folder)main"] 1766560000 "\(folder)main.aux" "\(folder)main.bbl" "\(folder)main" 1766560000 0
+                  "\(folder)main.aux" 1766560000 90 c0ffee "pdflatex"
+                  (generated)
+                  "\(folder)main.bbl"
+                  "\(folder)main.blg"
+                ["pdflatex"] 1766560000 "main.tex" "main.pdf" "main" 1766560000 0
+                  "main.tex" 1766560000 \(sourceSize) c0ffee ""
+                  (generated)
+                  "\(folder)main.aux"
+                  "\(folder)main.log"
+
+                """,
+                "main.log": "This is pdfTeX, Version 3.14 (TeX Live 2023)\n(./main.tex\nPackage: natbib 2010/09/13 (error messages)\n\n\(citation)\n\n)\n",
+                "main.blg": blg,
+            ] { try Data(text.utf8).write(to: logs.appendingPathComponent(file)) }
+            let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [.success(chunks: [chunk(log)], pdf: nil)]))
+            try await orchestrator.select(target: fixture.target, pipeline: .singlePass(stage))
+            let outcome = try await orchestrator.build(id: try BuildID(rawValue: "again"))
+            XCTAssertEqual(outcome.issues.map(\.message), expected, name)
+            XCTAssertEqual(outcome.issues.map(\.file), expected.map { $0 == citation ? "main.tex" : $0 == both[0] ? "refs.bib" : nil }, name)
+        }
+    }
+
+    /// R12M-09: `cd sub && latexmk main.tex` finds nothing to do for the paper in
+    /// `sub`; the logs of another `main.tex`, in the project folder, are not its.
+    func testLogsOfAnotherPaperAreNotRead() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        for (folder, line) in [("", 3), ("sub/", 5)] {
+            let directory = fixture.root.appendingPathComponent(folder)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for (file, text) in [
+                "main.tex": "source", "main.pdf": "%PDF-\(line)",
+                "main.fdb_latexmk": "# Fdb version 4\n[\"pdflatex\"] 0 \"main.tex\" \"main.pdf\" \"main\" 0 0\n  \"main.tex\" 0 6 c0ffee \"\"\n  (generated)\n  \"main.log\"\n",
+                "main.log": "This is pdfTeX, Version 3.14 (TeX Live 2023)\n(./main.tex\n\nLaTeX Warning: Reference `r' on page 1 undefined on input line \(line).\n\n)\n",
+            ] { try Data(text.utf8).write(to: directory.appendingPathComponent(file)) }
+            // Both papers were built before.
+            let pdf = directory.appendingPathComponent("main.pdf").path
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: pdf)
+        }
+        let target = try BuildTarget(projectRoot: fixture.root, sourcePath: "sub/main.tex", outputPDFPath: "sub/main.pdf", declaredGeneratedPaths: ["sub/main.pdf"])
+        let log = chunk("Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n")
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [.success(chunks: [log], pdf: nil)]))
+        let authority = try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "Test-approved custom build")
+        let command = try LoginShellCommandPlan(shellExecutable: "/bin/sh", command: "cd sub && latexmk -pdf main.tex", authority: authority)
+        try await orchestrator.select(target: target, pipeline: .custom(command))
+        let outcome = try await orchestrator.build(id: try BuildID(rawValue: "sub"))
+        XCTAssertEqual(outcome.issues.map { "\($0.file ?? "-"):\($0.line ?? 0)" }, ["sub/main.tex:5"])
+    }
+
+    /// R12M-10: the build ends with what the last run of the document said, and
+    /// the window that follows the events shows the same.
+    func testIssuesOfAnEarlierRunAreReplaced() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        func run(_ lines: [Int]) -> BuildProcessOutput {
+            chunk("This is pdfTeX, Version 3.14 (TeX Live 2023)\n(./main.tex\n\n"
+                + lines.map { "LaTeX Warning: Reference `r\($0)' on page 1 undefined on input line \($0).\n\n" }.joined()
+                + ")\nTranscript written on main.log.\n")
+        }
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+            .success(chunks: [run([3, 4, 5]), chunk("This is BibTeX, Version 0.99d\nWarning--empty year in k\n(There was 1 warning)\n"), run([4, 9])],
+                     pdf: Data("%PDF-new".utf8)),
+        ]))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.latexmk))
+        let recorder = EventRecorder()
+        let outcome = try await orchestrator.build(id: try BuildID(rawValue: "runs"), eventHandler: { await recorder.append($0) })
+        XCTAssertEqual(outcome.issues.map(\.line), [4, nil, 9])
+        let shown = await recorder.shownIssues()
+        XCTAssertEqual(shown, outcome.issues)
     }
 
     /// R11M-09 with the installed latexmk: a LuaLaTeX run that prints no
@@ -1877,6 +2112,13 @@ private actor FakeExecutor: BuildProcessExecuting {
 private actor EventRecorder {
     private var events: [BuildEvent] = []
     func append(_ event: BuildEvent) { events.append(event) }
+    /// The issues a window that follows the events ends with.
+    func shownIssues() -> [BuildIssueRecord] {
+        events.reduce(into: []) { shown, event in
+            if case let .issue(issue) = event { shown.append(issue) }
+            if case let .issuesReplaced(issues) = event { shown = issues }
+        }
+    }
     func logSequences() -> [UInt64] {
         events.compactMap {
             if case let .log(entry) = $0 { return entry.sequence }

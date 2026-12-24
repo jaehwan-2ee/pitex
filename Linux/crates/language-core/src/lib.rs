@@ -846,6 +846,13 @@ pub struct LanguageFileSnapshot {
     /// `\bibliography{…}` / `\addbibresource{…}` targets as written.
     #[serde(rename = "bibliographyResources", default)]
     pub bibliography_resources: Vec<String>,
+    /// The branches of each `\if…\else…\fi`: TeX runs one of them.
+    #[serde(rename = "conditionalBranches", default)]
+    pub conditional_branches: Vec<Vec<SourceRange>>,
+    /// Labels exist that no `\label{key}` in the text shows: a macro makes
+    /// them from its arguments, or another document does (`xr`).
+    #[serde(rename = "definesHiddenLabels", default)]
+    pub defines_hidden_labels: bool,
 }
 
 impl LanguageFileSnapshot {
@@ -870,7 +877,7 @@ impl LanguageFileSnapshot {
         dialect: TeXDialect,
     ) -> Result<Self, LanguageCoreError> {
         let revision = SnapshotRevision::new(source_id.to_string(), revision, source)?;
-        let parsed = language_parser::parse(source_id, source, dialect)?;
+        let parsed = language_parser::parse(source_id, source, dialect, false)?;
         let mut minimap_ranges = parsed.minimap;
         minimap_ranges.sort_by(|a, b| {
             (a.range.utf8_offset, a.range.utf8_length, a.kind.raw_value()).cmp(&(
@@ -891,6 +898,8 @@ impl LanguageFileSnapshot {
             minimap_ranges,
             diagnostics: parsed.diagnostics,
             bibliography_resources: parsed.bibliography_resources,
+            conditional_branches: parsed.conditional_branches,
+            defines_hidden_labels: parsed.defines_hidden_labels,
         })
     }
 
@@ -1032,12 +1041,14 @@ impl ProjectLanguageIndex {
                 });
             }
         }
-        for (key, definitions) in &labels {
-            if definitions.len() > 1 {
-                result.push(LanguageDiagnostic::DuplicateLabel {
-                    key: key.clone(),
-                    definitions: definitions.clone(),
-                });
+        for (key, definitions) in labels.iter().filter(|(_, definitions)| definitions.len() > 1) {
+            let clashing: Vec<SourceLocation> = definitions
+                .iter()
+                .filter(|one| definitions.iter().any(|other| other != *one && !self.are_alternatives(other, one)))
+                .cloned()
+                .collect();
+            if !clashing.is_empty() {
+                result.push(LanguageDiagnostic::DuplicateLabel { key: key.clone(), definitions: clashing });
             }
         }
         for (key, definitions) in &citations {
@@ -1052,8 +1063,9 @@ impl ProjectLanguageIndex {
         sorted_label_uses.sort_by(|a, b| language_parser::key_location_order(a, b));
         // Labels that packages write to the .aux (lastpage) never appear in source.
         const PACKAGE_LABELS: &[&str] = &["LastPage", "LastPages", "VeryLastPage"];
+        let hidden_labels = self.snapshots.values().any(|s| s.defines_hidden_labels);
         for (key, location) in sorted_label_uses {
-            if !labels.contains_key(&key) && !PACKAGE_LABELS.contains(&key.as_str()) {
+            if !hidden_labels && !labels.contains_key(&key) && !PACKAGE_LABELS.contains(&key.as_str()) {
                 result.push(LanguageDiagnostic::MissingLabel {
                     key,
                     use_location: location,
@@ -1108,6 +1120,20 @@ impl ProjectLanguageIndex {
             result.push(LanguageDiagnostic::IncludeCycle(cycle));
         }
         result
+    }
+
+    /// Whether TeX runs at most one of two definitions: they are in
+    /// different branches of one conditional.
+    fn are_alternatives(&self, a: &SourceLocation, b: &SourceLocation) -> bool {
+        let Some(snapshot) = self.snapshots.get(&a.source_id).filter(|_| a.source_id == b.source_id) else {
+            return false;
+        };
+        snapshot.conditional_branches.iter().any(|branches| {
+            let branch = |at: &SourceLocation| {
+                branches.iter().position(|r| (r.utf8_offset..r.end_utf8_offset()).contains(&at.range.utf8_offset))
+            };
+            matches!((branch(a), branch(b)), (Some(first), Some(second)) if first != second)
+        })
     }
 
     pub fn completions(&self, prefix: &str) -> Vec<LanguageCompletion> {
@@ -1342,7 +1368,7 @@ impl LanguageIndex {
     /// The `@entry` records of a .bib text — the sidebar and `\cite` key
     /// source, without tokenizing the file like `LanguageFileSnapshot`.
     pub fn bibliography_entries(source: &str) -> Vec<BibTeXEntry> {
-        language_parser::parse("bibliography", source, TeXDialect::Bibtex)
+        language_parser::parse("bibliography", source, TeXDialect::Bibtex, false)
             .map(|parsed| parsed.bibliography)
             .unwrap_or_default()
     }
@@ -1380,7 +1406,40 @@ mod language_parser {
         pub minimap: Vec<MinimapRange>,
         pub diagnostics: Vec<LanguageDiagnostic>,
         pub bibliography_resources: Vec<String>,
+        pub conditional_branches: Vec<Vec<SourceRange>>,
+        pub defines_hidden_labels: bool,
     }
+
+    /// Commands whose `label=` option is a `\label`. Any other command's is
+    /// not: TikZ prints the one of `\node[label=above:A]`.
+    const LABEL_OPTION_COMMANDS: &[&str] = &[
+        "lstinputlisting", "LTXinputExample", "tcbox", "tcbitem", "tcbincludegraphics", "ctable", "frame",
+    ];
+
+    /// Environments whose `label=` option is no `\label`: enumitem's item marks
+    /// (`\begin{itemize}[label=--]`), the frame titles of fancyvrb and minted, and
+    /// TikZ pictures. Any other name may be a listing, a box or a theorem, whose
+    /// environments a paper names itself, often in another file.
+    const PRINTED_LABEL_ENVIRONMENTS: &[&str] = &[
+        "itemize", "itemize*", "enumerate", "enumerate*", "description", "description*", "tasks",
+        "Verbatim", "Verbatim*", "BVerbatim", "LVerbatim", "minted",
+        "tikzpicture", "scope", "tikzcd", "circuitikz", "forest", "axis", "semilogxaxis", "semilogyaxis",
+        "loglogaxis", "polaraxis", "ternaryaxis", "smithchart", "groupplot",
+    ];
+
+    /// Commands after which a `\ref` may name a label the sources never show:
+    /// tcolorbox's theorems build theirs from an argument, `xr` reads another document's.
+    const LABEL_MAKERS: &[&str] = &[
+        "externaldocument", "externalcitedocument", "zexternaldocument",
+        "newtcbtheorem", "renewtcbtheorem", "NewTcbTheorem", "RenewTcbTheorem", "ProvideTcbTheorem", "DeclareTcbTheorem",
+    ];
+
+    /// Declarations of boxes and listings, whose options may hold `label=#2`.
+    const BOX_DECLARATIONS: &[&str] = &[
+        "lstnewenvironment", "newtcolorbox", "renewtcolorbox", "newtcblisting", "renewtcblisting", "newtcbox", "renewtcbox",
+        "NewTColorBox", "RenewTColorBox", "ProvideTColorBox", "DeclareTColorBox",
+        "NewTCBListing", "RenewTCBListing", "ProvideTCBListing", "DeclareTCBListing",
+    ];
 
     pub fn key_location_order(
         lhs: &(String, SourceLocation),
@@ -1398,14 +1457,30 @@ mod language_parser {
             ))
     }
 
-    pub fn parse(source_id: &str, source: &str, dialect: TeXDialect) -> Result<Parsed, LanguageCoreError> {
+    /// `reads_inactive` also records what `\iffalse … \fi` hides from TeX.
+    pub fn parse(
+        source_id: &str,
+        source: &str,
+        dialect: TeXDialect,
+        reads_inactive: bool,
+    ) -> Result<Parsed, LanguageCoreError> {
         match dialect {
             TeXDialect::Bibtex => parse_bibtex(source_id, source),
-            TeXDialect::Latex => parse_latex(source_id, source),
+            TeXDialect::Latex => parse_latex(source_id, source, reads_inactive),
         }
     }
 
-    fn parse_latex(source_id: &str, source: &str) -> Result<Parsed, LanguageCoreError> {
+    /// The `\iffalse` branch around the scan: its end and how much was
+    /// recorded before it.
+    struct Inactive {
+        end: usize,
+        references: usize,
+        outline: usize,
+        minimap: usize,
+        diagnostics: usize,
+    }
+
+    fn parse_latex(source_id: &str, source: &str, reads_inactive: bool) -> Result<Parsed, LanguageCoreError> {
         let bytes = source.as_bytes();
         let mut result = Parsed {
             outline: Vec::new(),
@@ -1415,12 +1490,29 @@ mod language_parser {
             minimap: Vec::new(),
             diagnostics: Vec::new(),
             bibliography_resources: Vec::new(),
+            conditional_branches: Vec::new(),
+            defines_hidden_labels: false,
         };
         let mut custom_verbatim: Vec<String> = Vec::new();
         // (start, end) of the verbatim body after the options of its `\begin`.
         let mut verbatim_body: Option<(usize, usize)> = None;
+        // Environments of `\newlist`, whose `label=` is an item mark.
+        let mut custom_lists: Vec<String> = Vec::new();
+        // The open conditionals: their finished branches and where the current one starts.
+        let mut conditionals: Vec<(Vec<SourceRange>, usize)> = Vec::new();
+        let mut inactive: Option<Inactive> = None;
         let mut index = 0usize;
-        while index < bytes.len() {
+        while index < bytes.len() || inactive.is_some() {
+            if let Some(skipped) = inactive.as_ref().filter(|skipped| index >= skipped.end) {
+                // Files named there stay in the project; nothing else counts.
+                result.references.truncate(skipped.references);
+                result.outline.truncate(skipped.outline);
+                result.minimap.truncate(skipped.minimap);
+                result.diagnostics.truncate(skipped.diagnostics);
+                index = skipped.end;
+                inactive = None;
+                verbatim_body = None;
+            }
             if let Some((_, end)) = verbatim_body.filter(|&(start, _)| index >= start) {
                 verbatim_body = None;
                 if index < end {
@@ -1477,6 +1569,7 @@ mod language_parser {
                     | "edef" | "xdef" | "let"
             ) {
                 index = skip_definition(index, bytes);
+                result.defines_hidden_labels = result.defines_hidden_labels || makes_label(&bytes[command_start..index], &custom_lists);
                 continue;
             }
             if command == "hyperref" {
@@ -1521,11 +1614,38 @@ mod language_parser {
                 let reference_command = range_command || CompletionContextDetector::REFERENCE_COMMANDS.contains(&command);
                 let citation_command = !reference_command && CompletionContextDetector::CITATION_COMMANDS.contains(&command);
                 if !reference_command && !citation_command {
-                    let mut opt_at = index;
-                    if opt_at < bytes.len() && bytes[opt_at] == b'*' {
-                        opt_at += 1;
+                    if inactive.is_none() && opens_conditional(bytes, command_start, command) {
+                        if command == "iffalse" && !reads_inactive {
+                            inactive = inactive_end(bytes, index).map(|end| Inactive {
+                                end,
+                                references: result.references.len(),
+                                outline: result.outline.len(),
+                                minimap: result.minimap.len(),
+                                diagnostics: result.diagnostics.len(),
+                            });
+                        }
+                        conditionals.push((Vec::new(), index));
+                    } else if inactive.is_none() && matches!(command, "else" | "or" | "fi") {
+                        if let Some((branches, start)) = conditionals.last_mut() {
+                            branches.push(SourceRange::new(*start as i64, (command_start - *start) as i64)?);
+                            *start = index;
+                        }
+                        if command == "fi" {
+                            result
+                                .conditional_branches
+                                .extend(conditionals.pop().map(|(branches, _)| branches).filter(|b| b.len() > 1));
+                        }
+                    } else if command == "newlist" {
+                        custom_lists.extend(group_after(index, bytes).map(|g| trimmed(&group_text(bytes, g.0, g.1)).to_string()));
+                    } else if LABEL_MAKERS.contains(&command)
+                        || BOX_DECLARATIONS.contains(&command) && makes_label(&bytes[index..skip_definition(index, bytes)], &custom_lists)
+                    {
+                        result.defines_hidden_labels = true;
                     }
-                    collect_option_labels(bytes, opt_at, &mut result)?;
+                    if LABEL_OPTION_COMMANDS.contains(&command) {
+                        let star = usize::from(bytes.get(index) == Some(&b'*'));
+                        collect_option_labels(bytes, index + star, true, &mut result)?;
+                    }
                     continue;
                 }
                 (reference_command, citation_command)
@@ -1616,6 +1736,8 @@ mod language_parser {
                         range: command_range,
                     });
                 }
+                // The body of a definition the parser does not know (`\newcommandx`).
+                "label" if value.contains('#') => result.defines_hidden_labels = true,
                 "bibliography" | "addbibresource" => {
                     result.bibliography_resources.extend(keys);
                 }
@@ -1629,7 +1751,7 @@ mod language_parser {
                     let options_end = if verbatim && !same_line {
                         index
                     } else {
-                        collect_option_labels(bytes, index, &mut result)?
+                        collect_option_labels(bytes, index, !prints_label(&value, &custom_lists), &mut result)?
                     };
                     if verbatim {
                         if let Some(end) = super::find_verbatim_end(bytes, options_end, &value) {
@@ -1657,6 +1779,8 @@ mod language_parser {
             minimap: Vec::new(),
             diagnostics: Vec::new(),
             bibliography_resources: Vec::new(),
+            conditional_branches: Vec::new(),
+            defines_hidden_labels: false,
         };
         let mut index = 0usize;
         while index < bytes.len() {
@@ -2085,12 +2209,132 @@ mod language_parser {
         byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r'
     }
 
+    /// Whether the text of a definition holds a command or an option that makes a label.
+    /// The options of a list, a picture or `\node` hold none, as in document text.
+    fn makes_label(definition: &[u8], custom_lists: &[String]) -> bool {
+        let (mut index, mut printed_end) = (0, 0);
+        while index < definition.len() {
+            let start = index;
+            while index < definition.len() && is_letter(definition[index]) {
+                index += 1;
+            }
+            if index == start {
+                index += 1;
+                continue;
+            }
+            let word = std::str::from_utf8(&definition[start..index]).unwrap_or("");
+            let is_command = start > 0 && definition[start - 1] == b'\\';
+            if is_command && matches!(word, "label" | "newlabel" | "externaldocument") {
+                return true;
+            }
+            let environment = if is_command && word == "begin" { group_after(index, definition) } else { None };
+            if !is_command && word == "label" {
+                while index < definition.len() && is_whitespace(definition[index]) {
+                    index += 1;
+                }
+                if start >= printed_end && definition.get(index) == Some(&b'=') {
+                    return true;
+                }
+            } else if let Some((from, to, end)) = environment {
+                if prints_label(trimmed(&group_text(definition, from, to)), custom_lists) {
+                    printed_end = printed_end.max(skip_optional_arguments(end, definition));
+                }
+            } else if !is_command || !LABEL_OPTION_COMMANDS.contains(&word) {
+                printed_end = printed_end.max(skip_optional_arguments(index, definition));
+            }
+        }
+        false
+    }
+
+    /// Whether the `label=` option of environment `name` is no `\label`.
+    fn prints_label(name: &str, custom_lists: &[String]) -> bool {
+        PRINTED_LABEL_ENVIRONMENTS.contains(&name) || custom_lists.iter().any(|list| list == name)
+    }
+
+    /// Whether the control word `name` at `start` starts a conditional that a
+    /// `\fi` ends. `\iff` is a relation; a word before two groups
+    /// (`\ifthenelse{…}{…}{…}`) and etoolbox's `\ifdefempty\x{…}{…}` take
+    /// arguments. In doubt this says no: a block that ends too early hides less.
+    fn opens_conditional(bytes: &[u8], start: usize, name: &str) -> bool {
+        if !name.starts_with("if")
+            || matches!(name, "iff" | "ifundef")
+            || name.starts_with("ifdef") && name != "ifdefined"
+        {
+            return false;
+        }
+        let end = start + 1 + name.len();
+        let before_group = bytes[end..].iter().find(|b| !is_whitespace(**b)) == Some(&b'{');
+        let takes_arguments = name != "iffalse"
+            && before_group
+            && group_after(end, bytes).map_or(true, |first| group_after(first.2, bytes).is_some());
+        !takes_arguments && !is_operand(bytes, start)
+    }
+
+    /// Whether the control word at `start` is only named there, not run:
+    /// `\newif\ifdraft`, `\let\ifdraft\iffalse`, `\ifx\ifdraft\iftrue`.
+    fn is_operand(bytes: &[u8], start: usize) -> bool {
+        let mut end = start;
+        for distance in 1..=2 {
+            while end > 0 && (is_whitespace(bytes[end - 1]) || bytes[end - 1] == b'=') {
+                end -= 1;
+            }
+            let mut word = end;
+            while word > 0 && (is_letter(bytes[word - 1]) || bytes[word - 1] == b'@') {
+                word -= 1;
+            }
+            if word == 0 || word == end || bytes[word - 1] != b'\\' {
+                return false;
+            }
+            match &bytes[word..end] {
+                b"let" | b"ifx" => return true,
+                b"newif" | b"ifdefined" | b"string" | b"endcsname" => return distance == 1,
+                _ => end = word - 1,
+            }
+        }
+        false
+    }
+
+    /// Where the branch of an `\iffalse` whose name ends at `start` ends: at
+    /// its `\else` or `\fi`. None without a `\fi`: a stray `\iffalse` hides
+    /// nothing. TeX looks at control words alone here, in verbatim text too.
+    fn inactive_end(bytes: &[u8], start: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut alternative = None;
+        let mut index = start;
+        while index < bytes.len() {
+            if bytes[index] == b'%' {
+                while index < bytes.len() && bytes[index] != b'\n' && bytes[index] != b'\r' {
+                    index += 1;
+                }
+                continue;
+            }
+            index += 1;
+            if bytes[index - 1] != b'\\' {
+                continue;
+            }
+            let command = index - 1;
+            while index < bytes.len() && is_letter(bytes[index]) {
+                index += 1;
+            }
+            match std::str::from_utf8(&bytes[command + 1..index]).unwrap_or("") {
+                "" => index += 1,
+                "fi" if depth == 0 => return Some(alternative.unwrap_or(command)),
+                "fi" => depth -= 1,
+                "else" if depth == 0 => alternative = alternative.or(Some(command)),
+                name if opens_conditional(bytes, command, name) => depth += 1,
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Scans consecutive `[...]` optional argument lists starting at `start`
-    /// and records any `label=<key>` / `label={<key>}` entries as
+    /// and, when `defines`, records any `label=<key>` / `label={<key>}` entries as
     /// `ReferenceKind::Label` definitions with the exact key span.
     fn collect_option_labels(
         bytes: &[u8],
         start: usize,
+        defines: bool,
         result: &mut Parsed,
     ) -> Result<usize, LanguageCoreError> {
         let mut cursor = start;
@@ -2193,7 +2437,7 @@ mod language_parser {
                     if let Some(eq_at) = eq {
                         let key_text = text(bytes, entry_start, eq_at);
                         let key_name = trimmed(&key_text);
-                        if key_name == "label" {
+                        if defines && key_name == "label" {
                             let mut vs = eq_at + 1;
                             let mut ve = q;
                             while vs < ve && is_whitespace(bytes[vs]) {
@@ -2213,11 +2457,11 @@ mod language_parser {
                                 }
                             }
                             let val = text(bytes, vs, ve);
-                            if !val.is_empty()
-                                && !val.contains('#')
-                                && !val.contains('\\')
-                                && !val.contains(',')
-                                && !val.chars().any(char::is_whitespace)
+                            // tabularray's `label=none` makes no label, and a
+                            // mark such as `$-$` or `--` is none.
+                            if val != "none"
+                                && val.chars().any(char::is_alphanumeric)
+                                && !val.chars().any(|c| "#\\,$".contains(c) || c.is_whitespace())
                             {
                                 let range = SourceRange::new(vs as i64, (ve - vs) as i64)?;
                                 result.references.push(ReferenceRecord::new(

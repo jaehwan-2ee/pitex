@@ -267,8 +267,9 @@ fn a_host_with_a_remote_command_still_runs_commands() {
     assert!(terminal.contains("'-o' 'RemoteCommand=none'"), "{terminal}");
 }
 
-/// What ssh says last is why it failed: not the first line of a changed
-/// host key's warning box or of a login banner.
+/// What ssh or the device says last is why a command failed: not the first
+/// line of a changed host key's warning box or of a login banner, nor the
+/// line tar closes with (R12M-33).
 #[cfg(unix)]
 #[test]
 fn an_ssh_failure_names_its_reason() {
@@ -285,10 +286,14 @@ fn an_ssh_failure_names_its_reason() {
                   ***************************************************\n\
                   alice@lab: Permission denied (publickey).\n";
     let plain = "ssh: connect to host lab port 22: Connection refused\n";
-    for (index, (stderr, reason)) in [
-        (changed_key, "Host key verification failed."),
-        (banner, "alice@lab: Permission denied (publickey)."),
-        (plain, "ssh: connect to host lab port 22: Connection refused"),
+    let full = "*  University cluster. Authorised use only.  *\nmkdir: cannot create directory 'x': Disk quota exceeded\n";
+    let tar = "tar: a.tex: Cannot open: Permission denied\ntar: Exiting with failure status due to previous errors\n";
+    for (index, (status, stderr, reason)) in [
+        (255, changed_key, "Could not connect over SSH: Host key verification failed."),
+        (255, banner, "Could not connect over SSH: alice@lab: Permission denied (publickey)."),
+        (255, plain, "Could not connect over SSH: ssh: connect to host lab port 22: Connection refused"),
+        (1, full, "mkdir: cannot create directory 'x': Disk quota exceeded"),
+        (2, tar, "tar: a.tex: Cannot open: Permission denied"),
     ]
     .into_iter()
     .enumerate()
@@ -296,12 +301,12 @@ fn an_ssh_failure_names_its_reason() {
         let text = directory.join(&format!("stderr-{index}"));
         write(&text, stderr);
         let executable = directory.join(&format!("ssh-{index}"));
-        write_test_executable(&executable, &format!("#!/bin/sh\ncat {} >&2\nexit 255\n", SshClient::quote(text.to_str().unwrap())), 0o700);
+        write_test_executable(&executable, &format!("#!/bin/sh\ncat {} >&2\nexit {status}\n", SshClient::quote(text.to_str().unwrap())), 0o700);
         let mut client = SshClient::new(SshConnection::new("lab", "lab", None, None, None));
         client.ssh_executable = executable;
         client.control_directory = None;
         let client = transport(client);
-        assert_eq!(client.check().unwrap_err().to_string(), format!("Could not connect over SSH: {reason}"));
+        assert_eq!(client.check().unwrap_err().to_string(), reason);
     }
 }
 
@@ -880,7 +885,8 @@ fn a_login_profile_that_prints_leaves_git_output_alone() {
 /// Git on the device reaches the remote with the ssh command git itself
 /// would use there — `GIT_SSH_COMMAND`, else `core.sshCommand` (a deploy
 /// key), else `GIT_SSH`, else `ssh` — still in batch mode, with quoted
-/// values and spaces intact.
+/// values and spaces intact. `plink` has its own batch option, and a
+/// "simple" ssh takes none.
 #[cfg(unix)]
 #[test]
 fn git_on_the_device_uses_the_ssh_command_git_would_pick() {
@@ -890,7 +896,7 @@ fn git_on_the_device_uses_the_ssh_command_git_would_pick() {
     let log = directory.join("ssh.log");
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
-    for name in ["ssh", "deploy-ssh", "env-ssh", "plain ssh"] {
+    for name in ["ssh", "deploy-ssh", "env-ssh", "plain ssh", "plink"] {
         write_test_executable(
             &bin.join(name),
             &format!(
@@ -906,30 +912,40 @@ fn git_on_the_device_uses_the_ssh_command_git_would_pick() {
     let home = directory.join("home");
     let path = format!("export PATH={quoted_bin}:$PATH\n");
     let deploy = format!("{quoted_bin}/deploy-ssh -i '/k/my key'");
+    let plink = format!("\"{}/plink\" -i /k/key.ppk", bin.display());
+    let git_ssh = |name: &str| format!("{path}export GIT_SSH={}\n", SshClient::quote(bin.join(name).to_str().unwrap()));
+    let batch = "|-o|BatchMode=yes|";
+    // Profile, `core.sshCommand`, `ssh.variant`, the expected start and options.
     let cases = [
-        (format!("{path}export GIT_SSH_COMMAND=\"{quoted_bin}/env-ssh -F '/k/a b'\"\n"), true, "env-ssh|-F|/k/a b|"),
-        (path.clone(), true, "deploy-ssh|-i|/k/my key|"),
-        (format!("{path}export GIT_SSH={}\n", SshClient::quote(bin.join("plain ssh").to_str().unwrap())), false, "plain ssh|"),
-        (path.clone(), false, "ssh|"),
+        (format!("{path}export GIT_SSH_COMMAND=\"{quoted_bin}/env-ssh -F '/k/a b'\"\n"), deploy.as_str(), "", "env-ssh|-F|/k/a b|", batch),
+        (path.clone(), &deploy, "", "deploy-ssh|-i|/k/my key|", batch),
+        (git_ssh("plain ssh"), "", "", "plain ssh|", batch),
+        (path.clone(), "", "", "ssh|", batch),
+        (path.clone(), &plink, "", "plink|-i|/k/key.ppk|", "|-batch|"),
+        (git_ssh("plink"), "", "", "plink|", "|-batch|"),
+        (path.clone(), "deploy-ssh", "simple", "deploy-ssh|", ""),
     ];
-    for (profile, configured, expected) in cases {
+    for (profile, command, variant, expected, options) in cases {
         let _ = std::fs::remove_file(&log);
         write(&home.join(".bash_profile"), &profile);
-        if configured {
-            git_in(&repo, &["config", "core.sshCommand", &deploy]);
-        } else {
-            let _ = Command::new("git").args(["config", "--unset", "core.sshCommand"]).current_dir(&repo).status();
+        for (key, value) in [("core.sshCommand", command), ("ssh.variant", variant)] {
+            if value.is_empty() {
+                let _ = Command::new("git").args(["config", "--unset", key]).current_dir(&repo).status();
+            } else {
+                git_in(&repo, &["config", key, value]);
+            }
         }
         let Some(client) = login_shell_client(&directory, &home) else { return };
         let result = client.run_git(repo.to_str().unwrap(), &["ls-remote".into(), "origin".into()]).unwrap();
         assert_ne!(result.status, 0);
         let used = read(&log).unwrap_or_default();
         let reached = |line: &&str| {
-            line.starts_with(expected)
-                && line.contains("|-o|BatchMode=yes|")
-                && line.ends_with("|git@example.invalid|git-upload-pack 'me/paper.git'")
+            let rest = line.strip_prefix(expected).and_then(|rest| {
+                format!("|{rest}").strip_suffix("|git@example.invalid|git-upload-pack 'me/paper.git'").map(str::to_owned)
+            });
+            rest.is_some_and(|rest| if options.is_empty() { rest.is_empty() } else { format!("{rest}|").contains(options) })
         };
-        assert!(used.lines().any(|line| reached(&line)), "expected {expected:?} in {used:?}");
+        assert!(used.lines().any(|line| reached(&line)), "expected {expected:?} {options:?} in {used:?}");
     }
 }
 

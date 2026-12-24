@@ -1281,7 +1281,7 @@ impl AppState {
     /// on Windows by holding its folder open, and Windows refuses to rename
     /// a folder that has an open one below it, so the project is watched
     /// again only once the operation ends, whatever came of it (R11W-07).
-    fn run_file_op<T: Send + 'static>(
+    pub(crate) fn run_file_op<T: Send + 'static>(
         &mut self,
         background: bool,
         moves: bool,
@@ -1535,13 +1535,19 @@ impl AppState {
         let active_moved = self.model.adopt_moved_paths(moves);
         self.move_kept_editors(moves);
         // A tab the model could not rebind (another tab holds the new name)
-        // keeps its draft under the old name.
+        // keeps its draft under the old name. After a case-only rename
+        // Windows resolves both names to one file, so it says nothing.
         let kept: Vec<PathBuf> = self
             .model
             .open_documents
             .iter()
             .map(|url| standardize(url.clone()))
-            .filter(|url| moves.iter().any(|(old, _)| url.starts_with(standardize(old.clone()))))
+            .filter(|url| {
+                moves.iter().any(|(old, new)| {
+                    let old = standardize(old.clone());
+                    old != standardize(new.clone()) && url.starts_with(old)
+                })
+            })
             .collect();
         if !kept.is_empty() {
             let names: Vec<String> = kept
@@ -1597,7 +1603,7 @@ impl AppState {
         self.attach_session(session);
     }
 
-    /// Reads the closed `.tex` files and plans the reference updates on a
+    /// Reads the closed `.tex`, `.cls` and `.sty` files and plans the reference updates on a
     /// worker, then asks; the prompt re-checks each file before it writes.
     fn offer_reference_updates(&self, moves: Vec<(PathBuf, PathBuf)>) {
         let Some(root) = self.model.project_url.clone() else {
@@ -1631,7 +1637,7 @@ impl AppState {
                         .map(|f| workspace_ops::relative_posix_path(f, &root).unwrap_or_else(|| f.display().to_string()))
                         .collect();
                     st.toast(&format!(
-                        "References in {} keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma in a list.",
+                        "References in {} keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma, a space or an = this command does not take.",
                         names.join(", ")
                     ));
                 }
@@ -2530,7 +2536,7 @@ impl AppState {
                 .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .collect();
             self.toast(&format!(
-                "Not inserted: {}. TeX cannot read a file name with %, #, a brace or a backslash, or a bibliography name with a comma.",
+                "Not inserted: {}. TeX cannot read a file name with %, #, a brace or a backslash, or a bibliography name with a comma or a space.",
                 names.join(", ")
             ));
         }

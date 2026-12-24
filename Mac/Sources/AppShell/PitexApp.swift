@@ -1288,7 +1288,9 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// File → Save As…: writes the active document to a chosen path. When the
-    /// destination lives inside the project it becomes the active document.
+    /// destination lives inside the project it becomes the active document,
+    /// and on SSH it alone is uploaded: the original keeps its text on the
+    /// device and its unsaved edits in its tab (R12M-01).
     func saveAs() async {
         guard !isClosing, documentSnapshot != nil else { return }
         let context = projectGeneration
@@ -1305,6 +1307,15 @@ final class WorkspaceModel: ObservableObject {
         await editor?.flushPendingChanges()
         guard origin.matches(generation: projectGeneration, snapshot: documentSnapshot), !isClosing,
               let snapshot = documentSnapshot else { return }
+        if remote != nil, let root = projectURL, (try? Self.relativePath(for: url, root: root)) == snapshot.path {
+            // Its own name is a Save of this document, refused when the file here changed meanwhile.
+            if let problem = await persistDirtySessions(onlyPaths: [snapshot.path.rawValue]) {
+                showSaveFailure(problem)
+            } else {
+                await uploadSavedAs(url)
+            }
+            return
+        }
         do {
             await MirrorWrites.shared.enter()
             let written = Result { try snapshot.text.write(to: url, atomically: true, encoding: .utf8) }
@@ -1318,7 +1329,7 @@ final class WorkspaceModel: ObservableObject {
                     projectFiles.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
                 }
                 await activateDocument(url)
-                if remote != nil { await saveAll() }
+                if remote != nil { await uploadSavedAs(url) }
             }
         } catch {
             guard projectGeneration == context else { return }
@@ -1326,8 +1337,13 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    private func uploadSavedAs(_ url: URL) async {
+        if let problem = await uploadDiskEdits([url]) { showRemoteSaveFailure(problem) }
+        refreshGit()
+    }
+
     /// The editor an edit command changes; none while a commit diff covers it, so no hidden document is edited.
-    private var editableTextView: NSTextView? {
+    var editableTextView: NSTextView? {
         guard gitDiff == nil, let textView = environment?.editor.textView,
               textView.isEditable, !textView.hasMarkedText() else { return nil }
         return textView
@@ -1639,14 +1655,16 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// R6M-05: defense-in-depth clamp so opening a single file never widens
-    /// the project root up to the home folder or filesystem root.
+    /// the project root up to the home folder, a whole drive (R12M-56) or the
+    /// filesystem root.
     private nonisolated static func clampedProjectRoot(resolved: URL, selectedFile: URL) -> URL {
         let resolvedDir = resolved.standardizedFileURL
         let selectedDir = selectedFile.deletingLastPathComponent().standardizedFileURL
         if resolvedDir == selectedDir { return resolvedDir }
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
         let resolvedPath = resolvedDir.path
-        if resolvedPath == "/" || resolvedPath == home.path || home.path.hasPrefix(resolvedPath + "/") {
+        if resolvedPath == "/" || resolvedPath == home.path || home.path.hasPrefix(resolvedPath + "/")
+            || !resolvedPath.hasPrefix(home.path + "/") && FileStamp.crossesVolumeRoot(from: resolvedDir, to: resolvedDir) {
             return selectedDir
         }
         return resolvedDir
@@ -1800,10 +1818,9 @@ final class WorkspaceModel: ObservableObject {
             // Only a file of this project activates; opening anything else
             // would reload the workspace and stop the agent.
             coordinator.openFile = { [weak self] url, line in
-                guard let self else { return }
-                // The agent may report /private/tmp/... for a project opened as /tmp/...
-                let target = url.resolvingSymlinksInPath()
-                guard let file = self.projectFile(resolvedTo: target) else { return }
+                // The agent may report /private/tmp/... for a project opened as /tmp/..., or a Korean
+                // name composed where the disk has it decomposed (R12M-43).
+                guard let self, let file = self.matchingProjectFile(for: url) else { return }
                 Task {
                     await self.activateDocument(file)
                     // A newer load can overtake this one: jump only in the file asked for.
@@ -2615,6 +2632,19 @@ final class WorkspaceModel: ObservableObject {
         )
     }
 
+    /// R12M-31: before an SSH project may close without uploading, its
+    /// unsaved text goes to the local copy, where the next Save uploads it
+    /// from. While that fails the window stays open, and a quit with it, so
+    /// the text and its recovery copy remain.
+    private func mayCloseWithoutUploading(problem: String) async -> Bool {
+        await flushEditors()
+        if let unsaved = await persistDirtySessions() {
+            showSaveFailure(unsaved)
+            return false
+        }
+        return confirmCloseWithoutUploading(problem: problem)
+    }
+
     /// R6M-27: when an SSH device is unreachable on close/quit, let the user
     /// bypass the failed upload instead of trapping the window open. Non-active
     /// / headless invocations keep the workspace open without blocking on modal UI.
@@ -2643,11 +2673,11 @@ final class WorkspaceModel: ObservableObject {
         defer { isClosing = false }
         if savingRemote {
             if let problem = await agent?.stopForRemoteClose() {
-                if !confirmCloseWithoutUploading(problem: problem) {
+                if await !mayCloseWithoutUploading(problem: problem) {
                     return
                 }
             } else if let problem = await saveRemoteSources() {
-                if !confirmCloseWithoutUploading(problem: problem) {
+                if await !mayCloseWithoutUploading(problem: problem) {
                     return
                 }
             }
@@ -2714,11 +2744,11 @@ final class WorkspaceModel: ObservableObject {
         var succeeded = false
         defer { if !keepFrozen || !succeeded { isClosing = false } }
         if let problem = await agent?.stopForRemoteClose() {
-            if !confirmCloseWithoutUploading(problem: problem) {
+            if await !mayCloseWithoutUploading(problem: problem) {
                 return false
             }
         } else if let problem = await saveRemoteSources() {
-            if !confirmCloseWithoutUploading(problem: problem) {
+            if await !mayCloseWithoutUploading(problem: problem) {
                 return false
             }
         }
@@ -2749,11 +2779,11 @@ final class WorkspaceModel: ObservableObject {
             defer { self.isClosing = false; self.closeTask = nil }
             if self.remote != nil, self.projectURL != nil {
                 if let problem = await self.agent?.stopForRemoteClose() {
-                    if !self.confirmCloseWithoutUploading(problem: problem) {
+                    if await !self.mayCloseWithoutUploading(problem: problem) {
                         return nil as UUID?
                     }
                 } else if let problem = await self.saveRemoteSources() {
-                    if !self.confirmCloseWithoutUploading(problem: problem) {
+                    if await !self.mayCloseWithoutUploading(problem: problem) {
                         return nil as UUID?
                     }
                 }
@@ -6048,10 +6078,12 @@ final class WorkspaceModel: ObservableObject {
             let liveRecorder = (try? Self.relativePath(for: main, root: root)).map {
                 root.appendingPathComponent(Self.livePDFPath(forSourcePath: $0.rawValue)).deletingPathExtension().appendingPathExtension("fls")
             }
+            // R12M-24: an SSH project's builds run on the device, whose folders may exist here too.
+            let onDevice = remote != nil
             do {
                 let (report, recorder) = try await Task.detached(priority: .userInitiated) {
                     var resolver = TeXProjectResolver()
-                    let found = resolver.submissionInputs(for: main, recorders: liveRecorder.map { [$0] } ?? [])
+                    let found = resolver.submissionInputs(for: main, recorders: liveRecorder.map { [$0] } ?? [], onDevice: onDevice)
                     let report = try SubmissionBundle.export(
                         root: root,
                         main: main,

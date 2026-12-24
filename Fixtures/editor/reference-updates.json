@@ -1,0 +1,432 @@
+{
+ "comment": "What renaming or moving `move[0]` to `move[1]` changes in main.tex (`source`). `files` are the project's other files (default: move[0]); a move[0] that is not among them is a folder. `expected` defaults to `source`; `unwritable` says that a reference keeps the old name because TeX cannot read the new one. Run by WorkspaceFileOperationsTests (Swift) and workspace_ops.rs (Rust).",
+ "cases": [
+  {
+   "name": "addplot table",
+   "source": "\\addplot table {data/x.dat};\n",
+   "move": [
+    "data/x.dat",
+    "data/run 1.dat"
+   ],
+   "expected": "\\addplot table {data/run 1.dat};\n"
+  },
+  {
+   "name": "addplot options before and after table",
+   "source": "\\addplot+[red, mark options={fill=white}] table[x=a, y expr={\\thisrow{b}*[2]}] {data/x.dat};\n",
+   "move": [
+    "data/x.dat",
+    "data/run 1.dat"
+   ],
+   "expected": "\\addplot+[red, mark options={fill=white}] table[x=a, y expr={\\thisrow{b}*[2]}] {data/run 1.dat};\n"
+  },
+  {
+   "name": "addplot3 over several lines",
+   "source": "\\addplot3\n  [surf]\n  table\n  [x index=0]\n  {data/x.dat};\n",
+   "move": [
+    "data/x.dat",
+    "data/run 1.dat"
+   ],
+   "expected": "\\addplot3\n  [surf]\n  table\n  [x index=0]\n  {data/run 1.dat};\n"
+  },
+  {
+   "name": "addplot graphics",
+   "source": "\\addplot[forget plot] graphics[xmin=0,xmax=1] {img/heat};\n",
+   "move": [
+    "img/heat.png",
+    "img/heat map.png"
+   ],
+   "expected": "\\addplot[forget plot] graphics[xmin=0,xmax=1] {img/heat map};\n"
+  },
+  {
+   "name": "addplot graphics through graphicspath",
+   "source": "\\graphicspath{{img/}}\n\\addplot graphics {heat};\n",
+   "move": [
+    "img/heat.png",
+    "img/map.png"
+   ],
+   "expected": "\\graphicspath{{img/}}\n\\addplot graphics {map};\n"
+  },
+  {
+   "name": "addplot file",
+   "source": "\\addplot file {data/x.dat};\n",
+   "move": [
+    "data/x.dat",
+    "data/y.dat"
+   ],
+   "expected": "\\addplot file {data/y.dat};\n"
+  },
+  {
+   "name": "other plots and table data in place name no file",
+   "source": "\\addplot coordinates {(0,0) (1,1)};\n\\addplot {x^2};\n\\addplot table {\ndata/a 1\ndata/b 2\n};\n\\addplot table[row sep=\\\\] {x y\\\\ 1 2\\\\};\n",
+   "move": [
+    "data",
+    "runs"
+   ],
+   "files": [
+    "data/a 1",
+    "data/x.dat"
+   ]
+  },
+  {
+   "name": "pgfplotstabletypeset with nested options",
+   "source": "\\pgfplotstabletypeset[columns/a/.style={column name={\\textbf{A [m]}}}]{data/x.dat}\n",
+   "move": [
+    "data/x.dat",
+    "data/run 1.dat"
+   ],
+   "expected": "\\pgfplotstabletypeset[columns/a/.style={column name={\\textbf{A [m]}}}]{data/run 1.dat}\n"
+  },
+  {
+   "name": "pgfplotstableread",
+   "source": "\\pgfplotstableread[col sep=comma]{data/x.dat}\\loaded\n",
+   "move": [
+    "data/x.dat",
+    "data/run 1.dat"
+   ],
+   "expected": "\\pgfplotstableread[col sep=comma]{data/run 1.dat}\\loaded\n"
+  },
+  {
+   "name": "a file named inside options",
+   "source": "\\pgfplotstabletypeset[columns/a/.style={column name={\\includegraphics{img/a}}}]{data/x.dat}\n",
+   "move": [
+    "img/a.png",
+    "img/b.png"
+   ],
+   "expected": "\\pgfplotstabletypeset[columns/a/.style={column name={\\includegraphics{img/b}}}]{data/x.dat}\n"
+  },
+  {
+   "name": "loadglsentries",
+   "source": "\\loadglsentries[main]{gloss}\n",
+   "move": [
+    "gloss.tex",
+    "my terms.tex"
+   ],
+   "expected": "\\loadglsentries[main]{my terms}\n"
+  },
+  {
+   "name": "local class",
+   "source": "\\documentclass[11pt]{thesis}\n",
+   "move": [
+    "thesis.cls",
+    "my thesis.cls"
+   ],
+   "expected": "\\documentclass[11pt]{my thesis}\n"
+  },
+  {
+   "name": "class of a class",
+   "source": "\\LoadClass{base}\n",
+   "move": [
+    "base.cls",
+    "cls/base.cls"
+   ],
+   "expected": "\\LoadClass{cls/base}\n"
+  },
+  {
+   "name": "a class of TeX is not the folder with its name",
+   "source": "\\documentclass{beamer}\n\\usepackage{listings}\n",
+   "move": [
+    "beamer",
+    "slides"
+   ],
+   "files": [
+    "beamer/intro.txt"
+   ]
+  },
+  {
+   "name": "usepackage and RequirePackage",
+   "source": "\\RequirePackage{local}\n\\usepackage[a]{amsmath, local}\n",
+   "move": [
+    "local.sty",
+    "sty/local.sty"
+   ],
+   "expected": "\\RequirePackage{sty/local}\n\\usepackage[a]{amsmath, sty/local}\n"
+  },
+  {
+   "name": "IfFileExists and the input it guards",
+   "source": "\\IfFileExists{opt.tex}{\\input{opt}}{none}\n",
+   "move": [
+    "opt.tex",
+    "extra.tex"
+   ],
+   "expected": "\\IfFileExists{extra.tex}{\\input{extra}}{none}\n"
+  },
+  {
+   "name": "InputIfFileExists and includestandalone",
+   "source": "\\InputIfFileExists{fig/a}{}{}\n\\includestandalone[mode=buildnew]{fig/a}\n",
+   "move": [
+    "fig/a.tex",
+    "fig/b.tex"
+   ],
+   "expected": "\\InputIfFileExists{fig/b}{}{}\n\\includestandalone[mode=buildnew]{fig/b}\n"
+  },
+  {
+   "name": "csvsimple",
+   "source": "\\csvreader[head to column names]{data/a.csv}{}{\\name}\n\\csvautotabular{data/a.csv}\n\\csvautobooklongtable[separator=tab]{data/a.csv}\n",
+   "move": [
+    "data/a.csv",
+    "data/b.csv"
+   ],
+   "expected": "\\csvreader[head to column names]{data/b.csv}{}{\\name}\n\\csvautotabular{data/b.csv}\n\\csvautobooklongtable[separator=tab]{data/b.csv}\n"
+  },
+  {
+   "name": "bibliographystyle and VerbatimInput",
+   "source": "\\bibliographystyle{mine}\n\\VerbatimInput{mine.bst}\n",
+   "move": [
+    "mine.bst",
+    "bst/mine.bst"
+   ],
+   "expected": "\\bibliographystyle{bst/mine}\n\\VerbatimInput{bst/mine.bst}\n"
+  },
+  {
+   "name": "a space bibliography cannot read",
+   "source": "\\bibliography{refs}\n",
+   "move": [
+    "refs.bib",
+    "my refs.bib"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "a space bibliography list cannot read",
+   "source": "\\bibliography{other, refs}\n",
+   "move": [
+    "refs.bib",
+    "my refs.bib"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "a space bibliographystyle cannot read",
+   "source": "\\bibliographystyle{mine}\n",
+   "move": [
+    "mine.bst",
+    "my own.bst"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "a space usepackage cannot read",
+   "source": "\\usepackage{local}\n",
+   "move": [
+    "local.sty",
+    "my local.sty"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "a space RequirePackage cannot read",
+   "source": "\\RequirePackage{local}\n",
+   "move": [
+    "local.sty",
+    "my local.sty"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "a space VerbatimInput cannot read",
+   "source": "\\VerbatimInput{notes.txt}\n",
+   "move": [
+    "notes.txt",
+    "my notes.txt"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "a space csvreader cannot read",
+   "source": "\\csvreader{a.csv}{}{\\csvcoli}\n",
+   "move": [
+    "a.csv",
+    "a 1.csv"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "a comma csvautotabular cannot read",
+   "source": "\\csvautotabular{a.csv}\n",
+   "move": [
+    "a.csv",
+    "run,1.csv"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "an equals sign csvautotabular cannot read, but csvreader can",
+   "source": "\\csvautotabular{a.csv}\n\\csvreader{a.csv}{}{\\csvcoli}\n",
+   "move": [
+    "a.csv",
+    "lr=1.csv"
+   ],
+   "expected": "\\csvautotabular{a.csv}\n\\csvreader{lr=1.csv}{}{\\csvcoli}\n",
+   "unwritable": true
+  },
+  {
+   "name": "a comma includepdf cannot read",
+   "source": "\\includepdf[pages=-]{img/a.pdf}\n",
+   "move": [
+    "img/a.pdf",
+    "img/a,b.pdf"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "a space addplot file cannot read",
+   "source": "\\addplot file {a.dat};\n",
+   "move": [
+    "a.dat",
+    "a 1.dat"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "a folder with a space bibliography cannot read",
+   "source": "\\bibliography{bib/refs}\n\\includegraphics{bib/cover}\n",
+   "move": [
+    "bib",
+    "my bib"
+   ],
+   "files": [
+    "bib/refs.bib",
+    "bib/cover.png"
+   ],
+   "expected": "\\bibliography{bib/refs}\n\\includegraphics{my bib/cover}\n",
+   "unwritable": true
+  },
+  {
+   "name": "addbibresource reads a space",
+   "source": "\\addbibresource{refs.bib}\n",
+   "move": [
+    "refs.bib",
+    "my refs.bib"
+   ],
+   "expected": "\\addbibresource{my refs.bib}\n"
+  },
+  {
+   "name": "a bibliography name that has a space already",
+   "source": "\\usepackage{biblatex}\n\\bibliography{my refs}\n",
+   "move": [
+    "my refs.bib",
+    "bib/my refs.bib"
+   ],
+   "expected": "\\usepackage{biblatex}\n\\bibliography{bib/my refs}\n"
+  },
+  {
+   "name": "brace-less input",
+   "source": "\\input chapters/intro \n\\input chapters/intro.tex % c\n\\input chapters/intro\\par\n{\\input chapters/intro }\n",
+   "move": [
+    "chapters/intro.tex",
+    "chapters/opening.tex"
+   ],
+   "expected": "\\input chapters/opening \n\\input chapters/opening.tex % c\n\\input chapters/opening\\par\n{\\input chapters/opening }\n"
+  },
+  {
+   "name": "brace-less input takes braces for a space",
+   "source": "\\input chapters/intro\n\\input \"chapters/intro\"\n",
+   "move": [
+    "chapters/intro.tex",
+    "chapters/the start.tex"
+   ],
+   "expected": "\\input {chapters/the start}\n\\input {chapters/the start}\n"
+  },
+  {
+   "name": "brace-less input takes braces for new Hangul",
+   "source": "\\input intro\n",
+   "move": [
+    "intro.tex",
+    "서론.tex"
+   ],
+   "expected": "\\input {서론}\n"
+  },
+  {
+   "name": "brace-less input keeps its Hangul",
+   "source": "\\input 장/하나\n",
+   "move": [
+    "장/하나.tex",
+    "장/둘.tex"
+   ],
+   "expected": "\\input 장/둘\n"
+  },
+  {
+   "name": "quoted brace-less input keeps its quotes",
+   "source": "\\input \"old part/one\"\n",
+   "move": [
+    "old part/one.tex",
+    "part/one.tex"
+   ],
+   "expected": "\\input \"part/one\"\n"
+  },
+  {
+   "name": "brace-less input that is printed or commented out",
+   "source": "% \\input chapters/intro\n\\verb|\\input chapters/intro|\n\\begin{verbatim}\n\\input chapters/intro\n\\end{verbatim}\n\\input chapters/introduction\n",
+   "move": [
+    "chapters/intro.tex",
+    "chapters/opening.tex"
+   ]
+  },
+  {
+   "name": "brace-less input cannot read a percent sign",
+   "source": "\\input intro\n",
+   "move": [
+    "intro.tex",
+    "50% intro.tex"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "brackets in a braced option",
+   "source": "\\includegraphics[alt={a [b] c}]{img/plot}\n\\includegraphics[width=1cm, alt={see ] or [}]{img/plot}\n",
+   "move": [
+    "img/plot.png",
+    "img/chart.png"
+   ],
+   "expected": "\\includegraphics[alt={a [b] c}]{img/chart}\n\\includegraphics[width=1cm, alt={see ] or [}]{img/chart}\n"
+  },
+  {
+   "name": "a dotted figure name in braces",
+   "source": "\\includegraphics{{img/fig.v1}.pdf}\n\\includegraphics[page=1]{{img/fig.v1}}\n",
+   "move": [
+    "img/fig.v1.pdf",
+    "img/new name.v2.pdf"
+   ],
+   "expected": "\\includegraphics{{img/new name.v2}.pdf}\n\\includegraphics[page=1]{{img/new name.v2}}\n"
+  },
+  {
+   "name": "an import keeps both halves when one cannot change",
+   "source": "\\import{chapters/}{intro}\n",
+   "move": [
+    "chapters/intro.tex",
+    "parts/50% intro.tex"
+   ],
+   "unwritable": true
+  },
+  {
+   "name": "a figure leaves its graphicspath folder",
+   "source": "\\graphicspath{{figs/}}\n\\includegraphics{plot}\n\\includegraphics[width=1cm]{plot.pdf}\n",
+   "move": [
+    "figs/plot.pdf",
+    "img/plot.pdf"
+   ],
+   "expected": "\\graphicspath{{figs/}}\n\\includegraphics{../img/plot}\n\\includegraphics[width=1cm]{../img/plot.pdf}\n"
+  },
+  {
+   "name": "a figure leaves its graphicspath folder under a new name",
+   "source": "\\graphicspath{{figs/}}\n\\includegraphics{plot}\n\\includegraphics[width=1cm]{plot.pdf}\n",
+   "move": [
+    "figs/plot.pdf",
+    "my plot.pdf"
+   ],
+   "expected": "\\graphicspath{{figs/}}\n\\includegraphics{../my plot}\n\\includegraphics[width=1cm]{../my plot.pdf}\n"
+  },
+  {
+   "name": "a folder leaves its graphicspath folder",
+   "source": "\\graphicspath{{figs/}}\n\\includegraphics{sub/plot}\n\\includegraphics[width=1cm]{sub/plot.pdf}\n",
+   "move": [
+    "figs/sub",
+    "other"
+   ],
+   "files": [
+    "figs/sub/plot.pdf"
+   ],
+   "expected": "\\graphicspath{{figs/}}\n\\includegraphics{../other/plot}\n\\includegraphics[width=1cm]{../other/plot.pdf}\n"
+  }
+ ]
+}

@@ -81,7 +81,11 @@ mod native {
     }
     // The documented bibliography interchange normalizes input to NFD and
     // UTF-8 output to NFC. In particular \p{L} excludes decomposed accent marks.
-    fn normalize(text: &str, compose: bool) -> Result<String, String> {
+    pub(crate) fn normalize(text: &str, compose: bool) -> Result<String, String> {
+        // ICU rejects an empty buffer: the source and the result share an address.
+        if text.is_empty() {
+            return Ok(String::new());
+        }
         let source = text.encode_utf16().collect::<Vec<_>>();
         let mut status = 0;
         let normalizer = unsafe {
@@ -478,6 +482,8 @@ mod native {
                 regex("(?=.)", "é😊", false, Some("-")).unwrap(),
                 (true, Some("-e-\u{301}-😊".into()))
             );
+            assert_eq!(regex("e+", "", false, Some("-")).unwrap(), (false, Some(String::new())));
+            assert_eq!(regex("[ae]", "area", false, Some("")).unwrap(), (true, Some("r".into())));
             assert!(
                 regex(r"\Q\g{1}(?'name')\E", r"\g{1}(?'name')", false, None)
                     .unwrap()
@@ -506,7 +512,7 @@ mod native {
     }
 }
 #[cfg(pitex_native_icu)]
-pub(super) use native::{regex, Collator};
+pub(super) use native::{normalize, regex, Collator};
 
 #[cfg(not(pitex_native_icu))]
 pub(super) struct Collator;
@@ -518,6 +524,10 @@ impl Collator {
     pub(super) fn key(&self, _: &str) -> Vec<u8> {
         unreachable!("a collator cannot be created without ICU")
     }
+}
+#[cfg(not(pitex_native_icu))]
+pub(super) fn normalize(_: &str, _: bool) -> Result<String, String> {
+    Err("System ICU is unavailable for bibliography normalization".into())
 }
 #[cfg(not(pitex_native_icu))]
 pub(super) fn regex(

@@ -307,18 +307,26 @@ public enum AgentMarkdown {
     private static func splitCells(_ line: Bytes) -> [Bytes] {
         let row = strippedRow(line)
         var cells: [Bytes] = []
-        var start = 0, inCode = false, escaped = false
-        for (i, b) in row.enumerated() {
+        var start = 0, i = 0, escaped = false
+        var budget = Budget()
+        while i < row.count {
+            let b = row[i]
             if b == backslash, !escaped {
                 escaped = true
+                i += 1
                 continue
             }
-            if b == backtick { inCode.toggle() }
-            if b == pipe, !escaped, !inCode {
+            if b == backtick, !escaped {
+                // A code span keeps its pipes; an unmatched run is text.
+                i = codeSpan(row, i, &budget)?.1 ?? i + run(row, from: i, of: backtick)
+                continue
+            }
+            if b == pipe, !escaped {
                 cells.append(Array(row[start..<i]))
                 start = i + 1
             }
             escaped = false
+            i += 1
         }
         cells.append(Array(row[start...]))
         return cells
@@ -644,9 +652,9 @@ public enum AgentMarkdown {
         let count = min(run(b, from: i, of: c), 3)
         guard i + count < b.count, !isSpace(b[i + count]), c != underscore || i == 0 || !isAlnum(b[i - 1]),
               budget.fuel > 0 else { return nil }
-        var j = i + count + 1
+        var j = i + count
         while j < b.count {
-            // Delimiters inside a code span do not close.
+            // Delimiters inside a code span do not close, also one the content starts with (R12M-41).
             if b[j] == backtick, case let (_, next)? = codeSpan(b, j, &budget) {
                 j = next
                 continue
@@ -657,7 +665,7 @@ public enum AgentMarkdown {
             }
             let close = run(b, from: j, of: c)
             let after = j + close
-            if close == count, !isSpace(b[j - 1]), c != underscore || after >= b.count || !isAlnum(b[after]) {
+            if close == count, j > i + count, !isSpace(b[j - 1]), c != underscore || after >= b.count || !isAlnum(b[after]) {
                 budget.fuel -= j - i
                 let inner = nested(Array(b[(i + count)..<j]), &budget)
                 switch count {
@@ -753,15 +761,21 @@ public enum AgentMarkdown {
         if path.isEmpty || path.contains("://") || ["mailto:", "javascript:", "data:"].contains(where: { lower.hasPrefix($0) }) {
             return .unsupported
         }
-        let file = (path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appendingPathComponent(path)).standardizedFileURL
         func inside(_ file: URL, _ root: URL) -> Bool {
             let base = root.standardizedFileURL.path
             return file.path.hasPrefix(base.hasSuffix("/") ? base : base + "/")
         }
-        guard inside(file, root) || inside(file.resolvingSymlinksInPath(), root.resolvingSymlinksInPath()) else {
-            return .unsupported
+        func projectFile(_ path: String) -> URL? {
+            let file = (path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appendingPathComponent(path)).standardizedFileURL
+            return inside(file, root) || inside(file.resolvingSymlinksInPath(), root.resolvingSymlinksInPath()) ? file : nil
         }
-        return .file(file, line: line)
+        // Models percent-encode file names (`my%20file.tex`); a file really named so still comes first.
+        var file = projectFile(path)
+        if let decoded = path.removingPercentEncoding, decoded != path, let named = projectFile(decoded),
+           !(file.map { FileManager.default.fileExists(atPath: $0.path) } ?? false) {
+            file = named
+        }
+        return file.map { .file($0, line: line) } ?? .unsupported
     }
 
     /// `main.tex:12`, `main.tex:12:3` and `main.tex#L12` → (`main.tex`, 12);

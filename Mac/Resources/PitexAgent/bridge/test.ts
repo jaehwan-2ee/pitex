@@ -18,7 +18,7 @@ import "./usage-test.ts";
 import "./branch-test.ts";
 
 import { forceKillPlan, stopChild } from "./acp-adapter.ts";
-import { createAdapter } from "./adapter.ts";
+import { createAdapter, windowsSystemProgram } from "./adapter.ts";
 import { parseRecord, redactSecrets } from "./jsonrpc.ts";
 import {
   appendUserMessage,
@@ -267,7 +267,7 @@ test("bridge sources do not read credential files", () => {
 
 test("stop force-kills a child that ignores the graceful signal", async () => {
   assert.deepEqual(forceKillPlan(4242, "win32"), {
-    command: "taskkill",
+    command: windowsSystemProgram("taskkill.exe"),
     args: ["/PID", "4242", "/T", "/F"],
   });
   assert.deepEqual(forceKillPlan(4242, "linux"), { signal: "SIGKILL" });
@@ -292,6 +292,12 @@ test("stop force-kills a child that ignores the graceful signal", async () => {
   await stopChild(child, 50);
   assert.ok(child.exitCode !== null || child.signalCode !== null);
   if (process.platform !== "win32") assert.equal(child.signalCode, "SIGKILL");
+});
+
+test("R12W-12: a Windows system program is named by its full path, whatever the case of SystemRoot", () => {
+  assert.equal(windowsSystemProgram("cmd.exe", { SystemRoot: "D:\\Win" }), "D:\\Win\\System32\\cmd.exe");
+  assert.equal(windowsSystemProgram("taskkill.exe", { SYSTEMROOT: "D:\\Win" }), "D:\\Win\\System32\\taskkill.exe");
+  assert.equal(windowsSystemProgram("cmd.exe", {}), "C:\\Windows\\System32\\cmd.exe");
 });
 
 test("createAdapter selects claude and agy and rejects any other id, the retired codex and grok included", async () => {

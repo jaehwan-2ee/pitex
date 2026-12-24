@@ -84,6 +84,19 @@ public struct FileStamp: Hashable, Sendable {
         return stamp
     }
 
+    /// Whether a volume is mounted at `folder`, or at a folder on the way up to
+    /// it from `inner`: a drive, a network share. Links are followed.
+    public static func crossesVolumeRoot(from inner: URL, to folder: URL) -> Bool {
+        var current = inner
+        while current.path.count >= folder.path.count, current.path != "/" {
+            let parent = current.deletingLastPathComponent()
+            guard let here = try? of(current, followingLinks: true), let above = try? of(parent, followingLinks: true) else { return false }
+            if here.identity.device != above.identity.device { return true }
+            current = parent
+        }
+        return false
+    }
+
     /// Changed so shortly before `now` that a write in the same clock tick
     /// (a second on HFS+ or a network volume) can leave the stamp as it is,
     /// so nothing should be kept on its word yet.

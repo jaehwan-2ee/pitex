@@ -16,7 +16,7 @@
 
 import type { AcpProfile } from "./acp-profiles.ts";
 import { markOutcome, type ApprovalAction, type ErrorCode, type ModeState } from "./adapter.ts";
-import { cleanDetail, newTurnId, stampTurn, unifiedDiff, type ToolDetail, type ToolKind } from "./tool-detail.ts";
+import { argumentLines, capped, cleanDetail, newTurnId, readableCard, stampTurn, unifiedDiff, type ToolDetail, type ToolKind } from "./tool-detail.ts";
 import { userMessage } from "./session-index.ts";
 import { todosFromAcpPlan, type TodoItem } from "./todos.ts";
 
@@ -230,9 +230,12 @@ function rawOutputText(value: unknown): string {
   return "";
 }
 
+function wholeOutputText(update: Json): string {
+  return [contentBlocksText(update.content), rawOutputText(update.rawOutput)].filter(Boolean).join("\n");
+}
+
 function toolOutputText(update: Json): string {
-  const parts = [contentBlocksText(update.content), rawOutputText(update.rawOutput)].filter(Boolean);
-  return bounded(parts.join("\n"), 8_000);
+  return bounded(wholeOutputText(update), 8_000);
 }
 
 function toolName(update: Json): string {
@@ -382,6 +385,13 @@ export function acpToolDetail(update: Json): ToolDetail {
     detail.diff = unifiedDiff("", raw.Content);
   }
   return cleanDetail(detail);
+}
+
+/** The input of a tool agy does not run itself (an MCP server's), or null. */
+function foreignInput(tool: Json): Json | null {
+  const name = asString(tool.name);
+  if (!name || AGY_TOOL_KINDS[name]) return null;
+  return asObject(tool.rawInput) ?? asObject(tool.args);
 }
 
 function approvalShape(tool: Json): { kind: ApprovalView["kind"]; title: string } {
@@ -555,17 +565,29 @@ export function approvalFromPermission(id: string | number, params: Json, agentN
   const title = asString(tool.title);
   const command = commandText(tool);
   const toolDetail = acpToolDetail(tool);
-  const detail = [command, command ? toolDetail.cwd : "", locationText(tool), title && title !== shape.title && title !== command ? title : "", toolOutputText(tool)]
+  const foreign = foreignInput(tool);
+  // The command and file cards of agy's own tools already say what the call does.
+  const input = shape.kind === "permissions" ? (asObject(tool.rawInput) ?? asObject(tool.args)) : null;
+  const given = foreign ? [`tool: ${tool.name}`, ...argumentLines(foreign)] : argumentLines(input ?? {});
+  const detail = [
+    command,
+    command ? toolDetail.cwd : "",
+    locationText(tool),
+    title && title !== shape.title && title !== command ? title : "",
+    ...given,
+    capped(wholeOutputText(tool)),
+  ]
     .filter(Boolean)
     .join("\n");
-  return {
+  // A shell card shows only its command, so a call that says more keeps to `detail`.
+  const partial = toolDetail.kind === "shell" && given.length > 0;
+  return readableCard({
     id: String(id),
     kind: shape.kind,
     title: shape.title,
-    // The user approves the whole command, so the card gets all of it.
-    detail: command ? detail : bounded(detail || `${agentName} wants to use a tool.`, 4_000),
-    ...(toolDetail.kind !== "other" ? { toolDetail } : {}),
-  };
+    detail: detail || `${agentName} wants to use a tool.`,
+    ...(toolDetail.kind !== "other" && !partial ? { toolDetail } : {}),
+  });
 }
 
 const ACTION_KINDS: Record<string, Pick<ApprovalAction, "behavior" | "variant" | "label">> = {
@@ -603,16 +625,18 @@ export function permissionResultForAction(actionId: string | undefined, decision
 }
 
 /**
- * Same tool and same command (in the same folder) or path. Keys the session-only "Always allow" fallback.
- * Empty when the request names neither, so one grant can never cover every call of a tool.
+ * Same tool and same command (in the same folder) or path, and for a tool agy does not run itself
+ * the same arguments. Keys the session-only "Always allow" fallback. Empty when the request names
+ * none of these, so one grant can never cover every call of a tool.
  */
 export function approvalKey(params: Json): string {
   const tool = asObject(params.toolCall) ?? {};
   const command = commandText(tool);
   const { path: named, cwd } = acpToolDetail(tool);
   const path = locationText(tool) || named || asString(toolArgs(tool).path) || "";
-  if (!command && !path) return "";
-  return JSON.stringify([toolName(tool), command, path, cwd ?? ""]);
+  const foreign = foreignInput(tool);
+  if (!command && !path && !foreign) return "";
+  return JSON.stringify([toolName(tool), command, path, cwd ?? "", ...(foreign ? [tool.name, foreign] : [])]);
 }
 
 export function permissionOptions(params: Json): PermissionOption[] {

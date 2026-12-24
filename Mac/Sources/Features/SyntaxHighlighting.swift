@@ -106,9 +106,10 @@ final class EditorAnalysis {
         return stale.start..<max(stale.start, length - stale.tail)
     }
 
-    /// Whether `range` (UTF-16) lies inside one `ProseText` range.
+    /// Whether the word at `range` (UTF-16) is prose to spell check.
     func isProse(_ range: NSRange) -> Bool {
-        syntax(.latex).isProse(range.location..<NSMaxRange(range))
+        guard let storage else { return false }
+        return syntax(.latex).isProse(range.location..<NSMaxRange(range)) { Self.units(storage, $0) }
     }
 
     /// UTF-16 offset of every line's first character. Lines are TeX's

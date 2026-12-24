@@ -1032,6 +1032,203 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertEqual(flattened["main.tex"], bodies)
     }
 
+    // MARK: - Round-12 fixes
+
+    /// Writes `files` in order into a fresh project.
+    private func project(_ files: [(String, String)]) throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-submission-\(UUID().uuidString)", isDirectory: true).resolvingSymlinksInPath()
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        for (path, text) in files {
+            let url = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        }
+        return root
+    }
+
+    /// R12M-05: what BibTeX, makeindex and makeglossaries wrote and the build
+    /// read ships beside `main`, also when a live build left it in its own
+    /// folder; what TeX itself wrote stays out, and the paper's own `.bbl`
+    /// keeps its own rules.
+    func testWhatTheBuildReadFromBibTeXAndMakeindexShipsBesideMain() throws {
+        for (paper, output) in [("", ""), ("paper/", "paper/"), ("", ".pitex-live/main/"), ("paper/", ".pitex-live/paper/main/")] {
+            let tools = ["s.bbl", "main.ind", "main.gls", "main.acr", "main.nls"]
+            let read = tools + ["main.bbl", "main.aux", "main.toc", "main.out", "main.idx"]
+            let root = try project([(paper + "main.tex", "Text\n"), (paper + "refs.bib", "@misc{a}\n"), ("other/main.ind", "not read")]
+                + read.map { (output + $0, $0 + "\n") })
+            let built = output.isEmpty ? root : root.appendingPathComponent(output)
+            let folder = paper.isEmpty ? root : root.appendingPathComponent(paper), main = folder.appendingPathComponent("main.tex")
+            let fls = "PWD \(folder.path)\nINPUT ./main.tex\n" + read.map { "INPUT \(built.appendingPathComponent($0).path)\n" }.joined()
+                + ["main.aux", "main.toc", "main.out", "main.idx"].map { "OUTPUT \(built.appendingPathComponent($0).path)\n" }.joined()
+            let recorded = SubmissionBundle.recordedProjectInputs(fls, root: folder, recorder: built.appendingPathComponent("main.fls"))
+            XCTAssertEqual(recorded.inputs.map(\.lastPathComponent).sorted(), (tools + ["main.tex"]).sorted(), output)
+            let files = recorded.inputs + [folder.appendingPathComponent("refs.bib")]
+            // makeindex runs after BibTeX: its output does not make the `.bbl` old.
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: 60)],
+                                                  ofItemAtPath: built.appendingPathComponent("main.ind").path)
+            let bbl = try SubmissionBundle.bblURL(main: main, root: root, files: files, path: "/nonexistent")
+            XCTAssertEqual(bbl?.path, built.appendingPathComponent("main.bbl").path)
+            let bundle = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: nil, bbl: bbl))
+            XCTAssertEqual(bundle.keys.sorted(), (tools + ["main.bbl", "main.tex", "refs.bib"]).sorted(), "main in \(paper), built in \(output)")
+            XCTAssertEqual(bundle["s.bbl"], "s.bbl\n")
+        }
+    }
+
+    /// R12M-05: multibib counts the entries of the main bibliography in
+    /// `\bibliography`, so it stays a command; chapterbib reads a chapter's
+    /// `.bbl` by the name of the file `\include` runs, so the chapters stay.
+    func testFlatteningKeepsTheCommandsASecondBibliographyNeeds() throws {
+        let list = "\\begin{thebibliography}{1}\n\\bibitem{a} A.\n\\end{thebibliography}\n"
+        let root = try project([("main.tex", "\\bibliography{refs}\n\\include{c1}\n"), ("c1.tex", "One\n"), ("main.bbl", list), ("s.bbl", list), ("c1.bbl", list)])
+        let main = root.appendingPathComponent("main.tex"), chapter = root.appendingPathComponent("c1.tex")
+        let path = try fakeLatexpand("printf '%s\\n' \"$*\"", in: root)
+        func flatten(_ others: [String]) -> String? {
+            SubmissionBundle.flatten(root: root, main: main, files: [main, chapter] + others.map { root.appendingPathComponent($0) },
+                                     bbl: root.appendingPathComponent("main.bbl"), path: path)
+        }
+        XCTAssertTrue(flatten([])?.contains("--expand-bbl") == true)
+        XCTAssertEqual(flatten(["s.bbl"]), "--keep-comments -- main.tex\n")
+        XCTAssertNil(flatten(["c1.bbl"]))
+        // R12M-06: BibTeX puts an address on the line after its `\href`, where a `%` would look like a comment.
+        try list.replacingOccurrences(of: " A.", with: " \\href\n  {http://x.y/a%20b} {A}.")
+            .write(to: root.appendingPathComponent("main.bbl"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(flatten([]), "--keep-comments -- main.tex\n")
+        try list.replacingOccurrences(of: " A.", with: " 5\\% A.%\n%Type = Misc").write(to: root.appendingPathComponent("main.bbl"), atomically: true, encoding: .utf8)
+        XCTAssertTrue(flatten([])?.contains("--expand-bbl") == true)
+    }
+
+    /// R12M-05: a chapter's bibliography is out of date once the `.bib`
+    /// changed after both BibTeX and the last build. One that build read and
+    /// that is not here (an SSH live build) is reported.
+    func testAnOutdatedOrAbsentSecondBibliographyIsNamed() throws {
+        let root = try project([("main.tex", ""), ("refs.bib", ""), ("c1.bbl", ""), ("main.fls", ""), ("main.fdb_latexmk", ""), ("main.ind", "")])
+        let recorder = root.appendingPathComponent("main.fls"), chapter = root.appendingPathComponent("c1.bbl")
+        let files = ["main.tex", "refs.bib", "c1.bbl", "main.ind"].map { root.appendingPathComponent($0) }
+        let gone = ["s.bbl", "notes.tex"].map { root.appendingPathComponent($0) }
+        // A latexmk that ran BibTeX for another list only writes its .fdb_latexmk.
+        for (bibliography, build, latexmk, outdated) in [(400.0, 300.0, 300.0, [chapter]), (100, 300, 300, []), (400, 100, 300, []), (400, 300, 100, [])] {
+            for (name, age) in [("c1.bbl", bibliography), ("main.fls", build), ("main.fdb_latexmk", latexmk), ("refs.bib", 200), ("main.ind", 400)] {
+                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)], ofItemAtPath: root.appendingPathComponent(name).path)
+            }
+            let found = SubmissionBundle.unusableToolOutputs((Array(files.dropFirst(2)), gone), recorder: recorder, files: files)
+            XCTAssertEqual(found.outdated, outdated, "\(bibliography) \(build) \(latexmk)")
+            XCTAssertEqual(found.absent, [gone[0]])
+        }
+    }
+
+    /// (declaration, whether a `%` may print after it) — the same table as
+    /// submission_bundle.rs.
+    private let percentDeclarations: [(String, Bool)] = [
+        ("\\MakeShortVerb{\\|}", true),
+        ("\\DeleteShortVerb\\|", true),
+        ("\\DefineShortVerb[fontsize=\\small]{\\|}", true),
+        ("\\lstMakeShortInline[columns=fixed]|", true),
+        ("\\newmintinline{python}{}", true),
+        ("\\newverbcommand{\\code}{}{}", true),
+        ("\\newenvironment{code}{\\verbatim}{\\endverbatim}", true),
+        ("\\newenvironment{code}{\\small\\alltt}{\\endalltt}", true),
+        ("\\newenvironment{code}{\\VerbatimEnvironment\\begin{Verbatim}}{\\end{Verbatim}}", true),
+        ("\\AtBeginDocument{\\catcode`\\%=12 }", true),
+        ("\\catcode 37=12", true),
+        ("\\catcode\"25 12", true),
+        ("\\@makeother\\%", true),
+        ("\\def\\code{\\begingroup\\let\\do\\@makeother\\dospecials\\codeaux}", true),
+        ("\\NewDocumentCommand{\\code}{O{x} v}{\\texttt{#2}}", true),
+        ("\\DeclareTotalTCBox{\\code}{ s v }{}{#2}", true),
+        ("% \\MakeShortVerb{\\|}", false),
+        ("\\verb|\\MakeShortVerb|", false),
+        ("\\begin{verbatim}\n\\MakeShortVerb{\\|}\n\\end{verbatim}", false),
+        ("\\makeatletter\\renewcommand\\verbatim@font{\\small\\ttfamily}\\makeatother", false),
+        ("\\NewDocumentCommand{\\code}{O{v} m}{value #2}", false),
+        ("\\newcommand{\\cover}{\\catcode`\\@=11 \\verbatiminput{x}}", false),
+    ]
+
+    /// R12M-06: with a command in any file of the paper that lets a `%`
+    /// print, every source ships byte for byte and none is flattened;
+    /// without one, comments still go.
+    func testNoCommentIsStrippedWhenAPercentMayPrint() throws {
+        let sources = [
+            "main.tex": "\\documentclass{article} % note\n\\usepackage{pitexdefs}\n\\input{defs}\n\\begin{document}\n\\input{ch}\n\\end{document}\n",
+            "ch.tex": "Type |50 % done| and more. % note\n% whole line\n", "pitexdefs.sty": "\n", "defs.tex": "\n",
+        ]
+        for (declaration, prints) in percentDeclarations {
+            for holder in ["pitexdefs.sty", "defs.tex"] {
+                let sources = sources.merging([holder: declaration + "\n"], uniquingKeysWith: { $1 })
+                let root = try project(sources.map { ($0.key, $0.value) })
+                let main = root.appendingPathComponent("main.tex")
+                let files = sources.keys.map { root.appendingPathComponent($0) }
+                let flattened = SubmissionBundle.flatten(root: root, main: main, files: files, bbl: nil, path: try fakeLatexpand("echo Flat", in: root))
+                XCTAssertEqual(flattened, prints ? nil : "Flat\n", "\(declaration) in \(holder)")
+                let bundle = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: nil, bbl: nil))
+                if prints {
+                    XCTAssertEqual(bundle, sources, "\(declaration) in \(holder)")
+                } else {
+                    XCTAssertEqual(bundle["ch.tex"], "Type |50 %\n", "\(declaration) in \(holder)")
+                }
+            }
+        }
+        // A REVTeX bibliography changes catcodes for its own addresses only, and a Matplotlib figure inside each label.
+        for (name, text) in [("list.bbl", "\\def\\x{\\catcode`\\%12\\relax}\n"), ("plot.pgf", "{\\catcode`\\%=\\active\\def%{\\%}50\\%}%\n")] {
+            let root = try project([("main.tex", "Text % note\n\\input{\(name)}\n"), (name, text)])
+            let main = root.appendingPathComponent("main.tex")
+            let bundle = entries(try SubmissionBundle.bundleEntries(
+                root: root, main: main, files: [main, root.appendingPathComponent(name)], flattened: nil, bbl: nil))
+            XCTAssertEqual(bundle, ["main.tex": "Text %\n\\input{\(name)}\n", name: text])
+        }
+    }
+
+    /// R12M-06: a copy of a style TeX's own tree has (algorithm2e, revtex)
+    /// changes catcodes for its own use and keeps no comment in the bundle.
+    func testACopyOfAPublicStyleDoesNotStopCommentStripping() throws {
+        let root = try project([("main.tex", "Text % note\n"), ("public.sty", "\\def\\x{\\let\\do\\@makeother\\dospecials}\n"),
+                                ("bin/kpsewhich", "#!/bin/sh\nfor name; do :; done\n[ \"$name\" = public.sty ]\n")])
+        let tool = root.appendingPathComponent("bin/kpsewhich")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let main = root.appendingPathComponent("main.tex"), files = [main, root.appendingPathComponent("public.sty")]
+        func text(path: String) throws -> String? {
+            entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: nil, bbl: nil, path: path))["main.tex"]
+        }
+        XCTAssertEqual(try text(path: tool.deletingLastPathComponent().path), "Text %\n")
+        XCTAssertEqual(try text(path: "/nonexistent"), "Text % note\n", "a style TeX does not know may be the paper's own")
+    }
+
+    /// R12M-24: the device's folder may exist on this Mac too; an SSH
+    /// project's recorder still names the device's.
+    func testARecorderFromTheDeviceMovesOntoTheProjectWhenItsFolderExistsHere() throws {
+        let root = try fixture()
+        let device = try project([("main.tex", "The other Mac's file\n"), ("sections/intro.tex", "x\n")])
+        let fls = "PWD \(device.path)\nINPUT ./main.tex\nINPUT sections/intro.tex\nINPUT \(device.path)/figs/plot.pdf\nINPUT /usr/share/texlive/article.cls\n"
+        let result = SubmissionBundle.recordedProjectInputs(fls, root: root, onDevice: true)
+        let prefix = root.resolvingSymlinksInPath().path + "/"
+        XCTAssertEqual(result.inputs.map { String($0.path.dropFirst(prefix.count)) }.sorted(), ["figs/plot.pdf", "main.tex", "sections/intro.tex"])
+        XCTAssertTrue(SubmissionBundle.recordedInputs(fls, root: root, onDevice: true).contains(root.appendingPathComponent("main.tex").standardizedFileURL.path))
+        XCTAssertEqual(SubmissionBundle.recordedProjectInputs(fls, root: root).inputs, [], "a local build elsewhere is not this project's")
+    }
+
+    /// R12M-25: the data files and figures pgfplots and datatool read are
+    /// named by the text; a table that holds its data names no file. The same
+    /// table as submission_bundle.rs.
+    func testTheTextNamesWhatPgfplotsAndDatatoolRead() {
+        let cases: [(String, data: [String], figures: [String])] = [
+            ("\\addplot table {data/x.dat};", ["data/x.dat"], []),
+            ("\\addplot+[mark=none] table [x=x, y expr={\\thisrow{y}*2}]\n  {data/x.dat};", ["data/x.dat"], []),
+            ("\\addplot +[red] plot[mark=none] table[row sep=newline] from {data/x.dat};", ["data/x.dat"], []),
+            ("\\addplot3[nodes near coords={[yshift=1pt]\\pgfplotspointmeta}, % c\n  surf] file[skip first] {data/x.dat};", ["data/x.dat"], []),
+            ("\\addplot graphics [xmin=0,xmax=1] {figs/bg};", [], ["figs/bg"]),
+            ("\\addplot3+[red] graphics {figs/bg.pdf};", [], ["figs/bg.pdf"]),
+            ("\\DTLloaddb[noheader,keys={a,b}]{d}{data/x.dat}", ["data/x.dat"], []),
+            ("\\DTLloadrawdb{d}{data/x.dat}", ["data/x.dat"], []),
+            ("\\addplot table {\nx y\n0 0\n1 1\n};", [], []),
+            ("\\addplot table[row sep=\\\\] {x y\\\\ 0 0\\\\};", [], []),
+            ("\\addplot table[x=a] {\\loaded};\\addplot coordinates {(0,0) (1,1)};\\addplot {x^2};", [], []),
+        ]
+        for (body, data, figures) in cases {
+            XCTAssertEqual(SubmissionBundle.references(in: body).data, data, body)
+            XCTAssertEqual(SubmissionBundle.graphics(in: body).references.map(\.name), figures, body)
+        }
+    }
+
     func testGraphicFilesSearchPrefixesWinOverRootFallback() {
         let found = SubmissionBundle.graphicFiles("plot", mainDirectory: "", graphicsPaths: [[]], searchPrefixes: ["ch1/"]) {
             ["plot.pdf", "ch1/plot.pdf"].contains($0)

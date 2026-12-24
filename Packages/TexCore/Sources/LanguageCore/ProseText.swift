@@ -109,6 +109,43 @@ public enum ProseText {
         return result
     }
 
+    private static let accentSymbols = Set("\"'`^~=.".utf16)
+    private static let accentLetters = Set("cvuHrkdbt".utf16)
+
+    /// Whether the word at `range` in `units` touches a TeX accent macro
+    /// (`\"`, `\'`, `\c{…}`, `\v S`), so it is only a piece of a word
+    /// (`Schr` and `odinger` in `Schr\"odinger`).
+    /// Mirrors Rust `ProseText::touches_accent_macro`.
+    static func touchesAccentMacro(_ units: [UInt16], _ range: Range<Int>) -> Bool {
+        func unit(_ at: Int) -> UInt16? { units.indices.contains(at) ? units[at] : nil }
+        /// Whether the unit at `at` is the name of an accent macro.
+        func namesAccent(_ at: Int) -> Bool {
+            guard let name = unit(at) else { return false }
+            var slash = at
+            while unit(slash - 1) == 92 { slash -= 1 }
+            guard (at - slash) % 2 == 1 else { return false }
+            return accentSymbols.contains(name)
+                || accentLetters.contains(name) && (unit(at + 1) == 123 || unit(at + 1) == 32)
+        }
+        let (start, end) = (range.lowerBound, range.upperBound)
+        // The word before one, which may open a group: `Schr{\"o}dinger`.
+        if namesAccent(unit(end) == 123 ? end + 2 : end + 1) { return true }
+        // The word after one: `\'erard`, `\'{erard`.
+        if namesAccent(start - 1) || unit(start - 1) == 123 && namesAccent(start - 2) { return true }
+        // The word after its group: `\c{c}ois`, `{\c c}ois`.
+        if unit(start - 1) == 125 {
+            var open = start - 2
+            while open > start - 17, let next = unit(open), next != 123, next != 10, next != 13 { open -= 1 }
+            return unit(open) == 123 && (namesAccent(open - 1) || namesAccent(open + 2))
+        }
+        // The word after the space that ends its name: `\c cois`, `\"\i ve`.
+        var name = start - 1
+        while unit(name) == 32 { name -= 1 }
+        guard name < start - 1 else { return false }
+        return accentLetters.contains(unit(name) ?? 0) && namesAccent(name)
+            || (unit(name) == 105 || unit(name) == 106) && unit(name - 1) == 92 && namesAccent(name - 2)
+    }
+
     /// Words in `ranges`: runs split at `~` (a typeset space) that hold a
     /// letter or digit. Streams through `DeterministicTeXLexer.scan` directly
     /// so counting a multi-megabyte document allocates no `[LanguageToken]`.

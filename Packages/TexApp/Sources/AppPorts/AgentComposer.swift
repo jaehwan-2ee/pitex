@@ -50,6 +50,13 @@ public enum AgentComposer {
         return .queue
     }
 
+    /// The draft once a message comes back into the composer (it could not go out, or Edit took it from
+    /// the queue): on its own line, before what was typed since.
+    public static func returned(_ text: String, to draft: String) -> String {
+        if text.isEmpty { return draft }
+        return draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : text + "\n" + draft
+    }
+
     /// `/compact` with its optional instructions.
     public struct CompactRequest: Equatable, Sendable {
         public let instructions: String?

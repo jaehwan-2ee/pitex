@@ -813,20 +813,24 @@ fn install_impl(downloaded: &Path, _info: &UpdateInfo) -> Result<InstallOutcome,
 
 /// Open the downloaded package's folder so the user can install manually.
 fn reveal(path: &Path) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("xdg-open")
-            .arg(path.parent().unwrap_or(path))
-            .stdin(std::process::Stdio::null())
-            .spawn();
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("explorer")
-            .arg(format!("/select,{}", path.to_string_lossy()))
-            .stdin(std::process::Stdio::null())
-            .spawn();
-    }
+    let _ = reveal_command(path).stdin(std::process::Stdio::null()).spawn();
+}
+
+#[cfg(unix)]
+fn reveal_command(path: &Path) -> Command {
+    let mut command = Command::new("xdg-open");
+    command.arg(path.parent().unwrap_or(path));
+    command
+}
+
+/// Explorer wants the quotes around the path alone; around the whole argument,
+/// where `arg` puts them, it opens Documents instead (R12W-14).
+#[cfg(windows)]
+fn reveal_command(path: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = Command::new("explorer");
+    command.raw_arg(format!("/select,\"{}\"", path.display()));
+    command
 }
 
 #[cfg(unix)]
@@ -874,6 +878,18 @@ fn install_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R12W-14: `"/select,C:\Users\Jane Doe\…"` opened Documents.
+    #[cfg(windows)]
+    #[test]
+    fn a_download_under_a_name_with_a_space_is_selected() {
+        let command = reveal_command(Path::new(r"C:\Users\Jane Doe\AppData\Local\pitex\updates\Pitex.zip"));
+        assert_eq!(command.get_program(), "explorer");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [r#"/select,"C:\Users\Jane Doe\AppData\Local\pitex\updates\Pitex.zip""#]
+        );
+    }
 
     /// R9L-11: only a dismissed polkit dialog cancels; other failures fall
     /// back to the terminal.

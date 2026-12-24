@@ -197,7 +197,7 @@ extension WorkspaceModel {
         return projectGeneration == generation
     }
 
-    /// Says which device files stay out of the mirror and why (R11M-11).
+    /// Says which device files stay out of the mirror and why (R11M-11, R12M-14).
     private func showCaseClashes(_ paths: [String]) {
         guard !paths.isEmpty, let deviceName = remote?.deviceName else { return }
         let shown = paths.prefix(5).joined(separator: ", ") + (paths.count > 5 ? ", …" : "")

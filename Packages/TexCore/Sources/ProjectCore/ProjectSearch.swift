@@ -386,10 +386,43 @@ public enum ProjectSearch {
         var flags: NSRegularExpression.Options = [.anchorsMatchLines]
         if !options.caseSensitive { flags.insert(.caseInsensitive) }
         do {
-            return try NSRegularExpression(pattern: pattern, options: flags)
+            let regex = try NSRegularExpression(pattern: pattern, options: flags)
+            guard !options.caseSensitive else { return regex }
+            return (try? NSRegularExpression(pattern: foldingByCharacter(pattern), options: flags)) ?? regex
         } catch {
             throw ProjectSearchError.invalidPattern(error.localizedDescription)
         }
+    }
+
+    /// One token of a pattern: in group 1 a letter that has a case or a
+    /// character given by its code, else what must stay as it is (other
+    /// escapes, sets, group names and flags).
+    /// shortcut: sets nest two deep; the letters of a deeper one are read as text.
+    private static let patternToken = try? NSRegularExpression(
+        pattern: #"(\p{Changes_When_Casemapped}|\\x\{[^}]*\}|\\x[0-9A-Fa-f]{1,2}|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})"#
+            + #"|\\Q.*?(?:\\E|$)|\\[pPN]\{[^}]*\}|\\k<[^>]*>|\\c?."#
+            + #"|\[\^?\]?(?:\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|[^\]\[\\])*\]"#
+            + #"|\(\?#[^)]*\)|\(\?<[A-Za-z][^>]*>|\(\?[A-Za-z-]+"#,
+        options: .dotMatchesLineSeparators
+    )
+
+    /// `pattern` with each letter written as a set, which ICU compares one
+    /// character at a time, as the Rust port does. ICU folds a run of
+    /// letters as a whole, where `ß` equals `ss` and `ﬁ` equals `fi`:
+    /// replacing every `ß` would also cut `\documentclass` apart.
+    private static func foldingByCharacter(_ pattern: String) -> String {
+        let ns = pattern as NSString
+        var out = "", last = 0
+        for token in patternToken?.matches(in: pattern, range: NSRange(location: 0, length: ns.length)) ?? [] {
+            let letter = token.range(at: 1)
+            guard letter.location != NSNotFound else { continue }
+            // No text holds the lone surrogate: with it ICU keeps the set of
+            // a letter without other case (`ﬁ`) a set.
+            out += ns.substring(with: NSRange(location: last, length: letter.location - last))
+                + "[" + ns.substring(with: letter) + "\\x{D800}]"
+            last = NSMaxRange(letter)
+        }
+        return out + ns.substring(from: last)
     }
 
     private static func searchRegex(_ text: String, query: CompiledQuery, limit: Int, replacement: String?) -> SearchHits {

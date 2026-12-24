@@ -54,6 +54,16 @@ final class RemoteCoreTests: XCTestCase {
         try "Include \(directory.path)/*.conf\nHost main\n".write(to: main, atomically: true, encoding: .utf8)
         XCTAssertEqual(SSHConfigParser.loadHosts(from: main).map(\.alias), ["a", "b", "main"])
         XCTAssertEqual(SSHConfigParser.loadHosts(from: directory.appendingPathComponent("missing")), [])
+        // R12M-34: ssh reads bytes, so a comment in a legacy encoding
+        // (EUC-KR here), in the config or a file it includes, hides no host.
+        let comment = Data([0x23, 0x20, 0xbc, 0xad, 0xb9, 0xf6, 0x0a])
+        for (file, text) in [(main, "Include \(directory.path)/*.conf\nHost lab\n  HostName 10.0.0.5\n"),
+                             (directory.appendingPathComponent("one.conf"), "Host a\n")] {
+            try (comment + Data(text.utf8)).write(to: file)
+        }
+        let hosts = SSHConfigParser.loadHosts(from: main)
+        XCTAssertEqual(hosts.map(\.alias), ["a", "b", "lab"])
+        XCTAssertEqual(hosts.last?.hostName, "10.0.0.5")
         XCTAssertTrue(SSHConfigParser.matches("*.conf", "x.conf"))
         XCTAssertFalse(SSHConfigParser.matches("*.conf", "x.txt"))
         XCTAssertTrue(SSHConfigParser.matches("h?st", "host"))
@@ -76,6 +86,7 @@ final class RemoteCoreTests: XCTestCase {
         let client = SSHClient(connection: connection, controlDirectory: nil)
         let argv = try client.arguments(script: #"echo "$1""#, arguments: ["it's here"], tty: false)
         XCTAssertTrue(argv.contains("BatchMode=yes"))
+        XCTAssertTrue(argv.contains("RemoteCommand=none"))
         XCTAssertFalse(argv.contains { $0.contains("StrictHostKeyChecking") }, "host keys stay checked")
         let dashes = try XCTUnwrap(argv.firstIndex(of: "--"))
         XCTAssertEqual(argv[dashes + 1], "lab.example")
@@ -139,7 +150,7 @@ final class RemoteCoreTests: XCTestCase {
         let listing = RemoteDirectoryListing.parse("/home/me\nD/papers\nF/notes.md\nD/Archive\n")
         XCTAssertEqual(listing, RemoteDirectoryListing(path: "/home/me", folders: ["Archive", "papers"], files: ["notes.md"]))
         XCTAssertNil(RemoteDirectoryListing.parse("not a path\n"))
-        let (now, stats) = RemoteScripts.parseStats(
+        let (now, stats, _) = RemoteScripts.parseStats(
             "1700000000\n12 1699999000 1699999001 77 ./main.tex\n9 1699999990 1699999995 78 ./fig/a b.pdf\n"
                 + "0 1 1 5 /dev/null\n1 2 3 4 ./../escape.tex\nstat: cannot stat\n")
         XCTAssertEqual(now, 1_700_000_000)
@@ -174,7 +185,7 @@ final class RemoteCoreTests: XCTestCase {
     func testRemoteScriptsAreValidSingleLineSh() throws {
         for script in [RemoteScripts.statTree, RemoteScripts.statTreeWithDirs, RemoteScripts.hashPaths, RemoteScripts.probe, RemoteScripts.commitUpload,
                        RemoteScripts.tarOut, RemoteScripts.listDirectory, RemoteScripts.loginExec,
-                       RemoteScripts.makeDirectories, RemoteScripts.gitState] {
+                       RemoteScripts.makeDirectories, RemoteScripts.gitState, RemoteScripts.gitExec] {
             XCTAssertFalse(script.contains("\n"), "csh login shells need single-line scripts")
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -209,6 +220,7 @@ final class RemoteCoreTests: XCTestCase {
             ("loginExec.sh", RemoteScripts.loginExec),
             ("makeDirectories.sh", RemoteScripts.makeDirectories),
             ("gitState.sh", RemoteScripts.gitState),
+            ("gitExec.sh", RemoteScripts.gitExec),
         ] {
             let fixture = try Data(contentsOf: fixtures.appendingPathComponent(name))
             XCTAssertEqual(
@@ -262,7 +274,7 @@ final class RemoteCoreTests: XCTestCase {
     /// repository" is recognised on a device set to another language (here
     /// a `git` that answers in Korean unless LC_ALL is C), and file names
     /// still arrive as their UTF-8 bytes.
-    func testGitStateReadsNotARepositoryOnALocalizedDevice() throws {
+    func testGitStateReadsNotARepositoryOnALocalizedDevice() async throws {
         let manager = FileManager.default
         let root = manager.temporaryDirectory.appendingPathComponent("pitex-git-locale-\(UUID().uuidString)")
         let bin = root.appendingPathComponent("bin"), outside = root.appendingPathComponent("outside")
@@ -276,23 +288,18 @@ final class RemoteCoreTests: XCTestCase {
         exit 128
         """.write(to: bin.appendingPathComponent("git"), atomically: true, encoding: .utf8)
         try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: bin.appendingPathComponent("git").path)
-        // What `loginExec` runs in the folder it was given.
-        func readGitState(in folder: URL, path: String) throws -> [SSHCommandResult] {
-            let arguments = SSHClient.gitStateArguments(folder.path)
-            XCTAssertEqual(arguments.first, folder.path)
-            let process = Process(), stdout = Pipe()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = Array(arguments.dropFirst())
-            process.currentDirectoryURL = folder
-            process.environment = ["PATH": path, "LANG": "ko_KR.UTF-8", "LC_ALL": "ko_KR.UTF-8", "HOME": root.path]
-            process.standardOutput = stdout
-            process.standardError = FileHandle.nullDevice
-            try process.run()
-            let data = stdout.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return try XCTUnwrap(RemoteScripts.parseGitState(data))
+        // A device user whose login shell speaks Korean, with `path` as PATH.
+        let executable = root.appendingPathComponent("ssh-ko")
+        func readGitState(in folder: URL, path: String) async throws -> [SSHCommandResult] {
+            try "export PATH=\(SSHClient.quote(path)) LANG=ko_KR.UTF-8 LC_ALL=ko_KR.UTF-8\n"
+                .write(to: root.appendingPathComponent(".profile"), atomically: true, encoding: .utf8)
+            try "#!/bin/sh\nexport HOME=\(SSHClient.quote(root.path)) SHELL=/bin/sh\nfor argument do command=$argument; done\nexec /bin/sh -c \"$command\"\n"
+                .write(to: executable, atomically: true, encoding: .utf8)
+            try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            return try await SSHClient(connection: SSHConnection(name: "fixture", destination: "fixture"),
+                                       sshExecutable: executable, controlDirectory: nil).readGitState(in: folder.path)
         }
-        let notRepository = try readGitState(in: outside, path: bin.path + ":/usr/bin:/bin")
+        let notRepository = try await readGitState(in: outside, path: bin.path + ":/usr/bin:/bin")
         XCTAssertEqual(notRepository.count, 1)
         let answer = GitCommandResult(code: notRepository[0].status, stdout: notRepository[0].stdoutText,
                                       stderr: notRepository[0].stderrText)
@@ -305,7 +312,7 @@ final class RemoteCoreTests: XCTestCase {
         try git.run()
         git.waitUntilExit()
         try Data().write(to: repository.appendingPathComponent("한글 é.tex"))
-        let frames = try readGitState(in: repository, path: "/usr/bin:/bin")
+        let frames = try await readGitState(in: repository, path: "/usr/bin:/bin")
         XCTAssertEqual(frames.map(\.status), [0, 0, 1])
         XCTAssertTrue(frames[1].stdoutText.contains("?? 한글 é.tex\0"), frames[1].stdoutText)
     }
@@ -445,13 +452,6 @@ final class RemoteCoreTests: XCTestCase {
     }
 
     // MARK: - git on the device
-
-    func testGitExecArguments() {
-        XCTAssertEqual(SSHClient.gitExecArguments("/srv/ws dir", ["status", "--porcelain=v1"]), [
-            "/srv/ws dir", "env", "GIT_TERMINAL_PROMPT=0",
-            "GIT_SSH_COMMAND=ssh -o BatchMode=yes", "git", "status", "--porcelain=v1",
-        ])
-    }
 
     func testLocalURLMapsRepoPathsIntoTheMirror() {
         let project = RemoteProject(connection: SSHConnection(name: "dev", destination: "dev"), remoteRoot: "/srv/ws/sub")
@@ -815,10 +815,11 @@ final class RemoteCoreTests: XCTestCase {
 
         // `place` kept the hash of every file it stored.
         let cacheData = try Data(contentsOf: mirror.hashCacheURL)
-        let cache = try XCTUnwrap(JSONSerialization.jsonObject(with: cacheData) as? [String: [String: [String: String]]])
+        let cache = try XCTUnwrap(JSONSerialization.jsonObject(with: cacheData) as? [String: Any])
+        let local = cache["local"] as? [String: [String: String]], device = cache["device"] as? [String: [String: String]]
         for name in names {
-            XCTAssertEqual(cache["local"]?[name]?["hash"], SHA256.hex(Data("base \(name)".utf8)), name)
-            XCTAssertNotNil(cache["device"]?[name], name)
+            XCTAssertEqual(local?[name]?["hash"], SHA256.hex(Data("base \(name)".utf8)), name)
+            XCTAssertNotNil(device?[name], name)
         }
 
         let relaunched = RemoteSync(mirror: mirror, client: client)

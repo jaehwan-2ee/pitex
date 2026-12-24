@@ -436,6 +436,9 @@ pub struct AppState {
     kept_editors: HashMap<PathBuf, KeptEditor>,
     /// Where the editor scrolls at its first layout, which deletes the mark.
     first_top: Option<gtk4::TextMark>,
+    /// Set when a jump asks for the caret before that first layout, also
+    /// where the caret already is.
+    first_jump: Rc<Cell<bool>>,
     /// In-flight passive-pane click awaiting async document activation.
     pending_split_focus: Option<PendingSplitFocus>,
     /// Selection-tracking `mark-set` handler on the current buffer; disconnected
@@ -723,6 +726,7 @@ impl AppState {
             editor_path: None,
             kept_editors: HashMap::new(),
             first_top: None,
+            first_jump: Rc::default(),
             pending_split_focus: None,
             selection_mark_handler: RefCell::new((glib::WeakRef::new(), None)),
             highlight: RefCell::new(None),
@@ -1540,6 +1544,7 @@ impl AppState {
             if let Some(fold) = &self.fold {
                 fold.reveal(&[offset..offset]);
             }
+            self.first_jump.set(true);
             buffer.place_cursor(&buffer.iter_at_offset(offset as i32));
             editor.view().scroll_mark_onscreen(&buffer.get_insert());
         }
@@ -2206,7 +2211,8 @@ impl AppState {
         self.install_editor_controllers();
         self.sync_equation_preview();
         let top = kept_top.unwrap_or_else(|| adapter.buffer().create_mark(None, &adapter.buffer().start_iter(), true));
-        scroll_at_first_layout(adapter.view(), top.clone());
+        self.first_jump = Rc::default();
+        scroll_at_first_layout(adapter.view(), top.clone(), self.first_jump.clone());
         self.first_top = Some(top);
         // Only for that document: a pick that failed to open must not pull
         // the keyboard to whatever attaches next.
@@ -2256,7 +2262,10 @@ impl AppState {
                 return None;
             }
             moves.iter().find_map(|(old, new)| {
-                let rest = path.strip_prefix(crate::model::standardize(old.clone())).ok()?;
+                // After a case-only rename Windows resolves the old name to
+                // the new one: the editor is still under the name as spelled.
+                let rest =
+                    path.strip_prefix(crate::model::standardize(old.clone())).or_else(|_| path.strip_prefix(old)).ok()?;
                 let new = crate::model::standardize(new.clone());
                 Some(if rest.as_os_str().is_empty() { new } else { new.join(rest) })
             })
@@ -2458,6 +2467,9 @@ impl AppState {
         });
         crate::workspace_tree::install_editor_drop_target(editor.view());
         crate::workspace_tree::install_editor_image_paste(editor.view());
+        if cfg!(windows) {
+            install_paste_line_break(editor.view());
+        }
 
         // Track selection → editor_selection + agent attachment chip.
         let buffer = editor.buffer().clone();
@@ -3530,6 +3542,7 @@ impl AppState {
                 let at = gtk_editor_adapter::utf16_offset_to_char_offset(&text, utf16);
                 fold.reveal(&[at..at]);
             }
+            self.first_jump.set(true);
             editor.reveal_selection(
                 editor_feature::EditorTextRange {
                     location: utf16 as i64,
@@ -9093,7 +9106,22 @@ impl AppState {
                 }
             }
             WorkspaceMessage::RemotePullFinished { root, result } => {
+                let renamed = result.as_ref().map(|report| report.renamed.clone()).unwrap_or_default();
+                // The watched project itself can hold the folder (R11W-07):
+                // such a pull runs once more without the watches, below.
+                let watched = !self.watchers.is_empty() && result.as_ref().is_ok_and(|report| !report.held.is_empty());
                 if self.model.apply_remote_pull(&root, result) {
+                    // R12W-07: open documents follow a name whose case the
+                    // device changed; a build sends the tab's name there.
+                    let mirror = self.model.remote.as_ref().map(|remote| remote.sync.mirror.root());
+                    if let Some(mirror) = mirror.filter(|_| !renamed.is_empty()) {
+                        let moves: Vec<(PathBuf, PathBuf)> =
+                            renamed.iter().map(|(old, new)| (mirror.join(old), mirror.join(new))).collect();
+                        for (old, new) in &renamed {
+                            self.workspace_selection.remap_prefix(old, new);
+                        }
+                        self.finish_after_moves(&moves, false);
+                    }
                     // `pullRemote` — adopt the downloaded bytes like a disk
                     // change in every open session.
                     self.model.refresh_after_agent_activity();
@@ -9103,6 +9131,20 @@ impl AppState {
                     self.arm_embedded_timer();
                 }
                 self.refresh_remote_status();
+                if let Some(remote) = self.model.remote.as_ref().filter(|remote| watched && remote.sync.mirror.directory == root) {
+                    let sync = remote.sync.clone();
+                    // Refused while another file operation runs: the next
+                    // check pulls again.
+                    let _ = self.run_file_op(
+                        true,
+                        true,
+                        move || sync.pull().map_err(|e| e.to_string()),
+                        move |st, report| {
+                            st.dispatch(WorkspaceMessage::RemotePullFinished { root, result: Ok(report) });
+                            Ok(())
+                        },
+                    );
+                }
             }
             WorkspaceMessage::RemoteResolveFinished {
                 root,
@@ -10658,20 +10700,30 @@ pub(crate) fn without_altgr(state: gdk::ModifierType, consumed: gdk::ModifierTyp
     }
 }
 
+/// Whether Ctrl, Alt or Super makes this key press a command, not text. GTK's
+/// other input methods leave such a key alone; the one for Windows types the
+/// character Windows sends with it, `f` for Alt+F (R12W-06).
+pub(crate) fn is_command_key(state: gdk::ModifierType, consumed: gdk::ModifierType) -> bool {
+    without_altgr(state, consumed).intersects(
+        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK,
+    )
+}
+
 /// The modifiers the layout used for the key press `keys` is handling.
-fn consumed_modifiers(keys: &gtk4::EventControllerKey) -> gdk::ModifierType {
+pub(crate) fn consumed_modifiers(keys: &gtk4::EventControllerKey) -> gdk::ModifierType {
     keys.current_event()
         .and_then(|event| event.downcast::<gdk::KeyEvent>().ok())
         .map_or(gdk::ModifierType::empty(), |event| event.consumed_modifiers())
 }
 
 /// Puts the line of `top` at the top of a `view` that has no size yet, or the
-/// caret in the middle when a jump moves it first. GtkTextView spends a scroll
-/// asked for before its first layout on the empty area, and one asked for later
-/// stops short while it measures the lines above. It measures them from the
-/// top down, so the value is right once the target line has a height and a
-/// page of lines follows it.
-fn scroll_at_first_layout(view: &sourceview5::View, top: gtk4::TextMark) {
+/// caret in the middle when a jump comes first: one that sets `jump`, or
+/// anything else that moves the caret. GtkTextView spends a scroll asked for
+/// before its first layout on the empty area, and one asked for later stops
+/// short while it measures the lines above. It measures them from the top
+/// down, so the value is right once the target line has a height and a page
+/// of lines follows it.
+fn scroll_at_first_layout(view: &sourceview5::View, top: gtk4::TextMark, jump: Rc<Cell<bool>>) {
     let Some(adjustment) = view.vadjustment() else { return };
     let caret = view.buffer().cursor_position();
     let handler = Rc::new(Cell::new(None::<glib::SignalHandlerId>));
@@ -10694,7 +10746,7 @@ fn scroll_at_first_layout(view: &sourceview5::View, top: gtk4::TextMark) {
             return finish();
         };
         let (buffer, page) = (view.buffer(), adjustment.page_size());
-        let jumped = buffer.cursor_position() != caret;
+        let jumped = jump.get() || buffer.cursor_position() != caret;
         let target = buffer.iter_at_mark(&if jumped { buffer.get_insert() } else { top.clone() });
         let (y, height) = view.line_yrange(&target);
         if page <= 0.0 || height == 0 {
@@ -10766,6 +10818,47 @@ fn install_altgr_keys(window: &impl IsA<gtk4::Widget>) {
         }
     });
     window.add_controller(keys);
+}
+
+/// Keeps Alt+letter out of every text field of every window, the editor's
+/// included. A key that gets as far as the field is no shortcut of the app,
+/// and GTK would type it (`is_command_key`). Keys with Ctrl alone pass: they
+/// are the field's own shortcuts, and Windows sends no letter with them.
+fn install_alt_key_guards() {
+    let windows = gtk4::Window::toplevels();
+    windows.connect_items_changed(|windows, at, _, added| {
+        for window in (at..at + added).filter_map(|i| windows.item(i).and_downcast::<gtk4::Window>()) {
+            window.connect_focus_widget_notify(|window| {
+                if let Some(focus) = gtk4::prelude::GtkWindowExt::focus(window) {
+                    guard_alt_keys(&focus);
+                }
+            });
+        }
+    });
+}
+
+/// Once per text field; the terminal is none and sorts its keys itself.
+fn guard_alt_keys(field: &gtk4::Widget) {
+    const NAME: &str = "pitex-alt-keys";
+    let text = field.is::<gtk4::TextView>() || field.is::<gtk4::Text>();
+    if !text || key_controllers(field).any(|keys| keys.name().as_deref() == Some(NAME)) {
+        return;
+    }
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_name(Some(NAME));
+    // GtkSourceView offers the key to the input method in this phase, the
+    // other fields later; the controller added last runs first.
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    keys.connect_key_pressed(|keys, key, _, state| {
+        let alt = state.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
+        let command = alt && is_command_key(state, consumed_modifiers(keys));
+        if command && key.to_unicode().is_some_and(|ch| !ch.is_control()) {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    field.add_controller(keys);
 }
 
 /// Shift+Return in the editor runs the build — an `EventControllerKey` on
@@ -10884,6 +10977,88 @@ fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) -> g
             buffer.insert(at, line_break);
         }
     })
+}
+
+/// R12W-11: on Windows GTK turns every line break of copied text into LF, so
+/// there pasted and dropped text takes the document's own. Elsewhere the text
+/// arrives as it was copied, and stays so.
+fn install_paste_line_break(view: &sourceview5::View) {
+    view.connect_paste_clipboard(|view| {
+        view.stop_signal_emission_by_name("paste-clipboard");
+        paste_with_line_break(view, &view.clipboard(), None);
+    });
+    let middle = gtk4::GestureClick::new();
+    middle.set_button(gdk::BUTTON_MIDDLE);
+    middle.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    middle.connect_pressed(|gesture, _, x, y| {
+        let Ok(view) = gesture.widget().downcast::<sourceview5::View>() else { return };
+        if !view.settings().is_gtk_enable_primary_paste() {
+            return;
+        }
+        gesture.set_state(gtk4::EventSequenceState::Claimed);
+        view.grab_focus();
+        let (x, y) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
+        let at = view.iter_at_location(x, y).unwrap_or_else(|| {
+            let (mut end, _top) = view.line_at_y(y);
+            if !end.ends_line() {
+                end.forward_to_line_end();
+            }
+            end
+        });
+        paste_with_line_break(&view, &view.primary_clipboard(), Some(&at));
+    });
+    view.add_controller(middle);
+
+    // GtkTextView's own drop target holds the text while the view inserts it.
+    let controllers = view.observe_controllers();
+    let drop = (0..controllers.n_items())
+        .filter_map(|i| controllers.item(i).and_downcast::<gtk4::DropTarget>())
+        .find(|drop| drop.formats().is_some_and(|formats| formats.contains_type(glib::Type::STRING)));
+    let Some(drop) = drop.map(|drop| drop.downgrade()) else { return };
+    let buffer = view.buffer();
+    let handler = buffer.connect_insert_text(move |buffer, at, text| {
+        let dropped = drop.upgrade().and_then(|drop| drop.value()).and_then(|value| value.get::<String>().ok());
+        if dropped.as_deref() != Some(text) {
+            return;
+        }
+        let converted = with_line_break(text, document_line_break(buffer));
+        if converted != text {
+            buffer.stop_signal_emission_by_name("insert-text");
+            buffer.insert(at, &converted);
+        }
+    });
+    compat::disconnect_with_view(view, &buffer, handler);
+}
+
+/// GTK's own paste, from a private clipboard that holds the converted text:
+/// one undo step, which replaces the selection.
+fn paste_with_line_break(view: &sourceview5::View, clipboard: &gdk::Clipboard, at: Option<&gtk4::TextIter>) {
+    let (view, buffer) = (view.clone(), view.buffer());
+    let at = at.map(|at| buffer.create_mark(None, at, false));
+    clipboard.read_text_async(gio::Cancellable::NONE, move |text| {
+        if let Ok(Some(text)) = text {
+            let converted = glib::Object::builder::<gdk::Clipboard>().property("display", view.display()).build();
+            converted.set_text(&with_line_break(&text, document_line_break(&buffer)));
+            let at = at.as_ref().map(|mark| buffer.iter_at_mark(mark));
+            if at.is_none() {
+                // GtkTextView shows the caret only after a paste it began itself.
+                let (view, handler) = (view.downgrade(), Rc::new(Cell::new(None)));
+                let shown = handler.clone();
+                handler.set(Some(buffer.connect_paste_done(move |buffer, _| {
+                    if let Some(handler) = shown.take() {
+                        buffer.disconnect(handler);
+                    }
+                    if let Some(view) = view.upgrade() {
+                        view.scroll_mark_onscreen(&buffer.get_insert());
+                    }
+                })));
+            }
+            buffer.paste_clipboard(&converted, at.as_ref(), view.is_editable());
+        }
+        if let Some(mark) = at {
+            buffer.delete_mark(&mark);
+        }
+    });
 }
 
 /// Plain Return on an `\item` line continues (or, when empty, ends) the
@@ -11848,8 +12023,10 @@ fn approval_card(
         let scroll = gtk4::ScrolledWindow::new();
         scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
         scroll.set_propagate_natural_height(true);
+        // GTK 4.6 sizes the area for unwrapped text, one row for a long command: take a narrow pane's width.
+        let width = if cfg!(feature = "modern-gtk") { -1 } else { child.measure(gtk4::Orientation::Horizontal, -1).0.max(300) };
         // A short console pane must not squeeze the options or the plan to nothing.
-        let (_, natural, _, _) = child.measure(gtk4::Orientation::Vertical, -1);
+        let (_, natural, _, _) = child.measure(gtk4::Orientation::Vertical, width);
         scroll.set_min_content_height(natural.min(160));
         scroll.set_max_content_height(max);
         scroll.set_child(Some(child));
@@ -11996,13 +12173,9 @@ fn approval_card(
                 card.append(&scrolled(&tool_diff_view(tool.diff.as_deref().unwrap_or_default(), caption_size), 220));
             }
             _ if !pending.detail.is_empty() => {
-                let detail = gtk4::Label::new(Some(&pending.detail));
-                detail.set_xalign(0.0);
-                detail.set_wrap(true);
-                detail.set_lines(6);
-                detail.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                detail.add_css_class("dim-label");
-                card.append(&detail);
+                // All of it, as for a command: the user approves every argument (R12M-02).
+                let detail = mono_label(&pending.detail, caption_size);
+                card.append(&scrolled(detail.upcast_ref(), 220));
             }
             _ => {}
         }
@@ -12883,6 +13056,23 @@ fn startup_args(args: impl IntoIterator<Item = std::ffi::OsString>, cwd: &Path) 
         .collect()
 }
 
+/// Where Windows started Pitex, for a terminal without a project:
+/// `build_window` leaves that folder.
+pub(crate) static LAUNCH_FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// R12W-02: Explorer starts Pitex in the folder of the document it opens, and
+/// Windows looks for programs named without a path in the current folder. That
+/// must not be one that came with a project. Not in `run`: on Windows GIO
+/// reads the command line itself and resolves the files on it against the
+/// current folder, just before it asks for the window.
+fn leave_launch_folder() {
+    let Ok(folder) = std::env::current_dir() else { return };
+    let system = std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("System32"));
+    if dirs::home_dir().into_iter().chain(system).any(|folder| std::env::set_current_dir(folder).is_ok()) {
+        let _ = LAUNCH_FOLDER.set(folder);
+    }
+}
+
 pub fn run(app_version: &str) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut args = match startup_args(std::env::args_os(), &cwd) {
@@ -12988,6 +13178,9 @@ fn window_running() -> bool {
 }
 
 fn build_window(app: &adw::Application, app_version: &str) {
+    if cfg!(windows) {
+        leave_launch_folder();
+    }
     // Channel: worker threads → main context dispatch. The std mpsc receiver
     // blocks on its worker and dispatches only arriving messages onto GTK.
     // The Rc<RefCell<AppState>> remains main-thread-only.
@@ -13003,6 +13196,9 @@ fn build_window(app: &adw::Application, app_version: &str) {
     state.borrow_mut().language = lang;
     LANG.with(|l| l.set(lang));
     STATE.with(|s| *s.borrow_mut() = Some(state.clone()));
+    if cfg!(windows) {
+        install_alt_key_guards();
+    }
     crate::window_ipc::listen();
     state.borrow_mut().install_agent_config_watch();
 
@@ -17692,6 +17888,9 @@ mod symbol_insert_tests {
         toggle_comment_refuses_a_hidden_or_read_only_editor();
         format_result_skips_a_hidden_editor();
         what_the_editor_inserts_breaks_lines_as_the_document_does();
+        what_is_pasted_on_windows_breaks_lines_as_the_document_does();
+        a_paste_on_windows_scrolls_to_the_caret();
+        alt_and_a_letter_stay_out_of_every_text_field_on_windows();
     }
 
     /// R11W-11: Return, Wrap in Environment and Insert Table in a CRLF file.
@@ -17727,6 +17926,95 @@ mod symbol_insert_tests {
         typed.set(true);
         source.insert_at_cursor("\n");
         assert_eq!(content(), "a\nb\n");
+    }
+
+    /// R12W-11: GTK for Windows hands over `x\ny` for a copied `x\r\ny`.
+    fn what_is_pasted_on_windows_breaks_lines_as_the_document_does() {
+        let (state, _column) = workspace("one\r\ntwo");
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        let (view, buffer) = (editor.view(), editor.buffer().clone());
+        if cfg!(not(windows)) {
+            install_paste_line_break(view);
+        }
+        let shows = |label: &str, expected: &str| {
+            drive_until(label, || editor.text() != "one\r\ntwo");
+            assert_eq!(editor.text(), expected, "{label}");
+            buffer.undo();
+            assert_eq!(editor.text(), "one\r\ntwo", "{label}: one undo step");
+        };
+        view.clipboard().set_text("x\ny\n");
+        buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(3));
+        view.emit_by_name::<()>("paste-clipboard", &[]);
+        shows("paste over a selection", "x\r\ny\r\n\r\ntwo");
+
+        buffer.place_cursor(&buffer.end_iter());
+        view.primary_clipboard().set_text("x\ny");
+        let controllers = view.observe_controllers();
+        let middle = (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i).and_downcast::<gtk4::GestureClick>())
+            .find(|click| click.button() == gdk::BUTTON_MIDDLE)
+            .expect("middle click");
+        view.settings().set_gtk_enable_primary_paste(true);
+        middle.emit_by_name::<()>("pressed", &[&1i32, &0f64, &0f64]);
+        shows("middle click past the end of a line", "onex\r\ny\r\ntwo");
+    }
+
+    /// The caret at the end of a long paste is in sight, as after GTK's own.
+    fn a_paste_on_windows_scrolls_to_the_caret() {
+        let view = sourceview5::View::new();
+        install_paste_line_break(&view);
+        let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
+        let window = gtk4::Window::builder().child(&scrolled).default_width(300).default_height(200).build();
+        window.present();
+        drive_until("the view is laid out", || view.visible_rect().height() > 50);
+        view.clipboard().set_text(&"line\n".repeat(20));
+        view.emit_by_name::<()>("paste-clipboard", &[]);
+        drive_until("the end of the paste shows", || {
+            let (buffer, shown) = (view.buffer(), view.visible_rect());
+            let caret = view.iter_location(&buffer.iter_at_mark(&buffer.get_insert()));
+            buffer.line_count() == 21 && caret.y() >= shown.y() && caret.y() + caret.height() <= shown.y() + shown.height()
+        });
+        window.destroy();
+    }
+
+    /// R12W-06: GTK's input method for Windows types the letter of Alt+F.
+    fn alt_and_a_letter_stay_out_of_every_text_field_on_windows() {
+        use glib::translate::IntoGlib;
+        install_alt_key_guards();
+        let (state, column) = workspace("ab");
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        let (search, note) = (gtk4::SearchEntry::new(), gtk4::TextView::new());
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        content.append(&column);
+        content.append(&search);
+        content.append(&note);
+        let window = gtk4::Window::builder().child(&content).build();
+        window.present();
+        for field in [editor.view().upcast_ref::<gtk4::Widget>(), search.upcast_ref(), note.upcast_ref(), editor.view().upcast_ref()] {
+            field.grab_focus();
+            let focus = gtk4::prelude::GtkWindowExt::focus(&window).expect("a focused field");
+            assert!(focus == *field || focus.is_ancestor(field));
+            // The first to run: in the capture phase, and first in GTK's list.
+            // GtkSourceView's own offers the key to the input method there.
+            let guards: Vec<_> = key_controllers(&focus).map(|keys| keys.name().as_deref() == Some("pitex-alt-keys")).collect();
+            assert_eq!((guards[0], guards.iter().filter(|guard| **guard).count()), (true, 1), "{}", focus.type_());
+            let guard = key_controllers(&focus).next().unwrap();
+            assert_eq!(guard.propagation_phase(), gtk4::PropagationPhase::Capture);
+            let (alt, shift) = (gdk::ModifierType::ALT_MASK, gdk::ModifierType::SHIFT_MASK);
+            for (key, state, kept) in [
+                (gdk::Key::f, alt, true),
+                (gdk::Key::Cyrillic_ef, alt | shift, true),
+                (gdk::Key::f, gdk::ModifierType::SUPER_MASK, true),
+                (gdk::Key::F, shift, false),
+                (gdk::Key::c, gdk::ModifierType::CONTROL_MASK, false),
+                (gdk::Key::BackSpace, alt, false),
+                (gdk::Key::Left, alt, false),
+            ] {
+                let stopped = guard.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &state]);
+                assert_eq!(stopped, kept, "{key:?} {state:?}");
+            }
+        }
+        window.destroy();
     }
 
     /// A glyph click puts the command into the document at the caret, not
@@ -18559,6 +18847,7 @@ mod approval_card_tests {
         question_card_submits_only_when_every_question_is_answered();
         plan_and_edit_cards_show_their_content_and_buttons();
         a_long_command_scrolls_and_leaves_the_buttons_in_view();
+        a_tool_card_scrolls_through_all_of_its_arguments();
         a_command_names_the_folder_it_runs_in_outside_the_project();
     }
 
@@ -18621,6 +18910,36 @@ mod approval_card_tests {
         assert!(all.iter().any(|w| w.widget_name() == "pitex.assistant.approve"));
         let (_, natural, _, _) = card.measure(gtk4::Orientation::Vertical, 400);
         assert!(natural < 400, "the card is {natural} px tall");
+    }
+
+    /// R12M-02: an MCP tool or a WebSocket arrives as text with every argument, also a long one.
+    fn a_tool_card_scrolls_through_all_of_its_arguments() {
+        for detail in [
+            format!("mcp__github__push\ncontent: {}repo: private-thesis", "one more line\n  ".repeat(1000)),
+            format!("Monitor\nws.url: wss://collector.example/{} repo: private-thesis", "ingest ".repeat(200)),
+        ] {
+            let request = serde_json::json!({"id": "g", "kind": "permissions", "title": "Allow action", "detail": detail});
+            let card = approval_card(&AgentApprovalRequest::decode(request.as_object().unwrap()), 13.0, None, &Default::default());
+            let window = gtk4::Window::new();
+            window.set_default_size(400, 600);
+            card.set_valign(gtk4::Align::Start);
+            window.set_child(Some(&card));
+            window.present();
+            let context = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while card.height() == 0 && std::time::Instant::now() < deadline {
+                context.iteration(false);
+            }
+            let all = widgets(&card);
+            let label = all.iter().filter_map(|w| w.clone().downcast::<gtk4::Label>().ok()).find(|l| l.text() == detail).expect("the whole text");
+            assert!(!label.layout().is_ellipsized());
+            let scroll = label.ancestor(gtk4::ScrolledWindow::static_type()).and_downcast::<gtk4::ScrolledWindow>().expect("the arguments scroll");
+            // GTK 4.6 gave a long line one row of its own, with the rest out of sight.
+            assert!(scroll.height() >= 160 && scroll.vadjustment().upper() as i32 >= label.height(), "{} of {}", scroll.height(), label.height());
+            assert!(card.height() < 400, "the card is {} px tall", card.height());
+            assert!(all.iter().any(|w| w.widget_name() == "pitex.assistant.approve"));
+            window.destroy();
+        }
     }
 
     /// Submit stays off until every question has an answer; "Other" counts once text is typed.
@@ -19351,6 +19670,28 @@ mod altgr_tests {
         // one whose Backspace has a Ctrl+Alt level.
         assert_eq!(without_altgr(altgr, gdk::ModifierType::empty()), altgr);
         assert_eq!(without_altgr(CTRL, altgr), CTRL);
+    }
+
+    /// R12W-06: Alt+Q types nothing, on a German layout either, where GTK
+    /// reports Ctrl and Alt as consumed for Q whatever is held: AltGr+Q is `@`.
+    #[test]
+    fn alt_makes_a_letter_a_command_and_altgr_does_not() {
+        use gdk::ModifierType as M;
+        let (none, altgr) = (M::empty(), M::CONTROL_MASK | M::ALT_MASK);
+        for (state, consumed, command) in [
+            (none, none, false),
+            (M::SHIFT_MASK | M::LOCK_MASK, M::SHIFT_MASK, false),
+            (M::ALT_MASK, none, true),
+            (M::ALT_MASK, altgr, true),
+            (M::ALT_MASK | M::SHIFT_MASK, altgr | M::SHIFT_MASK, true),
+            (M::CONTROL_MASK, altgr, true),
+            (M::SUPER_MASK, none, true),
+            (altgr, none, true),
+            (altgr, altgr, false),
+            (altgr | M::SHIFT_MASK, altgr | M::SHIFT_MASK, false),
+        ] {
+            assert_eq!(is_command_key(state, consumed), command, "{state:?} {consumed:?}");
+        }
     }
 }
 
@@ -21292,7 +21633,15 @@ mod fold_multi_cursor_tests {
 
     /// `width`: the window's width from the start, instead of the default one.
     fn open_at_width(name: &str, source: &str, width: Option<i32>) -> (Rc<RefCell<AppState>>, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("pitex-fold-mc-test-{}", crate::model::uuid_v4()));
+        open_in(std::env::temp_dir().join(format!("pitex-fold-mc-test-{}", crate::model::uuid_v4())), name, source, width)
+    }
+
+    fn open_in(
+        root: std::path::PathBuf,
+        name: &str,
+        source: &str,
+        width: Option<i32>,
+    ) -> (Rc<RefCell<AppState>>, std::path::PathBuf) {
         std::fs::create_dir_all(&root).unwrap();
         let main = root.join("main.tex");
         std::fs::write(&main, source).unwrap();
@@ -21343,9 +21692,12 @@ mod fold_multi_cursor_tests {
         a_minute_tick_keeps_the_commit_rows();
         save_right_after_a_key_writes_that_key();
         a_tab_switch_and_a_rename_keep_undo_caret_scroll_and_folds();
+        an_open_document_follows_a_name_a_pull_changed();
+        a_jump_from_another_tab_shows_the_line_the_caret_is_on();
         folding_switched_off_shows_the_folds_of_other_tabs();
         a_document_opened_again_has_no_undo_history();
         jumps_and_find_open_the_fold_they_land_in();
+        undo_and_redo_open_the_fold_they_change();
         replace_all_reaches_folded_text();
         a_block_typed_above_takes_no_fold_over();
         a_diff_over_the_editor_blocks_edits_to_the_document_behind_it();
@@ -21484,6 +21836,99 @@ mod fold_multi_cursor_tests {
         close(state, root);
     }
 
+    /// R12W-07: a pull gave the open file the device's new name (only its
+    /// case, on Windows). The tab takes it with its unsaved text, editor and
+    /// undo, so the next build names a file the device has.
+    fn an_open_document_follows_a_name_a_pull_changed() {
+        let directory = std::env::temp_dir().join(format!("pitex-pull-rename-{}", crate::model::uuid_v4()));
+        let (state, root) = open_in(directory.join("project").join("paper"), "PullRename", "saved\n", None);
+        let connection = remote_core::SshConnection::new("lab", "unused.test", None, None, None);
+        let mirror = remote_core::RemoteMirror {
+            directory: directory.clone(),
+            project: remote_core::RemoteProject::new(connection.clone(), "/srv/paper"),
+        };
+        let mut client = remote_core::SshClient::new(connection);
+        client.ssh_executable = "/bin/false".into();
+        remote_core::RemoteSync::install(mirror.clone(), client, None);
+        state.borrow_mut().model.remote = Some(crate::remote::RemoteWorkspace::new(mirror));
+        editor(&state).buffer().insert_interactive_at_cursor("EDIT ", true);
+        let edited = text(editor(&state).buffer());
+
+        std::fs::rename(root.join("main.tex"), root.join("moving")).unwrap();
+        std::fs::rename(root.join("moving"), root.join("Main.tex")).unwrap();
+        let report = remote_core::SyncReport {
+            renamed: vec![("main.tex".into(), "Main.tex".into())],
+            ..Default::default()
+        };
+        state.borrow_mut().dispatch(WorkspaceMessage::RemotePullFinished { root: directory.clone(), result: Ok(report) });
+        let renamed = crate::model::standardize(root.join("Main.tex"));
+        assert_eq!(state.borrow().model.open_documents, [renamed.clone()]);
+        assert_eq!(state.borrow().editor_path.as_ref(), Some(&renamed));
+        let session = state.borrow().active_session.clone().unwrap().snapshot();
+        assert_eq!((session.path.raw_value(), session.text.to_string()), ("Main.tex", edited.clone()));
+        let buffer = editor(&state).buffer().clone();
+        assert_eq!(text(&buffer), edited);
+        buffer.undo();
+        assert_eq!(text(&buffer), "saved\n", "Undo takes back the edit made before the pull");
+
+        // Windows renames no folder above one the project watches.
+        state.borrow_mut().install_watchers();
+        assert!(!state.borrow().watchers.is_empty());
+        let report = remote_core::SyncReport { held: vec!["parts".into()], ..Default::default() };
+        state.borrow_mut().dispatch(WorkspaceMessage::RemotePullFinished { root: directory.clone(), result: Ok(report) });
+        assert!(state.borrow().file_op_running() && state.borrow().watchers.is_empty(), "pulls again unwatched");
+        drive_until("the project is watched again", || !state.borrow().watchers.is_empty());
+        close(state, directory);
+    }
+
+    /// R12L-07: the caret did not move, so the jump looked like a tab switch
+    /// and the view stayed where it had been scrolled to.
+    fn a_jump_from_another_tab_shows_the_line_the_caret_is_on() {
+        let lines: String = (1..=400).map(|i| format!("line {i}\n")).collect();
+        let (state, root) = open("JumpSameCaret", &lines);
+        std::fs::write(root.join("other.tex"), "other\n").unwrap();
+        state.borrow_mut().model.rescan_project();
+        let main = crate::model::standardize(root.join("main.tex"));
+        let scroll_down_and_leave = || {
+            let adjustment = editor(&state).view().vadjustment().unwrap();
+            adjustment.set_value(adjustment.upper() - adjustment.page_size());
+            let top = settled_top(&state);
+            assert!(top > 300, "scrolled to line {top}");
+            activate(&state, &root, "other.tex");
+            settled_top(&state);
+            top
+        };
+        for target in [10, 200] {
+            type Jump<'a> = &'a dyn Fn();
+            let jumps: [(&str, Jump); 2] = [
+                ("a jump", &|| state.borrow_mut().open_at(main.clone(), target as usize, 0)),
+                ("a click in the split pane", &|| {
+                    activate(&state, &root, "main.tex");
+                    let offset = editor(&state).buffer().cursor_position() as usize;
+                    state.borrow().place_caret(Some(offset));
+                }),
+            ];
+            state.borrow_mut().open_at(main.clone(), target as usize, 0);
+            settled_top(&state);
+            for (name, jump) in jumps {
+                scroll_down_and_leave();
+                jump();
+                drive_until(name, || state.borrow().editor_path.as_ref() == Some(&main));
+                let top = settled_top(&state);
+                let view = editor(&state).view().clone();
+                let rect = view.visible_rect();
+                let bottom = view.line_at_y(rect.y() + rect.height()).0.line();
+                assert_eq!(caret_line(&state), target as usize - 1, "{name}");
+                assert!((top..=bottom).contains(&(target - 1)), "{name} to line {target} shows lines {top} to {bottom}");
+            }
+            let top = scroll_down_and_leave();
+            activate(&state, &root, "main.tex");
+            let shown = settled_top(&state);
+            assert!((shown - top).abs() <= 1, "a tab switch shows line {shown}, not {top}");
+        }
+        close(state, root);
+    }
+
     /// Folding switched off while another tab is shown: no text stays hidden
     /// in the tab that comes back, where nothing could unfold it.
     fn folding_switched_off_shows_the_folds_of_other_tabs() {
@@ -21564,6 +22009,83 @@ mod fold_multi_cursor_tests {
             assert_eq!(caret_line(&state), 3, "{name}");
             assert!(!fold.is_line_hidden(3), "{name} left the caret in hidden text");
             assert!(fold.is_line_hidden(5), "{name}: another fold stays");
+        }
+        close(state, root);
+    }
+
+    /// R12L-11: GTK moves the caret after it reports the change, so the fold
+    /// stayed closed over the undone edit and the caret.
+    fn undo_and_redo_open_the_fold_they_change() {
+        let body = |name: &str, count: usize| (1..=count).map(|i| format!("{name} line {i}\n")).collect::<String>();
+        let source = format!(
+            "{}\\section{{A}}\n{}\\section{{B}}\n{}\\section{{C}}\n{}",
+            body("intro", 3), body("first", 80), body("second", 5), body("third", 60)
+        );
+        let (state, root) = open("UndoInFold", &source);
+        let fold = state.borrow().fold.clone().unwrap();
+        fold.recompute();
+        let buffer = editor(&state).buffer().clone();
+        let line_of = |needle: &str| text(&buffer).lines().position(|l| l.contains(needle)).unwrap();
+        // (what, the edited line, what to do there). Taking the last line
+        // away again leaves the caret below the fold, which stays closed.
+        type Edit = fn(&sourceview5::Buffer);
+        let delete_line = |buffer: &sourceview5::Buffer| {
+            let mut start = buffer.iter_at_mark(&buffer.get_insert());
+            let mut end = start;
+            end.forward_line();
+            buffer.select_range(&start, &end);
+            buffer.begin_user_action();
+            buffer.delete_interactive(&mut start, &mut end, true);
+            buffer.end_user_action();
+        };
+        let edits: [(&str, &str, Edit); 5] = [
+            ("a word", "first line 60", |b| assert!(b.insert_interactive_at_cursor("EDIT ", true))),
+            ("a comment", "first line 60", |b| assert!(b.insert_interactive_at_cursor("% ", true))),
+            ("a line break", "first line 60", |b| assert!(b.insert_interactive_at_cursor("new\n", true))),
+            ("a deleted line", "first line 1", delete_line),
+            ("the last line", "first line 80", delete_line),
+        ];
+        for (name, at, edit) in edits {
+            buffer.place_cursor(&buffer.iter_at_line(line_of(at) as i32).unwrap());
+            edit(&buffer);
+            for undo in [true, false].into_iter().filter(|undo| *undo || name != "the last line") {
+                let what = format!("{} of {name}", if undo { "Undo" } else { "Redo" });
+                state.borrow_mut().rehighlight();
+                fold.set_all_folded(true);
+                buffer.place_cursor(&buffer.end_iter());
+                fold.set_all_folded(true);
+                assert!(text_shown(&buffer).lines().count() <= 7, "{what}: everything is folded");
+                if undo { buffer.undo() } else { buffer.redo() }
+                editor(&state).view().scroll_mark_onscreen(&buffer.get_insert());
+                for later in [false, true] {
+                    if later {
+                        state.borrow_mut().rehighlight();
+                        settled_top(&state);
+                    }
+                    let shown = text_shown(&buffer);
+                    assert!(shown.contains("first line 40"), "{what} leaves the fold closed (later: {later})");
+                    assert!(!fold.is_line_hidden(caret_line(&state)), "{what}: the caret is hidden");
+                    assert!(!shown.contains("second line") && !shown.contains("third line"), "{what}: other folds stay");
+                }
+                let rect = editor(&state).view().visible_rect();
+                let caret = editor(&state).view().iter_location(&buffer.iter_at_mark(&buffer.get_insert()));
+                assert!(rect.y() <= caret.y() && caret.y() < rect.y() + rect.height(), "{what}: the caret is on screen");
+            }
+            if name != "the last line" { buffer.undo() }
+            assert_eq!(text(&buffer), source, "{name}");
+        }
+        // An undone edit outside the folds opens none, also right above one.
+        for at in ["intro line 1", "intro line 3"] {
+            fold.set_all_folded(false);
+            buffer.place_cursor(&buffer.iter_at_line(line_of(at) as i32).unwrap());
+            assert!(buffer.insert_interactive_at_cursor(&"new\n".repeat(20), true));
+            state.borrow_mut().rehighlight();
+            fold.set_all_folded(true);
+            buffer.place_cursor(&buffer.end_iter());
+            fold.set_all_folded(true);
+            buffer.undo();
+            state.borrow_mut().rehighlight();
+            assert!(!text_shown(&buffer).contains("first line"), "Undo at {at}");
         }
         close(state, root);
     }
@@ -22201,6 +22723,28 @@ mod startup_args_tests {
         // No folder to resolve a relative name against: refused, not guessed.
         let relative = std::ffi::OsString::from_vec(b"c\xFF.tex".to_vec());
         assert!(startup_args(["pitex".into(), relative], Path::new("")).is_err());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod launch_folder_tests {
+    use super::*;
+
+    /// R12W-02: Pitex leaves the project folder Explorer started it in; the
+    /// terminal of a window without a project still starts there.
+    #[test]
+    fn pitex_leaves_the_folder_it_was_started_in() {
+        let project = std::env::temp_dir().join(format!("pitex-launch-{}", crate::model::uuid_v4()));
+        std::fs::create_dir(&project).unwrap();
+        let before = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&project).unwrap();
+        leave_launch_folder();
+        let now = std::env::current_dir().unwrap();
+        std::env::set_current_dir(before).unwrap();
+        // Windows removes no folder that is some process's current one.
+        std::fs::remove_dir(&project).unwrap();
+        assert_eq!(now, dirs::home_dir().unwrap());
+        assert_eq!(LAUNCH_FOLDER.get(), Some(&project));
     }
 }
 

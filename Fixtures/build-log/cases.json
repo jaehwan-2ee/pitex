@@ -1,0 +1,662 @@
+{
+ "comment": "Output of pdfTeX, LuaTeX, BibTeX, biber and latexmk 4.83 (TeX Live 2023) with the issues that are left at the end of the build. Both BuildLogParsers read these; `wraps` cases also run with every line cut as each TeX cuts it, and `file` cases are a `.log` or `.blg` file.",
+ "cases": [
+  {
+   "name": "a later run of the document replaces what the earlier one said",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\nNo file main.aux.\n\nLaTeX Warning: Reference `a' on page 1 undefined on input line 3.\n\n\nLaTeX Warning: Citation `k' on page 1 undefined on input line 4.\n\nOverfull \\hbox (12.0pt too wide) in paragraph at lines 6--7\n[]\\OT1/cmr/m/n/10 wide\n\n[1] (./main.aux)\n\nLaTeX Warning: There were undefined references.\n\n )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nThis is BibTeX, Version 0.99d (TeX Live 2023/Debian)\nThe top-level auxiliary file: main.aux\nThe style file: plain.bst\nDatabase file #1: refs.bib\nWarning--empty journal in k\nWarning--string name \"nosuch\" is undefined\n--line 8 of file refs.bib\n(There were 2 warnings)\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\n(./main.aux)\nOverfull \\hbox (12.0pt too wide) in paragraph at lines 6--7\n[]\\OT1/cmr/m/n/10 wide\n\nLaTeX Warning: Reference `late' on page 1 undefined on input line 9.\n\n[1] (./main.aux) )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "warning",
+     "Warning--empty journal in k",
+     null,
+     null
+    ],
+    [
+     "warning",
+     "Warning--string name \"nosuch\" is undefined",
+     "refs.bib",
+     8
+    ],
+    [
+     "warning",
+     "Overfull \\hbox (12.0pt too wide) in paragraph at lines 6--7",
+     "main.tex",
+     6
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `late' on page 1 undefined on input line 9.",
+     "main.tex",
+     9
+    ]
+   ]
+  },
+  {
+   "name": "the errors of a failing last run stay",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\nLaTeX Warning: Reference `a' on page 1 undefined on input line 3.\n\n[1] (./main.aux) )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def) (./main.aux) (./main.toc\n./main.toc:1: Undefined control sequence.\nl.1 ...line {1}A \\undefinedz\n                              }{1}{}\n./main.toc:1:  ==> Fatal error occurred, no output PDF file produced!\nTranscript written on main.log.\nLatexmk: Errors, so I did not complete making targets\n",
+   "issues": [
+    [
+     "error",
+     "Undefined control sequence.",
+     "main.toc",
+     1
+    ],
+    [
+     "error",
+     "==> Fatal error occurred, no output PDF file produced!",
+     "main.toc",
+     1
+    ]
+   ]
+  },
+  {
+   "name": "a command that builds two documents keeps the issues of both",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\nLaTeX Warning: Reference `a' on page 1 undefined on input line 3.\n\n )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./supplement.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\nLaTeX Warning: Reference `s' on page 1 undefined on input line 2.\n\n )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on supplement.pdf (1 page, 12340 bytes).\nTranscript written on supplement.log.\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./supplement.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\nLaTeX Warning: Reference `b' on page 1 undefined on input line 4.\n\n )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on supplement.pdf (1 page, 12340 bytes).\nTranscript written on supplement.log.\n",
+   "issues": [
+    [
+     "warning",
+     "LaTeX Warning: Reference `a' on page 1 undefined on input line 3.",
+     "main.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `b' on page 1 undefined on input line 4.",
+     "supplement.tex",
+     4
+    ]
+   ]
+  },
+  {
+   "name": "latexmk -cd names the folder of each document",
+   "log": "Latexmk: Changing directory to 'one/'\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\nLaTeX Warning: Reference `a' on page 1 undefined on input line 3.\n\n )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nLatexmk: Undoing directory change\nLatexmk: Changing directory to 'two/'\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\nLaTeX Warning: Reference `b' on page 1 undefined on input line 4.\n\n )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nLatexmk: Undoing directory change\n",
+   "issues": [
+    [
+     "warning",
+     "LaTeX Warning: Reference `a' on page 1 undefined on input line 3.",
+     "one/main.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `b' on page 1 undefined on input line 4.",
+     "two/main.tex",
+     4
+    ]
+   ]
+  },
+  {
+   "name": "a TeX that the document starts belongs to its run",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\nLaTeX Warning: Reference `a' on page 1 undefined on input line 6.\n\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n\nLaTeX Warning: Reference `b' on page 1 undefined on input line 8.\n\n )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\nLaTeX Warning: Reference `b' on page 1 undefined on input line 8.\n\n )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "warning",
+     "LaTeX Warning: Reference `b' on page 1 undefined on input line 8.",
+     "main.tex",
+     8
+    ]
+   ]
+  },
+  {
+   "name": "a date, a clock time and an address are no places",
+   "log": "(./main.tex\n# Date: 2023-07-28, 13:19:22 GMT [KW]\nBuilt at 12:34:56 today\n12:34:56\nTime:12:34:56\n2026-12-24T13:19:22Z done\nhttp://localhost:8080:/x\nSee https://example.org:443: closed\nmake: *** [Makefile:5: all] Error 1\n)\n",
+   "issues": []
+  },
+  {
+   "name": "every path is a place",
+   "log": "./main.tex:3: a\nch/my part.tex:4: b\n./장/서론 초안.tex:5: c\n/work/project/ch/a.tex:6: d\n/usr/share/texmf/x.sty:7: e\nC:\\x\\main.tex:8: f\n../shared/macros.tex:9: g\nmain.bbl:10: h\n./fig/plot.pdf_tex:11:4: i\nMakefile:12: *** missing separator.  Stop.\n[12:34:56] ch/a.tex:13: j\n",
+   "issues": [
+    [
+     "error",
+     "a",
+     "main.tex",
+     3
+    ],
+    [
+     "error",
+     "b",
+     "ch/my part.tex",
+     4
+    ],
+    [
+     "error",
+     "c",
+     "장/서론 초안.tex",
+     5
+    ],
+    [
+     "error",
+     "d",
+     "ch/a.tex",
+     6
+    ],
+    [
+     "error",
+     "e",
+     "/usr/share/texmf/x.sty",
+     7
+    ],
+    [
+     "error",
+     "f",
+     "C:\\x\\main.tex",
+     8
+    ],
+    [
+     "error",
+     "g",
+     "../shared/macros.tex",
+     9
+    ],
+    [
+     "error",
+     "h",
+     "main.bbl",
+     10
+    ],
+    [
+     "error",
+     "i",
+     "fig/plot.pdf_tex",
+     11
+    ],
+    [
+     "error",
+     "*** missing separator.  Stop.",
+     "Makefile",
+     12
+    ],
+    [
+     "error",
+     "j",
+     "[12:34:56] ch/a.tex",
+     13
+    ]
+   ]
+  },
+  {
+   "name": "files of every kind are read",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\n(./main.aux (./ch/a.aux)) (./main.toc\nOverfull \\hbox (12.0pt too wide) in paragraph at lines 1--1\n[] [][] \\OT1/cmr/m/n/10 A long (title\n\n) [1] (./fig/plot.tikz\n\nLaTeX Warning: Reference `t' on page 1 undefined on input line 4.\n\n) (./ch (1)/a.tex\n\nLaTeX Warning: Reference `n' on page 1 undefined on input line 3.\n\n) (./main.bbl\nOverfull \\hbox (12.0pt too wide) in paragraph at lines 4--6\n[]\\OT1/cmr/m/n/10 A. Author.\n\n) (./out/main.w18)\n\nLaTeX Warning: Reference `last' on page 1 undefined on input line 9.\n\n )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "warning",
+     "Overfull \\hbox (12.0pt too wide) in paragraph at lines 1--1",
+     "main.toc",
+     1
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `t' on page 1 undefined on input line 4.",
+     "fig/plot.tikz",
+     4
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `n' on page 1 undefined on input line 3.",
+     "ch (1)/a.tex",
+     3
+    ],
+    [
+     "warning",
+     "Overfull \\hbox (12.0pt too wide) in paragraph at lines 4--6",
+     "main.bbl",
+     4
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 9.",
+     "main.tex",
+     9
+    ]
+   ]
+  },
+  {
+   "name": "the text of a wide box is not a report",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\n(./ch/a.tex\nOverfull \\hbox (12.0pt too wide) in paragraph at lines 3--4\n\\OT1/cmr/m/n/10 1) see the file main.tex:12: it was not found\n\nUnderfull \\hbox (badness 10000) detected at line 5\n[]|\n[1] (./ch/b.tex) [2]\n\nLaTeX Warning: Reference `n' on page 1 undefined on input line 7.\n\n)\n\nLaTeX Warning: Reference `last' on page 1 undefined on input line 4.\n\n )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "warning",
+     "Overfull \\hbox (12.0pt too wide) in paragraph at lines 3--4",
+     "ch/a.tex",
+     3
+    ],
+    [
+     "warning",
+     "Underfull \\hbox (badness 10000) detected at line 5",
+     "ch/a.tex",
+     5
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `n' on page 1 undefined on input line 7.",
+     "ch/a.tex",
+     7
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 4.",
+     "main.tex",
+     4
+    ]
+   ]
+  },
+  {
+   "name": "the source lines below an error are not reports",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\n(./ch/a.tex\n./ch/a.tex:1: Undefined control sequence.\n<argument> 1) \\undefinedx \n                          \nl.1 One \\textbf{1) \\undefinedx}\n                                two.\n./ch/a.tex:3: Undefined control sequence.\nl.3 2) not found: \\undefinedy\n                             {(a}\n\nLaTeX Warning: Reference `q' on page 1 undefined on input line 9.\n\n)\n\nLaTeX Warning: Reference `z' on page 1 undefined on input line 4.\n\n )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "error",
+     "Undefined control sequence.",
+     "ch/a.tex",
+     1
+    ],
+    [
+     "error",
+     "Undefined control sequence.",
+     "ch/a.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `q' on page 1 undefined on input line 9.",
+     "ch/a.tex",
+     9
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `z' on page 1 undefined on input line 4.",
+     "main.tex",
+     4
+    ]
+   ]
+  },
+  {
+   "name": "LuaTeX quotes a name with a space",
+   "log": "This is LuaHBTeX, Version 1.17.0 (TeX Live 2023/Debian) \n restricted system commands enabled.\n(./main.tex\n (/usr/share/texlive/texmf-dist/tex/latex/base/article.cls) (\"./ch (2)/my part.tex\"\n./ch (2)/my part.tex:3: Undefined control sequence.\nl.3 \\undefinedx\n               \n\nLaTeX Warning: Reference `n' on page 1 undefined on input line 7.\n\n)\n\nLaTeX Warning: Reference `last' on page 1 undefined on input line 4.\n\n)\nOutput written on main.pdf (1 page, 7482 bytes).\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "error",
+     "Undefined control sequence.",
+     "ch (2)/my part.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `n' on page 1 undefined on input line 7.",
+     "ch (2)/my part.tex",
+     7
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 4.",
+     "main.tex",
+     4
+    ]
+   ]
+  },
+  {
+   "name": "an error in Lua code stands where the document runs it",
+   "log": "This is LuaHBTeX, Version 1.17.0 (TeX Live 2023/Debian) \n restricted system commands enabled.\n(./main.tex\n (/usr/share/texlive/texmf-dist/tex/latex/base/article.cls)\n(/usr/share/texlive/texmf-dist/tex/latex/base/ts1cmr.fd) (./ch/a.tex[\\directlua]:1: boom\nstack traceback:\n\t[C]: in function 'error'\n\t[\\directlua]:1: in main chunk.\nl.3 two \\directlua{error(\"boom\")}\n                               \n)\nm.lua:1: inner\nstack traceback:\n\t[C]: in function 'error'\n\tm.lua:1: in local 'f'\n\tm.lua:2: in main chunk\n\t[C]: in function 'dofile'\n\t[\\directlua]:1: in main chunk.\nl.4 \\directlua{dofile(\"m.lua\")}\n                             \n[\\directlua]:1: unexpected symbol near <eof>.\nl.5 \\directlua{local x = }\n                        \n)\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "error",
+     "[\\directlua]:1: boom",
+     "ch/a.tex",
+     3
+    ],
+    [
+     "error",
+     "inner",
+     "m.lua",
+     1
+    ],
+    [
+     "error",
+     "[\\directlua]:1: unexpected symbol near <eof>.",
+     "main.tex",
+     5
+    ]
+   ]
+  },
+  {
+   "name": "BibTeX errors name the file and the line",
+   "log": "This is BibTeX, Version 0.99d (TeX Live 2023/Debian)\nThe top-level auxiliary file: main.aux\nThe style file: plain.bst\nDatabase file #1: refs.bib\nI was expecting a `,' or a `}'---line 3 of file refs.bib\n :   \n :   title={T},\n(Error may have been on previous line)\nI'm skipping whatever remains of this entry\nRepeated entry---line 7 of file refs.bib\n : @misc{d\n :        ,author={A},title={T},year=2020}\nI'm skipping whatever remains of this entry\nToo many commas in name 1 of \"A, B, C, D\" for entry e\nwhile executing---line 1049 of file plain.bst\nWarning--empty year in k\n(There were 3 error messages)\n",
+   "issues": [
+    [
+     "error",
+     "I was expecting a `,' or a `}'",
+     "refs.bib",
+     3
+    ],
+    [
+     "error",
+     "Repeated entry",
+     "refs.bib",
+     7
+    ],
+    [
+     "error",
+     "Too many commas in name 1 of \"A, B, C, D\" for entry e",
+     null,
+     null
+    ],
+    [
+     "warning",
+     "Warning--empty year in k",
+     null,
+     null
+    ],
+    [
+     "error",
+     "(There were 3 error messages)",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "name": "a missing BibTeX database is one error",
+   "log": "This is BibTeX, Version 0.99d (TeX Live 2023/Debian)\nThe top-level auxiliary file: main.aux\nI couldn't open database file refz.bib\n---line 5 of file main.aux\n : \\bibdata{refz\n :             }\nI'm skipping whatever remains of this command\nI found no database files---while reading file main.aux\n(There were 2 error messages)\n",
+   "issues": [
+    [
+     "error",
+     "I couldn't open database file refz.bib",
+     null,
+     null
+    ],
+    [
+     "error",
+     "I found no database files",
+     null,
+     null
+    ],
+    [
+     "error",
+     "(There were 2 error messages)",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "name": "biber errors name the project file, also where latexmk repeats them",
+   "log": "INFO - This is Biber 2.19\nINFO - Logfile is 'main.blg'\nINFO - Looking for bibtex file 'one.bib' for section 0\nINFO - LaTeX decoding ...\nINFO - Found BibTeX data source 'one.bib'\nERROR - BibTeX subsystem: /tmp/biber_tmp_GZR0/36c356e3a61e93dbbf58df40dbdb6326_2770726.utf8, line 3, syntax error: found \"title\", expected end of entry (\"}\" or \")\") (skipping to next \"@\")\nINFO - Looking for bibtex file 'bib/two.bib' for section 0\nINFO - Found BibTeX data source 'bib/two.bib'\nERROR - BibTeX subsystem: C:\\Users\\a\\AppData\\Local\\Temp\\biber_tmp_a\\8fe4_12.utf8, line 5, syntax error: found \"title\", expected end of entry (\"}\" or \")\") (skipping to next \"@\")\nWARN - Duplicate entry key: 'd' in file 'bib/two.bib', skipping ...\nERROR - Cannot find 'refz.bib'!\nINFO - WARNINGS: 1\nINFO - ERRORS: 3\nBiber error: [79] Utils.pm:399> ERROR - BibTeX subsystem: /tmp/biber_tmp_GZR0/36c356e3a61e93dbbf58df40dbdb6326_2770726.utf8, line 3, syntax error: found \"title\", expected end of entry (\"}\" or \")\") (skipping to next \"@\")\nBiber warning: [85] Biber.pm:131> WARN - Duplicate entry key: 'd' in file 'bib/two.bib', skipping ...\n",
+   "issues": [
+    [
+     "error",
+     "syntax error: found \"title\", expected end of entry (\"}\" or \")\") (skipping to next \"@\")",
+     "one.bib",
+     3
+    ],
+    [
+     "error",
+     "syntax error: found \"title\", expected end of entry (\"}\" or \")\") (skipping to next \"@\")",
+     "bib/two.bib",
+     5
+    ],
+    [
+     "warning",
+     "Duplicate entry key: 'd' in file 'bib/two.bib', skipping ...",
+     "bib/two.bib",
+     null
+    ],
+    [
+     "error",
+     "Cannot find 'refz.bib'!",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "name": "biber's own log",
+   "log": "[0] Config.pm:307> INFO - This is Biber 2.19\n[0] Config.pm:310> INFO - Logfile is 'main.blg'\n[70] Biber.pm:4610> INFO - Looking for bibtex file 'refs.bib' for section 0\n[71] bibtex.pm:1519> INFO - Found BibTeX data source 'refs.bib'\n[85] Utils.pm:399> ERROR - BibTeX subsystem: /tmp/biber_tmp_GZR0/36c356e3a61e93dbbf58df40dbdb6326_2770726.utf8, line 3, syntax error: found \"title\", expected end of entry (\"}\" or \")\") (skipping to next \"@\")\n[85] Biber.pm:136> INFO - ERRORS: 1\n",
+   "issues": [
+    [
+     "error",
+     "syntax error: found \"title\", expected end of entry (\"}\" or \")\") (skipping to next \"@\")",
+     "refs.bib",
+     3
+    ]
+   ],
+   "file": "blg"
+  },
+  {
+   "name": "TeX's own log says more than the terminal, and none of it is an issue",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls\nDocument Class: article 2023/05/17 v1.4n Standard LaTeX document class\n(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo)) (/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)\nPackage: infwarerr 2019/12/03 v1.5 Providing info/warning/error messages (HO)\nPackage biblatex Info: ... file 'biblatex-dm.cfg' not found.\n(./ch/a.tex\n./ch/a.tex:3: Undefined control sequence.\nl.3 Two \\undefinedx\n                    three.\nThe control sequence at the end of the top line\nof your error message was never \\def'ed. If you have\nmisspelled it (e.g., `\\hobx'), type `I' and the correct\nspelling (e.g., `I\\hbox'). Otherwise just continue,\nand I'll forget about whatever was undefined.\n\n\nOverfull \\hbox (12.0pt too wide) in paragraph at lines 5--6\n[]\\OT1/cmr/m/n/10 a) wide\n\n []\n\n\nLaTeX Warning: Reference `n' on page 1 undefined on input line 7.\n\n)\n\nLaTeX Warning: Reference `last' on page 1 undefined on input line 4.\n\n )\n </usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>\n",
+   "issues": [
+    [
+     "error",
+     "Undefined control sequence.",
+     "ch/a.tex",
+     3
+    ],
+    [
+     "warning",
+     "Overfull \\hbox (12.0pt too wide) in paragraph at lines 5--6",
+     "ch/a.tex",
+     5
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `n' on page 1 undefined on input line 7.",
+     "ch/a.tex",
+     7
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 4.",
+     "main.tex",
+     4
+    ]
+   ],
+   "file": "log"
+  },
+  {
+   "name": "a path that TeX cut at its line width is whole again",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\nLaTeX2e <2023-11-01> patch level 1\n(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls)\n(./chapters/introduction-and-related-work/section-on-previous-approaches-and-their-limits.tex\n./chapters/introduction-and-related-work/section-on-previous-approaches-and-their-limits.tex:3: Undefined.\nl.3 \\undefinedx (\n                a)\n\nOverfull \\hbox (9.0pt too wide) in paragraph at lines 5--6\n\\OT1/cmr/m/n/10 (a) see) Donau-dampf-schiff-fahrt-se-lek-triz-itaeten-haupt-be-trieb-swerk-bau-un-terbeamten\n\nLaTeX Warning: Reference `n' on page 1 undefined on input line 7.\n\n)\n(./장제목이-아주-긴-폴더-이름/서론과-관련-연구-그리고-더-긴-이름의-파일-입니다-정말로-길어요.tex\n./장제목이-아주-긴-폴더-이름/서론과-관련-연구-그리고-더-긴-이름의-파일-입니다-정말로-길어요.tex:3: Undefined.\nl.3 \\undefinedx (\n                a)\n\nOverfull \\hbox (9.0pt too wide) in paragraph at lines 5--6\n\\OT1/cmr/m/n/10 (a) see) Donau-dampf-schiff-fahrt-se-lek-triz-itaeten-haupt-be-trieb-swerk-bau-un-terbeamten\n\nLaTeX Warning: Reference `n' on page 1 undefined on input line 7.\n\n)\n(./my chapters (final) folder/introduction and related work/section on previous approaches.tikz\n./my chapters (final) folder/introduction and related work/section on previous approaches.tikz:3: Undefined.\nl.3 \\undefinedx (\n                a)\n\nOverfull \\hbox (9.0pt too wide) in paragraph at lines 5--6\n\\OT1/cmr/m/n/10 (a) see) Donau-dampf-schiff-fahrt-se-lek-triz-itaeten-haupt-be-trieb-swerk-bau-un-terbeamten\n\nLaTeX Warning: Reference `n' on page 1 undefined on input line 7.\n\n)\nLaTeX Warning: Reference `last' on page 1 undefined on input line 6.\n\n)\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "error",
+     "Undefined.",
+     "chapters/introduction-and-related-work/section-on-previous-approaches-and-their-limits.tex",
+     3
+    ],
+    [
+     "warning",
+     "Overfull \\hbox (9.0pt too wide) in paragraph at lines 5--6",
+     "chapters/introduction-and-related-work/section-on-previous-approaches-and-their-limits.tex",
+     5
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `n' on page 1 undefined on input line 7.",
+     "chapters/introduction-and-related-work/section-on-previous-approaches-and-their-limits.tex",
+     7
+    ],
+    [
+     "error",
+     "Undefined.",
+     "장제목이-아주-긴-폴더-이름/서론과-관련-연구-그리고-더-긴-이름의-파일-입니다-정말로-길어요.tex",
+     3
+    ],
+    [
+     "warning",
+     "Overfull \\hbox (9.0pt too wide) in paragraph at lines 5--6",
+     "장제목이-아주-긴-폴더-이름/서론과-관련-연구-그리고-더-긴-이름의-파일-입니다-정말로-길어요.tex",
+     5
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `n' on page 1 undefined on input line 7.",
+     "장제목이-아주-긴-폴더-이름/서론과-관련-연구-그리고-더-긴-이름의-파일-입니다-정말로-길어요.tex",
+     7
+    ],
+    [
+     "error",
+     "Undefined.",
+     "my chapters (final) folder/introduction and related work/section on previous approaches.tikz",
+     3
+    ],
+    [
+     "warning",
+     "Overfull \\hbox (9.0pt too wide) in paragraph at lines 5--6",
+     "my chapters (final) folder/introduction and related work/section on previous approaches.tikz",
+     5
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `n' on page 1 undefined on input line 7.",
+     "my chapters (final) folder/introduction and related work/section on previous approaches.tikz",
+     7
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 6.",
+     "main.tex",
+     6
+    ]
+   ],
+   "wraps": true
+  },
+  {
+   "name": "what a macro without its closing brace read is not a report",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n(./ch/a.tex\nRunaway argument?\n{see (www.example.com and a) \\par More text (main.py of the next \\ETC.\n! Paragraph ended before \\textbf was complete.\n<to be read again> \n                   \\par \nl.4 \n    \n\nLaTeX Warning: Reference `n' on page 1 undefined on input line 6.\n\n)\nLaTeX Warning: Reference `last' on page 1 undefined on input line 5.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "error",
+     "Paragraph ended before \\textbf was complete.",
+     "ch/a.tex",
+     4
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `n' on page 1 undefined on input line 6.",
+     "ch/a.tex",
+     6
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 5.",
+     "main.tex",
+     5
+    ]
+   ]
+  },
+  {
+   "name": "the text of a box that nearly fills its line ends there",
+   "log": "This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n(./ch/a.tex\nOverfull \\hbox (9.0pt too wide) in paragraph at lines 3--4\n\\OT1/cmr/m/n/10 A line of the text that is as wide as the log is, but for a l.\n)\nLaTeX Warning: Reference `last' on page 1 undefined on input line 5.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "warning",
+     "Overfull \\hbox (9.0pt too wide) in paragraph at lines 3--4",
+     "ch/a.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 5.",
+     "main.tex",
+     5
+    ]
+   ]
+  },
+  {
+   "name": "XeTeX fills a line with 79 characters, not bytes",
+   "log": "This is XeTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n(./ch/a.tex\nOverfull \\hbox (9.0pt too wide) in paragraph at lines 3--4\n\\TU/kr/m/n/10 한글 text that is as wide as the log, but only in bytes, not c.\n)\nLaTeX Warning: Reference `last' on page 1 undefined on input line 5.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\n",
+   "issues": [
+    [
+     "warning",
+     "Overfull \\hbox (9.0pt too wide) in paragraph at lines 3--4",
+     "ch/a.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 5.",
+     "main.tex",
+     5
+    ]
+   ]
+  },
+  {
+   "name": "LuaTeX's log cuts a path, but not the text of every box",
+   "log": "This is LuaHBTeX, Version 1.17.0 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n\nOverfull \\hbox (9.0pt too wide) in paragraph at lines 3--4\n\\TU/lmr/m/n/10 (a \\TU/lmr/bx/n/10 bold word \\TU/lmr/m/n/10 and one more \\TU/lmr/m/it/10 in italics) here []\n []\n\n(./chapters/introduction-and-related-work/section-on-previous-approaches-and-th\neir-limits.tex\n./chapters/introduction-and-related-work/section-on-previous-approaches-and-the\nir-limits.tex:3: Undefined control sequence.\nl.3 \\undefinedx\n               \nThe control sequence at the end of the top line\n\n\nLaTeX Warning: Reference `n' on page 1 undefined on input line 7.\n\n)\nLaTeX Warning: Reference `last' on page 1 undefined on input line 5.\n\n)\n",
+   "issues": [
+    [
+     "warning",
+     "Overfull \\hbox (9.0pt too wide) in paragraph at lines 3--4",
+     "main.tex",
+     3
+    ],
+    [
+     "error",
+     "Undefined control sequence.",
+     "chapters/introduction-and-related-work/section-on-previous-approaches-and-their-limits.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `n' on page 1 undefined on input line 7.",
+     "chapters/introduction-and-related-work/section-on-previous-approaches-and-their-limits.tex",
+     7
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `last' on page 1 undefined on input line 5.",
+     "main.tex",
+     5
+    ]
+   ],
+   "file": "log"
+  },
+  {
+   "name": "another latexmk or make may build a document of the same name",
+   "log": "Latexmk: This is Latexmk, John Collins, 31 Jan. 2024. Version 4.83.\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n\nLaTeX Warning: Reference `early' on page 1 undefined on input line 3.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n\nLaTeX Warning: Reference `paper' on page 1 undefined on input line 3.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nLatexmk: This is Latexmk, John Collins, 31 Jan. 2024. Version 4.83.\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n\nLaTeX Warning: Reference `supplement' on page 1 undefined on input line 3.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nmake: Entering directory '/work/project/letter'\nThis is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex)\n restricted \\write18 enabled.\nentering extended mode\n(./main.tex\n\nLaTeX Warning: Reference `letter' on page 1 undefined on input line 3.\n\n)\nOutput written on main.pdf (1 page, 12340 bytes).\nTranscript written on main.log.\nmake: Leaving directory '/work/project/letter'\n",
+   "issues": [
+    [
+     "warning",
+     "LaTeX Warning: Reference `paper' on page 1 undefined on input line 3.",
+     "main.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `supplement' on page 1 undefined on input line 3.",
+     "main.tex",
+     3
+    ],
+    [
+     "warning",
+     "LaTeX Warning: Reference `letter' on page 1 undefined on input line 3.",
+     "main.tex",
+     3
+    ]
+   ]
+  },
+  {
+   "name": "a BibTeX cross reference to no entry is an error",
+   "log": "This is BibTeX, Version 0.99d (TeX Live 2023/Debian)\nThe top-level auxiliary file: main.aux\nThe style file: plain.bst\nDatabase file #1: refs.bib\nA bad cross reference---entry \"b\"\nrefers to entry \"c\", which doesn't exist\nWarning--empty booktitle in b\n(There was 1 error message)\n",
+   "issues": [
+    [
+     "error",
+     "A bad cross reference---entry \"b\"",
+     null,
+     null
+    ],
+    [
+     "warning",
+     "Warning--empty booktitle in b",
+     null,
+     null
+    ],
+    [
+     "error",
+     "(There was 1 error message)",
+     null,
+     null
+    ]
+   ]
+  }
+ ]
+}

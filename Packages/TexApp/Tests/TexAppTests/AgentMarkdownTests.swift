@@ -96,6 +96,66 @@ final class AgentMarkdownTests: XCTestCase {
         XCTAssertEqual(M.parseInlines("see ![img](x.png)"), [.text("see ![img](x.png)")])
     }
 
+    /// R12M-41: content that starts with a code span closes like any other, whatever code follows it.
+    func testEmphasisThatStartsWithCodeClosesBeforeLaterCode() {
+        XCTAssertEqual(M.parseInlines("**`x.tex`** `b`"), [.strong([.code("x.tex")]), .text(" "), .code("b")])
+        XCTAssertEqual(
+            M.parseInlines("**`main.tex`**: fixed `\\ref` and **`a**b`**."),
+            [.strong([.code("main.tex")]), .text(": fixed "), .code("\\ref"), .text(" and "), .strong([.code("a**b")]), .text(".")]
+        )
+        XCTAssertEqual(M.parseInlines("*`a`* `b`"), [.emphasis([.code("a")]), .text(" "), .code("b")])
+        XCTAssertEqual(M.parseInlines("***`a`*** `b`"), [.strong([.emphasis([.code("a")])]), .text(" "), .code("b")])
+        XCTAssertEqual(M.parseInlines("__`a`__ `b`"), [.strong([.code("a")]), .text(" "), .code("b")])
+        // A run of delimiters alone is text, not an empty strong.
+        for run in ["****", "******", "*******", "____", "______"] {
+            XCTAssertEqual(M.parseInlines("a \(run) b"), [.text("a \(run) b")])
+        }
+    }
+
+    /// R12M-42: a code span runs to the next run of as many backticks; a lone or escaped backtick
+    /// is text, so the pipes after it still split cells. The same cases as the Linux `chat_markdown.rs`.
+    func testTableCellsPairBacktickRunsOfOneLength() {
+        XCTAssertEqual(
+            blocks("| Input | Meaning |\n|---|---|\n| `` ` `` | left quote |\n| ` | open quote |\n| `a|b` | code |\n| \\` | escaped |"),
+            [.table([
+                [[.text("Input")], [.text("Meaning")]],
+                [[.code("`")], [.text("left quote")]],
+                [[.text("`")], [.text("open quote")]],
+                [[.code("a|b")], [.text("code")]],
+                [[.text("`")], [.text("escaped")]],
+            ])]
+        )
+        // The header counts its cells the same way, so the table is one.
+        XCTAssertEqual(blocks("| ` | b |\n|---|---|"), [.table([[[.text("`")], [.text("b")]]])])
+    }
+
+    /// R12M-43: models percent-encode file names (`my%20file.tex`, Korean names). A file really named
+    /// with the escape comes first; a decoded name stays inside the project, and a broken escape stays
+    /// as written. The same cases as the Linux `chat_markdown.rs`.
+    func testEncodedFileLinksOpenTheFileTheyName() throws {
+        let files = FileManager.default
+        let dir = files.temporaryDirectory.appendingPathComponent("pitex-encoded-links-\(UUID().uuidString)", isDirectory: true)
+        defer { try? files.removeItem(at: dir) }
+        let root = dir.appendingPathComponent("proj", isDirectory: true)
+        try files.createDirectory(at: root.appendingPathComponent("sections"), withIntermediateDirectories: true)
+        for name in ["my file.tex", "sections/\u{c11c}\u{b860}.tex", "a b.tex", "a%20b.tex", "../escape.tex"] {
+            try Data().write(to: root.appendingPathComponent(name))
+        }
+        func file(_ url: String) -> String? {
+            guard case let .file(target, line) = M.classifyLink(url, root: root) else { return nil }
+            XCTAssertTrue(target.path.hasPrefix(root.standardizedFileURL.path + "/"), target.path)
+            return target.path.dropFirst(root.standardizedFileURL.path.count + 1) + (line.map { ":\($0)" } ?? "")
+        }
+        XCTAssertEqual(file("my%20file.tex"), "my file.tex")
+        XCTAssertEqual(file("my file.tex"), "my file.tex")
+        XCTAssertEqual(file("sections/%EC%84%9C%EB%A1%A0.tex:3"), "sections/\u{c11c}\u{b860}.tex:3")
+        XCTAssertEqual(file("file://\(root.path)/my%20file.tex#L2"), "my file.tex:2")
+        XCTAssertEqual(file("a%20b.tex"), "a%20b.tex")
+        XCTAssertEqual(file("%2e%2e/escape.tex"), "%2e%2e/escape.tex")
+        XCTAssertEqual(file("100%.tex"), "100%.tex")
+        XCTAssertEqual(file("bad%ff.tex"), "bad%ff.tex")
+    }
+
     func testLinkClassification() {
         let root = URL(fileURLWithPath: "/proj")
         func file(_ url: String) -> (String, Int?)? {

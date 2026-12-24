@@ -1,6 +1,7 @@
 import AppKit
 import BuildCore
 import DocumentSessionCore
+import EditorMacAdapter
 import GitCore
 import RemoteCore
 import SwiftUI
@@ -425,8 +426,8 @@ extension WorkspaceModel {
             case .cancelled: return
             case let .failure(failed, detectingRepository):
                 if !detectingRepository || !GitSupport.isNotRepositoryError(failed) {
-                    // Only git's "not a git repository" answer means no repo.
-                    // Dubious ownership, corrupt .git, missing git (127), or
+                    // Only git's "not a git repository (or any…" answer means
+                    // no repo. Dubious ownership, corrupt .git, missing git (127), or
                     // transport errors (-1) surface as errors instead of
                     // offering Initialize.
                     let text = failed.errorText
@@ -599,14 +600,10 @@ extension WorkspaceModel {
     }
 
     func resolveEditorConflict(_ choice: GitConflictChoice) {
-        guard let textView = environment?.editor.textView else { return }
-        let current = textView.string
-        let caretLine = max(0, (caret.status?.line ?? 1) - 1)
-        guard let resolved = GitSupport.resolveConflict(in: current, caretLine: caretLine, choice: choice) else { return }
-        let fullRange = NSRange(location: 0, length: (current as NSString).length)
-        guard textView.shouldChangeText(in: fullRange, replacementString: resolved) else { return }
-        textView.replaceCharacters(in: fullRange, with: resolved)
-        textView.didChangeText()
+        guard let textView = editableTextView else { return }
+        let caretLine = EditorContainerView.Coordinator.lineAndColumn(for: textView.selectedRange().location, in: textView).0 - 1
+        guard let resolved = GitSupport.resolveConflict(in: textView.string, caretLine: caretLine, choice: choice) else { return }
+        EditorMacAdapter.replaceChangedText(of: textView, with: resolved)
     }
 
     func blameCurrentLine() {
@@ -761,6 +758,8 @@ extension WorkspaceModel {
                 }
                 return "There are no committable changes."
             }
+            // The list the user pressed Commit on; the pane then shows the new one.
+            if GitSupport.commitScopeChanged(shown: status, now: freshStatus) { return GitSupport.commitScopeChangedMessage }
             let rollback = GitSupport.commitFailureRollbackArgs(status: freshStatus)
             return await GitRunner.runSteps(steps, rollback: rollback, in: root, remote: remoteSync)
         }
@@ -1050,7 +1049,8 @@ extension WorkspaceModel {
         guard remote == nil else { gitError = String(localized: "git.latexdiff_remote"); return }
         guard let main = buildSourceURL() else { gitError = String(localized: "git.latexdiff_no_main"); return }
         let generation = projectGeneration
-        let buildCommand = buildCommandText
+        let buildCommand = settings.settings.build.buildCommand(field: buildCommandText)
+        let engineSetting = engineSettingStage
         let request = UUID()
         gitRuntime.operationID = request
         gitBusy = true
@@ -1058,7 +1058,7 @@ extension WorkspaceModel {
         gitRuntime.operationTask = Task {
             let result = await Self.runLatexdiff(
                 directory: main.deletingLastPathComponent(), main: main.lastPathComponent,
-                rev: commit.hash, buildCommand: buildCommand)
+                rev: commit.hash, buildCommand: buildCommand, engineSetting: engineSetting)
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.operationID == request else { return }
             gitRuntime.operationTask = nil
             gitBusy = false
@@ -1082,7 +1082,8 @@ extension WorkspaceModel {
     /// latexmk typesets it with `directory` as working directory so project inputs resolve.
     /// A PDF counts as success even when latexmk reports errors, since latexdiff
     /// markup often trips harmless ones.
-    nonisolated static func runLatexdiff(directory: URL, main: String, rev: String, buildCommand: String) async -> Result<URL, LatexdiffFailure> {
+    nonisolated static func runLatexdiff(directory: URL, main: String, rev: String, buildCommand: String,
+                                         engineSetting: BuildToolStage) async -> Result<URL, LatexdiffFailure> {
         if let invalid = GitSupport.validateLatexdiffInputs(rev: rev, main: main) {
             return .failure(.failed(invalid))
         }
@@ -1110,7 +1111,12 @@ extension WorkspaceModel {
             }
         }
         if failure == nil {
-            failure = await runTeXTool(directory, "latexmk", GitSupport.latexdiffCompileArgs(buildCommand, diffPath.path, outdir.path))
+            // The engine the build runs: the main file's `% !TEX program` counts as it does there (R12M-39).
+            let header = (try? readExactUTF8(directory.appendingPathComponent(main))) ?? ""
+            let document = TeXMagicComments.parseHeader(header).engine
+            let build = ExactEquationProfile.resolve(buildCommand: buildCommand, documentEngine: document, engineSetting: engineSetting)
+            let engine = GitSupport.latexdiffEngine(build: build?.engine.rawValue, command: buildCommand, document: document?.rawValue)
+            failure = await runTeXTool(directory, "latexmk", GitSupport.latexdiffCompileArgs(engine, diffPath.path, outdir.path))
         }
         let pdf = outdir.appendingPathComponent((diffFile as NSString).deletingPathExtension + ".pdf")
         if files.fileExists(atPath: pdf.path) { return .success(pdf) }

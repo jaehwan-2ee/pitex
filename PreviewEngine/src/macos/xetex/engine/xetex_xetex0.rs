@@ -14644,10 +14644,20 @@ pub unsafe extern "C" fn start_input(mut primary_input_name: *const ::core::ffi:
             .s1,
     ) == 0
     {
-        _tt_abort(
-            b"failed to open input file \"%s\"\0" as *const u8 as *const ::core::ffi::c_char,
-            name_of_file,
-        );
+        if !primary_input_name.is_null() {
+            _tt_abort(
+                b"failed to open input file \"%s\"\0" as *const u8 as *const ::core::ffi::c_char,
+                name_of_file,
+            );
+        }
+        // As TeX's prompt_file_name in nonstop mode: the driver reads the reason in the log.
+        end_file_reading();
+        error_here_with_diagnostic(b"I can't find file `\0".as_ptr().cast());
+        print_file_name(cur_name as int32_t, cur_area as int32_t, cur_ext as int32_t);
+        print('\'' as i32);
+        capture_to_diagnostic(::core::ptr::null_mut::<ttbc_diagnostic_t>());
+        error();
+        fatal_error(b"*** (job aborted, file error in nonstop mode)\0".as_ptr().cast());
     }
     make_utf16_name();
     name_in_progress = true_0 != 0;

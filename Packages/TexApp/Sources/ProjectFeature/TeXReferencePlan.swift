@@ -9,11 +9,15 @@ public struct TeXReferencePlan: Sendable {
 
     public let moves: [Move]
     public let updates: [TeXReferenceFileUpdate]
+    /// The files, by their paths after the moves, with a reference that keeps
+    /// the old name because TeX cannot read the new one there.
+    public let unwritable: [String]
     /// Path before the moves → the text each update was planned on.
     public let originals: [String: String]
     private let existingPaths: Set<String>
     private let buildRootDirectory: String
     private let buildSourcePath: String?
+    private let caseInsensitive: Bool
 
     public static let empty = TeXReferencePlan(files: [:], moves: [], existingPaths: [], buildRootDirectory: "")
 
@@ -22,20 +26,29 @@ public struct TeXReferencePlan: Sendable {
         moves: [Move],
         existingPaths: Set<String>,
         buildRootDirectory: String,
-        buildSourcePath: String? = nil
+        buildSourcePath: String? = nil,
+        caseInsensitive: Bool = false
     ) {
         self.moves = moves
         self.originals = files
         self.existingPaths = existingPaths
         self.buildRootDirectory = buildRootDirectory
         self.buildSourcePath = buildSourcePath
-        updates = moves.isEmpty ? [] : TeXReferenceUpdater.planUpdates(
+        self.caseInsensitive = caseInsensitive
+        (updates, unwritable) = TeXReferenceUpdater.planUpdates(
             files: files,
             moves: moves,
             existingPaths: existingPaths,
             buildRootDirectory: buildRootDirectory,
-            buildSourcePath: buildSourcePath
+            buildSourcePath: buildSourcePath,
+            caseInsensitive: caseInsensitive
         )
+    }
+
+    /// What to tell the user about `unwritable`.
+    public var unwritableNotice: String? {
+        guard !unwritable.isEmpty else { return nil }
+        return "References in \(unwritable.joined(separator: ", ")) keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma, a space or an = this command does not take."
     }
 
     /// The plan for `done`, the moves that actually happened, in order.
@@ -49,7 +62,8 @@ public struct TeXReferencePlan: Sendable {
             moves: done,
             existingPaths: existingPaths,
             buildRootDirectory: buildRootDirectory,
-            buildSourcePath: buildSourcePath
+            buildSourcePath: buildSourcePath,
+            caseInsensitive: caseInsensitive
         )
     }
 }

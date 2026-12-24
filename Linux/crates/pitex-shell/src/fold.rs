@@ -211,11 +211,24 @@ impl FoldEngine {
         let weak = Rc::downgrade(self);
         let changed_id = self.buffer.connect_changed(move |_| {
             if let Some(engine) = weak.upgrade() {
-                engine.unfold_at_caret_if_hidden();
                 engine.schedule_recompute();
+                engine.reveal_edit(false);
             }
         });
         self.buffer_handlers.borrow_mut().push(changed_id);
+
+        // GTK moves the caret to an undone edit after `changed`, so the fold
+        // that hides it opens once the buffer's own handler has run.
+        for signal in ["undo", "redo"] {
+            let weak = Rc::downgrade(self);
+            let id = self.buffer.connect_local(signal, true, move |_| {
+                if let Some(engine) = weak.upgrade() {
+                    engine.reveal_edit(true);
+                }
+                None
+            });
+            self.buffer_handlers.borrow_mut().push(id);
+        }
 
         // Gutter text per line: ▾ on foldable headers, ▸ when folded.
         let weak = Rc::downgrade(self);
@@ -329,24 +342,6 @@ impl FoldEngine {
             format!("{command}|{}", text[start..end].trim())
         });
         self.set_regions(regions);
-    }
-
-    /// Unfolds any folded region whose hidden lines now hold the caret (e.g.
-    /// after Backspace at the start of the line below a folded block).
-    fn unfold_at_caret_if_hidden(&self) {
-        if !self.enabled.get() || self.hidden_lines.borrow().is_empty() {
-            return;
-        }
-        let caret_line = self
-            .buffer
-            .iter_at_mark(&self.buffer.get_insert())
-            .line()
-            .max(0) as usize;
-        let unfolded = unfold_containing_caret(&mut self.regions.borrow_mut(), caret_line);
-        if unfolded {
-            self.apply_folds();
-            self.on_change();
-        }
     }
 
     /// The regions with the folded state carried over by `FoldMarks`.
@@ -557,6 +552,29 @@ impl FoldEngine {
         if changed {
             self.apply_folds();
             self.on_change();
+        }
+    }
+
+    /// Opens the fold an edit left the caret in, as Backspace at the start of
+    /// the line below a folded block does; after Undo and Redo also the one
+    /// that hides the text they select. The tag moves with the text, so it
+    /// tells before the regions are read again.
+    fn reveal_edit(&self, undone: bool) {
+        let Some(tag) = self.buffer.tag_table().lookup(FOLD_TAG).filter(|_| self.tagged.get()) else { return };
+        let caret = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let selection = self.buffer.selection_bounds().filter(|_| undone);
+        let (start, end) = selection.unwrap_or((caret, caret));
+        // Text joined to the last line of a fold, or restored below it, has no tag.
+        let mut before = start;
+        let joined = (undone || !start.starts_line()) && before.backward_char() && before.has_tag(&tag);
+        if joined || start.has_tag(&tag) || end.has_tag(&tag) {
+            self.reveal(&[start.offset() as usize..end.offset() as usize]);
+            if undone {
+                // GTK scrolls to the caret while the opened lines have no
+                // height yet. Idle: they are measured at a higher priority.
+                let view = self.view.clone();
+                glib::idle_add_local_once(move || view.scroll_mark_onscreen(&view.buffer().get_insert()));
+            }
         }
     }
 

@@ -291,6 +291,45 @@ final class TeXSyntaxIndexTests: XCTestCase {
         }
     }
 
+    /// R12M-55: the spell checker marked the pieces of an accented word. A
+    /// piece is what pdfTeX prints inside a longer word.
+    func testPiecesOfAnAccentedWordAreNotProseToSpellCheck() throws {
+        let cases: [(line: String, words: [String])] = [
+            (#"Schr\"odinger"#, []),
+            (#"G\'erard"#, []),
+            (#"Fran\c{c}ois"#, []),
+            (#"Fran\c cois"#, []),
+            (#"Fran{\c c}ois"#, []),
+            (#"Fran{\c{c}}ois"#, []),
+            (#"Erd\H os"#, []),
+            (#"Schr{\"o}dinger"#, []),
+            (#"Schr\"{o}dinger"#, []),
+            (#"na\"\i ve"#, []),
+            (#"na{\"\i}ve"#, []),
+            (#"\'Ecole normale"#, ["normale"]),
+            (#"{\v S}koda auto"#, ["auto"]),
+            (#"Dvo\v{r}\'ak"#, []),
+            (#"\emph{caf\'e} plain"#, ["plain"]),
+            (#"plain \'etude, plain"#, ["plain", "plain"]),
+            (#"\`a la carte"#, ["la", "carte"]),
+            (#"line\\ next"#, ["line", "next"]),
+            (#"line\\"plain""#, ["line", "plain"]),
+            (#"\emph{word}plain"#, ["word", "plain"]),
+            (#"one {two} three"#, ["one", "two", "three"]),
+        ]
+        let word = try NSRegularExpression(pattern: "(?<![\\\\A-Za-z])[A-Za-z]{2,}")
+        for (line, words) in cases {
+            let text = "\\begin{document}\n가 𝄞 " + line + "\n\\end{document}\n"
+            let units = Array(text.utf16)
+            let index = lexed(units, .latex)
+            let body = (text as NSString).range(of: line)
+            let checked = word.matches(in: text, range: body)
+                .filter { index.isProse(Range($0.range)!) { Array(units[$0]) } }
+                .map { (text as NSString).substring(with: $0.range) }
+            XCTAssertEqual(checked, words, line)
+        }
+    }
+
     /// An environment name ends at a lone CR as at LF, so neither pairs.
     func testAnEnvironmentNameEndsAtACarriageReturn() {
         for terminator in ["\n", "\r"] {

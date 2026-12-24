@@ -33,7 +33,8 @@ if (resolvedCliDir && existsSync(join(resolvedCliDir, "settings.json"))) {
 }
 recordNote({ toolPermission, cliDirFlag: Boolean(cliDirArg) });
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
-const update = (u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess", update: u } });
+let session = "";
+const update = (u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: session, update: u } });
 const say = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
 
 let mode = "accept-edits";
@@ -105,7 +106,7 @@ function startPrompt(msg) {
         id: permissionId++,
         method: "session/request_permission",
         params: {
-          sessionId: "sess",
+          sessionId: session,
           toolCall: { ...editTool("pending"), sessionUpdate: "tool_call", content: editDiff() },
           options: [
             { optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -128,7 +129,7 @@ function startPrompt(msg) {
     id: permissionId++,
     method: "session/request_permission",
     params: {
-      sessionId: "sess",
+      sessionId: session,
       toolCall: { ...tool("pending"), sessionUpdate: "tool_call" },
       options: [
         { optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -180,9 +181,11 @@ function handle(msg) {
       }
       created += 1;
       mode = "accept-edits";
-      reply({ sessionId: `sess-${created}`, configOptions: configOptions() });
+      session = `sess-${created}`;
+      reply({ sessionId: session, configOptions: configOptions() });
       return;
     case "session/load":
+      session = msg.params.sessionId;
       reply({ configOptions: configOptions() });
       setTimeout(() => say("Restored"), 60);
       return;
@@ -199,6 +202,7 @@ function handle(msg) {
       reply({ configOptions: configOptions() });
       return;
     case "session/prompt":
+      session = msg.params.sessionId;
       startPrompt(msg);
       return;
     default:
