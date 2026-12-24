@@ -316,6 +316,30 @@ mod tests {
         (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9
     }
     #[test]
+    fn a_jfif_header_hides_the_exif_resolution() {
+        let segment = |marker: u8, body: &[u8]| {
+            [&[0xff, marker], &(body.len() as u16 + 2).to_be_bytes()[..], body].concat()
+        };
+        let jfif = |unit: u8, x: u8, y: u8| {
+            segment(0xe0, &[b"JFIF\0\x01\x01".as_slice(), &[unit, 0, x, 0, y, 0, 0]].concat())
+        };
+        // Big-endian TIFF with XResolution = YResolution = 300 per inch.
+        let exif = segment(0xe1, b"Exif\0\0MM\0*\0\0\0\x08\0\x02\x01\x1a\0\x05\0\0\0\x01\0\0\0\x26\x01\x1b\0\x05\0\0\0\x01\0\0\0\x26\0\0\0\0\0\0\x01\x2c\0\0\0\x01");
+        let dpi = |segments: &[&[u8]]| unsafe {
+            let frame = segment(0xc0, &[8, 0, 40, 0, 60, 1, 1, 0x11, 0]);
+            let file = [&[0xff, 0xd8], segments.concat().as_slice(), &frame].concat();
+            let mut info: crate::shared_imginfo::pitex_img_info = std::mem::zeroed();
+            assert_eq!(crate::shared_imginfo::pitex_img_info_read(file.as_ptr(), file.len(), &mut info), 0);
+            assert_eq!((info.width, info.height), (60, 40));
+            (info.xdpi, info.ydpi)
+        };
+        assert_eq!(dpi(&[&exif]), (300., 300.));
+        assert_eq!(dpi(&[&jfif(1, 150, 150), &exif]), (150., 150.));
+        // Without a unit the header gives no resolution, only the default.
+        assert_eq!(dpi(&[&jfif(0, 1, 1), &exif]), (72., 72.));
+        assert_eq!(dpi(&[&jfif(0, 1, 2)]), (72., 72.));
+    }
+    #[test]
     fn image_bbox_selects_the_part_that_fills_the_size() {
         unsafe {
             // A 120 x 80 bp raster trimmed to 20 15 115 70, then 190 bp wide.

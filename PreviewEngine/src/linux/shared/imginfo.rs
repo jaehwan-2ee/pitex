@@ -296,7 +296,7 @@ unsafe extern "C" fn jpeg_info(
     mut out: *mut pitex_img_info,
 ) -> ::core::ffi::c_int {
     let mut pos: size_t = 2 as size_t;
-    let mut have_jfif_density: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+    let mut have_jfif: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     while pos.wrapping_add(4 as size_t) <= n {
         if *d.offset(pos as isize) as ::core::ffi::c_int != 0xff as ::core::ffi::c_int {
             pos = pos.wrapping_add(1);
@@ -344,6 +344,9 @@ unsafe extern "C" fn jpeg_info(
                         seg.offset(10 as ::core::ffi::c_int as isize),
                     );
                     if xd != 0 && yd != 0 {
+                        // The TeX engines read no EXIF after a JFIF header, and ignore
+                        // the density of one without a unit.
+                        have_jfif = 1 as ::core::ffi::c_int;
                         if units == 1 as ::core::ffi::c_uint
                             || units == 2 as ::core::ffi::c_uint
                         {
@@ -356,10 +359,6 @@ unsafe extern "C" fn jpeg_info(
                             };
                             (*out).xdpi = xd as ::core::ffi::c_double * k;
                             (*out).ydpi = yd as ::core::ffi::c_double * k;
-                            have_jfif_density = 1 as ::core::ffi::c_int;
-                        } else if units == 0 as ::core::ffi::c_uint {
-                            (*out).ydpi = (*out).xdpi * yd as ::core::ffi::c_double
-                                / xd as ::core::ffi::c_double;
                         }
                     }
                 } else if m == 0xe1 as ::core::ffi::c_uint && slen >= 14 as size_t
@@ -368,7 +367,7 @@ unsafe extern "C" fn jpeg_info(
                         b"Exif\0\0\0" as *const u8 as *const ::core::ffi::c_char
                             as *const ::core::ffi::c_void,
                         6 as size_t,
-                    ) == 0 as ::core::ffi::c_int && have_jfif_density == 0
+                    ) == 0 as ::core::ffi::c_int && have_jfif == 0
                 {
                     exif_resolution(
                         seg.offset(6 as ::core::ffi::c_int as isize),

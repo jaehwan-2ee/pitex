@@ -78,6 +78,7 @@ These native behaviors differ from pdfLaTeX and are outside the tested levels:
 When the project's build command runs pdflatex (`PITEX_PREVIEW_PROGRAM`, see [PROTOCOL.md](PROTOCOL.md)) or the main file says `% !TEX program = pdflatex`, the helper builds its format from [format/pitex-pdflatex.ini](format/pitex-pdflatex.ini) instead of `xelatex.ini`.
 That format reads input as bytes, loads `pdftexconfig.tex`, defines the three identity names, and removes every `XeTeX*` and `U*` primitive before `latex.ltx`.
 LaTeX then decodes UTF-8 with inputenc, uses OT1/T1 TFM fonts, and packages load their pdftex drivers (`hpdftex.def`, `pdftex.def`, `l3backend-pdftex.def`), which the backported pdfTeX commands implement.
+pdfLaTeX converts an EPS figure by running `epstopdf`; the preview runs no program. It uses the `-eps-converted-to.pdf` of the last build unless the EPS is newer, and otherwise draws the EPS with its own PostScript interpreter, as in the XeLaTeX format.
 Hyphenation patterns are the UTF-8 ones a Unicode engine loads, so non-ASCII hyphenation can differ from pdfLaTeX's 8-bit patterns.
 The core remains XeTeX; fontspec and other XeTeX-only packages stop with their usual "requires XeTeX or LuaTeX" error, as under pdfLaTeX.
 
