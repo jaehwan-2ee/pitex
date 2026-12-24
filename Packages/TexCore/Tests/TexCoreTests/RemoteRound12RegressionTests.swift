@@ -348,11 +348,20 @@ final class RemoteRound12RegressionTests: XCTestCase {
         XCTAssertTrue(isFolder("figs", in: fixture.remote))
 
         for folder in ["later", "figs"] { try fm.removeItem(at: fixture.remote.appendingPathComponent(folder)) }
-        let next = try await fixture.relaunched().pull()
+        let relaunched = fixture.relaunched()
+        let next = try await relaunched.pull()
         XCTAssertEqual(next.removedDirectories.sorted(), ["figs", "later"])
         XCTAssertTrue(next.changedLocally)
         XCTAssertTrue(isFolder("mine", in: root))
         XCTAssertFalse(isFolder("later", in: root))
+
+        // One that a Save made there, renamed before the next listing.
+        try put("one", "chapters/one.tex", in: root)
+        _ = try await relaunched.push()
+        try fm.moveItem(at: fixture.remote.appendingPathComponent("chapters"), to: fixture.remote.appendingPathComponent("parts"))
+        let renamed = try await relaunched.pull()
+        XCTAssertEqual(renamed.removedDirectories, ["chapters"])
+        XCTAssertEqual(readText("parts/one.tex", in: root), "one")
     }
 
     // MARK: - Device builds

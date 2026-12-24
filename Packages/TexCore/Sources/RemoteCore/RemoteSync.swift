@@ -919,6 +919,8 @@ public actor RemoteSync {
         // folder, and later the open documents hold the names.
         let checksNames = !namesChecked
         namesChecked = true
+        // A push or a build can have made folders there since the last listing.
+        for path in manifest.keys { recordDevicePath(path) }
         let previousDirectories = Array(knownDeviceDirs.values)
         let (remote, listed, remoteDirectories) = try await remoteHashes()
         caseClashes = RemoteSyncRules.caseClashes(listed, foldsCase: foldsCase)
