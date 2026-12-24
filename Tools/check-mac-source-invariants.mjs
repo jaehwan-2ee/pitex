@@ -583,7 +583,24 @@ function round12GitRule() {
     fail('round12-git', view, 'mergeConflictBanner is not .disabled(workspace.gitDiff != nil)', covered);
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule, round12BuildRule, round12ExportRule, round12RefsRule, round12SshRule, round12GitRule];
+function round12EditorRule() {
+  const folding = 'Mac/Sources/Features/EditorFolding.swift';
+  const moved = 'R12M-51: folds were matched by nearest header line without the edit, so text typed above a folded block opened it and folded its neighbour';
+  const src = code(folding);
+  const body = (name) => functionBody(src, name) ?? '';
+  if (!/\.headerStart\s*=[^;}]*\bEditorText\.offset\s*\(/.test(body('noteEdit')))
+    fail('folds-follow-edits', folding, 'noteEdit does not move the folded headers with EditorText.offset', moved);
+  if (count(body('findRegions'), /headerStart\s*:/) !== 2)
+    fail('folds-follow-edits', folding, 'findRegions does not record where every header starts', moved);
+  for (const name of ['attach', 'recompute'])
+    if (!/\bcarryFolds\s*\(\s*from\s*:/.test(body(name))) fail('folds-follow-edits', folding, `${name} does not carry the folds over with carryFolds`, moved);
+  const shell = 'Packages/TexApp/Sources/MacPlatform/TerminalShellView.swift';
+  if (!/environment\s*=\s*TerminalEnvironment\.variables\s*\(/.test(functionBody(code(shell), 'startShell') ?? ''))
+    fail('terminal-shell-locale', shell, 'startShell does not take its environment from TerminalEnvironment.variables',
+      'R12M-54: an app opened from Finder has no LANG, so the shell printed Korean file names as ???');
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule, round12BuildRule, round12ExportRule, round12RefsRule, round12SshRule, round12GitRule, round12EditorRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }

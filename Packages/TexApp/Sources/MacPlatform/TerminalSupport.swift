@@ -58,6 +58,37 @@ public enum TerminalPathResolver {
     }
 }
 
+/// The variables of the embedded terminal's shell.
+public enum TerminalEnvironment {
+    /// `inherited` as an xterm in Pitex. An app opened from Finder has no
+    /// locale, and without one `ls` prints a Korean file name as `???`, so it
+    /// gets the UTF-8 locale of the system language (with that language's
+    /// main region where macOS has none for the user's), else `en_US.UTF-8`.
+    /// A locale the user has set stays.
+    public static func variables(
+        from inherited: [String: String],
+        language: String? = Locale.preferredLanguages.first,
+        isDirectory: (String) -> Bool = TerminalPathResolver.defaultIsDirectory
+    ) -> [String: String] {
+        var variables = inherited
+        variables["TERM"] = "xterm-256color"
+        variables["COLORTERM"] = "truecolor"
+        variables["TERM_PROGRAM"] = "Pitex"
+        // POSIX reads an empty one as unset.
+        if ["LC_ALL", "LC_CTYPE", "LANG"].allSatisfy({ inherited[$0]?.isEmpty ?? true }) {
+            let system = Locale.Language(identifier: language ?? "en-US")
+            let main = Locale.Language(languageCode: system.languageCode, script: system.script)
+            variables["LANG"] = [system, Locale.Language(identifier: main.maximalIdentifier)]
+                .compactMap { language in
+                    guard let code = language.languageCode, let region = language.region else { return nil }
+                    return "\(code.identifier)_\(region.identifier).UTF-8"
+                }
+                .first { isDirectory("/usr/share/locale/" + $0) } ?? "en_US.UTF-8"
+        }
+        return variables
+    }
+}
+
 /// Respawn guard for the embedded terminal shell: stops rapid crash loops after
 /// one retry, while resetting once a shell has stayed up for a clean run.
 public struct TerminalRespawnPolicy: Sendable {

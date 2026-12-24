@@ -56,6 +56,38 @@ final class TerminalSupportTests: XCTestCase {
         )
     }
 
+    /// R12M-54: an app opened from Finder has no locale at all.
+    func testShellGetsAUTF8LocaleWhenTheAppHasNone() {
+        let installed: Set<String> = ["ko_KR", "en_US", "en_GB", "pt_BR", "pt_PT", "fr_FR", "zh_CN", "zh_TW"]
+        func language(_ language: String?, _ inherited: [String: String] = [:]) -> String? {
+            TerminalEnvironment.variables(from: inherited, language: language, isDirectory: { path in
+                installed.contains { path == "/usr/share/locale/\($0).UTF-8" }
+            })["LANG"]
+        }
+        for (system, expected) in [
+            "ko-KR": "ko_KR", "ko": "ko_KR", "ko-US": "ko_KR", "en-GB": "en_GB", "en-KR": "en_US",
+            "pt-PT": "pt_PT", "pt-BR": "pt_BR", "fr-KR": "fr_FR", "zh-Hans-CN": "zh_CN", "zh-Hant-KR": "zh_TW",
+            "nv-US": "en_US", "": "en_US",
+        ] {
+            XCTAssertEqual(language(system), expected + ".UTF-8", system)
+        }
+        XCTAssertEqual(language(nil), "en_US.UTF-8")
+        XCTAssertEqual(language("ko-KR", ["LANG": "", "LC_ALL": "", "LC_CTYPE": ""]), "ko_KR.UTF-8")
+
+        // A locale the user has set stays as it is.
+        XCTAssertEqual(language("ko-KR", ["LANG": "ja_JP.eucJP"]), "ja_JP.eucJP")
+        XCTAssertNil(language("ko-KR", ["LC_ALL": "C"]))
+        XCTAssertNil(language("ko-KR", ["LC_CTYPE": "UTF-8"]))
+    }
+
+    func testShellEnvironmentKeepsTheRestAndNamesTheTerminal() {
+        let variables = TerminalEnvironment.variables(from: ["PATH": "/usr/bin", "TERM": "dumb"])
+        XCTAssertEqual(variables["PATH"], "/usr/bin")
+        XCTAssertEqual(variables["TERM"], "xterm-256color")
+        XCTAssertEqual(variables["COLORTERM"], "truecolor")
+        XCTAssertEqual(variables["TERM_PROGRAM"], "Pitex")
+    }
+
     func testRespawnPolicyResetsAfterCleanRunAndStopsRapidCrashLoop() {
         var policy = TerminalRespawnPolicy(cleanRunThreshold: 2.0)
 
