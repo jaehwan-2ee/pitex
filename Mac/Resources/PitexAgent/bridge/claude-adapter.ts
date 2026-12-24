@@ -73,6 +73,7 @@ import {
   replayClaudeMessages,
   reportedPermissionMode,
   sessionIdOf,
+  SHELL_TOOLS,
   statsFromResult,
   visibleClaudeModels,
   type ClaudeStreamState,
@@ -794,8 +795,7 @@ export class ClaudeAdapter implements CliAdapter {
       persistSession: !this.catalogProbe,
       env: this.childEnv,
       enableFileCheckpointing: !this.catalogProbe,
-      // Every shell tool the CLI has (PowerShell is an opt-in preview on Windows).
-      hooks: { PreToolUse: [{ matcher: "Bash|PowerShell|Monitor", hooks: [async () => this.shellHook()] }] },
+      hooks: { PreToolUse: [{ matcher: SHELL_TOOLS.join("|"), hooks: [async () => this.shellHook()] }] },
     };
     if (isolated) {
       options.strictMcpConfig = true;

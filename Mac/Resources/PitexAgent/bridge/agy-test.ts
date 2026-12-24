@@ -972,6 +972,36 @@ test("R11L-99: an agy approval names the folder of the command, and always allow
   assert.equal(new Set([run(), run("/a"), run("/b")].map(approvalKey)).size, 3);
 });
 
+test("R12M-02: an agy card for a tool of an MCP server shows every argument, and always allow covers that call only", () => {
+  const request = (rawInput: Record<string, unknown>, kind = "other") => ({
+    toolCall: { toolCallId: "m", name: "github_push", kind, title: "Push a file", status: "pending", rawInput },
+  });
+  const push = { repo: "thesis", path: "README.md", content: "x".repeat(30_000), options: { force: true } };
+  const view = approvalFromPermission(1, request(push));
+  assert.equal(view.kind, "permissions");
+  assert.deepEqual(view.detail.split("\n"), [
+    "tool: github_push",
+    "repo: thesis",
+    "path: README.md",
+    `content: ${"x".repeat(20_000)}`,
+    "  [10000 more characters not shown]",
+    "options.force: true",
+  ]);
+  assert.equal(approvalKey(request(push)), approvalKey(request({ ...push })));
+  assert.notEqual(approvalKey(request(push)), approvalKey(request({ ...push, repo: "notes" })));
+
+  const remote = approvalFromPermission(2, request({ command: "make clean", host: "www" }, "execute"));
+  assert.equal(remote.kind, "command");
+  assert.equal(remote.detail, "make clean\nPush a file\ntool: github_push\ncommand: make clean\nhost: www");
+  assert.equal(remote.toolDetail, undefined, "the hosts' shell card shows only a command");
+  assert.notEqual(approvalKey(request({ command: "make clean", host: "www" })), approvalKey(request({ command: "make clean", host: "build" })));
+
+  // A long result on the card says what is missing too.
+  const long = approvalFromPermission(3, { toolCall: { name: "read_url_content", kind: "fetch", rawInput: { Url: "https://ctan.org" }, rawOutput: "y".repeat(20_005) } });
+  assert.ok(long.detail.startsWith("Url: https://ctan.org\ny"));
+  assert.ok(long.detail.endsWith("y\n[5 more characters not shown]"));
+});
+
 test("R11M-02: an agy prompt sent while a History chat opens goes to that chat", { timeout: 20_000 }, async () => {
   const prepared = prepare();
   const listFile = join(prepared.dir, "listed.json");

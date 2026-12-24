@@ -188,6 +188,25 @@ export function cleanDetail(detail: ToolDetail): ToolDetail {
   return out as unknown as ToolDetail;
 }
 
+/** Longest single argument an approval card gets; a longer one says how much of it is missing. */
+export const ARGUMENT_CAP = 20_000;
+
+/** Cut text always says so: the user approves what the card shows. */
+export function capped(text: string, cap = ARGUMENT_CAP): string {
+  return text.length <= cap ? text : `${text.slice(0, cap)}\n[${text.length - cap} more characters not shown]`;
+}
+
+/** Every argument of a tool call for its approval card, one `name: value` each; nested ones read `ws.url: ...`. */
+export function argumentLines(input: Json, prefix = ""): string[] {
+  return Object.entries(input).flatMap(([key, value]) => {
+    const nested = value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : {};
+    if (Object.keys(nested).length > 0) return argumentLines(nested, `${prefix}${key}.`);
+    const text = typeof value === "string" ? value : (JSON.stringify(value) ?? "");
+    // Indented, so a line inside a value never reads as another argument.
+    return [`${prefix}${key}: ${capped(text)}`.replaceAll("\n", "\n  ")];
+  });
+}
+
 export function newTurnId(): string {
   return randomUUID();
 }

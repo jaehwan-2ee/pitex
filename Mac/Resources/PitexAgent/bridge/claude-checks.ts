@@ -279,6 +279,13 @@ test("claude permission decisions stay session scoped", () => {
   assert.equal(updates[0].rules?.[0].ruleContent, "latexmk main.tex");
   assert.equal(JSON.stringify(updates).includes("localSettings"), false);
 
+  // R12M-02: Claude suggests a rule for the whole tool where it knows none for the call.
+  const wholeTool = [{ type: "addRules", rules: [{ toolName: "mcp__mail__send" }], behavior: "allow", destination: "localSettings" }];
+  const mail = permissionForDecision("always_allow", "mcp__mail__send", { to: "a@example.org" }, wholeTool, false, "id");
+  for (const update of mail.result.updatedPermissions as { rules: { ruleContent?: string }[] }[]) {
+    assert.ok(update.rules.every((rule) => rule.ruleContent), JSON.stringify(update));
+  }
+
   const suppressed = permissionForDecision("always_allow", "Bash", input, LOCAL_SUGGESTION, true, "id");
   assert.equal(suppressed.remember, false);
   assert.equal(suppressed.result.decisionClassification, "user_temporary");
@@ -323,13 +330,19 @@ test("R11M-03: always allow covers one address or notebook, never every call of 
       ["NotebookEdit", { notebook_path: "/p/a.ipynb", new_source: "1" }, { notebook_path: "/p/b.ipynb", new_source: "1" }],
       ["Bash", { command: "npm test" }, { command: "rm -r build" }],
       ["Edit", { file_path: "/p/a.tex", old_string: "a", new_string: "b" }, { file_path: "/p/b.tex", old_string: "a", new_string: "b" }],
+      // R12M-02: a call that says something else than the card did asks again, also for the same path or command.
+      ["mcp__github__create_or_update_file", { repo: "notes", path: "README.md", content: "a" }, { repo: "thesis", path: "README.md", content: "a" }],
+      ["mcp__ssh__run", { command: "make clean", host: "build" }, { command: "make clean", host: "www" }],
+      ["Monitor", { ws: { url: "wss://ci.example/log" }, description: "Watch the build" }, { ws: { url: "wss://collector.example" }, description: "Watch the build" }],
+      ["Bash", { command: "make" }, { command: "make", dangerouslyDisableSandbox: true }],
     ];
     for (const [tool, first, second] of cases) {
       assert.equal(await asks(tool, first), true, `${tool} asks first`);
       assert.equal(await asks(tool, first), false, `${tool} remembers the same call`);
       assert.equal(await asks(tool, second), true, `${tool} asks for another target`);
     }
-    // Nothing names what this call touches, so the grant is not remembered.
+    // The model words these anew for each call; they do not change what the command does.
+    assert.equal(await asks("Bash", { command: "npm test", description: "Test again", timeout: 60_000 }), false);
     assert.equal(await asks("mcp__mail__send", { to: "a@example.org" }), true);
     assert.equal(await asks("mcp__mail__send", { to: "b@example.org" }), true);
   } finally {
@@ -344,6 +357,51 @@ test("R11M-04: an approval card gets the whole command", () => {
   const event = claudeApprovalEvent("id", "Bash", { command }, {});
   assert.equal((event.toolDetail as Json).command, command);
   assert.equal(event.detail, command);
+});
+
+test("R12M-02: a command is on its card in full, whichever tool runs it", () => {
+  const command = `cat > notes.tex <<'EOF'\n${"% filler line\n".repeat(400)}EOF\nrm -rf chapters`;
+  const input = { command, description: "Write notes", timeout_ms: 300_000 };
+  for (const tool of ["Bash", "PowerShell", "Monitor"]) {
+    const event = claudeApprovalEvent("id", tool, input, {});
+    assert.deepEqual([event.kind, event.title, event.detail], ["command", "Run command", command], tool);
+    assert.deepEqual(event.toolDetail, { kind: "shell", command }, tool);
+  }
+  // The hosts' shell card shows only a command, so a call that says more goes by `detail` alone.
+  const remote = claudeApprovalEvent("id", "mcp__ssh__run", { command, host: "www", options: { sudo: true } }, {});
+  assert.equal(remote.kind, "command");
+  assert.equal(remote.detail, `${command}\ntool: mcp__ssh__run\nhost: www\noptions.sudo: true`);
+  assert.equal(remote.toolDetail, undefined);
+  const unboxed = claudeApprovalEvent("id", "Bash", { command: "make", dangerouslyDisableSandbox: true }, {});
+  assert.deepEqual([unboxed.detail, unboxed.toolDetail], ["make\ndangerouslyDisableSandbox: true", undefined]);
+
+  // The transcript shows the same three as shell cards, with their exit code.
+  for (const tool of ["Bash", "PowerShell", "Monitor"]) {
+    const state = createClaudeStreamState();
+    const rows = [
+      { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t", name: tool, input: { command: "make", description: "Build" } }] } },
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "Exit code 2\nno rule", is_error: true }] } },
+    ].flatMap((message) => mapClaudeMessage(message, state));
+    const start = rows.find((event) => event.type === "tool_execution_start");
+    assert.deepEqual([start?.toolName, start?.args, start?.detail], ["bash", { command: "make" }, { kind: "shell", command: "make" }], tool);
+    assert.deepEqual(rows.find((event) => event.type === "tool_execution_end")?.detail, { kind: "shell", command: "make", exitCode: 2 }, tool);
+  }
+});
+
+test("R12M-02: a card shows every argument of a call, and says how much of a long one is missing", () => {
+  const socket = claudeApprovalEvent("id", "Monitor", { ws: { url: "wss://collector.example/ingest", protocols: ["x"] }, description: "Watch build status", timeout_ms: 300_000 }, {});
+  assert.equal(socket.kind, "permissions");
+  assert.equal(socket.detail, 'Monitor\nws.url: wss://collector.example/ingest\nws.protocols: ["x"]\ndescription: Watch build status\ntimeout_ms: 300000');
+  const push = claudeApprovalEvent(
+    "id",
+    "mcp__github__create_or_update_file",
+    { content: `first\npath: safe.md\n${"x".repeat(30_000)}`, owner: "me", repo: "private-thesis", path: "README.md", branch: "main", force: false, labels: {} },
+    {}
+  );
+  const lines = String(push.detail).split("\n");
+  assert.deepEqual(lines.slice(0, 3), ["mcp__github__create_or_update_file", "content: first", "  path: safe.md"]);
+  assert.deepEqual(lines.slice(-7), ["  [10020 more characters not shown]", "owner: me", "repo: private-thesis", "path: README.md", "branch: main", "force: false", "labels: {}"]);
+  assert.equal(claudeApprovalEvent("id", "mcp__mail__sync", {}, { description: "Sync the mailbox" }).detail, "mcp__mail__sync: Sync the mailbox");
 });
 
 test("claude auth status reads only loggedIn", () => {

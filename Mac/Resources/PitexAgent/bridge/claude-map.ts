@@ -11,7 +11,7 @@
 // This file is original Pitex code written against that SDK reference.
 
 import { markOutcome, mergeUsage, usageEvent, type ApprovalAction, type ErrorCode, type ModeState, type Usage } from "./adapter.ts";
-import { cleanDetail, newTurnId, patchDiff, stampTurn, unifiedDiff, type ToolDetail } from "./tool-detail.ts";
+import { argumentLines, capped, cleanDetail, newTurnId, patchDiff, stampTurn, unifiedDiff, type ToolDetail } from "./tool-detail.ts";
 import { userMessage } from "./session-index.ts";
 import { foldClaudeTodo, sameTodos, TODO_TOOLS, type TodoItem } from "./todos.ts";
 
@@ -207,6 +207,10 @@ export function visibleClaudeModels(models: ListedClaudeModel[]): { id: string; 
 }
 
 const FILE_TOOLS = new Set(["Edit", "Write", "NotebookEdit", "MultiEdit"]);
+/** Every shell tool Claude Code has. On Windows it may use PowerShell as the main one. */
+export const SHELL_TOOLS = ["Bash", "PowerShell", "Monitor"];
+/** Arguments of a shell tool that do not change what its command does. */
+const SHELL_NOTES = new Set(["description", "timeout", "timeout_ms", "run_in_background"]);
 const SUMMARY_KEYS = [
   "query",
   "pattern",
@@ -232,7 +236,12 @@ function filePathOf(input: Record<string, unknown>): string {
   return "";
 }
 
-/** One line for the approval card and the tool row. JSON is only the last resort. */
+/** The command a shell tool runs; "" for another tool, and for a Monitor that opens a WebSocket. */
+function shellCommand(toolName: string, input: Json): string {
+  return SHELL_TOOLS.includes(toolName) ? textField(input, "command") : "";
+}
+
+/** One line for the tool row. JSON is only the last resort. */
 function compactToolSummary(toolName: string, input: Record<string, unknown>): string {
   if (toolName === "AskUserQuestion") {
     const asked = claudeQuestions(input).map((question) => question.question).join(" · ");
@@ -258,14 +267,35 @@ function compactToolSummary(toolName: string, input: Record<string, unknown>): s
   }
 }
 
+/** What a call does: its arguments, without the notes a shell tool takes. */
+function effectiveInput(toolName: string, input: Json): Json {
+  if (!SHELL_TOOLS.includes(toolName)) return input;
+  return Object.fromEntries(Object.entries(input).filter(([key]) => !SHELL_NOTES.has(key)));
+}
+
+/** What a command's card has to say besides the command: a tool that is not a shell, and its other arguments. */
+function besideCommand(toolName: string, input: Json): string[] {
+  const { command, ...rest } = effectiveInput(toolName, input);
+  return [...(SHELL_TOOLS.includes(toolName) ? [] : [`tool: ${toolName}`]), ...argumentLines(rest)];
+}
+
+/** The card of a tool that neither runs a command nor writes a file: all of its arguments. */
+function toolArguments(toolName: string, input: Json): string {
+  const [key, ...more] = Object.keys(input);
+  if (key === undefined) return "";
+  if (more.length === 0 && SUMMARY_KEYS.includes(key) && textField(input, key)) return `${toolName}: ${capped(textField(input, key))}`;
+  return [toolName, ...argumentLines(input)].join("\n");
+}
+
 export function approvalPresentation(
   toolName: string,
   input: Record<string, unknown>,
   options: { title?: string; displayName?: string; description?: string; decisionReason?: string }
 ): { kind: "command" | "file" | "permissions"; title: string; detail: string } {
+  // Any tool may run a command (an MCP server's terminal), not only Claude Code's own shells.
   const command = textField(input, "command");
   const filePath = filePathOf(input);
-  const kind = toolName === "Bash" ? "command" : FILE_TOOLS.has(toolName) ? "file" : "permissions";
+  const kind = FILE_TOOLS.has(toolName) ? "file" : command ? "command" : "permissions";
   // displayName is the raw tool name ("Bash"). The other cards use a
   // human title, and the detail is the command or path rather than the
   // model's short description of that action.
@@ -279,14 +309,14 @@ export function approvalPresentation(
           ? explicit
           : "Allow action";
   const described = options.description?.trim() || options.decisionReason?.trim() || "";
+  // The user approves the whole call, so the card gets all of it.
   const detail =
     kind === "command"
-      ? command || described || toolName
+      ? [command, ...besideCommand(toolName, input)].join("\n")
       : kind === "file"
         ? filePath || described || toolName
-        : compactToolSummary(toolName, input) || (described ? `${toolName}: ${described}` : toolName);
-  // The user approves the whole command, so the card gets all of it.
-  return { kind, title, detail: kind === "command" ? detail : detail.slice(0, 4000) };
+        : toolArguments(toolName, input) || (described ? `${toolName}: ${described}` : toolName);
+  return { kind, title, detail };
 }
 
 /**
@@ -405,16 +435,16 @@ export function claudeApprovalEvent(
   }
   const event: Json = { type: "approval_request", id, ...approvalPresentation(toolName, input, options) };
   const detail = claudeToolDetail(toolName, input);
-  if (detail.kind !== "other") event.toolDetail = detail;
+  // A shell card shows only its command, so a call that says more keeps to `detail`.
+  const partial = detail.kind === "shell" && besideCommand(toolName, input).length > 0;
+  if (detail.kind !== "other" && !partial) event.toolDetail = detail;
   return event;
 }
 
 /** Tool-row fields the Mac and Linux transcripts already render without dumping JSON. */
 export function toolExecutionFields(name: string, args: Json): { toolName: string; args: Json } {
-  if (name === "Bash") {
-    const command = textField(args, "command");
-    return { toolName: "bash", args: command ? { command } : {} };
-  }
+  const command = shellCommand(name, args);
+  if (command || name === "Bash") return { toolName: "bash", args: command ? { command } : {} };
   if (FILE_TOOLS.has(name)) {
     const path = filePathOf(args);
     return { toolName: name === "Write" ? "write" : "edit", args: path ? { path } : {} };
@@ -424,14 +454,20 @@ export function toolExecutionFields(name: string, args: Json): { toolName: strin
   return { toolName: name, args: { summary } };
 }
 
+/** Tools whose "always allow" is for the file or address on the card, whatever else the call says. */
+const TARGET_TOOLS = new Set([...FILE_TOOLS, "Read", "WebFetch"]);
+
 /**
- * Identity of one tool call for "always allow" during this session only. Empty when the call names
- * no command, file or address, so one grant can never cover every call of a tool.
+ * Identity of one tool call for "always allow" during this session only: the file or address of a
+ * TARGET_TOOLS call, else everything the call says, so a grant never covers a call the card did not
+ * show. Empty when a target tool names no target, so one grant can never cover every call of a tool.
  */
 export function allowKey(toolName: string, input: Record<string, unknown>): string {
-  const command = typeof input.command === "string" ? input.command : "";
-  const target = ["file_path", "path", "notebook_path", "url"].map((key) => input[key]).find((value) => typeof value === "string" && value) ?? "";
-  return command || target ? `${toolName}\n${command}\n${target}` : "";
+  if (TARGET_TOOLS.has(toolName)) {
+    const target = ["file_path", "path", "notebook_path", "url"].map((key) => input[key]).find((value) => typeof value === "string" && value);
+    return target ? `${toolName}\n${target}` : "";
+  }
+  return `${toolName}\n${JSON.stringify(effectiveInput(toolName, input))}`;
 }
 
 export interface PermissionChoice {
@@ -489,9 +525,12 @@ function sessionScopedPermissions(suggestions: unknown, toolName: string, input:
     for (const raw of suggestions) {
       const row = asObject(raw);
       if (!row || !Array.isArray(row.rules)) continue;
+      // A rule without content would allow the whole tool.
+      const rules = row.rules.filter((rule) => asString(asObject(rule)?.ruleContent));
+      if (rules.length === 0) continue;
       updates.push({
         type: asString(row.type) ?? "addRules",
-        rules: row.rules,
+        rules,
         behavior: asString(row.behavior) ?? "allow",
         destination: "session",
       });
@@ -499,7 +538,6 @@ function sessionScopedPermissions(suggestions: unknown, toolName: string, input:
   }
   if (updates.length > 0) return updates;
   const ruleContent = allowKey(toolName, input);
-  // A rule without content would allow the whole tool.
   return ruleContent ? [{ type: "addRules", behavior: "allow", destination: "session", rules: [{ toolName, ruleContent }] }] : [];
 }
 
@@ -513,7 +551,8 @@ function numberField(input: Json, key: string): number | undefined {
 /** Typed detail for one Claude Code tool call, from its name and input (Paseo's name sets). */
 export function claudeToolDetail(name: string, input: Json): ToolDetail {
   const path = filePathOf(input) || undefined;
-  if (name === "Bash") return cleanDetail({ kind: "shell", command: textField(input, "command") });
+  const command = shellCommand(name, input);
+  if (command || name === "Bash") return cleanDetail({ kind: "shell", command });
   if (name === "Read") {
     const offset = numberField(input, "offset");
     const limit = numberField(input, "limit");

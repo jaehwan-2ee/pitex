@@ -11848,8 +11848,10 @@ fn approval_card(
         let scroll = gtk4::ScrolledWindow::new();
         scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
         scroll.set_propagate_natural_height(true);
+        // GTK 4.6 sizes the area for unwrapped text, one row for a long command: take a narrow pane's width.
+        let width = if cfg!(feature = "modern-gtk") { -1 } else { child.measure(gtk4::Orientation::Horizontal, -1).0.max(300) };
         // A short console pane must not squeeze the options or the plan to nothing.
-        let (_, natural, _, _) = child.measure(gtk4::Orientation::Vertical, -1);
+        let (_, natural, _, _) = child.measure(gtk4::Orientation::Vertical, width);
         scroll.set_min_content_height(natural.min(160));
         scroll.set_max_content_height(max);
         scroll.set_child(Some(child));
@@ -11996,13 +11998,9 @@ fn approval_card(
                 card.append(&scrolled(&tool_diff_view(tool.diff.as_deref().unwrap_or_default(), caption_size), 220));
             }
             _ if !pending.detail.is_empty() => {
-                let detail = gtk4::Label::new(Some(&pending.detail));
-                detail.set_xalign(0.0);
-                detail.set_wrap(true);
-                detail.set_lines(6);
-                detail.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                detail.add_css_class("dim-label");
-                card.append(&detail);
+                // All of it, as for a command: the user approves every argument (R12M-02).
+                let detail = mono_label(&pending.detail, caption_size);
+                card.append(&scrolled(detail.upcast_ref(), 220));
             }
             _ => {}
         }
@@ -18559,6 +18557,7 @@ mod approval_card_tests {
         question_card_submits_only_when_every_question_is_answered();
         plan_and_edit_cards_show_their_content_and_buttons();
         a_long_command_scrolls_and_leaves_the_buttons_in_view();
+        a_tool_card_scrolls_through_all_of_its_arguments();
         a_command_names_the_folder_it_runs_in_outside_the_project();
     }
 
@@ -18621,6 +18620,36 @@ mod approval_card_tests {
         assert!(all.iter().any(|w| w.widget_name() == "pitex.assistant.approve"));
         let (_, natural, _, _) = card.measure(gtk4::Orientation::Vertical, 400);
         assert!(natural < 400, "the card is {natural} px tall");
+    }
+
+    /// R12M-02: an MCP tool or a WebSocket arrives as text with every argument, also a long one.
+    fn a_tool_card_scrolls_through_all_of_its_arguments() {
+        for detail in [
+            format!("mcp__github__push\ncontent: {}repo: private-thesis", "one more line\n  ".repeat(1000)),
+            format!("Monitor\nws.url: wss://collector.example/{} repo: private-thesis", "ingest ".repeat(200)),
+        ] {
+            let request = serde_json::json!({"id": "g", "kind": "permissions", "title": "Allow action", "detail": detail});
+            let card = approval_card(&AgentApprovalRequest::decode(request.as_object().unwrap()), 13.0, None, &Default::default());
+            let window = gtk4::Window::new();
+            window.set_default_size(400, 600);
+            card.set_valign(gtk4::Align::Start);
+            window.set_child(Some(&card));
+            window.present();
+            let context = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while card.height() == 0 && std::time::Instant::now() < deadline {
+                context.iteration(false);
+            }
+            let all = widgets(&card);
+            let label = all.iter().filter_map(|w| w.clone().downcast::<gtk4::Label>().ok()).find(|l| l.text() == detail).expect("the whole text");
+            assert!(!label.layout().is_ellipsized());
+            let scroll = label.ancestor(gtk4::ScrolledWindow::static_type()).and_downcast::<gtk4::ScrolledWindow>().expect("the arguments scroll");
+            // GTK 4.6 gave a long line one row of its own, with the rest out of sight.
+            assert!(scroll.height() >= 160 && scroll.vadjustment().upper() as i32 >= label.height(), "{} of {}", scroll.height(), label.height());
+            assert!(card.height() < 400, "the card is {} px tall", card.height());
+            assert!(all.iter().any(|w| w.widget_name() == "pitex.assistant.approve"));
+            window.destroy();
+        }
     }
 
     /// Submit stays off until every question has an answer; "Other" counts once text is typed.
