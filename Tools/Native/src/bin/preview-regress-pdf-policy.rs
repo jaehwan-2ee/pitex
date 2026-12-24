@@ -351,12 +351,16 @@ fn eps_figures(bin: &Path, work: &Path) -> Result<()> {
     let root = work.join("eps");
     let reference = work.join("eps-reference");
     let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 50 40 250 140\n%%EndComments\n1 0 0 setrgbcolor 50 40 100 100 rectfill 0 0 1 setrgbcolor 150 40 100 50 rectfill 0 1 0 setrgbcolor 200 100 200 100 rectfill\n%%EOF\n";
-    let source = "\\documentclass{article}\\usepackage{graphicx}\\graphicspath{{parts/}}\\pagestyle{empty}\\begin{document}\\includegraphics{fig.eps}\\par\\includegraphics[width=4cm]{fig} \\includegraphics[trim=20 10 30 20,clip,width=4cm,angle=30]{fig.eps}\\par\\includegraphics[height=2cm]{deep}\\par\\includegraphics[width=3cm]{both}\\end{document}\n";
+    let source = "\\documentclass{article}\\usepackage{graphicx}\\graphicspath{{parts/}}\\pagestyle{empty}\\begin{document}\\includegraphics{fig.eps}\\par\\includegraphics[width=4cm]{fig} \\includegraphics[trim=20 10 30 20,clip,width=4cm,angle=30]{fig.eps}\\par\\includegraphics[height=2cm]{deep}\\par\\includegraphics[width=3cm]{both}\\par\\includegraphics[width=4cm]{end} \\includegraphics[width=4cm]{mac.eps}\\end{document}\n";
     for directory in [&root, &reference] {
         fs::create_dir_all(directory.join("parts"))?;
         fs::write(directory.join("main.tex"), source)?;
         fs::write(directory.join("fig.eps"), eps)?;
         fs::write(directory.join("parts/deep.eps"), eps)?;
+        // The box at the end of the file, and the line ends of older Mac programs.
+        let end = eps.replace("50 40 250 140\n", "(atend)\n").replace("%%EOF", "%%Trailer\n%%BoundingBox: 50 40 250 140\n%%EOF");
+        fs::write(directory.join("end.eps"), end)?;
+        fs::write(directory.join("mac.eps"), eps.replace('\n', "\r"))?;
         // A PDF of the same name wins over the EPS.
         fs::write(directory.join("both.eps"), eps)?;
         fs::copy(work.join("figure.pdf"), directory.join("both.pdf"))?;
