@@ -744,14 +744,21 @@ fn tell_lists_apart(labels: &mut [Label]) -> bool {
             (label.unique_list_option != "false").then(|| texts.collect::<Vec<_>>()).filter(|list| !list.is_empty())
         })
         .collect::<Vec<_>>();
-    let mut starts = BTreeMap::<&[String], usize>::new();
+    // How many names each list has in common with the one most like it, which
+    // is next to it in sorted order.
+    let mut common = vec![0; lists.len()];
+    let mut sorted = lists.iter().enumerate().filter_map(|(i, list)| Some((list.as_ref()?, i))).collect::<Vec<_>>();
+    sorted.sort();
+    for pair in sorted.windows(2) {
+        let shared = pair[0].0.iter().zip(pair[1].0).take_while(|(a, b)| a == b).count();
+        for (_, i) in pair {
+            common[*i] = shared.max(common[*i]);
+        }
+    }
     let mut whole = BTreeMap::<&[String], usize>::new();
     let mut by_year = BTreeMap::<(&[String], &str), BTreeSet<&[String]>>::new();
     for (label, list) in labels.iter().zip(&lists) {
         let Some(list) = list else { continue };
-        for end in 1..=list.len() {
-            *starts.entry(&list[..end]).or_default() += 1;
-        }
         *whole.entry(list).or_default() += 1;
         if label.unique_list_option == "minyear" && list.len() > label.max {
             by_year.entry((&list[..label.min.min(list.len())], label.year.as_str())).or_default().insert(list);
@@ -759,8 +766,8 @@ fn tell_lists_apart(labels: &mut [Label]) -> bool {
     }
     let found = labels
         .iter()
-        .zip(&lists)
-        .map(|(label, list)| {
+        .zip(lists.iter().zip(&common))
+        .map(|(label, (list, common))| {
             let list = list.as_ref()?;
             let count = list.len();
             if count <= label.max
@@ -769,7 +776,7 @@ fn tell_lists_apart(labels: &mut [Label]) -> bool {
             {
                 return None;
             }
-            let mut shown = (1..count).find(|&end| starts[&list[..end]] == 1).unwrap_or(count);
+            let mut shown = (common + 1).min(count);
             if shown <= 1 || shown <= label.min && label.min != count {
                 return None;
             }
@@ -916,16 +923,17 @@ fn extradate(entry: &Entry, root: &Xml, label: &mut Label) {
             "labelname" => {
                 let count = label.names.len();
                 let shown = visible(count, "cite", label.unique_list, entry, root);
-                label.name.as_ref()?;
-                let mut text = label.names[..shown]
+                // A prefix counts the same whether the label shows it or not.
+                let mut text = super::name_list(super::field(entry, label.name.as_ref()?)).names[..shown]
                     .iter()
-                    .map(|name| bare(&name.forms[name.shown.unwrap_or(0)].text))
+                    .zip(&label.names)
+                    .map(|(name, form)| {
+                        let prefix = bare(&name.prefix);
+                        let form = bare(&form.forms[form.shown.unwrap_or(0)].text);
+                        format!("{}/{prefix}", form.strip_prefix(&prefix).unwrap_or(&form))
+                    })
                     .collect::<Vec<_>>()
                     .join(";");
-                // A prefix counts here also when the label leaves it out.
-                for name in &super::name_list(super::field(entry, label.name.as_ref()?)).names[..shown] {
-                    text.push_str(&format!("/{}", bare(&name.prefix)));
-                }
                 if (shown < count || label.others) && !flag(root, "nohashothers", entry, false) {
                     text.push('+');
                 }

@@ -4039,6 +4039,10 @@ mod tests {
                 assert!(absent.split('|').all(|part| !entry.contains(part)), "{absent} in {entry}");
             }
         }
+        // The letters count a prefix the same with and without useprefix.
+        let (prefixed, _) = biber(&[], "", "@article{a, author={van Dyke, Ann}, title={A}, year=2001}
+            @article{b, author={van Dyke, Ann}, title={B}, year=2001, options={useprefix=true}}");
+        assert_eq!(prefixed.matches(r"\field{extradate}").count(), 2, "{prefixed}");
         let (bbl, _) = biber(&[("uniquename", "init"), ("uniquelist", "false")], "", bib);
         assert!(!bbl.contains("ul="), "{bbl}");
         assert!(entry_text(&bbl, "a").contains("un=1") && entry_text(&bbl, "d").contains("un=0"), "{bbl}");
