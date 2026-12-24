@@ -124,7 +124,12 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         recomputeTask?.cancel()
         recomputeTask = nil
         if let textView {
-            let folded = regions.filter(\.folded)
+            // Disk and agent changes reach a background tab unseen: its offsets mean nothing then.
+            let folded = regions.filter(\.folded).map { region in
+                var region = region
+                region.headerStart = nil
+                return region
+            }
             if folded.isEmpty {
                 Self.parkedFolds.removeObject(forKey: textView)
             } else {
