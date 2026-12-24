@@ -436,6 +436,9 @@ pub struct AppState {
     kept_editors: HashMap<PathBuf, KeptEditor>,
     /// Where the editor scrolls at its first layout, which deletes the mark.
     first_top: Option<gtk4::TextMark>,
+    /// Set when a jump asks for the caret before that first layout, also
+    /// where the caret already is.
+    first_jump: Rc<Cell<bool>>,
     /// In-flight passive-pane click awaiting async document activation.
     pending_split_focus: Option<PendingSplitFocus>,
     /// Selection-tracking `mark-set` handler on the current buffer; disconnected
@@ -723,6 +726,7 @@ impl AppState {
             editor_path: None,
             kept_editors: HashMap::new(),
             first_top: None,
+            first_jump: Rc::default(),
             pending_split_focus: None,
             selection_mark_handler: RefCell::new((glib::WeakRef::new(), None)),
             highlight: RefCell::new(None),
@@ -1540,6 +1544,7 @@ impl AppState {
             if let Some(fold) = &self.fold {
                 fold.reveal(&[offset..offset]);
             }
+            self.first_jump.set(true);
             buffer.place_cursor(&buffer.iter_at_offset(offset as i32));
             editor.view().scroll_mark_onscreen(&buffer.get_insert());
         }
@@ -2206,7 +2211,8 @@ impl AppState {
         self.install_editor_controllers();
         self.sync_equation_preview();
         let top = kept_top.unwrap_or_else(|| adapter.buffer().create_mark(None, &adapter.buffer().start_iter(), true));
-        scroll_at_first_layout(adapter.view(), top.clone());
+        self.first_jump = Rc::default();
+        scroll_at_first_layout(adapter.view(), top.clone(), self.first_jump.clone());
         self.first_top = Some(top);
         // Only for that document: a pick that failed to open must not pull
         // the keyboard to whatever attaches next.
@@ -3533,6 +3539,7 @@ impl AppState {
                 let at = gtk_editor_adapter::utf16_offset_to_char_offset(&text, utf16);
                 fold.reveal(&[at..at]);
             }
+            self.first_jump.set(true);
             editor.reveal_selection(
                 editor_feature::EditorTextRange {
                     location: utf16 as i64,
@@ -10698,12 +10705,13 @@ fn consumed_modifiers(keys: &gtk4::EventControllerKey) -> gdk::ModifierType {
 }
 
 /// Puts the line of `top` at the top of a `view` that has no size yet, or the
-/// caret in the middle when a jump moves it first. GtkTextView spends a scroll
-/// asked for before its first layout on the empty area, and one asked for later
-/// stops short while it measures the lines above. It measures them from the
-/// top down, so the value is right once the target line has a height and a
-/// page of lines follows it.
-fn scroll_at_first_layout(view: &sourceview5::View, top: gtk4::TextMark) {
+/// caret in the middle when a jump comes first: one that sets `jump`, or
+/// anything else that moves the caret. GtkTextView spends a scroll asked for
+/// before its first layout on the empty area, and one asked for later stops
+/// short while it measures the lines above. It measures them from the top
+/// down, so the value is right once the target line has a height and a page
+/// of lines follows it.
+fn scroll_at_first_layout(view: &sourceview5::View, top: gtk4::TextMark, jump: Rc<Cell<bool>>) {
     let Some(adjustment) = view.vadjustment() else { return };
     let caret = view.buffer().cursor_position();
     let handler = Rc::new(Cell::new(None::<glib::SignalHandlerId>));
@@ -10726,7 +10734,7 @@ fn scroll_at_first_layout(view: &sourceview5::View, top: gtk4::TextMark) {
             return finish();
         };
         let (buffer, page) = (view.buffer(), adjustment.page_size());
-        let jumped = buffer.cursor_position() != caret;
+        let jumped = jump.get() || buffer.cursor_position() != caret;
         let target = buffer.iter_at_mark(&if jumped { buffer.get_insert() } else { top.clone() });
         let (y, height) = view.line_yrange(&target);
         if page <= 0.0 || height == 0 {
@@ -21413,9 +21421,11 @@ mod fold_multi_cursor_tests {
         save_right_after_a_key_writes_that_key();
         a_tab_switch_and_a_rename_keep_undo_caret_scroll_and_folds();
         an_open_document_follows_a_name_a_pull_changed();
+        a_jump_from_another_tab_shows_the_line_the_caret_is_on();
         folding_switched_off_shows_the_folds_of_other_tabs();
         a_document_opened_again_has_no_undo_history();
         jumps_and_find_open_the_fold_they_land_in();
+        undo_and_redo_open_the_fold_they_change();
         replace_all_reaches_folded_text();
         a_block_typed_above_takes_no_fold_over();
         a_diff_over_the_editor_blocks_edits_to_the_document_behind_it();
@@ -21599,6 +21609,54 @@ mod fold_multi_cursor_tests {
         close(state, directory);
     }
 
+    /// R12L-07: the caret did not move, so the jump looked like a tab switch
+    /// and the view stayed where it had been scrolled to.
+    fn a_jump_from_another_tab_shows_the_line_the_caret_is_on() {
+        let lines: String = (1..=400).map(|i| format!("line {i}\n")).collect();
+        let (state, root) = open("JumpSameCaret", &lines);
+        std::fs::write(root.join("other.tex"), "other\n").unwrap();
+        state.borrow_mut().model.rescan_project();
+        let main = crate::model::standardize(root.join("main.tex"));
+        let scroll_down_and_leave = || {
+            let adjustment = editor(&state).view().vadjustment().unwrap();
+            adjustment.set_value(adjustment.upper() - adjustment.page_size());
+            let top = settled_top(&state);
+            assert!(top > 300, "scrolled to line {top}");
+            activate(&state, &root, "other.tex");
+            settled_top(&state);
+            top
+        };
+        for target in [10, 200] {
+            type Jump<'a> = &'a dyn Fn();
+            let jumps: [(&str, Jump); 2] = [
+                ("a jump", &|| state.borrow_mut().open_at(main.clone(), target as usize, 0)),
+                ("a click in the split pane", &|| {
+                    activate(&state, &root, "main.tex");
+                    let offset = editor(&state).buffer().cursor_position() as usize;
+                    state.borrow().place_caret(Some(offset));
+                }),
+            ];
+            state.borrow_mut().open_at(main.clone(), target as usize, 0);
+            settled_top(&state);
+            for (name, jump) in jumps {
+                scroll_down_and_leave();
+                jump();
+                drive_until(name, || state.borrow().editor_path.as_ref() == Some(&main));
+                let top = settled_top(&state);
+                let view = editor(&state).view().clone();
+                let rect = view.visible_rect();
+                let bottom = view.line_at_y(rect.y() + rect.height()).0.line();
+                assert_eq!(caret_line(&state), target as usize - 1, "{name}");
+                assert!((top..=bottom).contains(&(target - 1)), "{name} to line {target} shows lines {top} to {bottom}");
+            }
+            let top = scroll_down_and_leave();
+            activate(&state, &root, "main.tex");
+            let shown = settled_top(&state);
+            assert!((shown - top).abs() <= 1, "a tab switch shows line {shown}, not {top}");
+        }
+        close(state, root);
+    }
+
     /// Folding switched off while another tab is shown: no text stays hidden
     /// in the tab that comes back, where nothing could unfold it.
     fn folding_switched_off_shows_the_folds_of_other_tabs() {
@@ -21679,6 +21737,83 @@ mod fold_multi_cursor_tests {
             assert_eq!(caret_line(&state), 3, "{name}");
             assert!(!fold.is_line_hidden(3), "{name} left the caret in hidden text");
             assert!(fold.is_line_hidden(5), "{name}: another fold stays");
+        }
+        close(state, root);
+    }
+
+    /// R12L-11: GTK moves the caret after it reports the change, so the fold
+    /// stayed closed over the undone edit and the caret.
+    fn undo_and_redo_open_the_fold_they_change() {
+        let body = |name: &str, count: usize| (1..=count).map(|i| format!("{name} line {i}\n")).collect::<String>();
+        let source = format!(
+            "{}\\section{{A}}\n{}\\section{{B}}\n{}\\section{{C}}\n{}",
+            body("intro", 3), body("first", 80), body("second", 5), body("third", 60)
+        );
+        let (state, root) = open("UndoInFold", &source);
+        let fold = state.borrow().fold.clone().unwrap();
+        fold.recompute();
+        let buffer = editor(&state).buffer().clone();
+        let line_of = |needle: &str| text(&buffer).lines().position(|l| l.contains(needle)).unwrap();
+        // (what, the edited line, what to do there). Taking the last line
+        // away again leaves the caret below the fold, which stays closed.
+        type Edit = fn(&sourceview5::Buffer);
+        let delete_line = |buffer: &sourceview5::Buffer| {
+            let mut start = buffer.iter_at_mark(&buffer.get_insert());
+            let mut end = start;
+            end.forward_line();
+            buffer.select_range(&start, &end);
+            buffer.begin_user_action();
+            buffer.delete_interactive(&mut start, &mut end, true);
+            buffer.end_user_action();
+        };
+        let edits: [(&str, &str, Edit); 5] = [
+            ("a word", "first line 60", |b| assert!(b.insert_interactive_at_cursor("EDIT ", true))),
+            ("a comment", "first line 60", |b| assert!(b.insert_interactive_at_cursor("% ", true))),
+            ("a line break", "first line 60", |b| assert!(b.insert_interactive_at_cursor("new\n", true))),
+            ("a deleted line", "first line 1", delete_line),
+            ("the last line", "first line 80", delete_line),
+        ];
+        for (name, at, edit) in edits {
+            buffer.place_cursor(&buffer.iter_at_line(line_of(at) as i32).unwrap());
+            edit(&buffer);
+            for undo in [true, false].into_iter().filter(|undo| *undo || name != "the last line") {
+                let what = format!("{} of {name}", if undo { "Undo" } else { "Redo" });
+                state.borrow_mut().rehighlight();
+                fold.set_all_folded(true);
+                buffer.place_cursor(&buffer.end_iter());
+                fold.set_all_folded(true);
+                assert!(text_shown(&buffer).lines().count() <= 7, "{what}: everything is folded");
+                if undo { buffer.undo() } else { buffer.redo() }
+                editor(&state).view().scroll_mark_onscreen(&buffer.get_insert());
+                for later in [false, true] {
+                    if later {
+                        state.borrow_mut().rehighlight();
+                        settled_top(&state);
+                    }
+                    let shown = text_shown(&buffer);
+                    assert!(shown.contains("first line 40"), "{what} leaves the fold closed (later: {later})");
+                    assert!(!fold.is_line_hidden(caret_line(&state)), "{what}: the caret is hidden");
+                    assert!(!shown.contains("second line") && !shown.contains("third line"), "{what}: other folds stay");
+                }
+                let rect = editor(&state).view().visible_rect();
+                let caret = editor(&state).view().iter_location(&buffer.iter_at_mark(&buffer.get_insert()));
+                assert!(rect.y() <= caret.y() && caret.y() < rect.y() + rect.height(), "{what}: the caret is on screen");
+            }
+            if name != "the last line" { buffer.undo() }
+            assert_eq!(text(&buffer), source, "{name}");
+        }
+        // An undone edit outside the folds opens none, also right above one.
+        for at in ["intro line 1", "intro line 3"] {
+            fold.set_all_folded(false);
+            buffer.place_cursor(&buffer.iter_at_line(line_of(at) as i32).unwrap());
+            assert!(buffer.insert_interactive_at_cursor(&"new\n".repeat(20), true));
+            state.borrow_mut().rehighlight();
+            fold.set_all_folded(true);
+            buffer.place_cursor(&buffer.end_iter());
+            fold.set_all_folded(true);
+            buffer.undo();
+            state.borrow_mut().rehighlight();
+            assert!(!text_shown(&buffer).contains("first line"), "Undo at {at}");
         }
         close(state, root);
     }
