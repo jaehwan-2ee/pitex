@@ -13,6 +13,8 @@
 
 use crate::app_ui::AppState;
 use crate::model::{GitDiff, GitDiffSource, GitRefresh, WorkspaceMessage, WorkspaceModel};
+use crate::settings::SettingsStore;
+use build_core::equation_exact::ExactEquationEngine;
 use git_core::{self, GitChange, GitChangeKind, GitCommitFile};
 use std::path::{Path, PathBuf};
 use std::io::Read;
@@ -782,23 +784,7 @@ fn commit_guard_refusal(
             "{hidden} changed file(s) have names Pitex cannot show, so a commit here could include them unseen. Commit from a terminal."
         ));
     }
-    let expected_staged = expected.has_committable_staged_changes();
-    let now_staged = now.has_committable_staged_changes();
-    let scope_changed = if expected_staged != now_staged {
-        true
-    } else if expected_staged {
-        now.staged != expected.staged
-    } else {
-        fn tracked(s: &git_core::GitStatus) -> Vec<&GitChange> {
-            s.unstaged
-                .iter()
-                .filter(|c| c.kind != GitChangeKind::Untracked)
-                .collect()
-        }
-        now.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted)
-            || tracked(&now) != tracked(expected)
-    };
-    if scope_changed {
+    if git_core::commit_scope_changed(expected, &now) {
         return Some(
             "Cannot commit: the pending changes changed after the list was shown. Review the list and try again."
                 .into(),
@@ -1668,7 +1654,7 @@ impl WorkspaceModel {
     /// working tree against `commit` and typesets the result on a worker;
     /// `GitLatexdiffFinished` opens the PDF. Local projects only: the
     /// TeX tools and the old revision live on this machine.
-    pub fn git_latexdiff(&mut self, commit: &git_core::GitCommit) -> Result<(), &'static str> {
+    pub fn git_latexdiff(&mut self, commit: &git_core::GitCommit, store: &SettingsStore) -> Result<(), &'static str> {
         if self.git_busy { return Ok(()); }
         if self.remote.is_some() { return Err("git.latexdiff_remote"); }
         let Some(main) = self.build_source_url() else { return Err("git.latexdiff_no_main") };
@@ -1681,9 +1667,13 @@ impl WorkspaceModel {
         self.git_error = None;
         let context = self.git_context();
         let rev = commit.hash.clone();
-        let build_command = self.build_command_text.clone();
+        let engine = git_core::latexdiff_engine(
+            self.exact_equation_profile(store).map(|profile| profile.engine.raw_value()),
+            store.settings.build.build_command(&self.build_command_text),
+            self.main_magic_comments().engine.and_then(ExactEquationEngine::from_stage).map(ExactEquationEngine::raw_value),
+        );
         std::thread::spawn(move || {
-            let result = run_latexdiff(&dir, &name, &rev, &build_command);
+            let result = run_latexdiff(&dir, &name, &rev, engine);
             let _ = tx.send(WorkspaceMessage::GitLatexdiffFinished { context, result });
         });
         Ok(())
@@ -2001,7 +1991,7 @@ impl AppState {
     }
 
     pub fn git_latexdiff(&mut self, commit: &git_core::GitCommit) {
-        if let Err(key) = self.model.git_latexdiff(commit) {
+        if let Err(key) = self.model.git_latexdiff(commit, &self.store) {
             self.model.git_error = Some(crate::l10n::tr(self.language, key));
         }
         self.refresh_git_panel();
@@ -2053,9 +2043,10 @@ pub enum LatexdiffError {
 
 /// The marked-up source is written into a fresh private temp folder, so the
 /// project directory is never written or deleted; latexmk typesets it with `dir` as working directory so project inputs resolve.
+/// `engine` is `git_core::latexdiff_engine`'s answer.
 /// A PDF counts as success even when latexmk reports errors, since latexdiff
 /// markup often trips harmless ones.
-pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &str) -> Result<PathBuf, LatexdiffError> {
+pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, engine: &str) -> Result<PathBuf, LatexdiffError> {
     git_core::validate_latexdiff_inputs(rev, main).map_err(LatexdiffError::Failed)?;
     let outdir = create_private_latexdiff_dir(rev)?;
     let Some(outdir_str) = outdir.to_str().map(str::to_owned) else {
@@ -2074,7 +2065,7 @@ pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &s
     };
     let result = marked_up.and_then(|()| {
         let compile = git_core::latexdiff_compile_args(
-            build_command,
+            engine,
             &diff_path.to_string_lossy(),
             &outdir_str,
         );
@@ -2354,6 +2345,9 @@ mod tests {
         }
     }
     impl Drop for TestProject { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    fn store(project: &TestProject) -> SettingsStore {
+        SettingsStore::new(crate::settings::Preferences::load(project.0.with_extension("preferences.json")).0)
+    }
     fn context(root: &Path) -> GitWorkspaceContext {
         GitWorkspaceContext { project: Some(root.into()), remote: None, generation: 1 }
     }
@@ -2368,7 +2362,7 @@ mod tests {
         std::fs::write(paper.join("ch/one.tex"), "Cats are nice.\n").unwrap();
         let rev = project.commit("first");
         std::fs::write(paper.join("ch/one.tex"), "Dogs are nice.\n").unwrap();
-        let pdf = match run_latexdiff(&paper, "main.tex", &rev[..8], "pdflatex {file}") {
+        let pdf = match run_latexdiff(&paper, "main.tex", &rev[..8], "-pdf") {
             Err(LatexdiffError::Missing(tool)) => return eprintln!("skipped: {tool} is not installed"),
             other => other.unwrap(),
         };
@@ -2379,11 +2373,57 @@ mod tests {
         // Repeat run on the same rev after a fatal LaTeX break must fail,
         // never silently return the previous run's still-open PDF.
         std::fs::write(paper.join("main.tex"), "\\documentclass{nonexistentclass12345}\n\\begin{document}\nHi\n\\end{document}\n").unwrap();
-        assert!(matches!(run_latexdiff(&paper, "main.tex", &rev[..8], "pdflatex"), Err(LatexdiffError::Failed(e)) if e.starts_with("latexmk:")));
+        assert!(matches!(run_latexdiff(&paper, "main.tex", &rev[..8], "-pdf"), Err(LatexdiffError::Failed(e)) if e.starts_with("latexmk:")));
         let _ = std::fs::remove_dir_all(pdf.parent().unwrap());
 
-        assert!(matches!(run_latexdiff(&paper, "main.tex", "nosuchrev", "pdflatex"), Err(LatexdiffError::Failed(e)) if e.starts_with("latexdiff-vc:")));
+        assert!(matches!(run_latexdiff(&paper, "main.tex", "nosuchrev", "-pdf"), Err(LatexdiffError::Failed(e)) if e.starts_with("latexdiff-vc:")));
         assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), " M paper/ch/one.tex\n M paper/main.tex\n");
+    }
+
+    /// R12M-39: the comparison runs the engine the build runs. `fontspec`
+    /// stops pdfLaTeX, so each PDF proves which one it was.
+    #[test]
+    fn latexdiff_typesets_with_the_engine_the_build_runs() {
+        let project = TestProject::new();
+        project.init();
+        for (tool, argument) in [("latexdiff", "--version"), ("latexmk", "--version"), ("xelatex", "--version"), ("kpsewhich", "fontspec.sty")] {
+            if run_tex_tool(&project.0, tool, vec![argument.into()]).is_err() {
+                return eprintln!("skipped: no {tool} for {argument}");
+            }
+        }
+        let main = project.0.join("main.tex");
+        let source = |magic: &str, text: &str| {
+            format!("{magic}\\documentclass{{article}}\n\\usepackage{{fontspec}}\n\\begin{{document}}\n{text} text.\n\\end{{document}}\n")
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.project_files = vec![main.clone()];
+        model.pinned_build_target = Some(main.clone());
+        let store = store(&project);
+        for (magic, command) in [
+            ("% !TEX program = xelatex\n", "latexmk -pdf -interaction=nonstopmode -synctex=1 {file}"),
+            ("% !TEX TS-program = xelatex\n", ""),
+            ("% !TEX program = xelatex\n", "make paper"),
+            ("% !TEX program = pdflatex\n", "latexmk -pdfxe {file}"),
+            ("", "tectonic --synctex {file}"),
+        ] {
+            std::fs::write(&main, source(magic, "Old")).unwrap();
+            project.commit("old");
+            let commit = collect_git(&project.0, &GitRunner::Local, &context(&project.0), &Mutex::new(GitCache::default()));
+            let commit = commit.unwrap().unwrap().commits.unwrap().remove(0);
+            std::fs::write(&main, source(magic, "New")).unwrap();
+            model.build_command_text = command.into();
+            model.git_busy = false;
+            model.git_latexdiff(&commit, &store).unwrap();
+            let result = match rx.recv_timeout(Duration::from_secs(120)).unwrap() {
+                WorkspaceMessage::GitLatexdiffFinished { result, .. } => result,
+                other => panic!("expected GitLatexdiffFinished, got {other:?}"),
+            };
+            let pdf = result.unwrap_or_else(|e| panic!("{magic}{command}: {e:?}"));
+            let _ = std::fs::remove_dir_all(pdf.parent().unwrap());
+        }
     }
 
     /// R11W-08: the steps Windows takes mark up the same source as
@@ -3171,6 +3211,22 @@ mod tests {
         assert!(empty.is_empty());
     }
 
+    /// R12M-40: here the document keeps the byte order mark HEAD's text has,
+    /// so an unedited file shows no mark and an edit shows only its own.
+    #[test]
+    fn a_byte_order_mark_alone_marks_no_line() {
+        let project = TestProject::new();
+        project.init();
+        let main = project.0.join("main.tex");
+        std::fs::write(&main, "\u{feff}one\ntwo\n").unwrap();
+        project.commit("bom");
+        let head = run_git(&project.0, git_core::head_file_args("./main.tex")).unwrap();
+        let document = WorkspaceModel::read_exact_utf8(&main).unwrap();
+        assert!(git_core::gutter_diff(&head, &document).is_empty());
+        let edited = git_core::gutter_diff(&head, &document.replace("two", "2"));
+        assert_eq!(edited.into_iter().collect::<Vec<_>>(), [(1, git_core::GitGutterMark::Modified)]);
+    }
+
     /// LX-04: the gutter's HEAD text, Blame and latexdiff never ask Git or
     /// TeX about a lossy name, which here names a committed sibling.
     #[cfg(unix)]
@@ -3215,7 +3271,7 @@ mod tests {
             full_hash: String::new(),
             message: String::new(),
         };
-        assert_eq!(model.git_latexdiff(&commit), Err("git.latexdiff_no_main"));
+        assert_eq!(model.git_latexdiff(&commit, &store(&project)), Err("git.latexdiff_no_main"));
         assert!(!model.git_busy);
     }
 
@@ -3302,7 +3358,7 @@ mod tests {
         let existing_fail = paper.join("main-diffnosuchrev.tex");
         std::fs::write(&existing, "author's annotated copy").unwrap();
         std::fs::write(&existing_fail, "keep on failure").unwrap();
-        let _ = run_latexdiff(&paper, "main.tex", "nosuchrev", "pdflatex");
+        let _ = run_latexdiff(&paper, "main.tex", "nosuchrev", "-pdf");
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "author's annotated copy");
         assert_eq!(std::fs::read_to_string(&existing_fail).unwrap(), "keep on failure");
 
@@ -3316,12 +3372,12 @@ mod tests {
         // #3: shell-metacharacter and leading-dash filenames must be rejected before spawning.
         let inject_marker = paper.join("injected");
         let unsafe_name = format!("a\"$(touch {}).tex", inject_marker.display());
-        assert!(matches!(run_latexdiff(&paper, &unsafe_name, short_rev, "pdflatex"), Err(LatexdiffError::Failed(_))));
+        assert!(matches!(run_latexdiff(&paper, &unsafe_name, short_rev, "-pdf"), Err(LatexdiffError::Failed(_))));
         assert!(!inject_marker.exists(), "unsafe filename must never reach a shell");
-        assert!(matches!(run_latexdiff(&paper, "-evil.tex", short_rev, "pdflatex"), Err(LatexdiffError::Failed(_))));
+        assert!(matches!(run_latexdiff(&paper, "-evil.tex", short_rev, "-pdf"), Err(LatexdiffError::Failed(_))));
 
         // Successful run must still preserve `existing` and skip `latexmkrc`.
-        if let Ok(pdf) = run_latexdiff(&paper, "main.tex", short_rev, "pdflatex {file}") {
+        if let Ok(pdf) = run_latexdiff(&paper, "main.tex", short_rev, "-pdf") {
             assert!(pdf.is_file());
             let _ = std::fs::remove_dir_all(pdf.parent().unwrap());
         }
@@ -3350,7 +3406,7 @@ mod tests {
         let sep = if cfg!(windows) { ";" } else { ":" };
         let prev = std::env::var_os("TEXINPUTS");
         std::env::set_var("TEXINPUTS", format!("{}{sep}", style_dir.display()));
-        let res = run_latexdiff(&paper, "main.tex", &rev[..8], "pdflatex {file}");
+        let res = run_latexdiff(&paper, "main.tex", &rev[..8], "-pdf");
         match prev {
             Some(v) => std::env::set_var("TEXINPUTS", v),
             None => std::env::remove_var("TEXINPUTS"),
@@ -3632,6 +3688,33 @@ mod tests {
         }
         std::fs::remove_dir_all(project.0.join(".git")).unwrap();
         assert!(collect_git(&project.0, &GitRunner::Local, &context(&project.0), &cache).unwrap().is_none());
+    }
+
+    /// R12L-08: a worktree whose repository was moved away answers `not a git
+    /// repository: <path>`, and `git init` fails on it with the same words.
+    #[test]
+    fn a_worktree_whose_repository_was_moved_is_an_error_not_a_missing_repository() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "one\n").unwrap();
+        project.commit("first");
+        let paper = project.0.with_extension("paper");
+        run_git(&project.0, ["worktree", "add", "-q", &paper.to_string_lossy()]).unwrap();
+        let moved = project.0.with_extension("moved");
+        std::fs::rename(&project.0, &moved).unwrap();
+        let cache = Mutex::new(GitCache::default());
+        let local = collect_git(&paper, &GitRunner::Local, &context(&paper), &cache).map(|r| r.is_some());
+        #[cfg(unix)]
+        let device = {
+            let (remote, mirror, _calls) = local_shell_remote(&paper, "");
+            collect_git(&mirror.root(), &remote, &context(&mirror.root()), &cache).map(|r| r.is_some())
+        };
+        std::fs::rename(&moved, &project.0).unwrap();
+        let _ = std::fs::remove_dir_all(&paper);
+        let _ = std::fs::remove_dir_all(paper.with_extension("store"));
+        assert!(local.as_ref().is_err_and(|e| e.contains("not a git repository: ")), "{local:?}");
+        #[cfg(unix)]
+        assert!(device.as_ref().is_err_and(|e| e.contains("not a git repository: ")), "{device:?}");
     }
 
     /// git on the device is on the login shell's PATH only (Homebrew,

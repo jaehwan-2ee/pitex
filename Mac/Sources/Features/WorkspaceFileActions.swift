@@ -1,6 +1,8 @@
 import AppKit
+import BuildCore
 import Darwin
 import DocumentSessionCore
+import EditorMacAdapter
 import Foundation
 import ProjectCore
 import ProjectFeature
@@ -1476,14 +1478,11 @@ extension WorkspaceModel {
             }
             await fileOperationProbe?("referencesChecked:\(currentRel)")
             if url == activeDocumentURL?.standardizedFileURL, let textView = environment?.editor.textView {
-                let fullRange = NSRange(location: 0, length: (textView.string as NSString).length)
                 // The file operation froze typing; this edit is its own.
                 let editable = textView.isEditable
                 textView.isEditable = true
                 defer { textView.isEditable = editable }
-                if textView.shouldChangeText(in: fullRange, replacementString: update.updatedText) {
-                    textView.replaceCharacters(in: fullRange, with: update.updatedText)
-                    textView.didChangeText()
+                if replaceReferences(in: textView, with: update.updatedText) {
                     updatedTexts[currentRel] = update.updatedText
                     appliedSnapshots[currentRel] = (original, update.updatedText)
                     modifiedPaths.insert(currentRel)
@@ -1584,6 +1583,12 @@ extension WorkspaceModel {
         return appliedSnapshots
     }
 
+    /// The caret can sit between two changed references: it keeps its line and column (R12M-50).
+    private func replaceReferences(in textView: NSTextView, with text: String) -> Bool {
+        let caret = WritingTools.caretLocation(textView.selectedRange().location, in: textView.string, formatted: text)
+        return EditorMacAdapter.replaceChangedText(of: textView, with: text, caret: caret)
+    }
+
     /// Reverts the exact reference updates recorded during a forward move that replaced files,
     /// so files pointing to the restored (previously replaced) file are never retargeted.
     private func revertRecordedReferenceUpdates(
@@ -1623,13 +1628,10 @@ extension WorkspaceModel {
             guard current?.sameUTF8(pair.updated) == true else { continue }
             guard ProjectContainment.resolvedRelativePath(of: url, in: root) != nil else { continue }
             if url == activeDocumentURL?.standardizedFileURL, let textView = environment?.editor.textView {
-                let fullRange = NSRange(location: 0, length: (textView.string as NSString).length)
                 let editable = textView.isEditable
                 textView.isEditable = true
                 defer { textView.isEditable = editable }
-                if textView.shouldChangeText(in: fullRange, replacementString: pair.original) {
-                    textView.replaceCharacters(in: fullRange, with: pair.original)
-                    textView.didChangeText()
+                if replaceReferences(in: textView, with: pair.original) {
                     modifiedPaths.insert(currentRel)
                 }
             } else if let session = registeredSessions.first(where: { $0.path.rawValue == currentRel }) {

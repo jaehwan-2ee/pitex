@@ -1343,7 +1343,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// The editor an edit command changes; none while a commit diff covers it, so no hidden document is edited.
-    private var editableTextView: NSTextView? {
+    var editableTextView: NSTextView? {
         guard gitDiff == nil, let textView = environment?.editor.textView,
               textView.isEditable, !textView.hasMarkedText() else { return nil }
         return textView

@@ -172,10 +172,13 @@ pub fn top_level_args() -> [&'static str; 2] {
 }
 
 /// True when the error `top_level_args` printed under `LC_ALL=C` says the
-/// folder is in no repository. Any other failure (dubious ownership, a
-/// broken `.git`) is a repository git refuses, not a missing one.
+/// folder is in no repository: git searched `(or any of the parent
+/// directories)`, or `(or any parent up to mount point …)`. Any other failure
+/// (dubious ownership, a broken `.git`) is a repository git refuses, not a
+/// missing one. So is `not a git repository: <path>`, for a worktree or
+/// submodule whose repository was moved (R12L-08).
 pub fn is_not_repository(stderr: &str) -> bool {
-    stderr.to_ascii_lowercase().contains("not a git repository")
+    stderr.to_ascii_lowercase().contains("not a git repository (or any")
 }
 
 /// The repository root printed by `top_level_args`. Only the one protocol
@@ -240,11 +243,16 @@ pub fn changes_worktree(args: &[String]) -> bool {
         _ => false,
     }
 }
+/// For every `log` and `show` whose output Pitex reads: `log.showSignature`
+/// puts the check of a signed commit in front of it (R12M-38).
+const NO_SIGNATURE: &str = "--no-show-signature";
+
 /// `hash | author | unix time | decorations | subject`, records separated
 /// by \x1e — parsing survives spaces/newlines inside subjects.
-pub fn log_args(limit: usize) -> [String; 7] {
+pub fn log_args(limit: usize) -> [String; 8] {
     [
         "log".into(),
+        NO_SIGNATURE.into(),
         // `git-ai` authorship notes live under refs/notes — not user
         // history, so the graph skips them (`--exclude` must precede
         // the `--all` it filters).
@@ -555,17 +563,31 @@ pub fn latexdiff_output(main: &str, rev: &str) -> String {
     format!("{}-diff{rev}.tex", main.strip_suffix(".tex").unwrap_or(main))
 }
 
-/// `latexmk` argv typesetting the marked-up source into `outdir` with the
-/// engine the build command uses. `-norc` prevents project-local `latexmkrc`
-/// files from executing during an automatic comparison.
-pub fn latexdiff_compile_args(build_command: &str, diff_file: &str, outdir: &str) -> Vec<String> {
-    let engine = if build_command.contains("xelatex") || build_command.contains("-pdfxe") {
-        "-pdfxe"
-    } else if build_command.contains("lualatex") || build_command.contains("-pdflua") {
-        "-pdflua"
-    } else {
-        "-pdf"
+/// The `latexmk` option for the engine a build of the main file runs
+/// (R12M-39). `build` is that engine when Pitex can read `command`. Any other
+/// command is the user's: the engine it names counts (Tectonic is XeTeX),
+/// then `document`, the main file's `% !TEX program`, then pdfLaTeX.
+pub fn latexdiff_engine(build: Option<&str>, command: &str, document: Option<&str>) -> &'static str {
+    let named = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        let has = |names: &[&str]| names.iter().any(|name| text.contains(name));
+        if has(&["xelatex", "-pdfxe", "tectonic"]) {
+            Some("-pdfxe")
+        } else if has(&["lualatex", "-pdflua"]) {
+            Some("-pdflua")
+        } else if has(&["pdflatex"]) || text.split_whitespace().any(|word| word == "-pdf") {
+            Some("-pdf")
+        } else {
+            None
+        }
     };
+    [build, Some(command), document].into_iter().flatten().find_map(named).unwrap_or("-pdf")
+}
+
+/// `latexmk` argv typesetting the marked-up source into `outdir` with
+/// `engine`. `-norc` prevents project-local `latexmkrc` files from executing
+/// during an automatic comparison.
+pub fn latexdiff_compile_args(engine: &str, diff_file: &str, outdir: &str) -> Vec<String> {
     vec![
         engine.into(),
         "-norc".into(),
@@ -620,6 +642,25 @@ impl GitStatus {
             || (self.unstaged.iter().any(|c| c.kind != GitChangeKind::Untracked)
                 && !self.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted))
     }
+}
+
+/// Whether Commit would now take other files than the list it was pressed on
+/// showed: `now` is the status read right before the commit. With nothing
+/// staged Commit takes every tracked change, so a staged list emptied
+/// meanwhile would widen it (R12M-04). `.pitex-live` files do not count, since
+/// every commit untracks them first, unless a merge left them in conflict.
+pub fn commit_scope_changed(shown: &GitStatus, now: &GitStatus) -> bool {
+    fn scope(status: &GitStatus) -> Vec<&GitChange> {
+        let staged = status.has_committable_staged_changes();
+        let rows = if staged { &status.staged } else { &status.unstaged };
+        let counts = |c: &&GitChange| match c.kind {
+            GitChangeKind::Untracked => false,
+            GitChangeKind::Conflicted => true,
+            _ => !is_live_output_path(&c.path),
+        };
+        rows.iter().filter(counts).collect()
+    }
+    shown.has_committable_staged_changes() != now.has_committable_staged_changes() || scope(shown) != scope(now)
 }
 
 pub fn untrack_live_output_args() -> [&'static str; 7] {
@@ -801,9 +842,10 @@ pub fn diff_args(staged: bool) -> Vec<String> {
 /// (`R100<TAB>old<TAB>new` carries both paths). `--diff-merges=
 /// first-parent` diffs merge commits against the first parent instead
 /// of printing the (usually empty) combined diff.
-pub fn commit_files_args(hash: &str) -> [String; 6] {
+pub fn commit_files_args(hash: &str) -> [String; 7] {
     [
         "show".into(),
+        NO_SIGNATURE.into(),
         "--format=".into(),
         "--name-status".into(),
         "-z".into(),
@@ -828,6 +870,7 @@ pub fn file_diff_args(hash: &str, path: &str) -> Vec<String> {
 pub fn commit_diff_args(hash: &str) -> Vec<String> {
     let mut args = patch_command("show");
     args.extend([
+        NO_SIGNATURE.into(),
         "--format=".into(),
         "--diff-merges=first-parent".into(),
         format!("--unified={DIFF_CONTEXT_LINES}"),
@@ -2011,14 +2054,11 @@ pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
     blocks
 }
 
-/// Resolve the conflict block containing `caret_line` (or the first block if
-/// `caret_line` is outside all blocks). Returns the updated document text.
+/// Resolve the conflict block containing `caret_line`, else the next one below
+/// it, else the first. Returns the updated document text.
 pub fn resolve_conflict_at_line(text: &str, caret_line: usize, choice: GitConflictChoice) -> Option<String> {
     let blocks = find_conflict_blocks(text);
-    let block = blocks
-        .iter()
-        .find(|b| caret_line >= b.start_line && caret_line <= b.end_line)
-        .or_else(|| blocks.first())?;
+    let block = blocks.iter().find(|b| caret_line <= b.end_line).or_else(|| blocks.first())?;
     let lines = lines_keeping_breaks(text);
     let mut out: Vec<&str> = lines[..block.start_line].to_vec();
     let has_current = block.start_line + 1 < block.current_end;
@@ -2086,6 +2126,49 @@ mod tests {
         assert_eq!(parse_top_level(b"/w/x\n\n").unwrap(), "/w/x\n");
         assert!(parse_top_level(b"/w/a\xFFb\n").is_err());
         assert!(parse_top_level(b"\n").is_err());
+    }
+
+    #[test]
+    fn only_a_search_that_found_nothing_means_no_repository() {
+        assert!(is_not_repository("fatal: not a git repository (or any of the parent directories): .git\n"));
+        assert!(is_not_repository("fatal: Not a git repository (or any of the parent directories): .git\n"), "git before 2.19");
+        assert!(is_not_repository(
+            "fatal: not a git repository (or any parent up to mount point /dev)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n"
+        ));
+        // R12L-08: a `.git` file or GIT_DIR that names a folder no longer there.
+        assert!(!is_not_repository("fatal: not a git repository: /w/repo/.git/worktrees/paper\n"));
+        assert!(!is_not_repository("fatal: not a git repository: '/nonexistent'\n"));
+        assert!(!is_not_repository("fatal: detected dubious ownership in repository at '/r'\n"));
+        assert!(!is_not_repository(""));
+    }
+
+    /// R12M-04: what the list showed against what Commit would take now.
+    #[test]
+    fn commit_scope_changes_when_other_files_would_go_in() {
+        let status = |raw: &str| parse_status(raw, "/p");
+        let staged_one = status("M  chapter.tex\0 M private-notes.tex\0");
+        let changed = [
+            ("emptied elsewhere: commit -a would take the notes", " M chapter.tex\0 M private-notes.tex\0"),
+            ("one more file staged elsewhere", "M  chapter.tex\0M  private-notes.tex\0"),
+            ("another file staged instead", " M chapter.tex\0M  private-notes.tex\0"),
+            ("the staged change is now a deletion", "D  chapter.tex\0 M private-notes.tex\0"),
+        ];
+        for (name, now) in changed {
+            assert!(commit_scope_changed(&staged_one, &status(now)), "{name}");
+        }
+        for (name, now) in [
+            ("nothing moved", "M  chapter.tex\0 M private-notes.tex\0"),
+            ("an unstaged edit does not go in", "M  chapter.tex\0 M private-notes.tex\0 M other.tex\0?? new.tex\0"),
+            ("live output is untracked first", "M  chapter.tex\0A  .pitex-live/main/main.pdf\0 M private-notes.tex\0"),
+        ] {
+            assert!(!commit_scope_changed(&staged_one, &status(now)), "{name}");
+        }
+        // Nothing staged: Commit takes every tracked change on purpose.
+        let all = status(" M chapter.tex\0?? new.tex\0");
+        assert!(!commit_scope_changed(&all, &status(" M chapter.tex\0 M .pitex-live/main/main.pdf\0?? new.tex\0?? b.tex\0")));
+        assert!(commit_scope_changed(&all, &status(" M chapter.tex\0 M private-notes.tex\0")));
+        assert!(commit_scope_changed(&all, &status("M  chapter.tex\0")));
+        assert!(commit_scope_changed(&all, &status(" M chapter.tex\0UU .pitex-live/main/main.pdf\0")), "a merge began");
     }
 
     #[test]
@@ -2562,13 +2645,26 @@ mod tests {
         );
         assert_eq!(latexdiff_output("main.tex", "abc123"), "main-diffabc123.tex");
         assert_eq!(
-            latexdiff_compile_args("xelatex -interaction=nonstopmode -synctex=1 {file}", "/tmp/o/m-diffa.tex", "/tmp/o"),
+            latexdiff_compile_args("-pdfxe", "/tmp/o/m-diffa.tex", "/tmp/o"),
             ["-pdfxe", "-norc", "-interaction=nonstopmode", "-outdir=/tmp/o", "/tmp/o/m-diffa.tex"]
         );
-        assert_eq!(latexdiff_compile_args("latexmk -lualatex {file}", "x.tex", "o")[0], "-pdflua");
-        assert_eq!(latexdiff_compile_args("latexmk -pdfxe {file}", "x.tex", "o")[0], "-pdfxe");
-        assert_eq!(latexdiff_compile_args("latexmk -pdflua {file}", "x.tex", "o")[0], "-pdflua");
-        assert_eq!(latexdiff_compile_args("", "x.tex", "o")[0], "-pdf");
+        // R12M-39: the engine the build runs, then the one a command Pitex
+        // cannot read names, then the document's.
+        for (build, command, document, option) in [
+            (Some("xelatex"), "latexmk -pdf -interaction=nonstopmode -synctex=1 {file}", Some("xelatex"), "-pdfxe"),
+            (Some("lualatex"), "", None, "-pdflua"),
+            (Some("pdflatex"), "xelatex -interaction=nonstopmode -synctex=1 {file}", Some("pdflatex"), "-pdf"),
+            (None, "tectonic --synctex {file}", None, "-pdfxe"),
+            (None, "Tectonic -X compile {file}", Some("pdflatex"), "-pdfxe"),
+            (None, "latexmk -pdfxe {file} && open {filename}.pdf", None, "-pdfxe"),
+            (None, "latexmk -pdf -pdflatex=\"lualatex %O %S\" {file}", None, "-pdflua"),
+            (None, "latexmk -pdf {file} && open {filename}.pdf", Some("xelatex"), "-pdf"),
+            (None, "make paper", Some("xelatex"), "-pdfxe"),
+            (None, "./make-pdf.sh {file}", Some("lualatex"), "-pdflua"),
+            (None, "make paper", None, "-pdf"),
+        ] {
+            assert_eq!(latexdiff_engine(build, command, document), option, "{command} {document:?}");
+        }
         assert!(validate_latexdiff_inputs("abc123", "main.tex").is_ok());
         assert!(validate_latexdiff_inputs("abc123", "my paper.tex").is_ok());
         assert!(validate_latexdiff_inputs("abc123", "a\"b.tex").is_err());
@@ -2715,6 +2811,11 @@ mod tests {
         assert_eq!(resolve_conflict_at_line(conflicted, 2, GitConflictChoice::Current).unwrap(), "before\nours line\nafter\n");
         assert_eq!(resolve_conflict_at_line(conflicted, 2, GitConflictChoice::Incoming).unwrap(), "before\ntheirs line\nafter\n");
         assert_eq!(resolve_conflict_at_line(conflicted, 0, GitConflictChoice::Both).unwrap(), "before\nours line\ntheirs line\nafter\n");
+
+        // Between two conflicts the one below the caret is next, after the last one the first.
+        let two = "<<<<<<< A\na\n=======\nb\n>>>>>>> B\nmid\n<<<<<<< A\nc\n=======\nd\n>>>>>>> B\nend\n";
+        assert_eq!(resolve_conflict_at_line(two, 5, GitConflictChoice::Current).unwrap(), "<<<<<<< A\na\n=======\nb\n>>>>>>> B\nmid\nc\nend\n");
+        assert_eq!(resolve_conflict_at_line(two, 11, GitConflictChoice::Current).unwrap(), "a\nmid\n<<<<<<< A\nc\n=======\nd\n>>>>>>> B\nend\n");
 
         // Stash worktree classification.
         assert!(changes_worktree(&stash_push_args("")));
@@ -3074,6 +3175,36 @@ mod tests {
             let files: Vec<_> = sections.iter().map(|s| (s.file.path.as_str(), s.additions(), s.deletions())).collect();
             assert_eq!(files, [("main.tex", 1, 1)], "{setting}");
         }
+    }
+
+    /// R12M-38: `log.showSignature` prints the check of a signed commit in
+    /// front of the hash, the file list and the patch.
+    #[test]
+    fn a_signed_commit_reads_the_same_with_show_signature_on() {
+        let repo = TempRepo::new("show-signature");
+        repo.write("main.tex", "one\n");
+        repo.git(&[], &["add", "."]);
+        repo.git(&[], &["commit", "-qm", "first"]);
+        // git shows what the checking program says about any `gpgsig` header:
+        // here git's own usage text, so the test needs neither gpg nor a key.
+        let plain = repo.git(&[], &["cat-file", "commit", "HEAD"]);
+        let signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----\n\n";
+        repo.write("signed", &plain.replacen("\n\n", &format!("\n{signature}"), 1));
+        let hash = repo.git(&[], &["hash-object", "-t", "commit", "-w", "--no-filters", "signed"]).trim().to_string();
+        repo.git(&[], &["update-ref", "HEAD", &hash]);
+        let on = ["log.showSignature=true", "gpg.program=git"];
+        assert!(repo.git(&on, &["log", "--format=%h"]).lines().count() > 1, "git must print the check here");
+        let commits = parse_log(&repo.git(&on, &log_args(80)));
+        assert_eq!(commits.len(), 1);
+        assert_eq!((commits[0].full_hash.as_str(), commits[0].subject.as_str()), (hash.as_str(), "first"));
+        assert!(hash.starts_with(&commits[0].hash), "{:?}", commits[0].hash);
+        assert!(validate_latexdiff_inputs(&commits[0].hash, "main.tex").is_ok());
+        let files = parse_commit_files(&repo.git(&on, &commit_files_args(&hash)));
+        assert_eq!(files, [GitCommitFile { path: "main.tex".into(), kind: GitChangeKind::Added }]);
+        for args in [commit_diff_args(&hash), file_diff_args(&hash, "main.tex")] {
+            assert_eq!(repo.git(&on, &args), repo.git(&[], &args));
+        }
+        assert_eq!(repo.git(&on, &head_file_args("main.tex")), "one\n", "a blob has no signature");
     }
 
     /// The left column is our side of the conflict, the right column the

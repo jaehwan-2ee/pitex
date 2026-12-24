@@ -548,7 +548,42 @@ function round12SshRule() {
   }
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule, round12BuildRule, round12ExportRule, round12RefsRule, round12SshRule];
+function round12GitRule() {
+  const git = 'Mac/Sources/Features/GitIntegrationView.swift';
+  const files = 'Mac/Sources/Features/WorkspaceFileActions.swift';
+  const view = 'Mac/Sources/Features/WorkspaceView.swift';
+  const commits = 'R12M-04: with the staged list emptied elsewhere, Commit fell back to git commit -am and took files the user had not staged';
+  const covered = 'R12M-15: the merge banner changed the document hidden under a Git diff';
+  const caret = 'R12M-50: replacing the whole text sent the caret to the end of the file';
+  const engine = 'R12M-39: latexdiff ignored the document\'s % !TEX program and typeset with another engine than the build';
+  const whole = /shouldChangeText\(|replaceCharacters\(/;
+  const checks = [
+    [git, 'commitGit', [/let\s+status\s*=\s*gitStatus/, /GitSupport\.parseStatus\(fresh\.stdout/, /if\s+GitSupport\.commitScopeChanged\(shown:\s*status,\s*now:\s*freshStatus\)\s*\{\s*return\b/, /GitRunner\.runSteps\(steps/], null, commits],
+    [git, 'resolveEditorConflict', [/guard\s+let\s+textView\s*=\s*editableTextView\b/], /environment\?\.editor\.textView/, covered],
+    [git, 'resolveEditorConflict', [/EditorMacAdapter\.replaceChangedText\(of:\s*textView,\s*with:\s*resolved\)/], whole, caret],
+    [files, 'applyTeXReferenceUpdates', [/replaceReferences\(in:\s*textView,\s*with:\s*update\.updatedText\)/], whole, caret],
+    [files, 'revertRecordedReferenceUpdates', [/replaceReferences\(in:\s*textView,\s*with:\s*pair\.original\)/], whole, caret],
+    [files, 'replaceReferences', [/WritingTools\.caretLocation\(textView\.selectedRange\(\)\.location,\s*in:\s*textView\.string,\s*formatted:\s*text\)/, /EditorMacAdapter\.replaceChangedText\(of:\s*textView,\s*with:\s*text,\s*caret:\s*caret\)/], null, caret],
+    [git, 'latexdiffGit', [/buildCommand\(field:\s*buildCommandText\)/, /engineSettingStage/, /runLatexdiff\([\s\S]*?engineSetting:\s*engineSetting\)/], null, engine],
+    [git, 'runLatexdiff', [/TeXMagicComments\.parseHeader\(header\)\.engine/, /ExactEquationProfile\.resolve\(buildCommand:\s*buildCommand,\s*documentEngine:\s*document,\s*engineSetting:\s*engineSetting\)/, /GitSupport\.latexdiffEngine\(build:\s*build\?\.engine\.rawValue,\s*command:\s*buildCommand,\s*document:\s*document\?\.rawValue\)/, /latexdiffCompileArgs\(engine,/], null, engine],
+  ];
+  for (const [file, name, must, mustNot, reason] of checks) {
+    const body = functionBody(code(file), name) ?? '';
+    let at = 0;
+    for (const re of must) {
+      const hit = body.slice(at).search(re);
+      if (hit < 0) { fail('round12-git', file, `${name}() has no ${re} (in the order of this rule)`, reason); break; }
+      at += hit + 1;
+    }
+    if (mustNot?.test(body)) fail('round12-git', file, `${name}() has ${mustNot}`, reason);
+  }
+  const src = code(view);
+  const at = src.search(/var\s+mergeConflictBanner\b/);
+  if (at < 0 || !/\.disabled\(workspace\.gitDiff\s*!=\s*nil\)/.test(src.slice(at, blockEnd(src, at))))
+    fail('round12-git', view, 'mergeConflictBanner is not .disabled(workspace.gitDiff != nil)', covered);
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule, round12BuildRule, round12ExportRule, round12RefsRule, round12SshRule, round12GitRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }

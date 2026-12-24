@@ -336,6 +336,27 @@ final class GitRepositoryReaderTests: XCTestCase {
         XCTAssertEqual(GitSupport.parseCommitDiffSections(patch.stdout).map(\.file), expectedFiles)
     }
 
+    /// R12M-57: a worktree whose repository was moved away answers `not a git
+    /// repository: <path>`, and `git init` fails on it with the same words.
+    func testAWorktreeWhoseRepositoryWasMovedIsAnErrorNotAMissingRepository() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        let paper = root.appendingPathComponent("paper", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: false)
+        let commands = GitTestCommands()
+        try await initialize(commands, root: repo)
+        try await commands.checked(["worktree", "add", "-b", "other", paper.path], in: repo)
+        try FileManager.default.moveItem(at: repo, to: root.appendingPathComponent("moved"))
+        let result = await GitRepositoryReader().read(in: paper.path, scope: "moved") { args, path in await commands.run(args, in: path) }
+        guard case let .failure(output, detectingRepository) = result else { return XCTFail("\(result)") }
+        XCTAssertTrue(detectingRepository)
+        XCTAssertTrue(output.errorText.contains("not a git repository: "), output.errorText)
+        XCTAssertFalse(GitSupport.isNotRepositoryError(output))
+        let initialized = await commands.run(GitSupport.initArgs, in: paper.path)
+        XCTAssertNotEqual(initialized.code, 0)
+    }
+
     func testFailedHistoryIsRetriedAndCancellationCannotPopulateCache() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

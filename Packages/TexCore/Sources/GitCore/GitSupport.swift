@@ -239,10 +239,13 @@ public enum GitSupport {
         return String(decoding: bytes, as: UTF8.self)
     }
     /// True only when `git rev-parse --show-toplevel` reported that the
-    /// directory is not inside a Git repository. Other failures (dubious
-    /// ownership, corrupt `.git`, missing git, transport errors) are real errors.
+    /// directory is not inside a Git repository: it searched `(or any of the
+    /// parent directories)`, or `(or any parent up to mount point …)`. Other
+    /// failures (dubious ownership, corrupt `.git`, missing git, transport
+    /// errors) are real errors. So is `not a git repository: <path>`, for a
+    /// worktree or submodule whose repository was moved (R12M-57).
     public static func isNotRepositoryError(_ result: GitCommandResult) -> Bool {
-        result.code == 128 && result.errorText.lowercased().contains("not a git repository")
+        result.code == 128 && result.errorText.lowercased().contains("not a git repository (or any")
     }
     /// `--untracked-files=normal` matches `git_core::status_args`. `-uall`
     /// lists every file in an untracked directory and will hang the machine
@@ -280,13 +283,17 @@ public enum GitSupport {
         }
         return (branches, refs.joined(separator: "\n"))
     }
+    /// For every `log` and `show` whose output Pitex reads: `log.showSignature`
+    /// puts the check of a signed commit in front of it (R12M-38).
+    private static let noSignature = "--no-show-signature"
+
     /// `hash | author | relative | decorations | subject`, records separated
     /// by \u{1e} — parsing survives spaces/newlines inside subjects.
     public static func logArgs(limit: Int = 80) -> [String] {
         // `--exclude=refs/notes/*` keeps `git-ai` authorship notes out of
         // the graph — they are not user history (`--exclude` must precede
         // the `--all` it filters).
-        ["log", "--exclude=refs/notes/*", "--all", "--topo-order", "-n", String(limit), "--date=relative",
+        ["log", noSignature, "--exclude=refs/notes/*", "--all", "--topo-order", "-n", String(limit), "--date=relative",
          "--pretty=tformat:%h%x1f%an%x1f%ar%x1f%D%x1f%s%x1f%H%x1f%B%x1e"]
     }
 
@@ -317,13 +324,30 @@ public enum GitSupport {
         return "\(stem)-diff\(rev).tex"
     }
 
+    /// The `latexmk` option for the engine a build of the main file runs
+    /// (R12M-39). `build` is that engine when Pitex can read `command`. Any
+    /// other command is the user's: the engine it names counts (Tectonic is
+    /// XeTeX), then `document`, the main file's `% !TEX program`, then pdfLaTeX.
+    public static func latexdiffEngine(build: String?, command: String, document: String?) -> String {
+        func option(_ text: String) -> String? {
+            let text = text.lowercased()
+            func has(_ names: [String]) -> Bool { names.contains { text.contains($0) } }
+            if has(["xelatex", "-pdfxe", "tectonic"]) { return "-pdfxe" }
+            if has(["lualatex", "-pdflua"]) { return "-pdflua" }
+            if has(["pdflatex"]) || text.split(whereSeparator: \.isWhitespace).contains("-pdf") { return "-pdf" }
+            return nil
+        }
+        for text in [build, command, document] {
+            if let text, let found = option(text) { return found }
+        }
+        return "-pdf"
+    }
+
     /// `latexmk` argv typesetting the marked-up source into `outdir` with
-    /// the engine the build command uses. `-norc` prevents project-local
-    /// `latexmkrc` files from executing during an automatic comparison.
-    public static func latexdiffCompileArgs(_ buildCommand: String, _ diffFile: String, _ outdir: String) -> [String] {
-        let engine = (buildCommand.contains("xelatex") || buildCommand.contains("-pdfxe")) ? "-pdfxe"
-            : (buildCommand.contains("lualatex") || buildCommand.contains("-pdflua")) ? "-pdflua" : "-pdf"
-        return [engine, "-norc", "-interaction=nonstopmode", "-outdir=\(outdir)", diffFile]
+    /// `engine`. `-norc` prevents project-local `latexmkrc` files from
+    /// executing during an automatic comparison.
+    public static func latexdiffCompileArgs(_ engine: String, _ diffFile: String, _ outdir: String) -> [String] {
+        [engine, "-norc", "-interaction=nonstopmode", "-outdir=\(outdir)", diffFile]
     }
 
     /// Encodes `path` as a Git literal pathspec so glob characters (`[1]`, `*`, `?`)
@@ -378,6 +402,26 @@ public enum GitSupport {
     public static func commitArgs(_ message: String, all: Bool) -> [String] {
         all ? ["commit", "-am", message] : ["commit", "-m", message]
     }
+    /// Whether Commit would now take other files than the list it was pressed
+    /// on showed: `now` is the status read right before the commit. With
+    /// nothing staged Commit takes every tracked change, so a staged list
+    /// emptied meanwhile would widen it (R12M-04). `.pitex-live` files do not
+    /// count, since every commit untracks them first, unless a merge left them
+    /// in conflict.
+    public static func commitScopeChanged(shown: GitStatus, now: GitStatus) -> Bool {
+        func scope(_ status: GitStatus) -> [GitChange] {
+            (status.hasCommittableStagedChanges ? status.staged : status.unstaged).filter {
+                switch $0.kind {
+                case .untracked: false
+                case .conflicted: true
+                default: !isLiveOutputPath($0.path)
+                }
+            }
+        }
+        return shown.hasCommittableStagedChanges != now.hasCommittableStagedChanges || scope(shown) != scope(now)
+    }
+    public static let commitScopeChangedMessage =
+        "Cannot commit: the pending changes changed after the list was shown. Review the list and try again."
     public static let untrackLiveOutputArgs = [
         "rm", "-r", "-f", "--cached", "--ignore-unmatch", "--", ":(glob)**/.pitex-live/**",
     ]
@@ -606,7 +650,7 @@ public enum GitSupport {
     /// first-parent` diffs merge commits against the first parent instead
     /// of printing the (usually empty) combined diff.
     public static func commitFilesArgs(_ hash: String) -> [String] {
-        ["show", "--format=", "--name-status", "-z", "--diff-merges=first-parent", hash]
+        ["show", noSignature, "--format=", "--name-status", "-z", "--diff-merges=first-parent", hash]
     }
 
     /// Context window for commit diffs: large enough that `git show`
@@ -650,13 +694,13 @@ public enum GitSupport {
 
     /// One file's patch inside a commit (`diff --git` header + hunks).
     public static func fileDiffArgs(_ hash: String, path: String) -> [String] {
-        ["show", "--no-color", "--no-ext-diff", "--format=", "--diff-merges=first-parent",
+        ["show", noSignature, "--no-color", "--no-ext-diff", "--format=", "--diff-merges=first-parent",
          "--unified=\(diffContextLines)", hash, "--", literalPathspec(path)]
     }
 
     /// Every file's patch inside a commit — the "Open Changes" payload.
     public static func commitDiffArgs(_ hash: String) -> [String] {
-        ["show", "--no-color", "--no-ext-diff", "--format=", "--diff-merges=first-parent",
+        ["show", noSignature, "--no-color", "--no-ext-diff", "--format=", "--diff-merges=first-parent",
          "--unified=\(diffContextLines)", hash]
     }
 
@@ -1298,7 +1342,13 @@ public enum GitSupport {
 
     /// Compute 0-based line gutter markers comparing `head` against `current`.
     /// Uses Myers LCS with prefix/suffix trimming and an edit cap (1024).
+    /// A leading byte order mark does not count: HEAD's text has the file's
+    /// own, which macOS 26 drops from the editor's (R12M-40).
     public static func gutterDiff(head: String, current: String) -> [Int: GitGutterMark] {
+        func withoutMark(_ text: String) -> String {
+            text.unicodeScalars.first == "\u{FEFF}" ? String(text.unicodeScalars.dropFirst()) : text
+        }
+        let head = withoutMark(head), current = withoutMark(current)
         var marks: [Int: GitGutterMark] = [:]
         if head == current { return marks }
         let oldLines = head.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" })
@@ -1531,9 +1581,11 @@ public enum GitSupport {
         return blocks
     }
 
+    /// Resolves the conflict block containing `caretLine`, else the next one
+    /// below it, else the first. Returns the updated document text.
     public static func resolveConflict(in text: String, caretLine: Int, choice: GitConflictChoice) -> String? {
         let blocks = findConflictBlocks(text)
-        guard let block = blocks.first(where: { caretLine >= $0.startLine && caretLine <= $0.endLine }) ?? blocks.first else {
+        guard let block = blocks.first(where: { caretLine <= $0.endLine }) ?? blocks.first else {
             return nil
         }
         let lines = splitLinesPreservingEndings(text)

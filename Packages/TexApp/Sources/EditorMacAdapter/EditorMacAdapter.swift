@@ -1573,6 +1573,27 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         return NSRange(location: start, length: map(NSMaxRange(selection)) - start)
     }
 
+    /// Turns the text of `textView` into `text` as one undo step. Only the
+    /// span that differs is replaced, so the caret, folds and scroll position
+    /// around it stay (R12M-50), as with GTK's `replace_changed_text`. A caret
+    /// inside the span goes to its end and stays in view, or to `caret` when
+    /// the caller knows its place. False when the editor refused the edit.
+    @discardableResult
+    public static func replaceChangedText(of textView: NSTextView, with text: String, caret: Int? = nil) -> Bool {
+        let (range, replacement) = differingRange(from: textView.string, to: text)
+        let selection = textView.selectedRange()
+        guard textView.shouldChangeText(in: range, replacementString: replacement) else { return false }
+        textView.replaceCharacters(in: range, with: replacement)
+        // Before didChangeText, which opens a folded block that holds the caret.
+        textView.setSelectedRange(caret.map { NSRange(location: $0, length: 0) }
+            ?? map(selection, over: range, replacementLength: replacement.utf16.count))
+        textView.didChangeText()
+        if caret == nil, NSLocationInRange(selection.location, range) {
+            textView.scrollRangeToVisible(textView.selectedRange())
+        }
+        return true
+    }
+
     /// Comments or uncomments the lines touched by `selection` in `text`.
     /// The selection is clamped to `text` before the line range is built.
     public nonisolated static func lineCommentEdit(text: String, selection: NSRange) -> LineCommentEdit {

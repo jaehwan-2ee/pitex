@@ -1,3 +1,4 @@
+import BuildCore
 import XCTest
 @testable import GitCore
 
@@ -52,6 +53,87 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(GitSupport.commitSteps(status: status(staged: [modifiedLive], unstaged: []), message: "Fix"),
                        [GitSupport.untrackLiveOutputArgs, ["commit", "-m", "Fix"]])
         XCTAssertNil(GitSupport.commitFailureRollbackArgs(status: status(staged: [modifiedLive], unstaged: [])))
+    }
+
+    /// R12M-04: what the list showed against what Commit would take now.
+    func testCommitScopeChangesWhenOtherFilesWouldGoIn() {
+        func status(_ raw: String) -> GitStatus { GitSupport.parseStatus(raw, root: "/p") }
+        let stagedOne = status("M  chapter.tex\0 M private-notes.tex\0")
+        for (name, now) in [
+            ("emptied elsewhere: commit -a would take the notes", " M chapter.tex\0 M private-notes.tex\0"),
+            ("one more file staged elsewhere", "M  chapter.tex\0M  private-notes.tex\0"),
+            ("another file staged instead", " M chapter.tex\0M  private-notes.tex\0"),
+            ("the staged change is now a deletion", "D  chapter.tex\0 M private-notes.tex\0"),
+        ] {
+            XCTAssertTrue(GitSupport.commitScopeChanged(shown: stagedOne, now: status(now)), name)
+        }
+        for (name, now) in [
+            ("nothing moved", "M  chapter.tex\0 M private-notes.tex\0"),
+            ("an unstaged edit does not go in", "M  chapter.tex\0 M private-notes.tex\0 M other.tex\0?? new.tex\0"),
+            ("live output is untracked first", "M  chapter.tex\0A  .pitex-live/main/main.pdf\0 M private-notes.tex\0"),
+        ] {
+            XCTAssertFalse(GitSupport.commitScopeChanged(shown: stagedOne, now: status(now)), name)
+        }
+        // Nothing staged: Commit takes every tracked change on purpose.
+        let all = status(" M chapter.tex\0?? new.tex\0")
+        XCTAssertFalse(GitSupport.commitScopeChanged(
+            shown: all, now: status(" M chapter.tex\0 M .pitex-live/main/main.pdf\0?? new.tex\0?? b.tex\0")))
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: all, now: status(" M chapter.tex\0 M private-notes.tex\0")))
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: all, now: status("M  chapter.tex\0")))
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: all, now: status(" M chapter.tex\0UU .pitex-live/main/main.pdf\0")), "a merge began")
+    }
+
+    /// R12M-04: after a `git reset` elsewhere the fresh status alone would run
+    /// `commit -am`, which takes the file the user left out.
+    func testAStagedListEmptiedElsewhereIsNotCommittedWhole() throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        for name in ["chapter.tex", "private-notes.tex"] { try repo.write(name, "one\n") }
+        try repo.commit()
+        for name in ["chapter.tex", "private-notes.tex"] { try repo.write(name, "two\n") }
+        try repo.git(GitSupport.stageArgs("chapter.tex"))
+        let shown = try repo.rows()
+        try repo.git(["reset", "-q"])
+        let emptied = try repo.rows()
+        XCTAssertEqual(GitSupport.commitSteps(status: emptied, message: "Edit")?.last, ["commit", "-am", "Edit"])
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: shown, now: emptied))
+        // Staged again, the same list commits what it shows.
+        try repo.git(GitSupport.stageArgs("chapter.tex"))
+        let again = try repo.rows()
+        XCTAssertFalse(GitSupport.commitScopeChanged(shown: shown, now: again))
+        for step in try XCTUnwrap(GitSupport.commitSteps(status: again, message: "Edit")) { try repo.git(step) }
+        XCTAssertEqual(try repo.git(["show", "--name-only", "--format=", "HEAD"]), "chapter.tex\n")
+    }
+
+    /// R12M-38: `log.showSignature` prints the check of a signed commit in
+    /// front of the hash, the file list and the patch.
+    func testASignedCommitReadsTheSameWithShowSignatureOn() throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        try repo.write("main.tex", "one\n")
+        try repo.commit()
+        // git shows what the checking program says about any `gpgsig` header:
+        // here git's own usage text, so the test needs neither gpg nor a key.
+        let plain = try repo.git(["cat-file", "commit", "HEAD"])
+        let blank = try XCTUnwrap(plain.range(of: "\n\n"))
+        let signature = "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----\n\n"
+        try repo.write("signed", plain.replacingCharacters(in: blank, with: signature))
+        let hash = try repo.git(["hash-object", "-t", "commit", "-w", "--no-filters", "signed"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        try repo.git(["update-ref", "HEAD", hash])
+        let off = try [GitSupport.commitDiffArgs(hash), GitSupport.fileDiffArgs(hash, path: "main.tex")].map { try repo.git($0) }
+        try repo.git(["config", "log.showSignature", "true"])
+        try repo.git(["config", "gpg.program", "git"])
+        XCTAssertGreaterThan(try repo.git(["log", "--format=%h"]).split(separator: "\n").count, 1, "git must print the check here")
+        let commits = GitSupport.parseLog(try repo.git(GitSupport.logArgs()))
+        XCTAssertEqual(commits.map(\.fullHash), [hash])
+        XCTAssertEqual(commits.map(\.subject), ["base"])
+        XCTAssertTrue(hash.hasPrefix(try XCTUnwrap(commits.first).hash), "\(commits)")
+        XCTAssertNil(GitSupport.validateLatexdiffInputs(rev: try XCTUnwrap(commits.first).hash, main: "main.tex"))
+        XCTAssertEqual(GitSupport.parseCommitFiles(try repo.git(GitSupport.commitFilesArgs(hash))),
+                       [GitCommitFile(path: "main.tex", kind: .added)])
+        XCTAssertEqual(try [GitSupport.commitDiffArgs(hash), GitSupport.fileDiffArgs(hash, path: "main.tex")].map { try repo.git($0) }, off)
+        XCTAssertEqual(try repo.git(GitSupport.headFileArgs("main.tex")), "one\n", "a blob has no signature")
     }
 
     func testCommitFilesPreserveNULDelimitedControlCharacters() {
@@ -999,12 +1081,27 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(GitSupport.latexdiffArgs("abc123", "main.tex", outdir: "/tmp/o"), ["--git", "--flatten", "--dir=/tmp/o", "-r", "abc123", "main.tex"])
         XCTAssertEqual(GitSupport.latexdiffOutput("main.tex", rev: "abc123"), "main-diffabc123.tex")
         XCTAssertEqual(
-            GitSupport.latexdiffCompileArgs("xelatex -interaction=nonstopmode -synctex=1 {file}", "/tmp/o/m-diffa.tex", "/tmp/o"),
+            GitSupport.latexdiffCompileArgs("-pdfxe", "/tmp/o/m-diffa.tex", "/tmp/o"),
             ["-pdfxe", "-norc", "-interaction=nonstopmode", "-outdir=/tmp/o", "/tmp/o/m-diffa.tex"])
-        XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -lualatex {file}", "x.tex", "o")[0], "-pdflua")
-        XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -pdfxe {file}", "x.tex", "o")[0], "-pdfxe")
-        XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -pdflua {file}", "x.tex", "o")[0], "-pdflua")
-        XCTAssertEqual(GitSupport.latexdiffCompileArgs("", "x.tex", "o")[0], "-pdf")
+        // R12M-39: the engine the build runs, then the one a command Pitex
+        // cannot read names, then the document's.
+        let cases: [(build: String?, command: String, document: String?, option: String)] = [
+            ("xelatex", "latexmk -pdf -interaction=nonstopmode -synctex=1 {file}", "xelatex", "-pdfxe"),
+            ("lualatex", "", nil, "-pdflua"),
+            ("pdflatex", "xelatex -interaction=nonstopmode -synctex=1 {file}", "pdflatex", "-pdf"),
+            (nil, "tectonic --synctex {file}", nil, "-pdfxe"),
+            (nil, "Tectonic -X compile {file}", "pdflatex", "-pdfxe"),
+            (nil, "latexmk -pdfxe {file} && open {filename}.pdf", nil, "-pdfxe"),
+            (nil, "latexmk -pdf -pdflatex=\"lualatex %O %S\" {file}", nil, "-pdflua"),
+            (nil, "latexmk -pdf {file} && open {filename}.pdf", "xelatex", "-pdf"),
+            (nil, "make paper", "xelatex", "-pdfxe"),
+            (nil, "./make-pdf.sh {file}", "lualatex", "-pdflua"),
+            (nil, "make paper", nil, "-pdf"),
+        ]
+        for (build, command, document, option) in cases {
+            XCTAssertEqual(GitSupport.latexdiffEngine(build: build, command: command, document: document), option,
+                           "\(command) \(document ?? "-")")
+        }
         XCTAssertNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "main.tex"))
         XCTAssertNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "my paper.tex"))
         XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "a\"b.tex"))
@@ -1012,6 +1109,31 @@ final class GitSupportTests: XCTestCase {
         XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "sub/main.tex"))
         XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "-bad", main: "main.tex"))
         XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc;id", main: "main.tex"))
+    }
+
+    /// R12M-39: the engine `runLatexdiff` picks, from the main file's own
+    /// `% !TEX program` and the build command, is the one the build runs.
+    func testLatexdiffRunsTheEngineTheBuildRuns() {
+        func option(_ header: String, _ command: String, setting: BuildToolStage = .latexmk) -> String {
+            let document = TeXMagicComments.parseHeader(header).engine
+            let build = ExactEquationProfile.resolve(buildCommand: command, documentEngine: document, engineSetting: setting)
+            return GitSupport.latexdiffEngine(build: build?.engine.rawValue, command: command, document: document?.rawValue)
+        }
+        let preset = "latexmk -pdf -interaction=nonstopmode -synctex=1 {file}"
+        XCTAssertEqual(option("% !TEX program = xelatex\n", preset), "-pdfxe")
+        XCTAssertEqual(option("% !TEX TS-program = lualatex\n", preset), "-pdflua")
+        XCTAssertEqual(option("% !TEX program = pdflatex\n", "xelatex -interaction=nonstopmode -synctex=1 {file}"), "-pdf")
+        XCTAssertEqual(option("", preset), "-pdf")
+        XCTAssertEqual(option("", "", setting: .latexmkXeLaTeX), "-pdfxe")
+        XCTAssertEqual(option("% !TEX program = lualatex\n", "", setting: .latexmkXeLaTeX), "-pdflua")
+        // A custom command is built as it stands, whatever the comment says.
+        XCTAssertEqual(option("% !TEX program = pdflatex\n", "latexmk -pdfxe {file}"), "-pdfxe")
+        XCTAssertEqual(option("% !TEX program = pdflatex\n", "xelatex {file}"), "-pdfxe")
+        XCTAssertEqual(option("", "latexmk -pdflua {file}"), "-pdflua")
+        XCTAssertEqual(option("", "tectonic --synctex {file}"), "-pdfxe")
+        // A script names no engine; the document does.
+        XCTAssertEqual(option("% !TEX program = lualatex\n", "make paper"), "-pdflua")
+        XCTAssertEqual(option("% !TEX program = pdflatex\n", "make paper"), "-pdf")
     }
 
     func testDisplayItemsFoldLongContext() {
@@ -1090,6 +1212,17 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(bigMarks[1199], .added)
     }
 
+    /// R12M-40: HEAD's text keeps the file's byte order mark; the editor's has none on macOS 26.
+    func testAByteOrderMarkMarksNoLine() {
+        XCTAssertTrue(GitSupport.gutterDiff(head: "\u{FEFF}a\nb\n", current: "a\nb\n").isEmpty)
+        XCTAssertTrue(GitSupport.gutterDiff(head: "\u{FEFF}a\r\nb\r\n", current: "a\r\nb\r\n").isEmpty)
+        XCTAssertTrue(GitSupport.gutterDiff(head: "\u{FEFF}a\nb\n", current: "\u{FEFF}a\nb\n").isEmpty)
+        XCTAssertEqual(GitSupport.gutterDiff(head: "\u{FEFF}a\nb\n", current: "a\nB\n"), [1: .modified])
+        XCTAssertEqual(GitSupport.gutterDiff(head: "\u{FEFF}a\nb\n", current: "A\nb\n"), [0: .modified])
+        // Only the leading one is the file's mark.
+        XCTAssertEqual(GitSupport.gutterDiff(head: "a\n\u{FEFF}b\n", current: "a\nb\n"), [1: .modified])
+    }
+
     func testGutterAndConflictLinesCountLoneCarriageReturnsLikeTheEditor() {
         // The gutter and the caret count TeX lines: LF, CRLF and a lone CR each end one.
         XCTAssertEqual(GitSupport.gutterDiff(head: "a\rb\nc\n", current: "a\rb\nC\n"), [2: .modified])
@@ -1143,6 +1276,13 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(GitSupport.resolveConflict(in: conflicted, caretLine: 2, choice: .incoming), "before\ntheirs line\nafter\n")
         XCTAssertEqual(GitSupport.resolveConflict(in: conflicted, caretLine: 0, choice: .both), "before\nours line\ntheirs line\nafter\n")
 
+        // Between two conflicts the one below the caret is next, after the last one the first.
+        let two = "<<<<<<< A\na\n=======\nb\n>>>>>>> B\nmid\n<<<<<<< A\nc\n=======\nd\n>>>>>>> B\nend\n"
+        XCTAssertEqual(GitSupport.resolveConflict(in: two, caretLine: 5, choice: .current),
+                       "<<<<<<< A\na\n=======\nb\n>>>>>>> B\nmid\nc\nend\n")
+        XCTAssertEqual(GitSupport.resolveConflict(in: two, caretLine: 11, choice: .current),
+                       "a\nmid\n<<<<<<< A\nc\n=======\nd\n>>>>>>> B\nend\n")
+
         XCTAssertTrue(GitSupport.changesWorktree(GitSupport.stashPushArgs("")))
         XCTAssertTrue(GitSupport.changesWorktree(GitSupport.stashPopArgs("stash@{0}")))
         XCTAssertFalse(GitSupport.changesWorktree(GitSupport.stashDropArgs("stash@{0}")))
@@ -1175,6 +1315,16 @@ final class GitSupportTests: XCTestCase {
     func testIsNotRepositoryErrorDistinguishesRealErrors() {
         XCTAssertTrue(GitSupport.isNotRepositoryError(
             GitCommandResult(code: 128, stdout: "", stderr: "fatal: not a git repository (or any of the parent directories): .git\n")))
+        XCTAssertTrue(GitSupport.isNotRepositoryError(GitCommandResult(
+            code: 128, stdout: "", stderr: "fatal: Not a git repository (or any of the parent directories): .git\n")), "git before 2.19")
+        XCTAssertTrue(GitSupport.isNotRepositoryError(GitCommandResult(
+            code: 128, stdout: "",
+            stderr: "fatal: not a git repository (or any parent up to mount point /Volumes/USB)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n")))
+        // R12M-57: a `.git` file or GIT_DIR that names a folder no longer there.
+        XCTAssertFalse(GitSupport.isNotRepositoryError(
+            GitCommandResult(code: 128, stdout: "", stderr: "fatal: not a git repository: /w/repo/.git/worktrees/paper\n")))
+        XCTAssertFalse(GitSupport.isNotRepositoryError(
+            GitCommandResult(code: 128, stdout: "", stderr: "fatal: not a git repository: '/nonexistent'\n")))
         XCTAssertFalse(GitSupport.isNotRepositoryError(
             GitCommandResult(code: 128, stdout: "", stderr: "fatal: detected dubious ownership in repository at '/tmp/repo'\n")))
         XCTAssertFalse(GitSupport.isNotRepositoryError(GitCommandResult(code: 127, stdout: "", stderr: "")))
