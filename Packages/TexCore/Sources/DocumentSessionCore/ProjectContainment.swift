@@ -59,6 +59,38 @@ public enum ProjectContainment {
         return .success(ContainedParent(descriptor: descriptor, name: name))
     }
 
+    /// Renames the entry `from` to `to`, never over an item already there, a
+    /// link included. SMB, NFS and FAT have no exclusive rename (`exclusive`
+    /// answers ENOTSUP or EINVAL), so there the new name is looked up first.
+    /// shortcut: an item that appears between the two calls is replaced;
+    /// drop the look-up if these file systems gain RENAME_EXCL.
+    public static func rename(
+        _ from: ContainedParent, to: ContainedParent,
+        exclusive: (ContainedParent, ContainedParent) -> Int32 = exclusiveRename
+    ) throws {
+        var failure = exclusive(from, to)
+        if failure == ENOTSUP || failure == EINVAL {
+            var existing = stat()
+            if fstatat(to.descriptor, to.name, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
+                failure = EEXIST
+            } else if errno != ENOENT {
+                failure = errno
+            } else {
+                failure = renameat(from.descriptor, from.name, to.descriptor, to.name) == 0 ? 0 : errno
+            }
+        }
+        guard failure == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(failure)) }
+    }
+
+    /// The system's exclusive rename: 0, or the `errno` it failed with.
+    public static func exclusiveRename(_ from: ContainedParent, _ to: ContainedParent) -> Int32 {
+        #if canImport(Darwin)
+        renameatx_np(from.descriptor, from.name, to.descriptor, to.name, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+        #else
+        ENOTSUP
+        #endif
+    }
+
     private static func resolve(_ path: String) -> String? {
         guard let resolved = realpath(path, nil) else { return nil }
         defer { free(resolved) }

@@ -2143,10 +2143,10 @@ extension WorkspaceModel {
     ) throws {
         let from = try containedParent(source, in: root)
         let to = try containedParent(destination, in: root)
-        let renamed = caseOnly
-            ? renameat(from.descriptor, from.name, to.descriptor, to.name)
-            : renameatx_np(from.descriptor, from.name, to.descriptor, to.name, UInt32(RENAME_EXCL))
-        guard renamed == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        guard caseOnly else { return try ProjectContainment.rename(from, to: to) }
+        guard renameat(from.descriptor, from.name, to.descriptor, to.name) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
     }
 
     /// Moves a project item to the Trash after checking that its folders are still inside the project.
