@@ -2256,7 +2256,10 @@ impl AppState {
                 return None;
             }
             moves.iter().find_map(|(old, new)| {
-                let rest = path.strip_prefix(crate::model::standardize(old.clone())).ok()?;
+                // After a case-only rename Windows resolves the old name to
+                // the new one: the editor is still under the name as spelled.
+                let rest =
+                    path.strip_prefix(crate::model::standardize(old.clone())).or_else(|_| path.strip_prefix(old)).ok()?;
                 let new = crate::model::standardize(new.clone());
                 Some(if rest.as_os_str().is_empty() { new } else { new.join(rest) })
             })
@@ -9093,7 +9096,22 @@ impl AppState {
                 }
             }
             WorkspaceMessage::RemotePullFinished { root, result } => {
+                let renamed = result.as_ref().map(|report| report.renamed.clone()).unwrap_or_default();
+                // The watched project itself can hold the folder (R11W-07):
+                // such a pull runs once more without the watches, below.
+                let watched = !self.watchers.is_empty() && result.as_ref().is_ok_and(|report| !report.held.is_empty());
                 if self.model.apply_remote_pull(&root, result) {
+                    // R12W-07: open documents follow a name whose case the
+                    // device changed; a build sends the tab's name there.
+                    let mirror = self.model.remote.as_ref().map(|remote| remote.sync.mirror.root());
+                    if let Some(mirror) = mirror.filter(|_| !renamed.is_empty()) {
+                        let moves: Vec<(PathBuf, PathBuf)> =
+                            renamed.iter().map(|(old, new)| (mirror.join(old), mirror.join(new))).collect();
+                        for (old, new) in &renamed {
+                            self.workspace_selection.remap_prefix(old, new);
+                        }
+                        self.finish_after_moves(&moves, false);
+                    }
                     // `pullRemote` — adopt the downloaded bytes like a disk
                     // change in every open session.
                     self.model.refresh_after_agent_activity();
@@ -9103,6 +9121,20 @@ impl AppState {
                     self.arm_embedded_timer();
                 }
                 self.refresh_remote_status();
+                if let Some(remote) = self.model.remote.as_ref().filter(|remote| watched && remote.sync.mirror.directory == root) {
+                    let sync = remote.sync.clone();
+                    // Refused while another file operation runs: the next
+                    // check pulls again.
+                    let _ = self.run_file_op(
+                        true,
+                        true,
+                        move || sync.pull().map_err(|e| e.to_string()),
+                        move |st, report| {
+                            st.dispatch(WorkspaceMessage::RemotePullFinished { root, result: Ok(report) });
+                            Ok(())
+                        },
+                    );
+                }
             }
             WorkspaceMessage::RemoteResolveFinished {
                 root,
@@ -21321,7 +21353,15 @@ mod fold_multi_cursor_tests {
 
     /// `width`: the window's width from the start, instead of the default one.
     fn open_at_width(name: &str, source: &str, width: Option<i32>) -> (Rc<RefCell<AppState>>, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("pitex-fold-mc-test-{}", crate::model::uuid_v4()));
+        open_in(std::env::temp_dir().join(format!("pitex-fold-mc-test-{}", crate::model::uuid_v4())), name, source, width)
+    }
+
+    fn open_in(
+        root: std::path::PathBuf,
+        name: &str,
+        source: &str,
+        width: Option<i32>,
+    ) -> (Rc<RefCell<AppState>>, std::path::PathBuf) {
         std::fs::create_dir_all(&root).unwrap();
         let main = root.join("main.tex");
         std::fs::write(&main, source).unwrap();
@@ -21372,6 +21412,7 @@ mod fold_multi_cursor_tests {
         a_minute_tick_keeps_the_commit_rows();
         save_right_after_a_key_writes_that_key();
         a_tab_switch_and_a_rename_keep_undo_caret_scroll_and_folds();
+        an_open_document_follows_a_name_a_pull_changed();
         folding_switched_off_shows_the_folds_of_other_tabs();
         a_document_opened_again_has_no_undo_history();
         jumps_and_find_open_the_fold_they_land_in();
@@ -21511,6 +21552,51 @@ mod fold_multi_cursor_tests {
         show("third.tex");
         drive_until("the closed document's buffer is freed", || kept.upgrade().is_none());
         close(state, root);
+    }
+
+    /// R12W-07: a pull gave the open file the device's new name (only its
+    /// case, on Windows). The tab takes it with its unsaved text, editor and
+    /// undo, so the next build names a file the device has.
+    fn an_open_document_follows_a_name_a_pull_changed() {
+        let directory = std::env::temp_dir().join(format!("pitex-pull-rename-{}", crate::model::uuid_v4()));
+        let (state, root) = open_in(directory.join("project").join("paper"), "PullRename", "saved\n", None);
+        let connection = remote_core::SshConnection::new("lab", "unused.test", None, None, None);
+        let mirror = remote_core::RemoteMirror {
+            directory: directory.clone(),
+            project: remote_core::RemoteProject::new(connection.clone(), "/srv/paper"),
+        };
+        let mut client = remote_core::SshClient::new(connection);
+        client.ssh_executable = "/bin/false".into();
+        remote_core::RemoteSync::install(mirror.clone(), client, None);
+        state.borrow_mut().model.remote = Some(crate::remote::RemoteWorkspace::new(mirror));
+        editor(&state).buffer().insert_interactive_at_cursor("EDIT ", true);
+        let edited = text(editor(&state).buffer());
+
+        std::fs::rename(root.join("main.tex"), root.join("moving")).unwrap();
+        std::fs::rename(root.join("moving"), root.join("Main.tex")).unwrap();
+        let report = remote_core::SyncReport {
+            renamed: vec![("main.tex".into(), "Main.tex".into())],
+            ..Default::default()
+        };
+        state.borrow_mut().dispatch(WorkspaceMessage::RemotePullFinished { root: directory.clone(), result: Ok(report) });
+        let renamed = crate::model::standardize(root.join("Main.tex"));
+        assert_eq!(state.borrow().model.open_documents, [renamed.clone()]);
+        assert_eq!(state.borrow().editor_path.as_ref(), Some(&renamed));
+        let session = state.borrow().active_session.clone().unwrap().snapshot();
+        assert_eq!((session.path.raw_value(), session.text.to_string()), ("Main.tex", edited.clone()));
+        let buffer = editor(&state).buffer().clone();
+        assert_eq!(text(&buffer), edited);
+        buffer.undo();
+        assert_eq!(text(&buffer), "saved\n", "Undo takes back the edit made before the pull");
+
+        // Windows renames no folder above one the project watches.
+        state.borrow_mut().install_watchers();
+        assert!(!state.borrow().watchers.is_empty());
+        let report = remote_core::SyncReport { held: vec!["parts".into()], ..Default::default() };
+        state.borrow_mut().dispatch(WorkspaceMessage::RemotePullFinished { root: directory.clone(), result: Ok(report) });
+        assert!(state.borrow().file_op_running() && state.borrow().watchers.is_empty(), "pulls again unwatched");
+        drive_until("the project is watched again", || !state.borrow().watchers.is_empty());
+        close(state, directory);
     }
 
     /// Folding switched off while another tab is shown: no text stays hidden

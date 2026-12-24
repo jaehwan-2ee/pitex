@@ -7450,9 +7450,13 @@ impl WorkspaceModel {
             // holds (a hard link, an edited Replace target), keeps this tab
             // and its draft under the old name rather than dropping either.
             let Ok(new_file) = Self::project_file(&new_url, &root) else { continue };
-            let old_pos = Self::relative_path(url, &root).ok().and_then(|rel| {
-                self.registered_sessions.iter().position(|s| s.path() == &rel)
-            });
+            // R12W-07: on Windows both spellings of a case-only rename
+            // resolve to the new name, so the session is found by its file.
+            let norm = standardize(url.clone());
+            let old_pos = self
+                .registered_sessions
+                .iter()
+                .position(|s| standardize(root.join(s.path().raw_value())) == norm);
             let old_session = old_pos.map(|pos| self.registered_sessions[pos].clone());
             let (text, baseline_hash) = match &old_session {
                 Some(session) => {
@@ -10781,6 +10785,51 @@ mod wave2a_fixes {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// R12W-07: a pull gave files and a folder another case on disk. Open
+    /// tabs follow, with their unsaved text: Windows resolves the old name
+    /// to the new one, so no session is found under the resolved name.
+    #[cfg(windows)]
+    #[test]
+    fn a_case_only_rename_on_disk_keeps_the_unsaved_text_of_open_tabs() {
+        let root = temp_dir("case-only");
+        std::fs::create_dir_all(root.join("Parts")).unwrap();
+        for name in ["Main.tex", "Parts/Intro.tex", "Parts/plain.tex"] {
+            std::fs::write(root.join(name), "disk\n").unwrap();
+        }
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        for name in ["Main.tex", "Parts/Intro.tex", "Parts/plain.tex"] {
+            let session = open_session(&mut model, &root, name, "disk\n");
+            let revision = session.snapshot().revision;
+            session.apply(DocumentMutation::ReplaceText(format!("edited {name}\n")), revision).unwrap();
+            model.open_documents.push(standardize(root.join(name)));
+        }
+        model.project_files = model.open_documents.clone();
+        model.active_document_url = Some(model.open_documents[0].clone());
+        let moves = [("Main.tex", "main.tex"), ("Parts/Intro.tex", "parts/intro.tex"), ("Parts", "parts")]
+            .map(|(old, new)| (root.join(old), root.join(new)));
+        for (from, to) in [("Main.tex", "main.tex"), ("Parts/Intro.tex", "Parts/intro.tex"), ("Parts", "parts")] {
+            std::fs::rename(root.join(from), root.join("moving")).unwrap();
+            std::fs::rename(root.join("moving"), root.join(to)).unwrap();
+        }
+        assert!(model.adopt_moved_paths(&moves));
+        let tabs: Vec<(String, String)> = model
+            .open_documents
+            .iter()
+            .map(|url| {
+                let session = model.session_for_url(url).expect("a session per tab");
+                assert_eq!(session.snapshot().save_state, DocumentSaveState::Dirty);
+                (session.path().raw_value().to_string(), session.snapshot().text.to_string())
+            })
+            .collect();
+        let expected = [("main.tex", "Main.tex"), ("parts/intro.tex", "Parts/Intro.tex"), ("parts/plain.tex", "Parts/plain.tex")]
+            .map(|(path, old)| (path.to_string(), format!("edited {old}\n")));
+        assert_eq!(tabs, expected);
+        assert_eq!(model.registered_sessions.len(), 3, "no session is left under an old name");
+        assert_eq!(model.active_document_url.as_ref(), Some(&model.open_documents[0]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn r6_16_tab_missing_from_listing_stays_selectable_and_kept_across_rescan() {
         let root = temp_dir("r6-16");
@@ -10899,6 +10948,7 @@ mod wave2a_fixes {
             deleted: vec!["old-name.tex".into()],
             conflicts: Vec::new(),
             failed: vec!["notes".into()],
+            ..Default::default()
         };
         let changed = model.apply_remote_pull(&mirror_dir, Ok(report));
         assert!(changed, "changed_locally must still be true on partial pull");

@@ -880,7 +880,8 @@ fn a_login_profile_that_prints_leaves_git_output_alone() {
 /// Git on the device reaches the remote with the ssh command git itself
 /// would use there — `GIT_SSH_COMMAND`, else `core.sshCommand` (a deploy
 /// key), else `GIT_SSH`, else `ssh` — still in batch mode, with quoted
-/// values and spaces intact.
+/// values and spaces intact. `plink` has its own batch option, and a
+/// "simple" ssh takes none.
 #[cfg(unix)]
 #[test]
 fn git_on_the_device_uses_the_ssh_command_git_would_pick() {
@@ -890,7 +891,7 @@ fn git_on_the_device_uses_the_ssh_command_git_would_pick() {
     let log = directory.join("ssh.log");
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
-    for name in ["ssh", "deploy-ssh", "env-ssh", "plain ssh"] {
+    for name in ["ssh", "deploy-ssh", "env-ssh", "plain ssh", "plink"] {
         write_test_executable(
             &bin.join(name),
             &format!(
@@ -906,30 +907,40 @@ fn git_on_the_device_uses_the_ssh_command_git_would_pick() {
     let home = directory.join("home");
     let path = format!("export PATH={quoted_bin}:$PATH\n");
     let deploy = format!("{quoted_bin}/deploy-ssh -i '/k/my key'");
+    let plink = format!("\"{}/plink\" -i /k/key.ppk", bin.display());
+    let git_ssh = |name: &str| format!("{path}export GIT_SSH={}\n", SshClient::quote(bin.join(name).to_str().unwrap()));
+    let batch = "|-o|BatchMode=yes|";
+    // Profile, `core.sshCommand`, `ssh.variant`, the expected start and options.
     let cases = [
-        (format!("{path}export GIT_SSH_COMMAND=\"{quoted_bin}/env-ssh -F '/k/a b'\"\n"), true, "env-ssh|-F|/k/a b|"),
-        (path.clone(), true, "deploy-ssh|-i|/k/my key|"),
-        (format!("{path}export GIT_SSH={}\n", SshClient::quote(bin.join("plain ssh").to_str().unwrap())), false, "plain ssh|"),
-        (path.clone(), false, "ssh|"),
+        (format!("{path}export GIT_SSH_COMMAND=\"{quoted_bin}/env-ssh -F '/k/a b'\"\n"), deploy.as_str(), "", "env-ssh|-F|/k/a b|", batch),
+        (path.clone(), &deploy, "", "deploy-ssh|-i|/k/my key|", batch),
+        (git_ssh("plain ssh"), "", "", "plain ssh|", batch),
+        (path.clone(), "", "", "ssh|", batch),
+        (path.clone(), &plink, "", "plink|-i|/k/key.ppk|", "|-batch|"),
+        (git_ssh("plink"), "", "", "plink|", "|-batch|"),
+        (path.clone(), "deploy-ssh", "simple", "deploy-ssh|", ""),
     ];
-    for (profile, configured, expected) in cases {
+    for (profile, command, variant, expected, options) in cases {
         let _ = std::fs::remove_file(&log);
         write(&home.join(".bash_profile"), &profile);
-        if configured {
-            git_in(&repo, &["config", "core.sshCommand", &deploy]);
-        } else {
-            let _ = Command::new("git").args(["config", "--unset", "core.sshCommand"]).current_dir(&repo).status();
+        for (key, value) in [("core.sshCommand", command), ("ssh.variant", variant)] {
+            if value.is_empty() {
+                let _ = Command::new("git").args(["config", "--unset", key]).current_dir(&repo).status();
+            } else {
+                git_in(&repo, &["config", key, value]);
+            }
         }
         let Some(client) = login_shell_client(&directory, &home) else { return };
         let result = client.run_git(repo.to_str().unwrap(), &["ls-remote".into(), "origin".into()]).unwrap();
         assert_ne!(result.status, 0);
         let used = read(&log).unwrap_or_default();
         let reached = |line: &&str| {
-            line.starts_with(expected)
-                && line.contains("|-o|BatchMode=yes|")
-                && line.ends_with("|git@example.invalid|git-upload-pack 'me/paper.git'")
+            let rest = line.strip_prefix(expected).and_then(|rest| {
+                format!("|{rest}").strip_suffix("|git@example.invalid|git-upload-pack 'me/paper.git'").map(str::to_owned)
+            });
+            rest.is_some_and(|rest| if options.is_empty() { rest.is_empty() } else { format!("{rest}|").contains(options) })
         };
-        assert!(used.lines().any(|line| reached(&line)), "expected {expected:?} in {used:?}");
+        assert!(used.lines().any(|line| reached(&line)), "expected {expected:?} {options:?} in {used:?}");
     }
 }
 

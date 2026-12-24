@@ -1281,7 +1281,7 @@ impl AppState {
     /// on Windows by holding its folder open, and Windows refuses to rename
     /// a folder that has an open one below it, so the project is watched
     /// again only once the operation ends, whatever came of it (R11W-07).
-    fn run_file_op<T: Send + 'static>(
+    pub(crate) fn run_file_op<T: Send + 'static>(
         &mut self,
         background: bool,
         moves: bool,
@@ -1535,13 +1535,19 @@ impl AppState {
         let active_moved = self.model.adopt_moved_paths(moves);
         self.move_kept_editors(moves);
         // A tab the model could not rebind (another tab holds the new name)
-        // keeps its draft under the old name.
+        // keeps its draft under the old name. After a case-only rename
+        // Windows resolves both names to one file, so it says nothing.
         let kept: Vec<PathBuf> = self
             .model
             .open_documents
             .iter()
             .map(|url| standardize(url.clone()))
-            .filter(|url| moves.iter().any(|(old, _)| url.starts_with(standardize(old.clone()))))
+            .filter(|url| {
+                moves.iter().any(|(old, new)| {
+                    let old = standardize(old.clone());
+                    old != standardize(new.clone()) && url.starts_with(old)
+                })
+            })
             .collect();
         if !kept.is_empty() {
             let names: Vec<String> = kept
