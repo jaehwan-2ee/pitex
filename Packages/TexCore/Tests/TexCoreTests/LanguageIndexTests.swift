@@ -405,4 +405,134 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertEqual(snapshot.includes.map(\.target), ["chapters/intro", "chapters/method"])
         XCTAssertTrue(snapshot.diagnostics.isEmpty)
     }
+
+    private func verdict(_ source: String) throws -> (duplicate: [String], missing: [String]) {
+        let index = try ProjectLanguageIndex(snapshots: [
+            LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source, includeTokens: false),
+        ])
+        return index.diagnostics.reduce(into: ([], [])) { found, diagnostic in
+            switch diagnostic {
+            case let .duplicateLabel(key, _): found.duplicate.append(key)
+            case let .missingLabel(key, _): found.missing.append(key)
+            default: break
+            }
+        }
+    }
+
+    /// R12M-21: `\iffalse … \fi` counts as a comment and TeX runs one branch
+    /// of a conditional. Every verdict is LaTeX's own.
+    func testConditionalsDecideWhichLabelsMeet() throws {
+        let cases: [(source: String, duplicate: [String], missing: [String])] = [
+            (#"\label{q}\iffalse \label{q}\ref{none}\section{Old}\fi \ref{q}"#, [], []),
+            (#"\label{q}\iffalse{\label{q}}\fi \ref{q}"#, [], []),
+            (#"\iffalse\label{q}\ref{none}\else\label{q}\fi\ref{q}"#, [], []),
+            (#"\label{q}\iffalse \ifnum1=1 \label{q}\else x\fi \ref{none}\label{q}\else\ref{gone}\fi"#, [], ["gone"]),
+            (#"\label{q}\iffalse \newif\ifdraft \label{q}\fi \label{r}\label{r}\ifnum1=1 x\fi"#, ["r"], []),
+            (#"\label{q}\iffalse $a \iff b$ \ifthenelse{a}{b}{c} \label{q}\fi \label{r}\label{r}\ifnum1=1 x\fi"#, ["r"], []),
+            (#"\label{q}\iffalse % \fi\#n\label{q}\ref{none}\#n\fi"#, [], []),
+            (#"\label{q}\iffalse\begin{verbatim}\#n\fi \ref{none}"#, [], ["none"]),
+            (#"\label{q}\iffalse \label{q}\ref{none}"#, ["q"], ["none"]),
+            (#"\label{q}% \iffalse\#n\label{q}\ref{none}% \fi\#n"#, ["q"], ["none"]),
+            (#"\label{q}\verb|\iffalse| \label{q}\ref{none}\verb|\fi|"#, ["q"], ["none"]),
+            (#"\label{q}\begin{verbatim}\#n\iffalse\#n\end{verbatim}\#n\label{q}\ref{none}\begin{verbatim}\#n\fi\#n\end{verbatim}\#n"#, ["q"], ["none"]),
+            (#"\newcommand{\open}{\iffalse x\fi}\newcommand{\shut}{\iftrue x\fi}\label{q}\label{q}\ref{none}"#, ["q"], ["none"]),
+            (#"\newif\ifdraft\let\ifpaper\iffalse\#n\let\ifbook=\iffalse\#n\label{q}\ifpaper\else\fi\label{q}\ref{none}"#, ["q"], ["none"]),
+            (#"\ifx\ifdraft\iffalse\label{q}\else\label{q}\fi\label{r}\label{r}"#, ["r"], []),
+            (#"\iflong\label{q}\else\label{q}\fi\ref{q}"#, [], []),
+            (#"\ifcase1 \label{q}\or\label{q}\or\label{q}\else\label{q}\fi\ref{q}"#, [], []),
+            (#"\iflong\label{q}\else\ifdraft\label{q}\else\label{q}\fi\fi"#, [], []),
+            (#"\iflong\label{q}\else\label{q}\fi\label{q}"#, ["q"], []),
+            (#"\iflong\else\label{q}\label{q}\fi"#, ["q"], []),
+            (#"\iflong\label{q}\fi\ifdraft\else\label{q}\fi"#, ["q"], []),
+        ]
+        for (source, duplicate, missing) in cases {
+            let found = try verdict(source)
+            XCTAssertEqual(found.duplicate, duplicate, source)
+            XCTAssertEqual(found.missing, missing, source)
+        }
+        let source = #"\section{A}\iffalse\section{B}\input{old}\label{b}\cite{c}\fi\section{C}"#
+        let snapshot = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source)
+        XCTAssertEqual(snapshot.outline.map(\.title), ["A", "C"])
+        XCTAssertEqual(snapshot.references, [])
+        // The file stays part of the project: its build target and the export.
+        XCTAssertEqual(snapshot.includes.map(\.target), ["old"])
+        // Branches of conditionals in two files are not alternatives.
+        let main = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: #"\iflong\label{q}\else\label{r}\fi"#)
+        let other = try LanguageFileSnapshot(sourceID: "other.tex", revision: 1, source: #"\iflong\label{r}\else\label{q}\fi"#)
+        XCTAssertEqual(try ProjectLanguageIndex(snapshots: [main, other]).diagnostics.count, 2)
+    }
+
+    /// R12M-21: a label a macro, a tcolorbox theorem or `xr` makes is not
+    /// in the text, so no `\ref` is called undefined beside one.
+    func testMacroMadeLabelsSilenceUndefinedReferences() throws {
+        let use = try LanguageFileSnapshot(sourceID: "chapter.tex", revision: 1, source: #"\ref{x}"#)
+        func missing(_ preamble: String) throws -> Int {
+            let main = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: preamble)
+            return try ProjectLanguageIndex(snapshots: [main, use]).diagnostics.count
+        }
+        for preamble in [
+            #"\newcommand{\fig}[2]{\begin{figure}x\caption{#1}\label{#2}\end{figure}}"#,
+            #"\newcommand{\seclabel}[1]{\label{sec:#1}}"#,
+            #"\long\def\fig#1#2{\section{#1}\label{#2}}"#,
+            #"\newenvironment{eqn}[1]{\begin{equation}\label{#1}}{\end{equation}}"#,
+            #"\newcommandx{\fig}[2][1=x]{\section{#1}\label{#2}}"#,
+            #"\newtcbtheorem{mythm}{T}{}{th}"#,
+            #"\newtcolorbox[auto counter]{bx}[2][]{title=B, label=#2, #1}"#,
+            #"\lstnewenvironment{py}[2][]{\lstset{caption=x, label = #2, #1}}{}"#,
+            #"\externaldocument[E-]{other}"#,
+            #"\newcommand*{\myexternaldocument}[1]{\externaldocument{#1}}"#,
+        ] {
+            XCTAssertEqual(try missing(preamble), 0, preamble)
+        }
+        for preamble in [
+            #"\newcommand{\secref}[1]{Section~\ref{sec:#1}}"#,
+            #"\newcommand{\marks}{\renewcommand{\labelenumi}{(a)}\begin{axis}[xlabel=x]\end{axis}}"#,
+            #"\newtcolorbox{bx}{title=B}"#,
+            #"\lstnewenvironment{py}{}{}"#,
+        ] {
+            XCTAssertEqual(try missing(preamble), 1, preamble)
+        }
+    }
+
+    /// R12M-17: a `label=` option is a label where the package writes one to
+    /// the .aux: listings, tcolorbox, thm-tools, beamer and tabularray do;
+    /// TikZ, pgfplots, enumitem, tasks, fancyvrb and minted print it.
+    func testOnlyALabelOptionThatWritesALabelIsOne() throws {
+        let cases: [(source: String, isLabel: Bool)] = [
+            (#"\begin{lstlisting}[caption=x, label=k]\#nx\#n\end{lstlisting}"#, true),
+            (#"\lstinputlisting[label=k]{a.py}"#, true),
+            (#"\begin{tcolorbox}[label={k}]x\end{tcolorbox}"#, true),
+            (#"\begin{mybox}[label=k]x\end{mybox}"#, true),
+            (#"\tcbox[label=k]{x}"#, true),
+            (#"\begin{tcbitemize}\tcbitem[label=k] x\end{tcbitemize}"#, true),
+            (#"\begin{lemma}[name=N, label=k]x\end{lemma}"#, true),
+            (#"\begin{restatable}[label=k]{lemma}{main}x\end{restatable}"#, true),
+            (#"\begin{frame}[<+->][label=k]x\#n\end{frame}"#, true),
+            (#"\frame[label=k]{x}"#, true),
+            (#"\begin{longtblr}[caption={c}, label={k}]{l}a\end{longtblr}"#, true),
+            (#"\begin{longtblr}[caption={c}, label=none]{l}a\end{longtblr}"#, false),
+            (#"\ctable[caption=c, label=k]{l}{}{a}"#, true),
+            (#"\begin{tikzpicture}[label=k]\node[circle, draw, label=above:A, pin=B] {};\end{tikzpicture}"#, false),
+            (#"\coordinate[label=left:B] (b); \node[label={[red]left:B}] {}; \pic[label=k]{};"#, false),
+            (#"\begin{scope}[label=k]\end{scope}\begin{axis}[label=k]\addplot[label=k]{x};\end{axis}"#, false),
+            (#"\begin{enumerate}[label=(\alph*)]\item x\end{enumerate}\begin{itemize}[label=k]\item x\end{itemize}"#, false),
+            (#"\newlist{steps}{enumerate}{1}\begin{steps}[label=k]\item x\end{steps}"#, false),
+            (#"\begin{tasks}[label=k]\task x\end{tasks}"#, false),
+            (#"\begin{minted}[label=k]{python}\#nx\#n\end{minted}\inputminted[label=k]{python}{a.py}"#, false),
+            (#"\begin{Verbatim}[label=k]\#nx\#n\end{Verbatim}\VerbatimInput[label=k]{a.txt}"#, false),
+        ]
+        for (source, isLabel) in cases {
+            let snapshot = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source, includeTokens: false)
+            XCTAssertEqual(snapshot.references.filter { $0.kind == .label }.map(\.key), isLabel ? ["k"] : [], source)
+        }
+    }
+
+    /// R12M-21: Rename Label also follows the text `\iffalse` hides and every
+    /// branch, so no key is left behind when the text comes back.
+    func testRenameLabelReachesInactiveText() {
+        let source = #"\label{q}\iffalse\ref{q}\label{q}\fi\iflong\ref{q}\else\eqref{q}\fi"#
+        let renamed = ProjectLanguageIndex.renameLabel(in: source, from: "q", to: "z")
+        XCTAssertEqual(renamed.count, 5)
+        XCTAssertEqual(renamed.text, source.replacingOccurrences(of: "{q}", with: "{z}"))
+    }
 }

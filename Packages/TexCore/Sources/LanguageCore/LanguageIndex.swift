@@ -216,6 +216,11 @@ public struct LanguageFileSnapshot: Hashable, Codable, Sendable {
     public let diagnostics: [LanguageDiagnostic]
     /// `\\bibliography{…}` / `\\addbibresource{…}` targets as written.
     public let bibliographyResources: [String]
+    /// The branches of each `\if…\else…\fi`: TeX runs one of them.
+    public let conditionalBranches: [[SourceRange]]
+    /// Labels exist that no `\label{key}` in the text shows: a macro makes
+    /// them from its arguments, or another document does (`xr`).
+    public let definesHiddenLabels: Bool
 
     public var sourceID: String { revision.sourceID }
     public var coordinates: UnicodeCoordinateMap { UnicodeCoordinateMap(source) }
@@ -238,6 +243,8 @@ public struct LanguageFileSnapshot: Hashable, Codable, Sendable {
         self.bibliography = parsed.bibliography
         self.diagnostics = parsed.diagnostics
         self.bibliographyResources = parsed.bibliographyResources
+        self.conditionalBranches = parsed.conditionalBranches
+        self.definesHiddenLabels = parsed.definesHiddenLabels
         self.minimapRanges = parsed.minimap.sorted {
             ($0.range.utf8Offset, $0.range.utf8Length, $0.kind.rawValue) <
             ($1.range.utf8Offset, $1.range.utf8Length, $1.kind.rawValue)
@@ -330,15 +337,18 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
             }
         }
         for key in labels.keys.sorted() where labels[key]!.count > 1 {
-            result.append(.duplicateLabel(key: key, definitions: labels[key]!))
+            let definitions = labels[key]!
+            let clashing = definitions.filter { one in definitions.contains { $0 != one && !areAlternatives($0, one) } }
+            if !clashing.isEmpty { result.append(.duplicateLabel(key: key, definitions: clashing)) }
         }
         for key in citations.keys.sorted() where citations[key]!.count > 1 {
             result.append(.duplicateCitation(key: key, definitions: citations[key]!))
         }
         // Labels that packages write to the .aux (lastpage) never appear in source.
         let packageLabels: Set<String> = ["LastPage", "LastPages", "VeryLastPage"]
+        let hiddenLabels = snapshots.values.contains(where: \.definesHiddenLabels)
         for (key, location) in labelUses.sorted(by: LanguageParser.keyLocationOrder)
-            where labels[key] == nil && !packageLabels.contains(key) {
+            where !hiddenLabels && labels[key] == nil && !packageLabels.contains(key) {
             result.append(.missingLabel(key: key, use: location))
         }
         // A citation is only known missing when every bibliography the
@@ -361,6 +371,19 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
         }
         result.append(contentsOf: includeCycles().map(LanguageDiagnostic.includeCycle))
         return result
+    }
+
+    /// Whether TeX runs at most one of two definitions: they are in
+    /// different branches of one conditional.
+    private func areAlternatives(_ a: SourceLocation, _ b: SourceLocation) -> Bool {
+        guard a.sourceID == b.sourceID, let snapshot = snapshots[a.sourceID] else { return false }
+        return snapshot.conditionalBranches.contains { branches in
+            func branch(_ location: SourceLocation) -> Int? {
+                branches.firstIndex { $0.utf8Offset <= location.range.utf8Offset && location.range.utf8Offset < $0.endUTF8Offset }
+            }
+            guard let first = branch(a), let second = branch(b) else { return false }
+            return first != second
+        }
     }
 
     public func completions(prefix: String = "") -> [LanguageCompletion] {
@@ -490,7 +513,7 @@ public enum LanguageIndex {
     }
 }
 
-private enum LanguageParser {
+enum LanguageParser {
     struct Parsed {
         var outline: [OutlineRecord] = []
         var includes: [IncludeRecord] = []
@@ -499,21 +522,30 @@ private enum LanguageParser {
         var minimap: [MinimapRange] = []
         var diagnostics: [LanguageDiagnostic] = []
         var bibliographyResources: [String] = []
+        var conditionalBranches: [[SourceRange]] = []
+        var definesHiddenLabels = false
     }
 
     static func keyLocationOrder(_ lhs: (String, SourceLocation), _ rhs: (String, SourceLocation)) -> Bool {
         (lhs.0, lhs.1.sourceID, lhs.1.range.utf8Offset) < (rhs.0, rhs.1.sourceID, rhs.1.range.utf8Offset)
     }
 
-    static func parse(sourceID: String, source: String, dialect: TeXDialect) throws -> Parsed {
-        dialect == .bibtex ? try parseBibTeX(sourceID: sourceID, source: source) : try parseLaTeX(sourceID: sourceID, source: source)
+    /// `readsInactive` also records what `\iffalse … \fi` hides from TeX.
+    static func parse(sourceID: String, source: String, dialect: TeXDialect, readsInactive: Bool = false) throws -> Parsed {
+        dialect == .bibtex ? try parseBibTeX(sourceID: sourceID, source: source)
+            : try parseLaTeX(sourceID: sourceID, source: source, readsInactive: readsInactive)
     }
 
-    private static func parseLaTeX(sourceID: String, source: String) throws -> Parsed {
+    private static func parseLaTeX(sourceID: String, source: String, readsInactive: Bool) throws -> Parsed {
         let bytes = Array(source.utf8)
         var result = Parsed()
         var index = 0
         var verbatimNames = TeXSourceScan.verbatimEnvironments
+        var printedLabels = printedLabelEnvironments
+        // The open conditionals: their finished branches and where the current one starts.
+        var conditionals: [(branches: [SourceRange], start: Int)] = []
+        // The `\iffalse` branch around `index`: its end and how much was recorded before it.
+        var inactive: (end: Int, references: Int, outline: Int, minimap: Int, diagnostics: Int)?
         // Macro definitions: their bodies are not document content.
         let definitionCommands: Set<String> = [
             "newcommand", "renewcommand", "providecommand", "DeclareRobustCommand",
@@ -525,7 +557,16 @@ private enum LanguageParser {
             "part": (.part, 0), "chapter": (.chapter, 1), "section": (.section, 2),
             "subsection": (.subsection, 3), "subsubsection": (.subsubsection, 4), "paragraph": (.paragraph, 5),
         ]
-        while index < bytes.count {
+        while index < bytes.count || inactive != nil {
+            if let skipped = inactive, index >= skipped.end {
+                // Files named there stay in the project; nothing else counts.
+                result.references.removeSubrange(skipped.references...)
+                result.outline.removeSubrange(skipped.outline...)
+                result.minimap.removeSubrange(skipped.minimap...)
+                result.diagnostics.removeSubrange(skipped.diagnostics...)
+                index = skipped.end
+                inactive = nil
+            }
             if bytes[index] == 37 {
                 index = TeXSourceScan.contentEnd(bytes, from: index)
                 continue
@@ -548,6 +589,7 @@ private enum LanguageParser {
             verbatimNames.formUnion(TeXSourceScan.verbatimDeclaration(bytes, name: nameStart..<index))
             if definitionCommands.contains(command) {
                 index = skipDefinition(after: index, bytes: bytes)
+                if !result.definesHiddenLabels { result.definesHiddenLabels = makesLabel(bytes, commandStart..<index) }
                 continue
             }
             if command == "hyperref" {
@@ -572,8 +614,26 @@ private enum LanguageParser {
             guard sectioning[command] != nil || referenceCommand || citationCommand
                     || ["include", "input", "subfile", "label", "bibitem", "begin", "bibliography", "addbibresource"]
                         .contains(command) else {
+                if inactive == nil, opensConditional(bytes, name: nameStart..<index) {
+                    if command == "iffalse", !readsInactive, let end = inactiveEnd(bytes, from: index) {
+                        inactive = (end, result.references.count, result.outline.count, result.minimap.count, result.diagnostics.count)
+                    }
+                    conditionals.append(([], index))
+                } else if inactive == nil, ["else", "or", "fi"].contains(command), let last = conditionals.indices.last {
+                    let start = conditionals[last].start
+                    conditionals[last].branches.append(try SourceRange(utf8Offset: start, utf8Length: commandStart - start))
+                    conditionals[last].start = index
+                    if command == "fi", let branches = conditionals.popLast()?.branches, branches.count > 1 {
+                        result.conditionalBranches.append(branches)
+                    }
+                } else if command == "newlist", let name = group(after: index, bytes: bytes) {
+                    printedLabels.insert(trimmed(groupText(bytes, name.contentStart, name.contentEnd)))
+                } else if labelMakers.contains(command)
+                            || boxDeclarations.contains(command) && makesLabel(bytes, index..<skipDefinition(after: index, bytes: bytes)) {
+                    result.definesHiddenLabels = true
+                }
                 // `\lstinputlisting[label=lst:a]{…}`: a `label=` option defines a label.
-                if !printedLabelOptions.contains(command) {
+                if labelOptionCommands.contains(command) {
                     try collectOptionLabels(bytes, from: index < bytes.count && bytes[index] == 42 ? index + 1 : index, to: bytes.count, into: &result)
                 }
                 continue
@@ -645,6 +705,9 @@ private enum LanguageParser {
             case "label" where keys == [value]:
                 result.references.append(try ReferenceRecord(kind: .label, key: value, range: commandRange))
                 result.minimap.append(MinimapRange(kind: .definition, range: commandRange))
+            case "label" where value.contains("#"):
+                // The body of a definition the parser does not know (`\newcommandx`).
+                result.definesHiddenLabels = true
             case "bibitem" where keys == [value]:
                 result.references.append(try ReferenceRecord(kind: .bibliographyEntry, key: value, range: commandRange))
                 result.minimap.append(MinimapRange(kind: .definition, range: commandRange))
@@ -654,7 +717,7 @@ private enum LanguageParser {
                 let marker = Array(("\\end{" + value + "}").utf8)
                 let end = verbatimNames.contains(value) ? find(marker, in: bytes, from: index) : nil
                 // The options are scanned on: they may hold a `\ref`, and an equation may start with a lone `[`.
-                if !printedLabelOptions.contains(value) {
+                if !printedLabels.contains(value) {
                     try collectOptionLabels(bytes, from: index, to: end ?? bytes.count, into: &result)
                 }
                 if let end { index = end + marker.count }
@@ -780,13 +843,112 @@ private enum LanguageParser {
         return result
     }
 
-    /// Where a `label=` option is text to print, not a `\label`: enumitem's item marks
-    /// (`\begin{itemize}[label=--]`) and the frame titles of fancyvrb and minted.
-    private static let printedLabelOptions: Set<String> = [
-        "itemize", "itemize*", "enumerate", "enumerate*", "description", "description*",
-        "Verbatim", "Verbatim*", "BVerbatim", "LVerbatim", "VerbatimInput", "BVerbatimInput", "LVerbatimInput",
-        "minted", "inputminted",
+    /// Commands whose `label=` option is a `\label`. Any other command's is
+    /// not: TikZ prints the one of `\node[label=above:A]`.
+    private static let labelOptionCommands: Set<String> = [
+        "lstinputlisting", "LTXinputExample", "tcbox", "tcbitem", "tcbincludegraphics", "ctable", "frame",
     ]
+
+    /// Environments whose `label=` option is no `\label`: enumitem's item marks
+    /// (`\begin{itemize}[label=--]`), the frame titles of fancyvrb and minted, and
+    /// TikZ pictures. Any other name may be a listing, a box or a theorem, whose
+    /// environments a paper names itself, often in another file.
+    private static let printedLabelEnvironments: Set<String> = [
+        "itemize", "itemize*", "enumerate", "enumerate*", "description", "description*", "tasks",
+        "Verbatim", "Verbatim*", "BVerbatim", "LVerbatim", "minted",
+        "tikzpicture", "scope", "tikzcd", "circuitikz", "forest", "axis", "semilogxaxis", "semilogyaxis",
+        "loglogaxis", "polaraxis", "ternaryaxis", "smithchart", "groupplot",
+    ]
+
+    /// Commands after which a `\ref` may name a label the sources never show:
+    /// tcolorbox's theorems build theirs from an argument, `xr` reads another document's.
+    private static let labelMakers: Set<String> = [
+        "externaldocument", "externalcitedocument", "zexternaldocument",
+        "newtcbtheorem", "renewtcbtheorem", "NewTcbTheorem", "RenewTcbTheorem", "ProvideTcbTheorem", "DeclareTcbTheorem",
+    ]
+
+    /// Declarations of boxes and listings, whose options may hold `label=#2`.
+    private static let boxDeclarations: Set<String> = [
+        "lstnewenvironment", "newtcolorbox", "renewtcolorbox", "newtcblisting", "renewtcblisting", "newtcbox", "renewtcbox",
+        "NewTColorBox", "RenewTColorBox", "ProvideTColorBox", "DeclareTColorBox",
+        "NewTCBListing", "RenewTCBListing", "ProvideTCBListing", "DeclareTCBListing",
+    ]
+
+    /// Whether the definition in `range` holds a command or an option that makes a label.
+    private static func makesLabel(_ bytes: [UInt8], _ range: Range<Int>) -> Bool {
+        var index = range.lowerBound
+        while index < range.upperBound {
+            let start = index
+            while index < range.upperBound, isLetter(bytes[index]) { index += 1 }
+            let word = start..<index
+            if start > 0, bytes[start - 1] == 92 {
+                if ["label", "newlabel", "externaldocument"].contains(text(bytes, start, index)) { return true }
+            } else if TeXSourceScan.matches(bytes, word, "label") {
+                while index < range.upperBound, isWhitespace(bytes[index]) { index += 1 }
+                if index < range.upperBound, bytes[index] == 61 { return true }
+            }
+            index = max(index, start + 1)
+        }
+        return false
+    }
+
+    /// Whether the control word at `name` starts a conditional that a `\fi`
+    /// ends. `\iff` is a relation, and any word but `\iffalse` before a `{`
+    /// takes arguments (`\ifthenelse{…}{…}{…}`). In doubt this says no: a block
+    /// that ends too early hides less.
+    private static func opensConditional(_ bytes: [UInt8], name: Range<Int>) -> Bool {
+        guard name.count > 1, bytes[name.lowerBound] == 105, bytes[name.lowerBound + 1] == 102,
+              !TeXSourceScan.matches(bytes, name, "iff") else { return false }
+        var next = name.upperBound
+        while next < bytes.count, isWhitespace(bytes[next]) { next += 1 }
+        return (next == bytes.count || bytes[next] != 123 || TeXSourceScan.matches(bytes, name, "iffalse")) && !isOperand(bytes, at: name.lowerBound - 1)
+    }
+
+    /// Whether the control word at `start` is only named there, not run:
+    /// `\newif\ifdraft`, `\let\ifdraft\iffalse`, `\ifx\ifdraft\iftrue`.
+    private static func isOperand(_ bytes: [UInt8], at start: Int) -> Bool {
+        var end = start
+        for distance in 1...2 {
+            while end > 0, isWhitespace(bytes[end - 1]) || bytes[end - 1] == 61 { end -= 1 }
+            var word = end
+            while word > 0, isLetter(bytes[word - 1]) || bytes[word - 1] == 64 { word -= 1 }
+            guard word > 0, word < end, bytes[word - 1] == 92 else { return false }
+            switch text(bytes, word, end) {
+            case "let", "ifx": return true
+            case "newif", "ifdefined", "string", "endcsname": return distance == 1
+            default: end = word - 1
+            }
+        }
+        return false
+    }
+
+    /// Where the branch of an `\iffalse` whose name ends at `start` ends: at
+    /// its `\else` or `\fi`. Nil without a `\fi`: a stray `\iffalse` hides
+    /// nothing. TeX looks at control words alone here, in verbatim text too.
+    private static func inactiveEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+        var depth = 0
+        var alternative: Int?
+        var index = start
+        while index < bytes.count {
+            if bytes[index] == 37 { index = TeXSourceScan.contentEnd(bytes, from: index); continue }
+            index += 1
+            guard bytes[index - 1] == 92 else { continue }
+            let nameStart = index
+            while index < bytes.count, isLetter(bytes[index]) { index += 1 }
+            let name = nameStart..<index
+            if name.isEmpty {
+                index += 1
+            } else if TeXSourceScan.matches(bytes, name, "fi") {
+                if depth == 0 { return alternative ?? nameStart - 1 }
+                depth -= 1
+            } else if depth == 0, alternative == nil, TeXSourceScan.matches(bytes, name, "else") {
+                alternative = nameStart - 1
+            } else if opensConditional(bytes, name: name) {
+                depth += 1
+            }
+        }
+        return nil
+    }
 
     /// Records the `label=key` (or `label={key}`) entry of each `[…]` group
     /// in `start..<limit` (`\begin{lstlisting}[label=lst:a]`) as a label whose
@@ -850,7 +1012,9 @@ private enum LanguageParser {
                             trim()
                         }
                         let key = text(bytes, lower, upper)
-                        if key.contains(where: { $0.isLetter || $0.isNumber }), !key.contains(where: { "#\\,$".contains($0) || $0.isWhitespace }) {
+                        // tabularray's `label=none` makes no label.
+                        if key != "none", key.contains(where: { $0.isLetter || $0.isNumber }),
+                           !key.contains(where: { "#\\,$".contains($0) || $0.isWhitespace }) {
                             let range = try SourceRange(utf8Offset: lower, utf8Length: upper - lower)
                             result.references.append(try ReferenceRecord(kind: .label, key: key, range: range))
                             result.minimap.append(MinimapRange(kind: .definition, range: range))

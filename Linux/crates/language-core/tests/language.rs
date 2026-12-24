@@ -925,3 +925,139 @@ After $x + y$ prose words here.
         ]
     );
 }
+
+fn label_verdict(source: &str) -> (Vec<String>, Vec<String>) {
+    let snapshot = LanguageFileSnapshot::parse_structure("main.tex", 1, source, TeXDialect::Latex).unwrap();
+    let (mut duplicate, mut missing) = (Vec::new(), Vec::new());
+    for diagnostic in ProjectLanguageIndex::new(vec![snapshot]).unwrap().diagnostics() {
+        match diagnostic {
+            LanguageDiagnostic::DuplicateLabel { key, .. } => duplicate.push(key),
+            LanguageDiagnostic::MissingLabel { key, .. } => missing.push(key),
+            _ => {}
+        }
+    }
+    (duplicate, missing)
+}
+
+/// R12M-21: `\iffalse … \fi` counts as a comment and TeX runs one branch of a
+/// conditional. Every verdict is LaTeX's own.
+#[test]
+fn conditionals_decide_which_labels_meet() {
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        ("\\label{q}\\iffalse \\label{q}\\ref{none}\\section{Old}\\fi \\ref{q}", &[], &[]),
+        ("\\label{q}\\iffalse{\\label{q}}\\fi \\ref{q}", &[], &[]),
+        ("\\iffalse\\label{q}\\ref{none}\\else\\label{q}\\fi\\ref{q}", &[], &[]),
+        ("\\label{q}\\iffalse \\ifnum1=1 \\label{q}\\else x\\fi \\ref{none}\\label{q}\\else\\ref{gone}\\fi", &[], &["gone"]),
+        ("\\label{q}\\iffalse \\newif\\ifdraft \\label{q}\\fi \\label{r}\\label{r}\\ifnum1=1 x\\fi", &["r"], &[]),
+        ("\\label{q}\\iffalse $a \\iff b$ \\ifthenelse{a}{b}{c} \\label{q}\\fi \\label{r}\\label{r}\\ifnum1=1 x\\fi", &["r"], &[]),
+        ("\\label{q}\\iffalse % \\fi\n\\label{q}\\ref{none}\n\\fi", &[], &[]),
+        ("\\label{q}\\iffalse\\begin{verbatim}\n\\fi \\ref{none}", &[], &["none"]),
+        ("\\label{q}\\iffalse \\label{q}\\ref{none}", &["q"], &["none"]),
+        ("\\label{q}% \\iffalse\n\\label{q}\\ref{none}% \\fi\n", &["q"], &["none"]),
+        ("\\label{q}\\verb|\\iffalse| \\label{q}\\ref{none}\\verb|\\fi|", &["q"], &["none"]),
+        ("\\label{q}\\begin{verbatim}\n\\iffalse\n\\end{verbatim}\n\\label{q}\\ref{none}\\begin{verbatim}\n\\fi\n\\end{verbatim}\n", &["q"], &["none"]),
+        ("\\newcommand{\\open}{\\iffalse x\\fi}\\newcommand{\\shut}{\\iftrue x\\fi}\\label{q}\\label{q}\\ref{none}", &["q"], &["none"]),
+        ("\\newif\\ifdraft\\let\\ifpaper\\iffalse\n\\let\\ifbook=\\iffalse\n\\label{q}\\ifpaper\\else\\fi\\label{q}\\ref{none}", &["q"], &["none"]),
+        ("\\ifx\\ifdraft\\iffalse\\label{q}\\else\\label{q}\\fi\\label{r}\\label{r}", &["r"], &[]),
+        ("\\iflong\\label{q}\\else\\label{q}\\fi\\ref{q}", &[], &[]),
+        ("\\ifcase1 \\label{q}\\or\\label{q}\\or\\label{q}\\else\\label{q}\\fi\\ref{q}", &[], &[]),
+        ("\\iflong\\label{q}\\else\\ifdraft\\label{q}\\else\\label{q}\\fi\\fi", &[], &[]),
+        ("\\iflong\\label{q}\\else\\label{q}\\fi\\label{q}", &["q"], &[]),
+        ("\\iflong\\else\\label{q}\\label{q}\\fi", &["q"], &[]),
+        ("\\iflong\\label{q}\\fi\\ifdraft\\else\\label{q}\\fi", &["q"], &[]),
+    ];
+    for (source, duplicate, missing) in cases {
+        let found = label_verdict(source);
+        assert_eq!(found.0, *duplicate, "{source}");
+        assert_eq!(found.1, *missing, "{source}");
+    }
+    let parse = |id: &str, source: &str| LanguageFileSnapshot::new(id, 1, source, TeXDialect::Latex).unwrap();
+    let snapshot = parse("main.tex", "\\section{A}\\iffalse\\section{B}\\input{old}\\label{b}\\cite{c}\\fi\\section{C}");
+    assert_eq!(snapshot.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["A", "C"]);
+    assert_eq!(snapshot.references, []);
+    // The file stays part of the project: its build target and the export.
+    assert_eq!(snapshot.includes.iter().map(|i| i.target.as_str()).collect::<Vec<_>>(), ["old"]);
+    // Branches of conditionals in two files are not alternatives.
+    let main = parse("main.tex", "\\iflong\\label{q}\\else\\label{r}\\fi");
+    let other = parse("other.tex", "\\iflong\\label{r}\\else\\label{q}\\fi");
+    assert_eq!(ProjectLanguageIndex::new(vec![main, other]).unwrap().diagnostics().len(), 2);
+}
+
+/// R12M-21: a label a macro, a tcolorbox theorem or `xr` makes is not in the
+/// text, so no `\ref` is called undefined beside one.
+#[test]
+fn macro_made_labels_silence_undefined_references() {
+    let missing = |preamble: &str| {
+        let main = LanguageFileSnapshot::new("main.tex", 1, preamble, TeXDialect::Latex).unwrap();
+        let chapter = LanguageFileSnapshot::new("chapter.tex", 1, "\\ref{x}", TeXDialect::Latex).unwrap();
+        ProjectLanguageIndex::new(vec![main, chapter]).unwrap().diagnostics().len()
+    };
+    for preamble in [
+        "\\newcommand{\\fig}[2]{\\begin{figure}x\\caption{#1}\\label{#2}\\end{figure}}",
+        "\\newcommand{\\seclabel}[1]{\\label{sec:#1}}",
+        "\\long\\def\\fig#1#2{\\section{#1}\\label{#2}}",
+        "\\newenvironment{eqn}[1]{\\begin{equation}\\label{#1}}{\\end{equation}}",
+        "\\newcommandx{\\fig}[2][1=x]{\\section{#1}\\label{#2}}",
+        "\\newtcbtheorem{mythm}{T}{}{th}",
+        "\\newtcolorbox[auto counter]{bx}[2][]{title=B, label=#2, #1}",
+        "\\lstnewenvironment{py}[2][]{\\lstset{caption=x, label = #2, #1}}{}",
+        "\\externaldocument[E-]{other}",
+        "\\newcommand*{\\myexternaldocument}[1]{\\externaldocument{#1}}",
+    ] {
+        assert_eq!(missing(preamble), 0, "{preamble}");
+    }
+    for preamble in [
+        "\\newcommand{\\secref}[1]{Section~\\ref{sec:#1}}",
+        "\\newcommand{\\marks}{\\renewcommand{\\labelenumi}{(a)}\\begin{axis}[xlabel=x]\\end{axis}}",
+        "\\newtcolorbox{bx}{title=B}",
+        "\\lstnewenvironment{py}{}{}",
+    ] {
+        assert_eq!(missing(preamble), 1, "{preamble}");
+    }
+}
+
+/// R12M-17: a `label=` option is a label where the package writes one to the
+/// .aux: listings, tcolorbox, thm-tools, beamer and tabularray do; TikZ,
+/// pgfplots, enumitem, tasks, fancyvrb and minted print it.
+#[test]
+fn only_a_label_option_that_writes_a_label_is_one() {
+    let cases: &[(&str, bool)] = &[
+        ("\\begin{lstlisting}[caption=x, label=k]\nx\n\\end{lstlisting}", true),
+        ("\\lstinputlisting[label=k]{a.py}", true),
+        ("\\begin{tcolorbox}[label={k}]x\\end{tcolorbox}", true),
+        ("\\begin{mybox}[label=k]x\\end{mybox}", true),
+        ("\\tcbox[label=k]{x}", true),
+        ("\\begin{tcbitemize}\\tcbitem[label=k] x\\end{tcbitemize}", true),
+        ("\\begin{lemma}[name=N, label=k]x\\end{lemma}", true),
+        ("\\begin{restatable}[label=k]{lemma}{main}x\\end{restatable}", true),
+        ("\\begin{frame}[<+->][label=k]x\n\\end{frame}", true),
+        ("\\frame[label=k]{x}", true),
+        ("\\begin{longtblr}[caption={c}, label={k}]{l}a\\end{longtblr}", true),
+        ("\\begin{longtblr}[caption={c}, label=none]{l}a\\end{longtblr}", false),
+        ("\\ctable[caption=c, label=k]{l}{}{a}", true),
+        ("\\begin{tikzpicture}[label=k]\\node[circle, draw, label=above:A, pin=B] {};\\end{tikzpicture}", false),
+        ("\\coordinate[label=left:B] (b); \\node[label={[red]left:B}] {}; \\pic[label=k]{};", false),
+        ("\\begin{scope}[label=k]\\end{scope}\\begin{axis}[label=k]\\addplot[label=k]{x};\\end{axis}", false),
+        ("\\begin{enumerate}[label=(\\alph*)]\\item x\\end{enumerate}\\begin{itemize}[label=k]\\item x\\end{itemize}", false),
+        ("\\newlist{steps}{enumerate}{1}\\begin{steps}[label=k]\\item x\\end{steps}", false),
+        ("\\begin{tasks}[label=k]\\task x\\end{tasks}", false),
+        ("\\begin{minted}[label=k]{python}\nx\n\\end{minted}\\inputminted[label=k]{python}{a.py}", false),
+        ("\\begin{Verbatim}[label=k]\nx\n\\end{Verbatim}\\VerbatimInput[label=k]{a.txt}", false),
+    ];
+    for (source, is_label) in cases {
+        let snapshot = LanguageFileSnapshot::parse_structure("main.tex", 1, source, TeXDialect::Latex).unwrap();
+        let labels: Vec<&str> =
+            snapshot.references.iter().filter(|r| r.kind == ReferenceKind::Label).map(|r| r.key.as_str()).collect();
+        assert_eq!(labels, if *is_label { vec!["k"] } else { vec![] }, "{source}");
+    }
+}
+
+/// R12M-21: Rename Label also follows the text `\iffalse` hides and every
+/// branch, so no key is left behind when the text comes back.
+#[test]
+fn rename_label_reaches_inactive_text() {
+    let source = "\\label{q}\\iffalse\\ref{q}\\label{q}\\fi\\iflong\\ref{q}\\else\\eqref{q}\\fi";
+    let (renamed, count) = ProjectLanguageIndex::rename_label(source, "q", "z");
+    assert_eq!(count, 5);
+    assert_eq!(renamed, source.replace("{q}", "{z}"));
+}

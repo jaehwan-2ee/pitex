@@ -274,9 +274,10 @@ impl ProjectLanguageIndex {
 
     /// The UTF-8 spans of every `\label{key}` key and reference to it in one
     /// LaTeX file, in order: what Rename Label replaces. Citations,
-    /// comments, verbatim and macro definitions keep `key`.
+    /// comments, verbatim and macro definitions keep `key`; `\iffalse` text
+    /// follows, so it still fits when it comes back.
     pub fn label_key_ranges(source: &str, key: &str) -> Vec<SourceRange> {
-        let Ok(parsed) = language_parser::parse("rename", source, TeXDialect::Latex) else {
+        let Ok(parsed) = language_parser::parse("rename", source, TeXDialect::Latex, true) else {
             return Vec::new();
         };
         let mut ranges: Vec<SourceRange> = parsed
