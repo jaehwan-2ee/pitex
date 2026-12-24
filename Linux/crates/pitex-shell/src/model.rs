@@ -7523,13 +7523,17 @@ impl WorkspaceModel {
     }
 
     /// Reads every `.tex` file in the project, using open buffer text when open.
-    /// Every project `.tex` file with its open session's text; a closed
-    /// file's text is read by the returned closure, off the GTK thread.
+    /// Every project `.tex`, `.cls` and `.sty` file with its open session's
+    /// text; a closed file's text is read by the returned closure, off the
+    /// GTK thread.
     pub fn project_tex_texts(&self) -> impl FnOnce() -> Vec<(PathBuf, String)> + Send + 'static {
         let sources: Vec<(PathBuf, Option<String>)> = self
             .project_files
             .iter()
-            .filter(|url| Self::is_tex(url))
+            .filter(|url| {
+                let ext = url.extension().and_then(|e| e.to_str()).unwrap_or_default();
+                ["tex", "cls", "sty"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+            })
             .map(|url| (url.clone(), self.open_session_snapshot(url).map(|s| s.text.to_string())))
             .collect();
         move || {

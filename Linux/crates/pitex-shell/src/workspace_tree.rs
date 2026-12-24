@@ -1597,7 +1597,7 @@ impl AppState {
         self.attach_session(session);
     }
 
-    /// Reads the closed `.tex` files and plans the reference updates on a
+    /// Reads the closed `.tex`, `.cls` and `.sty` files and plans the reference updates on a
     /// worker, then asks; the prompt re-checks each file before it writes.
     fn offer_reference_updates(&self, moves: Vec<(PathBuf, PathBuf)>) {
         let Some(root) = self.model.project_url.clone() else {
@@ -1631,7 +1631,7 @@ impl AppState {
                         .map(|f| workspace_ops::relative_posix_path(f, &root).unwrap_or_else(|| f.display().to_string()))
                         .collect();
                     st.toast(&format!(
-                        "References in {} keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma in a list.",
+                        "References in {} keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma or a space this command does not take.",
                         names.join(", ")
                     ));
                 }
@@ -2530,7 +2530,7 @@ impl AppState {
                 .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .collect();
             self.toast(&format!(
-                "Not inserted: {}. TeX cannot read a file name with %, #, a brace or a backslash, or a bibliography name with a comma.",
+                "Not inserted: {}. TeX cannot read a file name with %, #, a brace or a backslash, or a bibliography name with a comma or a space.",
                 names.join(", ")
             ));
         }

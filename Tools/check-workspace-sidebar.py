@@ -710,6 +710,35 @@ import SwiftUI
             print("PASS partial Undo and Redo of a move touch only the steps that happened")
         }
 
+        // 5g. R12M-58, R12M-26: a rename follows a reference in another letter case where the volume folds it, and
+        // the notice names a file whose reference keeps the old name because BibTeX cannot read the new one.
+        if !skipSteps.contains("5g") {
+            try fm.createDirectory(at: projectDir.appendingPathComponent("r12"), withIntermediateDirectories: true)
+            try "Part\n".write(to: projectDir.appendingPathComponent("r12/part.tex"), atomically: true, encoding: .utf8)
+            try "".write(to: projectDir.appendingPathComponent("r12/refs.bib"), atomically: true, encoding: .utf8)
+            let docURL = projectDir.appendingPathComponent("r12/doc.tex")
+            let source = "\\input{R12/Part} \\bibliography{r12/refs}\n"
+            try source.write(to: docURL, atomically: true, encoding: .utf8)
+            await workspace.rescanProjectNow()
+            let folds = fm.fileExists(atPath: projectDir.appendingPathComponent("R12/Part.tex").path)
+            let renamedPart = await workspace.renameWorkspaceItem(
+                at: "r12/part.tex", to: "first.tex", isDirectory: false, confirmReferenceUpdates: { _ in .update }
+            )
+            let expected = folds ? source.replacingOccurrences(of: "R12/Part", with: "r12/first") : source
+            var doc = try String(contentsOf: docURL, encoding: .utf8)
+            require(renamedPart && doc == expected, "A reference in another letter case went wrong: \(doc)")
+            let renamedBib = await workspace.renameWorkspaceItem(
+                at: "r12/refs.bib", to: "my refs.bib", isDirectory: false, confirmReferenceUpdates: { _ in .update }
+            )
+            doc = try String(contentsOf: docURL, encoding: .utf8)
+            require(renamedBib && doc == expected, "\\bibliography got a name with a space: \(doc)")
+            let notice = workspace.workspaceOperationNotice ?? ""
+            require(notice.contains("r12/doc.tex") && notice.contains("keep the old name"),
+                    "The file whose reference could not follow must be named: \(notice)")
+            workspace.workspaceUndoManager.removeAllActions()
+            print("PASS a rename follows another letter case and reports a name TeX cannot read")
+        }
+
         // 6. Copy from Finder with conflict prompt (Keep Both preserves existing refs.bib).
         var conflictSeen = ""
         let copied = await workspace.copyExternalItems(
@@ -808,6 +837,15 @@ import SwiftUI
         adapter.nativeUndoManager.undo()
         require(adapter.text.components(separatedBy: "\\bibliography{refs}").count == 2,
                 "Editor undo should revert dropped bibliography command")
+        // R12M-29: a file whose name TeX cannot read is not inserted, and the notice names it.
+        let unreadable = projectDir.appendingPathComponent("growth 50%.png")
+        try Data("png".utf8).write(to: unreadable)
+        let beforeUnreadable = adapter.text
+        require(!adapter.performFileDrop([unreadable], at: dropPos, optionPressed: false) && adapter.text == beforeUnreadable,
+                "A name with a percent sign was inserted")
+        require(workspace.workspaceOperationNotice?.contains("growth 50%.png") == true,
+                "The file left out of the drop must be named: \(workspace.workspaceOperationNotice ?? "no notice")")
+        try fm.removeItem(at: unreadable)
         print("PASS editor file drop (\\input, \\include, \\includegraphics, \\bibliography) + undo")
 
         // 8. Right-click menu, Copy Path / Relative Path, Set as Main File, Open in Terminal.

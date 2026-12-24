@@ -512,7 +512,24 @@ function round12ExportRule() {
     fail('export-says-build-on-device', file, 'exportSubmissionBundle does not tell the resolver that an SSH project builds on the device', reason);
 }
 
-const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule, round12BuildRule, round12ExportRule];
+function round12RefsRule() {
+  const file = 'Mac/Sources/Features/WorkspaceFileActions.swift';
+  const src = code(file);
+  const has = (name, res) => { const body = functionBody(src, name) ?? ''; return res.every((re) => re.test(body)); };
+  if (/renameatx_np/.test(src) || !has('containedRename', [/ProjectContainment\.rename\(from,\s*to:\s*to\)/]))
+    fail('rename-without-exclusive-flag', file, 'containedRename does not go through ProjectContainment.rename', 'R12M-16: SMB, NFS and FAT volumes have no RENAME_EXCL, so every rename and move there failed');
+  for (const name of ['renameWorkspaceItemNow', 'moveWorkspaceItemsNow', 'performReverseMoveNow'])
+    if (!has(name, [/noteUnwritableReferences\(/]))
+      fail('unwritable-references-reported', file, `${name} does not report the references TeX cannot follow`, 'R12M-26: a reference left at the old name breaks the next build, and nothing said so');
+  if (!has('planSequentialTeXReferenceUpdates', [/remote\s*==\s*nil[^\n]*volumeSupportsCaseSensitiveNamesKey/, /caseInsensitive:\s*caseInsensitive/]))
+    fail('references-fold-case-with-the-volume', file, 'the reference plan does not ask the volume about letter case', 'R12M-58: a reference that differed only in letter case kept the old name');
+  if (!has('planSequentialTeXReferenceUpdates', [/\["tex",\s*"cls",\s*"sty"\]/]))
+    fail('references-in-classes', file, 'the reference plan does not read local classes and styles', 'R12M-28: a class or style that a local class loads was never followed');
+  if (!has('dropSnippetForEditor', [/snippet\.leftOut/, /workspaceOperationNotice\s*=\s*notice/]))
+    fail('drop-names-left-out-files', file, 'dropSnippetForEditor does not name the files it left out', 'R12M-29: a dropped file whose name TeX cannot read broke the build, or vanished without a word');
+}
+
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, terminalProjectRule, lineTooLongRule, foldFindRule, folderMoveOrderRule, multiCaretStaleRule, occurrenceKeyWindowRule, restorePreviewRecheckRule, bibliographySplitRefreshRule, failedResumeRedrawsRule, functionBodyRule, propertyRule, staleLiveRecorderCleanRule, exportRecorderWiringRule, synctexRecordedInputRule, sshTypedPathTrimRule, gitCLocaleRule, unstageNoHeadRule, gitStatusErrorRule, round12AssistSwiftRule, noTodoRule, round12BuildRule, round12ExportRule, round12RefsRule];
 for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }

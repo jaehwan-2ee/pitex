@@ -146,7 +146,7 @@ extension WorkspaceModel {
         let activeRel = try? Self.relativePath(for: activeURL, root: root).rawValue
         let baseDir = editorSnippetBaseDirectory(root: root, active: activeURL)
         let activeText = environment?.editor.text ?? documentSnapshot?.text ?? ""
-        return WorkspaceDropSnippet.snippet(
+        let snippet = WorkspaceDropSnippet.snippet(
             for: projectRelativePaths,
             baseDirectory: baseDir,
             activeDocumentRelativePath: activeRel,
@@ -154,6 +154,13 @@ extension WorkspaceModel {
             activeDocumentIsMarkdown: activeDocumentIsMarkdown,
             preferInclude: optionPressed
         )
+        if !snippet.leftOut.isEmpty {
+            let names = snippet.leftOut.map(WorkspacePathRules.lastPathComponent).joined(separator: ", ")
+            let notice = "Not inserted: \(names). TeX cannot read a file name with %, #, a brace or a backslash, or a bibliography name with a comma or a space."
+            // A drag over the editor asks again at every move of the pointer.
+            if workspaceOperationNotice != notice { workspaceOperationNotice = notice }
+        }
+        return snippet.text
     }
 
     /// The project directory editor snippets are relative to: the
@@ -531,6 +538,7 @@ extension WorkspaceModel {
                 moves: [(oldPath: relativePath, newPath: newRelativePath, isDirectory: isDirectory)]
             )
         }
+        noteUnwritableReferences(plannedReferences)
 
         if remote == nil && registerUndo {
             let box = UndoMovedItemsBox(
@@ -836,6 +844,7 @@ extension WorkspaceModel {
         if shouldUpdateReferences && !completedMoves.isEmpty {
             appliedRefUpdates = await applyTeXReferenceUpdates(mergedReferences, moves: completedMoves)
         }
+        noteUnwritableReferences(mergedReferences.restricted(to: completedMoves))
 
         if remote == nil && registerUndo && !completedMoves.isEmpty {
             let box = UndoMovedItemsBox(
@@ -1356,9 +1365,12 @@ extension WorkspaceModel {
     ) async -> TeXReferencePlan {
         guard let root = projectURL, !moves.isEmpty else { return .empty }
         let inventory = Set(projectFiles.compactMap { try? Self.relativePath(for: $0, root: root).rawValue })
+        // On an SSH device the project's own file system counts, not the mirror's volume.
+        let volume = remote == nil ? try? root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]) : nil
+        let caseInsensitive = volume?.volumeSupportsCaseSensitiveNames == false
         var openTexts: [String: String] = [:]
         var closedFiles: [(path: String, url: URL)] = []
-        for url in projectFiles where url.pathExtension.lowercased() == "tex" {
+        for url in projectFiles where ["tex", "cls", "sty"].contains(url.pathExtension.lowercased()) {
             guard let rel = try? Self.relativePath(for: url, root: root).rawValue else { continue }
             if url.standardizedFileURL == activeDocumentURL?.standardizedFileURL,
                let live = environment?.editor.text {
@@ -1387,9 +1399,17 @@ extension WorkspaceModel {
                 moves: moves,
                 existingPaths: inventory,
                 buildRootDirectory: buildRootDir,
-                buildSourcePath: buildSourceRel
+                buildSourcePath: buildSourceRel,
+                caseInsensitive: caseInsensitive
             )
         }.value
+    }
+
+    /// Adds the references that keep the old name, because TeX cannot read the new one, to the notice.
+    private func noteUnwritableReferences(_ plan: TeXReferencePlan) {
+        // Undo and Redo keep the notice that is showing.
+        guard let note = plan.unwritableNotice, workspaceOperationNotice?.contains(note) != true else { return }
+        workspaceOperationNotice = [workspaceOperationNotice, note].compactMap { $0 }.joined(separator: " ")
     }
 
     /// Applies the approved plan for `moves`, the ones that actually happened: when some
@@ -1964,6 +1984,7 @@ extension WorkspaceModel {
                 let applied = await applyTeXReferenceUpdates(plannedRefUpdates, moves: executed)
                 if forward { box.forwardAppliedUpdates = applied }
             }
+            noteUnwritableReferences(plannedRefUpdates.restricted(to: executed))
         }
         if !executed.isEmpty {
             workspaceSelectRequest = executed.map(\.newPath)

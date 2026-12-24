@@ -226,15 +226,16 @@ mod runtime_tests {
         assert_eq!(snippet.as_deref(), Some("\\input{chapters/intro}"));
         assert!(left_out.is_empty());
 
-        // Rename + reference update produces POSIX `/` relative paths.
+        // Rename + reference update produces POSIX `/` relative paths, and
+        // follows the file by the letter case NTFS finds it in (R12W-13).
         let renamed = rename_entry(&intro, "overview.tex", &project).unwrap();
         let plan = plan_reference_updates(
             &[(intro, renamed)],
             &project,
-            &[(main.clone(), "\\input{chapters/intro}\n".to_string())],
+            &[(main.clone(), "\\input{chapters/intro}\n\\input{Chapters/Intro}\n".to_string())],
         );
         assert_eq!(plan.updates.len(), 1);
-        assert_eq!(plan.updates[0].updated_text, "\\input{chapters/overview}\n");
+        assert_eq!(plan.updates[0].updated_text, "\\input{chapters/overview}\n\\input{chapters/overview}\n");
         assert!(plan.unwritable.is_empty());
     }
 }
