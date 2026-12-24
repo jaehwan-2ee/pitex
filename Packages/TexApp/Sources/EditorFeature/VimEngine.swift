@@ -177,7 +177,7 @@ public struct VimState: Sendable, Equatable {
             return applyCharwise("d", from: cursor, to: t.forward(cursor, n, limit: t.lineEnd(cursor)), t: t)
         case "D", "C":
             guard let lineStart = t.lineDown(from: cursor, n - 1) else { return finish(t, caret: cursor) }
-            return applyCharwise(c == "D" ? "d" : "c", from: cursor, to: t.lineEnd(lineStart), t: t)
+            return applyMotion(c == "D" ? "d" : "c", from: cursor, to: t.lineEnd(lineStart), t: t)
         case "p", "P":
             return put(after: c == "p", count: n, t: t, cursor: cursor)
         case "J":
@@ -265,7 +265,8 @@ public struct VimState: Sendable, Equatable {
         var low = min(cursor, motion.target)
         var high = max(cursor, motion.target)
         if motion.inclusive {
-            high = min(t.next(high), t.length)
+            // The end of an empty line has no character to include.
+            high = t.atLineEnd(high) ? high : t.next(high)
         } else if high == t.lineStart(high), t.lineStart(low) != high {
             // Vim's exclusive-motion rule: an end in column 0 moves to the
             // previous line's end, and the motion turns linewise when it
@@ -276,7 +277,7 @@ public struct VimState: Sendable, Equatable {
             high = t.lineEnd(high - 1)
         }
         low = min(low, high)
-        return applyCharwise(op, from: low, to: high, t: t)
+        return applyMotion(op, from: low, to: high, t: t)
     }
 
     private mutating func motion(_ c: Character, firstLine: Bool, t: VimText, from p: Int) -> Motion? {
@@ -300,7 +301,8 @@ public struct VimState: Sendable, Equatable {
             let column = preferredColumn ?? t.displayColumn(of: p, tabWidth: width)
             preferredColumn = column
             let landing = t.offset(forDisplayColumn: column, onLineStartingAt: start, tabWidth: width)
-            return Motion(target: mode == .normal || column != .max ? t.normal(landing) : landing, linewise: true)
+            // A selection may end on a shorter line's break, as in Vim.
+            return Motion(target: mode == .normal ? t.normal(landing) : landing, linewise: true)
         case "w", "e":
             var target: Int
             var inclusive = c == "e"
@@ -328,8 +330,7 @@ public struct VimState: Sendable, Equatable {
             preferredColumn = .max
             let end = t.lineEnd(start)
             if mode != .normal { return Motion(target: end) }
-            if end == start { return Motion(target: end) }
-            return Motion(target: t.prev(end), inclusive: true)
+            return Motion(target: t.normal(end), inclusive: true)
         case "G":
             let line = hasCount ? n - 1 : (firstLine ? 0 : .max)
             return Motion(target: t.firstNonBlank(t.lineStart(ofLine: line)), linewise: true)
@@ -372,6 +373,16 @@ public struct VimState: Sendable, Equatable {
             let edit = VimEdit(range: range, replacement: "")
             return finish(t, caret: t.applying(edit).firstNonBlank(landing), edit: edit)
         }
+    }
+
+    /// A charwise motion under an operator. Vim's `d` takes whole lines when
+    /// the motion crosses one and would leave nothing but blanks.
+    private mutating func applyMotion(_ op: Character, from low: Int, to high: Int, t: VimText) -> VimOutcome {
+        if op == "d", t.lineStart(low) != t.lineStart(high), low <= t.firstNonBlank(low),
+           t.string(high, t.lineEnd(high)).allSatisfy({ $0 == " " || $0 == "\t" }) {
+            return applyLinewise(op, low: low, high: high, caret: low, t: t)
+        }
+        return applyCharwise(op, from: low, to: high, t: t)
     }
 
     private mutating func applyCharwise(_ op: Character, from low: Int, to high: Int, t: VimText) -> VimOutcome {

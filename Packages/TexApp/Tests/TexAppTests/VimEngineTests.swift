@@ -300,6 +300,41 @@ final class VimEngineTests: XCTestCase {
         XCTAssertEqual(vim("ab|cd", "vhx"), "a|d")
     }
 
+    /// R12M-52: `d` over several lines takes them whole when it would leave
+    /// only blanks (`:help o_v`), and a selection that moves to a shorter line
+    /// ends on its line break. Texts, registers and carets are Vim 9.1's.
+    func testDeleteAcrossLinesMatchesVim() {
+        for (marked, keys, expected, register, linewise) in [
+            ("|alpha beta\ngamma\nomega", "2D", "|omega", "alpha beta\ngamma\n", true),
+            ("  |alpha\n  beta  \nomega", "d2$", "|omega", "  alpha\n  beta  \n", true),
+            ("|alpha\nbeta\ngamma\nomega", "d3e", "|omega", "alpha\nbeta\ngamma\n", true),
+            ("|alpha\nbeta  \nomega", "d2w", "|omega", "alpha\nbeta  \n", true),
+            ("|alpha\nbeta", "2D", "|", "alpha\nbeta\n", true),
+            ("|alpha\n\nomega", "d2$", "|omega", "alpha\n\n", true),
+            // Text before or after the motion, a change, a yank or a selection keeps it charwise.
+            ("al|pha\nbeta\nomega", "2D", "a|l\nomega", "pha\nbeta", false),
+            ("al|pha\n\nomega", "d2$", "a|l\nomega", "pha\n", false),
+            ("|alpha\nbeta x\nomega", "d2e", "| x\nomega", "alpha\nbeta", false),
+            ("a\nbeta\n |gamma\nomega", "d2b", "|gamma\nomega", "a\nbeta\n ", false),
+            ("|alpha\nbeta\nomega", "2Cz<Esc>", "|z\nomega", "alpha\nbeta", false),
+            ("al|pha\n\nomega", "c2$z<Esc>", "al|z\nomega", "pha\n", false),
+            ("al|pha\n\nomega", "y2$", "al|pha\n\nomega", "pha\n", false),
+            ("|alpha\nbeta\nomega", "v2$hd", "|\nomega", "alpha\nbeta", false),
+            ("abcde|fgh\nab\nxyz", "vjd", "abcde|xyz", "fgh\nab\n", false),
+            ("ab\nabcde|fgh\nxyz", "vkd", "ab|gh\nxyz", "\nabcdef", false),
+            ("long li|ne\nend\nlast", "vjy", "long li|ne\nend\nlast", "ne\nend\n", false),
+            ("abcd|ef\nab\nabcdef", "vjjd", "abcd|f", "ef\nab\nabcde", false),
+            ("abcd|ef\nab\nabcdef", "vjcz<Esc>", "abcd|zabcdef", "ef\nab\n", false),
+            ("alph|a beta\nab\nxyz", "vjhd", "alp|h\nxyz", "a beta\nab", false),
+        ] {
+            var harness = Harness(marked)
+            harness.type(keys)
+            XCTAssertEqual(harness.rendered, expected, "\(keys) in \(marked)")
+            XCTAssertEqual(harness.state.register, register, "\(keys) in \(marked)")
+            XCTAssertEqual(harness.state.registerIsLinewise, linewise, "\(keys) in \(marked)")
+        }
+    }
+
     func testVisualLinewise() {
         var select = Harness("a\n|b\nc")
         select.type("V")
