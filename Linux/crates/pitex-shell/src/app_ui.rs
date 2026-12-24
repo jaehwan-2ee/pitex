@@ -11040,6 +11040,19 @@ fn paste_with_line_break(view: &sourceview5::View, clipboard: &gdk::Clipboard, a
             let converted = glib::Object::builder::<gdk::Clipboard>().property("display", view.display()).build();
             converted.set_text(&with_line_break(&text, document_line_break(&buffer)));
             let at = at.as_ref().map(|mark| buffer.iter_at_mark(mark));
+            if at.is_none() {
+                // GtkTextView shows the caret only after a paste it began itself.
+                let (view, handler) = (view.downgrade(), Rc::new(Cell::new(None)));
+                let shown = handler.clone();
+                handler.set(Some(buffer.connect_paste_done(move |buffer, _| {
+                    if let Some(handler) = shown.take() {
+                        buffer.disconnect(handler);
+                    }
+                    if let Some(view) = view.upgrade() {
+                        view.scroll_mark_onscreen(&buffer.get_insert());
+                    }
+                })));
+            }
             buffer.paste_clipboard(&converted, at.as_ref(), view.is_editable());
         }
         if let Some(mark) = at {
@@ -17876,6 +17889,7 @@ mod symbol_insert_tests {
         format_result_skips_a_hidden_editor();
         what_the_editor_inserts_breaks_lines_as_the_document_does();
         what_is_pasted_on_windows_breaks_lines_as_the_document_does();
+        a_paste_on_windows_scrolls_to_the_caret();
         alt_and_a_letter_stay_out_of_every_text_field_on_windows();
     }
 
@@ -17943,6 +17957,24 @@ mod symbol_insert_tests {
         view.settings().set_gtk_enable_primary_paste(true);
         middle.emit_by_name::<()>("pressed", &[&1i32, &0f64, &0f64]);
         shows("middle click past the end of a line", "onex\r\ny\r\ntwo");
+    }
+
+    /// The caret at the end of a long paste is in sight, as after GTK's own.
+    fn a_paste_on_windows_scrolls_to_the_caret() {
+        let view = sourceview5::View::new();
+        install_paste_line_break(&view);
+        let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
+        let window = gtk4::Window::builder().child(&scrolled).default_width(300).default_height(200).build();
+        window.present();
+        drive_until("the view is laid out", || view.visible_rect().height() > 50);
+        view.clipboard().set_text(&"line\n".repeat(20));
+        view.emit_by_name::<()>("paste-clipboard", &[]);
+        drive_until("the end of the paste shows", || {
+            let (buffer, shown) = (view.buffer(), view.visible_rect());
+            let caret = view.iter_location(&buffer.iter_at_mark(&buffer.get_insert()));
+            buffer.line_count() == 21 && caret.y() >= shown.y() && caret.y() + caret.height() <= shown.y() + shown.height()
+        });
+        window.destroy();
     }
 
     /// R12W-06: GTK's input method for Windows types the letter of Alt+F.
