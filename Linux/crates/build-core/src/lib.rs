@@ -592,17 +592,57 @@ struct PendingIssue {
     column: Option<i64>,
 }
 
+/// Lines in which TeX prints the document's own text: they report nothing,
+/// and their parentheses open and close no file (R12M-18).
+#[derive(Clone, Copy, PartialEq)]
+enum Echo {
+    None,
+    /// The text of an over- or underfull `\hbox`, on the line below it.
+    BoxStart,
+    BoxRest,
+    /// Below an error, up to its `l.<line>` line and the one after that; a log
+    /// file goes on with TeX's help text up to an empty line.
+    Context,
+    ContextEnd,
+    Help,
+}
+
 pub struct BuildLogParser {
     project_root: PathBuf,
-    base_directory: PathBuf,
+    directory: LogDirectory,
     buffers: HashMap<BuildLogChannel, Vec<u8>>,
     file_stack: Vec<String>,
     parenthesis_stack: Vec<bool>,
     pending_classic_error: Option<PendingIssue>,
-    pending_wrap: Option<String>,
     next_sequence: u64,
+    /// The start of a line that TeX cut at its width inside a path.
+    cut_line: Option<Vec<u8>>,
+    /// The same for a file TeX opens: `(` and the start of its name.
+    cut_opening: Option<Vec<u8>>,
+    /// A TeX run printed a line longer than its default width: it cuts none
+    /// (`max_print_line`), so a line of that width is a whole one.
+    is_wide: bool,
+    echo: Echo,
+    /// The last line that reported nothing: BibTeX names the place of an error on the next one.
+    unreported_line: String,
+    /// A BibTeX warning, until the next line tells whether it has a place.
+    pending_warning: Option<PendingIssue>,
+    /// The `.bib` file biber reads, and the one behind each of its temporary copies.
+    biber_source: Option<String>,
+    biber_copies: HashMap<String, String>,
+    /// The issues of the TeX run under way, None outside one.
+    run: Option<Vec<u64>>,
+    /// The issues of each document's last finished run, by the log file it wrote.
+    finished_runs: HashMap<PathBuf, Vec<u64>>,
+    superseded: HashSet<u64>,
+    /// Reading a `.log` file, which holds more than TeX prints to the terminal.
+    is_log_file: bool,
 }
 
+const TRANSCRIPT: &str = "Transcript written on ";
+
+/// Port of `BuildLogParser` in `BuildLogParser.swift`; the two read the same
+/// logs the same way.
 impl BuildLogParser {
     pub fn new(project_root: &Path) -> Self {
         Self::with_base_directory(project_root, project_root)
@@ -611,22 +651,39 @@ impl BuildLogParser {
     pub fn with_base_directory(project_root: &Path, base_directory: &Path) -> Self {
         Self {
             project_root: standardized_path(project_root),
-            base_directory: standardized_path(base_directory),
+            directory: LogDirectory::new(project_root, base_directory, base_directory),
             buffers: HashMap::new(),
             file_stack: Vec::new(),
             parenthesis_stack: Vec::new(),
             pending_classic_error: None,
-            pending_wrap: None,
             next_sequence: 0,
+            cut_line: None,
+            cut_opening: None,
+            is_wide: false,
+            echo: Echo::None,
+            unreported_line: String::new(),
+            pending_warning: None,
+            biber_source: None,
+            biber_copies: HashMap::new(),
+            run: None,
+            finished_runs: HashMap::new(),
+            superseded: HashSet::new(),
+            is_log_file: false,
         }
     }
 
-    pub fn set_base_directory(&mut self, base_directory: &Path) {
-        self.base_directory = standardized_path(base_directory);
+    /// Updates the directory against which relative log paths are resolved
+    /// (for example the main source's folder when `latexmk -cd` runs, started
+    /// from `launch`).
+    pub fn set_base_directory(&mut self, base_directory: &Path, launch: &Path) {
+        self.directory = LogDirectory::new(&self.project_root, base_directory, launch);
     }
 
-    pub fn base_directory(&self) -> &Path {
-        &self.base_directory
+    /// The records, by sequence, that a later run of the same document has
+    /// replaced since the last call: LaTeX runs until its references are
+    /// right, and only what its last run says still holds (R12M-10).
+    pub fn take_superseded(&mut self) -> HashSet<u64> {
+        std::mem::take(&mut self.superseded)
     }
 
     pub fn consume_bytes(
@@ -638,15 +695,13 @@ impl BuildLogParser {
         buffer.extend_from_slice(bytes);
         let mut records: Vec<BuildIssueRecord> = Vec::new();
 
-        while let Some(newline) = buffer.iter().position(|b| *b == 0x0A) {
-            let mut line_data = &buffer[..newline];
-            if line_data.last() == Some(&0x0D) {
-                line_data = &line_data[..line_data.len() - 1];
-            }
-            let line_text = String::from_utf8_lossy(line_data).into_owned();
-            records.extend(self.parse_line(&line_text));
-            buffer.drain(..=newline);
+        let mut start = 0;
+        while let Some(length) = buffer[start..].iter().position(|b| *b == 0x0A) {
+            let line = &buffer[start..start + length];
+            records.extend(self.parse_line(line.strip_suffix(b"\r").unwrap_or(line)));
+            start += length + 1;
         }
+        buffer.drain(..start);
         self.buffers.insert(channel, buffer);
         records
     }
@@ -662,71 +717,197 @@ impl BuildLogParser {
             BuildLogChannel::StandardError,
             BuildLogChannel::System,
         ] {
-            if let Some(data) = self.buffers.get(&channel) {
+            if let Some(data) = self.buffers.remove(&channel) {
                 if !data.is_empty() {
-                    let text = String::from_utf8_lossy(&data).into_owned();
-                    records.extend(self.parse_line(&text));
+                    records.extend(self.parse_line(&data));
                 }
             }
-            self.buffers.remove(&channel);
         }
-        if let Some(pending) = self.pending_classic_error.take() {
-            records.push(self.make_record(pending));
-        }
+        records.extend(self.flush_pending());
+        self.run = None;
         records.sort_by_key(|r| r.sequence);
         records
     }
 
-    fn parse_line(&mut self, raw_line: &str) -> Vec<BuildIssueRecord> {
-        let line = escape_controls(raw_line);
-        let location_file = self.file_stack.last().cloned();
-        self.update_file_stack(&line);
+    /// The issues in the log file that a tool wrote in its last run.
+    pub fn read_log_file(&mut self, data: &[u8]) -> Vec<BuildIssueRecord> {
+        self.is_log_file = true;
+        let mut records = self.consume_bytes(data, BuildLogChannel::System);
+        records.extend(self.finish());
+        self.is_log_file = false;
+        records
+    }
 
-        if let Some(pending) = self.pending_classic_error.clone() {
-            self.pending_wrap = None;
-            if let Some(source_line) = classic_line_number(&line) {
-                self.pending_classic_error = None;
-                return vec![self.make_record(PendingIssue {
-                    severity: pending.severity,
-                    message: pending.message,
-                    file: pending.file,
-                    line: Some(source_line),
-                    column: None,
-                })];
-            }
-            if self.is_diagnostic_start(&line) {
-                self.pending_classic_error = None;
-                let mut result = vec![self.make_record(pending)];
-                result.extend(self.parse_fresh_line(&line, location_file));
-                return result;
-            }
-            return vec![];
+    /// Records the issues that still waited for a line telling their place.
+    fn flush_pending(&mut self) -> Vec<BuildIssueRecord> {
+        let waiting = [self.pending_classic_error.take(), self.pending_warning.take()];
+        waiting.into_iter().flatten().map(|issue| self.make_record(issue)).collect()
+    }
+
+    fn parse_line(&mut self, data: &[u8]) -> Vec<BuildIssueRecord> {
+        let line = log_text(data);
+        let Some(mut warning) = self.pending_warning.take() else {
+            return self.parse(&line, data);
+        };
+        if let Some((file, number)) = line.strip_prefix("--line ").and_then(|place| self.bibliography_place(place)) {
+            warning.file = file;
+            warning.line = Some(number);
+            return vec![self.make_record(warning)];
         }
-        // TeX wraps log output at 79 columns, which can split a long
-        // `file:line: message` diagnostic across two or more lines.
-        if let Some(prefix) = self.pending_wrap.take() {
-            let joined = format!("{prefix}{}", line.trim_end());
-            if let Some(parsed) = self.parse_file_line_diagnostic(joined.trim()) {
-                return vec![self.make_record(parsed)];
+        let mut records = vec![self.make_record(warning)];
+        records.extend(self.parse(&line, data));
+        records
+    }
+
+    fn parse(&mut self, line: &str, data: &[u8]) -> Vec<BuildIssueRecord> {
+        if self.run.is_some() && !self.is_wide && !line.starts_with("This is ") && line_width(data) > 80 {
+            self.is_wide = true;
+        }
+        let is_full = !self.is_wide && is_full_line(data);
+        let cut_start = self.cut_line.take();
+        self.directory.read(line);
+        if let Some(records) = self.read_run_boundary(line, data, is_full) {
+            return records;
+        }
+        if let Some(records) = self.read_echo(line, is_full) {
+            return records;
+        }
+
+        let location_file = self.file_stack.last().cloned();
+        self.update_file_stack(data, is_full);
+
+        if let Some(pending) = self.pending_classic_error.take() {
+            if !self.is_diagnostic_start(line) {
+                self.pending_classic_error = Some(pending);
+                return vec![];
             }
-            if raw_line.len() == 79 && joined.len() < 79 * 4 && !line.trim_start().starts_with('!') {
-                self.pending_wrap = Some(joined);
+            let mut records = vec![self.make_record(pending)];
+            records.extend(self.parse_fresh_line(line, location_file));
+            return records;
+        }
+        // TeX wraps its output at 79 columns, which can cut the path of a
+        // `file:line: message` in two or more pieces.
+        if let Some(mut joined) = cut_start {
+            joined.extend_from_slice(data);
+            let text = log_text(&joined);
+            if self.end_run(&text) {
+                return vec![];
+            }
+            if !line.starts_with("./") && !line.starts_with("../") {
+                if let Some(parsed) = self.parse_file_line_diagnostic(text.trim()) {
+                    self.echo = Echo::Context;
+                    return vec![self.make_record(parsed)];
+                }
+            }
+            if is_full && joined.len() < 79 * 4 && !line.starts_with('!') {
+                self.cut_line = Some(joined);
                 return vec![];
             }
         }
-        let records = self.parse_fresh_line(&line, location_file);
-        // Only a path cut in two is worth rejoining: a 79-column line with
-        // spaces is ordinary output, and gluing it to the next line would
-        // name its text as the file of that line's diagnostic.
+        let records = self.parse_fresh_line(line, location_file);
+        // Only a path is worth rejoining: any other line of this width is
+        // ordinary output, and gluing it to the next line would name its text
+        // as the file of that line's diagnostic.
         if records.is_empty()
             && self.pending_classic_error.is_none()
-            && raw_line.len() == 79
-            && !line.trim_start().starts_with('!')
-            && !line.contains(char::is_whitespace)
+            && self.pending_warning.is_none()
+            && is_full
+            && (starts_like_path(line)
+                || !line.contains(char::is_whitespace) && !line.starts_with(['!', '<', '(', '[', '{', ')']))
         {
-            self.pending_wrap = Some(line);
+            self.cut_line = Some(data.to_vec());
         }
         records
+    }
+
+    // MARK: - TeX runs
+
+    /// Follows which TeX run a line belongs to. Returns the records of a line
+    /// that starts or ends a program, None for any other line.
+    fn read_run_boundary(&mut self, line: &str, data: &[u8], is_full: bool) -> Option<Vec<BuildIssueRecord>> {
+        if line.starts_with("INFO - This is Biber") || line.starts_with("This is ") && line.contains("BibTeX") {
+            self.run = None;
+            return Some(self.flush_pending());
+        }
+        // A TeX that starts inside a run belongs to it: TikZ externalization.
+        if self.run.is_none() && line.starts_with("This is ") && line.contains("TeX, Version ") {
+            let waiting = self.flush_pending();
+            self.run = Some(Vec::new());
+            self.file_stack.clear();
+            self.parenthesis_stack.clear();
+            self.cut_opening = None;
+            self.echo = Echo::None;
+            return Some(waiting);
+        }
+        if !line.starts_with(TRANSCRIPT) {
+            return None;
+        }
+        let waiting = self.flush_pending();
+        if !self.end_run(line) && is_full {
+            self.cut_line = Some(data.to_vec());
+        }
+        Some(waiting)
+    }
+
+    /// `Transcript written on main.log.` ends a run: what an earlier run of the
+    /// same document said no longer holds.
+    /// shortcut: two documents of one name count as one unless latexmk names
+    /// their folders; read `make`'s and the shell's folder changes if that matters.
+    fn end_run(&mut self, line: &str) -> bool {
+        let Some(name) = line.strip_prefix(TRANSCRIPT).and_then(|name| name.strip_suffix('.')) else {
+            return false;
+        };
+        self.echo = Echo::None;
+        if let Some(issues) = self.run.take() {
+            let log = self.directory.url(name.trim_matches('"'));
+            self.superseded.extend(self.finished_runs.insert(log, issues).unwrap_or_default());
+        }
+        true
+    }
+
+    // MARK: - The document's own text
+
+    /// The records of a line that echoes the document, None for any other line.
+    fn read_echo(&mut self, line: &str, is_full: bool) -> Option<Vec<BuildIssueRecord>> {
+        let rest = if is_full { Echo::BoxRest } else { Echo::None };
+        match self.echo {
+            Echo::None => None,
+            Echo::BoxStart => {
+                // A box prints a font, a box in it, a rule, math or a space first.
+                let is_text = line.is_empty()
+                    || line.starts_with("[]")
+                    || line.starts_with(['\\', '|', '$', ' ']) && !line.starts_with(" (");
+                self.echo = if is_text { rest } else { Echo::None };
+                is_text.then(Vec::new)
+            }
+            Echo::BoxRest => {
+                // Unless the text just filled its line, and TeX went on with a page or an error.
+                let is_page = line.strip_prefix('[').is_some_and(|page| page.starts_with(char::is_numeric));
+                let is_rest = !is_page && !line.starts_with('!') && self.parse_file_line_diagnostic(line).is_none();
+                self.echo = if is_rest { rest } else { Echo::None };
+                is_rest.then(Vec::new)
+            }
+            Echo::Context => {
+                if let Some(source_line) = classic_line_number(line) {
+                    self.echo = Echo::ContextEnd;
+                    let error = self.pending_classic_error.take();
+                    return Some(error.into_iter().map(|error| self.make_record(PendingIssue { line: Some(source_line), ..error })).collect());
+                }
+                // The macros and arguments the error is in, on two lines each, or Lua's traceback.
+                (line.starts_with(['<', '\\', '\t']) || line.starts_with("    ")).then(Vec::new)
+            }
+            Echo::ContextEnd => {
+                let is_rest = line.starts_with("    ");
+                self.echo = if self.is_log_file && is_rest { Echo::Help } else { Echo::None };
+                is_rest.then(Vec::new)
+            }
+            Echo::Help => {
+                if line.is_empty() {
+                    self.echo = Echo::None;
+                }
+                Some(vec![])
+            }
+        }
     }
 
     fn parse_fresh_line(
@@ -735,30 +916,46 @@ impl BuildLogParser {
         location_file: Option<String>,
     ) -> Vec<BuildIssueRecord> {
         let trimmed = line.trim();
+        let previous_line = std::mem::take(&mut self.unreported_line);
         if trimmed.is_empty() {
             return vec![];
         }
 
         if let Some(parsed) = self.parse_file_line_diagnostic(trimmed) {
+            self.echo = Echo::Context;
             return vec![self.make_record(parsed)];
         }
-        if let Some(rest) = trimmed.strip_prefix('!') {
-            let message = rest.trim();
+        // LuaTeX names the Lua code, not the place it stands at, and goes on
+        // behind the file it just opened or closed.
+        let lua = trimmed.find("[\\directlua]:").map(|start| &trimmed[start..]);
+        if let Some(message) = lua.or_else(|| trimmed.strip_prefix('!').map(str::trim)) {
             if message.is_empty() {
                 return vec![];
             }
             self.pending_classic_error = Some(PendingIssue {
                 severity: BuildIssueSeverity::Error,
                 message: message.to_string(),
-                file: self.normalized_display_path(location_file.as_deref()),
+                file: if lua.is_some() { self.file_stack.last().cloned() } else { location_file },
                 line: None,
                 column: None,
             });
+            self.echo = Echo::Context;
             return vec![];
         }
+        if let Some(issues) = self.parse_bibtex_error(trimmed, &previous_line).or_else(|| self.parse_biber_line(trimmed)) {
+            return issues.into_iter().map(|issue| self.make_record(issue)).collect();
+        }
         if let Some(diagnostic) = self.parse_tool_diagnostic(trimmed, location_file) {
+            if trimmed.starts_with("Warning--") {
+                self.pending_warning = Some(diagnostic);
+                return vec![];
+            }
+            if trimmed.contains("full \\hbox") {
+                self.echo = Echo::BoxStart;
+            }
             return vec![self.make_record(diagnostic)];
         }
+        self.unreported_line = trimmed.to_string();
         vec![]
     }
 
@@ -778,19 +975,14 @@ impl BuildLogParser {
             }
             let file: String = chars[..colon].iter().collect();
             let digits: String = chars[after_colon..digits_end].iter().collect();
-            let line_number: i64 = match digits.parse() {
-                Ok(v) => v,
-                Err(_) => {
-                    search = after_colon;
-                    continue;
-                }
-            };
-            if file.is_empty() || line_number <= 0 {
+            let line_number: i64 = digits.parse().unwrap_or(0);
+            let mut message_start = digits_end + 1;
+            let is_spaced = chars.get(message_start).is_some_and(|c| c.is_whitespace());
+            if line_number <= 0 || !is_file_name(&file, is_spaced) {
                 search = after_colon;
                 continue;
             }
 
-            let mut message_start = digits_end + 1;
             let mut column: Option<i64> = None;
             let mut column_end = message_start;
             while column_end < chars.len() && chars[column_end].is_numeric() {
@@ -820,11 +1012,87 @@ impl BuildLogParser {
         }
     }
 
+    // MARK: - BibTeX and biber
+
+    /// `3 of file refs.bib`, behind BibTeX's `---line ` or `--line `.
+    fn bibliography_place(&self, text: &str) -> Option<(Option<String>, i64)> {
+        let (digits, file) = text.split_once(" of file ")?;
+        let line = digits.parse().ok().filter(|line| *line > 0)?;
+        Some((self.normalized_display_path(Some(file)), line))
+    }
+
+    /// BibTeX's errors: `message---line 3 of file refs.bib`, the message on the
+    /// line before when nothing stands in front of the dashes (R12M-19).
+    fn parse_bibtex_error(&self, line: &str, previous_line: &str) -> Option<Vec<PendingIssue>> {
+        let error = |message: &str, place: Option<(Option<String>, i64)>| {
+            let (file, line) = place.map_or((None, None), |(file, line)| (file, Some(line)));
+            PendingIssue { severity: BuildIssueSeverity::Error, message: message.to_string(), file, line, column: None }
+        };
+        if let Some((message, _)) = line.split_once("---while reading file ") {
+            return Some(vec![error(message, None)]);
+        }
+        let (message, place) = line.rsplit_once("---line ")?;
+        let place = self.bibliography_place(place)?;
+        // A place in the style's code: the line before names the entry at fault.
+        let is_in_style = message == "while executing";
+        let message = if is_in_style || message.is_empty() { previous_line } else { message };
+        // Without one, the line before was an issue of its own.
+        if message.is_empty() {
+            return Some(vec![]);
+        }
+        Some(vec![error(message, (!is_in_style).then_some(place))])
+    }
+
+    /// Biber's `ERROR - …` and `WARN - …`, as printed, as in its `.blg` file and
+    /// as latexmk repeats them. Their places are in a temporary copy of the
+    /// `.bib` file that biber read last (R12M-19).
+    fn parse_biber_line(&mut self, line: &str) -> Option<Vec<PendingIssue>> {
+        let mut text = line;
+        for repeated in ["Biber error: ", "Biber warning: "] {
+            text = text.strip_prefix(repeated).unwrap_or(text);
+        }
+        if text.starts_with('[') {
+            text = text.split_once("> ").map_or(text, |(_, text)| text);
+        }
+        if let Some(info) = text.strip_prefix("INFO - ") {
+            for reading in ["Looking for bibtex file '", "Found BibTeX data source '"] {
+                if let Some(name) = info.strip_prefix(reading).and_then(|name| name.split('\'').next()) {
+                    self.biber_source = self.normalized_display_path(Some(name));
+                }
+            }
+            return Some(vec![]);
+        }
+        let (severity, mut message) = match (text.strip_prefix("ERROR - "), text.strip_prefix("WARN - ")) {
+            (Some(message), _) => (BuildIssueSeverity::Error, message),
+            (None, Some(message)) => (BuildIssueSeverity::Warning, message),
+            (None, None) => return None,
+        };
+        let mut file = None;
+        let mut source_line = None;
+        if let Some((copy, rest)) = message.strip_prefix("BibTeX subsystem: ").and_then(|place| place.split_once(", line ")) {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            file = self.biber_copies.get(copy).cloned().or_else(|| self.biber_source.clone());
+            if let Some(file) = &file {
+                self.biber_copies.insert(copy.to_string(), file.clone());
+                source_line = rest[..digits].parse().ok().filter(|line| *line > 0);
+            }
+            message = rest[digits..].trim_start_matches([',', ' ']);
+        } else if let Some((_, named)) = message.split_once(" in file '") {
+            file = self.normalized_display_path(named.split('\'').next());
+        }
+        Some(vec![PendingIssue { severity, message: message.to_string(), file, line: source_line, column: None }])
+    }
+
     fn parse_tool_diagnostic(
         &self,
         line: &str,
         location_file: Option<String>,
     ) -> Option<PendingIssue> {
+        // What a package says about itself, and to nobody else.
+        let is_note = line.contains(" Info: ") || ["Package: ", "File: ", "Document Class: "].iter().any(|note| line.starts_with(note));
+        if self.is_log_file && is_note {
+            return None;
+        }
         let lower = line.to_lowercase();
         let severity = if lower.starts_with("warning--")
             || lower.contains(" warning:")
@@ -852,7 +1120,7 @@ impl BuildLogParser {
         Some(PendingIssue {
             severity,
             message: line.to_string(),
-            file: self.normalized_display_path(location_file.as_deref()),
+            file: location_file,
             line: box_line,
             column: None,
         })
@@ -868,6 +1136,9 @@ impl BuildLogParser {
     fn make_record(&mut self, pending: PendingIssue) -> BuildIssueRecord {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
+        if let Some(run) = self.run.as_mut() {
+            run.push(sequence);
+        }
         BuildIssueRecord {
             sequence,
             severity: pending.severity,
@@ -878,32 +1149,32 @@ impl BuildLogParser {
         }
     }
 
-    fn update_file_stack(&mut self, line: &str) {
-        let chars: Vec<char> = line.chars().collect();
+    fn update_file_stack(&mut self, data: &[u8], is_full: bool) {
+        let mut bytes = self.cut_opening.take().unwrap_or_default();
+        bytes.extend_from_slice(data);
+        let chars: Vec<char> = log_text(&bytes).chars().collect();
         let mut index = 0usize;
         while index < chars.len() {
             let character = chars[index];
             if character == '(' {
                 let start = index + 1;
-                let mut cursor = start;
-                let mut file_end: Option<usize> = None;
-                while cursor < chars.len() && chars[cursor] != ')' && chars[cursor] != '(' {
-                    cursor += 1;
-                    if is_tex_file_token(&chars[start..cursor].iter().collect::<String>()) {
-                        file_end = Some(cursor);
-                        break;
-                    }
+                let (end, is_open) = opened_file(&chars[start..]);
+                let end = end.map(|end| start + end);
+                if is_full && is_open && bytes.len() < 79 * 4 && starts_like_path(&chars[start..].iter().collect::<String>()) {
+                    // The name goes on in the next line. The same parenthesis,
+                    // in bytes: TeX can cut inside a character.
+                    let count = chars[..=index].iter().filter(|c| **c == '(').count();
+                    let opening = bytes.iter().enumerate().filter(|(_, byte)| **byte == b'(').nth(count - 1);
+                    self.cut_opening = opening.map(|(at, _)| bytes[at..].to_vec());
+                    return;
                 }
-                let token: Option<String> =
-                    file_end.map(|end| chars[start..end].iter().collect());
-                let is_file = token.is_some();
-                self.parenthesis_stack.push(is_file);
-                if let Some(token) = token {
-                    self.file_stack.push(
-                        self.normalized_display_path(Some(&token)).unwrap_or(token),
-                    );
+                self.parenthesis_stack.push(end.is_some());
+                if let Some(end) = end {
+                    let path: String = chars[start..end].iter().collect();
+                    let path = path.trim_matches('"');
+                    self.file_stack.push(self.normalized_display_path(Some(path)).unwrap_or_else(|| path.to_string()));
                 }
-                index = file_end.unwrap_or(start);
+                index = end.unwrap_or(start);
                 continue;
             }
             if character == ')' {
@@ -922,22 +1193,13 @@ impl BuildLogParser {
         if path.is_empty() {
             return None;
         }
-        let raw_path = Path::new(path);
-        let candidate = if raw_path.is_absolute() {
-            standardized_path(raw_path)
-        } else {
-            let from_base = standardized_path(&self.base_directory.join(raw_path));
-            if self.base_directory != self.project_root && !from_base.exists() {
-                let from_root = standardized_path(&self.project_root.join(raw_path));
-                if from_root.exists() {
-                    from_root
-                } else {
-                    from_base
-                }
-            } else {
-                from_base
+        let mut candidate = self.directory.url(path);
+        if self.directory.current != self.project_root && Path::new(path).is_relative() && !candidate.exists() {
+            let from_root = standardized_path(&self.project_root.join(path));
+            if from_root.exists() {
+                candidate = from_root;
             }
-        };
+        }
         if candidate == self.project_root {
             return Some(".".to_string());
         }
@@ -952,6 +1214,40 @@ impl BuildLogParser {
             Some(".".to_string())
         } else {
             Some(parts.join("/"))
+        }
+    }
+}
+
+/// The folder a command's log names relative paths from.
+struct LogDirectory {
+    project_root: PathBuf,
+    launch: PathBuf,
+    current: PathBuf,
+}
+
+impl LogDirectory {
+    fn new(project_root: &Path, current: &Path, launch: &Path) -> Self {
+        Self {
+            project_root: standardized_path(project_root),
+            launch: standardized_path(launch),
+            current: standardized_path(current),
+        }
+    }
+
+    fn url(&self, path: &str) -> PathBuf {
+        standardized_path(&self.current.join(path))
+    }
+
+    /// With `-cd` latexmk says when it changes to a document's folder and back.
+    fn read(&mut self, line: &str) {
+        if let Some(quoted) = line.strip_prefix("Latexmk: Changing directory to ") {
+            let path = quoted.trim_matches(['\'', '`']);
+            let folder = standardized_path(&self.launch.join(path));
+            // A full path outside the project is one on an SSH device.
+            let is_here = Path::new(path).is_relative() || folder.starts_with(&self.project_root);
+            self.current = if is_here { folder } else { self.launch.clone() };
+        } else if line.starts_with("Latexmk: Undoing directory change") {
+            self.current = self.launch.clone();
         }
     }
 }
@@ -989,13 +1285,108 @@ fn classic_line_number(line: &str) -> Option<i64> {
     }
 }
 
-fn is_tex_file_token(token: &str) -> bool {
-    let lower = token.to_lowercase();
-    lower.ends_with(".tex")
-        || lower.ends_with(".sty")
-        || lower.ends_with(".cls")
-        || lower.ends_with(".bib")
-        || lower.ends_with(".idx")
+/// Whether `text`, in front of `:<line>:`, names a file. A date and time, a
+/// clock time or an address with a port does not (R12M-11).
+fn is_file_name(text: &str, is_spaced: bool) -> bool {
+    if text.find("://").is_some_and(|scheme| scheme > 1) {
+        return false;
+    }
+    let name = text.rsplit(['/', '\\']).next().unwrap_or(text);
+    if name.rsplit_once('.').is_some_and(|(_, extension)| is_extension(extension)) {
+        return true;
+    }
+    // `Makefile:3: *** missing separator.`
+    is_spaced && name.starts_with(char::is_alphabetic) && !text.ends_with(']') && !text.contains(char::is_whitespace)
+}
+
+fn is_extension(text: &str) -> bool {
+    text.starts_with(char::is_alphabetic) && text.chars().all(|c| c.is_alphanumeric() || "_-~".contains(c))
+}
+
+fn starts_like_path(text: &str) -> bool {
+    let path = text.strip_prefix('"').unwrap_or(text);
+    path.starts_with('/')
+        || path.starts_with("./")
+        || path.starts_with("../")
+        || path.starts_with(char::is_alphabetic)
+            && path.chars().nth(1) == Some(':')
+            && path.chars().nth(2).is_some_and(|c| c == '/' || c == '\\')
+}
+
+/// Where the file name at the start of `text`, behind a `(`, ends: None when
+/// none is there. True when the line ends before the name surely does.
+fn opened_file(text: &[char]) -> (Option<usize>, bool) {
+    // LuaTeX quotes a name with a space.
+    if text.first() == Some(&'"') {
+        let end = text[1..].iter().position(|c| *c == '"').map(|end| end + 2);
+        return (end, end.is_none());
+    }
+    // The common sources, whatever else is in the name or behind it.
+    let plain = text.iter().position(|c| matches!(c, '(' | ')')).unwrap_or(text.len());
+    let is_common = |last: &[char]| {
+        ["tex", "sty", "cls", "bib", "idx"]
+            .iter()
+            .any(|known| last[0] == '.' && last[1..].iter().zip(known.chars()).all(|(c, k)| c.eq_ignore_ascii_case(&k)))
+    };
+    if let Some(start) = text[..plain].windows(4).position(is_common) {
+        return (Some(start + 4), false);
+    }
+    // Any other `path.extension` in front of what TeX prints behind a name.
+    // Folder names may hold a space or a pair of parentheses: `ch (1)/a.tikz`.
+    let (mut depth, mut has_folder, mut is_plain) = (0, false, true);
+    let mut dot: Option<usize> = None;
+    let ends_name = |dot: Option<usize>, end: usize, is_one_word: bool| {
+        is_one_word && dot.is_some_and(|dot| is_extension(&text[dot + 1..end].iter().collect::<String>()))
+    };
+    for (index, character) in text.iter().enumerate().take(1024) {
+        match character {
+            ' ' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' => {
+                if ends_name(dot, index, is_plain || has_folder) {
+                    return (Some(index), false);
+                }
+                dot = None;
+                is_plain = false;
+                if *character == '(' {
+                    depth += 1;
+                }
+                if *character == ')' {
+                    if depth == 0 {
+                        return (None, false);
+                    }
+                    depth -= 1;
+                }
+            }
+            '/' | '\\' => {
+                has_folder = true;
+                dot = None;
+            }
+            '.' => dot = Some(index),
+            _ => {}
+        }
+    }
+    if text.len() > 1024 {
+        return (None, false);
+    }
+    (ends_name(dot, text.len(), is_plain || has_folder).then_some(text.len()), true)
+}
+
+/// Whether TeX may have cut `line` here: pdfTeX writes 79 bytes to a line,
+/// XeTeX 79 characters, and LuaTeX up to 80 bytes, never half a character.
+fn is_full_line(line: &[u8]) -> bool {
+    (77..=80).contains(&line.len()) || line_width(line) == 79
+}
+
+/// Characters in a line longer than any TeX cuts by bytes.
+fn line_width(line: &[u8]) -> usize {
+    if line.len() > 80 {
+        String::from_utf8_lossy(line).chars().count()
+    } else {
+        line.len()
+    }
+}
+
+fn log_text(line: &[u8]) -> String {
+    escape_controls(&String::from_utf8_lossy(line))
 }
 
 fn escape_controls(text: &str) -> String {
@@ -2390,6 +2781,8 @@ pub enum BuildEvent {
     Lifecycle(BuildLifecycle),
     Log(BuildLogEntry),
     Issue(BuildIssueRecord),
+    /// All issues of the build so far: a later LaTeX run replaced some of them.
+    IssuesReplaced(Vec<BuildIssueRecord>),
     StageStarted { index: usize, tool: Option<BuildToolStage> },
 }
 
@@ -2401,7 +2794,8 @@ struct ActiveBuild {
     cancellation_requested: bool,
     parser: BuildLogParser,
     issues: Vec<BuildIssueRecord>,
-    issue_keys: HashSet<IssueKey>,
+    /// Every record of an issue, by sequence: it stays while one of them holds.
+    issue_keys: HashMap<IssueKey, HashSet<u64>>,
     event_handler: EventHandler,
     /// Bytes of a UTF-8 sequence cut off at the end of a pipe chunk, per
     /// channel — decoded with the next chunk instead of as U+FFFD.
@@ -2412,8 +2806,13 @@ struct ActiveBuild {
     log_tail: String,
     /// Line buffer for detecting `Output written on <path>` and latexmk aux moves.
     output_scan_line: String,
-    /// Last PDF path explicitly named by TeX (`Output written on ...`) or latexmk.
-    reported_output_pdf: Option<PathBuf>,
+    /// Where the running stage's log names relative paths from.
+    log_directory: LogDirectory,
+    /// The PDFs TeX (`Output written on ...`) and latexmk named in the log, as named and in full.
+    reported_outputs: Vec<(String, PathBuf)>,
+    /// The documents latexmk finished, and the logs shown since the last one.
+    latexmk_runs: Vec<LatexmkRun>,
+    shown_logs: HashSet<String>,
     /// True when latexmk logged moving/copying a PDF from an aux directory.
     moved_output_pdf: bool,
     /// latexmk said "Nothing to do", so it ran no pass. (It prints "All
@@ -2636,13 +3035,16 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 cancellation_requested: false,
                 parser: BuildLogParser::new(&target.project_root),
                 issues: Vec::new(),
-                issue_keys: HashSet::new(),
+                issue_keys: HashMap::new(),
                 event_handler,
                 log_carry: HashMap::new(),
                 no_pages: false,
                 log_tail: String::new(),
                 output_scan_line: String::new(),
-                reported_output_pdf: None,
+                log_directory: LogDirectory::new(&target.project_root, &target.project_root, &target.project_root),
+                reported_outputs: Vec::new(),
+                latexmk_runs: Vec::new(),
+                shown_logs: HashSet::new(),
                 moved_output_pdf: false,
                 latexmk_up_to_date: false,
             });
@@ -2744,7 +3146,8 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                         };
                         if let Some(active) = self.state.lock().unwrap().active.as_mut() {
                             if active.id == id {
-                                active.parser.set_base_directory(parser_base);
+                                active.parser.set_base_directory(parser_base, &target.project_root);
+                                active.log_directory = LogDirectory::new(&target.project_root, parser_base, &target.project_root);
                             }
                         }
                         let plan = command_plan_for(stage.tool, &stage.options, &target)?;
@@ -2820,6 +3223,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         let mut stage_failure = run_result.err();
 
         self.flush_parser(&id);
+        self.read_logs_of_skipped_tools(&id, &target, &pipeline);
         let cancelled = self
             .state
             .lock()
@@ -2862,32 +3266,25 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         };
         // TeX's "no pages" with the old file still in place is the old
         // paper, not this run's; a no-op rerun (no TeX pass) keeps its PDF.
-        let (no_pages, reported_output_pdf, up_to_date) = {
+        let (no_pages, up_to_date, reported_elsewhere) = {
             let state = self.state.lock().unwrap();
             let active = state.active.as_ref();
             (
                 active.is_some_and(|a| a.no_pages),
-                active.and_then(|a| a.reported_output_pdf.clone()),
                 active.is_some_and(|a| a.latexmk_up_to_date),
+                active.and_then(|a| output_elsewhere(&a.reported_outputs, &output_url, &preexisting, &target, started)),
             )
         };
-        let reported_elsewhere = reported_output_pdf
-            .as_ref()
-            .is_some_and(|reported| resolving_symlinks_in_path(&standardized_path(reported)) != output_url);
         // Only these two cases ask, and the PDF is already in `read`.
-        let is_unchanged = (no_pages || reported_elsewhere).then(|| match preexisting.bytes.as_deref() {
+        let is_unchanged = (no_pages || reported_elsewhere.is_some()).then(|| match preexisting.bytes.as_deref() {
             Some(bytes) => matches!(&read, Ok(Some(data)) if data == bytes),
             None => unchanged_without_bytes(&preexisting, &output_url),
         });
         // R6-12: if the compiler wrote its PDF elsewhere (e.g. `.latexmkrc`
         // `$out_dir = "build"`) and `output_url` was not updated, fail clearly
         // instead of publishing an older PDF or reporting a cryptic MissingPDF.
-        if let Some(reported) = reported_output_pdf {
-            let resolved_reported = resolving_symlinks_in_path(&standardized_path(&reported));
-            if resolved_reported != output_url
-                && resolved_reported.is_file()
-                && (!output_url.exists() || is_unchanged == Some(true))
-            {
+        if let Some(resolved_reported) = reported_elsewhere {
+            if !output_url.exists() || is_unchanged == Some(true) {
                 let disposition =
                     self.restore_for_build(&id, &mut preexisting, &output_url, &ownership)?;
                 let lifecycle = BuildLifecycle::Failed {
@@ -3035,7 +3432,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
     }
 
     fn receive(&self, output: BuildProcessOutput, id: &BuildID) {
-        let (log, parsed) = {
+        let (log, parsed, superseded) = {
             let mut state = self.state.lock().unwrap();
             let active = match state.active.as_mut() {
                 Some(active) if active.id == *id => active,
@@ -3050,6 +3447,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             let text = output_text(&carry[..complete]);
             carry.drain(..complete);
             let parsed = active.parser.consume_bytes(&output.bytes, output.channel);
+            let superseded = active.parser.take_superseded();
             if !active.no_pages {
                 active.log_tail.push_str(&text.to_ascii_lowercase());
                 active.no_pages = active.log_tail.contains(NO_PAGES);
@@ -3072,22 +3470,23 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 state.log_sequence += 1;
                 log
             });
-            (log, parsed)
+            (log, parsed, superseded)
         };
         if let Some(log) = log {
             self.emit(BuildEvent::Log(log));
         }
-        self.emit_issues(parsed, id);
+        self.emit_issues(parsed, &superseded, id);
     }
 
     fn flush_parser(&self, id: &BuildID) {
-        let (parsed, logs) = {
+        let (parsed, superseded, logs) = {
             let mut state = self.state.lock().unwrap();
             let active = match state.active.as_mut() {
                 Some(active) if active.id == *id => active,
                 _ => return,
             };
             let parsed = active.parser.finish();
+            let superseded = active.parser.take_superseded();
             if !active.output_scan_line.is_empty() {
                 let line = std::mem::take(&mut active.output_scan_line);
                 scan_build_output_line(active, line.trim_end_matches('\r'));
@@ -3109,27 +3508,54 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                     log
                 })
                 .collect();
-            (parsed, logs)
+            (parsed, superseded, logs)
         };
         for log in logs {
             self.emit(BuildEvent::Log(log));
         }
-        self.emit_issues(parsed, id);
+        self.emit_issues(parsed, &superseded, id);
     }
 
-    fn emit_issues(&self, records: Vec<BuildIssueRecord>, id: &BuildID) {
+    /// latexmk runs only the tools whose files changed. What the others said is
+    /// in the logs of their last run, which describe the same sources (R12M-09).
+    fn read_logs_of_skipped_tools(&self, id: &BuildID, target: &BuildTarget, pipeline: &BuildPipeline) {
+        let runs = match self.state.lock().unwrap().active.as_mut() {
+            Some(active) if active.id == *id && !active.cancellation_requested => std::mem::take(&mut active.latexmk_runs),
+            _ => return,
+        };
+        let command = match pipeline {
+            BuildPipeline::Custom(plan) => Some(plan.command.as_str()),
+            BuildPipeline::Stages(_) => None,
+        };
+        for run in runs {
+            let auxiliary = auxiliary_directory(command, &[&run.directory, &target.project_root]);
+            for log in run.logs_of_skipped_tools(auxiliary) {
+                let is_small = std::fs::metadata(&log).is_ok_and(|m| m.is_file() && m.len() <= MAX_BUILD_PDF_BYTES);
+                let Some(data) = is_small.then(|| std::fs::read(&log).ok()).flatten() else { continue };
+                let records = {
+                    let mut state = self.state.lock().unwrap();
+                    let Some(active) = state.active.as_mut() else { return };
+                    active.parser.set_base_directory(&run.directory, &run.directory);
+                    active.parser.read_log_file(&data)
+                };
+                self.emit_issues(records, &HashSet::new(), id);
+            }
+        }
+    }
+
+    fn emit_issues(&self, records: Vec<BuildIssueRecord>, superseded: &HashSet<u64>, id: &BuildID) {
         for record in records {
             let emit = {
                 let mut state = self.state.lock().unwrap();
                 match state.active.as_mut() {
                     Some(active) if active.id == *id => {
-                        let key = IssueKey::from(&record);
-                        if active.issue_keys.insert(key) {
+                        let records = active.issue_keys.entry(IssueKey::from(&record)).or_default();
+                        records.insert(record.sequence);
+                        let is_new = records.len() == 1;
+                        if is_new {
                             active.issues.push(record.clone());
-                            true
-                        } else {
-                            false
                         }
+                        is_new
                     }
                     _ => return,
                 }
@@ -3138,6 +3564,23 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 self.emit(BuildEvent::Issue(record));
             }
         }
+        // An issue the later run reported again stays.
+        let issues = {
+            let mut state = self.state.lock().unwrap();
+            let Some(active) = state.active.as_mut().filter(|active| active.id == *id && !superseded.is_empty()) else { return };
+            active.issue_keys.retain(|_, records| {
+                records.retain(|sequence| !superseded.contains(sequence));
+                !records.is_empty()
+            });
+            let before = active.issues.len();
+            let keys = &active.issue_keys;
+            active.issues.retain(|record| keys.contains_key(&IssueKey::from(record)));
+            if active.issues.len() == before {
+                return;
+            }
+            active.issues.clone()
+        };
+        self.emit(BuildEvent::IssuesReplaced(issues));
     }
 
     fn finish(
@@ -3909,33 +4352,35 @@ impl OutputOwnership {
 
 fn scan_build_output_line(active: &mut ActiveBuild, line: &str) {
     let trimmed = line.trim();
-    if let Some(rest) = trimmed.strip_prefix("Output written on ") {
-        if let Some(end) = rest.rfind(" (") {
-            let raw = rest[..end].trim().trim_matches('"');
-            let path = Path::new(raw);
-            // A DVI or XDV is what the PDF is made from, not the output.
-            let intermediate = path.extension().is_some_and(|ext| ext == "xdv" || ext == "dvi");
-            if !raw.is_empty() && !intermediate {
-                let resolved = if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    active.parser.base_directory().join(path)
-                };
-                active.reported_output_pdf = Some(resolved);
-            }
+    active.log_directory.read(line);
+    // Where TeX and latexmk say the PDF is.
+    let mut report = |name: &str| {
+        // XeTeX names its `main.xdv`; the PDF made from it lies beside it.
+        let name = name.trim_matches(['"', ' ']);
+        if !name.is_empty() {
+            let path = Path::new(name).with_extension("pdf").to_string_lossy().into_owned();
+            let url = active.log_directory.url(&path);
+            active.reported_outputs.push((path, url));
         }
-    } else if let Some(rest) = trimmed.strip_prefix("Latexmk: All targets (") {
-        if let Some(end) = rest.find(") are up-to-date") {
-            let raw = rest[..end].trim().trim_matches('"');
-            if !raw.is_empty() && !raw.contains(' ') {
-                let path = Path::new(raw);
-                let resolved = if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    active.parser.base_directory().join(path)
-                };
-                active.reported_output_pdf = Some(resolved);
-            }
+    };
+    if let Some((name, _)) = trimmed.strip_prefix("Output written on ").and_then(|rest| rest.rsplit_once(" (")) {
+        report(name);
+    } else if let Some((targets, _)) = trimmed.strip_prefix("Latexmk: All targets (").and_then(|rest| rest.split_once(") are up-to-date")) {
+        // `main.pdf`, or `aux/main.xdv main.pdf`.
+        let (intermediate, name) = targets.split_once(".xdv ").map_or((None, targets), |(xdv, pdf)| (Some(xdv), pdf));
+        report(name);
+        active.latexmk_runs.push(LatexmkRun {
+            directory: active.log_directory.current.clone(),
+            pdf_path: name.to_string(),
+            auxiliary_directory: intermediate.and_then(|xdv| Path::new(xdv).parent()).map(Path::to_path_buf),
+            shown_logs: std::mem::take(&mut active.shown_logs),
+        });
+    }
+    // The log of a tool whose output the build shows.
+    for (sign, end) in [(TRANSCRIPT, "."), ("The top-level auxiliary file: ", ".aux"), ("INFO - Logfile is '", "'")] {
+        if let Some(name) = trimmed.strip_prefix(sign).and_then(|name| name.strip_suffix(end)) {
+            let name = last_component(name.trim_matches('"'));
+            active.shown_logs.insert(if end == ".aux" { format!("{name}.blg") } else { name.to_string() });
         }
     }
     if trimmed.starts_with("Latexmk: Nothing to do for ") {
@@ -3946,21 +4391,141 @@ fn scan_build_output_line(active: &mut ActiveBuild, line: &str) {
     }
 }
 
-fn latexmkrc_uses_aux_dir(project_root: &Path, source_dir: &Path) -> bool {
-    for dir in [project_root, source_dir] {
-        for name in [".latexmkrc", "latexmkrc"] {
-            let Ok(content) = std::fs::read_to_string(dir.join(name)) else {
-                continue;
-            };
-            for line in content.lines() {
-                let code = line.split('#').next().unwrap_or("");
-                if code.contains("$aux_dir") {
-                    return true;
+fn last_component(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The PDF the build wrote somewhere else than the output, when the one at the
+/// output is not its paper (R6-12). A command may also build other documents
+/// and find this one up to date (R12M-08).
+fn output_elsewhere(
+    reported: &[(String, PathBuf)],
+    output_url: &Path,
+    found: &PdfSnapshot,
+    target: &BuildTarget,
+    started_at_milliseconds: u64,
+) -> Option<PathBuf> {
+    let output = resolving_symlinks_in_path(output_url);
+    let modified = |path: &Path| std::fs::metadata(path).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
+    let started = UNIX_EPOCH + Duration::from_millis(started_at_milliseconds);
+    let mut elsewhere: Option<(PathBuf, SystemTime)> = None;
+    for (path, url) in reported {
+        let url = resolving_symlinks_in_path(url);
+        if url == output {
+            return None;
+        }
+        let Some(written) = modified(&url) else { continue };
+        // `cd sub && latexmk main.tex` names `main.pdf` in a folder the log
+        // does not tell; the one here is another paper's, not written now.
+        if Path::new(path).is_relative() && output.ends_with(path) && written < started {
+            return None;
+        }
+        if !elsewhere.as_ref().is_some_and(|(url, _)| url.file_name() == output.file_name()) {
+            elsewhere = Some((url, written));
+        }
+    }
+    let (url, written) = elsewhere?;
+    let Some(current) = modified(&output) else { return Some(url) };
+    // Made from the other one, as `cp build/main.pdf main.pdf` does.
+    if current > written || found.bytes.is_some() && std::fs::read(&url).ok() == found.bytes {
+        return None;
+    }
+    // Another document's PDF: this one may still be older than its sources.
+    if url.file_name() != output.file_name() && !has_newer_source(current, &output, target) {
+        return None;
+    }
+    Some(url)
+}
+
+/// Whether the main file, or a file the recorder beside the PDF lists as read,
+/// changed after the PDF was made. The document's own files such as `main.bbl`
+/// can be written again without a new PDF.
+fn has_newer_source(pdf: SystemTime, output: &Path, target: &BuildTarget) -> bool {
+    let Ok(source) = target.url(&target.source_path) else { return false };
+    let recorder = std::fs::read(output.with_extension("fls")).unwrap_or_default();
+    let recorder = String::from_utf8_lossy(&recorder);
+    let folder = source.parent().unwrap_or(&target.project_root).to_path_buf();
+    let read: HashSet<PathBuf> = recorder
+        .lines()
+        .filter_map(|line| line.strip_prefix("INPUT "))
+        .map(|path| folder.join(path))
+        .filter(|path| path.file_stem() != output.file_stem())
+        .collect();
+    let is_newer = |path: &PathBuf| std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|modified| modified > pdf);
+    is_newer(&source) || read.iter().any(is_newer)
+}
+
+/// A document latexmk finished: it prints `All targets (main.pdf) are
+/// up-to-date` after it built one, and after it found nothing to do. Port of
+/// `LatexmkRun` in `BuildOrchestrator.swift`.
+struct LatexmkRun {
+    directory: PathBuf,
+    pdf_path: String,
+    /// Where XeLaTeX's `.xdv` is, which is with the logs.
+    auxiliary_directory: Option<PathBuf>,
+    /// The names of the logs whose tools ran in this build.
+    shown_logs: HashSet<String>,
+}
+
+impl LatexmkRun {
+    /// The logs of the tools latexmk did not run, as its database names them.
+    /// None when the database is one of other sources: a leftover beside the
+    /// PDF, or a copy the SSH device did not refresh.
+    fn logs_of_skipped_tools(&self, configured: Option<PathBuf>) -> Vec<PathBuf> {
+        let pdf = Path::new(&self.pdf_path);
+        let folder = self.auxiliary_directory.clone().or(configured).or_else(|| pdf.parent().map(Path::to_path_buf)).unwrap_or_default();
+        let name = Path::new(pdf.file_name().unwrap_or_default()).with_extension("fdb_latexmk");
+        let Ok(database) = std::fs::read(self.directory.join(folder).join(name)) else { return vec![] };
+        let mut logs: Vec<PathBuf> = Vec::new();
+        for line in String::from_utf8_lossy(&database).lines().filter(|line| line.starts_with("  \"")) {
+            // `  "ch/a.tex" <time> <size> <md5> "<rule that makes it>"`, or `  "main.log"` alone for a file a rule made.
+            let parts: Vec<&str> = line.split('"').collect();
+            let path = parts.get(1).copied().unwrap_or_default();
+            if parts.len() == 3 {
+                if (path.ends_with(".log") || path.ends_with(".blg")) && !self.shown_logs.contains(last_component(path)) {
+                    logs.push(self.directory.join(path));
+                }
+            } else if parts.get(3) == Some(&"") && Path::new(path).is_relative() {
+                let size = parts[2].split_whitespace().nth(1).and_then(|size| size.parse::<u64>().ok());
+                let found = std::fs::metadata(self.directory.join(path)).ok().map(|m| m.len());
+                if size.is_some() && found.is_some() && size != found {
+                    return vec![];
                 }
             }
         }
+        // BibTeX and biber ran before the last LaTeX run.
+        logs.sort_by_key(|log| log.extension().is_some_and(|extension| extension == "log"));
+        logs
     }
-    false
+}
+
+/// The folder `command`, a latexmk settings file in `directories` or one of
+/// the user's own keeps the auxiliary files in; None when none sets one.
+fn auxiliary_directory(command: Option<&str>, directories: &[&Path]) -> Option<PathBuf> {
+    for option in ["-auxdir=", "-aux-directory="] {
+        if let Some((_, value)) = command.and_then(|command| command.split_once(option)) {
+            let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+            let value = match quote {
+                Some(quote) => value[1..].split(quote).next(),
+                None => value.split_whitespace().next(),
+            };
+            return value.map(PathBuf::from);
+        }
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| Some(home.as_ref()?.join(".config")));
+    let own = home.into_iter().chain(config.map(|config| config.join("latexmk")));
+    let settings = directories.iter().map(|dir| dir.to_path_buf()).chain(own).flat_map(|dir| [".latexmkrc", "latexmkrc"].map(|name| dir.join(name)));
+    settings.filter_map(|file| std::fs::read(file).ok()).find_map(|content| {
+        String::from_utf8_lossy(&content).lines().find_map(|line| {
+            let (_, value) = line.split('#').next()?.split_once("$aux_dir")?;
+            Some(PathBuf::from(value.split(';').next()?.trim_matches([' ', '\t', '=', '\'', '"'])))
+        })
+    })
+}
+
+fn latexmkrc_uses_aux_dir(project_root: &Path, source_dir: &Path) -> bool {
+    auxiliary_directory(None, &[project_root, source_dir]).is_some()
 }
 
 fn restore_synctex_companions(

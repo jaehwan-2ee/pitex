@@ -2549,6 +2549,158 @@ fn out_dir_mismatch_fails_clearly_instead_of_publishing_stale_pdf() {
     assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-old");
 }
 
+/// R12M-08: a command may build several documents, and find this one up to
+/// date. Only a PDF older than its own sources is the wrong paper.
+#[test]
+fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
+    let up_to_date = |pdf: &str| format!("Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets ({pdf}) are up-to-date\n");
+    let written = |pdf: &str| format!("Output written on {pdf} (1 page, 8 bytes).\n");
+    let now = std::time::SystemTime::now();
+    // Files with their age in seconds; the source is 100 and its PDF 50 seconds old.
+    type Case<'a> = (&'a str, &'a str, &'a [(&'a str, u64)], String, Option<&'a str>);
+    let cases: [Case; 8] = [
+        ("another document was built", "", &[("supplement.pdf", 0)], written("supplement.pdf"), None),
+        ("both are up to date", "", &[("supplement.pdf", 40)], up_to_date("main.pdf") + &up_to_date("supplement.pdf"), None),
+        (
+            "latexmk -cd names the folder",
+            "sub/",
+            &[("main.pdf", 500)],
+            format!("Latexmk: Changing directory to 'sub/'\n{}Latexmk: Undoing directory change\n", up_to_date("main.pdf")),
+            None,
+        ),
+        ("the command changed to the folder", "sub/", &[("main.pdf", 500)], up_to_date("main.pdf"), None),
+        ("copied from the build folder", "", &[("build/main.pdf", 50)], up_to_date("build/main.pdf"), None),
+        ("the source is newer than the PDF", "", &[("main.tex", 10), ("paper.pdf", 0)], written("paper.pdf"), Some("paper.pdf")),
+        (
+            "a chapter is newer than the PDF",
+            "",
+            &[("main.fls", 50), ("ch/a.tex", 10), ("paper.pdf", 0)],
+            written("paper.pdf"),
+            Some("paper.pdf"),
+        ),
+        (
+            "the new PDF went to another folder",
+            "",
+            &[("main.tex", 10), ("build/main.pdf", 0)],
+            written("build/main.pdf"),
+            Some("build/main.pdf"),
+        ),
+    ];
+    for (name, folder, files, log, elsewhere) in cases {
+        let fixture = Fixture::new(&[]);
+        let (source, pdf) = (format!("{folder}main.tex"), format!("{folder}main.pdf"));
+        for (path, age) in [(source.as_str(), 100), (pdf.as_str(), 50)].iter().chain(files) {
+            let file = fixture.root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let text = if path.ends_with(".fls") {
+                "PWD /x\nINPUT ch/a.tex\nOUTPUT main.pdf\n".to_string()
+            } else if path.ends_with("main.pdf") && elsewhere.is_none() && folder.is_empty() {
+                "%PDF-main".to_string()
+            } else {
+                format!("%PDF-{path}")
+            };
+            std::fs::write(&file, text).unwrap();
+            let date = now - std::time::Duration::from_secs(*age);
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(date).unwrap();
+        }
+        let target = BuildTarget::new(&fixture.root, source, pdf.clone(), HashSet::from([pdf]), None).unwrap();
+        let command = LoginShellCommandPlan::new(
+            "/bin/sh",
+            "make",
+            WorkingDirectoryPolicy::ProjectRoot,
+            EnvironmentPolicy::Inherit { overrides: Default::default() },
+            ShellAuthority::new(ShellAuthoritySource::UserConfiguration, true, "Test-approved custom build").unwrap(),
+        )
+        .unwrap();
+        let fake = FakeExecutor::new(vec![Behavior::Success { chunks: vec![chunk(&log, BuildLogChannel::StandardOutput)], pdf: None }]);
+        let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orchestrator.select(target, BuildPipeline::Custom(command)).unwrap();
+        let failure = orchestrator.build(BuildID::new("two").unwrap(), EventRecorder::new().handler()).err();
+        let expected = elsewhere.map(|path| format!("Build succeeded, but output was written to {path} instead of main.pdf."));
+        assert_eq!(failure, expected.map(BuildOrchestratorError::ProcessError), "{name}");
+    }
+}
+
+/// R12M-09: latexmk does not run a tool whose files did not change; its last
+/// log says what is still wrong. The log of another state of the sources is
+/// not read, and one whose tool ran is not read twice.
+#[test]
+fn logs_of_tools_latexmk_skipped_keep_their_issues() {
+    let citation = "LaTeX Warning: Citation `k' on page 1 undefined on input line 3.";
+    let nothing_to_do = "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n";
+    let both = [("Repeated entry", Some("refs.bib")), ("(There was 1 error message)", None), (citation, Some("main.tex"))];
+    let pdftex = "This is pdfTeX, Version 3.14 (TeX Live 2023)\n(./main.tex)\nTranscript written on main.log.\nLatexmk: All targets (main.pdf) are up-to-date\n";
+    let xelatex = "Latexmk: All targets (aux/main.xdv main.pdf) are up-to-date\n";
+    for (name, folder, source_size, stage, log, expected) in [
+        ("nothing to do", "", 6, BuildToolStage::Latexmk, nothing_to_do, &both[..]),
+        ("the logs lie in $aux_dir", "aux/", 6, BuildToolStage::Latexmk, nothing_to_do, &both[..]),
+        ("XeLaTeX names the folder of the logs", "aux/", 6, BuildToolStage::LatexmkXeLaTeX, xelatex, &both[..]),
+        ("BibTeX was skipped", "", 6, BuildToolStage::Latexmk, pdftex, &both[..2]),
+        ("logs of other sources", "", 7, BuildToolStage::Latexmk, nothing_to_do, &[]),
+    ] {
+        let fixture = Fixture::new(&[]);
+        std::fs::write(&fixture.output_url, "%PDF-old").unwrap();
+        if !folder.is_empty() {
+            std::fs::write(fixture.root.join(".latexmkrc"), "$aux_dir = 'aux';\n").unwrap();
+        }
+        let logs = fixture.root.join(folder);
+        std::fs::create_dir_all(&logs).unwrap();
+        let database = format!(
+            r#"# Fdb version 4
+["bibtex {folder}main"] 1766560000 "{folder}main.aux" "{folder}main.bbl" "{folder}main" 1766560000 0
+  "{folder}main.aux" 1766560000 90 c0ffee "pdflatex"
+  (generated)
+  "{folder}main.bbl"
+  "{folder}main.blg"
+["pdflatex"] 1766560000 "main.tex" "main.pdf" "main" 1766560000 0
+  "main.tex" 1766560000 {source_size} c0ffee ""
+  (generated)
+  "{folder}main.aux"
+  "{folder}main.log"
+"#
+        );
+        std::fs::write(logs.join("main.fdb_latexmk"), database).unwrap();
+        let tex = format!("This is pdfTeX, Version 3.14 (TeX Live 2023)\n(./main.tex\nPackage: natbib 2010/09/13 (error messages)\n\n{citation}\n\n)\n");
+        std::fs::write(logs.join("main.log"), tex).unwrap();
+        let bibtex = "This is BibTeX, Version 0.99d (TeX Live 2023/Debian)\nRepeated entry---line 2 of file refs.bib\n(There was 1 error message)\n";
+        std::fs::write(logs.join("main.blg"), bibtex).unwrap();
+        let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success { chunks: vec![chunk(log, BuildLogChannel::StandardOutput)], pdf: None }]));
+        let pipeline = BuildPipeline::single_pass(stage, EngineOptions::default());
+        let outcome = run_build(&fixture, &fake, pipeline, false, || {}).unwrap();
+        let issues: Vec<_> = outcome.issues.iter().map(|issue| (issue.message.as_str(), issue.file.as_deref())).collect();
+        assert_eq!(issues, expected, "{name}");
+    }
+}
+
+/// R12M-10: the build ends with what the last run of the document said, and
+/// the window that follows the events shows the same.
+#[test]
+fn issues_of_an_earlier_run_are_replaced() {
+    let fixture = Fixture::new(&[]);
+    let run = |lines: &[i64]| {
+        let warnings: String =
+            lines.iter().map(|line| format!("LaTeX Warning: Reference `r{line}' on page 1 undefined on input line {line}.\n\n")).collect();
+        let log = format!("This is pdfTeX, Version 3.14 (TeX Live 2023)\n(./main.tex\n\n{warnings})\nTranscript written on main.log.\n");
+        chunk(&log, BuildLogChannel::StandardOutput)
+    };
+    let bibtex = chunk("This is BibTeX, Version 0.99d\nWarning--empty year in k\n(There was 1 warning)\n", BuildLogChannel::StandardOutput);
+    let fake = FakeExecutor::new(vec![Behavior::Success { chunks: vec![run(&[3, 4, 5]), bibtex, run(&[4, 9])], pdf: Some(b"%PDF-new".to_vec()) }]);
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+    orchestrator.select(fixture.target.clone(), BuildPipeline::single_pass(BuildToolStage::Latexmk, EngineOptions::default())).unwrap();
+    let recorder = EventRecorder::new();
+    let outcome = orchestrator.build(BuildID::new("runs").unwrap(), recorder.handler()).unwrap();
+    assert_eq!(outcome.issues.iter().map(|issue| issue.line).collect::<Vec<_>>(), [Some(4), None, Some(9)]);
+    let mut shown = Vec::new();
+    for event in recorder.events.lock().unwrap().iter() {
+        match event {
+            BuildEvent::Issue(issue) => shown.push(issue.clone()),
+            BuildEvent::IssuesReplaced(issues) => shown.clone_from(issues),
+            _ => {}
+        }
+    }
+    assert_eq!(shown, outcome.issues);
+}
+
 /// R6-13: a failed build restores both the previous PDF and its `.synctex.gz`
 /// companion (and removes any new SyncTeX if there was none before).
 #[test]
@@ -2675,6 +2827,73 @@ fn wrapped_79_column_file_line_diagnostic_rejoins_long_path() {
     assert_eq!(issues[0].file.as_deref(), Some(long_rel));
     assert_eq!(issues[0].line, Some(3));
     assert_eq!(issues[0].message, "Undefined control sequence.");
+}
+
+/// R12M-10, 11, 18 and 19: logs of the real tools, read in one piece and in
+/// small chunks, and with the lines cut as each TeX cuts them. The Swift
+/// `BuildCore` reads the same `Fixtures/build-log/cases.json`.
+#[test]
+fn logs_of_the_real_tools_leave_the_right_issues() {
+    type Issue = (String, String, Option<String>, Option<i64>);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Fixtures/build-log/cases.json");
+    let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    for case in fixture["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let log = case["log"].as_str().unwrap();
+        let expected: Vec<Issue> = serde_json::from_value(case["issues"].clone()).unwrap();
+        let issues = |log: &[u8], chunk: usize| {
+            let mut parser = BuildLogParser::new(Path::new("/work/project"));
+            let mut records = Vec::new();
+            if case.get("file").is_some() {
+                records = parser.read_log_file(log);
+            } else {
+                for part in log.chunks(chunk) {
+                    records.extend(parser.consume_bytes(part, BuildLogChannel::StandardOutput));
+                }
+                records.extend(parser.finish());
+            }
+            let superseded = parser.take_superseded();
+            let mut seen: Vec<Issue> = Vec::new();
+            for record in records.into_iter().filter(|record| !superseded.contains(&record.sequence)) {
+                let severity = if record.severity == BuildIssueSeverity::Error { "error" } else { "warning" };
+                let issue = (severity.to_string(), record.message, record.file, record.line);
+                if !seen.contains(&issue) {
+                    seen.push(issue);
+                }
+            }
+            seen
+        };
+        for chunk in [log.len(), 1, 61] {
+            assert_eq!(issues(log.as_bytes(), chunk), expected, "{name}, chunks of {chunk}");
+        }
+        if case.get("wraps").is_none() {
+            continue;
+        }
+        for tex in ["pdfTeX", "XeTeX", "LuaTeX"] {
+            let cut_line = |line: &str| -> Vec<u8> {
+                let mut cut: Vec<u8> = Vec::new();
+                let mut width = 0;
+                for character in line.chars() {
+                    let character = character.to_string();
+                    // pdfTeX counts bytes and cuts between any two, XeTeX counts characters, LuaTeX bytes of whole characters.
+                    for part in character.as_bytes().chunks(if tex == "pdfTeX" { 1 } else { 4 }) {
+                        let step = if tex == "XeTeX" { 1 } else { part.len() };
+                        if width + step > 79 && !line.starts_with("This is ") {
+                            cut.push(b'\n');
+                            width = 0;
+                        }
+                        cut.extend_from_slice(part);
+                        width += step;
+                    }
+                }
+                cut
+            };
+            let cut = log.split('\n').map(cut_line).collect::<Vec<_>>().join(&b'\n');
+            // The end of a message on the next line stays there.
+            let places = |issues: Vec<Issue>| issues.into_iter().map(|(severity, _, file, line)| (severity, file, line)).collect::<Vec<_>>();
+            assert_eq!(places(issues(&cut, 61)), places(expected.clone()), "{name}, cut by {tex}");
+        }
+    }
 }
 
 /// A 79-column line of ordinary output is not the start of the next

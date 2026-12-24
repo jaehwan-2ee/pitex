@@ -117,22 +117,64 @@ public struct BuildLogParser: Sendable {
     }
 
     private let projectRoot: URL
-    private var workingDirectory: URL
+    private var directory: LogDirectory
     private var buffers: [BuildLogChannel: Data] = [:]
     private var fileStack: [String] = []
     private var parenthesisStack: [Bool] = []
     private var pendingClassicError: PendingIssue?
     private var nextSequence: UInt64 = 0
+    /// The start of a line that TeX cut at its width inside a path.
+    private var cutLine: Data?
+    /// The same for a file TeX opens: `(` and the start of its name.
+    private var cutOpening: Data?
+    /// A TeX run printed a line longer than its default width: it cuts none
+    /// (`max_print_line`), so a line of that width is a whole one.
+    private var isWide = false
+    private var echo = Echo.none
+    /// The last line that reported nothing: BibTeX names the place of an error on the next one.
+    private var unreportedLine = ""
+    /// A BibTeX warning, until the next line tells whether it has a place.
+    private var pendingWarning: PendingIssue?
+    /// The `.bib` file biber reads, and the one behind each of its temporary copies.
+    private var biberSource: String?
+    private var biberCopies: [String: String] = [:]
+    /// The issues of the TeX run under way, nil outside one.
+    private var run: [UInt64]?
+    /// The issues of each document's last finished run, by the log file it wrote.
+    private var finishedRuns: [String: [UInt64]] = [:]
+    private var superseded: Set<UInt64> = []
+    /// Reading a `.log` file, which holds more than TeX prints to the terminal.
+    private var isLogFile = false
+
+    /// Lines in which TeX prints the document's own text: they report nothing,
+    /// and their parentheses open and close no file (R12M-18).
+    private enum Echo {
+        case none
+        /// The text of an over- or underfull `\hbox`, on the line below it.
+        case boxStart, boxRest
+        /// Below an error, up to its `l.<line>` line and the one after that;
+        /// a log file goes on with TeX's help text up to an empty line.
+        case context, contextEnd, help
+    }
 
     public init(projectRoot: URL, workingDirectory: URL? = nil) {
         self.projectRoot = projectRoot.standardizedFileURL
-        self.workingDirectory = (workingDirectory ?? projectRoot).standardizedFileURL
+        self.directory = LogDirectory(projectRoot: projectRoot, current: workingDirectory ?? projectRoot)
     }
 
     /// Updates the directory against which relative log paths are resolved
-    /// (for example the main source's folder when `latexmk -cd` runs).
-    public mutating func setWorkingDirectory(_ directory: URL) {
-        self.workingDirectory = directory.standardizedFileURL
+    /// (for example the main source's folder when `latexmk -cd` runs, started
+    /// from `launch`).
+    public mutating func setWorkingDirectory(_ directory: URL, launchedFrom launch: URL? = nil) {
+        self.directory = LogDirectory(projectRoot: projectRoot, current: directory, launch: launch)
+    }
+
+    /// The records, by sequence, that a later run of the same document has
+    /// replaced since the last call: LaTeX runs until its references are
+    /// right, and only what its last run says still holds (R12M-10).
+    public mutating func takeSuperseded() -> Set<UInt64> {
+        defer { superseded = [] }
+        return superseded
     }
 
     public mutating func consume(
@@ -150,7 +192,7 @@ public struct BuildLogParser: Sendable {
         while let newline = buffer[start...].firstIndex(of: 0x0A) {
             var lineData = buffer[start..<newline]
             if lineData.last == 0x0D { lineData = lineData.dropLast() }
-            records.append(contentsOf: parseLine(String(decoding: lineData, as: UTF8.self)))
+            records.append(contentsOf: parseLine(lineData))
             start = buffer.index(after: newline)
         }
         if start > buffer.startIndex { buffer.removeSubrange(..<start) }
@@ -169,42 +211,163 @@ public struct BuildLogParser: Sendable {
         var records: [BuildIssueRecord] = []
         for channel in [BuildLogChannel.standardOutput, .standardError, .system] {
             if let data = buffers[channel], !data.isEmpty {
-                records.append(contentsOf: parseLine(String(decoding: data, as: UTF8.self)))
+                records.append(contentsOf: parseLine(data))
             }
             buffers[channel] = nil
         }
-        if let pendingClassicError {
-            records.append(makeRecord(pendingClassicError))
-            self.pendingClassicError = nil
-        }
+        records.append(contentsOf: flushPending())
+        run = nil
         return records.sorted { $0.sequence < $1.sequence }
     }
 
-    private mutating func parseLine(_ rawLine: String) -> [BuildIssueRecord] {
-        let line = escapeControls(rawLine)
+    /// The issues in the log file that a tool wrote in its last run.
+    public mutating func readLogFile(_ data: Data) -> [BuildIssueRecord] {
+        isLogFile = true
+        defer { isLogFile = false }
+        return consume(data, channel: .system) + finish()
+    }
+
+    /// Records the issues that still waited for a line telling their place.
+    private mutating func flushPending() -> [BuildIssueRecord] {
+        let waiting = [pendingClassicError, pendingWarning].compactMap { $0 }
+        pendingClassicError = nil
+        pendingWarning = nil
+        return waiting.map { makeRecord($0) }
+    }
+
+    private mutating func parseLine(_ data: Data) -> [BuildIssueRecord] {
+        let line = Self.text(data)
+        guard let warning = pendingWarning else { return parse(line, data: data) }
+        pendingWarning = nil
+        guard line.hasPrefix("--line "), let place = bibliographyPlace(line.dropFirst(7)) else {
+            return [makeRecord(warning)] + parse(line, data: data)
+        }
+        return [makeRecord(PendingIssue(severity: warning.severity, message: warning.message, file: place.file, line: place.line, column: nil))]
+    }
+
+    private mutating func parse(_ line: String, data: Data) -> [BuildIssueRecord] {
+        if run != nil, !isWide, !line.hasPrefix("This is "), Self.width(data) > 80 { isWide = true }
+        let isFull = !isWide && Self.isFull(data)
+        let cutStart = cutLine
+        cutLine = nil
+        directory.read(line)
+        if let records = readRunBoundary(line, data: data, isFull: isFull) { return records }
+        if let records = readEcho(line, isFull: isFull) { return records }
+
         let locationFile = fileStack.last
-        updateFileStack(from: line)
+        updateFileStack(from: data, isFull: isFull)
 
         if let pendingClassicError {
+            guard isDiagnosticStart(line) else { return [] }
+            self.pendingClassicError = nil
+            return [makeRecord(pendingClassicError)] + parseFreshLine(line, locationFile: locationFile)
+        }
+        // TeX wraps its output at 79 columns, which can cut the path of a
+        // `file:line: message` in two or more pieces (R12M-20).
+        if let cutStart {
+            let joined = cutStart + data
+            let text = Self.text(joined)
+            if endRun(text) { return [] }
+            if !line.hasPrefix("./"), !line.hasPrefix("../"), let parsed = parseFileLineDiagnostic(text.trimmingCharacters(in: .whitespaces)) {
+                echo = .context
+                return [makeRecord(parsed)]
+            }
+            if isFull, joined.count < 79 * 4, !line.hasPrefix("!") {
+                cutLine = joined
+                return []
+            }
+        }
+        let records = parseFreshLine(line, locationFile: locationFile)
+        // Only a path is worth rejoining: any other line of this width is
+        // ordinary output, and gluing it to the next line would name its text
+        // as the file of that line's diagnostic.
+        if records.isEmpty, pendingClassicError == nil, pendingWarning == nil, isFull,
+           Self.startsLikePath(line[...]) || !line.contains(where: \.isWhitespace) && !"!<([{)".contains(line.first ?? "!") {
+            cutLine = data
+        }
+        return records
+    }
+
+    // MARK: - TeX runs
+
+    /// Follows which TeX run a line belongs to. Returns the records of a line
+    /// that starts or ends a program, nil for any other line.
+    private mutating func readRunBoundary(_ line: String, data: Data, isFull: Bool) -> [BuildIssueRecord]? {
+        if line.hasPrefix("INFO - This is Biber") || line.hasPrefix("This is ") && line.contains("BibTeX") {
+            run = nil
+            return flushPending()
+        }
+        // A TeX that starts inside a run belongs to it: TikZ externalization.
+        if run == nil, line.hasPrefix("This is "), line.contains("TeX, Version ") {
+            let waiting = flushPending()
+            run = []
+            fileStack = []
+            parenthesisStack = []
+            cutOpening = nil
+            echo = .none
+            return waiting
+        }
+        guard line.hasPrefix(Self.transcript) else { return nil }
+        let waiting = flushPending()
+        if !endRun(line), isFull { cutLine = data }
+        return waiting
+    }
+
+    private static let transcript = "Transcript written on "
+
+    /// `Transcript written on main.log.` ends a run: what an earlier run of the
+    /// same document said no longer holds.
+    /// shortcut: two documents of one name count as one unless latexmk names
+    /// their folders; read `make`'s and the shell's folder changes if that matters.
+    private mutating func endRun(_ line: String) -> Bool {
+        guard line.hasPrefix(Self.transcript), line.hasSuffix(".") else { return false }
+        echo = .none
+        if let issues = run {
+            let name = line.dropFirst(Self.transcript.count).dropLast().trimmingCharacters(in: ["\""])
+            superseded.formUnion(finishedRuns.updateValue(issues, forKey: directory.url(for: name).path) ?? [])
+            run = nil
+        }
+        return true
+    }
+
+    // MARK: - The document's own text
+
+    /// The records of a line that echoes the document, nil for any other line.
+    private mutating func readEcho(_ line: String, isFull: Bool) -> [BuildIssueRecord]? {
+        switch echo {
+        case .none:
+            return nil
+        case .boxStart:
+            // A box prints a font, a box in it, a rule, math or a space first.
+            guard line.isEmpty || line.hasPrefix("[]") || "\\|$ ".contains(line.first ?? "x") && !line.hasPrefix(" (") else {
+                echo = .none
+                return nil
+            }
+            echo = isFull ? .boxRest : .none
+            return []
+        case .boxRest:
+            // Unless the text just filled its line, and TeX went on with a page or an error.
+            let isPage = line.hasPrefix("[") && line.dropFirst().first?.isNumber == true
+            let isRest = !isPage && !line.hasPrefix("!") && parseFileLineDiagnostic(line) == nil
+            echo = isRest && isFull ? .boxRest : .none
+            return isRest ? [] : nil
+        case .context:
             if let sourceLine = classicLineNumber(in: line) {
-                self.pendingClassicError = nil
-                return [makeRecord(PendingIssue(
-                    severity: pendingClassicError.severity,
-                    message: pendingClassicError.message,
-                    file: pendingClassicError.file,
-                    line: sourceLine,
-                    column: nil
-                ))]
+                echo = .contextEnd
+                guard let error = pendingClassicError else { return [] }
+                pendingClassicError = nil
+                return [makeRecord(PendingIssue(severity: error.severity, message: error.message, file: error.file, line: sourceLine, column: nil))]
             }
-            if isDiagnosticStart(line) {
-                self.pendingClassicError = nil
-                var result = [makeRecord(pendingClassicError)]
-                result.append(contentsOf: parseFreshLine(line, locationFile: locationFile))
-                return result
-            }
+            // The macros and arguments the error is in, on two lines each, or Lua's traceback.
+            return line.hasPrefix("<") || line.hasPrefix("\\") || line.hasPrefix("    ") || line.hasPrefix("\t") ? [] : nil
+        case .contextEnd:
+            let isRest = line.hasPrefix("    ")
+            echo = isLogFile && isRest ? .help : .none
+            return isRest ? [] : nil
+        case .help:
+            if line.isEmpty { echo = .none }
             return []
         }
-        return parseFreshLine(line, locationFile: locationFile)
     }
 
     private mutating func parseFreshLine(
@@ -212,26 +375,42 @@ public struct BuildLogParser: Sendable {
         locationFile: String?
     ) -> [BuildIssueRecord] {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let previousLine = unreportedLine
+        unreportedLine = ""
         guard !trimmed.isEmpty else { return [] }
 
         if let parsed = parseFileLineDiagnostic(trimmed) {
+            echo = .context
             return [makeRecord(parsed)]
         }
-        if trimmed.hasPrefix("!") {
-            let message = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+        // LuaTeX names the Lua code, not the place it stands at, and goes on
+        // behind the file it just opened or closed.
+        let lua = trimmed.range(of: "[\\directlua]:")
+        if trimmed.hasPrefix("!") || lua != nil {
+            let message = lua.map { String(trimmed[$0.lowerBound...]) } ?? String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
             guard !message.isEmpty else { return [] }
             pendingClassicError = PendingIssue(
                 severity: .error,
                 message: message,
-                file: locationFile,
+                file: lua == nil ? locationFile : fileStack.last,
                 line: nil,
                 column: nil
             )
+            echo = .context
             return []
         }
+        if let issues = parseBibTeXError(trimmed, previousLine: previousLine) ?? parseBiberLine(trimmed) {
+            return issues.map { makeRecord($0) }
+        }
         if let diagnostic = parseToolDiagnostic(trimmed, locationFile: locationFile) {
+            if trimmed.hasPrefix("Warning--") {
+                pendingWarning = diagnostic
+                return []
+            }
+            if trimmed.contains("full \\hbox") { echo = .boxStart }
             return [makeRecord(diagnostic)]
         }
+        unreportedLine = trimmed
         return []
     }
 
@@ -247,13 +426,14 @@ public struct BuildLogParser: Sendable {
                 search = afterColon
                 continue
             }
-            let file = String(line[..<colon])
-            guard !file.isEmpty, let lineNumber = Int(line[afterColon..<digitsEnd]), lineNumber > 0 else {
+            var messageStart = line.index(after: digitsEnd)
+            let file = line[..<colon]
+            guard let lineNumber = Int(line[afterColon..<digitsEnd]), lineNumber > 0,
+                  Self.isFileName(file, isSpaced: line[messageStart...].first?.isWhitespace == true) else {
                 search = afterColon
                 continue
             }
 
-            var messageStart = line.index(after: digitsEnd)
             var column: Int?
             var columnEnd = messageStart
             while columnEnd < line.endIndex, line[columnEnd].isNumber {
@@ -268,7 +448,7 @@ public struct BuildLogParser: Sendable {
             return PendingIssue(
                 severity: severity(for: message),
                 message: message,
-                file: normalizedDisplayPath(file),
+                file: normalizedDisplayPath(String(file)),
                 line: lineNumber,
                 // TeX/latexmk `file:line:column:` diagnostics are 1-based;
                 // editor jumps and underline ranges use 0-based columns.
@@ -278,10 +458,89 @@ public struct BuildLogParser: Sendable {
         return nil
     }
 
+    /// Whether `text`, in front of `:<line>:`, names a file. A date and time, a
+    /// clock time or an address with a port does not (R12M-11).
+    private static func isFileName(_ text: Substring, isSpaced: Bool) -> Bool {
+        if let scheme = text.range(of: "://"), text[..<scheme.lowerBound].count > 1 { return false }
+        let name = text[(text.lastIndex { $0 == "/" || $0 == "\\" }.map { text.index(after: $0) } ?? text.startIndex)...]
+        if let dot = name.lastIndex(of: "."), isExtension(name[name.index(after: dot)...]) { return true }
+        // `Makefile:3: *** missing separator.`
+        return isSpaced && name.first?.isLetter == true && text.last != "]" && !text.contains(where: \.isWhitespace)
+    }
+
+    private static func isExtension(_ text: Substring) -> Bool {
+        text.first?.isLetter == true && text.allSatisfy { $0.isLetter || $0.isNumber || "_-~".contains($0) }
+    }
+
+    private static func startsLikePath(_ text: Substring) -> Bool {
+        let path = text.first == "\"" ? text.dropFirst() : text
+        return path.hasPrefix("/") || path.hasPrefix("./") || path.hasPrefix("../")
+            || path.first?.isLetter == true && (path.dropFirst().hasPrefix(":/") || path.dropFirst().hasPrefix(":\\"))
+    }
+
+    // MARK: - BibTeX and biber
+
+    /// `3 of file refs.bib`, behind BibTeX's `---line ` or `--line `.
+    private func bibliographyPlace(_ text: Substring) -> (file: String?, line: Int)? {
+        guard let separator = text.range(of: " of file "), let line = Int(text[..<separator.lowerBound]), line > 0 else { return nil }
+        return (normalizedDisplayPath(String(text[separator.upperBound...])), line)
+    }
+
+    /// BibTeX's errors: `message---line 3 of file refs.bib`, the message on the
+    /// line before when nothing stands in front of the dashes (R12M-19).
+    private func parseBibTeXError(_ line: String, previousLine: String) -> [PendingIssue]? {
+        if let dashes = line.range(of: "---while reading file ") {
+            return [PendingIssue(severity: .error, message: String(line[..<dashes.lowerBound]), file: nil, line: nil, column: nil)]
+        }
+        guard let dashes = line.range(of: "---line ", options: .backwards), let place = bibliographyPlace(line[dashes.upperBound...]) else { return nil }
+        var message = String(line[..<dashes.lowerBound])
+        // A place in the style's code: the line before names the entry at fault.
+        let isInStyle = message == "while executing"
+        if isInStyle || message.isEmpty { message = previousLine }
+        // Without one, the line before was an issue of its own.
+        guard !message.isEmpty else { return [] }
+        return [PendingIssue(severity: .error, message: message, file: isInStyle ? nil : place.file, line: isInStyle ? nil : place.line, column: nil)]
+    }
+
+    /// Biber's `ERROR - …` and `WARN - …`, as printed, as in its `.blg` file and
+    /// as latexmk repeats them. Their places are in a temporary copy of the
+    /// `.bib` file that biber read last (R12M-19).
+    private mutating func parseBiberLine(_ line: String) -> [PendingIssue]? {
+        var text = line[...]
+        for repeated in ["Biber error: ", "Biber warning: "] where text.hasPrefix(repeated) { text = text.dropFirst(repeated.count) }
+        if text.hasPrefix("["), let origin = text.range(of: "> ") { text = text[origin.upperBound...] }
+        if text.hasPrefix("INFO - ") {
+            for reading in ["INFO - Looking for bibtex file '", "INFO - Found BibTeX data source '"] where text.hasPrefix(reading) {
+                biberSource = normalizedDisplayPath(String(text.dropFirst(reading.count).prefix { $0 != "'" }))
+            }
+            return []
+        }
+        let isError = text.hasPrefix("ERROR - ")
+        guard isError || text.hasPrefix("WARN - ") else { return nil }
+        var message = text.dropFirst(isError ? 8 : 7)
+        var file: String?
+        var sourceLine: Int?
+        let subsystem = "BibTeX subsystem: "
+        if message.hasPrefix(subsystem), let separator = message.range(of: ", line ") {
+            let copy = String(message[..<separator.lowerBound].dropFirst(subsystem.count))
+            let rest = message[separator.upperBound...]
+            let digits = rest.prefix { $0.isNumber }
+            file = biberCopies[copy] ?? biberSource
+            biberCopies[copy] = file
+            sourceLine = file == nil ? nil : Int(digits).flatMap { $0 > 0 ? $0 : nil }
+            message = rest.dropFirst(digits.count + 2)
+        } else if let named = message.range(of: " in file '") {
+            file = normalizedDisplayPath(String(message[named.upperBound...].prefix { $0 != "'" }))
+        }
+        return [PendingIssue(severity: isError ? .error : .warning, message: String(message), file: file, line: sourceLine, column: nil)]
+    }
+
     private func parseToolDiagnostic(
         _ line: String,
         locationFile: String?
     ) -> PendingIssue? {
+        // What a package says about itself, and to nobody else.
+        if isLogFile, line.contains(" Info: ") || ["Package: ", "File: ", "Document Class: "].contains(where: line.hasPrefix) { return nil }
         let lower = line.lowercased()
         let severity: BuildIssueSeverity?
         if lower.hasPrefix("warning--") || lower.contains(" warning:") || lower.hasPrefix("warning:") || lower.contains("warning (file") || BuildIssueRecord.badBoxes.contains(where: { lower.contains($0) }) {
@@ -333,6 +592,7 @@ public struct BuildLogParser: Sendable {
 
     private mutating func makeRecord(_ pending: PendingIssue) -> BuildIssueRecord {
         defer { nextSequence += 1 }
+        run?.append(nextSequence)
         return BuildIssueRecord(
             sequence: nextSequence,
             severity: pending.severity,
@@ -343,28 +603,30 @@ public struct BuildLogParser: Sendable {
         )
     }
 
-    private mutating func updateFileStack(from line: String) {
+    private mutating func updateFileStack(from data: Data, isFull: Bool) {
+        let bytes = cutOpening.map { $0 + data } ?? data
+        cutOpening = nil
+        let line = Self.text(bytes)
         var index = line.startIndex
         while index < line.endIndex {
             let character = line[index]
             if character == "(" {
                 let start = line.index(after: index)
-                var cursor = start
-                var fileEnd: String.Index?
-                while cursor < line.endIndex, line[cursor] != ")", line[cursor] != "(" {
-                    cursor = line.index(after: cursor)
-                    if isTeXFileToken(String(line[start..<cursor])) {
-                        fileEnd = cursor
-                        break
-                    }
+                let name = Self.openedFile(in: line[start...])
+                if isFull, name.isOpen, bytes.count < 79 * 4, Self.startsLikePath(line[start...]) {
+                    // The name goes on in the next line. The same parenthesis,
+                    // in bytes: TeX can cut inside a character.
+                    let count = line[...index].utf8.count { $0 == 0x28 }
+                    let openings = bytes.indices.filter { bytes[$0] == 0x28 }
+                    cutOpening = Data(bytes[openings[count - 1]...])
+                    return
                 }
-                let token = fileEnd.map { String(line[start..<$0]) }
-                let isFile = token != nil
-                parenthesisStack.append(isFile)
-                if let token {
-                    fileStack.append(normalizedDisplayPath(token) ?? token)
+                parenthesisStack.append(name.end != nil)
+                if let end = name.end {
+                    let path = line[start..<end].trimmingCharacters(in: ["\""])
+                    fileStack.append(normalizedDisplayPath(path) ?? path)
                 }
-                index = fileEnd ?? start
+                index = name.end ?? start
                 continue
             }
             if character == ")", let openedFile = parenthesisStack.popLast(), openedFile {
@@ -374,19 +636,55 @@ public struct BuildLogParser: Sendable {
         }
     }
 
-    private func isTeXFileToken(_ token: String) -> Bool {
-        let lower = token.lowercased()
-        return lower.hasSuffix(".tex") || lower.hasSuffix(".sty") || lower.hasSuffix(".cls") || lower.hasSuffix(".bib") || lower.hasSuffix(".idx")
+    /// Where the file name at the start of `text`, behind a `(`, ends: nil when
+    /// none is there. `isOpen` when the line ends before the name surely does.
+    private static func openedFile(in text: Substring) -> (end: String.Index?, isOpen: Bool) {
+        // LuaTeX quotes a name with a space.
+        if text.first == "\"" {
+            let end = text.dropFirst().firstIndex(of: "\"").map { text.index(after: $0) }
+            return (end, end == nil)
+        }
+        // The common sources, whatever else is in the name or behind it.
+        var letters: [Character] = []
+        var index = text.startIndex
+        while index < text.endIndex, text[index] != "(", text[index] != ")" {
+            letters = letters.suffix(3) + [Character(text[index].lowercased())]
+            index = text.index(after: index)
+            if [".tex", ".sty", ".cls", ".bib", ".idx"].contains(String(letters)) { return (index, false) }
+        }
+        // Any other `path.extension` in front of what TeX prints behind a name.
+        // Folder names may hold a space or a pair of parentheses: `ch (1)/a.tikz`.
+        var depth = 0, hasFolder = false, isPlain = true
+        var dot: String.Index?
+        index = text.startIndex
+        let limit = text.index(text.startIndex, offsetBy: 1024, limitedBy: text.endIndex) ?? text.endIndex
+        while index < limit {
+            let character = text[index]
+            if " ()[]{}<>".contains(character) {
+                if let dot, isPlain || hasFolder, isExtension(text[text.index(after: dot)..<index]) { return (index, false) }
+                dot = nil
+                isPlain = false
+                if character == "(" { depth += 1 }
+                if character == ")" {
+                    guard depth > 0 else { return (nil, false) }
+                    depth -= 1
+                }
+            } else if character == "/" || character == "\\" {
+                hasFolder = true
+                dot = nil
+            } else if character == "." {
+                dot = index
+            }
+            index = text.index(after: index)
+        }
+        guard limit == text.endIndex else { return (nil, false) }
+        if let dot, isPlain || hasFolder, isExtension(text[text.index(after: dot)...]) { return (text.endIndex, true) }
+        return (nil, true)
     }
 
     private func normalizedDisplayPath(_ path: String?) -> String? {
         guard let path, !path.isEmpty else { return nil }
-        let candidate: URL
-        if path.hasPrefix("/") {
-            candidate = URL(fileURLWithPath: path).standardizedFileURL
-        } else {
-            candidate = workingDirectory.appendingPathComponent(path).standardizedFileURL
-        }
+        let candidate = directory.url(for: path)
         let rootPath = projectRoot.path == "/" ? "/" : projectRoot.path + "/"
         guard candidate.path == projectRoot.path || candidate.path.hasPrefix(rootPath) else {
             return path
@@ -395,7 +693,20 @@ public struct BuildLogParser: Sendable {
         return String(candidate.path.dropFirst(rootPath.count))
     }
 
-    private func escapeControls(_ text: String) -> String {
+    /// Whether TeX may have cut `line` here: pdfTeX writes 79 bytes to a line,
+    /// XeTeX 79 characters, and LuaTeX up to 80 bytes, never half a character.
+    private static func isFull(_ line: Data) -> Bool {
+        (77...80).contains(line.count) || width(line) == 79
+    }
+
+    /// Characters in a line longer than any TeX cuts by bytes.
+    private static func width(_ line: Data) -> Int {
+        line.count > 80 ? String(decoding: line, as: UTF8.self).unicodeScalars.count : line.count
+    }
+
+    private static func text(_ line: Data) -> String {
+        let text = String(decoding: line, as: UTF8.self)
+        guard text.unicodeScalars.contains(where: { $0.value < 0x20 && $0 != "\t" || $0.value == 0x7F }) else { return text }
         var escaped = ""
         for scalar in text.unicodeScalars {
             if scalar.value < 0x20 && scalar != "\t" || scalar.value == 0x7F {
@@ -413,5 +724,37 @@ public struct BuildLogParser: Sendable {
         let file: String?
         let line: Int?
         let column: Int?
+    }
+}
+
+/// The folder a command's log names relative paths from.
+struct LogDirectory: Sendable {
+    private let projectRoot: URL
+    private let launch: URL
+    private(set) var current: URL
+
+    init(projectRoot: URL, current: URL, launch: URL? = nil) {
+        self.projectRoot = projectRoot.standardizedFileURL
+        self.current = current.standardizedFileURL
+        self.launch = (launch ?? current).standardizedFileURL
+    }
+
+    func url(for path: String) -> URL {
+        (path.hasPrefix("/") ? URL(fileURLWithPath: path) : current.appendingPathComponent(path)).standardizedFileURL
+    }
+
+    /// With `-cd` latexmk says when it changes to a document's folder and back.
+    mutating func read(_ line: String) {
+        guard line.hasPrefix("Latexmk: ") else { return }
+        let change = "Latexmk: Changing directory to "
+        if line.hasPrefix(change) {
+            let path = String(line.dropFirst(change.count).dropFirst().dropLast())
+            current = launch
+            let folder = url(for: path)
+            // A full path outside the project is one on an SSH device.
+            if !path.hasPrefix("/") || (folder.path + "/").hasPrefix(projectRoot.path + "/") { current = folder }
+        } else if line.hasPrefix("Latexmk: Undoing directory change") {
+            current = launch
+        }
     }
 }

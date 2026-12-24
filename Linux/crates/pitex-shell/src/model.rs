@@ -8590,6 +8590,7 @@ impl WorkspaceModel {
         match event {
             BuildEvent::Log(entry) => append_build_log(&mut self.build_log_text, &entry.text),
             BuildEvent::Issue(record) => self.build_issues.push(record),
+            BuildEvent::IssuesReplaced(issues) => self.build_issues = issues,
             BuildEvent::Lifecycle(_) | BuildEvent::StageStarted { .. } => {}
         }
     }

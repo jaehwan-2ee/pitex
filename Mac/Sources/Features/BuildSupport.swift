@@ -1744,6 +1744,10 @@ extension WorkspaceModel {
         case let .issue(record):
             pendingBuildIssues.append(record)
             scheduleLogFlush()
+        case let .issuesReplaced(issues):
+            // R12M-10: what an earlier LaTeX run said and the last one did not.
+            pendingBuildIssues = []
+            buildIssues = issues
         case .lifecycle, .stageStarted:
             break
         }
