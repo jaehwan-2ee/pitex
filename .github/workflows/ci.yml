@@ -920,8 +920,8 @@ jobs:
       - name: Paste line breaks and Alt keys in the real text fields
         run: GSK_RENDERER=cairo cargo test -p pitex-shell --lib symbol_insert_tests -- --ignored --nocapture --test-threads=1
         working-directory: Windows
-      - name: A saved file keeps its access list and attributes
-        run: cargo test -p document-session-core --test session a_saved_file_keeps
+      - name: Saves keep the access list and attributes, and leave no temporary file
+        run: cargo test -p document-session-core --test session a_save
         working-directory: Windows
       - name: Bibliography import domain and curl requests
         run: |

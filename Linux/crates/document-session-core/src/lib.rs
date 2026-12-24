@@ -1106,6 +1106,8 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
             return Err(classified);
         }
     };
+    #[cfg(windows)]
+    let own_list = access_list(&temporary);
     let result = (|| {
         {
             use std::io::Write;
@@ -1132,7 +1134,14 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
     })();
     // A rename consumed the temporary name; after a hard link or a failure
     // it is still there.
-    let _ = std::fs::remove_file(&temporary);
+    let _removed = std::fs::remove_file(&temporary);
+    // The copied list may let the user write but not delete. Whoever made a
+    // file may always change its list, so it gets its first one back.
+    #[cfg(windows)]
+    if let (Err(_), Some(mut list)) = (_removed, own_list) {
+        set_access_list(&temporary, &mut list);
+        let _ = std::fs::remove_file(&temporary);
+    }
     result
 }
 
@@ -1280,29 +1289,46 @@ fn adopt_attributes(options: &mut std::fs::OpenOptions, destination: &Path) {
 /// leaves no file there; the rename that follows this has no such moment.
 #[cfg(windows)]
 fn copy_access_list(temporary: &Path, destination: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Security::{
-        GetFileSecurityW, SetFileSecurityW, DACL_SECURITY_INFORMATION, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ,
+    use windows_sys::Win32::Security::{SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ};
+    let Some(mut list) = access_list(destination).filter(|theirs| access_list(temporary).as_ref() != Some(theirs)) else {
+        return;
     };
-    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
-    // A self-relative security descriptor, aligned as its header wants.
-    let read = |path: &Path| -> Option<Vec<u32>> {
-        let path = wide(path);
-        let mut size = 0;
-        unsafe { GetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, std::ptr::null_mut(), 0, &mut size) };
-        let mut descriptor = vec![0u32; (size as usize).div_ceil(4)];
-        let read = unsafe {
-            GetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, descriptor.as_mut_ptr().cast(), size, &mut size)
-        };
-        (read != 0 && size > 0).then_some(descriptor)
-    };
-    let Some(mut descriptor) = read(destination).filter(|theirs| read(temporary).as_ref() != Some(theirs)) else { return };
     // The control word is the header's second half. Entries that came from the
     // folder stay marked as inherited only when the request bit goes with them.
-    if (descriptor[0] >> 16) as u16 & SE_DACL_AUTO_INHERITED != 0 {
-        descriptor[0] |= u32::from(SE_DACL_AUTO_INHERIT_REQ) << 16;
+    if (list[0] >> 16) as u16 & SE_DACL_AUTO_INHERITED != 0 {
+        list[0] |= u32::from(SE_DACL_AUTO_INHERIT_REQ) << 16;
     }
-    unsafe { SetFileSecurityW(wide(temporary).as_ptr(), DACL_SECURITY_INFORMATION, descriptor.as_mut_ptr().cast()) };
+    set_access_list(temporary, &mut list);
+}
+
+/// The path for the two calls below, which take one of over 260 characters
+/// only in its `\\?\` form.
+#[cfg(windows)]
+fn security_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+/// The access list of `path` in a self-relative security descriptor, aligned
+/// as its header wants.
+#[cfg(windows)]
+fn access_list(path: &Path) -> Option<Vec<u32>> {
+    use windows_sys::Win32::Security::{GetFileSecurityW, DACL_SECURITY_INFORMATION};
+    let path = security_path(path);
+    let mut size = 0;
+    unsafe { GetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, std::ptr::null_mut(), 0, &mut size) };
+    let mut list = vec![0u32; (size as usize).div_ceil(4)];
+    let read = unsafe {
+        GetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, list.as_mut_ptr().cast(), size, &mut size)
+    };
+    (read != 0 && size > 0).then_some(list)
+}
+
+#[cfg(windows)]
+fn set_access_list(path: &Path, list: &mut [u32]) {
+    use windows_sys::Win32::Security::{SetFileSecurityW, DACL_SECURITY_INFORMATION};
+    unsafe { SetFileSecurityW(security_path(path).as_ptr(), DACL_SECURITY_INFORMATION, list.as_mut_ptr().cast()) };
 }
 
 /// Copies the ACL and the `user.*` attributes, best effort: a filesystem

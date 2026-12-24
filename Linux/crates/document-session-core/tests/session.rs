@@ -784,11 +784,16 @@ mod access_list {
         text.encode_wide().chain([0]).collect()
     }
 
+    // Only the `\\?\` form of a path may have more than 260 characters.
+    fn wide_path(path: &Path) -> Vec<u16> {
+        wide(std::fs::canonicalize(path).unwrap().as_os_str())
+    }
+
     pub fn set(path: &Path, text: &str) {
         let mut descriptor = std::ptr::null_mut();
         unsafe {
             assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(text.as_ref()).as_ptr(), 1, &mut descriptor, std::ptr::null_mut()), 0);
-            assert_ne!(SetFileSecurityW(wide(path.as_os_str()).as_ptr(), DACL_SECURITY_INFORMATION, descriptor), 0);
+            assert_ne!(SetFileSecurityW(wide_path(path).as_ptr(), DACL_SECURITY_INFORMATION, descriptor), 0);
         }
     }
 
@@ -796,7 +801,7 @@ mod access_list {
         let mut descriptor = [0u32; 1024];
         let (mut text, mut length, mut size) = (std::ptr::null_mut(), 0, 0);
         unsafe {
-            assert_ne!(GetFileSecurityW(wide(path.as_os_str()).as_ptr(), DACL_SECURITY_INFORMATION, descriptor.as_mut_ptr().cast(), 4096, &mut size), 0);
+            assert_ne!(GetFileSecurityW(wide_path(path).as_ptr(), DACL_SECURITY_INFORMATION, descriptor.as_mut_ptr().cast(), 4096, &mut size), 0);
             assert_ne!(ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor.as_mut_ptr().cast(), 1, DACL_SECURITY_INFORMATION, &mut text, &mut length), 0);
             String::from_utf16_lossy(std::slice::from_raw_parts(text, length as usize)).trim_end_matches('\0').to_owned()
         }
@@ -810,7 +815,9 @@ mod access_list {
 fn a_saved_file_keeps_its_access_list_and_attributes() {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const HIDDEN: u32 = 0x2;
-    let root = temp_root();
+    // Deep enough for the temporary file's path to pass 260 characters.
+    let root = temp_root().join("a shared folder ".repeat(12).trim_end());
+    std::fs::create_dir(&root).unwrap();
     let file = root.join("referee.tex");
     std::fs::OpenOptions::new().write(true).create_new(true).attributes(HIDDEN).open(&file).unwrap();
     let from_folder = access_list::of(&file);
@@ -832,6 +839,22 @@ fn a_saved_file_keeps_its_access_list_and_attributes() {
     AtomicDocumentStore::replace_bytes(b"new", &new).unwrap();
     assert_eq!(access_list::of(&new), from_folder);
     assert_eq!(entry_names(&root).len(), 2, "{:?}", entry_names(&root));
+}
+
+/// A shared folder whose users write each other's files but delete only their
+/// own: the save cannot take the file's name, and leaves nothing behind.
+#[cfg(windows)]
+#[test]
+fn a_save_that_may_not_replace_the_file_leaves_no_temporary() {
+    let root = temp_root();
+    let file = root.join("main.tex");
+    std::fs::write(&file, "theirs").unwrap();
+    // Everyone reads and writes, without the right to delete.
+    access_list::set(&file, "D:P(A;;0x1201bf;;;WD)");
+    access_list::set(&root, "D:P(A;;0x1201bf;;;WD)(A;OICIIO;FA;;;CO)");
+    let saved = AtomicDocumentStore::replace_bytes(b"mine", &file);
+    access_list::set(&root, "D:P(A;OICI;FA;;;WD)");
+    assert_eq!(entry_names(&root), ["main.tex"], "{saved:?}");
 }
 
 #[test]
