@@ -977,6 +977,10 @@ jobs:
       - name: Remote sync core (OpenSSH/bsdtar path logic)
         run: cargo test -p remote-core
         working-directory: Windows
+      # Only a file system that ignores letter case can show it.
+      - name: Open tabs follow a case-only rename on disk
+        run: cargo test -p pitex-shell --lib a_case_only_rename_on_disk
+        working-directory: Windows
       - uses: Vampire/setup-wsl@v7
         with:
           distribution: Ubuntu-24.04
