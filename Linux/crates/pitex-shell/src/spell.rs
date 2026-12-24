@@ -324,6 +324,11 @@ pub fn document_language(tag: Option<String>, setting: String) -> String {
     if available { tag } else { String::new() }
 }
 
+/// Whether the English dictionary loads and tells a typo from a word: what
+/// the release checks of the Windows bundle ask of a copy of it.
+pub fn finds_a_typo() -> bool {
+    with_speller("en_US", |speller| speller.dict.check("sentence") && !speller.dict.check("sentense")).unwrap_or(false)
+}
 
 mod enchant {
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -363,7 +368,69 @@ mod enchant {
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
         let file: Vec<u16> = "libenchant-2-2.dll".encode_utf16().chain([0]).collect();
         let handle = LoadLibraryW(file.as_ptr());
-        (!handle.is_null()).then_some(move |name: &[u8]| GetProcAddress(handle, name.as_ptr()).map(|f| f as *mut c_void))
+        let symbol = move |name: &[u8]| GetProcAddress(handle, name.as_ptr()).map(|f| f as *mut c_void);
+        if handle.is_null() {
+            return None;
+        }
+        if let (Some(look), Some(set), Some(prefix)) =
+            (symbol(b"enchant_get_conf_dirs\0"), symbol(b"enchant_set_prefix_dir\0"), prefix(handle))
+        {
+            // R12W-08: Enchant reads its own path in the system's code page
+            // and uses it as UTF-8, so under `C:\Users\홍길동` it found no
+            // provider. The first call that needs a folder works that prefix
+            // out and would replace ours, so it comes first.
+            let look: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(look);
+            let set: unsafe extern "C" fn(*const c_char) = std::mem::transmute(set);
+            look();
+            set(prefix.as_ptr());
+        }
+        Some(symbol)
+    }
+
+    /// The folder over the `bin` that holds the DLL, in UTF-8.
+    #[cfg(windows)]
+    unsafe fn prefix(dll: *mut c_void) -> Option<CString> {
+        use std::os::windows::ffi::OsStringExt;
+        let mut path = [0u16; 32768];
+        let length = windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(dll, path.as_mut_ptr(), path.len() as u32);
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&path[..length as usize]));
+        CString::new(path.parent()?.parent()?.to_str()?).ok()
+    }
+
+    /// Runs a call in which Hunspell opens its dictionary or Enchant the
+    /// personal word list. They hand a UTF-8 path to C functions, which on
+    /// Windows read it in the system's code page, except under a UTF-8 locale
+    /// (Windows 10 1803 or later).
+    #[cfg(windows)]
+    fn with_utf8_paths<R>(call: impl FnOnce() -> R) -> R {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        const PER_THREAD: c_int = 1;
+        const LC_CTYPE: c_int = 2;
+        unsafe {
+            let runtime = GetModuleHandleW(windows_sys::w!("ucrtbase.dll"));
+            let (Some(configure), Some(locale)) =
+                (GetProcAddress(runtime, b"_configthreadlocale\0".as_ptr()), GetProcAddress(runtime, b"setlocale\0".as_ptr()))
+            else {
+                return call();
+            };
+            let configure: unsafe extern "C" fn(c_int) -> c_int = std::mem::transmute(configure);
+            let locale: unsafe extern "C" fn(c_int, *const c_char) -> *const c_char = std::mem::transmute(locale);
+            let mode = configure(PER_THREAD);
+            let current = locale(LC_CTYPE, std::ptr::null());
+            let before = (!current.is_null()).then(|| CStr::from_ptr(current).to_owned());
+            locale(LC_CTYPE, b".UTF8\0".as_ptr().cast());
+            let result = call();
+            if let Some(before) = before {
+                locale(LC_CTYPE, before.as_ptr());
+            }
+            configure(mode);
+            result
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn with_utf8_paths<R>(call: impl FnOnce() -> R) -> R {
+        call()
     }
 
     unsafe fn load() -> Option<Library> {
@@ -407,7 +474,14 @@ mod enchant {
             let tag = CString::new(tag).ok()?;
             LIBRARY.with(|library| {
                 let library = library.as_ref()?;
-                let dict = unsafe { (library.request_dict)(library.broker, tag.as_ptr()) };
+                let dict = with_utf8_paths(|| unsafe {
+                    let dict = (library.request_dict)(library.broker, tag.as_ptr());
+                    if !dict.is_null() {
+                        // Enchant reads the personal words at the first check.
+                        (library.dict_check)(dict, b"0".as_ptr().cast(), 1);
+                    }
+                    dict
+                });
                 // Lazily: an eager `Dict(null)` would be dropped and freed.
                 (!dict.is_null()).then(|| Dict(dict))
             })
@@ -447,7 +521,7 @@ mod enchant {
         pub fn add(&self, word: &str) {
             LIBRARY.with(|library| {
                 if let Some(add) = library.as_ref().and_then(|l| l.dict_add) {
-                    unsafe { add(self.0, word.as_ptr().cast(), word.len() as isize) };
+                    with_utf8_paths(|| unsafe { add(self.0, word.as_ptr().cast(), word.len() as isize) });
                 }
             });
         }
@@ -531,6 +605,50 @@ mod tests {
         assert_eq!(words.iter().map(|r| &source[r.clone()]).collect::<Vec<_>>(), ["sentense"]);
         assert!(dictionary_available("en_US"));
         assert!(!dictionary_available("xx_NOPE"));
+    }
+
+    /// R12W-08: Pitex installed for the user 홍길동. A copy of this test and of
+    /// Enchant runs there, and learns a word that a second run still knows.
+    /// Needs Enchant with an en_US dictionary on `PATH`; skips otherwise.
+    #[cfg(windows)]
+    #[test]
+    fn the_dictionary_loads_from_a_folder_outside_the_code_page() {
+        const RESULT: &str = "PITEX_TEST_SPELLING_RESULT";
+        if let Some(result) = std::env::var_os(RESULT) {
+            let known = with_underline_speller("en_US", |speller| speller.dict.check("Kullbackian"));
+            learn("Kullbackian");
+            std::fs::write(result, format!("{} {known:?}", finds_a_typo())).unwrap();
+            return;
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let files = ["bin/libenchant-2-2.dll", "lib/enchant-2/enchant_hunspell.dll", "share/hunspell/en_US.aff", "share/hunspell/en_US.dic"];
+        let installed = std::env::split_paths(&path)
+            .filter_map(|folder| Some(folder.parent()?.to_path_buf()))
+            .find(|prefix| files.iter().all(|file| prefix.join(file).is_file()));
+        let Some(installed) = installed else { return eprintln!("skipped: no Enchant with an en_US dictionary") };
+        let root = std::env::temp_dir().join(format!("pitex-홍길동-{}", crate::model::uuid_v4()));
+        for file in files {
+            let copy = root.join(file);
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::copy(installed.join(file), copy).unwrap();
+        }
+        let exe = root.join("bin/pitex.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let result = root.join("result");
+        let run = || {
+            let _ = std::fs::remove_file(&result);
+            let output = std::process::Command::new(&exe)
+                .args(["--exact", "spell::tests::the_dictionary_loads_from_a_folder_outside_the_code_page"])
+                .env(RESULT, &result)
+                .env("ENCHANT_CONFIG_DIR", root.join("설정"))
+                .output()
+                .unwrap();
+            std::fs::read_to_string(&result).unwrap_or_else(|_| String::from_utf8_lossy(&output.stderr).into_owned())
+        };
+        std::fs::create_dir_all(root.join("설정")).unwrap();
+        let runs = [run(), run()];
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(runs, ["true Some(false)", "true Some(true)"]);
     }
 
     /// Needs the Enchant 2 runtime and an en_US dictionary; skips otherwise.

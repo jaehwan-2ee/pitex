@@ -394,6 +394,7 @@ jobs:
             mingw-w64-ucrt-x86_64-hicolor-icon-theme
             mingw-w64-ucrt-x86_64-enchant
             mingw-w64-ucrt-x86_64-hunspell-en
+            mingw-w64-ucrt-x86_64-vulkan-loader
             mingw-w64-ucrt-x86_64-nsis
             zip
       # B2: after setup-msys2 — the job's default shell is `msys2 {0}`, which
@@ -480,6 +481,17 @@ jobs:
           $decoder = Start-Process -FilePath $app -WorkingDirectory $env:RUNNER_TEMP -PassThru -Wait
           Remove-Item Env:PITEX_RUNTIME_SMOKE_ICON
           if ($decoder.ExitCode -ne 0) { throw "Bundled SVG decoder failed: $($decoder.ExitCode)" }
+          # R12W-08: the dictionary loads for the user 홍길동 too, whose folder
+          # this code page has no letters for.
+          $hangul = Join-Path $env:RUNNER_TEMP (-join [char[]](0xD64D, 0xAE38, 0xB3D9))
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE "Windows\dist\$bundle") $hangul -Recurse
+          $env:PITEX_RUNTIME_SMOKE_SPELLING = '1'
+          $spelling = Start-Process -FilePath (Join-Path $hangul "bin\$binary") -WorkingDirectory $env:RUNNER_TEMP -PassThru -Wait
+          Remove-Item Env:PITEX_RUNTIME_SMOKE_SPELLING
+          if ($spelling.ExitCode -ne 0) { throw "No typo found from a folder with a Hangul name: $($spelling.ExitCode)" }
+          # R12W-09: ssh asks this helper when the user has no askpass program.
+          $answer = Start-Process -FilePath $helper -ArgumentList '"Enter passphrase for key:"' -PassThru -Wait
+          if ($answer.ExitCode -eq 0) { throw 'The preview helper did not refuse a passphrase question' }
           $project = Join-Path $env:RUNNER_TEMP "$bundle-portable-preview-project"
           $output = Join-Path $env:RUNNER_TEMP "$bundle-portable-preview-output"
           New-Item -ItemType Directory -Force -Path $project | Out-Null

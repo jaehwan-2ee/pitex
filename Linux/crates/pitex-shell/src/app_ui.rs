@@ -2467,6 +2467,9 @@ impl AppState {
         });
         crate::workspace_tree::install_editor_drop_target(editor.view());
         crate::workspace_tree::install_editor_image_paste(editor.view());
+        if cfg!(windows) {
+            install_paste_line_break(editor.view());
+        }
 
         // Track selection → editor_selection + agent attachment chip.
         let buffer = editor.buffer().clone();
@@ -10697,8 +10700,17 @@ pub(crate) fn without_altgr(state: gdk::ModifierType, consumed: gdk::ModifierTyp
     }
 }
 
+/// Whether Ctrl, Alt or Super makes this key press a command, not text. GTK's
+/// other input methods leave such a key alone; the one for Windows types the
+/// character Windows sends with it, `f` for Alt+F (R12W-06).
+pub(crate) fn is_command_key(state: gdk::ModifierType, consumed: gdk::ModifierType) -> bool {
+    without_altgr(state, consumed).intersects(
+        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK,
+    )
+}
+
 /// The modifiers the layout used for the key press `keys` is handling.
-fn consumed_modifiers(keys: &gtk4::EventControllerKey) -> gdk::ModifierType {
+pub(crate) fn consumed_modifiers(keys: &gtk4::EventControllerKey) -> gdk::ModifierType {
     keys.current_event()
         .and_then(|event| event.downcast::<gdk::KeyEvent>().ok())
         .map_or(gdk::ModifierType::empty(), |event| event.consumed_modifiers())
@@ -10806,6 +10818,47 @@ fn install_altgr_keys(window: &impl IsA<gtk4::Widget>) {
         }
     });
     window.add_controller(keys);
+}
+
+/// Keeps Alt+letter out of every text field of every window, the editor's
+/// included. A key that gets as far as the field is no shortcut of the app,
+/// and GTK would type it (`is_command_key`). Keys with Ctrl alone pass: they
+/// are the field's own shortcuts, and Windows sends no letter with them.
+fn install_alt_key_guards() {
+    let windows = gtk4::Window::toplevels();
+    windows.connect_items_changed(|windows, at, _, added| {
+        for window in (at..at + added).filter_map(|i| windows.item(i).and_downcast::<gtk4::Window>()) {
+            window.connect_focus_widget_notify(|window| {
+                if let Some(focus) = gtk4::prelude::GtkWindowExt::focus(window) {
+                    guard_alt_keys(&focus);
+                }
+            });
+        }
+    });
+}
+
+/// Once per text field; the terminal is none and sorts its keys itself.
+fn guard_alt_keys(field: &gtk4::Widget) {
+    const NAME: &str = "pitex-alt-keys";
+    let text = field.is::<gtk4::TextView>() || field.is::<gtk4::Text>();
+    if !text || key_controllers(field).any(|keys| keys.name().as_deref() == Some(NAME)) {
+        return;
+    }
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_name(Some(NAME));
+    // GtkSourceView offers the key to the input method in this phase, the
+    // other fields later; the controller added last runs first.
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    keys.connect_key_pressed(|keys, key, _, state| {
+        let alt = state.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
+        let command = alt && is_command_key(state, consumed_modifiers(keys));
+        if command && key.to_unicode().is_some_and(|ch| !ch.is_control()) {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    field.add_controller(keys);
 }
 
 /// Shift+Return in the editor runs the build — an `EventControllerKey` on
@@ -10924,6 +10977,75 @@ fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) -> g
             buffer.insert(at, line_break);
         }
     })
+}
+
+/// R12W-11: on Windows GTK turns every line break of copied text into LF, so
+/// there pasted and dropped text takes the document's own. Elsewhere the text
+/// arrives as it was copied, and stays so.
+fn install_paste_line_break(view: &sourceview5::View) {
+    view.connect_paste_clipboard(|view| {
+        view.stop_signal_emission_by_name("paste-clipboard");
+        paste_with_line_break(view, &view.clipboard(), None);
+    });
+    let middle = gtk4::GestureClick::new();
+    middle.set_button(gdk::BUTTON_MIDDLE);
+    middle.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    middle.connect_pressed(|gesture, _, x, y| {
+        let Ok(view) = gesture.widget().downcast::<sourceview5::View>() else { return };
+        if !view.settings().is_gtk_enable_primary_paste() {
+            return;
+        }
+        gesture.set_state(gtk4::EventSequenceState::Claimed);
+        view.grab_focus();
+        let (x, y) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
+        let at = view.iter_at_location(x, y).unwrap_or_else(|| {
+            let (mut end, _top) = view.line_at_y(y);
+            if !end.ends_line() {
+                end.forward_to_line_end();
+            }
+            end
+        });
+        paste_with_line_break(&view, &view.primary_clipboard(), Some(&at));
+    });
+    view.add_controller(middle);
+
+    // GtkTextView's own drop target holds the text while the view inserts it.
+    let controllers = view.observe_controllers();
+    let drop = (0..controllers.n_items())
+        .filter_map(|i| controllers.item(i).and_downcast::<gtk4::DropTarget>())
+        .find(|drop| drop.formats().is_some_and(|formats| formats.contains_type(glib::Type::STRING)));
+    let Some(drop) = drop.map(|drop| drop.downgrade()) else { return };
+    let buffer = view.buffer();
+    let handler = buffer.connect_insert_text(move |buffer, at, text| {
+        let dropped = drop.upgrade().and_then(|drop| drop.value()).and_then(|value| value.get::<String>().ok());
+        if dropped.as_deref() != Some(text) {
+            return;
+        }
+        let converted = with_line_break(text, document_line_break(buffer));
+        if converted != text {
+            buffer.stop_signal_emission_by_name("insert-text");
+            buffer.insert(at, &converted);
+        }
+    });
+    compat::disconnect_with_view(view, &buffer, handler);
+}
+
+/// GTK's own paste, from a private clipboard that holds the converted text:
+/// one undo step, which replaces the selection.
+fn paste_with_line_break(view: &sourceview5::View, clipboard: &gdk::Clipboard, at: Option<&gtk4::TextIter>) {
+    let (view, buffer) = (view.clone(), view.buffer());
+    let at = at.map(|at| buffer.create_mark(None, at, false));
+    clipboard.read_text_async(gio::Cancellable::NONE, move |text| {
+        if let Ok(Some(text)) = text {
+            let converted = glib::Object::builder::<gdk::Clipboard>().property("display", view.display()).build();
+            converted.set_text(&with_line_break(&text, document_line_break(&buffer)));
+            let at = at.as_ref().map(|mark| buffer.iter_at_mark(mark));
+            buffer.paste_clipboard(&converted, at.as_ref(), view.is_editable());
+        }
+        if let Some(mark) = at {
+            buffer.delete_mark(&mark);
+        }
+    });
 }
 
 /// Plain Return on an `\item` line continues (or, when empty, ends) the
@@ -12921,6 +13043,23 @@ fn startup_args(args: impl IntoIterator<Item = std::ffi::OsString>, cwd: &Path) 
         .collect()
 }
 
+/// Where Windows started Pitex, for a terminal without a project:
+/// `build_window` leaves that folder.
+pub(crate) static LAUNCH_FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// R12W-02: Explorer starts Pitex in the folder of the document it opens, and
+/// Windows looks for programs named without a path in the current folder. That
+/// must not be one that came with a project. Not in `run`: on Windows GIO
+/// reads the command line itself and resolves the files on it against the
+/// current folder, just before it asks for the window.
+fn leave_launch_folder() {
+    let Ok(folder) = std::env::current_dir() else { return };
+    let system = std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("System32"));
+    if dirs::home_dir().into_iter().chain(system).any(|folder| std::env::set_current_dir(folder).is_ok()) {
+        let _ = LAUNCH_FOLDER.set(folder);
+    }
+}
+
 pub fn run(app_version: &str) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut args = match startup_args(std::env::args_os(), &cwd) {
@@ -13026,6 +13165,9 @@ fn window_running() -> bool {
 }
 
 fn build_window(app: &adw::Application, app_version: &str) {
+    if cfg!(windows) {
+        leave_launch_folder();
+    }
     // Channel: worker threads → main context dispatch. The std mpsc receiver
     // blocks on its worker and dispatches only arriving messages onto GTK.
     // The Rc<RefCell<AppState>> remains main-thread-only.
@@ -13041,6 +13183,9 @@ fn build_window(app: &adw::Application, app_version: &str) {
     state.borrow_mut().language = lang;
     LANG.with(|l| l.set(lang));
     STATE.with(|s| *s.borrow_mut() = Some(state.clone()));
+    if cfg!(windows) {
+        install_alt_key_guards();
+    }
     crate::window_ipc::listen();
     state.borrow_mut().install_agent_config_watch();
 
@@ -17730,6 +17875,8 @@ mod symbol_insert_tests {
         toggle_comment_refuses_a_hidden_or_read_only_editor();
         format_result_skips_a_hidden_editor();
         what_the_editor_inserts_breaks_lines_as_the_document_does();
+        what_is_pasted_on_windows_breaks_lines_as_the_document_does();
+        alt_and_a_letter_stay_out_of_every_text_field_on_windows();
     }
 
     /// R11W-11: Return, Wrap in Environment and Insert Table in a CRLF file.
@@ -17765,6 +17912,77 @@ mod symbol_insert_tests {
         typed.set(true);
         source.insert_at_cursor("\n");
         assert_eq!(content(), "a\nb\n");
+    }
+
+    /// R12W-11: GTK for Windows hands over `x\ny` for a copied `x\r\ny`.
+    fn what_is_pasted_on_windows_breaks_lines_as_the_document_does() {
+        let (state, _column) = workspace("one\r\ntwo");
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        let (view, buffer) = (editor.view(), editor.buffer().clone());
+        if cfg!(not(windows)) {
+            install_paste_line_break(view);
+        }
+        let shows = |label: &str, expected: &str| {
+            drive_until(label, || editor.text() != "one\r\ntwo");
+            assert_eq!(editor.text(), expected, "{label}");
+            buffer.undo();
+            assert_eq!(editor.text(), "one\r\ntwo", "{label}: one undo step");
+        };
+        view.clipboard().set_text("x\ny\n");
+        buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(3));
+        view.emit_by_name::<()>("paste-clipboard", &[]);
+        shows("paste over a selection", "x\r\ny\r\n\r\ntwo");
+
+        buffer.place_cursor(&buffer.end_iter());
+        view.primary_clipboard().set_text("x\ny");
+        let controllers = view.observe_controllers();
+        let middle = (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i).and_downcast::<gtk4::GestureClick>())
+            .find(|click| click.button() == gdk::BUTTON_MIDDLE)
+            .expect("middle click");
+        view.settings().set_gtk_enable_primary_paste(true);
+        middle.emit_by_name::<()>("pressed", &[&1i32, &0f64, &0f64]);
+        shows("middle click past the end of a line", "onex\r\ny\r\ntwo");
+    }
+
+    /// R12W-06: GTK's input method for Windows types the letter of Alt+F.
+    fn alt_and_a_letter_stay_out_of_every_text_field_on_windows() {
+        use glib::translate::IntoGlib;
+        install_alt_key_guards();
+        let (state, column) = workspace("ab");
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        let (search, note) = (gtk4::SearchEntry::new(), gtk4::TextView::new());
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        content.append(&column);
+        content.append(&search);
+        content.append(&note);
+        let window = gtk4::Window::builder().child(&content).build();
+        window.present();
+        for field in [editor.view().upcast_ref::<gtk4::Widget>(), search.upcast_ref(), note.upcast_ref(), editor.view().upcast_ref()] {
+            field.grab_focus();
+            let focus = gtk4::prelude::GtkWindowExt::focus(&window).expect("a focused field");
+            assert!(focus == *field || focus.is_ancestor(field));
+            // The first to run: in the capture phase, and first in GTK's list.
+            // GtkSourceView's own offers the key to the input method there.
+            let guards: Vec<_> = key_controllers(&focus).map(|keys| keys.name().as_deref() == Some("pitex-alt-keys")).collect();
+            assert_eq!((guards[0], guards.iter().filter(|guard| **guard).count()), (true, 1), "{}", focus.type_());
+            let guard = key_controllers(&focus).next().unwrap();
+            assert_eq!(guard.propagation_phase(), gtk4::PropagationPhase::Capture);
+            let (alt, shift) = (gdk::ModifierType::ALT_MASK, gdk::ModifierType::SHIFT_MASK);
+            for (key, state, kept) in [
+                (gdk::Key::f, alt, true),
+                (gdk::Key::Cyrillic_ef, alt | shift, true),
+                (gdk::Key::f, gdk::ModifierType::SUPER_MASK, true),
+                (gdk::Key::F, shift, false),
+                (gdk::Key::c, gdk::ModifierType::CONTROL_MASK, false),
+                (gdk::Key::BackSpace, alt, false),
+                (gdk::Key::Left, alt, false),
+            ] {
+                let stopped = guard.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &state]);
+                assert_eq!(stopped, kept, "{key:?} {state:?}");
+            }
+        }
+        window.destroy();
     }
 
     /// A glyph click puts the command into the document at the caret, not
@@ -19420,6 +19638,28 @@ mod altgr_tests {
         // one whose Backspace has a Ctrl+Alt level.
         assert_eq!(without_altgr(altgr, gdk::ModifierType::empty()), altgr);
         assert_eq!(without_altgr(CTRL, altgr), CTRL);
+    }
+
+    /// R12W-06: Alt+Q types nothing, on a German layout either, where GTK
+    /// reports Ctrl and Alt as consumed for Q whatever is held: AltGr+Q is `@`.
+    #[test]
+    fn alt_makes_a_letter_a_command_and_altgr_does_not() {
+        use gdk::ModifierType as M;
+        let (none, altgr) = (M::empty(), M::CONTROL_MASK | M::ALT_MASK);
+        for (state, consumed, command) in [
+            (none, none, false),
+            (M::SHIFT_MASK | M::LOCK_MASK, M::SHIFT_MASK, false),
+            (M::ALT_MASK, none, true),
+            (M::ALT_MASK, altgr, true),
+            (M::ALT_MASK | M::SHIFT_MASK, altgr | M::SHIFT_MASK, true),
+            (M::CONTROL_MASK, altgr, true),
+            (M::SUPER_MASK, none, true),
+            (altgr, none, true),
+            (altgr, altgr, false),
+            (altgr | M::SHIFT_MASK, altgr | M::SHIFT_MASK, false),
+        ] {
+            assert_eq!(is_command_key(state, consumed), command, "{state:?} {consumed:?}");
+        }
     }
 }
 
@@ -22451,6 +22691,28 @@ mod startup_args_tests {
         // No folder to resolve a relative name against: refused, not guessed.
         let relative = std::ffi::OsString::from_vec(b"c\xFF.tex".to_vec());
         assert!(startup_args(["pitex".into(), relative], Path::new("")).is_err());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod launch_folder_tests {
+    use super::*;
+
+    /// R12W-02: Pitex leaves the project folder Explorer started it in; the
+    /// terminal of a window without a project still starts there.
+    #[test]
+    fn pitex_leaves_the_folder_it_was_started_in() {
+        let project = std::env::temp_dir().join(format!("pitex-launch-{}", crate::model::uuid_v4()));
+        std::fs::create_dir(&project).unwrap();
+        let before = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&project).unwrap();
+        leave_launch_folder();
+        let now = std::env::current_dir().unwrap();
+        std::env::set_current_dir(before).unwrap();
+        // Windows removes no folder that is some process's current one.
+        std::fs::remove_dir(&project).unwrap();
+        assert_eq!(now, dirs::home_dir().unwrap());
+        assert_eq!(LAUNCH_FOLDER.get(), Some(&project));
     }
 }
 

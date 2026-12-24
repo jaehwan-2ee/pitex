@@ -3,6 +3,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(windows)]
+    ignore_dlls_in_the_current_folder();
     configure_runtime_environment();
     #[cfg(windows)]
     if let Some(icon) = std::env::var_os("PITEX_RUNTIME_SMOKE_ICON") {
@@ -14,9 +16,32 @@ fn main() {
             }
         }
     }
+    #[cfg(windows)]
+    if std::env::var_os("PITEX_RUNTIME_SMOKE_SPELLING").is_some() {
+        std::process::exit(if pitex_shell::spell::finds_a_typo() { 0 } else { 2 });
+    }
     std::process::exit(pitex_shell::run(pitex_shell::identity::app_version(
         env!("CARGO_PKG_VERSION"),
     )));
+}
+
+/// R12W-02: a DLL loaded by name alone, as the terminal does with the optional
+/// `conpty.dll`, was also looked for in the current folder: for a document
+/// opened from Explorer, the folder of a project someone else may have made.
+/// A folder given to `SetDllDirectoryW` takes that one's place, and the system
+/// folder is searched anyway. Pitex's own folder and `PATH` still are too.
+#[cfg(windows)]
+fn ignore_dlls_in_the_current_folder() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        fn SetDllDirectoryW(path: *const u16) -> i32;
+    }
+    let mut system = [0u16; 260];
+    unsafe {
+        GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32);
+        SetDllDirectoryW(system.as_ptr());
+    }
 }
 
 /// The bundled layout keeps DLLs in `bin/` beside the exe; GLib/GdkPixbuf
@@ -180,6 +205,35 @@ mod runtime_tests {
             bundled_runtime_environment(&runtime.0),
             vec![("GSETTINGS_SCHEMA_DIR", schemas), ("GDK_PIXBUF_MODULE_FILE", pixbuf_cache)]
         );
+    }
+
+    /// R12W-02: `conpty.dll` beside a project's `main.tex` was loaded.
+    #[cfg(windows)]
+    #[test]
+    fn a_dll_in_the_current_folder_is_not_loaded_by_name() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+            fn FreeLibrary(module: *mut std::ffi::c_void) -> i32;
+        }
+        let loads = |name: &str| unsafe {
+            let module = LoadLibraryW(name.encode_utf16().chain([0]).collect::<Vec<_>>().as_ptr());
+            !module.is_null() && FreeLibrary(module) != 0
+        };
+        let project = RuntimeDirectory::new();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        for name in ["pitex-planted-1.dll", "pitex-planted-2.dll"] {
+            std::fs::copy(system.join("version.dll"), project.0.join(name)).unwrap();
+        }
+        let before = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&project.0).unwrap();
+        let without = loads("pitex-planted-1.dll");
+        super::ignore_dlls_in_the_current_folder();
+        let with = loads("pitex-planted-2.dll");
+        std::env::set_current_dir(before).unwrap();
+        assert!(without, "the current folder is searched unless told otherwise");
+        assert!(!with);
+        assert!(loads("version.dll"), "system folders are still searched");
     }
 
     /// R11W-04: what a program started later inherits.

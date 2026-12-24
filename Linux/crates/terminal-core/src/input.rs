@@ -151,6 +151,7 @@ pub fn encode_key(key: Key, mods: Modifiers, modes: KeyModes) -> Option<Vec<u8>>
                 vec![c as u8]
             }
         }
+        Key::Backspace if mods.alt => b"\x1b\x7f".to_vec(),
         Key::Backspace => vec![0x7f],
         Key::Tab if mods.shift => b"\x1b[Z".to_vec(),
         Key::Tab => vec![b'\t'],
@@ -338,6 +339,8 @@ mod tests {
     fn editing_keys() {
         let modes = KeyModes::default();
         assert_eq!(encode_key(Key::Backspace, NONE, modes).unwrap(), b"\x7f");
+        // R12W-06: readline and PSReadLine delete the word before the caret.
+        assert_eq!(encode_key(Key::Backspace, ALT, modes).unwrap(), b"\x1b\x7f");
         assert_eq!(encode_key(Key::Tab, NONE, modes).unwrap(), b"\t");
         assert_eq!(encode_key(Key::Tab, SHIFT, modes).unwrap(), b"\x1b[Z");
         assert_eq!(encode_key(Key::Enter, NONE, modes).unwrap(), b"\r");

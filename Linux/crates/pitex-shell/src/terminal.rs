@@ -274,6 +274,7 @@ impl EmbeddedTerminal {
     /// fires synchronously — same outcome as the VTE path's callback.
     pub fn spawn_shell(&self, dir: Option<&Path>, on_result: impl Fn(bool) + 'static) {
         let shell = Self::shell();
+        let dir = dir.or_else(|| crate::app_ui::LAUNCH_FOLDER.get().map(|folder| folder.as_path()));
         let unc = Self::cmd_unc_directory(dir);
         let (cell_w, cell_h) = self.inner.cell.get();
         // Before the first allocation there is no measured size — spawn at
@@ -283,7 +284,7 @@ impl EmbeddedTerminal {
         } else {
             (80, 24)
         };
-        let result = self.inner.session.borrow_mut().spawn(terminal_core::SpawnOptions {
+        let result = shell.and_then(|shell| self.inner.session.borrow_mut().spawn(terminal_core::SpawnOptions {
             shell: Some(shell),
             working_directory: dir.filter(|_| unc.is_none()).map(|d| d.to_path_buf()),
             env: vec![
@@ -295,7 +296,7 @@ impl EmbeddedTerminal {
             rows,
             cell_width: cell_w as u16,
             cell_height: cell_h as u16,
-        });
+        }));
         match result {
             Ok(()) => {
                 self.inner.alive.set(true);
@@ -331,18 +332,23 @@ impl EmbeddedTerminal {
         }
     }
 
-    fn shell() -> terminal_core::Shell {
+    fn shell() -> std::io::Result<terminal_core::Shell> {
         #[cfg(unix)]
         {
-            terminal_core::default_shell()
+            Ok(terminal_core::default_shell())
         }
         #[cfg(windows)]
         {
             match crate::settings::Preferences::standard().string("customShellExecutable") {
                 Some(prog) if !prog.trim().is_empty() => {
-                    terminal_core::Shell::new(quoted_shell_program(prog.trim()), Vec::new())
+                    let system = std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("System32"));
+                    let path = std::env::var_os("PATH").unwrap_or_default();
+                    let folders: Vec<_> = system.into_iter().chain(std::env::split_paths(&path)).collect();
+                    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+                    let program = shell_program(prog.trim(), &folders, &extensions)?;
+                    Ok(terminal_core::Shell::new(program, Vec::new()))
                 }
-                _ => terminal_core::default_shell(),
+                _ => Ok(terminal_core::default_shell()),
             }
         }
     }
@@ -746,7 +752,8 @@ impl Inner {
         keyval: gdk::Key,
         state: gdk::ModifierType,
     ) -> glib::Propagation {
-        if let Some(ev) = ctl.current_event() {
+        let command = cfg!(windows) && crate::app_ui::is_command_key(state, crate::app_ui::consumed_modifiers(ctl));
+        if let Some(ev) = ctl.current_event().filter(|_| !command) {
             if self.im.filter_keypress(&ev) {
                 return glib::Propagation::Stop;
             }
@@ -1825,9 +1832,60 @@ fn quoted_shell_program(program: &str) -> String {
     }
 }
 
+/// The `customShellExecutable` setting as the terminal library wants it.
+/// R12W-02: Windows looks for a program named without a folder where Pitex
+/// was started, a project someone else made, before it looks on `PATH`. So it
+/// is found here, in the absolute ones of `folders` only.
+#[cfg(any(windows, test))]
+fn shell_program(setting: &str, folders: &[std::path::PathBuf], extensions: &str) -> std::io::Result<String> {
+    let program = quoted_shell_program(setting);
+    let (name, arguments) =
+        program.strip_prefix('"').and_then(|rest| rest.split_once('"')).unwrap_or((program.as_str(), ""));
+    if name.contains(['\\', '/', ':']) {
+        return Ok(program);
+    }
+    // CreateProcess starts these; the rest of PATHEXT are scripts.
+    let runs = |extension: &&str| [".com", ".exe", ".bat", ".cmd"].contains(&extension.to_ascii_lowercase().as_str());
+    let names: Vec<String> = match Path::new(name).extension() {
+        Some(_) => vec![name.to_string()],
+        None => extensions.split(';').filter(runs).map(|extension| format!("{name}{extension}")).collect(),
+    };
+    folders
+        .iter()
+        .filter(|folder| folder.is_absolute())
+        .flat_map(|folder| names.iter().map(|name| folder.join(name)))
+        // `metadata` cannot read the aliases of Store apps (`pwsh.exe`).
+        .find(|file| std::fs::symlink_metadata(file).is_ok_and(|meta| !meta.is_dir()))
+        .map(|file| format!("\"{}\"{arguments}", file.display()))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{name} is not on PATH")))
+}
+
 #[cfg(test)]
 mod shell_program_tests {
-    use super::quoted_shell_program;
+    use super::{quoted_shell_program, shell_program};
+
+    /// R12W-02: a `powershell.exe` that came with a project was run.
+    #[test]
+    fn a_shell_named_without_a_folder_is_found_on_path_only() {
+        let root = std::env::temp_dir().join(format!("pitex-shell-{}", crate::model::uuid_v4()));
+        let (system, tools) = (root.join("System32"), root.join("tools"));
+        for (folder, name) in [(&system, "wsl.exe"), (&tools, "wsl.exe"), (&tools, "pwsh.EXE"), (&tools, "zsh.js"), (&tools, "nu.cmd")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        let folders = [system.clone(), "".into(), ".".into(), tools.clone()];
+        let find = |setting: &str| shell_program(setting, &folders, ".COM;.EXE;.CMD;.JS").ok();
+        let at = |folder: &std::path::Path, name: &str| Some(format!("\"{}\"", folder.join(name).display()));
+        // The last one is in the folder the tests run in.
+        let found = ["wsl.exe", "pwsh", "nu", "zsh", "Cargo.toml"].map(find);
+        let with_arguments = find("\"wsl\" -d Ubuntu");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, [at(&system, "wsl.exe"), at(&tools, "pwsh.EXE"), at(&tools, "nu.CMD").filter(|_| cfg!(windows)), None, None]);
+        assert_eq!(with_arguments, at(&system, "wsl.EXE").map(|program| program + " -d Ubuntu").filter(|_| cfg!(windows)));
+        // A path stays as it is, wherever it leads.
+        assert_eq!(find(r"C:\Program Files\Git\bin\bash.exe").as_deref(), Some(r#""C:\Program Files\Git\bin\bash.exe""#));
+        assert_eq!(find(r#""C:\Git\bin\bash.exe" --login"#).as_deref(), Some(r#""C:\Git\bin\bash.exe" --login"#));
+    }
 
     #[test]
     fn a_shell_path_with_a_space_is_quoted_once() {

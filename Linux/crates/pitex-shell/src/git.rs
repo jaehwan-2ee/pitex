@@ -129,8 +129,10 @@ where
 }
 
 /// `git args` in `dir` that cannot wait on a terminal: git prompts no one
-/// there, and on Unix it runs in a session of its own, so neither git nor
-/// ssh has a terminal to ask on, as when Pitex starts from the desktop. A
+/// there. On Unix it runs in a session of its own, so neither git nor ssh
+/// has a terminal to ask on, as when Pitex starts from the desktop. On
+/// Windows the hidden console is one, and Windows' own ssh.exe would wait on
+/// it for good: `ssh_prompt_environment` sends its questions elsewhere. A
 /// missing credential fails at once; askpass programs, credential helpers
 /// and the user's ssh command still work.
 fn local_git_command(dir: &Path, args: &[String]) -> Command {
@@ -153,8 +155,23 @@ fn local_git_command(dir: &Path, args: &[String]) -> Command {
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command.envs(ssh_prompt_environment(std::env::var_os("SSH_ASKPASS"), std::env::current_exe().ok()));
     }
     command
+}
+
+/// R12W-09: makes ssh ask through the user's askpass program and never on the
+/// console. Without one, the bundled preview helper stands in: it takes only
+/// options, so it refuses every question at once and shows no window.
+#[cfg(any(windows, test))]
+fn ssh_prompt_environment(
+    askpass: Option<std::ffi::OsString>,
+    pitex: Option<PathBuf>,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    let refuses = || pitex.map(|exe| exe.with_file_name("pitex-preview.exe").into_os_string());
+    let mut environment = vec![("SSH_ASKPASS_REQUIRE", "force".into())];
+    environment.extend(askpass.filter(|program| !program.is_empty()).or_else(refuses).map(|program| ("SSH_ASKPASS", program)));
+    environment
 }
 
 fn local_git_output(dir: &Path, args: &[String]) -> Result<GitOutput, String> {
@@ -3785,6 +3802,24 @@ mod tests {
             model.git_commit_files.get(&commit.full_hash).map(Vec::as_slice),
             Some(&[GitCommitFile { path: "main.tex".into(), kind: GitChangeKind::Added }][..])
         );
+    }
+
+    /// R12W-09: Windows' ssh.exe waited for an answer on the hidden console.
+    #[test]
+    fn ssh_on_windows_asks_a_program_that_refuses_unless_the_user_has_one() {
+        let bin = std::path::Path::new("bundle").join("bin");
+        let environment = |askpass: Option<&str>| ssh_prompt_environment(askpass.map(Into::into), Some(bin.join("pitex.exe")));
+        let force = ("SSH_ASKPASS_REQUIRE", "force".into());
+        let refuses = ("SSH_ASKPASS", bin.join("pitex-preview.exe").into_os_string());
+        assert_eq!(environment(None), [force.clone(), refuses.clone()]);
+        assert_eq!(environment(Some("")), [force.clone(), refuses]);
+        assert_eq!(environment(Some(r"C:\tools\askpass.exe")), [force, ("SSH_ASKPASS", r"C:\tools\askpass.exe".into())]);
+        #[cfg(windows)]
+        {
+            let command = local_git_command(Path::new("."), &[]);
+            let set: Vec<_> = command.get_envs().filter_map(|(name, value)| Some((name.to_str()?, value?))).collect();
+            assert!(set.contains(&("SSH_ASKPASS_REQUIRE", "force".as_ref())), "{set:?}");
+        }
     }
 
     /// Pitex started from a terminal: a push whose ssh would ask for a
