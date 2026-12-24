@@ -267,8 +267,9 @@ fn a_host_with_a_remote_command_still_runs_commands() {
     assert!(terminal.contains("'-o' 'RemoteCommand=none'"), "{terminal}");
 }
 
-/// What ssh says last is why it failed: not the first line of a changed
-/// host key's warning box or of a login banner.
+/// What ssh or the device says last is why a command failed: not the first
+/// line of a changed host key's warning box or of a login banner, nor the
+/// line tar closes with (R12M-33).
 #[cfg(unix)]
 #[test]
 fn an_ssh_failure_names_its_reason() {
@@ -285,10 +286,14 @@ fn an_ssh_failure_names_its_reason() {
                   ***************************************************\n\
                   alice@lab: Permission denied (publickey).\n";
     let plain = "ssh: connect to host lab port 22: Connection refused\n";
-    for (index, (stderr, reason)) in [
-        (changed_key, "Host key verification failed."),
-        (banner, "alice@lab: Permission denied (publickey)."),
-        (plain, "ssh: connect to host lab port 22: Connection refused"),
+    let full = "*  University cluster. Authorised use only.  *\nmkdir: cannot create directory 'x': Disk quota exceeded\n";
+    let tar = "tar: a.tex: Cannot open: Permission denied\ntar: Exiting with failure status due to previous errors\n";
+    for (index, (status, stderr, reason)) in [
+        (255, changed_key, "Could not connect over SSH: Host key verification failed."),
+        (255, banner, "Could not connect over SSH: alice@lab: Permission denied (publickey)."),
+        (255, plain, "Could not connect over SSH: ssh: connect to host lab port 22: Connection refused"),
+        (1, full, "mkdir: cannot create directory 'x': Disk quota exceeded"),
+        (2, tar, "tar: a.tex: Cannot open: Permission denied"),
     ]
     .into_iter()
     .enumerate()
@@ -296,12 +301,12 @@ fn an_ssh_failure_names_its_reason() {
         let text = directory.join(&format!("stderr-{index}"));
         write(&text, stderr);
         let executable = directory.join(&format!("ssh-{index}"));
-        write_test_executable(&executable, &format!("#!/bin/sh\ncat {} >&2\nexit 255\n", SshClient::quote(text.to_str().unwrap())), 0o700);
+        write_test_executable(&executable, &format!("#!/bin/sh\ncat {} >&2\nexit {status}\n", SshClient::quote(text.to_str().unwrap())), 0o700);
         let mut client = SshClient::new(SshConnection::new("lab", "lab", None, None, None));
         client.ssh_executable = executable;
         client.control_directory = None;
         let client = transport(client);
-        assert_eq!(client.check().unwrap_err().to_string(), format!("Could not connect over SSH: {reason}"));
+        assert_eq!(client.check().unwrap_err().to_string(), reason);
     }
 }
 

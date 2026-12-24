@@ -865,7 +865,7 @@ impl SshClient {
         };
         if result.status == 255 {
             return Err(SshError::Connection(
-                Self::last_line(&result.stderr_text())
+                Self::reason(&result.stderr_text())
                     .unwrap_or_else(|| "ssh exited with status 255".to_string()),
             ));
         }
@@ -884,7 +884,7 @@ impl SshClient {
         if result.status != 0 {
             return Err(SshError::Remote {
                 status: result.status,
-                message: Self::first_line(&result.stderr_text()).unwrap_or_default(),
+                message: Self::reason(&result.stderr_text()).unwrap_or_default(),
             });
         }
         Ok(result)
@@ -1083,20 +1083,15 @@ impl SshClient {
         Ok(result)
     }
 
-    fn first_line(text: &str) -> Option<String> {
-        split_newlines(text)
-            .into_iter()
-            .map(|line| line.trim().to_string())
-            .find(|line| !line.is_empty())
-    }
-
-    /// ssh prints why it failed last, after any login banner or warning box.
-    fn last_line(text: &str) -> Option<String> {
+    /// Why a command failed, from its stderr: the last line, after any login
+    /// banner or warning box ssh printed (R12M-33). GNU and BSD tar close
+    /// with a summary that names no reason.
+    fn reason(text: &str) -> Option<String> {
         split_newlines(text)
             .into_iter()
             .rev()
             .map(|line| line.trim().to_string())
-            .find(|line| !line.is_empty())
+            .find(|line| !line.is_empty() && !(line.starts_with("tar: ") && line.contains("previous errors")))
     }
 }
 
@@ -4061,7 +4056,7 @@ impl RemoteSync {
         if size == 0 {
             return Err(SshError::Remote {
                 status: result.status,
-                message: SshClient::first_line(&result.stderr_text())
+                message: SshClient::reason(&result.stderr_text())
                     .unwrap_or_else(|| "Download failed.".to_string()),
             });
         }
@@ -4232,7 +4227,7 @@ impl RemoteSync {
                 status => {
                     return Err(SshError::Remote {
                         status,
-                        message: SshClient::first_line(&hashed.stderr_text()).unwrap_or_default(),
+                        message: SshClient::reason(&hashed.stderr_text()).unwrap_or_default(),
                     })
                 }
             }

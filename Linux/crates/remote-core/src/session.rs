@@ -427,7 +427,7 @@ impl Session {
         let message = session.stderr_text();
         if status == 255 {
             return Err(SshError::Connection(
-                SshClient::last_line(&message).unwrap_or_else(|| "ssh exited with status 255".to_string()),
+                SshClient::reason(&message).unwrap_or_else(|| "ssh exited with status 255".to_string()),
             ));
         }
         Ok(None)
@@ -454,7 +454,7 @@ impl Session {
             let _ = child.kill();
             let _ = child.wait();
         }
-        SshClient::last_line(&self.stderr_text()).unwrap_or_else(|| "The connection closed.".to_string())
+        SshClient::reason(&self.stderr_text()).unwrap_or_else(|| "The connection closed.".to_string())
     }
 
     /// A no-op round trip within `PING_LIMIT`; a `cancel` stops it.
@@ -542,7 +542,7 @@ impl Session {
             None => client.run(DISPATCH, &arguments, None, None)?,
         };
         if result.status == 255 {
-            return Err(SshError::Connection(SshClient::last_line(&result.stderr_text()).unwrap_or_default()));
+            return Err(SshError::Connection(SshClient::reason(&result.stderr_text()).unwrap_or_default()));
         }
         Ok(result.status == 0)
     }
