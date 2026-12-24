@@ -552,4 +552,41 @@ final class RemoteRound12RegressionTests: XCTestCase {
         XCTAssertEqual(readText(file, in: fixture.remote), "one")
         XCTAssertEqual(readText(twin, in: fixture.remote), "two")
     }
+
+    /// A folder and a file whose Unicode form alone changed on the device
+    /// (`convmv`) are the ones synced before: an edit here goes into them,
+    /// not into a conflict and a second folder beside them.
+    func testANameRespelledOnTheDeviceTakesTheNextEdit() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let file = "장.tex", decomposed = file.decomposedStringWithCanonicalMapping
+        try put("a", "\(nfd)/main.tex", in: fixture.remote)
+        try put("b", decomposed, in: fixture.remote)
+        _ = try await fixture.sync.pull()
+        for (old, new) in [(nfd, nfc), (decomposed, file)] {
+            XCTAssertEqual(rename(fixture.remote.path + "/" + old, fixture.remote.path + "/" + new), 0)
+        }
+        let device = [Array(nfc.utf8), Array(file.utf8)].sorted { $0.lexicographicallyPrecedes($1) }
+        try XCTSkipIf(try names(in: fixture.remote) != device, "this volume holds both spellings as one")
+        _ = try await fixture.sync.pull()
+        try put("a2", "\(nfd)/main.tex", in: fixture.mirror.root)
+        try put("b2", decomposed, in: fixture.mirror.root)
+        let report = try await fixture.sync.push()
+        XCTAssertEqual(report.conflicts, [])
+        XCTAssertEqual(report.uploaded, ["\(nfc)/main.tex", file].sorted())
+        XCTAssertEqual(try names(in: fixture.remote), device)
+        XCTAssertEqual(readText("\(nfc)/main.tex", in: fixture.remote), "a2")
+        XCTAssertEqual(readText(file, in: fixture.remote), "b2")
+
+        // Renamed again, and the file edited here is gone there: the one
+        // conflict makes no folder under the old name either.
+        XCTAssertEqual(rename(fixture.remote.path + "/" + nfc, fixture.remote.path + "/" + nfd), 0)
+        XCTAssertEqual(unlink(fixture.remote.path + "/" + nfd + "/main.tex"), 0)
+        try put("a3", "\(nfd)/main.tex", in: fixture.mirror.root)
+        _ = try await fixture.sync.pull()
+        let last = try await fixture.sync.push()
+        XCTAssertEqual(last.conflicts, ["\(nfd)/main.tex"])
+        XCTAssertEqual(try names(in: fixture.remote), [Array(nfd.utf8), Array(file.utf8)])
+        XCTAssertEqual(readText("\(nfd)/main.tex", in: fixture.mirror.root), "a3")
+    }
 }

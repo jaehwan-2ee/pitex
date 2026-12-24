@@ -923,6 +923,17 @@ public actor RemoteSync {
         let (remote, listed, remoteDirectories) = try await remoteHashes()
         caseClashes = RemoteSyncRules.caseClashes(listed, foldsCase: foldsCase)
         conflicts = conflicts.filter { !RemoteSyncRules.isCaseClash($0.key, caseClashes) }
+        // A name that changed only its Unicode form on the device is the same
+        // key, and a Dictionary keeps the bytes it has: take the device's (R12M-14).
+        let names = Set(listed)
+        func respelled<Value>(_ map: [String: Value]) -> [String: Value] {
+            Dictionary(map.map { path, value in
+                guard !path.utf8.allSatisfy({ $0 < 0x80 }), !RemoteSyncRules.isCaseClash(path, caseClashes) else { return (path, value) }
+                return (names.firstIndex(of: path).map { names[$0] } ?? Self.spelling(of: path, directories: knownDeviceDirs), value)
+            }, uniquingKeysWith: { first, _ in first })
+        }
+        manifest = respelled(manifest)
+        conflicts = respelled(conflicts)
         var local: [String: String] = [:]
         for path in Set(remote.keys).union(manifest.keys).union(conflicts.keys) {
             if let hash = localHash(path) { local[path] = hash }
@@ -1860,7 +1871,9 @@ public actor RemoteSync {
             }
         }
         let unchanged = next.count == remoteStats.count && next.allSatisfy { path, entry in
-            remoteStats[path].map { $0.key == entry.key && $0.hash == entry.hash } ?? false
+            guard let index = remoteStats.index(forKey: path) else { return false }
+            let known = remoteStats[index]
+            return known.key.utf8.elementsEqual(path.utf8) && known.value.key == entry.key && known.value.hash == entry.hash
         }
         if !unchanged { remoteStats = next }
         for directory in directories { Self.recordDeviceDirs(of: directory + "/.", into: &deviceDirs) }
