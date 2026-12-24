@@ -4,7 +4,7 @@
 use super::{command_args, Entry};
 #[path = "bibliography_icu.rs"]
 mod bibliography_icu;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default, Debug)]
 pub(super) struct Xml {
     pub name: String,
@@ -196,6 +196,7 @@ pub(super) struct List {
     pub kind: String,
     pub locale: String,
     pub name_template: String,
+    pub unique_template: String,
     pub section: String,
 }
 #[derive(Clone, Default, Debug)]
@@ -270,6 +271,7 @@ pub(super) fn read(
                     kind: node.attr("type").into(),
                     locale: node.attr("sortlocale").into(),
                     name_template: node.attr("sortingnamekeytemplatename").into(),
+                    unique_template: node.attr("uniquenametemplatename").into(),
                     section: node.attr("section").into(),
                 });
             }
@@ -356,9 +358,19 @@ fn read_aux(
     text.push_str(&source[start..]);
     text.push('\n');
 }
+/// Text in composed form (NFC), or None without ICU.
+pub(super) fn compose(text: &str) -> Option<String> {
+    bibliography_icu::normalize(text, true).ok()
+}
+/// Biber writes the .bbl in the document's encoding; only UTF-8 holds every
+/// letter its accents decode to.
+pub(super) fn writes_utf8(root: &Xml) -> bool {
+    option(root, "biber", "output_encoding", None)
+        .map_or(true, |encoding| ["utf8", "utf-8"].contains(&encoding.to_lowercase().as_str()))
+}
 // Read actual emitted option scopes; per-entry data options take precedence.
-fn option(root: &Xml, component: &str, name: &str, entry: Option<&Entry>) -> Option<String> {
-    let mut value = None;
+fn option_node<'a>(root: &'a Xml, component: &str, name: &str, entry: Option<&Entry>) -> Option<&'a Xml> {
+    let mut found = None;
     for scope in ["global", entry.map(|e| e.kind.as_str()).unwrap_or("global")] {
         for options in root
             .children("options")
@@ -369,17 +381,580 @@ fn option(root: &Xml, component: &str, name: &str, entry: Option<&Entry>) -> Opt
                     .child("key")
                     .is_some_and(|key| key.text.trim() == name)
                 {
-                    value = option.child("value").map(|v| v.text.trim().to_string());
+                    found = Some(option);
                 }
             }
         }
     }
-    if let Some(entry) = entry {
-        if let Some(setting) = super::option_value(super::field(entry, "options"), name) {
-            value = Some(setting);
+    found
+}
+fn option(root: &Xml, component: &str, name: &str, entry: Option<&Entry>) -> Option<String> {
+    entry
+        .and_then(|entry| entry_options(entry, root).remove(name))
+        .or_else(|| option_node(root, component, name, entry)?.child("value").map(|v| v.text.trim().to_string()))
+}
+fn number(root: &Xml, name: &str, entry: &Entry, default: usize) -> usize {
+    option(root, "biblatex", name, Some(entry))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+fn flag(root: &Xml, name: &str, entry: &Entry, default: bool) -> bool {
+    boolean(option(root, "biblatex", name, Some(entry)), default)
+}
+fn entry_scope<'a>(root: &'a Xml, name: &str) -> Option<&'a Xml> {
+    root.children("optionscope")
+        .find(|scope| scope.attr("type") == "ENTRY")?
+        .children("option")
+        .find(|option| option.text.trim() == name)
+}
+/// The options field of an entry. The control file says which options stand for
+/// others, such as dataonly or maxnames.
+fn entry_options(entry: &Entry, root: &Xml) -> BTreeMap<String, String> {
+    let mut options = BTreeMap::new();
+    let field = super::field(entry, "options");
+    if field.is_empty() {
+        return options;
+    }
+    for setting in super::split_top(field, ",") {
+        let (name, value) = setting.split_once('=').unwrap_or((&setting, "true"));
+        let (name, value) = (name.trim(), value.trim().trim_matches(['{', '}']));
+        let stands_for = entry_scope(root, name).map_or("", |option| option.attr("backendin"));
+        if stands_for.is_empty() {
+            options.insert(name.to_string(), value.to_string());
+            continue;
+        }
+        let on = boolean(Some(value.into()), false);
+        for part in stands_for.split(',') {
+            match part.split_once('=') {
+                None => options.insert(part.into(), value.into()),
+                Some((part, set)) if on => options.insert(part.into(), set.into()),
+                Some((part, "true")) => options.insert(part.into(), "false".into()),
+                Some(_) => None,
+            };
         }
     }
-    value
+    options
+}
+/// The entry options biblatex wants back in the third argument of \entry.
+pub(super) fn output_options(entry: &Entry, root: &Xml) -> String {
+    entry_options(entry, root)
+        .iter()
+        .filter_map(|(name, value)| {
+            let scope = entry_scope(root, name).filter(|scope| scope.attr("backendout") == "1")?;
+            let value = match value.as_str() {
+                "1" if scope.attr("datatype") == "boolean" => "true",
+                "0" if scope.attr("datatype") == "boolean" => "false",
+                value => value,
+            };
+            Some(format!("{name}={value}"))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+/// The fields of a list-valued option such as labelnamespec that the entry has
+/// and that no use option turns off. The first of them makes the label.
+fn label_fields(entry: &Entry, root: &Xml, option: &str, default: &[&str]) -> Vec<String> {
+    let listed = option_node(root, "biblatex", option, Some(entry))
+        .map(|node| node.children("value").map(|value| value.text.trim()).collect::<Vec<_>>())
+        .unwrap_or_else(|| default.to_vec());
+    listed
+        .into_iter()
+        .filter(|field| {
+            !super::field(entry, field).is_empty()
+                && flag(root, &format!("use{}", field.trim_start_matches("short")), entry, true)
+        })
+        .map(String::from)
+        .collect()
+}
+fn name_fields(entry: &Entry, root: &Xml) -> Vec<String> {
+    label_fields(entry, root, "labelnamespec", &["shortauthor", "author", "shorteditor", "editor"])
+}
+/// One way to write a name, from its base (the family name) to all its parts.
+struct Form {
+    text: String,
+    part: &'static str,
+    /// 1 shows the initials of `part`, 2 all of it, as biblatex counts them.
+    shows: usize,
+}
+struct LabelName {
+    base: Vec<&'static str>,
+    whole: String,
+    forms: Vec<Form>,
+    /// The form that tells the name from the others in labels, and from every
+    /// name of every list.
+    shown: Option<usize>,
+    listed: Option<usize>,
+    hash: String,
+}
+/// What Biber works out about an entry's label from the whole list, which both
+/// the order and the .bbl need.
+#[derive(Default)]
+pub(super) struct Label {
+    pub name: Option<String>,
+    /// The same without the short forms, for the hash of all names.
+    pub full_name: Option<String>,
+    pub title: Option<String>,
+    /// The date field the label year comes from, or "nodate".
+    pub date: Option<String>,
+    pub extradate_scope: Option<String>,
+    /// Entries with the same value here get extradate numbers.
+    pub extradate: Option<(String, String)>,
+    pub alpha: Option<String>,
+    pub sort_init: Option<char>,
+    pub single_title: bool,
+    pub unique_primary_author: bool,
+    /// How many names tell the list from the others; the "ul" of the .bbl.
+    pub unique_list: Option<usize>,
+    pub others: bool,
+    names: Vec<LabelName>,
+    sort_alpha: String,
+    year: String,
+    unique_name: String,
+    unique_list_option: String,
+    max: usize,
+    min: usize,
+}
+impl Label {
+    fn cites(&self, index: usize) -> bool {
+        self.unique_name.starts_with("all")
+            || self.unique_list.is_some_and(|list| index < list)
+            || self.others
+            || self.names.len() <= self.max
+            || index < self.min
+    }
+    /// The disambiguation keys of a label name, or an empty string.
+    pub fn name_options(&self, index: usize) -> String {
+        match self.names.get(index).and_then(|name| Some((name, name.shown?))) {
+            Some((name, form)) => format!("un={},uniquepart={},", name.forms[form].shows, name.forms[form].part),
+            None => String::new(),
+        }
+    }
+    pub fn part_options(&self, index: usize, part: &str) -> String {
+        let Some((name, form)) = self.names.get(index).and_then(|name| Some((name, name.shown?))) else {
+            return String::new();
+        };
+        if name.base.contains(&part) {
+            return String::new();
+        }
+        let shows = name.forms[..=form]
+            .iter()
+            .enumerate()
+            .filter(|(i, shown)| shown.part == part && (*i == form || shown.shows == 1))
+            .map(|(_, shown)| shown.shows)
+            .last()
+            .unwrap_or(0);
+        format!(",\n{part}un={shows}")
+    }
+}
+fn part<'a>(name: &'a super::Name, part: &str) -> &'a str {
+    match part {
+        "family" => &name.family,
+        "given" => &name.given,
+        "prefix" => &name.prefix,
+        "suffix" => &name.suffix,
+        _ => "",
+    }
+}
+const NAME_PARTS: [&str; 4] = ["family", "given", "prefix", "suffix"];
+/// Hashes stand for equal names, whatever their braces, ties and periods.
+fn bare(text: &str) -> String {
+    text.chars().filter(|c| !matches!(c, '{' | '}' | '~' | '.' | ' ')).collect()
+}
+fn name_text(name: &super::Name) -> String {
+    NAME_PARTS.map(|part_name| bare(part(name, part_name))).join(",")
+}
+pub(super) fn name_hash(name: &super::Name) -> String {
+    super::stable_hash(&name_text(name))
+}
+/// How many names of a list biblatex shows where max<kind>names and
+/// min<kind>names apply.
+fn visible(count: usize, kind: &str, unique_list: Option<usize>, entry: &Entry, root: &Xml) -> usize {
+    let max = number(root, &format!("max{kind}names"), entry, if kind == "sort" { usize::MAX } else { 3 });
+    let shown = if count > max {
+        unique_list.unwrap_or_else(|| number(root, &format!("min{kind}names"), entry, 1)).min(count)
+    } else {
+        count
+    };
+    if kind == "cite" && shown + 1 == count && flag(root, "pluralothers", entry, false) {
+        count
+    } else {
+        shown
+    }
+}
+/// The hash of the names biblatex shows for `kind`, or of all of them ("full").
+pub(super) fn list_hash(list: &super::NameList, kind: &str, unique_list: Option<usize>, entry: &Entry, root: &Xml) -> String {
+    let count = list.names.len();
+    let shown = if kind == "full" { count } else { visible(count, kind, unique_list, entry, root) };
+    let mut text = list.names[..shown].iter().map(name_text).collect::<Vec<_>>().join(";");
+    if (shown < count || list.others) && (kind == "full" || !flag(root, "nohashothers", entry, false)) {
+        text.push('+');
+    }
+    super::stable_hash(&text)
+}
+fn label_names(entry: &Entry, field: &str, root: &Xml, list: Option<&List>, unique_name: &str) -> Vec<LabelName> {
+    let wanted = entry_options(entry, root)
+        .remove("uniquenametemplatename")
+        .or_else(|| list.map(|list| list.unique_template.clone()))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "global".into());
+    // Without a template: the prefix with useprefix, the family name, then the given name.
+    let mut template = vec![("prefix", true, true), ("family", true, false), ("given", false, false)];
+    if let Some(node) = root
+        .children("uniquenametemplate")
+        .find(|node| node.attr("name") == wanted)
+    {
+        let mut parts = node.children("namepart").collect::<Vec<_>>();
+        parts.sort_by_key(|part| part.attr("order").parse::<usize>().unwrap_or(0));
+        template = parts
+            .iter()
+            .filter(|part| part.attr("disambiguation") != "none")
+            .filter_map(|part| {
+                let name = NAME_PARTS.into_iter().find(|name| *name == part.text.trim())?;
+                Some((name, part.attr("base") == "1", part.attr("use") == "1"))
+            })
+            .collect();
+    }
+    let use_prefix = flag(root, "useprefix", entry, false);
+    template.retain(|(_, _, conditional)| use_prefix || !conditional);
+    super::name_list(super::field(entry, field))
+        .names
+        .iter()
+        .map(|name| {
+            let words = |text: &str| text.replace(['~', '{', '}'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+            let present = |base: bool| {
+                template
+                    .iter()
+                    .filter(move |(part_name, is_base, _)| *is_base == base && !part(name, part_name).is_empty())
+                    .map(|(part_name, ..)| *part_name)
+            };
+            let text = |base: bool| present(base).map(|part_name| words(part(name, part_name))).collect::<String>();
+            let mut forms = vec![Form {
+                text: text(true),
+                part: "base",
+                shows: 0,
+            }];
+            for part_name in present(false) {
+                let before = forms[forms.len() - 1].text.clone();
+                let initials = super::initial_letters(part(name, part_name))
+                    .iter()
+                    .map(|letters| letters.join("-"))
+                    .collect::<String>();
+                forms.push(Form {
+                    text: format!("{before}\u{0}{initials}"),
+                    part: part_name,
+                    shows: 1,
+                });
+                if !unique_name.ends_with("init") {
+                    forms.push(Form {
+                        text: format!("{before}\u{0}{}", words(part(name, part_name))),
+                        part: part_name,
+                        shows: 2,
+                    });
+                }
+            }
+            LabelName {
+                base: present(true).collect(),
+                whole: text(true) + &text(false),
+                forms,
+                shown: None,
+                listed: None,
+                hash: name_hash(name),
+            }
+        })
+        .collect()
+}
+/// Finds for each label the forms of its names and the length of its list that
+/// tell it from the others, as the biblatex options uniquename and uniquelist
+/// ask. A longer list shows more names, so both repeat until nothing changes.
+fn tell_apart(labels: &mut [Label]) {
+    for _ in 0..16 {
+        let names_changed = tell_names_apart(labels);
+        if !tell_lists_apart(labels) && !names_changed {
+            break;
+        }
+    }
+}
+fn tell_names_apart(labels: &mut [Label]) -> bool {
+    // The min options compare only names in lists with the same family names.
+    let scopes = labels
+        .iter()
+        .map(|label| {
+            if !label.unique_name.starts_with("min") {
+                return None;
+            }
+            let shown = (0..label.names.len()).filter(|&i| label.cites(i)).collect::<Vec<_>>();
+            let text = |form: fn(&LabelName) -> &String| {
+                let mut text = shown.iter().map(|&i| form(&label.names[i]).as_str()).collect::<Vec<_>>();
+                if shown.len() < label.names.len() || label.others {
+                    text.push("et al");
+                }
+                text.join("\u{1}")
+            };
+            Some((text(|name| &name.forms[0].text), text(|name| &name.whole)))
+        })
+        .collect::<Vec<_>>();
+    // For each form in a scope, the names seen with it.
+    let mut seen = [(); 2].map(|_| BTreeMap::<(String, String), BTreeSet<String>>::new());
+    for (label, scope) in labels.iter().zip(&scopes) {
+        if label.unique_name == "false" {
+            continue;
+        }
+        for (index, name) in label.names.iter().enumerate() {
+            let (scope, key) = scope.clone().unwrap_or_else(|| {
+                (String::new(), name.forms.iter().map(|form| form.text.as_str()).collect::<Vec<_>>().join("\u{1}"))
+            });
+            for form in &name.forms {
+                for (seen, counts) in seen.iter_mut().zip([label.cites(index), label.unique_list_option != "false"]) {
+                    if counts {
+                        seen.entry((form.text.clone(), scope.clone())).or_default().insert(key.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    for (label, scope) in labels.iter_mut().zip(scopes) {
+        if label.unique_name == "false" {
+            continue;
+        }
+        let scope = scope.map(|(scope, _)| scope).unwrap_or_default();
+        for index in 0..label.names.len() {
+            let cites = label.cites(index);
+            let name = &mut label.names[index];
+            let form = |seen: &BTreeMap<(String, String), BTreeSet<String>>, before: Option<usize>| {
+                name.forms
+                    .iter()
+                    .position(|form| seen.get(&(form.text.clone(), scope.clone())).is_some_and(|names| names.len() == 1))
+                    .or(before)
+                    .or(Some(0))
+            };
+            let shown = if cites { form(&seen[0], name.shown) } else { Some(0) };
+            let listed = if label.unique_list_option == "false" { None } else { form(&seen[1], name.listed) };
+            changed |= (shown, listed) != (name.shown, name.listed);
+            (name.shown, name.listed) = (shown, listed);
+        }
+    }
+    changed
+}
+fn tell_lists_apart(labels: &mut [Label]) -> bool {
+    let lists = labels
+        .iter()
+        .map(|label| {
+            let texts = label.names.iter().map(|name| name.forms[name.listed.unwrap_or(0)].text.clone());
+            (label.unique_list_option != "false").then(|| texts.collect::<Vec<_>>()).filter(|list| !list.is_empty())
+        })
+        .collect::<Vec<_>>();
+    let mut starts = BTreeMap::<&[String], usize>::new();
+    let mut whole = BTreeMap::<&[String], usize>::new();
+    let mut by_year = BTreeMap::<(&[String], &str), BTreeSet<&[String]>>::new();
+    for (label, list) in labels.iter().zip(&lists) {
+        let Some(list) = list else { continue };
+        for end in 1..=list.len() {
+            *starts.entry(&list[..end]).or_default() += 1;
+        }
+        *whole.entry(list).or_default() += 1;
+        if label.unique_list_option == "minyear" && list.len() > label.max {
+            by_year.entry((&list[..label.min.min(list.len())], label.year.as_str())).or_default().insert(list);
+        }
+    }
+    let found = labels
+        .iter()
+        .zip(&lists)
+        .map(|(label, list)| {
+            let list = list.as_ref()?;
+            let count = list.len();
+            if count <= label.max
+                || label.unique_list_option == "minyear"
+                    && by_year[&(&list[..label.min.min(count)], label.year.as_str())].len() == 1
+            {
+                return None;
+            }
+            let mut shown = (1..count).find(|&end| starts[&list[..end]] == 1).unwrap_or(count);
+            if shown <= 1 || shown <= label.min && label.min != count {
+                return None;
+            }
+            let others = |other: &&&[String]| ***other != list[..];
+            if shown == count && whole[&list[..]] > 1 {
+                // Equal lists need no more names than tell them from a third.
+                let common = whole
+                    .keys()
+                    .filter(others)
+                    .map(|other| other.iter().zip(list).take_while(|(a, b)| a == b).count())
+                    .max()
+                    .filter(|&common| common > 0)?;
+                shown = (common + 1).min(count);
+            } else if count > shown {
+                // The last name is needed only when another list differs there;
+                // with minyear one of the same year, so never without a year.
+                let same_year = |other: &&[String]| {
+                    label.unique_list_option != "minyear"
+                        || !label.year.is_empty()
+                            && labels
+                                .iter()
+                                .zip(&lists)
+                                .any(|(l, list)| l.year == label.year && list.as_deref() == Some(*other))
+                };
+                let differs = whole.keys().any(|other| {
+                    other.len() >= shown
+                        && other[shown - 1] != list[shown - 1]
+                        && other[..shown - 1] == list[..shown - 1]
+                        && same_year(other)
+                });
+                if !differs {
+                    shown -= 1;
+                }
+            }
+            Some(shown)
+        })
+        .collect::<Vec<_>>();
+    let mut changed = false;
+    for (label, found) in labels.iter_mut().zip(found) {
+        if found.is_some() && found != label.unique_list {
+            label.unique_list = found;
+            changed = true;
+        }
+    }
+    changed
+}
+/// The labels of all entries of a list, by key.
+pub(super) fn labels(
+    entries: &[Entry],
+    root: &Xml,
+    list: Option<&List>,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<String, Label> {
+    let mut labels = entries
+        .iter()
+        .map(|entry| {
+            let names = name_fields(entry, root);
+            let full_name = names.iter().find(|name| !name.starts_with("short")).cloned();
+            let name = names.into_iter().next();
+            let sources = option_node(root, "biblatex", "labeldatespec", Some(entry))
+                .map(|node| node.children("value").map(|v| (v.text.trim(), v.attr("type"))).collect())
+                .unwrap_or_else(|| vec![("date", "field"), ("nodate", "string")]);
+            let date = sources
+                .into_iter()
+                .filter(|_| flag(root, "labeldateparts", entry, true))
+                .find_map(|(source, kind)| {
+                    if kind == "string" {
+                        return Some((source, String::new()));
+                    }
+                    let prefix = source.strip_suffix("date");
+                    let year = prefix.map_or(source.to_string(), |prefix| format!("{prefix}year"));
+                    let end = prefix.and_then(|prefix| entry.fields.get(&format!("{prefix}endyear")));
+                    let start = entry.fields.get(&year);
+                    (start.is_some() || end.is_some()).then(|| {
+                        let start = start.cloned().unwrap_or_default();
+                        (
+                            prefix.unwrap_or(source),
+                            match end {
+                                Some(end) if *end != start => format!("{start}\\bibdatedash {end}"),
+                                _ => start,
+                            },
+                        )
+                    })
+                });
+            let word = |name: &str, default: &str| option(root, "biblatex", name, Some(entry)).unwrap_or_else(|| default.into());
+            let unique_name = word("uniquename", "false");
+            Label {
+                title: label_fields(entry, root, "labeltitlespec", &["shorttitle", "title", "maintitle"]).into_iter().next(),
+                date: date.as_ref().map(|(source, _)| source.to_string()),
+                year: date.map(|(_, year)| year).unwrap_or_default(),
+                others: name.as_ref().is_some_and(|name| super::name_list(super::field(entry, name)).others),
+                names: name.as_ref().map_or(Vec::new(), |name| label_names(entry, name, root, list, &unique_name)),
+                name,
+                full_name,
+                unique_name,
+                unique_list_option: word("uniquelist", "false"),
+                max: number(root, "maxcitenames", entry, 3),
+                min: number(root, "mincitenames", entry, 1),
+                ..Label::default()
+            }
+        })
+        .collect::<Vec<_>>();
+    tell_apart(&mut labels);
+    let mut works = BTreeMap::<String, usize>::new();
+    let mut primary = BTreeMap::<String, BTreeSet<String>>::new();
+    for (entry, label) in entries.iter().zip(&mut labels) {
+        let skip = flag(root, "skiplab", entry, false);
+        if let Some(name) = &label.name {
+            *works.entry(full_hash(entry, name, root)).or_default() += usize::from(flag(root, "singletitle", entry, false));
+            if let Some(first) = label.names.first().filter(|_| flag(root, "uniqueprimaryauthor", entry, false)) {
+                primary.entry(first.forms[0].text.clone()).or_default().insert(first.hash.clone());
+            }
+        }
+        if !skip && flag(root, "labelalpha", entry, true) {
+            label.alpha = Some(alpha_label(entry, root, "alphaothers", warnings)).filter(|alpha| !alpha.is_empty());
+            label.sort_alpha = alpha_label(entry, root, "sortalphaothers", warnings);
+        }
+        if !skip && flag(root, "labeldateparts", entry, true) {
+            extradate(entry, root, label);
+        }
+    }
+    for (entry, label) in entries.iter().zip(&mut labels) {
+        if let Some(name) = &label.name {
+            label.single_title = flag(root, "singletitle", entry, false) && works[&full_hash(entry, name, root)] == 1;
+            label.unique_primary_author = label
+                .names
+                .first()
+                .and_then(|first| primary.get(&first.forms[0].text))
+                .is_some_and(|hashes| hashes.len() == 1);
+        }
+    }
+    entries.iter().map(|entry| entry.key.clone()).zip(labels).collect()
+}
+fn full_hash(entry: &Entry, field: &str, root: &Xml) -> String {
+    list_hash(&super::name_list(super::field(entry, field)), "full", None, entry, root)
+}
+/// Entries whose labels show the same names (or title) and the same date.
+fn extradate(entry: &Entry, root: &Xml, label: &mut Label) {
+    let context = option_node(root, "biblatex", "extradatecontext", Some(entry))
+        .map(|node| node.children("value").map(|value| value.text.trim()).collect())
+        .unwrap_or_else(|| vec!["labelname", "labeltitle"])
+        .into_iter()
+        .find_map(|context| match context {
+            "labelname" => {
+                let count = label.names.len();
+                let shown = visible(count, "cite", label.unique_list, entry, root);
+                label.name.as_ref()?;
+                let mut text = label.names[..shown]
+                    .iter()
+                    .map(|name| bare(&name.forms[name.shown.unwrap_or(0)].text))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                // A prefix counts here also when the label leaves it out.
+                for name in &super::name_list(super::field(entry, label.name.as_ref()?)).names[..shown] {
+                    text.push_str(&format!("/{}", bare(&name.prefix)));
+                }
+                if (shown < count || label.others) && !flag(root, "nohashothers", entry, false) {
+                    text.push('+');
+                }
+                Some(text)
+            }
+            "labeltitle" => label.title.as_ref().map(|title| bare(super::field(entry, title))),
+            field => Some(bare(super::field(entry, field))).filter(|text| !text.is_empty()),
+        });
+    let mut date = String::new();
+    let part = |field: &str| match field.strip_prefix("label") {
+        Some("year") => Some(label.year.clone()).filter(|_| label.date.as_deref() != Some("nodate")),
+        Some(part) => {
+            let source = label.date.as_deref().unwrap_or("");
+            entry.fields.get(&format!("{source}{part}")).cloned()
+        }
+        None => entry.fields.get(field).cloned(),
+    };
+    let scopes = root
+        .child("extradatespec")
+        .map(|spec| spec.children("scope").map(|scope| scope.children("field").map(|f| f.text.trim()).collect()).collect())
+        .unwrap_or_else(|| vec![vec!["labelyear", "year"]]);
+    for scope in scopes {
+        if let Some((field, value)) = scope.into_iter().find_map(|field| Some((field, part(field)?))) {
+            date.push_str(&value);
+            label.extradate_scope = Some(field.into());
+        }
+    }
+    // Without a name or title there is nothing for a letter to tell apart.
+    label.extradate = context.map(|context| (context, date));
 }
 fn boolean(value: Option<String>, default: bool) -> bool {
     value
@@ -457,31 +1032,82 @@ fn sort_item(value: &str, item: &Xml) -> String {
     }
     result
 }
-fn sort_names(entry: &Entry, field: &str, root: &Xml, list: &List) -> String {
-    let field = if field == "labelname" {
-        ["author", "editor", "translator"]
-            .into_iter()
-            .find(|f| !super::field(entry, f).is_empty())
-            .unwrap_or("author")
-    } else {
-        field
-    };
-    let mut names = super::names(super::field(entry, field));
-    let max = option(root, "biblatex", "maxsortnames", Some(entry))
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(usize::MAX);
-    if names.len() > max {
-        let min = option(root, "biblatex", "minsortnames", Some(entry))
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1);
-        names.truncate(min);
+/// Text as Biber sorts it: commands and braces are no letters, a tie is a space.
+fn sort_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        let symbol = rest.chars().next().filter(|c| !c.is_ascii_alphabetic());
+        match c {
+            '\\' if symbol.is_none() => rest = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic()),
+            '\\' if symbol.is_some_and(|c| super::accent_mark(c.encode_utf8(&mut [0; 4])).is_some()) => rest = &rest[1..],
+            '{' | '}' => {}
+            '~' => out.push(' '),
+            c => out.push(c),
+        }
     }
-    let prefix = boolean(option(root, "biblatex", "useprefix", Some(entry)), false);
-    let initials = boolean(
-        option(root, "biblatex", "sortgiveninits", Some(entry)),
-        false,
-    );
-    let template_name = super::option_value(super::field(entry, "options"), "sortnamekeytemplate")
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+/// Text without what \DeclareNosort leaves out of the order. Undeclared, that
+/// is the article of a name such as al-Khalili and an ayn.
+fn without_nosort(text: &str, field: &str, root: &Xml) -> String {
+    let is_name = super::NAME_FIELDS.contains(&field);
+    let Some(rules) = root.child("nosorts") else {
+        return if is_name { super::without_article(text, u8::is_ascii_alphabetic) } else { text.into() };
+    };
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut text = text.to_string();
+    for rule in rules.children("nosort") {
+        let set = root.children("datafieldset").find(|set| set.attr("name") == rule.attr("field"));
+        let applies = set.map_or(rule.attr("field") == field, |set| {
+            set.children("member")
+                .any(|member| member.attr("field") == field || is_name && member.attr("datatype") == "name")
+        });
+        if applies {
+            if let Ok((_, Some(rest))) = bibliography_icu::regex(rule.attr("value"), &text, false, Some("")) {
+                text = rest;
+            }
+        }
+    }
+    text
+}
+/// The initials of a name part in one string.
+fn joined_initials(text: &str) -> String {
+    super::initial_letters(text).iter().map(|letters| letters.join("-")).collect()
+}
+/// Decomposed text, whose length Biber counts.
+fn decompose(text: String) -> String {
+    bibliography_icu::normalize(&text, false).unwrap_or(text)
+}
+/// The longest value of each name part; shorter ones are padded to it, so that
+/// "Smith, Zoe" sorts before "Smith Jones, Al".
+type PartWidths = BTreeMap<(&'static str, bool), usize>;
+fn part_widths(entries: &[Entry]) -> PartWidths {
+    let mut widths = PartWidths::new();
+    for entry in entries {
+        for field in super::NAME_FIELDS {
+            for name in super::name_list(super::field(entry, field)).names {
+                for part_name in NAME_PARTS {
+                    let text = part(&name, part_name);
+                    for (initials, text) in [(false, text.to_string()), (true, joined_initials(text))] {
+                        let width = widths.entry((part_name, initials)).or_default();
+                        *width = decompose(text).chars().count().max(*width);
+                    }
+                }
+            }
+        }
+    }
+    widths
+}
+fn sort_names(entry: &Entry, field: &str, root: &Xml, list: &List, label: &Label, widths: &PartWidths) -> String {
+    let names = super::name_list(super::field(entry, field)).names;
+    let prefix = flag(root, "useprefix", entry, false);
+    let given_initials = flag(root, "sortgiveninits", entry, false);
+    let template_name = entry_options(entry, root)
+        .remove("sortingnamekeytemplatename")
         .unwrap_or_else(|| {
             if list.name_template.is_empty() {
                 "global".into()
@@ -492,67 +1118,56 @@ fn sort_names(entry: &Entry, field: &str, root: &Xml, list: &List) -> String {
     let template = root
         .children("sortingnamekeytemplate")
         .find(|n| n.attr("name") == template_name);
-    names
+    let kind = if template.is_some_and(|template| template.attr("visibility") == "cite") { "cite" } else { "sort" };
+    let unique_list = label.unique_list.filter(|_| label.name.as_deref() == Some(field));
+    let shown = visible(names.len(), kind, unique_list, entry, root);
+    let sort_part = |name: &super::Name, part_name: &str, initials: bool| {
+        let text = part(name, part_name);
+        let text = if initials { joined_initials(text) } else { text.to_string() };
+        decompose(sort_text(&without_nosort(&text, field, root)))
+    };
+    let mut result = names[..shown]
         .iter()
         .map(|name| {
-            let part_value = |part: &str| match part {
-                "family" => name.family.clone(),
-                "given" => {
-                    if initials {
-                        super::initials(&name.given)
-                    } else {
-                        name.given.clone()
-                    }
-                }
-                "prefix" => name.prefix.clone(),
-                "suffix" => name.suffix.clone(),
-                _ => String::new(),
-            };
             if let Some(template) = template {
                 let mut keys = template.children("keypart").collect::<Vec<_>>();
                 keys.sort_by_key(|n| n.attr("order").parse::<usize>().unwrap_or(0));
                 keys.iter()
-                    .map(|key| {
+                    .flat_map(|key| {
                         let mut parts = key.children("part").collect::<Vec<_>>();
                         parts.sort_by_key(|n| n.attr("order").parse::<usize>().unwrap_or(0));
-                        parts
-                            .iter()
-                            .filter(|part| {
-                                part.attr("use").is_empty() || (part.attr("use") == "1") == prefix
-                            })
-                            .map(|part| {
-                                if part.attr("type") == "literal" {
-                                    part.text.trim().to_string()
-                                } else {
-                                    sort_item(&part_value(part.text.trim()), part)
-                                }
-                            })
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" ")
+                        let last = parts.len();
+                        parts.into_iter().enumerate().map(move |(index, part)| (index + 1 == last, part))
                     })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else if prefix {
-                format!(
-                    "{} {} {} {}",
-                    name.prefix,
-                    name.family,
-                    part_value("given"),
-                    name.suffix
-                )
+                    .filter(|(_, part)| part.attr("use").is_empty() || (part.attr("use") == "1") == prefix)
+                    .map(|(last, part)| {
+                        if part.attr("type") == "literal" {
+                            return part.text.trim().to_string();
+                        }
+                        let Some(name_part) = NAME_PARTS.into_iter().find(|name| *name == part.text.trim()) else {
+                            return String::new();
+                        };
+                        let initials = part.attr("inits") == "1" || name_part == "given" && given_initials;
+                        let value = sort_item(&sort_part(name, name_part, initials), part);
+                        let width = if last && !value.is_empty() { widths[&(name_part, initials)] } else { 0 };
+                        format!("{value:width$}")
+                    })
+                    .collect::<String>()
             } else {
-                format!(
-                    "{} {} {} {}",
-                    name.family,
-                    part_value("given"),
-                    name.suffix,
-                    name.prefix
-                )
+                let order = if prefix {
+                    ["prefix", "family", "given", "suffix"]
+                } else {
+                    ["family", "given", "suffix", "prefix"]
+                };
+                order.map(|part_name| sort_part(name, part_name, part_name == "given" && given_initials)).join(" ")
             }
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect::<String>();
+    // A list that is cut short sorts after every list that goes on.
+    if shown < names.len() && !flag(root, "nosortothers", entry, false) {
+        result.push('\u{10fffd}');
+    }
+    result
 }
 // Alternatives, per-sort options, final keys and refcontext locales come from
 // the BCF generated by TeX. ICU sort keys are computed once per entry/group.
@@ -560,6 +1175,7 @@ pub(super) fn sort(
     entries: &mut Vec<Entry>,
     list: &List,
     root: &Xml,
+    labels: &mut BTreeMap<String, Label>,
     warnings: &mut Vec<String>,
 ) -> bool {
     if list.sorting == "none" {
@@ -646,29 +1262,42 @@ pub(super) fn sort(
             }
         }
     }
+    let widths = part_widths(entries);
+    // Biber compares numbers as numbers, with anything else after them.
+    let numeric = root
+        .child("datamodel")
+        .and_then(|model| model.child("fields"))
+        .into_iter()
+        .flat_map(|fields| fields.children("field"))
+        .filter(|field| ["integer", "datepart"].contains(&field.attr("datatype")))
+        .map(|field| field.text.trim())
+        .collect::<BTreeSet<_>>();
     let keys = entries
         .iter()
         .map(|entry| {
+            let label = labels.get_mut(&entry.key).expect("every entry has a label");
             let mut result = Vec::new();
             for (group, collator) in groups.iter().zip(&collators) {
                 let mut items = group.children("sortitem").collect::<Vec<_>>();
                 items.sort_by_key(|n| n.attr("order").parse::<usize>().unwrap_or(0));
+                let number = items.first().is_some_and(|item| numeric.contains(item.text.trim()));
                 let mut value = String::new();
                 for item in items {
-                    let field = item.text.trim();
+                    let field = match item.text.trim() {
+                        "labelname" => label.name.as_deref().unwrap_or(""),
+                        "labeltitle" => label.title.as_deref().unwrap_or(""),
+                        field => field,
+                    };
                     let candidate = if item.attr("literal") == "1" {
                         field.into()
-                    } else if [
-                        "author",
-                        "editor",
-                        "translator",
-                        "sortname",
-                        "labelname",
-                        "bookauthor",
-                    ]
-                    .contains(&field)
-                    {
-                        sort_names(entry, field, root, list)
+                    } else if super::NAME_FIELDS.contains(&field) {
+                        if super::field(entry, field).is_empty() || !flag(root, &format!("use{field}"), entry, true) {
+                            String::new()
+                        } else {
+                            sort_names(entry, field, root, list, label, &widths)
+                        }
+                    } else if field == "labelalpha" {
+                        label.sort_alpha.clone()
                     } else if field == "citeorder" || field == "intciteorder" {
                         let order = emitted_order
                             .get(&entry.key)
@@ -687,22 +1316,33 @@ pub(super) fn sort(
                         root.child("presort")
                             .map(|n| n.text.clone())
                             .unwrap_or_default()
-                    } else if field == "year" {
-                        super::bib_year(entry)
                     } else {
-                        super::field(entry, field).to_string()
+                        sort_text(&without_nosort(super::field(entry, field), field, root))
                     };
                     if !candidate.is_empty() {
                         value = sort_item(&candidate, item);
+                        if field != "presort" && label.sort_init.is_none() {
+                            label.sort_init = compose(&value)
+                                .as_deref()
+                                .unwrap_or(&value)
+                                .chars()
+                                .find(|c| c.is_alphanumeric());
+                        }
                         break;
                     }
                 }
                 let present = !value.is_empty();
-                // Braces protect TeX casing but are not letters in a collation key.
-                let value = value.replace(['{', '}'], "");
                 let desc = group.attr("direction") == "descending"
                     || group.attr("sort_direction") == "descending";
-                result.push((desc, collator.key(&value)));
+                result.push((
+                    desc,
+                    if number {
+                        let number = value.trim().parse::<i64>().unwrap_or(2_000_000_000);
+                        (number.wrapping_sub(i64::MIN) as u64).to_be_bytes().to_vec()
+                    } else {
+                        collator.key(&value)
+                    },
+                ));
                 if present && ["1", "true"].contains(&group.attr("final")) {
                     break;
                 }
@@ -983,32 +1623,33 @@ fn substring(s: &str, part: &Xml) -> String {
         None => s.into(),
     }
 }
-pub(super) fn alpha_label(entry: &Entry, root: &Xml, warnings: &mut Vec<String>) -> String {
+/// Text as alphabetic labels show it: letters and digits with their spaces and
+/// hyphens.
+pub(super) fn label_text(text: &str) -> String {
+    let keep = |c: &char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\u{300}'..='\u{36f}');
+    let kept = sort_text(text).chars().filter(keep).collect::<String>();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+/// The alphabetic label of an entry. `others` names the option with the mark of
+/// a cut list: alphaothers in the label, sortalphaothers in its sorting form.
+pub(super) fn alpha_label(entry: &Entry, root: &Xml, others: &str, warnings: &mut Vec<String>) -> String {
     let Some(template) = root
         .children("labelalphatemplate")
         .find(|n| n.attr("type") == "global")
     else {
         return super::alpha_label(entry);
     };
-    let mut authors = super::names(if super::field(entry, "author").is_empty() {
-        super::field(entry, "editor")
-    } else {
-        super::field(entry, "author")
-    });
+    let mut authors = super::name_list(name_fields(entry, root).first().map_or("", |name| super::field(entry, name)));
     // Biber cuts a list longer than maxalphanames to minalphanames names and
     // appends alphaothers; ifnames counts the names that are left.
-    let max = option(root, "biblatex", "maxalphanames", Some(entry))
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(3);
-    let others = if authors.len() > max {
-        let min = option(root, "biblatex", "minalphanames", Some(entry))
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1);
-        authors.truncate(min);
-        option(root, "biblatex", "alphaothers", None).unwrap_or_else(|| "+".into())
+    let shown = visible(authors.names.len(), "alpha", None, entry, root);
+    let others = if shown < authors.names.len() || authors.others {
+        option(root, "biblatex", others, None).unwrap_or_else(|| "+".into())
     } else {
         String::new()
     };
+    authors.names.truncate(shown);
+    let authors = authors.names;
     let mut elements = template.children("labelelement").collect::<Vec<_>>();
     elements.sort_by_key(|n| n.attr("order").parse::<usize>().unwrap_or(0));
     let mut result = String::new();
@@ -1047,29 +1688,25 @@ pub(super) fn alpha_label(entry: &Entry, root: &Xml, warnings: &mut Vec<String>)
             {
                 field.into()
             } else if field == "labelname" {
-                let useprefix = boolean(option(root, "biblatex", "useprefix", Some(entry)), false);
+                let useprefix = flag(root, "useprefix", entry, false);
                 authors
                     .iter()
                     .map(|name| {
-                        let prefix = name
-                            .prefix
-                            .split_whitespace()
+                        let prefix = label_text(&name.prefix)
+                            .split([' ', '-'])
                             .filter(|_| useprefix)
-                            .filter_map(|token| token.chars().find(|c| c.is_alphabetic()))
+                            .filter_map(|word| word.chars().next())
                             .collect::<String>();
-                        let family = name
-                            .family
-                            .chars()
-                            .filter(|c| c.is_alphabetic())
-                            .collect::<String>();
-                        format!("{prefix}{}", substring(&family, part))
+                        format!("{prefix}{}", substring(&label_text(&name.family), part))
                     })
                     .collect::<String>()
                     + &others
-            } else if field == "year" || field == "labelyear" {
-                substring(&super::bib_year(entry), part)
-            } else {
+            } else if field == "labelyear" {
+                substring(super::field(entry, "year"), part)
+            } else if ["shorthand", "label", "sortkey"].contains(&field) {
                 substring(super::field(entry, field), part)
+            } else {
+                substring(&label_text(super::field(entry, field)), part)
             };
             if value.is_empty() {
                 continue;
@@ -1099,9 +1736,5 @@ pub(super) fn alpha_label(entry: &Entry, root: &Xml, warnings: &mut Vec<String>)
             break;
         }
     }
-    if result.is_empty() {
-        super::alpha_label(entry)
-    } else {
-        result
-    }
+    result
 }

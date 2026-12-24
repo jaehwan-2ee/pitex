@@ -1218,6 +1218,155 @@ fn parse_bib_with_macros(
     let entries = parser.parse();
     (entries, parser.warnings, parser.preamble)
 }
+/// biblatex's name lists.
+const NAME_FIELDS: [&str; 19] = [
+    "author",
+    "shortauthor",
+    "editor",
+    "shorteditor",
+    "editora",
+    "editorb",
+    "editorc",
+    "translator",
+    "bookauthor",
+    "annotator",
+    "commentator",
+    "introduction",
+    "foreword",
+    "afterword",
+    "holder",
+    "namea",
+    "nameb",
+    "namec",
+    "sortname",
+];
+const VERBATIM_FIELDS: [&str; 7] = ["url", "doi", "eprint", "file", "verba", "verbb", "verbc"];
+/// The combining mark of a TeX accent command.
+fn accent_mark(command: &str) -> Option<char> {
+    Some(match command {
+        "`" => '\u{300}',
+        "'" => '\u{301}',
+        "^" => '\u{302}',
+        "~" => '\u{303}',
+        "=" => '\u{304}',
+        "u" => '\u{306}',
+        "." => '\u{307}',
+        "\"" => '\u{308}',
+        "r" => '\u{30a}',
+        "H" => '\u{30b}',
+        "v" => '\u{30c}',
+        "d" => '\u{323}',
+        "c" => '\u{327}',
+        "k" => '\u{328}',
+        "b" => '\u{331}',
+        _ => return None,
+    })
+}
+/// The letter a TeX command stands for.
+fn tex_letter(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "aa" => "å",
+        "AA" => "Å",
+        "ae" => "æ",
+        "AE" => "Æ",
+        "oe" => "œ",
+        "OE" => "Œ",
+        "o" => "ø",
+        "O" => "Ø",
+        "l" => "ł",
+        "L" => "Ł",
+        "ss" => "ß",
+        "i" => "ı",
+        "j" => "ȷ",
+        "dh" => "ð",
+        "DH" => "Ð",
+        "dj" => "đ",
+        "DJ" => "Đ",
+        "ng" => "ŋ",
+        "NG" => "Ŋ",
+        "th" => "þ",
+        "TH" => "Þ",
+        _ => return None,
+    })
+}
+/// Where the command after the backslash at `start` ends: a word or one character.
+fn command_end(s: &str, start: usize) -> usize {
+    let name = &s[start + 1..];
+    let word = name.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(name.len());
+    start + 1 + if word > 0 { word } else { name.chars().next().map_or(0, char::len_utf8) }
+}
+/// The accented letter written by the command at `start`, and where it ends.
+/// None when the command is no accent or Unicode has no such letter.
+fn accented_letter(s: &str, start: usize) -> Option<(String, usize)> {
+    let end = command_end(s, start);
+    let mark = accent_mark(&s[start + 1..end])?;
+    let at = whitespace(s, end);
+    let (base, end) = match s[at..].chars().next()? {
+        '{' => group(s, at, b'{', b'}').map(|(inner, end)| (decode_accents(inner.trim()), end))?,
+        '\\' => {
+            let end = command_end(s, at);
+            (tex_letter(&s[at + 1..end])?.to_string(), end)
+        }
+        c => (c.to_string(), at + c.len_utf8()),
+    };
+    let base = match base.as_str() {
+        "ı" => "i",
+        "ȷ" => "j",
+        base => base,
+    };
+    let letter = bibliography_control::compose(&format!("{base}{mark}"))?;
+    let mut chars = letter.chars();
+    (chars.next()?.is_alphabetic() && chars.next().is_none()).then_some((letter, end))
+}
+/// Biber turns TeX accents and letters into Unicode before it does anything
+/// else with a value: {\"U}ber becomes Über and {\O}ks becomes {Ø}ks.
+fn decode_accents(s: &str) -> String {
+    // The braces of \emph{\'e} belong to the command.
+    let after_command = |mut text: &str| {
+        while text.ends_with('}') {
+            let Some(open) = text.rfind('{') else { return false };
+            text = &text[..open];
+        }
+        let name = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        name.len() < text.len() && name.ends_with('\\')
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while let Some(c) = s[i..].chars().next() {
+        if c == '{' && s[i + 1..].starts_with('\\') {
+            if let Some((letter, end)) = accented_letter(s, i + 1) {
+                if s[end..].starts_with('}') && !after_command(&out) {
+                    out.push_str(&letter);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if c == '\\' {
+            if let Some((letter, end)) = accented_letter(s, i) {
+                out.push_str(&letter);
+                i = end;
+                continue;
+            }
+            let end = command_end(s, i);
+            if let Some(letter) = tex_letter(&s[i + 1..end]) {
+                out.push_str(letter);
+                i = if s[end..].starts_with("{}") { end + 2 } else { whitespace(s, end) };
+            } else {
+                out.push_str(&s[i..end]);
+                i = end;
+            }
+            continue;
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    if out.is_ascii() {
+        out
+    } else {
+        bibliography_control::compose(&out).unwrap_or(out)
+    }
+}
 fn field<'a>(e: &'a Entry, name: &str) -> &'a str {
     e.fields.get(name).map(String::as_str).unwrap_or("")
 }
@@ -1233,7 +1382,7 @@ fn split_top(s: &str, delimiter: &str) -> Vec<String> {
         } else if c == b'}' {
             depth -= 1;
         }
-        if depth == 0 && s[i..].starts_with(delimiter) {
+        if depth == 0 && s.as_bytes()[i..].get(..delimiter.len()).is_some_and(|text| text.eq_ignore_ascii_case(delimiter.as_bytes())) {
             out.push(s[start..i].trim().into());
             i += delimiter.len();
             start = i;
@@ -1244,69 +1393,84 @@ fn split_top(s: &str, delimiter: &str) -> Vec<String> {
     out.push(s[start..].trim().into());
     out
 }
-#[derive(Debug)]
+/// The parts of a name as the database writes them, braces included.
+#[derive(Debug, Default)]
 struct Name {
     family: String,
     given: String,
     prefix: String,
     suffix: String,
-    literal: bool,
 }
-fn name(s: &str) -> Name {
-    if s.starts_with('{') && s.ends_with('}') {
-        return Name {
-            family: s[1..s.len() - 1].into(),
-            given: String::new(),
-            prefix: String::new(),
-            suffix: String::new(),
-            literal: true,
-        };
-    }
-    let comma = split_top(s, ",");
-    let (family, given, suffix) = if comma.len() > 1 {
-        (
-            comma[0].clone(),
-            comma.last().unwrap().clone(),
-            if comma.len() > 2 {
-                comma[1].clone()
-            } else {
-                String::new()
-            },
-        )
-    } else {
-        let words = s.split_whitespace().collect::<Vec<_>>();
-        if words.len() > 1 {
-            let von = words[..words.len() - 1]
-                .iter()
-                .position(|word| word.chars().next().map(char::is_lowercase).unwrap_or(false))
-                .unwrap_or(words.len() - 1);
-            (
-                words[von..].join(" "),
-                words[..von].join(" "),
-                String::new(),
-            )
+/// Cuts a name into its parts. BibTeX also ends a word at a tie or a hyphen and
+/// finds a prefix by the first ASCII letter of a word; Biber looks at its first
+/// character. In both the last word always belongs to the family name.
+fn name(s: &str, bibtex: bool) -> Name {
+    type Word = (String, Option<char>);
+    let is_prefix = |(word, _): &Word| {
+        if bibtex {
+            bibtex_style::starts_lower(word)
         } else {
-            (s.into(), String::new(), String::new())
+            word.chars().next().is_some_and(char::is_lowercase)
         }
     };
-    let words = family.split_whitespace().collect::<Vec<_>>();
-    let prefix_count = words
-        .iter()
-        .take_while(|w| w.chars().next().map(char::is_lowercase).unwrap_or(false))
-        .count();
-    Name {
-        family: words[prefix_count..].join(" "),
-        given,
-        prefix: words[..prefix_count].join(" "),
-        suffix,
-        literal: false,
+    let text = |words: &[Word]| {
+        let mut text = String::new();
+        for (word, separator) in words {
+            if !text.is_empty() {
+                text.push(separator.unwrap_or(' '));
+            }
+            text.push_str(word);
+        }
+        text
+    };
+    let comma = split_top(s, ",");
+    let mut words = bibtex_style::name_tokens(&comma[0], if bibtex { "~-" } else { "" });
+    let mut result = Name::default();
+    if comma.len() > 1 {
+        result.given = comma[comma.len() - 1].clone();
+        if comma.len() > 2 {
+            result.suffix = comma[1].clone();
+        }
+    } else if let Some(last) = words.len().checked_sub(1) {
+        let start = words[..last].iter().position(is_prefix).unwrap_or_else(|| {
+            // BibTeX keeps the words of a hyphenated family name together.
+            let mut start = last;
+            while start > 0 && words[start].1 == Some('-') {
+                start -= 1;
+            }
+            start
+        });
+        let family = words.split_off(start);
+        result.given = text(&words);
+        words = family;
     }
+    let family = words[..words.len().saturating_sub(1)]
+        .iter()
+        .rposition(is_prefix)
+        .map_or(0, |last| last + 1);
+    result.prefix = text(&words[..family]);
+    result.family = text(&words[family..]);
+    result
 }
 fn names(s: &str) -> Vec<Name> {
     if s.is_empty() {
         Vec::new()
     } else {
-        split_top(s, " and ").iter().map(|s| name(s)).collect()
+        split_top(s, " and ").iter().map(|s| name(s, true)).collect()
+    }
+}
+/// A name list as Biber reads it: a name "others" only says that names are missing.
+struct NameList {
+    names: Vec<Name>,
+    others: bool,
+}
+fn name_list(s: &str) -> NameList {
+    let mut list = split_top(s, " and ");
+    let total = list.len();
+    list.retain(|name| !name.eq_ignore_ascii_case("others"));
+    NameList {
+        others: list.len() < total,
+        names: list.iter().filter(|s| !s.is_empty()).map(|s| name(s, false)).collect(),
     }
 }
 fn names_text(s: &str) -> String {
@@ -1420,7 +1584,23 @@ fn bibliography(
         }
     }
     if let Some((document, _)) = control {
+        if bibliography_control::writes_utf8(document) {
+            for entry in all.values_mut() {
+                for (name, value) in &mut entry.fields {
+                    if value.contains('\\') && !VERBATIM_FIELDS.contains(&name.as_str()) {
+                        *value = decode_accents(value);
+                    }
+                }
+            }
+        }
         bibliography_control::sourcemap(&mut all, document, &mut result.warnings);
+    }
+    if biblatex {
+        for entry in all.values_mut() {
+            // Biber takes an empty field, also one a map emptied, as absent.
+            entry.fields.retain(|_, value| !value.is_empty());
+            split_dates(entry);
+        }
     }
     inherit_parent_fields(&mut all, biblatex);
     let mut cited = Vec::new();
@@ -1569,6 +1749,13 @@ fn bibliography(
                 .push(format!("Citation '{key}' has no bibliography entry"));
         }
     }
+    let empty = bibliography_control::Xml::default();
+    let document = control.map_or(&empty, |(document, _)| document);
+    let mut labels = if biblatex {
+        bibliography_control::labels(&entries, document, control.map(|(_, list)| list), &mut result.warnings)
+    } else {
+        BTreeMap::new()
+    };
     if let Some((_, list)) = control {
         if list.kind == "shorthand" {
             entries.retain(|entry| !field(entry, "shorthand").is_empty());
@@ -1605,7 +1792,7 @@ fn bibliography(
     });
 
     let controlled_sort = if let Some((document, list)) = control {
-        bibliography_control::sort(&mut entries, list, document, &mut result.warnings)
+        bibliography_control::sort(&mut entries, list, document, &mut labels, &mut result.warnings)
     } else {
         false
     };
@@ -1648,8 +1835,8 @@ fn bibliography(
             &cited_aliases,
             &sorting,
             load,
-            control.map(|(document, _)| document),
-            &mut result.warnings,
+            document,
+            &labels,
         )
     } else {
         match style_program
@@ -1898,26 +2085,140 @@ fn first_letter(name: &str) -> Option<String> {
     });
     Some(name[..end.map_or(name.len(), |end| end + 1)].to_string())
 }
+/// Biber leaves the two-letter article of a name such as al-Khalili and an ayn
+/// out of initials and sorting; `letter` says which letters make an article.
+fn without_article(text: &str, letter: fn(&u8) -> bool) -> String {
+    let text = match text.as_bytes() {
+        [first, second, b'-', next, ..] if letter(first) && letter(second) && !next.is_ascii_whitespace() => &text[3..],
+        _ => text,
+    };
+    text.replace(['ʿ', '‘'], "")
+}
+/// The initials of a name part, one list for each word with an entry for each
+/// piece of a hyphenated word. Braces hide spaces and hyphens.
+fn initial_letters(part: &str) -> Vec<Vec<String>> {
+    let mut words = Vec::<Vec<String>>::new();
+    for (word, _) in bibtex_style::name_tokens(part, "~") {
+        let letters = bibtex_style::name_tokens(&without_article(&word, u8::is_ascii_lowercase), "-")
+            .iter()
+            .filter_map(|(piece, _)| {
+                let bare = piece.trim_start_matches('{');
+                match bare.strip_prefix('\\') {
+                    Some(command) => {
+                        let name = command.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(command.len());
+                        if name == 0 || accent_mark(&command[..name]).is_some() || tex_letter(&command[..name]).is_some() {
+                            first_letter(piece)
+                        } else {
+                            command[name..].chars().find(|c| c.is_alphanumeric()).map(String::from)
+                        }
+                    }
+                    None => bare.chars().next().map(String::from),
+                }
+            })
+            .collect::<Vec<_>>();
+        if !letters.is_empty() {
+            words.push(letters);
+        }
+    }
+    words
+}
 // Biber joins the initials of a hyphenated name with \bibinithyphendelim,
 // which prints "M.-W.".
 fn initials(s: &str) -> String {
-    s.split_whitespace()
-        .filter_map(|word| {
-            let parts = word
-                .split('-')
-                .filter_map(first_letter)
-                .collect::<Vec<_>>();
-            (!parts.is_empty()).then(|| format!("{}\\bibinitperiod", parts.join("\\bibinithyphendelim ")))
-        })
+    initial_letters(s)
+        .iter()
+        .map(|letters| format!("{}\\bibinitperiod", letters.join("\\bibinithyphendelim ")))
         .collect::<Vec<_>>()
         .join("\\bibinitdelim ")
 }
-fn bib_year(e: &Entry) -> String {
-    if !field(e, "year").is_empty() {
-        field(e, "year").to_string()
-    } else {
-        field(e, "date").split(['-', '/']).next().unwrap_or("").to_string()
+/// A name part with biblatex's delimiters between its words: \bibnamedelimi
+/// after a period, \bibnamedelima before the last word and after a first word
+/// of one or two characters, \bibnamedelimb elsewhere.
+fn name_part(part: &str) -> String {
+    let words = bibtex_style::name_tokens(part, "~");
+    let mut text = String::new();
+    for (index, (word, _)) in words.iter().enumerate() {
+        if index > 0 {
+            let before = words[index - 1].0.replace(['{', '}'], "");
+            text.push_str(if before.ends_with('.') {
+                "\\bibnamedelimi "
+            } else if index + 1 == words.len() || (index == 1 && before.chars().count() < 3) {
+                "\\bibnamedelima "
+            } else {
+                "\\bibnamedelimb "
+            });
+        }
+        text.push_str(word);
     }
+    text
+}
+/// Biber keeps a date as the integers of its parts, with an empty year for the
+/// open side of a range, and prefers it to the year and month fields.
+fn split_dates(e: &mut Entry) {
+    for name in ["date", "urldate", "eventdate", "origdate"] {
+        let Some(value) = e.fields.remove(name).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let prefix = name.trim_end_matches("date");
+        let (start, end) = match value.split_once('/') {
+            Some((start, end)) => (start, Some(end)),
+            None => (value.as_str(), None),
+        };
+        for (side, date) in [("", Some(start)), ("end", end)] {
+            let Some(date) = date else { continue };
+            for (part, number) in ["year", "month", "day"].iter().zip(date.split('-')) {
+                let number = if number == ".." { "" } else { number.trim_start_matches('0') };
+                e.fields.insert(format!("{prefix}{side}{part}"), number.into());
+            }
+        }
+    }
+}
+/// A page field as Biber writes it: each range in the list with \bibrangedash.
+fn page_ranges(value: &str) -> String {
+    let dash = |c: char| matches!(c, '-' | '\u{2010}'..='\u{2015}');
+    // A command may hide a comma or a dash.
+    if value.contains('\\') {
+        return value.into();
+    }
+    let value = value.replace('~', " ");
+    let range = |value: &str| {
+        // Runs of dashes outside braces.
+        let mut runs = Vec::<(usize, usize)>::new();
+        let mut depth = 0;
+        for (i, c) in value.char_indices() {
+            depth += i32::from(c == '{') - i32::from(c == '}');
+            if depth == 0 && dash(c) {
+                match runs.last_mut() {
+                    Some((_, end)) if *end == i => *end += c.len_utf8(),
+                    _ => runs.push((i, i + c.len_utf8())),
+                }
+            }
+        }
+        // In M-1--M-4 the long run is the range.
+        let run = runs
+            .iter()
+            .rev()
+            .find(|(start, end)| value[*start..*end].chars().count() > 1)
+            .or(runs.last());
+        let bare = |side: &str| {
+            let side = side.trim();
+            let inner = side.strip_prefix('{').and_then(|side| side.strip_suffix('}'));
+            inner.filter(|inner| !inner.contains('}')).unwrap_or(side).to_string()
+        };
+        match run {
+            Some((start, end)) if !value[..*start].trim().is_empty() => {
+                let end = bare(&value[*end..]);
+                let space = if end.is_empty() { "" } else { " " };
+                format!("{}\\bibrangedash{space}{end}", bare(&value[..*start]))
+            }
+            _ => value.into(),
+        }
+    };
+    value
+        .split([',', ';'])
+        .map(|value| range(value.trim()))
+        .collect::<Vec<_>>()
+        .join("\\bibrangessep ")
 }
 fn alpha_label(e: &Entry) -> String {
     let ns = names(if field(e, "author").is_empty() {
@@ -1949,7 +2250,7 @@ fn alpha_label(e: &Entry) -> String {
             .take(3)
             .collect()
     };
-    format!("{family}{}", year_suffix(&bib_year(e)))
+    format!("{family}{}", year_suffix(field(e, "year")))
 }
 /// The last two characters of a year, as alpha labels show it.
 fn year_suffix(year: &str) -> &str {
@@ -1961,8 +2262,8 @@ fn biblatex_bbl(
     aliases: &[(String, String)],
     sorting: &str,
     load: &mut impl FnMut(&str) -> Option<String>,
-    document: Option<&bibliography_control::Xml>,
-    warnings: &mut Vec<String>,
+    document: &bibliography_control::Xml,
+    labels: &BTreeMap<String, bibliography_control::Label>,
 ) -> String {
     let package = load("biblatex.sty").unwrap_or_default();
     let version = package
@@ -1970,113 +2271,122 @@ fn biblatex_bbl(
         .nth(1)
         .and_then(|s| s.split('}').next())
         .unwrap_or("3.2");
-    // bbl format 3.3 (biblatex 3.21) adds a sixth refcontext part and a fourth \entry argument.
-    let v33 = version
+    let format = version
         .split_once('.')
         .and_then(|(major, minor)| Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?)))
-        .is_some_and(|v| v >= (3, 3));
-    let (context_tail, entry_tail) = if v33 { ("/global", "{}") } else { ("", "") };
+        .unwrap_or((3, 2));
+    // bbl format 3.3 (biblatex 3.21) adds a sixth refcontext part and a fourth \entry argument.
+    let (context_tail, entry_tail) = if format >= (3, 3) { ("/global", "{}") } else { ("", "") };
     let mut s=format!("% $ biblatex auxiliary file $\n% $ biblatex bbl format version {version} $\n% Pitex in-process bibliography data\n\\refsection{{0}}\n\\datalist[entry]{{{sorting}/global//global/global{context_tail}}}\n");
-    let mut alpha_labels = BTreeMap::new();
-    for entry in entries {
-        let alpha = if let Some(root) = document {
-            bibliography_control::alpha_label(entry, root, warnings)
-        } else {
-            alpha_label(entry)
-        };
-        alpha_labels.insert(entry.key.clone(), alpha);
+    let mut date_counts = BTreeMap::new();
+    let mut alpha_counts = BTreeMap::new();
+    for label in labels.values() {
+        *date_counts.entry(&label.extradate).or_insert(0) += 1;
+        *alpha_counts.entry(&label.alpha).or_insert(0) += 1;
     }
-    let mut date_counts = BTreeMap::<String, usize>::new();
-    let mut alpha_counts = BTreeMap::<String, usize>::new();
+    let mut date_seen = BTreeMap::new();
+    let mut alpha_seen = BTreeMap::new();
     for e in entries {
-        let date = format!("{}:{}", field(e, "author"), bib_year(e));
-        *date_counts.entry(date).or_default() += 1;
-        *alpha_counts
-            .entry(alpha_labels[&e.key].clone())
-            .or_default() += 1;
-    }
-    let mut date_seen = BTreeMap::<String, usize>::new();
-    let mut alpha_seen = BTreeMap::<String, usize>::new();
-    for e in entries {
+        let label = &labels[&e.key];
         s.push_str(&format!(
-            "\\entry{{{}}}{{{}}}{{}}{entry_tail}\n",
+            "\\entry{{{}}}{{{}}}{{{}}}{entry_tail}\n",
             e.key,
             if e.kind == "conference" {
                 "inproceedings"
             } else {
                 &e.kind
-            }
+            },
+            bibliography_control::output_options(e, document)
         ));
-        for role in ["author", "editor", "translator", "bookauthor"] {
-            let ns = names(field(e, role));
-            if ns.is_empty() {
+        let mut hashes = String::new();
+        for role in NAME_FIELDS {
+            let list = name_list(field(e, role));
+            if role == "sortname" || list.names.is_empty() {
                 continue;
             }
-            s.push_str(&format!("\\name{{{role}}}{{{}}}{{}}{{%\n", ns.len()));
-            for n in ns {
-                let hash = stable_hash(&format!("{} {}", n.family, n.given));
-                s.push_str(&format!("{{{{hash={hash}}}{{family={{{}}}, familyi={{{}}}, given={{{}}}, giveni={{{}}}, prefix={{{}}}, prefixi={{{}}}, suffix={{{}}}, suffixi={{{}}}}}}}%\n",n.family,initials(&n.family),n.given,initials(&n.given),n.prefix,initials(&n.prefix),n.suffix,initials(&n.suffix)));
-                let _ = n.literal;
+            let labels_entry = label.name.as_deref() == Some(role);
+            let unique_list = label.unique_list.filter(|_| labels_entry);
+            // Formats before 3.1 (biblatex 3.12) have other keys for un and ul.
+            let keyed = labels_entry && format >= (3, 1);
+            if list.others {
+                s.push_str(&format!("\\true{{more{role}}}\n"));
+                if labels_entry {
+                    s.push_str("\\true{morelabelname}\n");
+                }
+            }
+            s.push_str(&format!(
+                "\\name{{{role}}}{{{}}}{{{}}}{{%\n",
+                list.names.len(),
+                unique_list.filter(|_| keyed).map_or(String::new(), |count| format!("ul={count}"))
+            ));
+            for (index, n) in list.names.iter().enumerate() {
+                let options = |part: &str| if keyed { label.part_options(index, part) } else { String::new() };
+                let parts = [("family", &n.family), ("given", &n.given), ("prefix", &n.prefix), ("suffix", &n.suffix)]
+                    .iter()
+                    .filter(|(_, text)| !text.is_empty())
+                    .map(|(part, text)| format!("{part}={{{}}},\n{part}i={{{}}}{}", name_part(text), initials(text), options(part)))
+                    .collect::<Vec<_>>();
+                s.push_str(&format!(
+                    "{{{{{}hash={}}}{{%\n{}}}}}%\n",
+                    if keyed { label.name_options(index) } else { String::new() },
+                    bibliography_control::name_hash(n),
+                    parts.join(",\n")
+                ));
             }
             s.push_str("}\n");
+            // biblatex tells repeated authors by these hashes; "name" and "bib"
+            // stand for the names it shows in citations and in the list.
+            for (hash, kind) in [("namehash", "cite"), ("bibnamehash", "bib"), ("fullhash", "full")] {
+                let value = bibliography_control::list_hash(&list, kind, unique_list, e, document);
+                hashes.push_str(&format!("\\strng{{{role}{hash}}}{{{value}}}\n"));
+                let source = if kind == "full" { &label.full_name } else { &label.name };
+                if source.as_deref() == Some(role) {
+                    hashes.push_str(&format!("\\strng{{{hash}}}{{{value}}}\n"));
+                }
+            }
         }
-        let hash = stable_hash(if field(e, "author").is_empty() {
-            field(e, "editor")
-        } else {
-            field(e, "author")
-        });
-        for name in [
-            "namehash",
-            "fullhash",
-            "bibnamehash",
-            "authorbibnamehash",
-            "authornamehash",
-            "authorfullhash",
+        s.push_str(&hashes);
+        for (source, value) in [
+            ("labelnamesource", &label.name),
+            ("labeltitlesource", &label.title),
+            ("extradatescope", &label.extradate_scope),
+            ("labeldatesource", &label.date),
+            ("labelalpha", &label.alpha),
         ] {
-            s.push_str(&format!("\\strng{{{name}}}{{{hash}}}\n"));
+            if let Some(value) = value {
+                s.push_str(&format!("\\field{{{source}}}{{{value}}}\n"));
+            }
         }
-        let label = if !field(e, "author").is_empty() {
-            "author"
-        } else {
-            "editor"
-        };
-        s.push_str(&format!(
-            "\\field{{labelnamesource}}{{{label}}}\n\\field{{labeltitlesource}}{{title}}\n"
-        ));
-        if !field(e, "year").is_empty() || !field(e, "date").is_empty() {
-            s.push_str("\\field{extradatescope}{labelyear}\n\\field{labeldatesource}{}\n");
-        }
-        let date_key = format!("{}:{}", field(e, "author"), bib_year(e));
-        if !bib_year(e).is_empty() && date_counts.get(&date_key).copied().unwrap_or(0) > 1 {
-            let number = date_seen.entry(date_key).or_default();
+        if label.extradate.is_some() && date_counts[&label.extradate] > 1 {
+            let number = date_seen.entry(&label.extradate).or_insert(0);
             *number += 1;
             s.push_str(&format!("\\field{{extradate}}{{{number}}}\n"));
         }
-        let alpha = alpha_labels[&e.key].clone();
-        s.push_str(&format!("\\field{{labelalpha}}{{{alpha}}}\n"));
-        if alpha_counts.get(&alpha).copied().unwrap_or(0) > 1 {
-            let number = alpha_seen.entry(alpha).or_default();
+        if label.alpha.is_some() && alpha_counts[&label.alpha] > 1 {
+            let number = alpha_seen.entry(&label.alpha).or_insert(0);
             *number += 1;
             s.push_str(&format!("\\field{{extraalpha}}{{{number}}}\n"));
         }
-        let sortinit = author_label(e).chars().next().unwrap_or('A');
-        s.push_str(&format!(
-            "\\field{{sortinit}}{{{sortinit}}}\n\\field{{sortinithash}}{{{hash}}}\n"
-        ));
+        for (name, holds) in [("singletitle", label.single_title), ("uniqueprimaryauthor", label.unique_primary_author)] {
+            if holds {
+                s.push_str(&format!("\\true{{{name}}}\n"));
+            }
+        }
+        let sort_init = label.sort_init.or_else(|| {
+            let title = label.title.as_deref().map(|title| field(e, title).to_string());
+            [author_label(e), title.unwrap_or_default()].iter().find_map(|text| {
+                bibliography_control::label_text(text).chars().find(|c| c.is_alphanumeric())
+            })
+        });
+        if let Some(init) = sort_init {
+            s.push_str(&format!(
+                "\\field{{sortinit}}{{{init}}}\n\\field{{sortinithash}}{{{}}}\n",
+                stable_hash(&init.to_string())
+            ));
+        }
         for (key, value) in &e.fields {
-            if [
-                "author",
-                "editor",
-                "translator",
-                "bookauthor",
-                "crossref",
-                "xdata",
-                "entryset",
-                "ids",
-                "keywords",
-                "options",
-            ]
-            .contains(&key.as_str())
+            if NAME_FIELDS.contains(&key.as_str())
+                || ["crossref", "xdata", "entryset", "ids", "keywords", "options"].contains(&key.as_str())
             {
                 continue;
             }
@@ -2101,26 +2411,13 @@ fn biblatex_bbl(
                     s.push_str(&format!("{{{item}}}"));
                 }
                 s.push_str("}\n");
-            } else if ["url", "doi", "eprint", "file"].contains(&target) {
+            } else if target == "pages" {
+                s.push_str(&format!("\\field{{pages}}{{{}}}\n", page_ranges(value)));
+            } else if VERBATIM_FIELDS.contains(&target) {
                 s.push_str(&format!(
                     "\\verb{{{target}}}\n\\verb {}\n\\endverb\n",
                     value
                 ));
-            } else if ["date", "urldate", "eventdate", "origdate"].contains(&target) {
-                let prefix = target.trim_end_matches("date");
-                // A range "start/end" gives endyear, endmonth and endday too.
-                // Biber writes an empty year for an open side.
-                let side = |date: &'_ str| if date == ".." { String::new() } else { date.to_string() };
-                let (start, end) = match value.split_once('/') {
-                    Some((start, end)) => (side(start), Some(side(end))),
-                    None => (value.clone(), None),
-                };
-                for (k, v) in ["year", "month", "day"].iter().zip(start.split('-')) {
-                    s.push_str(&format!("\\field{{{prefix}{k}}}{{{v}}}\n"));
-                }
-                for (k, v) in ["year", "month", "day"].iter().zip(end.iter().flat_map(|end| end.split('-'))) {
-                    s.push_str(&format!("\\field{{{prefix}end{k}}}{{{v}}}\n"));
-                }
             } else {
                 let numeric_month = if target == "month" {
                     [
@@ -2711,7 +3008,7 @@ mod tests {
         assert_eq!(field(&es.remove(0), "journal"), "Journal Name");
         assert_eq!(
             names("Doe, Jane and {Research Group}")[1].family,
-            "Research Group"
+            "{Research Group}"
         );
     }
     #[test]
@@ -2865,11 +3162,11 @@ mod tests {
     }
     #[test]
     fn bibtex_von_and_suffix_names() {
-        let n = name("Ludwig van Beethoven");
+        let n = name("Ludwig van Beethoven", true);
         assert_eq!(n.prefix, "van");
         assert_eq!(n.family, "Beethoven");
         assert_eq!(n.given, "Ludwig");
-        let n = name("von Last, Jr, First");
+        let n = name("von Last, Jr, First", true);
         assert_eq!(n.suffix, "Jr");
         assert_eq!(n.prefix, "von");
         assert_eq!(n.family, "Last");
@@ -3535,9 +3832,9 @@ mod tests {
         assert!(bbl.contains("\\field{labelalpha}{Alp+01}"), "{bbl}");
         assert!(bbl.contains("\\entry{newkey}"), "{bbl}");
         assert!(bbl.contains("\\keyalias{oldkey}{newkey}\n\\endrefsection"), "{bbl}");
-        assert!(bbl.contains("\\field{year}{2019}\n\\field{endyear}{2020}\n\\field{endmonth}{05}"), "{bbl}");
+        assert!(bbl.contains("\\field{endmonth}{5}\n\\field{endyear}{2020}\n"), "{bbl}");
         assert!(bbl.contains("\\field{labelalpha}{Aut19}"), "{bbl}");
-        assert!(bbl.contains("\\field{year}{2015}\n\\field{endyear}{}\n"), "{bbl}");
+        assert!(bbl.contains("\\field{endyear}{}\n"), "{bbl}");
         assert!(p.warnings.is_empty(), "{:?}", p.warnings);
     }
 
@@ -3557,19 +3854,285 @@ mod tests {
             bibliography_control::alpha_label(
                 &entry("Ann Alpha and Bob Beta and Carl Gamma and Dan Delta", "2001"),
                 &root,
+                "alphaothers",
                 &mut warnings
             ),
             "Alp+01"
         );
         assert_eq!(
-            bibliography_control::alpha_label(&entry("Ann Alpha and Bob Beta", "2003"), &root, &mut warnings),
+            bibliography_control::alpha_label(&entry("Ann Alpha and Bob Beta", "2003"), &root, "alphaothers", &mut warnings),
             "AB03"
         );
         // Without useprefix the "de la" prefix stays out of the label.
         assert_eq!(
-            bibliography_control::alpha_label(&entry("de la Fontaine, Jean", "2003"), &root, &mut warnings),
+            bibliography_control::alpha_label(&entry("de la Fontaine, Jean", "2003"), &root, "alphaothers", &mut warnings),
             "Fon03"
         );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// The .bbl and the warnings for `bib` with the control file biblatex
+    /// writes for authoryear. `options` replace the global ones, `extra` adds
+    /// elements. The expected values below come from Biber 2.19.
+    #[cfg(pitex_native_icu)]
+    fn biber(options: &[(&str, &str)], extra: &str, bib: &str) -> (String, Vec<String>) {
+        let mut values = BTreeMap::from([
+            ("alphaothers", "+"),
+            ("labelalpha", "0"),
+            ("labeldateparts", "1"),
+            ("maxalphanames", "3"),
+            ("minalphanames", "1"),
+            ("maxcitenames", "3"),
+            ("mincitenames", "1"),
+            ("maxsortnames", "3"),
+            ("minsortnames", "1"),
+            ("sortalphaothers", "+"),
+            ("sorting", "nyt"),
+            ("uniquelist", "true"),
+            ("uniquename", "full"),
+        ]);
+        values.extend(options.iter().copied());
+        let sorting = values.remove("sorting").unwrap();
+        let options = values
+            .iter()
+            .map(|(key, value)| format!("<bcf:option type=\"singlevalued\"><bcf:key>{key}</bcf:key><bcf:value>{value}</bcf:value></bcf:option>"))
+            .collect::<String>();
+        let bcf = format!(
+            r#"<bcf:controlfile><bcf:options component="biblatex" type="global">{options}</bcf:options>
+<bcf:optionscope type="ENTRY"><bcf:option datatype="boolean" backendout="1">skipbib</bcf:option><bcf:option datatype="boolean" backendout="1">skiplab</bcf:option><bcf:option datatype="boolean" backendout="1">useauthor</bcf:option><bcf:option datatype="boolean" backendout="1">useprefix</bcf:option><bcf:option datatype="integer" backendout="1" backendin="maxcitenames,maxsortnames">maxnames</bcf:option><bcf:option datatype="integer" backendout="1">maxcitenames</bcf:option><bcf:option datatype="integer" backendout="1">maxsortnames</bcf:option></bcf:optionscope>
+<bcf:datamodel><bcf:fields><bcf:field>shorthand</bcf:field><bcf:field>label</bcf:field><bcf:field fieldtype="field" datatype="datepart">year</bcf:field></bcf:fields></bcf:datamodel>
+<bcf:labelalphatemplate type="global"><bcf:labelelement order="1"><bcf:labelpart final="1">shorthand</bcf:labelpart><bcf:labelpart>label</bcf:labelpart><bcf:labelpart substring_width="3" substring_side="left" ifnames="1">labelname</bcf:labelpart><bcf:labelpart substring_width="1" substring_side="left">labelname</bcf:labelpart></bcf:labelelement><bcf:labelelement order="2"><bcf:labelpart substring_width="2" substring_side="right">year</bcf:labelpart></bcf:labelelement></bcf:labelalphatemplate>
+<bcf:sortingnamekeytemplate name="global" visibility="sort"><bcf:keypart order="1"><bcf:part type="namepart" order="1" use="1">prefix</bcf:part><bcf:part type="namepart" order="2">family</bcf:part></bcf:keypart><bcf:keypart order="2"><bcf:part type="namepart" order="1">given</bcf:part></bcf:keypart><bcf:keypart order="3"><bcf:part type="namepart" order="1">suffix</bcf:part></bcf:keypart><bcf:keypart order="4"><bcf:part type="namepart" order="1" use="0">prefix</bcf:part></bcf:keypart></bcf:sortingnamekeytemplate>
+<bcf:sortingtemplate name="anyt"><bcf:sort order="1"><bcf:sortitem order="1">labelalpha</bcf:sortitem></bcf:sort><bcf:sort order="2"><bcf:sortitem order="1">author</bcf:sortitem></bcf:sort></bcf:sortingtemplate>
+<bcf:sortingtemplate name="nyt"><bcf:sort order="1"><bcf:sortitem order="1">author</bcf:sortitem><bcf:sortitem order="2">editor</bcf:sortitem><bcf:sortitem order="3">title</bcf:sortitem></bcf:sort><bcf:sort order="2"><bcf:sortitem order="1">year</bcf:sortitem></bcf:sort><bcf:sort order="3"><bcf:sortitem order="1">title</bcf:sortitem></bcf:sort></bcf:sortingtemplate>
+{extra}<bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata><bcf:section number="0"><bcf:citekey order="0" nocite="1">*</bcf:citekey></bcf:section>
+<bcf:datalist section="0" name="{sorting}/global//global/global" type="entry" sortingtemplatename="{sorting}" sortingnamekeytemplatename="global" uniquenametemplatename="global"/></bcf:controlfile>"#
+        );
+        let prepared = prepare_from_controls("main.tex", |path| match path {
+            "main.bcf" => Some(bcf.clone()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        (prepared.files["main.bbl"].clone(), prepared.warnings)
+    }
+    #[cfg(pitex_native_icu)]
+    fn entry_keys(bbl: &str) -> Vec<&str> {
+        bbl.split("\\entry{").skip(1).filter_map(|entry| entry.split('}').next()).collect()
+    }
+    #[cfg(pitex_native_icu)]
+    fn entry_text<'a>(bbl: &'a str, key: &str) -> &'a str {
+        let entry = &bbl[bbl.find(&format!("\\entry{{{key}}}")).unwrap()..];
+        &entry[..entry.find("\\endentry").unwrap()]
+    }
+
+    const TEX_NAMES: [&str; 14] = [
+        r"{\v S}ime Lee",
+        r"{\c C}elik, Ahmet",
+        r"{\O}ksendal, Bernt",
+        r"{Abbott}, B.~P.",
+        r"Fran{\c c}ois Chollet",
+        r"Paul Erd{\H o}s",
+        r"{\'A}lvarez, Jos{\'e}",
+        r"\'Alvarez, Jos\'e",
+        r"{World Health Organization}",
+        r"{\relax Ch}ristos Papadimitriou",
+        r"John {Van Dyke}",
+        r"bell hooks and others",
+        r"al-Khalili, Jim",
+        r"d'Inverno, Ray and Hinton, Geoffrey {E.}",
+    ];
+    fn assert_balanced(bbl: &str) {
+        for name in bbl.lines() {
+            let mut depth = 0;
+            for c in name.replace("\\{", "").replace("\\}", "").chars() {
+                depth += i32::from(c == '{') - i32::from(c == '}');
+            }
+            // A name opens on one line and closes on another; a value never does.
+            assert!(depth == 0 || name.ends_with("{%") || name.ends_with("}%") || name == "}", "{name}");
+        }
+        for (_, value) in bbl.match_indices("sortinit}").map(|(at, _)| bbl.split_at(at + 9)) {
+            assert!(!value.starts_with("{{}") && !value.starts_with("{\\}"), "{}", &value[..20]);
+        }
+    }
+
+    #[test]
+    fn tex_names_leave_balanced_biblatex_names_before_the_control_file() {
+        let bib = TEX_NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("@article{{k{i}, author={{{name}}}, title={{T}}, year=2001}}\n"))
+            .collect::<String>();
+        let p = prepare("main.tex", |path| match path {
+            "main.tex" => Some(r"\usepackage{biblatex}\addbibresource{refs.bib}\nocite{*}".into()),
+            "refs.bib" => Some(bib.clone()),
+            _ => None,
+        });
+        let bbl = &p.files["main.bbl"];
+        assert_balanced(bbl);
+        assert!(bbl.contains(r"given={{\v S}ime},"), "{bbl}");
+        assert!(bbl.contains(r"giveni={{\v S}\bibinitperiod}"), "{bbl}");
+        assert!(bbl.contains(r"family={Erd{\H o}s},"), "{bbl}");
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn tex_names_follow_biber() {
+        let bib = TEX_NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("@article{{k{i}, author={{{name}}}, title={{T}}, year=2001}}\n"))
+            .collect::<String>();
+        let (bbl, warnings) = biber(&[], "", &bib);
+        assert_balanced(&bbl);
+        for (key, expected) in [
+            ("k0", r"family={Lee},|familyi={L\bibinitperiod},|given={Šime},|giveni={Š\bibinitperiod},|\field{sortinit}{L}"),
+            ("k1", r"family={Çelik},|familyi={Ç\bibinitperiod},|given={Ahmet},|\field{sortinit}{Ç}"),
+            ("k2", r"family={{Ø}ksendal},|familyi={Ø\bibinitperiod},|\field{sortinit}{Ø}"),
+            ("k3", r"family={{Abbott}},|familyi={A\bibinitperiod},|given={B.\bibnamedelimi P.},|giveni={B\bibinitperiod\bibinitdelim P\bibinitperiod},|\field{sortinit}{A}"),
+            ("k4", r"family={Chollet},|given={François},|giveni={F\bibinitperiod},"),
+            ("k5", r"family={Erdős},|given={Paul},|giveni={P\bibinitperiod},"),
+            ("k6", r"family={Álvarez},|familyi={Á\bibinitperiod},|given={José},|\field{sortinit}{Á}"),
+            ("k7", r"family={Álvarez},|familyi={Á\bibinitperiod},|given={José},|\field{sortinit}{Á}"),
+            ("k8", r"family={{World Health Organization}},|familyi={W\bibinitperiod}}}%|\field{sortinit}{W}"),
+            ("k9", r"family={Papadimitriou},|giveni={C\bibinitperiod},"),
+            ("k10", r"family={{Van Dyke}},|familyi={V\bibinitperiod},|given={John},"),
+            ("k11", r"\name{author}{1}{|\true{moreauthor}|\true{morelabelname}|family={hooks},|prefix={bell},|prefixi={b\bibinitperiod},|\field{sortinit}{h}"),
+            ("k12", r"family={al-Khalili},|familyi={K\bibinitperiod},|given={Jim},|\field{sortinit}{K}"),
+            ("k13", r"\name{author}{2}{|family={d'Inverno},|familyi={d\bibinitperiod},|given={Geoffrey\bibnamedelima {E.}},|giveni={G\bibinitperiod\bibinitdelim E\bibinitperiod},|\field{sortinit}{d}"),
+        ] {
+            let entry = entry_text(&bbl, key);
+            for part in expected.split('|') {
+                assert!(entry.contains(part), "{part} not in {entry}");
+            }
+        }
+        assert!(!bbl.contains("others}"), "{bbl}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn labels_tell_names_lists_and_dates_apart() {
+        let bib = "@article{a, author={Smith, John}, title={A}, year=2001}
+            @article{b, author={Smith, Jane}, title={B}, year=2001}
+            @article{c, author={Smith, Adam}, title={C}, year=2001}
+            @article{d, author={Kim, A. and Lee, B. and Park, C. and Choi, D.}, title={D}, year=2001}
+            @article{e, author={Kim, A. and Lee, B. and Park, C. and Jung, E.}, title={E}, year=2001}
+            @article{f, author={Doe, Ann}, title={F}, year=2001}
+            @article{g, author={Doe, Ann}, title={G}, year=2001}
+            @misc{h, title={H}, year=2001}
+            @misc{i, title={I}, year=2001}
+            @misc{j, author={Doe, Ann}, title={J}}";
+        let (bbl, _) = biber(&[("singletitle", "1")], "", bib);
+        assert_eq!(entry_keys(&bbl), ["f", "g", "j", "h", "i", "d", "e", "c", "b", "a"]);
+        for (keys, present, absent) in [
+            ("a b", r"{{un=2,uniquepart=given,|givenun=2|\true{singletitle}", r"\field{extradate}"),
+            ("c", r"{{un=1,uniquepart=given,|givenun=1", r"\field{extradate}"),
+            ("d e", r"\name{author}{4}{ul=4}{%|{{un=0,uniquepart=base,|\true{singletitle}", r"\field{extradate}"),
+            ("f", r"{{un=0,uniquepart=base,|\field{extradate}{1}|\field{labelnamesource}{author}", r"\true{singletitle}"),
+            ("g", r"\field{extradate}{2}|\field{labeldatesource}{}", r"\true{singletitle}"),
+            // Entries without names get no letter and no label name.
+            ("h i", r"\field{labeltitlesource}{title}", r"\field{extradate}|labelnamesource"),
+            ("j", r"\field{labeldatesource}{nodate}", r"\field{extradate}"),
+        ] {
+            for entry in keys.split(' ').map(|key| entry_text(&bbl, key)) {
+                assert!(present.split('|').all(|part| entry.contains(part)), "{present} not in {entry}");
+                assert!(absent.split('|').all(|part| !entry.contains(part)), "{absent} in {entry}");
+            }
+        }
+        let (bbl, _) = biber(&[("uniquename", "init"), ("uniquelist", "false")], "", bib);
+        assert!(!bbl.contains("ul="), "{bbl}");
+        assert!(entry_text(&bbl, "a").contains("un=1") && entry_text(&bbl, "d").contains("un=0"), "{bbl}");
+    }
+
+    #[test]
+    fn name_options_need_a_bbl_format_that_has_them() {
+        let document = bibliography_control::xml(r#"<bcf:controlfile><bcf:options component="biblatex" type="global"><bcf:option type="singlevalued"><bcf:key>uniquename</bcf:key><bcf:value>full</bcf:value></bcf:option></bcf:options></bcf:controlfile>"#).unwrap();
+        let (entries, _) = parse_bib("@article{a, author={Doe, Ann}} @article{b, author={Doe, Bob}}");
+        let labels = bibliography_control::labels(&entries, &document, None, &mut Vec::new());
+        for (version, options) in [("3.0", 0), ("3.1", 2), ("3.2", 2), ("3.3", 2)] {
+            let mut load = |_: &str| Some(format!("\\def\\blx@bblversion{{{version}}}"));
+            let bbl = biblatex_bbl(&entries, &[], "nyt", &mut load, &document, &labels);
+            assert_eq!(bbl.matches("un=1,uniquepart=given,").count(), options, "{version}: {bbl}");
+        }
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn order_follows_the_names_and_labels_that_are_shown() {
+        let bib = r"@article{z, author={Smith, A. and Zorn, B. and Ames, C. and Bell, D.}, title={Z}, year=2001}
+            @article{y, author={Smith, A. and Zorn, B.}, title={Y}, year=2002}
+            @article{x, author={Smith, A.}, title={X}, year=2003}
+            @article{w, author={Smith Jones, A.}, title={W}, year=2000}
+            @article{v, author={{\'A}lvarez, Jos{\'e}}, title={V}, year=2007}
+            @article{u, author={Ames, Zoe}, title={U}, year=2007}";
+        let (bbl, _) = biber(&[], "", bib);
+        assert_eq!(entry_keys(&bbl), ["v", "u", "x", "y", "z", "w"]);
+        let (bbl, _) = biber(&[("sorting", "anyt"), ("labelalpha", "1"), ("labeldateparts", "0")], "", bib);
+        assert_eq!(entry_keys(&bbl), ["v", "u", "z", "w", "x", "y"]);
+        // Labels take the letter, not the command that writes it.
+        assert!(bbl.contains(r"\field{labelalpha}{Álv07}"), "{bbl}");
+        // Biber leaves TeX accents alone when it does not write UTF-8.
+        let latin = r#"<bcf:options component="biber" type="global"><bcf:option type="singlevalued"><bcf:key>output_encoding</bcf:key><bcf:value>latin1</bcf:value></bcf:option></bcf:options>"#;
+        let (bbl, _) = biber(&[], latin, bib);
+        assert!(entry_text(&bbl, "v").contains(r"family={{\'A}lvarez},"), "{bbl}");
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn dates_and_pages_follow_biber() {
+        let (bbl, _) = biber(&[], "", "@article{a, author={Doe, Ann}, title={A}, date={2020-05-03}, pages={1-10}}
+            @article{b, author={Doe, Ann}, title={B}, date={2019/2020-05}, pages={12, 15--20}}
+            @article{c, author={Doe, Ann}, title={C}, pages={{A-1}-{A-4}}}
+            @article{d, author={Doe, Ann}, title={D}, year={2001}, date={2003-11}, month=5, pages={100-}}
+            @online{e, author={Doe, Ann}, title={E}, year=2012, urldate={2021-07-08}, pages={33}}");
+        for (key, expected) in [
+            ("a", r"{day}{3}|{month}{5}|{year}{2020}|{pages}{1\bibrangedash 10}"),
+            ("b", r"{endmonth}{5}|{endyear}{2020}|{year}{2019}|{pages}{12\bibrangessep 15\bibrangedash 20}"),
+            ("c", r"{pages}{A-1\bibrangedash A-4}"),
+            ("d", r"{month}{11}|{year}{2003}|{pages}{100\bibrangedash}"),
+            ("e", r"{urlday}{8}|{urlmonth}{7}|{urlyear}{2021}|{pages}{33}"),
+        ] {
+            let entry = entry_text(&bbl, key);
+            for part in expected.split('|') {
+                assert!(entry.contains(&format!("\\field{part}\n")), "{part} not in {entry}");
+            }
+            assert!(entry.matches("\\field{year}").count() <= 1, "{entry}");
+        }
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn entry_options_reach_the_list_and_the_order() {
+        let (bbl, _) = biber(&[], "", "@article{a, author={Doe, Ann}, title={Alpha}, year=2020, options={skipbib=true}}
+            @article{b, author={von Berg, Bob}, title={Beta}, year=2021, options={useprefix=true}}
+            @article{c, author={Doe, Ann}, title={Gamma}, year=2020, options={skiplab}}
+            @book{e, author={Zz, Z}, editor={Ab, Q}, title={Eps}, year=2020, options={useauthor=false}}
+            @article{f, author={Cc, C and Dd, D}, title={Zeta}, year=2020, options={maxnames=1}}
+            @article{g, author={Doe, Ann}, title={Eta}, year=2020}");
+        assert_eq!(entry_keys(&bbl), ["e", "f", "a", "g", "c", "b"]);
+        for expected in [
+            r"\entry{a}{article}{skipbib=true}",
+            r"\entry{b}{article}{useprefix=true}",
+            r"\entry{c}{article}{skiplab=true}",
+            r"\entry{e}{book}{useauthor=false}",
+            r"\entry{f}{article}{maxcitenames=1,maxsortnames=1}",
+            r"\entry{g}{article}{}",
+        ] {
+            assert!(bbl.contains(expected), "{expected} not in {bbl}");
+        }
+        assert!(entry_text(&bbl, "e").contains(r"\field{labelnamesource}{editor}"), "{bbl}");
+        assert!(entry_text(&bbl, "g").contains(r"\field{extradate}{2}"), "{bbl}");
+        assert!(!entry_text(&bbl, "c").contains(r"\field{extradate}"), "{bbl}");
+        assert!(!bbl.contains(r"\field{options}"), "{bbl}");
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn a_sourcemap_can_delete_text() {
+        let map = r#"<bcf:sourcemap><bcf:maps datatype="bibtex" level="user"><bcf:map><bcf:map_step map_field_source="title" map_match="\s*\[preprint\]" map_replace=""/><bcf:map_step map_field_source="note" map_match=".+" map_replace=""/></bcf:map></bcf:maps></bcf:sourcemap>"#;
+        let (bbl, warnings) = biber(&[], map, "@article{a, author={Doe, Ann}, title={Deep Things [preprint]}, note={Gone}, year=2020}");
+        assert!(bbl.contains(r"\field{title}{Deep Things}"), "{bbl}");
+        assert!(!bbl.contains(r"\field{note}"), "{bbl}");
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 }

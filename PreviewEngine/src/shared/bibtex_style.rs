@@ -238,7 +238,8 @@ impl Vm {
                 self.stack.push(b);
                 self.stack.push(a);
             }
-            "pop$" => {
+            // BibTeX only shows what top$ pops on the terminal and in its log.
+            "pop$" | "top$" => {
                 self.pop()?;
             }
             "skip$" => {}
@@ -275,10 +276,6 @@ impl Vm {
                 self.warnings
                     .push(format!("Bibliography style stack: {:?}", self.stack));
                 self.stack.clear();
-            }
-            "top$" => {
-                let v = self.pop()?;
-                self.warnings.push(format!("Bibliography style top: {v:?}"));
             }
             "empty$" => {
                 let v = self.pop()?;
@@ -520,8 +517,10 @@ fn purify(s: &str) -> String {
                 i += 1;
             }
             let cmd = &s[start..i];
-            if ["ae", "AE", "oe", "OE", "aa", "AA", "o", "O", "l", "L", "ss"].contains(&cmd) {
+            if ["ae", "AE", "oe", "OE", "o", "O", "l", "L", "ss", "i", "j"].contains(&cmd) {
                 out.push_str(cmd);
+            } else if ["aa", "AA"].contains(&cmd) {
+                out.push_str(&cmd[1..]);
             }
             continue;
         }
@@ -595,52 +594,47 @@ fn width(s: &str) -> i64 {
         278, 833, 556, 500, 556, 528, 392, 394, 389, 556, 528, 722, 528, 528, 444, 500, 1000, 500,
         500, 500,
     ];
+    let letter = |c: char| if c.is_ascii() { CMR[c as usize] } else { 500 };
     let mut total = 0;
     let mut i = 0;
     while i < s.len() {
         if s[i..].starts_with("{\\") {
-            if let Some((_, end)) = group(s, i, b'{', b'}') {
-                let purified = purify(&s[i..end]);
+            if let Some((inner, end)) = group(s, i, b'{', b'}') {
                 i = end;
-                let special = match purified.as_str() {
-                    "ss" => Some(25),
-                    "ae" => Some(26),
-                    "oe" => Some(27),
-                    "o" => Some(28),
-                    "AE" => Some(29),
-                    "OE" => Some(30),
-                    "O" => Some(31),
-                    "i" => Some(16),
-                    "j" => Some(17),
-                    _ => None,
-                };
-                total += if let Some(index) = special {
-                    CMR[index]
-                } else {
-                    purified
-                        .chars()
-                        .map(|c| if c.is_ascii() { CMR[c as usize] } else { 500 })
-                        .sum()
-                };
+                // A command counts as the letter it prints or not at all, and
+                // everything around it but the braces counts.
+                let mut rest = inner.as_str();
+                while let Some(command) = rest.strip_prefix('\\') {
+                    let letters = command.bytes().take_while(u8::is_ascii_alphabetic).count();
+                    let end = letters.max(command.chars().next().map_or(0, char::len_utf8));
+                    total += match &command[..letters] {
+                        "ss" => 500,
+                        "ae" => 722,
+                        "oe" => 778,
+                        "AE" => 903,
+                        "OE" => 1014,
+                        name @ ("i" | "j" | "o" | "O" | "l" | "L" | "aa" | "AA") => letter(name.as_bytes()[0].into()),
+                        _ => 0,
+                    };
+                    let text = command[end..].trim_start();
+                    let end = text.find('\\').unwrap_or(text.len());
+                    total += text[..end].chars().filter(|c| !"{}".contains(*c)).map(letter).sum::<i64>();
+                    rest = &text[end..];
+                }
                 continue;
             }
         }
         let c = s[i..].chars().next().unwrap();
         i += c.len_utf8();
-        total += if c == '~' {
-            CMR[b' ' as usize]
-        } else if c.is_ascii() {
-            CMR[c as usize]
-        } else {
-            500
-        };
+        total += letter(c);
     }
     total
 }
 
 // Each token of a name part with the hyphen or tie written before it;
 // BibTeX keeps those between tokens and chooses any other separator itself.
-fn name_tokens(s: &str) -> Vec<(String, Option<char>)> {
+// `separators` are the characters besides white space that end a token.
+pub(super) fn name_tokens(s: &str, separators: &str) -> Vec<(String, Option<char>)> {
     let mut out = Vec::new();
     let mut i = 0;
     let mut start = 0;
@@ -654,11 +648,11 @@ fn name_tokens(s: &str) -> Vec<(String, Option<char>)> {
         if c == '}' {
             depth -= 1;
         }
-        if depth == 0 && (c.is_whitespace() || c == '~' || c == '-') {
+        if depth == 0 && (c.is_whitespace() || separators.contains(c)) {
             if start < i {
                 out.push((s[start..i].into(), separator.take()));
             }
-            if c == '~' || c == '-' {
+            if !c.is_whitespace() {
                 separator = Some(c);
             }
             i += c.len_utf8();
@@ -671,6 +665,35 @@ fn name_tokens(s: &str) -> Vec<(String, Option<char>)> {
         out.push((s[start..].into(), separator));
     }
     out
+}
+// BibTeX's test for a "von" word: its first ASCII letter outside braces, or the
+// letter of a {\...} group there, is lower case.
+pub(super) fn starts_lower(word: &str) -> bool {
+    let mut i = 0;
+    while let Some(c) = word[i..].chars().next() {
+        if c == '{' {
+            let Some((inner, end)) = group(word, i, b'{', b'}') else {
+                return false;
+            };
+            if let Some(command) = inner.strip_prefix('\\') {
+                let name = command.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(command.len());
+                return match &command[..name] {
+                    "i" | "j" | "o" | "oe" | "l" | "ae" | "aa" | "ss" => true,
+                    "O" | "OE" | "L" | "AE" | "AA" => false,
+                    _ => command[name..]
+                        .chars()
+                        .find(char::is_ascii_alphabetic)
+                        .is_some_and(|c| c.is_ascii_lowercase()),
+                };
+            }
+            i = end;
+        } else if c.is_ascii_alphabetic() {
+            return c.is_ascii_lowercase();
+        } else {
+            i += c.len_utf8();
+        }
+    }
+    false
 }
 fn format_name(s: &str, n: i64, format: &str) -> Result<String, String> {
     let ns = names(s);
@@ -703,17 +726,10 @@ fn format_name(s: &str, n: i64, format: &str) -> Result<String, String> {
                 out.push_str(&piece);
                 continue;
             };
-            let corporate = format!("{{{}}}", name.family);
             let part = match c {
                 'f' => &name.given,
                 'v' => &name.prefix,
-                'l' => {
-                    if name.literal {
-                        &corporate
-                    } else {
-                        &name.family
-                    }
-                }
+                'l' => &name.family,
                 _ => &name.suffix,
             };
             if part.is_empty() {
@@ -728,7 +744,7 @@ fn format_name(s: &str, n: i64, format: &str) -> Result<String, String> {
                 separator = Some(sep);
                 suffix = suffix[end..].into();
             }
-            let ts = name_tokens(part);
+            let ts = name_tokens(part, "~-");
             let abbreviation = !repeated;
             let rendered = ts
                 .iter()
@@ -889,11 +905,12 @@ pub(super) fn render_with_preamble(
                 vm.current = None;
             }
             "sort" => {
+                // Equal keys keep the citation order, also after another SORT.
                 let rows = &vm.rows;
                 vm.order
                     .sort_by_key(|i| match rows[*i].variables.get("sort.key$") {
-                        Some(Value::Str(s)) => s.to_lowercase(),
-                        _ => String::new(),
+                        Some(Value::Str(s)) => (s.to_lowercase(), *i),
+                        _ => (String::new(), *i),
                     });
             }
             _ => {
@@ -966,6 +983,56 @@ mod tests {
         ];
         let program = r#"ENTRY {} {} {} INTEGERS {n} FUNCTION {key} {cite$ 'sort.key$ :=} FUNCTION {out} { cite$ write$ } READ ITERATE {key} SORT ITERATE {out} REVERSE {out} EXECUTE { #0 'n := { n #3 < } { n #1 + 'n := } while$ n int.to.str$ write$ }"#;
         assert_eq!(render(program, &entries).unwrap().0, "abba3");
+        let program = r#"ENTRY {} {} {} FUNCTION {key} {cite$ 'sort.key$ :=} FUNCTION {same} {"" 'sort.key$ :=} FUNCTION {out} { cite$ write$ } READ ITERATE {key} SORT ITERATE {same} SORT ITERATE {out}"#;
+        assert_eq!(render(program, &entries).unwrap().0, "ba");
+    }
+
+    // The expected names and labels come from BibTeX 0.99d.
+    #[test]
+    fn names_split_like_bibtex() {
+        for (name, parts, short) in [
+            (r"Paul Erd{\H o}s", r"[Paul][][Erd{\H o}s][]", r"P.~Erd{\H o}s E"),
+            (r"Ahmet {\c C}elik", r"[Ahmet][][{\c C}elik][]", r"A.~{\c C}elik {\c C}"),
+            (r"Fran{\c c}ois Chollet", r"[Fran{\c c}ois][][Chollet][]", "F.~Chollet C"),
+            ("John {Van Dyke}", "[John][][{Van Dyke}][]", "J.~{Van Dyke} V"),
+            (r"{\'A}lvarez, Jos{\'e}", r"[Jos{\'e}][][{\'A}lvarez][]", r"J.~{\'A}lvarez {\'A}"),
+            ("{Research Group}", "[][][{Research Group}][]", "{Research Group} R"),
+            ("{Abbott}, B.~P.", "[B.~P.][][{Abbott}][]", "B.~P. {Abbott} A"),
+            ("d'Inverno, Ray", "[Ray][][d'Inverno][]", "R.~d'Inverno d"),
+            ("al-Khalili, Jim", "[Jim][al][Khalili][]", "J.~al~Khalili aK"),
+            ("bell hooks", "[][bell][hooks][]", "bell hooks bh"),
+            ("others", "[][][others][]", "others o"),
+            (r"Jean-Paul de la Vall{\'e}e Poussin", r"[Jean-Paul][de~la][Vall{\'e}e~Poussin][]", r"J.-P. de~la Vall{\'e}e~Poussin dlVP"),
+            ("von Last, Jr, First", "[First][von][Last][Jr]", "F.~von Last, Jr vL"),
+        ] {
+            assert_eq!(format_name(name, 1, "[{ff}][{vv}][{ll}][{jj}]").unwrap(), parts, "{name}");
+            assert_eq!(format_name(name, 1, "{f.~}{vv~}{ll}{, jj} {v{}}{l{}}").unwrap(), short, "{name}");
+        }
+        assert!(format_name("Smith, John and others", 2, "{ll}").unwrap() == "others");
+    }
+    #[test]
+    fn commands_count_and_sort_as_in_bibtex() {
+        assert_eq!(purify(r"{\AA}str{\'o}m Garc{\'\i}a {\OE}"), "Astrom Garcia OE");
+        for (text, expected) in [
+            (r"{\etalchar{+}}", 778),
+            (r"{\'A}", 750),
+            (r"{\AA}", 750),
+            (r"{\ss}{\ae}{\oe}{\AE}{\OE}", 3917),
+            (r"{\o}{\O}{\l}{\L}{\aa}{\i}{\j}", 3265),
+            (r"{\relax Ch}", 1278),
+            (r"{\v{S}}x", 1084),
+            (r"{A}b", 2306),
+            (r"a~b c", 2278),
+            (r"{\'{\i}}", 278),
+            (r"\'A", 1528),
+        ] {
+            assert_eq!(width(text), expected, "{text}");
+        }
+    }
+    #[test]
+    fn top_is_no_problem_of_the_document() {
+        let program = r#"ENTRY {} {} {} FUNCTION {out} { "-- style version 1" top$ "text" write$ } READ EXECUTE {out}"#;
+        assert_eq!(render(program, &[]).unwrap(), ("text".into(), Vec::new()));
     }
 
     #[test]
