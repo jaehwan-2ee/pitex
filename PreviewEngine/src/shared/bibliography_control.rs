@@ -1102,7 +1102,8 @@ fn part_widths(entries: &[Entry]) -> PartWidths {
                     let text = part(&name, part_name);
                     for (initials, text) in [(false, text.to_string()), (true, joined_initials(text))] {
                         let width = widths.entry((part_name, initials)).or_default();
-                        *width = decompose(text).chars().count().max(*width);
+                        // shortcut: text of 1000 letters is no name; longer ones sort unpadded.
+                        *width = decompose(text).chars().count().min(1000).max(*width);
                     }
                 }
             }
@@ -1174,6 +1175,10 @@ fn sort_names(entry: &Entry, field: &str, root: &Xml, list: &List, label: &Label
     // A list that is cut short sorts after every list that goes on.
     if shown < names.len() && !flag(root, "nosortothers", entry, false) {
         result.push('\u{10fffd}');
+    }
+    // A name of braces only sorts first, not by the next field.
+    if result.is_empty() && !names.is_empty() {
+        result.push(' ');
     }
     result
 }

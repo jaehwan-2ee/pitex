@@ -130,7 +130,8 @@ fn cases() -> Vec<Case> {
 @article{r,title={EntryR},author={von der Berg, Jr., Hans-Peter and J.-P. Serre},year=2025}
 @misc{s,title={EntryS},year=2025}
 @misc{t,title={EntryT},year=2025}
-@misc{u,title={EntryU},author={Smith, John}}";
+@misc{u,title={EntryU},author={Smith, John}}
+@article{v,title={EntryV},author={Garc\'\i a, D.\ E. and Juan Mart\'\i nez},year=2025}";
     vec![
         Case {
             name: "tex-names",

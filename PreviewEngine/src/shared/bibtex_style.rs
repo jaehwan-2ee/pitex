@@ -655,7 +655,10 @@ pub(super) fn name_tokens(s: &str, separators: &str) -> Vec<(String, Option<char
         if c == '}' {
             depth -= 1;
         }
-        if depth == 0 && (c.is_whitespace() || separators.contains(c)) {
+        if depth == 0 && c == '\\' && separators != "~-" {
+            // Unlike BibTeX, Biber reads \~n and \v S as one letter.
+            i = super::accent_end(s, i);
+        } else if depth == 0 && (c.is_whitespace() || separators.contains(c)) {
             if start < i {
                 out.push((s[start..i].into(), separator.take()));
             }

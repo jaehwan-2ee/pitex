@@ -1295,6 +1295,16 @@ fn command_end(s: &str, start: usize) -> usize {
     let word = name.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(name.len());
     start + 1 + if word > 0 { word } else { name.chars().next().map_or(0, char::len_utf8) }
 }
+/// Where the command at `start` ends, with the space before the letter of \v S.
+fn accent_end(s: &str, start: usize) -> usize {
+    let end = command_end(s, start);
+    let command = &s[start + 1..end];
+    if accent_mark(command).is_some() || tex_letter(command).is_some() {
+        whitespace(s, end)
+    } else {
+        end
+    }
+}
 /// The accented letter written by the command at `start`, and where it ends.
 /// None when the command is no accent or Unicode has no such letter.
 fn accented_letter(s: &str, start: usize) -> Option<(String, usize)> {
@@ -1302,10 +1312,13 @@ fn accented_letter(s: &str, start: usize) -> Option<(String, usize)> {
     let mark = accent_mark(&s[start + 1..end])?;
     let at = whitespace(s, end);
     let (base, end) = match s[at..].chars().next()? {
-        '{' => group(s, at, b'{', b'}').map(|(inner, end)| (decode_accents(inner.trim()), end))?,
+        // No letter has more than a few accents; each deeper level would double the work.
+        '{' => group(s, at, b'{', b'}')
+            .filter(|(inner, _)| inner.matches('\\').count() < 4)
+            .map(|(inner, end)| (decode_accents(inner.trim()), end))?,
         '\\' => {
             let end = command_end(s, at);
-            (tex_letter(&s[at + 1..end])?.to_string(), end)
+            (tex_letter(&s[at + 1..end])?.to_string(), whitespace(s, end))
         }
         c => (c.to_string(), at + c.len_utf8()),
     };
@@ -1465,7 +1478,8 @@ struct NameList {
     others: bool,
 }
 fn name_list(s: &str) -> NameList {
-    let mut list = split_top(s, " and ");
+    // Biber takes the "\ " of "J.\ K." for a space.
+    let mut list = split_top(&s.replace("\\ ", " "), " and ");
     let total = list.len();
     list.retain(|name| !name.eq_ignore_ascii_case("others"));
     NameList {
@@ -2107,12 +2121,13 @@ fn initial_letters(part: &str) -> Vec<Vec<String>> {
                     Some(command) => {
                         let name = command.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(command.len());
                         if name == 0 || accent_mark(&command[..name]).is_some() || tex_letter(&command[..name]).is_some() {
-                            first_letter(piece)
+                            let bare = accented_letter(piece, 0).filter(|_| piece.starts_with('\\'));
+                            bare.map(|(_, end)| format!("{{{}}}", &piece[..end])).or_else(|| first_letter(piece))
                         } else {
                             command[name..].chars().find(|c| c.is_alphanumeric()).map(String::from)
                         }
                     }
-                    None => bare.chars().next().map(String::from),
+                    None => bare.chars().find(|c| *c != '}').map(String::from),
                 }
             })
             .collect::<Vec<_>>();
@@ -4007,6 +4022,34 @@ mod tests {
         }
         assert!(!bbl.contains("others}"), "{bbl}");
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn odd_names_leave_a_balanced_list() {
+        let bib = format!(
+            r"@article{{a, author={{{{}}}}, title={{A}}, year=2001}}
+            @article{{b, author={{Smith, {{}} and {{NASA}} and {{}}}}, title={{B}}, year=2001}}
+            @article{{c, author={{Knuth, D.\ E. and J.\ K. Garc\'\i a}}, title={{C}}, year=2001}}
+            @article{{d, author={{{}}}, title={{D}}, year=2001}}
+            @article{{e, author={{{}}}, title={{E}}, year=2001}}",
+            // One pasted "name" for a whole collaboration, and accents nobody can nest.
+            "Smith A.; ".repeat(7000),
+            r"\'{".repeat(40) + "x" + &"}".repeat(40),
+        );
+        let (bbl, _) = biber(&[], "", &bib);
+        assert_balanced(&bbl);
+        assert_eq!(entry_keys(&bbl).len(), 5);
+        assert_eq!(entry_keys(&bbl)[0], "a");
+        for part in [r"given={D.\bibnamedelimi E.}", r"given={J.\bibnamedelimi K.}", "family={García}"] {
+            assert!(entry_text(&bbl, "c").contains(part), "{bbl}");
+        }
+        // Accents that stay commands end no word either.
+        let latin = r#"<bcf:options component="biber" type="global"><bcf:option type="singlevalued"><bcf:key>output_encoding</bcf:key><bcf:value>latin1</bcf:value></bcf:option></bcf:options>"#;
+        let (bbl, _) = biber(&[], latin, r"@article{a, author={Mu\~noz, \v Zo\'e and \O ksendal, B.}, title={A}, year=2001}");
+        for part in [r"family={Mu\~noz}", r"familyi={M\bibinitperiod}", r"given={\v Zo\'e}", r"giveni={{\v Z}\bibinitperiod}", r"family={\O ksendal}"] {
+            assert!(bbl.contains(part), "{part} not in {bbl}");
+        }
     }
 
     #[test]
