@@ -679,7 +679,7 @@ xetex/engine/xetex_ext.rs	fn map_char_to_glyph	7defe8a317
 xetex/engine/xetex_ext.rs	fn map_glyph_to_index	2b3de6f477
 xetex/engine/xetex_ext.rs	fn measure_native_glyph	77489b2121
 xetex/engine/xetex_ext.rs	fn measure_native_node	23b09ab913 4e68a2ccb0 5141af45fb 6a0b4dd77c 6a0b4dd77c 6a0b4dd77c 704a1d181f 74ee78e792 7d67b96a5b 809c7f7871 a13e47e0b9 b59dab8d92 d92e542b8a fbaf0098f5 fbaf0098f5
-xetex/engine/xetex_ext.rs	fn native_word_visual_text	2a0a0f7059
+xetex/engine/xetex_ext.rs	fn native_word_visual_text	c3f768a2ae
 xetex/engine/xetex_ext.rs	fn print_glyph_name	61ff0362fb
 xetex/engine/xetex_ext.rs	fn real_get_native_glyph_italic_correction	b20750c8f6
 xetex/engine/xetex_ext.rs	fn real_get_native_italic_correction	fa0f974d0e
@@ -687,6 +687,7 @@ xetex/engine/xetex_ext.rs	fn real_get_native_word_cp	51b013788a 57361f1aa1 5c35c
 xetex/engine/xetex_ext.rs	fn release_font_engine	a256b22b2c
 xetex/engine/xetex_ext.rs	fn store_justified_native_glyphs	c0474eabb6
 xetex/engine/xetex_ext.rs	fn tan	2081fe75f0
+xetex/engine/xetex_ext.rs	fn u_charDirection_74	45b50c6064
 xetex/engine/xetex_ext.rs	fn ubidi_close_74	0f66500b96
 xetex/engine/xetex_ext.rs	fn ubidi_close_78	f1f6d85f44
 xetex/engine/xetex_ext.rs	fn ubidi_countRuns_74	cb2e4aab71

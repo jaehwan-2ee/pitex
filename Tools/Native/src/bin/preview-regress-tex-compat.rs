@@ -166,7 +166,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 // R12L-22: found and copied in reading order. Poppler adds
                 // marks around the runs and between words of the two scripts.
                 let copied = text.replace(|c| matches!(c, '\u{202a}'..='\u{202e}'), "");
-                for word in ["שלום", "שָׁלוֹם", "(עם", "123", "السلام", "لا", "مُحَمَّد", "١٢٣", "office"] {
+                for word in ["שלום", "שָׁלוֹם", "(עם", "123", "السلام", "لا", "مُحَمَّد", "١٢٣", "(٤٥٦)", "(12)", "office"] {
                     if !copied.contains(word) {
                         return Err(format!("{name}: {word} was not copied: {copied:?}").into());
                     }
@@ -240,7 +240,7 @@ const CASES: &[(&str, &str, &str)] = &[
     (
         r##"right-to-left"##,
         r##"\TeXXeTstate=1\usepackage{fontspec}\setmainfont{DejaVu Sans}\newfontfamily\arabictext[Script=Arabic]{DejaVu Sans}"##,
-        r##"office {\beginR שלום עולם, 123 שָׁלוֹם (עם סוגריים)\endR} {\arabictext\beginR السلام عليكم، ١٢٣ لا مُحَمَّد\endR}"##,
+        r##"office {\beginR שלום עולם, 123 שָׁלוֹם (עם סוגריים)\endR} {\arabictext\beginR السلام عليكم، ١٢٣ (٤٥٦) (12) لا مُحَمَّد\endR}"##,
     ),
     (
         r##"korean"##,
