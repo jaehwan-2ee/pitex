@@ -1057,8 +1057,8 @@ final class SubmissionBundleTests: XCTestCase {
             let read = tools + ["main.bbl", "main.aux", "main.toc", "main.out", "main.idx"]
             let root = try project([(paper + "main.tex", "Text\n"), (paper + "refs.bib", "@misc{a}\n"), ("other/main.ind", "not read")]
                 + read.map { (output + $0, $0 + "\n") })
-            let built = root.appendingPathComponent(output)
-            let folder = root.appendingPathComponent(paper), main = folder.appendingPathComponent("main.tex")
+            let built = output.isEmpty ? root : root.appendingPathComponent(output)
+            let folder = paper.isEmpty ? root : root.appendingPathComponent(paper), main = folder.appendingPathComponent("main.tex")
             let fls = "PWD \(folder.path)\nINPUT ./main.tex\n" + read.map { "INPUT \(built.appendingPathComponent($0).path)\n" }.joined()
                 + ["main.aux", "main.toc", "main.out", "main.idx"].map { "OUTPUT \(built.appendingPathComponent($0).path)\n" }.joined()
             let recorded = SubmissionBundle.recordedProjectInputs(fls, root: folder, recorder: built.appendingPathComponent("main.fls"))
