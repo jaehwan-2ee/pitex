@@ -669,8 +669,8 @@ fn emphasis(s: &str, i: usize) -> Option<(Inline, usize)> {
     if !opener_ok || !has_fuel() {
         return None;
     }
-    // The content may start with a code span; a longer run of `c` starts none.
-    let mut j = i + run + usize::from(b[i + run] == c);
+    // The content may start with a code span; the rest of a longer run of `c` closes nothing.
+    let mut j = i + run + b[i + run..].iter().take_while(|&&x| x == c).count();
     while j < b.len() {
         if b[j] == b'`' {
             // Delimiters inside a code span do not close.
@@ -995,7 +995,7 @@ mod tests {
         assert_eq!(parse_inlines("**`a**b`** `c`"), vec![Strong(vec![code("a**b")]), text(" "), code("c")]);
         // Nothing to close, or nothing inside.
         assert_eq!(parse_inlines("**`x` `y`"), vec![text("**"), code("x"), text(" "), code("y")]);
-        for literal in ["****", "a ****** b", "** a**"] {
+        for literal in ["****", "a ****** b", "a ******* b", "a _______ b", "** a**"] {
             assert_eq!(parse_inlines(literal), vec![text(literal)]);
         }
     }
