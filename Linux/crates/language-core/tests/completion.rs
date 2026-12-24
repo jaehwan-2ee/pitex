@@ -319,6 +319,28 @@ fn catalogue_contains_required_groups_and_commands() {
     }
 }
 
+/// R12M-53: a glyph inserts the command that prints it. The pairs are what
+/// unicode-math typesets; only `ϕ` and `φ` were swapped.
+#[test]
+fn greek_variants_insert_the_command_that_prints_them() {
+    for (glyph, command) in [
+        ("\u{3D5}", "\\phi"),
+        ("\u{3C6}", "\\varphi"),
+        ("\u{3F5}", "\\epsilon"),
+        ("\u{3B5}", "\\varepsilon"),
+        ("\u{3B8}", "\\theta"),
+        ("\u{3D1}", "\\vartheta"),
+        ("\u{3C1}", "\\rho"),
+        ("\u{3F1}", "\\varrho"),
+        ("\u{3C0}", "\\pi"),
+        ("\u{3D6}", "\\varpi"),
+        ("\u{3C3}", "\\sigma"),
+        ("\u{3C2}", "\\varsigma"),
+    ] {
+        assert_eq!(TEX_SYMBOLS.iter().find(|s| s.glyph == glyph).map(|s| s.command), Some(command));
+    }
+}
+
 #[test]
 fn symbol_category_title_keys_are_stable() {
     assert_eq!(SymbolCategory::GreekLetters.title_key(), "editor.symbol_cat_greek");
