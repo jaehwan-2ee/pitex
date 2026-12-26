@@ -11,7 +11,7 @@ if [ ! -f "$1" ] || [ ! -r "$1" ]; then
     exit 1
 fi
 
-PITEX_DEB_PACKAGE=$(dpkg-deb --field "$1" Package)
+PITEX_DEB_PACKAGE=$(dpkg-deb --field -- "$1" Package)
 case "$PITEX_DEB_PACKAGE" in
     pitex|pitex-nightly) ;;
     *)

@@ -6,6 +6,10 @@ if [ "${PITEX_APT_ISOLATED_TEST:-}" != 1 ] || [ ! -f /.dockerenv ] || [ "$(id -u
     exit 2
 fi
 installer=${1:-/src/Tools/install-deb.sh}
+case "$installer" in
+    /*) ;;
+    *) installer="$PWD/$installer" ;;
+esac
 
 run_check() {
     PITEX_DEB_PACKAGE=$1
@@ -77,6 +81,18 @@ EOF
     test "$(stat -c %a "$root/home")" = 700
     test "$(stat -c %a "$root/home/Downloads folder's 한글")" = 700
     test "$(stat -c %a "$PITEX_DEB_TEST_SOURCE")" = 600
+
+    # Exercise a leading-'-' relative .deb filename whose prefix collides with
+    # a dpkg-deb option (-b / --build) so option-terminator '--' is verified.
+    dash_name="-b-$PITEX_DEB_PACKAGE.deb"
+    dash_source="$root/home/Downloads folder's 한글/$dash_name"
+    cp -- "$PITEX_DEB_TEST_SOURCE" "$dash_source"
+    chmod 600 "$dash_source"
+    (
+        cd "$root/home/Downloads folder's 한글"
+        printf 'y\n' | PITEX_DEB_TEST_SOURCE="$dash_source" sh "$installer" "$dash_name" >"$root/dash.log" 2>&1
+    )
+    test ! -e "$(cat "$PITEX_DEB_TEST_STAGE")"
 
     # Exercise the normal user's sudo argument path. APT still runs for real in
     # this disposable root container; the two small shims only select that branch.
