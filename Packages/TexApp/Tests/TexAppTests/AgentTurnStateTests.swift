@@ -86,6 +86,44 @@ final class AgentTurnStateTests: XCTestCase {
         XCTAssertNotEqual(payload, AgentRetryPayload(text: "fix the bib", images: []))
     }
 
+    func testRefusedPromptReturnsDraftAndImagesWithoutAddingATurn() throws {
+        let image = try AgentImage(name: "a.png", mimeType: "image/png", data: Data([1, 2, 3]), attached: 0)
+        let original = AgentRetryPayload(text: "first", images: [image])
+        let next = AgentRetryPayload(text: "second", images: [])
+        var pending = AgentPendingPrompts()
+        pending.record(id: "one", payload: original, steer: false)
+        XCTAssertNil(pending.resolve(id: "stale", accepted: true))
+        XCTAssertEqual(pending.resolve(id: "one", accepted: false), .restore(original, removeRow: nil))
+        pending.record(id: "two", payload: next, steer: false)
+        XCTAssertNil(pending.resolve(id: "one", accepted: true))
+        XCTAssertEqual(pending.resolve(id: "two", accepted: true), .append(next))
+        pending.started { _ in XCTFail("the turn already has a prompt row"); return UUID() }
+        XCTAssertNil(pending.resolve(id: "two", accepted: false))
+
+        pending.record(id: "four", payload: original, steer: true)
+        pending.started { _ in XCTFail("another start does not accept a steer"); return UUID() }
+        XCTAssertEqual(pending.resolve(id: "four", accepted: false), .restore(original, removeRow: nil))
+    }
+
+    func testEarlyPiStartKeepsTheRequestUntilItsReply() {
+        let draft = AgentRetryPayload(text: "reply", images: [])
+        let row = UUID()
+        var pending = AgentPendingPrompts()
+        for accepted in [true, false] {
+            pending.record(id: "pi", payload: draft, steer: false)
+            pending.started { payload in
+                XCTAssertEqual(payload, draft)
+                return row
+            }
+            pending.started { _ in XCTFail("duplicate start"); return UUID() }
+            let result = pending.resolve(id: "pi", accepted: accepted)
+            XCTAssertEqual(result, accepted ? .alreadyShown : .restore(draft, removeRow: row))
+        }
+        pending.record(id: "old", payload: draft, steer: false)
+        XCTAssertEqual(pending.abandon(), [draft])
+        XCTAssertNil(pending.resolve(id: "old", accepted: true))
+    }
+
     func testThinkingIsOpenWhileStreamingThenClosedUnlessToggled() {
         XCTAssertTrue(AgentThinking.isExpanded(streaming: true, userChoice: nil))
         XCTAssertFalse(AgentThinking.isExpanded(streaming: false, userChoice: nil))

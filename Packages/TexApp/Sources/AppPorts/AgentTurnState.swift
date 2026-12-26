@@ -156,6 +156,41 @@ public struct AgentRetryPayload: Equatable, Sendable {
     }
 }
 
+/// Direct sends stay correlated until the backend answers the request.
+public struct AgentPendingPrompts: Sendable {
+    public enum Resolution: Equatable, Sendable {
+        case append(AgentRetryPayload)
+        case alreadyShown
+        case restore(AgentRetryPayload, removeRow: UUID?)
+    }
+
+    private var pending: [(id: String, payload: AgentRetryPayload, steer: Bool, row: UUID?)] = []
+
+    public init() {}
+
+    public mutating func record(id: String, payload: AgentRetryPayload, steer: Bool) {
+        pending.append((id, payload, steer, nil))
+    }
+
+    public mutating func resolve(id: String?, accepted: Bool) -> Resolution? {
+        guard let index = pending.firstIndex(where: { $0.id == id }) else { return nil }
+        let request = pending.remove(at: index)
+        if !accepted { return .restore(request.payload, removeRow: request.row) }
+        return request.row == nil ? .append(request.payload) : .alreadyShown
+    }
+
+    /// pi may begin streaming before its prompt response. A steer joins an existing turn.
+    public mutating func started(append: (AgentRetryPayload) -> UUID) {
+        guard let index = pending.firstIndex(where: { !$0.steer && $0.row == nil }) else { return }
+        pending[index].row = append(pending[index].payload)
+    }
+
+    public mutating func abandon() -> [AgentRetryPayload] {
+        defer { pending.removeAll() }
+        return pending.filter { $0.row == nil }.map(\.payload)
+    }
+}
+
 /// New chat or a History row is on screen while the backend may still be in the chat before it. Until it has
 /// left that chat (`new_session` answered, the row's messages loaded), a turn's events are that chat's (R12M-44).
 public enum AgentLeftTurn {
