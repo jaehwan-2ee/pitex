@@ -66,6 +66,8 @@ pub struct GitStatus {
     pub repo_name: String,
     /// Current branch, or `HEAD` when detached.
     pub branch: String,
+    /// The reviewed HEAD object, absent on an unborn branch.
+    pub head_oid: Option<String>,
     pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
@@ -660,7 +662,10 @@ pub fn commit_scope_changed(shown: &GitStatus, now: &GitStatus) -> bool {
         };
         rows.iter().filter(counts).collect()
     }
-    shown.has_committable_staged_changes() != now.has_committable_staged_changes() || scope(shown) != scope(now)
+    shown.branch != now.branch
+        || shown.head_oid != now.head_oid
+        || shown.has_committable_staged_changes() != now.has_committable_staged_changes()
+        || scope(shown) != scope(now)
 }
 
 pub fn untrack_live_output_args() -> [&'static str; 7] {
@@ -1646,6 +1651,7 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
         root: root.to_string(),
         repo_name,
         branch,
+        head_oid: None,
         upstream,
         ahead,
         behind,
@@ -2180,6 +2186,7 @@ mod tests {
             root: "/p".into(),
             repo_name: "p".into(),
             branch: "main".into(),
+            head_oid: None,
             upstream: None,
             ahead: 0,
             behind: 0,
@@ -2877,6 +2884,7 @@ mod tests {
             root: "/p".into(),
             repo_name: "p".into(),
             branch: "main".into(),
+            head_oid: None,
             upstream: None,
             ahead: 0,
             behind: 0,

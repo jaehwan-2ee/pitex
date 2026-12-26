@@ -16122,7 +16122,7 @@ for line in sys.stdin:
             let count: usize = std::env::var("PITEX_AUDIT_GIT_ROWS").unwrap_or_else(|_| "1012101".into()).parse().unwrap();
             let status = std::sync::Arc::new(git_core::GitStatus {
                 root: project.to_string_lossy().into_owned(), repo_name: "large-status".into(),
-                branch: "main".into(), upstream: None, ahead: 0, behind: 0, staged: Vec::new(), hidden: 0, hidden_staged: 0,
+                branch: "main".into(), head_oid: None, upstream: None, ahead: 0, behind: 0, staged: Vec::new(), hidden: 0, hidden_staged: 0,
                 unstaged: (0..count).map(|i| git_core::GitChange {
                     path: format!("files/{i}.txt"), original_path: None,
                     kind: git_core::GitChangeKind::Untracked, staged: false,

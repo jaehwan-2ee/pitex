@@ -794,7 +794,13 @@ fn commit_guard_refusal(
         Ok(output) => return Some(output.error_text()),
         Err(error) => return Some(error),
     };
-    let now = git_core::parse_status(&output.stdout, root);
+    let mut now = git_core::parse_status(&output.stdout, root);
+    now.head_oid = match runner.output(root, &git_core::head_exists_args().map(String::from)) {
+        Ok(output) if output.code == 0 => Some(output.text().trim().to_string()),
+        Ok(output) if output.code == 1 => None,
+        Ok(output) => return Some(output.error_text()),
+        Err(error) => return Some(error),
+    };
     let hidden = now.hidden_in_commit();
     if hidden > 0 {
         return Some(format!(
@@ -882,7 +888,8 @@ fn collect_git_for_request(
     }
     let refs_raw = refs_output.text();
     let refs = git_core::history_refs(&refs_raw);
-    let status = git_core::parse_status(&status_raw, &root);
+    let mut status = git_core::parse_status(&status_raw, &root);
+    status.head_oid = refs_raw.lines().find_map(|line| line.strip_suffix(" HEAD")).map(str::to_owned);
     let mut cache = cache.lock().unwrap();
     cache.select(context, &root);
     let refs_changed = cache.refs.as_ref() != Some(&refs);
@@ -2367,6 +2374,41 @@ mod tests {
     }
     fn context(root: &Path) -> GitWorkspaceContext {
         GitWorkspaceContext { project: Some(root.into()), remote: None, generation: 1 }
+    }
+
+    #[test]
+    fn commit_rechecks_the_branch_and_head_even_when_the_rows_match() {
+        let project = TestProject::new();
+        project.init();
+        let root = &project.0;
+        let runner = GitRunner::Local;
+        let cache = Mutex::new(GitCache::default());
+        let review = || collect_git(root, &runner, &context(root), &cache).unwrap().unwrap().status;
+        let refused = |shown: &git_core::GitStatus| {
+            assert_eq!(shown.staged, review().staged);
+            commit_guard_refusal(&runner, root.to_str().unwrap(), shown).is_some()
+        };
+        std::fs::write(root.join("main.tex"), "first").unwrap();
+        run_git(root, ["add", "main.tex"]).unwrap();
+        let unborn = review();
+        assert!(!refused(&unborn));
+        run_git(root, ["symbolic-ref", "HEAD", "refs/heads/other"]).unwrap();
+        assert!(refused(&unborn));
+        let first = project.commit("first");
+        run_git(root, ["commit", "--allow-empty", "-qm", "same tree"]).unwrap();
+        std::fs::write(root.join("main.tex"), "edit").unwrap();
+        run_git(root, ["add", "main.tex"]).unwrap();
+        let shown = review();
+        assert!(!refused(&shown));
+        run_git(root, ["reset", "--soft", &first]).unwrap();
+        assert!(refused(&shown));
+        let attached = review();
+        run_git(root, ["switch", "--detach"]).unwrap();
+        assert!(refused(&attached));
+        let detached = review();
+        assert!(!refused(&detached));
+        run_git(root, ["reset", "--soft", &shown.head_oid.clone().unwrap()]).unwrap();
+        assert!(refused(&detached));
     }
 
     #[test]
