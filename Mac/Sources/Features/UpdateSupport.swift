@@ -142,35 +142,46 @@ final class UpdateChecker: ObservableObject {
     ) {
         let stagePrefix = ".\(AppIdentity.current.tempPrefix)-update-"
         let mountPrefix = "\(AppIdentity.current.tempPrefix)-update-"
-        let activeStagePath = activeStagedBundle?.path
-        let activeMountPath = activeMountPoint?.path
+        let initialStagePath = activeStagedBundle?.resolvingSymlinksInPath().path
+        let initialMountPath = activeMountPoint?.resolvingSymlinksInPath().path
         let launchedAt = Date()
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .utility) { [weak self] in
             let files = FileManager.default
-            // Downloads from earlier runs; one finished after this launch started is the current install's.
+            // Only sweep items from earlier runs; anything created or active after
+            // this launch started belongs to the current install.
             if let entries = try? files.contentsOfDirectory(
                 at: updatesDirectory, includingPropertiesForKeys: [.contentModificationDateKey]
             ) {
-                for entry in entries {
-                    let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?
-                        .contentModificationDate
-                    if let modified, modified < launchedAt { try? files.removeItem(at: entry) }
-                }
-            }
-            if let entries = try? files.contentsOfDirectory(
-                at: appDirectory, includingPropertiesForKeys: nil
-            ) {
-                for entry in entries where entry.lastPathComponent.hasPrefix(stagePrefix)
-                    && entry.pathExtension == "app"
-                    && entry.path != activeStagePath {
+                for entry in entries where UpdateBundle.isAbandoned(entry, before: launchedAt) {
                     try? files.removeItem(at: entry)
                 }
             }
             if let entries = try? files.contentsOfDirectory(
-                at: tempDirectory, includingPropertiesForKeys: nil
+                at: appDirectory, includingPropertiesForKeys: [.contentModificationDateKey]
+            ) {
+                for entry in entries where entry.lastPathComponent.hasPrefix(stagePrefix)
+                    && entry.pathExtension == "app"
+                    && UpdateBundle.isAbandoned(entry, before: launchedAt) {
+                    let activeStagePath: String? = await MainActor.run {
+                        guard let self else { return initialStagePath }
+                        return self.activeStagedBundle?.resolvingSymlinksInPath().path
+                    }
+                    let resolved = entry.resolvingSymlinksInPath().path
+                    guard entry.path != activeStagePath && resolved != activeStagePath else { continue }
+                    try? files.removeItem(at: entry)
+                }
+            }
+            if let entries = try? files.contentsOfDirectory(
+                at: tempDirectory, includingPropertiesForKeys: [.contentModificationDateKey]
             ) {
                 for entry in entries where entry.lastPathComponent.hasPrefix(mountPrefix)
-                    && entry.path != activeMountPath {
+                    && UpdateBundle.isAbandoned(entry, before: launchedAt) {
+                    let activeMountPath: String? = await MainActor.run {
+                        guard let self else { return initialMountPath }
+                        return self.activeMountPoint?.resolvingSymlinksInPath().path
+                    }
+                    let resolved = entry.resolvingSymlinksInPath().path
+                    guard entry.path != activeMountPath && resolved != activeMountPath else { continue }
                     _ = try? await Self.run(
                         "/usr/bin/hdiutil",
                         ["detach", "-force", "-quiet", entry.path],
@@ -353,12 +364,21 @@ final class UpdateChecker: ObservableObject {
     /// its code signature seals every file, so a relaunch can run it.
     func verifyInstalledBundle(_ bundle: URL, tag: String) async throws {
         try UpdateBundle.verify(bundle, identifier: Self.bundleIdentifier, tag: tag)
-        guard try await Self.run(
-            "/usr/bin/codesign",
-            ["--verify", "--deep", "--strict", bundle.path],
-            timeout: .seconds(60),
-            tracker: processTracker
-        ) == 0 else {
+        let status: Int32
+        do {
+            status = try await Self.run(
+                "/usr/bin/codesign",
+                ["--verify", "--deep", "--strict", bundle.path],
+                timeout: .seconds(60),
+                tracker: processTracker
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let reason = error.localizedDescription.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            throw UpdateBundle.Failure.incomplete("its code signature could not be verified (\(reason))")
+        }
+        guard status == 0 else {
             throw UpdateBundle.Failure.incomplete("its code signature is missing or does not match its files")
         }
     }
@@ -408,12 +428,9 @@ final class UpdateChecker: ObservableObject {
             }
             do {
                 try await replaceBundle(at: Bundle.main.bundleURL, with: source, tag: tag)
-            } catch let failure as UpdateBundle.Failure {
-                throw failure
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                // /Applications needs admin — hand the mounted image to the user.
+            } catch where UpdateBundle.isWritePermissionError(error) {
+                try Task.checkCancellation()
+                // /Applications needs admin (or volume is read-only) — hand the verified image to the user.
                 keepDMGForManual = true
                 UserDefaults.standard.set(tag, forKey: Self.manualTagKey)
                 NSWorkspace.shared.open(dmg)
@@ -427,10 +444,20 @@ final class UpdateChecker: ObservableObject {
         }
     }
 
-    /// Replaces the app at `destination` with `source` only once a copy
-    /// beside it passes `verifyInstalledBundle`: a failed copy or an
-    /// incomplete release leaves the installed version untouched.
+    /// Replaces the app at `destination` with `source` only after `source`
+    /// and a staged copy beside `destination` both pass `verifyInstalledBundle`:
+    /// an unverified release never writes to `destination`'s directory, and a
+    /// failed copy or incomplete release leaves the installed version untouched.
     func replaceBundle(at destination: URL, with source: URL, tag: String) async throws {
+        // Verify the mounted/source bundle before touching the destination directory
+        // so an unverified or tampered DMG never triggers a write-permission fallback.
+        try await verifyInstalledBundle(source, tag: tag)
+        if let installedVersion = UpdateBundle.installedVersion(at: destination),
+           !UpdateBundle.isNewer(tag: tag, than: installedVersion) {
+            throw UpdateBundle.Failure.alreadyInstalled(installed: installedVersion, attempted: tag)
+        }
+        try Task.checkCancellation()
+
         let staged = destination.deletingLastPathComponent()
             .appendingPathComponent(".\(AppIdentity.current.tempPrefix)-update-\(UUID().uuidString).app")
         activeStagedBundle = staged
@@ -698,29 +725,112 @@ enum UpdateBundle {
         return false
     }
 
+    /// Returns true only when `entry`'s on-disk modification date is readable and
+    /// strictly earlier than `launchedAt`, so files created during this run are
+    /// never swept as abandoned leftovers.
+    static func isAbandoned(_ entry: URL, before launchedAt: Date) -> Bool {
+        guard let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate else { return false }
+        return modified < launchedAt
+    }
+
+    /// Returns true only when `error` indicates a destination write-permission
+    /// or read-only volume failure (`EACCES`, `EPERM`, `EROFS`,
+    /// `CocoaError.fileWriteNoPermission`, or `CocoaError.fileWriteVolumeReadOnly`).
+    static func isWritePermissionError(_ error: Error) -> Bool {
+        var current: Error? = error
+        for _ in 0..<4 {
+            guard let err = current else { return false }
+            if err is Failure || err is CancellationError { return false }
+            let nsError = err as NSError
+            if nsError.domain == NSCocoaErrorDomain {
+                switch nsError.code {
+                case CocoaError.fileWriteNoPermission.rawValue,
+                     CocoaError.fileWriteVolumeReadOnly.rawValue:
+                    return true
+                case CocoaError.fileWriteUnknown.rawValue:
+                    current = nsError.userInfo[NSUnderlyingErrorKey] as? Error
+                    continue
+                default:
+                    // Other Cocoa errors (such as fileReadNoPermission wrapping EACCES
+                    // or fileWriteOutOfSpace) are not destination write-permission errors.
+                    return false
+                }
+            }
+            if nsError.domain == NSPOSIXErrorDomain {
+                switch Int32(nsError.code) {
+                case EACCES, EPERM, EROFS:
+                    return true
+                default:
+                    return false
+                }
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? Error
+        }
+        return false
+    }
+
     /// Throws unless `bundle` is `identifier` at `tag` or newer and its
     /// `CFBundleExecutable` is an executable Mach-O file inside it.
     static func verify(_ bundle: URL, identifier: String, tag: String) throws {
-        let data = try Data(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))
-        let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-        guard info?["CFBundleIdentifier"] as? String == identifier,
-              let version = info?["CFBundleShortVersionString"] as? String,
+        // Strip trailing slashes so `lstat` inspects the bundle entry itself
+        // rather than following a symlinked `.app` root.
+        var bundlePath = bundle.path
+        while bundlePath.count > 1 && bundlePath.hasSuffix("/") {
+            bundlePath.removeLast()
+        }
+        func requireType(_ path: String, _ type: mode_t, missing: String, wrongType: String) throws {
+            var entry = stat()
+            guard lstat(path, &entry) == 0 else { throw Failure.incomplete(missing) }
+            guard entry.st_mode & S_IFMT == type else { throw Failure.incomplete(wrongType) }
+        }
+        try requireType(
+            bundlePath, S_IFDIR,
+            missing: "the app bundle is missing",
+            wrongType: "the app bundle is not a directory"
+        )
+        let contentsPath = bundlePath + "/Contents"
+        try requireType(
+            contentsPath, S_IFDIR,
+            missing: "Contents is missing",
+            wrongType: "Contents is not a directory inside the app"
+        )
+        let plistPath = contentsPath + "/Info.plist"
+        try requireType(
+            plistPath, S_IFREG,
+            missing: "Contents/Info.plist is missing",
+            wrongType: "Contents/Info.plist is not a file inside the app"
+        )
+        let info: [String: Any]
+        do {
+            let data = try Data(contentsOf: URL(fileURLWithPath: plistPath))
+            guard let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                throw Failure.incomplete("Contents/Info.plist is not a valid property list")
+            }
+            info = dict
+        } catch let failure as Failure {
+            throw failure
+        } catch {
+            throw Failure.incomplete("Contents/Info.plist could not be read")
+        }
+        guard info["CFBundleIdentifier"] as? String == identifier,
+              let version = info["CFBundleShortVersionString"] as? String,
               !isNewer(tag: tag, than: version) else {
             throw Failure.notInstalled(tag: tag)
         }
-        guard let name = info?["CFBundleExecutable"] as? String,
-              !name.isEmpty, name != ".", name != "..", !name.contains("/") else {
+        guard let name = info["CFBundleExecutable"] as? String,
+              !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
             throw Failure.incomplete("it names no executable")
         }
         // No link on the way: the executable must ship inside the bundle.
-        var path = bundle.path
-        for (component, type) in [("Contents", S_IFDIR), ("MacOS", S_IFDIR), (name, S_IFREG)] {
+        var path = contentsPath
+        for (component, type) in [("MacOS", S_IFDIR), (name, S_IFREG)] {
             path += "/" + component
-            var entry = stat()
-            guard lstat(path, &entry) == 0 else { throw Failure.incomplete("Contents/MacOS/\(name) is missing") }
-            guard entry.st_mode & S_IFMT == type else {
-                throw Failure.incomplete("Contents/MacOS/\(name) is not a file inside the app")
-            }
+            try requireType(
+                path, type,
+                missing: "Contents/MacOS/\(name) is missing",
+                wrongType: "Contents/MacOS/\(name) is not a file inside the app"
+            )
         }
         guard access(path, X_OK) == 0,
               let handle = FileHandle(forReadingAtPath: path) else {

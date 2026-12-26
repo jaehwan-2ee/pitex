@@ -1081,7 +1081,9 @@ extension WorkspaceModel {
             for session in registeredSessions {
                 let snapshot = await session.snapshot()
                 let url = root.appendingPathComponent(snapshot.path.rawValue).standardizedFileURL
-                if snapshot.saveState != .clean, affected.contains(where: { $0.standardizedFileURL == url }) {
+                if snapshot.saveState != .clean,
+                   affected.contains(where: { $0.standardizedFileURL == url })
+                    || Self.isURL(url, coveredBy: relativePaths, root: root) {
                     workspaceOperationNotice = "The file \(snapshot.path.rawValue) has unsaved changes. Save or close it before replacing it."
                     return false
                 }
@@ -2087,7 +2089,45 @@ extension WorkspaceModel {
 
     private static func isURL(_ url: URL, coveredBy relativePaths: [String], root: URL) -> Bool {
         guard let rel = try? Self.relativePath(for: url, root: root).rawValue else { return false }
-        return relativePaths.contains { rel == $0 || rel.hasPrefix($0 + "/") }
+        let volumeCaseSensitive = (try? root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+            .volumeSupportsCaseSensitiveNames
+        let caseInsensitive = volumeCaseSensitive == false
+        if WorkspacePathRules.isPath(rel, coveredBy: relativePaths, caseInsensitive: caseInsensitive) {
+            return true
+        }
+        let relComponents = WorkspacePathRules.normalizedComponents(rel)
+        guard !relComponents.isEmpty else { return false }
+        for raw in relativePaths {
+            let covComponents = WorkspacePathRules.normalizedComponents(raw)
+            guard !covComponents.isEmpty, relComponents.count >= covComponents.count else { continue }
+            let coveredURL = covComponents.reduce(root) { $0.appendingPathComponent($1) }
+            guard let coveredID = FileIdentity.of(coveredURL) else { continue }
+            let candidateURL = relComponents.prefix(covComponents.count).reduce(root) { $0.appendingPathComponent($1) }
+            guard FileIdentity.of(candidateURL) == coveredID else { continue }
+            if relComponents.count > covComponents.count {
+                var st = stat()
+                if lstat(coveredURL.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR {
+                    return true
+                }
+            } else {
+                let sameParent: Bool
+                if let candidateParent = FileIdentity.of(candidateURL.deletingLastPathComponent()),
+                   let coveredParent = FileIdentity.of(coveredURL.deletingLastPathComponent()) {
+                    sameParent = candidateParent == coveredParent
+                } else {
+                    sameParent = false
+                }
+                let candidateName = candidateURL.lastPathComponent.precomposedStringWithCanonicalMapping
+                let coveredName = coveredURL.lastPathComponent.precomposedStringWithCanonicalMapping
+                let sameName = volumeCaseSensitive == true
+                    ? candidateName == coveredName
+                    : candidateName.compare(coveredName, options: .caseInsensitive) == .orderedSame
+                if sameParent && sameName {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private static func isSameFileInode(_ a: URL, _ b: URL) -> Bool {

@@ -129,4 +129,48 @@ final class ProseTextTests: XCTestCase {
         // A `%` printed by `\verb` starts no comment.
         XCTAssertEqual(ProseText.preambleInputs("\\verb|%| \\input{shown}\n\\lstinline{%}% \\input{hidden}"), ["shown"])
     }
+
+    /// R14M-38: custom verbatim environments declared via `\lstnewenvironment`,
+    /// `\newminted`, `\DefineVerbatimEnvironment`, and `\newtcblisting` are
+    /// excluded from prose ranges and word counts.
+    func testCustomDeclaredVerbatimEnvironmentsAreNotProseOrWordCounted() {
+        let source = """
+        \\documentclass{article}
+        \\lstnewenvironment{mycode}{}{}
+        \\newminted{python}
+        \\newminted[py]{python}{}
+        \\DefineVerbatimEnvironment{myverb}{Verbatim}{}
+        \\newtcblisting{mybox}{}
+        \\begin{document}
+        Hello world.
+        \\begin{mycode}
+        int foo_bar_baz = 42; // quux_xyzzy
+        \\end{mycode}
+        \\begin{pythoncode}
+        def calc_eigenvals(mat_x): return mat_x
+        \\end{pythoncode}
+        \\begin{py*}
+        star_minted_ident = 1
+        \\end{py*}
+        \\begin{myverb}
+        raw_verbatim_identifier_xyz
+        \\end{myverb}
+        \\begin{mybox}
+        tcb_listing_code_word
+        \\end{mybox}
+        \\end{document}
+        """
+        XCTAssertEqual(prose(source), ["Hello", "world."])
+        XCTAssertEqual(ProseText.wordCount(source), 2)
+
+        // Declaration on the same line as `\begin{...}` also suppresses prose.
+        let sameLine = "\\lstnewenvironment{inlinecode}{}{}\\begin{document}One \\begin{inlinecode}two three\\end{inlinecode} four\\end{document}"
+        XCTAssertEqual(prose(sameLine), ["One", "four"])
+        XCTAssertEqual(ProseText.wordCount(sameLine), 2)
+
+        // Unclosed custom verbatim skips to EOF.
+        let unclosed = "\\lstnewenvironment{mycode}{}{}\\begin{document}Keep \\begin{mycode}dropped words"
+        XCTAssertEqual(prose(unclosed), ["Keep"])
+        XCTAssertEqual(ProseText.wordCount(unclosed), 1)
+    }
 }

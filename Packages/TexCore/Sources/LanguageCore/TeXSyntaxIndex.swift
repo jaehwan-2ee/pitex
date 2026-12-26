@@ -253,12 +253,12 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
         var beginOrEnd: (start: Int, isBegin: Bool)?
         DeterministicTeXLexer.scan(units, dialect: dialect, declared: initial.declared, step: { index, declared in
             beginOrEnd = nil
+            prose.state.declared = declared
             if index > 0 {
                 while scanned < index, units[scanned] != 10, units[scanned] != 13 { scanned += 1 }
                 anchor = scanned < index
                 scanned = index
                 if anchor {
-                    prose.state.declared = declared
                     if converged(base + index, prose.state) { return false }
                     out.anchors.append(Anchor(start: base + index, state: prose.state.stored(at: base + index)))
                 }
@@ -491,7 +491,7 @@ fileprivate struct ProseScanner {
             if state.verbatim == nil, state.environmentCommand == 1 {
                 if name == "document" {
                     out.documentBegins.append(base + start)
-                } else if Self.verbatimEnvironments.contains(name) {
+                } else if Self.verbatimEnvironments.contains(name) || state.declared.contains(name) {
                     state.verbatim = name
                 } else if unit(end) == 125 {
                     state.skipUntil = base + end + 1

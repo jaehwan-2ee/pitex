@@ -32,6 +32,7 @@ public enum ProseText {
         var result: [SourceRange] = []
         var environmentCommand = ""
         var verbatim: String?
+        var declared: Set<String> = []
         var pending = Pending.none
         // Opening byte, closing byte and depth of the argument being skipped.
         var group: (open: UInt8, close: UInt8, depth: Int)?
@@ -45,7 +46,7 @@ public enum ProseText {
                 if verbatim == nil, environmentCommand == "begin" {
                     if name == "document" {
                         result.removeAll()
-                    } else if verbatimEnvironments.contains(name) {
+                    } else if verbatimEnvironments.contains(name) || declared.contains(name) {
                         verbatim = name
                     } else if end < bytes.count, bytes[end] == 125 {
                         skipUntil = end + 1
@@ -59,6 +60,7 @@ public enum ProseText {
                 continue
             case .controlSequence(let name):
                 environmentCommand = name == "begin" || name == "end" ? name : ""
+                declared.formUnion(TeXSourceScan.verbatimDeclaration(bytes, name: (start + 1)..<end))
             default:
                 break
             }
@@ -194,8 +196,12 @@ public enum ProseText {
                 for i in 0..<n where bytes[base + i] != lit.utf8Start[i] { return false }
                 return true
             }
+            var declared: [String] = []
             func isVerbatimEnv(_ start: Int, _ end: Int) -> Bool {
-                TeXSourceScan.isVerbatimEnvironment(bytes, range: start..<end)
+                if TeXSourceScan.isVerbatimEnvironment(bytes, range: start..<end) { return true }
+                return declared.contains { name in
+                    name.utf8.elementsEqual(bytes[start..<end])
+                }
             }
             func skipsArg(_ start: Int, _ end: Int) -> Bool {
                 if hasPrefix(start, end, "cite") || hasSuffix(start, end, "cite")
@@ -260,7 +266,10 @@ public enum ProseText {
             var skipUntil = 0
             var stopped = false
 
-            DeterministicTeXLexer.scan(bytes, dialect: .latex, step: { _, _ in !stopped }) { lexeme, start, end in
+            DeterministicTeXLexer.scan(bytes, dialect: .latex, step: { _, currentDeclared in
+                declared = currentDeclared
+                return !stopped
+            }) { lexeme, start, end in
                 guard !stopped, start >= skipUntil else { return }
                 switch lexeme {
                 case .environmentName:

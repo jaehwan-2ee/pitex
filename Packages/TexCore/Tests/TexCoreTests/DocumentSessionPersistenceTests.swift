@@ -914,25 +914,79 @@ final class DocumentSessionPersistenceTests: XCTestCase {
         let root = try makeTemporaryDirectory()
         let folder = root.appendingPathComponent("shared", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let readOnlyFile = folder.appendingPathComponent("readonly.tex")
+        let missingFile = folder.appendingPathComponent("new.tex")
+        try "old\n".write(to: readOnlyFile, atomically: true, encoding: .utf8)
+        XCTAssertEqual(chmod(readOnlyFile.path, 0o444), 0)
+        XCTAssertEqual(chmod(folder.path, 0o555), 0)
+        defer {
+            _ = chmod(folder.path, 0o755)
+            _ = chmod(readOnlyFile.path, 0o644)
+            try? FileManager.default.removeItem(at: root)
+        }
+        try XCTSkipIf(FileManager.default.isWritableFile(atPath: folder.path), "running as root")
+
+        let store = FoundationAtomicDocumentStore()
+        XCTAssertEqual(
+            store.save(text: "updated\n", to: readOnlyFile, expectedBaselineHash: .hashing("old\n")),
+            .permissionFailure(path: readOnlyFile.path)
+        )
+        XCTAssertEqual(try String(contentsOf: readOnlyFile, encoding: .utf8), "old\n")
+
+        XCTAssertEqual(
+            store.save(text: "created\n", to: missingFile, expectedBaselineHash: nil),
+            .permissionFailure(path: missingFile.path)
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missingFile.path))
+    }
+
+    /// R14M-39: a writable existing regular file inside a read-only folder falls back
+    /// to checked in-place writing, preserving baseline verification, inode, and BOM.
+    func testSaveWritableFileInReadOnlyFolderUsesCheckedInPlaceWrite() throws {
+        let root = try makeTemporaryDirectory()
+        let folder = root.appendingPathComponent("shared", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let fileURL = folder.appendingPathComponent("main.tex")
+        let bomURL = folder.appendingPathComponent("bom.tex")
+        let mark = DiskContentHash.byteOrderMark
+        try "old\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        try Data(mark + Array("v1\n".utf8)).write(to: bomURL)
+        XCTAssertEqual(chmod(fileURL.path, 0o644), 0)
+        XCTAssertEqual(chmod(bomURL.path, 0o644), 0)
+        XCTAssertEqual(chmod(folder.path, 0o555), 0)
         defer {
             _ = chmod(folder.path, 0o755)
             try? FileManager.default.removeItem(at: root)
         }
-        let fileURL = folder.appendingPathComponent("main.tex")
-        try "old\n".write(to: fileURL, atomically: true, encoding: .utf8)
-        XCTAssertEqual(chmod(folder.path, 0o555), 0)
         try XCTSkipIf(FileManager.default.isWritableFile(atPath: folder.path), "running as root")
 
+        var before = stat()
+        XCTAssertEqual(stat(fileURL.path, &before), 0)
+
         let store = FoundationAtomicDocumentStore()
-        let outcome = store.save(
-            text: "updated\n",
+        guard case .staleBaseline = store.save(
+            text: "wrong\n",
             to: fileURL,
-            expectedBaselineHash: .hashing("old\n")
-        )
-        guard case .permissionFailure = outcome else {
-            return XCTFail("Expected permissionFailure in read-only folder, got \(outcome)")
+            expectedBaselineHash: .hashing("stale\n")
+        ) else {
+            return XCTFail("Expected staleBaseline before modifying a writable file in a read-only folder")
         }
         XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "old\n")
+
+        XCTAssertEqual(
+            store.save(text: "updated\n", to: fileURL, expectedBaselineHash: .hashing("old\n")),
+            .saved(PersistedDocument(text: "updated\n"))
+        )
+        XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "updated\n")
+        var after = stat()
+        XCTAssertEqual(stat(fileURL.path, &after), 0)
+        XCTAssertEqual(after.st_ino, before.st_ino)
+
+        XCTAssertEqual(
+            store.save(text: "v2\n", to: bomURL, expectedBaselineHash: .hashing("v1\n")),
+            .saved(PersistedDocument(text: "v2\n"))
+        )
+        XCTAssertEqual([UInt8](try Data(contentsOf: bomURL)), mark + Array("v2\n".utf8))
     }
 
     func testSaveRefusesOversizedDocumentPastReaderLimit() throws {

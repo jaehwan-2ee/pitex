@@ -77,9 +77,13 @@ public enum ProjectContainment {
         guard source.st_mode & S_IFMT != S_IFDIR else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP))
         }
-        guard linkat(from.descriptor, from.name, to.descriptor, to.name, 0) == 0,
-              unlinkat(from.descriptor, from.name, 0) == 0 else {
+        guard linkat(from.descriptor, from.name, to.descriptor, to.name, 0) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard unlinkat(from.descriptor, from.name, 0) == 0 else {
+            let unlinkError = errno
+            _ = unlinkat(to.descriptor, to.name, 0)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(unlinkError))
         }
     }
 

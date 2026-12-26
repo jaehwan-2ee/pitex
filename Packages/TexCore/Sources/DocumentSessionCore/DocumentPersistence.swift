@@ -213,7 +213,14 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         do {
             let descriptor = openat(folder, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o666)
             if descriptor < 0 {
-                throw POSIXPersistenceError(code: errno)
+                let code = errno
+                if exists, code == EACCES || code == EPERM {
+                    return saveInPlace(
+                        text: text, in: folder, name: name,
+                        expectedBaselineHash: expectedBaselineHash, reportedPath: reportedPath
+                    )
+                }
+                throw POSIXPersistenceError(code: code)
             }
             ownsTemporaryFile = true
             let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)

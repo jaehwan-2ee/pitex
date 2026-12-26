@@ -93,6 +93,28 @@ public enum WorkspacePathRules {
         return sourcePaths.map(fold).contains { $0 == destination || $0.hasPrefix(destination + "/") }
     }
 
+    /// Whether `path` names one of `coveredPaths` or lies inside one of them.
+    /// Names compare as APFS does: Unicode canonical normalization is folded,
+    /// and letter case is folded when `caseInsensitive` is true.
+    public static func isPath(
+        _ path: String,
+        coveredBy coveredPaths: [String],
+        caseInsensitive: Bool = false
+    ) -> Bool {
+        func fold(_ raw: String) -> String {
+            let clean = normalizedComponents(raw).joined(separator: "/")
+            let normalized = clean.precomposedStringWithCanonicalMapping
+            return caseInsensitive ? normalized.lowercased() : normalized
+        }
+        let target = fold(path)
+        guard !target.isEmpty else { return false }
+        return coveredPaths.contains { raw in
+            let prefix = fold(raw)
+            guard !prefix.isEmpty else { return false }
+            return target == prefix || target.hasPrefix(prefix + "/")
+        }
+    }
+
     public static func topLevelPaths(_ paths: [String]) -> [String] {
         let sorted = Array(Set(paths)).sorted()
         var result: [String] = []
@@ -349,10 +371,20 @@ public enum TeXReferenceUpdater {
         "table": .directFile, "file": .unspacedFile, "graphics": .graphics,
     ]
 
-    private static let verbatimEnvironments: Set<String> = SubmissionBundle.verbatimEnvs
+    private static let verbatimEnvironments: Set<String> = TeXSourceScan.verbatimEnvironments
 
     private static let documentClassRegex = try? NSRegularExpression(
         pattern: #"\\documentclass(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#
+    )
+    private static let graphicspathRegex = try? NSRegularExpression(
+        pattern: #"\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}"#
+    )
+    private static let bracedPathRegex = try? NSRegularExpression(pattern: #"\{([^}]+)\}"#)
+    private static let readsFileRegex = try? NSRegularExpression(
+        pattern: #"\\(?:input|include|subfile|(?:sub)?(?:import|includefrom|inputfrom)|documentclass|usepackage|RequirePackage(?:WithOptions)?|LoadClass(?:WithOptions)?)\b"#
+    )
+    private static let groupRegex = try? NSRegularExpression(
+        pattern: #"\\(begin(?:group)?|bgroup)(?![a-zA-Z])|\\(end(?:group)?|egroup)(?![a-zA-Z])|\\.|(\{)|(\})"#
     )
 
     private struct Paper {
@@ -364,23 +396,153 @@ public enum TeXReferenceUpdater {
     private struct FigurePaths {
         let source: String
         let lists: [[String]]
-        let commands: [Int: SubmissionBundle.GraphicsPathInForce]
+        private let transitions: [(offset: Int, state: SubmissionBundle.GraphicsPathInForce)]
 
         init(_ text: String) {
-            // Keep the UTF-16 command offsets used by the reference scanner.
-            var units = Array(text.utf16)
-            var line = 0
-            while line < units.count {
-                let start = TeXSourceScan.commentStart(units, from: line)
-                let end = TeXSourceScan.contentEnd(units, from: start)
-                for i in start..<end { units[i] = 32 }
-                line = end + TeXSourceScan.lineBreakLength(units, at: end)
+            let cleanSource = TeXReferenceUpdater.blankingNonCode(text)
+            enum Event { case list([String]), readsFile, open, close }
+            let ns = cleanSource as NSString
+            let full = NSRange(location: 0, length: ns.length)
+            func matches(_ regex: NSRegularExpression?, in range: NSRange = full) -> [NSTextCheckingResult] {
+                regex?.matches(in: cleanSource, range: range) ?? []
             }
-            source = SubmissionBundle.blankingLiterals(String(decoding: units, as: UTF16.self))
-            var commands: [Int: SubmissionBundle.GraphicsPathInForce] = [:]
-            lists = SubmissionBundle.graphics(in: source) { commands[$0] = $1 }.graphicsPaths
-            self.commands = commands
+            func group(_ match: NSTextCheckingResult) -> String {
+                ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let parsedLists = matches(TeXReferenceUpdater.graphicspathRegex).map {
+                (match: $0, paths: matches(TeXReferenceUpdater.bracedPathRegex, in: $0.range(at: 1)).map(group))
+            }
+            let groups: [(Int, Event)] = matches(TeXReferenceUpdater.groupRegex).compactMap { match in
+                if match.range(at: 1).location != NSNotFound || match.range(at: 3).location != NSNotFound {
+                    return (match.range.location, .open)
+                }
+                if match.range(at: 2).location != NSNotFound || match.range(at: 4).location != NSNotFound {
+                    return (match.range.location, .close)
+                }
+                return nil
+            }
+            let events = parsedLists.map { ($0.match.range.location, Event.list($0.paths)) }
+                + matches(TeXReferenceUpdater.readsFileRegex).map { ($0.range.location, Event.readsFile) }
+                + groups
+            var inForce = SubmissionBundle.GraphicsPathInForce.inherited
+            var outer: [SubmissionBundle.GraphicsPathInForce] = []
+            var transitions: [(offset: Int, state: SubmissionBundle.GraphicsPathInForce)] = []
+            for (offset, event) in events.sorted(by: { $0.0 < $1.0 }) {
+                switch event {
+                case let .list(paths):
+                    inForce = .declared(paths)
+                    transitions.append((offset, inForce))
+                case .readsFile:
+                    inForce = .unknown
+                    transitions.append((offset, inForce))
+                case .open:
+                    outer.append(inForce)
+                case .close:
+                    inForce = outer.popLast() ?? .unknown
+                    transitions.append((offset, inForce))
+                }
+            }
+            self.source = cleanSource
+            self.lists = parsedLists.map(\.paths)
+            self.transitions = transitions
         }
+
+        /// The `\graphicspath` state in force just before `utf16Offset`.
+        func state(at utf16Offset: Int) -> SubmissionBundle.GraphicsPathInForce {
+            var low = 0
+            var high = transitions.count
+            while low < high {
+                let mid = low + (high - low) / 2
+                if transitions[mid].offset < utf16Offset {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            return low > 0 ? transitions[low - 1].state : .inherited
+        }
+    }
+
+    /// Returns `text` with `%` comments, inline literal arguments, and verbatim
+    /// environments (built-in and declared) blanked to spaces while preserving
+    /// line breaks and exact UTF-16 offsets.
+    private static func blankingNonCode(_ text: String) -> String {
+        var units = Array(text.utf16)
+        var declaredVerbatim: Set<String> = []
+        var i = 0
+
+        func blank(_ range: Range<Int>) {
+            for k in range where units[k] != 10 && units[k] != 13 {
+                units[k] = 32
+            }
+        }
+
+        while i < units.count {
+            let u = units[i]
+            if u == 37 { // %
+                let end = TeXSourceScan.contentEnd(units, from: i)
+                blank(i..<end)
+                i = end + TeXSourceScan.lineBreakLength(units, at: end)
+                continue
+            }
+            guard u == 92 else { // \
+                i += 1
+                continue
+            }
+            let cmdStart = i + 1
+            guard cmdStart < units.count else { break }
+            if !isLetter(units[cmdStart]) {
+                i = TeXSourceScan.lineBreakLength(units, at: cmdStart) == 0 ? cmdStart + 1 : cmdStart
+                continue
+            }
+            var cmdEnd = cmdStart
+            while cmdEnd < units.count, isLetter(units[cmdEnd]) { cmdEnd += 1 }
+            if let litEnd = TeXSourceScan.literalEnd(units, name: cmdStart..<cmdEnd) {
+                blank(cmdEnd..<litEnd)
+                i = litEnd
+                continue
+            }
+            declaredVerbatim.formUnion(TeXSourceScan.verbatimDeclaration(units, name: cmdStart..<cmdEnd))
+            if cmdEnd - cmdStart == 5 && units[cmdStart..<cmdEnd].elementsEqual([98, 101, 103, 105, 110]) { // begin
+                var cursor = cmdEnd
+                while cursor < units.count {
+                    let c = units[cursor]
+                    if c == 32 || c == 9 || c == 10 || c == 13 {
+                        cursor += 1
+                    } else if c == 37 {
+                        let end = TeXSourceScan.contentEnd(units, from: cursor)
+                        blank(cursor..<end)
+                        cursor = end + TeXSourceScan.lineBreakLength(units, at: end)
+                    } else {
+                        break
+                    }
+                }
+                if cursor < units.count, units[cursor] == 123 { // {
+                    let envStart = cursor + 1
+                    var envEnd = envStart
+                    while envEnd < units.count, units[envEnd] != 125, units[envEnd] != 123 { envEnd += 1 }
+                    if envEnd < units.count, units[envEnd] == 125 {
+                        let env = String(decoding: units[envStart..<envEnd], as: UTF16.self)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if verbatimEnvironments.contains(env) || declaredVerbatim.contains(env) {
+                            let endMarker = Array(("\\end{" + env + "}").utf16)
+                            let bodyStart = envEnd + 1
+                            if let found = findSubsequence(endMarker, in: units, from: bodyStart) {
+                                let blockEnd = found + endMarker.count
+                                blank(i..<blockEnd)
+                                i = blockEnd
+                            } else {
+                                blank(i..<units.count)
+                                i = units.count
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
+            i = cmdEnd
+        }
+        return String(decoding: units, as: UTF16.self)
     }
 
     /// The reference edits for `moves`, applied in order: each file is
@@ -658,16 +820,17 @@ public enum TeXReferenceUpdater {
         for filePath in files.keys.sorted() {
             guard !isDisplaced(filePath, by: moves) else { continue }
             guard let text = files[filePath], let owners = ownerMap[filePath], let first = owners.first else { continue }
-            let baseDirs = baseDirsThroughMoves(rootFile: first.root, rootDir: buildRootDirectory)
+            let ownersDirs = owners.map { baseDirsThroughMoves(rootFile: $0.root, rootDir: buildRootDirectory) }
+            let baseDirs = ownersDirs[0]
             let fileDirs = baseDirsThroughMoves(rootFile: filePath, rootDir: WorkspacePathRules.parentDirectory(of: filePath))
             foundUnwritable = false
             var foundAmbiguity = false
             let edits = findEdits(
                 in: text,
                 rewrite: { target, kind, start in
-                    guard kind == .graphics else { return rewrite(target, kind, baseDirs: baseDirs) }
-                    let state = graphics[filePath]?.commands[utf16Offset(in: text, utf8Offset: start)] ?? .inherited
-                    func figure(in paper: Paper, from dirs: [String]) -> String? {
+                    func proposal(for paper: Paper, from dirs: [String]) -> String? {
+                        guard kind == .graphics else { return rewrite(target, kind, baseDirs: dirs) }
+                        let state = graphics[filePath]?.state(at: utf16Offset(in: text, utf8Offset: start)) ?? .inherited
                         let paths: [[String]] = switch state {
                         case let .declared(list): [list]
                         case .inherited: paper.inherited.map { [$0] } ?? lists[paper.root] ?? [[]]
@@ -675,19 +838,36 @@ public enum TeXReferenceUpdater {
                         }
                         return rewrite(target, kind, baseDirs: dirs, paths: paths)
                     }
-                    let proposal = figure(in: first, from: baseDirs)
-                    for other in owners.dropFirst() {
-                        let dirs = baseDirsThroughMoves(rootFile: other.root, rootDir: buildRootDirectory)
-                        if figure(in: other, from: dirs) != proposal {
+                    let firstProposal = proposal(for: first, from: baseDirs)
+                    for (other, dirs) in zip(owners.dropFirst(), ownersDirs.dropFirst()) {
+                        if proposal(for: other, from: dirs) != firstProposal {
                             foundAmbiguity = true
                             return nil
                         }
                     }
-                    return proposal
+                    return firstProposal
                 },
-                rewriteDirectory: { entry in rewriteDirectory(entry, baseDirs: baseDirs) },
+                rewriteDirectory: { entry in
+                    let firstProposal = rewriteDirectory(entry, baseDirs: baseDirs)
+                    for dirs in ownersDirs.dropFirst() where rewriteDirectory(entry, baseDirs: dirs) != firstProposal {
+                        foundAmbiguity = true
+                        return nil
+                    }
+                    return firstProposal
+                },
                 rewriteImport: { dirEntry, fileEntry, isRelative in
-                    rewriteImport(dirEntry: dirEntry, fileEntry: fileEntry, baseDirs: isRelative ? fileDirs : baseDirs)
+                    if isRelative {
+                        return rewriteImport(dirEntry: dirEntry, fileEntry: fileEntry, baseDirs: fileDirs)
+                    }
+                    let firstProposal = rewriteImport(dirEntry: dirEntry, fileEntry: fileEntry, baseDirs: baseDirs)
+                    for dirs in ownersDirs.dropFirst() {
+                        let other = rewriteImport(dirEntry: dirEntry, fileEntry: fileEntry, baseDirs: dirs)
+                        if other.dir != firstProposal.dir || other.file != firstProposal.file {
+                            foundAmbiguity = true
+                            return (nil, nil)
+                        }
+                    }
+                    return firstProposal
                 },
                 rewriteMagicRoot: { target in rewriteMagicRoot(target, filePath: filePath) }
             )
@@ -739,6 +919,7 @@ public enum TeXReferenceUpdater {
         func spelled(_ path: String) -> String { spellings[path.lowercased()] ?? path }
         var standaloneRoots: Set<String> = []
         var explicitRoot: [String: String] = [:]
+        var strippedByFile: [String: String] = [:]
         for (path, text) in files {
             if let magicTarget = parseMagicRoot(in: text) {
                 let dir = WorkspacePathRules.parentDirectory(of: path)
@@ -748,7 +929,8 @@ public enum TeXReferenceUpdater {
                     explicitRoot[path] = resolved
                 }
             }
-            let stripped = graphics[path]?.source ?? SubmissionBundle.blankingLiterals(SubmissionBundle.stripComments(text))
+            let stripped = graphics[path]?.source ?? blankingNonCode(text)
+            strippedByFile[path] = stripped
             if let match = documentClassRegex?.firstMatch(in: stripped, range: NSRange(location: 0, length: (stripped as NSString).length)) {
                 let cls = (stripped as NSString).substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if cls != "subfiles" {
@@ -767,7 +949,7 @@ public enum TeXReferenceUpdater {
             rootsToTrace.append(root)
         }
         let includeRegex = try? NSRegularExpression(
-            pattern: #"\\(?:input|include|subfile)\*?\s*\{([^}]+)\}|\\input[ \t]+((?:"[^"\r\n]*"|[^\s{}%\\"])+)"#
+            pattern: #"\\(?:input|include|subfile)\*?\s*\{([^}]+)\}|\\input(?:[ \t]+(?:\r\n|\r|\n)?[ \t]*|(?:\r\n|\r|\n)[ \t]*)((?:"[^"\r\n]*"|[^\s{}%\\"])+)"#
         )
         for root in rootsToTrace {
             let rootDir = WorkspacePathRules.parentDirectory(of: root)
@@ -775,14 +957,22 @@ public enum TeXReferenceUpdater {
             var visited: [String: Set<[String]?>] = [root: [[]]]
             while let (current, inherited) = queue.popLast() {
                 reachableFrom[current, default: []].append(Paper(root: root, inherited: inherited))
-                guard let text = files[current] else { continue }
-                let stripped = graphics[current]?.source ?? SubmissionBundle.blankingLiterals(SubmissionBundle.stripComments(text))
+                guard let stripped = strippedByFile[current] else { continue }
                 let ns = stripped as NSString
                 for match in includeRegex?.matches(in: stripped, range: NSRange(location: 0, length: ns.length)) ?? [] {
+                    if match.range(at: 2).location != NSNotFound {
+                        let afterMatch = NSMaxRange(match.range)
+                        if afterMatch < ns.length, ns.character(at: afterMatch) == 92 { // \
+                            var wordEnd = afterMatch + 1
+                            while wordEnd < ns.length, isLetter(ns.character(at: wordEnd)) { wordEnd += 1 }
+                            let control = ns.substring(with: NSRange(location: afterMatch + 1, length: wordEnd - (afterMatch + 1)))
+                            guard ["relax", "par", "end", "input"].contains(control) else { continue }
+                        }
+                    }
                     let name = match.range(at: 1).location == NSNotFound ? match.range(at: 2) : match.range(at: 1)
                     let target = ns.substring(with: name).trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\"", with: "")
                     for candidate in TeXLookupOrder.inputCandidates(target, mainDirectory: rootDir).map(spelled) where files[candidate] != nil {
-                        let paths: [String]? = switch graphics[current]?.commands[match.range.location] ?? .inherited {
+                        let paths: [String]? = switch graphics[current]?.state(at: match.range.location) ?? .inherited {
                         case .inherited: inherited
                         case let .declared(list): list
                         case .unknown: nil
@@ -799,7 +989,11 @@ public enum TeXReferenceUpdater {
         var result: [String: [Paper]] = [:]
         for path in files.keys {
             if let root = explicitRoot[path] {
-                result[path] = [Paper(root: root, inherited: nil)]
+                var owners = reachableFrom[path] ?? []
+                if !owners.contains(where: { $0.root == root }) {
+                    owners.insert(Paper(root: root, inherited: nil), at: 0)
+                }
+                result[path] = owners
             } else if standaloneRoots.contains(path) {
                 result[path] = [Paper(root: path, inherited: [])]
             } else if let owners = reachableFrom[path] {
@@ -998,11 +1192,16 @@ public enum TeXReferenceUpdater {
                 if next == after { break }
                 after = next
             }
-            guard var group = parseGroup(after: after, bytes: bytes) else {
+            let inputStart = command == "input" ? inputArgumentStart(bytes, from: after) : after
+            let parsedGroup: (contentStart: Int, contentEnd: Int, end: Int)? = if command == "input" {
+                inputStart < bytes.count && bytes[inputStart] == 123 ? parseGroup(after: inputStart, bytes: bytes) : nil
+            } else {
+                parseGroup(after: after, bytes: bytes)
+            }
+            guard var group = parsedGroup else {
                 // Plain TeX `\input figs/body`: the name runs to a blank, `%`, `\`, `{` or `}`; quotes keep blanks.
                 guard command == "input" else { continue }
-                var start = after
-                while start < bytes.count, bytes[start] == 32 || bytes[start] == 9 { start += 1 }
+                let start = inputStart
                 var end = start
                 var quoted = false
                 while end < bytes.count, ![10, 13, 37, 92, 123, 125].contains(bytes[end]) {
@@ -1011,6 +1210,19 @@ public enum TeXReferenceUpdater {
                     end += 1
                 }
                 guard end > start else { continue }
+                // A comment can join the prefix to a suffix on the next line. Never rewrite just the literal part of a name.
+                let next = (end < bytes.count && bytes[end] == 37) ? inputArgumentStart(bytes, from: end) : end
+                if next < bytes.count {
+                    let b = bytes[next]
+                    if b == 92 { // \
+                        var wordEnd = next + 1
+                        while wordEnd < bytes.count, isLetter(bytes[wordEnd]) { wordEnd += 1 }
+                        let control = String(decoding: bytes[(next + 1)..<wordEnd], as: UTF8.self)
+                        guard ["relax", "par", "end", "input"].contains(control) else { continue }
+                    } else if b != 123 && b != 125 && !isWhitespace(b) {
+                        continue
+                    }
+                }
                 let written = String(decoding: bytes[start..<end], as: UTF8.self)
                 let target = written.replacingOccurrences(of: "\"", with: "")
                 if var replacement = rewrite(target, kind, nameStart - 1), replacement != target {
@@ -1039,10 +1251,15 @@ public enum TeXReferenceUpdater {
                 var tokenStart = contentStart
                 var cursor = contentStart
                 while cursor <= contentEnd {
+                    if cursor < contentEnd, bytes[cursor] == 37 {
+                        cursor = min(TeXSourceScan.contentEnd(bytes, from: cursor), contentEnd)
+                        cursor = min(cursor + TeXSourceScan.lineBreakLength(bytes, at: cursor), contentEnd)
+                        continue
+                    }
                     if cursor == contentEnd || bytes[cursor] == 44 {
-                        var trimStart = tokenStart
+                        let trimStart = min(skipWhitespaceAndComments(after: tokenStart, bytes: bytes), cursor)
                         var trimEnd = cursor
-                        while trimStart < trimEnd, isWhitespace(bytes[trimStart]) { trimStart += 1 }
+                        if let pct = bytes[trimStart..<trimEnd].firstIndex(of: 37) { trimEnd = pct }
                         while trimEnd > trimStart, isWhitespace(bytes[trimEnd - 1]) { trimEnd -= 1 }
                         if trimStart < trimEnd {
                             let target = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
@@ -1058,7 +1275,7 @@ public enum TeXReferenceUpdater {
             case .graphicsPath:
                 var cursor = contentStart
                 while cursor < contentEnd {
-                    while cursor < contentEnd, isWhitespace(bytes[cursor]) { cursor += 1 }
+                    cursor = min(skipWhitespaceAndComments(after: cursor, bytes: bytes), contentEnd)
                     guard cursor < contentEnd, bytes[cursor] == 123,
                           let inner = parseGroup(after: cursor, bytes: bytes),
                           inner.end <= contentEnd else { break }
@@ -1160,8 +1377,8 @@ public enum TeXReferenceUpdater {
         return source.utf16.distance(from: source.startIndex, to: index)
     }
 
-    private static func isLetter(_ byte: UInt8) -> Bool {
-        (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+    private static func isLetter<Unit: UnsignedInteger>(_ unit: Unit) -> Bool {
+        (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122)
     }
 
     private static func isWhitespace(_ byte: UInt8) -> Bool {
@@ -1178,14 +1395,49 @@ public enum TeXReferenceUpdater {
         return (String(stem), String(rest))
     }
 
+    /// Mirrors Rust `workspace_ops::input_argument_start`: skips spaces, tabs,
+    /// and `%` comments across at most one blank-free line break.
+    private static func inputArgumentStart(_ bytes: [UInt8], from at: Int) -> Int {
+        var cursor = at
+        var nextLine = false
+        while cursor < bytes.count {
+            while cursor < bytes.count, bytes[cursor] == 32 || bytes[cursor] == 9 { cursor += 1 }
+            if cursor < bytes.count, bytes[cursor] == 37 { // %
+                cursor = TeXSourceScan.contentEnd(bytes, from: cursor)
+            } else if nextLine {
+                break
+            }
+            let lineBreak = TeXSourceScan.lineBreakLength(bytes, at: cursor)
+            guard lineBreak > 0 else { break }
+            cursor += lineBreak
+            nextLine = true
+        }
+        return cursor
+    }
+
+    private static func skipWhitespaceAndComments(after start: Int, bytes: [UInt8]) -> Int {
+        var cursor = start
+        while cursor < bytes.count {
+            if isWhitespace(bytes[cursor]) {
+                cursor += 1
+            } else if bytes[cursor] == 37 { // %
+                cursor = TeXSourceScan.contentEnd(bytes, from: cursor)
+                cursor += TeXSourceScan.lineBreakLength(bytes, at: cursor)
+            } else {
+                break
+            }
+        }
+        return cursor
+    }
+
     /// What the word after `\addplot3+[…]` reads as a file, and where that word ends.
     private static func plotSource(after start: Int, bytes: [UInt8]) -> (kind: CommandKind, end: Int)? {
         var cursor = start
         if cursor < bytes.count, bytes[cursor] == 51 { cursor += 1 }
-        while cursor < bytes.count, isWhitespace(bytes[cursor]) { cursor += 1 }
+        cursor = skipWhitespaceAndComments(after: cursor, bytes: bytes)
         if cursor < bytes.count, bytes[cursor] == 43 { cursor += 1 }
         cursor = skipOptionalArguments(after: cursor, bytes: bytes)
-        while cursor < bytes.count, isWhitespace(bytes[cursor]) { cursor += 1 }
+        cursor = skipWhitespaceAndComments(after: cursor, bytes: bytes)
         let word = cursor
         while cursor < bytes.count, isLetter(bytes[cursor]) { cursor += 1 }
         return plotSources[String(decoding: bytes[word..<cursor], as: UTF8.self)].map { ($0, cursor) }
@@ -1195,14 +1447,22 @@ public enum TeXReferenceUpdater {
     private static func skipOptionalArguments(after start: Int, bytes: [UInt8]) -> Int {
         var index = start
         while true {
-            var cursor = index
-            while cursor < bytes.count, isWhitespace(bytes[cursor]) { cursor += 1 }
+            var cursor = skipWhitespaceAndComments(after: index, bytes: bytes)
             guard cursor < bytes.count, bytes[cursor] == 91 else { return index }
             cursor += 1
             var depth = 0
             while cursor < bytes.count, depth > 0 || bytes[cursor] != 93 {
-                if bytes[cursor] == 92 { cursor += 1 }
-                else if bytes[cursor] == 123 { depth += 1 }
+                if bytes[cursor] == 37 { // % comment through end of line
+                    cursor = TeXSourceScan.contentEnd(bytes, from: cursor)
+                    cursor += TeXSourceScan.lineBreakLength(bytes, at: cursor)
+                    continue
+                }
+                if bytes[cursor] == 92 {
+                    cursor += 1
+                    if cursor < bytes.count { cursor += 1 }
+                    continue
+                }
+                if bytes[cursor] == 123 { depth += 1 }
                 else if bytes[cursor] == 125 {
                     depth -= 1
                     if depth < 0 { return index }
@@ -1216,22 +1476,29 @@ public enum TeXReferenceUpdater {
 
     /// Past a Beamer overlay spec `<…>` on its line after optional whitespace, or `start`.
     private static func skipOverlay(after start: Int, bytes: [UInt8]) -> Int {
-        var cursor = start
-        while cursor < bytes.count, isWhitespace(bytes[cursor]) { cursor += 1 }
+        let cursor = skipWhitespaceAndComments(after: start, bytes: bytes)
         guard cursor < bytes.count, bytes[cursor] == 60,
               let close = bytes[cursor..<TeXSourceScan.contentEnd(bytes, from: cursor)].firstIndex(of: 62) else { return start }
         return close + 1
     }
 
     private static func parseGroup(after start: Int, bytes: [UInt8]) -> (contentStart: Int, contentEnd: Int, end: Int)? {
-        var index = start
-        while index < bytes.count, isWhitespace(bytes[index]) { index += 1 }
+        var index = skipWhitespaceAndComments(after: start, bytes: bytes)
         guard index < bytes.count, bytes[index] == 123 else { return nil }
         let contentStart = index + 1
         var depth = 1
         index = contentStart
         while index < bytes.count, depth > 0 {
-            if bytes[index] == 92 { index += 2; continue }
+            if bytes[index] == 37 { // % comment through end of line
+                index = TeXSourceScan.contentEnd(bytes, from: index)
+                index += TeXSourceScan.lineBreakLength(bytes, at: index)
+                continue
+            }
+            if bytes[index] == 92 {
+                index += 1
+                if index < bytes.count { index += 1 }
+                continue
+            }
             if bytes[index] == 123 { depth += 1 }
             else if bytes[index] == 125 { depth -= 1 }
             index += 1
@@ -1240,7 +1507,7 @@ public enum TeXReferenceUpdater {
         return (contentStart, index - 1, index)
     }
 
-    private static func findSubsequence(_ needle: [UInt8], in haystack: [UInt8], from start: Int) -> Int? {
+    private static func findSubsequence<T: Equatable>(_ needle: [T], in haystack: [T], from start: Int) -> Int? {
         guard !needle.isEmpty, start + needle.count <= haystack.count else { return nil }
         for i in start...(haystack.count - needle.count) {
             if haystack[i..<(i + needle.count)].elementsEqual(needle) { return i }
