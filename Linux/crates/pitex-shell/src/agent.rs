@@ -12055,6 +12055,24 @@ for line in sys.stdin:
     }
 
     #[cfg(unix)]
+    fn process_alive(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                == Some("Z")
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(unix)]
     #[test]
     fn r14l_50_dropping_pi_agent_process_terminates_leader_and_grandchild() {
         let dir = std::env::temp_dir().join(format!("pitex-r14l50-{}", uuid_v4()));
@@ -12085,8 +12103,8 @@ for line in sys.stdin:
         let mut alive_leader = true;
         let mut alive_grand = true;
         while Instant::now() < wait_dead {
-            alive_leader = unsafe { libc::kill(leader, 0) } == 0;
-            alive_grand = unsafe { libc::kill(grand, 0) } == 0;
+            alive_leader = process_alive(leader);
+            alive_grand = process_alive(grand);
             if !alive_leader && !alive_grand {
                 break;
             }
@@ -12123,7 +12141,7 @@ for line in sys.stdin:
         let wait_dead = Instant::now() + Duration::from_secs(3);
         let mut alive = true;
         while Instant::now() < wait_dead {
-            alive = unsafe { libc::kill(pid, 0) } == 0;
+            alive = process_alive(pid);
             if !alive {
                 break;
             }

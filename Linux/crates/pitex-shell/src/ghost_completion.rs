@@ -991,7 +991,23 @@ mod tests {
         let wait_dead = std::time::Instant::now() + Duration::from_secs(3);
         let mut alive = true;
         while std::time::Instant::now() < wait_dead {
-            alive = unsafe { libc::kill(pid, 0) } == 0;
+            alive = unsafe { libc::kill(pid, 0) } == 0 && {
+                #[cfg(target_os = "linux")]
+                {
+                    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                        .ok()
+                        .and_then(|stat| {
+                            stat.rsplit_once(')')
+                                .and_then(|(_, rest)| rest.split_whitespace().next())
+                                .map(|state| state != "Z")
+                        })
+                        .unwrap_or(true)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    true
+                }
+            };
             if !alive {
                 break;
             }

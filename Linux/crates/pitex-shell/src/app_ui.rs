@@ -23826,7 +23826,10 @@ mod r14_app_ui_tests {
             "unacknowledged custom command must not enable exact equation shell-escape"
         );
         #[cfg(feature = "equation-preview")]
-        assert!(!effective_exact_equation_command(Some(profile)).contains("-shell-escape"));
+        assert_eq!(
+            effective_exact_equation_command(Some(profile)),
+            "pdflatex -no-shell-escape"
+        );
 
         store.settings.build.custom_shell_acknowledged = true;
         let ack = model
