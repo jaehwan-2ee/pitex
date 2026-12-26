@@ -968,10 +968,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pitex-r14l50-ghost-{}", crate::model::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let pid_file = dir.join("pid.txt");
+        let pid_tmp = dir.join("pid.tmp");
         let script = dir.join("ghost.sh");
         crate::write_test_executable(
             &script,
-            &format!("#!/bin/sh\nprintf '%s\\n' \"$$\" > {:?}\nsleep 30\n", pid_file.to_str().unwrap()),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > {:?} && mv {:?} {:?}\nsleep 30\n",
+                pid_tmp.to_str().unwrap(),
+                pid_tmp.to_str().unwrap(),
+                pid_file.to_str().unwrap(),
+            ),
             0o755,
         );
         let coordinator = GhostCompletionCoordinator::new();
@@ -983,10 +989,18 @@ mod tests {
         };
         coordinator.spawn_with_tools(&script, &dir, &tools);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !pid_file.exists() && std::time::Instant::now() < deadline {
+        let pid: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pid.txt never contained a valid PID"
+            );
             std::thread::sleep(Duration::from_millis(10));
-        }
-        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        };
         drop(coordinator);
         let wait_dead = std::time::Instant::now() + Duration::from_secs(3);
         let mut alive = true;

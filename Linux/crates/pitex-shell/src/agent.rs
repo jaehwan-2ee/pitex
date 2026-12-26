@@ -12078,24 +12078,34 @@ for line in sys.stdin:
         let dir = std::env::temp_dir().join(format!("pitex-r14l50-{}", uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let pid_file = dir.join("pids.txt");
+        let pid_tmp = dir.join("pids.tmp");
         let script = dir.join("orphan.sh");
         crate::write_test_executable(
             &script,
             &format!(
-                "#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\nchild=$!\nprintf '%s %s\\n' \"$$\" \"$child\" > {:?}\nwait\n",
-                pid_file.to_str().unwrap()
+                "#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\nchild=$!\nprintf '%s %s\\n' \"$$\" \"$child\" > {:?} && mv {:?} {:?}\nwait\n",
+                pid_tmp.to_str().unwrap(),
+                pid_tmp.to_str().unwrap(),
+                pid_file.to_str().unwrap(),
             ),
             0o755,
         );
         let env = utf8_env_vars();
         let proc = PiAgentProcess::start(&script, &dir, &[], &env).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !pid_file.exists() && Instant::now() < deadline {
+        let (leader, grand) = loop {
+            if let Ok(content) = std::fs::read_to_string(&pid_file) {
+                let pids: Vec<i32> = content
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<i32>().ok())
+                    .collect();
+                if pids.len() >= 2 {
+                    break (pids[0], pids[1]);
+                }
+            }
+            assert!(Instant::now() < deadline, "pids.txt never contained two PIDs");
             std::thread::sleep(Duration::from_millis(10));
-        }
-        let content = std::fs::read_to_string(&pid_file).expect("pids.txt never appeared");
-        let pids: Vec<i32> = content.split_whitespace().map(|s| s.parse().unwrap()).collect();
-        let (leader, grand) = (pids[0], pids[1]);
+        };
 
         drop(proc);
 
@@ -12124,19 +12134,30 @@ for line in sys.stdin:
         let dir = std::env::temp_dir().join(format!("pitex-r14l50-coord-{}", uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let pid_file = dir.join("pid.txt");
+        let pid_tmp = dir.join("pid.tmp");
         let script = dir.join("hold.sh");
         crate::write_test_executable(
             &script,
-            &format!("#!/bin/sh\nprintf '%s\\n' \"$$\" > {:?}\nsleep 30\n", pid_file.to_str().unwrap()),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > {:?} && mv {:?} {:?}\nsleep 30\n",
+                pid_tmp.to_str().unwrap(),
+                pid_tmp.to_str().unwrap(),
+                pid_file.to_str().unwrap(),
+            ),
             0o755,
         );
         let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
         agent.process = Some(PiAgentProcess::start(&script, &dir, &[], &utf8_env_vars()).unwrap());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !pid_file.exists() && Instant::now() < deadline {
+        let pid: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "pid.txt never contained a valid PID");
             std::thread::sleep(Duration::from_millis(10));
-        }
-        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        };
         drop(agent);
         let wait_dead = Instant::now() + Duration::from_secs(3);
         let mut alive = true;
