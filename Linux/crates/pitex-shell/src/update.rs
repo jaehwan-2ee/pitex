@@ -560,7 +560,20 @@ fn claim_install(root: &Path) -> Result<(), String> {
 }
 
 fn release_install() {
-    CLAIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let file = CLAIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    #[cfg(unix)]
+    if let Some(file) = file {
+        use std::os::unix::io::AsRawFd;
+        // Unlock the open file description explicitly before closing so a
+        // concurrent thread mid-fork() before execve() cannot keep the flock
+        // held after release_install() returns.
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        drop(file);
+    }
+    #[cfg(not(unix))]
+    drop(file);
 }
 
 /// Set while an install command waits or runs in a terminal window.
