@@ -2920,7 +2920,8 @@ fn logs_of_the_real_tools_leave_the_right_issues() {
         let log = case["log"].as_str().unwrap();
         let expected: Vec<Issue> = serde_json::from_value(case["issues"].clone()).unwrap();
         let issues = |log: &[u8], chunk: usize| {
-            let mut parser = BuildLogParser::new(Path::new("/work/project"));
+            let directory = Path::new("/work/project");
+            let mut parser = BuildLogParser::with_base_directory(directory, directory);
             let mut records = Vec::new();
             if case.get("file").is_some() {
                 records = parser.read_log_file(log);
@@ -3084,5 +3085,635 @@ fn leading_hyphen_main_source_is_prefixed_with_dot_slash() {
     for request in &recorded {
         let BuildProcessCommand::Direct(plan) = &request.command else { panic!("expected direct plan") };
         assert_eq!(plan.arguments.last().map(String::as_str), Some("./-report.tex"));
+    }
+}
+
+fn write_aged(path: &Path, content: &[u8], age_secs: u64) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, content).unwrap();
+    let time = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+fn approved_custom(command: &str, wd: WorkingDirectoryPolicy) -> LoginShellCommandPlan {
+    LoginShellCommandPlan::new(
+        "/bin/sh",
+        command,
+        wd,
+        EnvironmentPolicy::Inherit { overrides: Default::default() },
+        ShellAuthority::new(
+            ShellAuthoritySource::UserConfiguration,
+            true,
+            "Test-approved custom build",
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+/// R14L-02: `has_newer_source` lexically standardizes and resolves recorder paths
+/// before subtracting `OUTPUT` from `INPUT`, tracks multiple `PWD` lines over
+/// raw OS bytes, maps remote device `PWD`/project-root prefixes into the local
+/// mirror, and consults `$aux_dir` / `-auxdir=` for `.fls`.
+#[test]
+fn has_newer_source_handles_standardized_remote_multi_pwd_non_utf8_and_aux_dir() {
+    let run_other_pdf = |root: &Path, source: &str, pdf: &str, cmd: &str, log: &str| {
+        let target = BuildTarget::new(
+            root,
+            source,
+            pdf,
+            HashSet::from([pdf.to_string()]),
+            None,
+        )
+        .unwrap();
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![chunk(log, BuildLogChannel::StandardOutput)],
+            pdf: None,
+        }]);
+        let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orchestrator
+            .select(target, BuildPipeline::Custom(approved_custom(cmd, WorkingDirectoryPolicy::ProjectRoot)))
+            .unwrap();
+        orchestrator.build(BuildID::new("r14l02").unwrap(), EventRecorder::new().handler())
+    };
+
+    // (a) Relative OUTPUT ../build/ch.aux cancels absolute INPUT /abs/build/ch.aux.
+    {
+        let fixture = Fixture::new(&[]);
+        std::fs::create_dir_all(fixture.root.join("sub")).unwrap();
+        std::fs::create_dir_all(fixture.root.join("build")).unwrap();
+        write_aged(&fixture.root.join("sub/main.tex"), b"x", 100);
+        write_aged(&fixture.root.join("sub/main.pdf"), b"%PDF-old", 50);
+        write_aged(&fixture.root.join("paper.pdf"), b"%PDF-paper", 0);
+        write_aged(&fixture.root.join("build/ch.aux"), b"rewritten", 10);
+        let fls = format!(
+            "PWD {}\nINPUT main.tex\nOUTPUT ../build/ch.aux\nINPUT {}\nOUTPUT main.pdf\n",
+            fixture.root.join("sub").display(),
+            fixture.root.join("build/ch.aux").display()
+        );
+        write_aged(&fixture.root.join("sub/main.fls"), fls.as_bytes(), 50);
+        assert!(
+            run_other_pdf(
+                &fixture.root,
+                "sub/main.tex",
+                "sub/main.pdf",
+                "make",
+                "Output written on paper.pdf (1 page, 8 bytes).\n",
+            )
+            .is_ok(),
+            "standardized OUTPUT/INPUT of the same aux file must cancel"
+        );
+    }
+
+    // (b) SSH absolute INPUT under device PWD maps into local mirror.
+    {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("main.tex"), b"x", 100);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-old", 50);
+        write_aged(&fixture.root.join("paper.pdf"), b"%PDF-paper", 0);
+        write_aged(&fixture.root.join("ch/a.tex"), b"edited", 10);
+        let fls = "PWD /remote/proj\nINPUT /remote/proj/ch/a.tex\nOUTPUT /remote/proj/main.pdf\n";
+        write_aged(&fixture.root.join("main.fls"), fls.as_bytes(), 50);
+        assert!(
+            run_other_pdf(
+                &fixture.root,
+                "main.tex",
+                "main.pdf",
+                "make",
+                "Output written on paper.pdf (1 page, 8 bytes).\n",
+            )
+            .is_err(),
+            "edited chapter referenced by remote device PWD must fail stale PDF"
+        );
+    }
+
+    // (c) Nested SSH paper maps absolute sibling input via widened project root.
+    {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("papers/main.tex"), b"x", 100);
+        write_aged(&fixture.root.join("papers/main.pdf"), b"%PDF-old", 50);
+        write_aged(&fixture.root.join("papers/other.pdf"), b"%PDF-other", 0);
+        write_aged(&fixture.root.join("shared/macros.tex"), b"edited", 10);
+        let fls = "PWD /srv/remote-proj/papers\nINPUT ./main.tex\nINPUT /srv/remote-proj/shared/macros.tex\nOUTPUT main.pdf\n";
+        write_aged(&fixture.root.join("papers/main.fls"), fls.as_bytes(), 50);
+        assert!(
+            run_other_pdf(
+                &fixture.root,
+                "papers/main.tex",
+                "papers/main.pdf",
+                "make",
+                "Output written on papers/other.pdf (1 page, 8 bytes).\n",
+            )
+            .is_err(),
+            "edited remote sibling macro must fail stale nested PDF"
+        );
+    }
+
+    // (d) Nested SSH paper built with remote PWD at project root (R14M-24).
+    {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("papers/main.tex"), b"x", 100);
+        write_aged(&fixture.root.join("papers/main.pdf"), b"%PDF-old", 50);
+        write_aged(&fixture.root.join("papers/other.pdf"), b"%PDF-other", 0);
+        write_aged(&fixture.root.join("shared/defs.tex"), b"edited", 10);
+        let fls = "PWD /srv/remote-proj\nINPUT papers/main.tex\nINPUT shared/defs.tex\nOUTPUT papers/main.pdf\n";
+        write_aged(&fixture.root.join("papers/main.fls"), fls.as_bytes(), 50);
+        assert!(
+            run_other_pdf(
+                &fixture.root,
+                "papers/main.tex",
+                "papers/main.pdf",
+                "make",
+                "Output written on papers/other.pdf (1 page, 8 bytes).\n",
+            )
+            .is_err(),
+            "remote project-root PWD must not double nested paths"
+        );
+    }
+
+    // (e) Multiple PWD lines track active directory per line.
+    {
+        let fixture = Fixture::new(&[]);
+        std::fs::create_dir_all(fixture.root.join("dir1")).unwrap();
+        std::fs::create_dir_all(fixture.root.join("dir2")).unwrap();
+        write_aged(&fixture.root.join("main.tex"), b"x", 100);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-old", 50);
+        write_aged(&fixture.root.join("paper.pdf"), b"%PDF-paper", 0);
+        write_aged(&fixture.root.join("dir2/ch.tex"), b"edited", 10);
+        let fls = format!(
+            "PWD {}\nINPUT main.tex\nPWD {}\nINPUT ch.tex\n",
+            fixture.root.join("dir1").display(),
+            fixture.root.join("dir2").display()
+        );
+        write_aged(&fixture.root.join("main.fls"), fls.as_bytes(), 50);
+        assert!(
+            run_other_pdf(
+                &fixture.root,
+                "main.tex",
+                "main.pdf",
+                "make",
+                "Output written on paper.pdf (1 page, 8 bytes).\n",
+            )
+            .is_err(),
+            "second PWD block input edit must be detected"
+        );
+    }
+
+    // (f) Non-UTF-8 Unix path in .fls is preserved byte-for-byte.
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("main.tex"), b"x", 100);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-old", 50);
+        write_aged(&fixture.root.join("paper.pdf"), b"%PDF-paper", 0);
+        let bad = OsStr::from_bytes(b"chap_\xff.tex");
+        if std::fs::write(fixture.root.join(bad), b"edited").is_ok() {
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+            std::fs::File::options()
+                .write(true)
+                .open(fixture.root.join(bad))
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+            let mut fls = format!("PWD {}\nINPUT ", fixture.root.display()).into_bytes();
+            fls.extend_from_slice(b"chap_\xff.tex\n");
+            write_aged(&fixture.root.join("main.fls"), &fls, 50);
+            assert!(
+                run_other_pdf(
+                    &fixture.root,
+                    "main.tex",
+                    "main.pdf",
+                    "make",
+                    "Output written on paper.pdf (1 page, 8 bytes).\n",
+                )
+                .is_err(),
+                "non-UTF-8 input edit must be detected"
+            );
+        }
+    }
+
+    // (g) `$aux_dir = 'aux'` locates `aux/main.fls` instead of stale `main.fls`.
+    {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join(".latexmkrc"), b"$aux_dir = 'aux';\n", 100);
+        write_aged(&fixture.root.join("main.tex"), b"x", 100);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-old", 50);
+        write_aged(&fixture.root.join("paper.pdf"), b"%PDF-paper", 0);
+        write_aged(&fixture.root.join("ch1.tex"), b"edited", 10);
+        let aux_fls = format!("PWD {}\nINPUT main.tex\nINPUT ch1.tex\n", fixture.root.display());
+        write_aged(&fixture.root.join("aux/main.fls"), aux_fls.as_bytes(), 50);
+        assert!(
+            run_other_pdf(
+                &fixture.root,
+                "main.tex",
+                "main.pdf",
+                "make",
+                "Output written on paper.pdf (1 page, 8 bytes).\n",
+            )
+            .is_err(),
+            "recorder inside $aux_dir must be consulted"
+        );
+    }
+
+    // (h) Symlinked recorder PWD canonicalizes INPUT and OUTPUT identically (R14M-23).
+    #[cfg(unix)]
+    {
+        let fixture = Fixture::new(&[]);
+        let real = fixture.root.join("real");
+        let link = fixture.root.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_aged(&real.join("main.tex"), b"x", 100);
+        write_aged(&real.join("main.pdf"), b"%PDF-old", 50);
+        write_aged(&real.join("paper.pdf"), b"%PDF-paper", 0);
+        write_aged(&real.join("main.aux"), b"gen", 10);
+        let fls = format!(
+            "PWD {}\nINPUT {}/main.aux\nOUTPUT ./main.aux\n",
+            link.display(),
+            link.display()
+        );
+        write_aged(&real.join("main.fls"), fls.as_bytes(), 50);
+        assert!(
+            run_other_pdf(
+                &real,
+                "main.tex",
+                "main.pdf",
+                "make",
+                "Output written on paper.pdf (1 page, 8 bytes).\n",
+            )
+            .is_ok(),
+            "symlinked recorder PWD must not cause false failure on generated aux"
+        );
+    }
+}
+
+/// R14L-03, R14M-04, and R14M-16: verify TeX job identity before trusting a
+/// no-work PDF or touching `.fls`, never infer `is_known` from relative
+/// `Changing directory` when `fixed == false`, and tokenize quoted words in
+/// `LatexmkRun::working_directory`.
+#[test]
+fn build_orchestrator_verifies_job_identity_and_avoids_r14m04_and_r14m16() {
+    // 1a: Unrelated `Nothing to do for 'supplement.tex'` must NOT touch `main.fls`.
+    {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("main.tex"), b"\\documentclass{article}", 100);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-old-main", 50);
+        write_aged(&fixture.root.join("main.fls"), b"PWD /tmp\nINPUT main.tex\nOUTPUT main.pdf\n", 100);
+        write_aged(&fixture.root.join("supplement.pdf"), b"%PDF-supp", 60);
+        let old_fls = std::fs::metadata(fixture.root.join("main.fls")).unwrap().modified().unwrap();
+        let log = "Latexmk: Nothing to do for 'supplement.tex'.\nLatexmk: All targets (supplement.pdf) are up-to-date\n";
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![chunk(log, BuildLogChannel::StandardOutput)],
+            pdf: None,
+        }]);
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(
+            fixture.target.clone(),
+            BuildPipeline::Custom(approved_custom("make", WorkingDirectoryPolicy::ProjectRoot)),
+        )
+        .unwrap();
+        assert!(orch.build(BuildID::new("1a").unwrap(), EventRecorder::new().handler()).is_ok());
+        let new_fls = std::fs::metadata(fixture.root.join("main.fls")).unwrap().modified().unwrap();
+        assert_eq!(new_fls, old_fls, "unrelated supplement check must not touch main.fls");
+    }
+
+    // 1b: `(cd other && latexmk main.tex)` with edited main.tex fails and keeps main.fls untouched.
+    {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("main.tex"), b"edited", 10);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-stale", 50);
+        write_aged(&fixture.root.join("main.fls"), b"INPUT main.tex\n", 100);
+        let old_fls = std::fs::metadata(fixture.root.join("main.fls")).unwrap().modified().unwrap();
+        let log = "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n";
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![chunk(log, BuildLogChannel::StandardOutput)],
+            pdf: None,
+        }]);
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(
+            fixture.target.clone(),
+            BuildPipeline::Custom(approved_custom("(cd other && latexmk main.tex)", WorkingDirectoryPolicy::ProjectRoot)),
+        )
+        .unwrap();
+        let err = orch.build(BuildID::new("1b").unwrap(), EventRecorder::new().handler()).unwrap_err();
+        assert_eq!(
+            err,
+            BuildOrchestratorError::ProcessError("The build did not verify that main.pdf is up to date.".into())
+        );
+        let new_fls = std::fs::metadata(fixture.root.join("main.fls")).unwrap().modified().unwrap();
+        assert_eq!(new_fls, old_fls);
+    }
+
+    // 1c: Custom `-auxdir=aux` must not touch leftover `main.fls` beside PDF.
+    {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("main.tex"), b"body", 100);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-ok", 50);
+        write_aged(&fixture.root.join("main.fls"), b"INPUT old.tex\n", 100);
+        let old_fls = std::fs::metadata(fixture.root.join("main.fls")).unwrap().modified().unwrap();
+        let log = "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n";
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![chunk(log, BuildLogChannel::StandardOutput)],
+            pdf: None,
+        }]);
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(
+            fixture.target.clone(),
+            BuildPipeline::Custom(approved_custom("latexmk -pdf -auxdir=aux main.tex", WorkingDirectoryPolicy::ProjectRoot)),
+        )
+        .unwrap();
+        assert!(orch.build(BuildID::new("1c").unwrap(), EventRecorder::new().handler()).is_ok());
+        let new_fls = std::fs::metadata(fixture.root.join("main.fls")).unwrap().modified().unwrap();
+        assert_eq!(new_fls, old_fls, "-auxdir=aux must not touch leftover main.fls");
+    }
+
+    // 1d & 1e: Unfetched `other.pdf` and older `other.pdf` with edited `main.tex` must fail.
+    for (label, write_other_pdf) in [("unfetched", false), ("older", true)] {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("main.tex"), b"edited", 10);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-stale", 50);
+        if write_other_pdf {
+            write_aged(&fixture.root.join("other.pdf"), b"%PDF-other", 100);
+        }
+        let log = "Latexmk: Nothing to do for 'other.tex'.\nLatexmk: All targets (other.pdf) are up-to-date\n";
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![chunk(log, BuildLogChannel::StandardOutput)],
+            pdf: None,
+        }]);
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(
+            fixture.target.clone(),
+            BuildPipeline::Custom(approved_custom("make", WorkingDirectoryPolicy::ProjectRoot)),
+        )
+        .unwrap();
+        assert!(
+            orch.build(BuildID::new(label).unwrap(), EventRecorder::new().handler()).is_err(),
+            "{label} other.pdf must fail when main.tex is newer than main.pdf"
+        );
+    }
+
+    // 1f: `(cd other && latexmk main.tex)` must not read `sub/main.log`.
+    {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("sub/main.tex"), b"hi\n", 100);
+        write_aged(&fixture.root.join("sub/main.pdf"), b"%PDF-sub", 50);
+        write_aged(
+            &fixture.root.join("sub/main.log"),
+            b"This is pdfTeX, Version 3.14\n(./main.tex\nLaTeX Warning: Wrong paper warning on input line 9.\n)\n",
+            50,
+        );
+        write_aged(
+            &fixture.root.join("sub/main.fdb_latexmk"),
+            b"[\"pdflatex\"] 0\n  \"main.tex\" 0 3 abc \"\"\n  (generated)\n  \"main.log\"\n",
+            50,
+        );
+        let target = BuildTarget::new(
+            &fixture.root,
+            "sub/main.tex",
+            "sub/main.pdf",
+            HashSet::from(["sub/main.pdf".to_string()]),
+            None,
+        )
+        .unwrap();
+        let log = "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n";
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![chunk(log, BuildLogChannel::StandardOutput)],
+            pdf: None,
+        }]);
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(
+            target,
+            BuildPipeline::Custom(approved_custom("(cd other && latexmk main.tex)", WorkingDirectoryPolicy::ProjectRoot)),
+        )
+        .unwrap();
+        let outcome = orch.build(BuildID::new("1f").unwrap(), EventRecorder::new().handler()).unwrap();
+        assert!(outcome.issues.is_empty(), "must not leak sub/main.log: {:?}", outcome.issues);
+    }
+
+    // R14M-04: relative `Latexmk: Changing directory to 'sub/'` from an unscoped
+    // shell command must NOT flip `is_known = true`.
+    {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("sub/main.tex"), b"edited", 10);
+        write_aged(&fixture.root.join("sub/main.pdf"), b"%PDF-stale", 50);
+        write_aged(&fixture.root.join("sub/main.fls"), b"INPUT main.tex\n", 100);
+        let old_fls = std::fs::metadata(fixture.root.join("sub/main.fls")).unwrap().modified().unwrap();
+        let target = BuildTarget::new(
+            &fixture.root,
+            "sub/main.tex",
+            "sub/main.pdf",
+            HashSet::from(["sub/main.pdf".to_string()]),
+            None,
+        )
+        .unwrap();
+        let log = "Latexmk: Changing directory to 'sub/'\nLatexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\nLatexmk: Undoing directory change\n";
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![chunk(log, BuildLogChannel::StandardOutput)],
+            pdf: None,
+        }]);
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(
+            target,
+            BuildPipeline::Custom(approved_custom(
+                "(cd other && latexmk -pdf -cd sub/main.tex)",
+                WorkingDirectoryPolicy::ProjectRoot,
+            )),
+        )
+        .unwrap();
+        let err = orch.build(BuildID::new("r14m04").unwrap(), EventRecorder::new().handler()).unwrap_err();
+        assert_eq!(
+            err,
+            BuildOrchestratorError::ProcessError("The build did not verify that sub/main.pdf is up to date.".into())
+        );
+        let new_fls = std::fs::metadata(fixture.root.join("sub/main.fls")).unwrap().modified().unwrap();
+        assert_eq!(new_fls, old_fls);
+    }
+
+    // R14M-16: quoted words like `-outdir='.pitex-live/main' 'main.tex'` and
+    // `"main.tex"` keep the latexmk command scoped, succeed on no-op rebuilds
+    // even after touching main.tex, and refresh the recorder mtime.
+    for (id, cmd, out_rel, targets) in [
+        ("r14m16-live", "latexmk -pdf -outdir='.pitex-live/main' 'main.tex'", ".pitex-live/main/main.pdf", ".pitex-live/main/main.pdf"),
+        ("r14m16-dot", "latexmk -pdf -outdir='.' main.tex", "main.pdf", "main.pdf"),
+        ("r14m16-dquote", "latexmk -pdf \"main.tex\"", "main.pdf", "main.pdf"),
+    ] {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("main.tex"), b"re-saved same text", 10);
+        write_aged(&fixture.root.join(out_rel), b"%PDF-current", 50);
+        let fls_path = fixture.root.join(out_rel).with_extension("fls");
+        write_aged(&fls_path, b"INPUT main.tex\n", 100);
+        let old_fls = std::fs::metadata(&fls_path).unwrap().modified().unwrap();
+        let target = BuildTarget::new(
+            &fixture.root,
+            "main.tex",
+            out_rel,
+            HashSet::from([out_rel.to_string()]),
+            None,
+        )
+        .unwrap();
+        let log = format!(
+            "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets ({targets}) are up-to-date\n"
+        );
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![chunk(&log, BuildLogChannel::StandardOutput)],
+            pdf: None,
+        }]);
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(
+            target,
+            BuildPipeline::Custom(approved_custom(cmd, WorkingDirectoryPolicy::ProjectRoot)),
+        )
+        .unwrap();
+        assert!(
+            orch.build(BuildID::new(id).unwrap(), EventRecorder::new().handler()).is_ok(),
+            "{id} ({cmd}) must stay scoped and accept verified no-op rebuild"
+        );
+        let new_fls = std::fs::metadata(&fls_path).unwrap().modified().unwrap();
+        assert!(new_fls > old_fls, "{id} must refresh recorder mtime");
+    }
+}
+
+/// R14L-10: unscoped shell runs keep earlier warnings across identical relative
+/// transcript names, `latexmk` passes still supersede, and `BuildPipeline::Custom`
+/// honors `command.working_directory`.
+#[test]
+fn log_parser_superseding_and_custom_working_directory() {
+    let fixture = Fixture::new(&[]);
+    let first = "This is pdfTeX, Version 3.14\n(./main.tex\nLaTeX Warning: Missing reference on input line 7.\n)\nTranscript written on main.log.\n";
+    let second = "This is pdfTeX, Version 3.14\n(./main.tex)\nTranscript written on main.log.\n";
+
+    // Two shell runs in different folders keep pass-1 warnings.
+    let fake = FakeExecutor::new(vec![Behavior::Success {
+        chunks: vec![
+            chunk(first, BuildLogChannel::StandardOutput),
+            chunk(second, BuildLogChannel::StandardOutput),
+        ],
+        pdf: Some(b"%PDF-new".to_vec()),
+    }]);
+    let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+    orch.select(
+        fixture.target.clone(),
+        BuildPipeline::Custom(approved_custom(
+            "(cd a && pdflatex main); (cd b && pdflatex main)",
+            WorkingDirectoryPolicy::ProjectRoot,
+        )),
+    )
+    .unwrap();
+    let outcome = orch.build(BuildID::new("r14l10a").unwrap(), EventRecorder::new().handler()).unwrap();
+    assert_eq!(outcome.issues.iter().map(|i| i.line).collect::<Vec<_>>(), vec![Some(7)]);
+
+    // Direct `BuildLogParser::new` does not supersede relative transcripts,
+    // while `Run number N of rule '...'` inside latexmk does.
+    let mut unscoped = BuildLogParser::new(&fixture.root);
+    let mut warnings = unscoped.consume(first, BuildLogChannel::StandardOutput);
+    warnings.extend(unscoped.consume(second, BuildLogChannel::StandardOutput));
+    warnings.extend(unscoped.finish());
+    assert_eq!(warnings.iter().map(|i| i.line).collect::<Vec<_>>(), vec![Some(7)]);
+    assert!(unscoped.take_superseded().is_empty());
+
+    let mut latexmk_parser = BuildLogParser::new(&fixture.root);
+    let log = format!(
+        "Latexmk: This is Latexmk\nRun number 1 of rule 'pdflatex'\n{first}Run number 2 of rule 'pdflatex'\n{second}"
+    );
+    let mut issues = latexmk_parser.consume(&log, BuildLogChannel::StandardOutput);
+    issues.extend(latexmk_parser.finish());
+    let expected: HashSet<u64> = issues.iter().map(|i| i.sequence).collect();
+    assert_eq!(latexmk_parser.take_superseded(), expected);
+
+    // Custom command with Explicit("sub") resolves `./chapter.tex:4:` under `sub/`.
+    write_aged(&fixture.root.join("sub/chapter.tex"), b"x", 10);
+    let fake2 = FakeExecutor::new(vec![Behavior::Success {
+        chunks: vec![chunk("./chapter.tex:4: Undefined control sequence.\n", BuildLogChannel::StandardOutput)],
+        pdf: Some(b"%PDF-new".to_vec()),
+    }]);
+    let orch2 = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake2)));
+    orch2
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::Custom(approved_custom(
+                "pdflatex chapter.tex",
+                WorkingDirectoryPolicy::Explicit("sub".into()),
+            )),
+        )
+        .unwrap();
+    let outcome2 = orch2.build(BuildID::new("r14l10b").unwrap(), EventRecorder::new().handler()).unwrap();
+    assert_eq!(
+        outcome2.issues.first().and_then(|i| i.file.as_deref()),
+        Some("sub/chapter.tex")
+    );
+}
+
+/// R14L-12: stdout and stderr keep separate `output_scan_line` and `log_tail`
+/// buffers so interleaved stderr never breaks output-path or no-pages detection.
+#[test]
+fn interleaved_stdout_and_stderr_do_not_corrupt_output_scanning() {
+    // Interleaved stderr mid-line during `Output written on other.pdf`.
+    {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("main.tex"), b"edited", 10);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-stale", 50);
+        write_aged(&fixture.root.join("other.pdf"), b"%PDF-other", 0);
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![
+                chunk("Output written on ", BuildLogChannel::StandardOutput),
+                chunk("stderr note\n", BuildLogChannel::StandardError),
+                chunk("other.pdf (1 page, 8 bytes).\n", BuildLogChannel::StandardOutput),
+            ],
+            pdf: None,
+        }]);
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(
+            fixture.target.clone(),
+            BuildPipeline::Custom(approved_custom("make", WorkingDirectoryPolicy::ProjectRoot)),
+        )
+        .unwrap();
+        assert!(
+            orch.build(BuildID::new("r14l12a").unwrap(), EventRecorder::new().handler()).is_err(),
+            "interleaved stderr must not hide Output written on other.pdf"
+        );
+    }
+
+    // Interleaved stderr mid-line during `No pages of output.` (without trailing newline).
+    {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-old", 50);
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![
+                chunk("No pages ", BuildLogChannel::StandardOutput),
+                chunk("warning on stderr", BuildLogChannel::StandardError),
+                chunk("of output.", BuildLogChannel::StandardOutput),
+            ],
+            pdf: None,
+        }]);
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(
+            fixture.target.clone(),
+            BuildPipeline::single_pass(BuildToolStage::Pdflatex, EngineOptions::default()),
+        )
+        .unwrap();
+        assert_eq!(
+            orch.build(BuildID::new("r14l12b").unwrap(), EventRecorder::new().handler()).unwrap_err(),
+            BuildOrchestratorError::MissingPDF
+        );
+    }
+}
+
+/// R14L-13: a leading UTF-8 BOM on line 1 must not prevent magic-comment parsing.
+#[test]
+fn utf8_bom_does_not_break_tex_magic_comments() {
+    let source = "\u{FEFF}% !TEX program = xelatex\n% !BIB program = biber\n% !TEX options = --shell-escape\n\\documentclass{article}\n";
+    for magic in [TeXMagicComments::parse(source), TeXMagicComments::parse_header(source)] {
+        assert_eq!(magic.engine, Some(BuildToolStage::LatexmkXeLaTeX));
+        assert_eq!(magic.bib_program.as_deref(), Some("biber"));
+        assert!(magic.shell_escape);
     }
 }

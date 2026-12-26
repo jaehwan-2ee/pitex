@@ -1,7 +1,7 @@
 // Files the NSIS installer copied. Uninstall deletes these and then
 // removes a directory only when nothing else is left in it.
 import { readdirSync } from "node:fs";
-import { join, sep } from "node:path";
+import { join, relative } from "node:path";
 
 export function installedTree(root) {
   const files = [];
@@ -9,13 +9,13 @@ export function installedTree(root) {
   function walk(dir) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
-      const relative = full.slice(root.length).replace(/^[/\\]/, "");
+      const rel = relative(root, full);
       if (entry.isSymbolicLink() || !entry.isDirectory()) {
-        files.push(relative);
+        files.push(rel);
         continue;
       }
       walk(full);
-      dirs.push(relative);
+      dirs.push(rel);
     }
   }
   walk(root);

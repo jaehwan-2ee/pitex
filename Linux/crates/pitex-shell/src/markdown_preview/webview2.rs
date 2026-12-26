@@ -14,7 +14,7 @@
 //! when nothing moved.
 
 use std::cell::{Cell, RefCell};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -27,7 +27,7 @@ use webview2_com::{
     take_pwstr, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, PrintToPdfCompletedHandler,
-    WebMessageReceivedEventHandler,
+    ProcessFailedEventHandler, WebMessageReceivedEventHandler,
 };
 use windows::core::{s, w, Interface, BOOL, HRESULT, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -35,8 +35,8 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 use super::{
-    handle_sync_pdf_start_error, AsyncInitGate, EngineHooks, NavVerdict, NavigationPolicy,
-    PREVIEW_HTML,
+    handle_sync_pdf_start_error, write_bootstrap_html_atomic, AsyncInitGate, EngineHooks,
+    NavVerdict, NavigationPolicy, PREVIEW_HTML,
 };
 
 // Only two GDK-Win32 entries are needed — pulling `gdk4-win32` for them
@@ -121,6 +121,10 @@ struct EngineInner {
     /// Environment→controller creation gate: resets on every failure so a
     /// remap can retry, and short-circuits once live.
     init: AsyncInitGate,
+    /// True once the initial bootstrap page completed loading for the active controller.
+    page_loaded: Cell<bool>,
+    /// Per-instance bootstrap HTML file removed on reset or drop.
+    bootstrap_file: RefCell<Option<PathBuf>>,
     /// An in-surface overlay (toast) is open — hide the HWND.
     covered: Cell<bool>,
     /// Last `(visible, bounds)` sent to WebView2, avoiding redundant COM IPC.
@@ -144,6 +148,9 @@ impl Drop for EngineInner {
         if let Some(live) = self.live.borrow_mut().take() {
             let _ = unsafe { live.controller.Close() };
         }
+        if let Some(page) = self.bootstrap_file.borrow_mut().take() {
+            let _ = std::fs::remove_file(page);
+        }
     }
 }
 
@@ -162,6 +169,8 @@ impl Engine {
             placeholder: placeholder.clone(),
             live: RefCell::new(None),
             init: AsyncInitGate::default(),
+            page_loaded: Cell::new(false),
+            bootstrap_file: RefCell::new(None),
             covered: Cell::new(false),
             last_sync: Cell::new(None),
             clock_handler: RefCell::new(None),
@@ -340,7 +349,7 @@ impl EngineInner {
         if !self.init.begin() {
             return;
         }
-        let (Some(parent), Some(loader)) = (self.parent_hwnd(), loader()) else {
+        let Some(loader) = (self.parent_hwnd().is_some()).then(loader).flatten() else {
             // Surface not realized yet, or the loader DLL vanished between
             // the `new()` probe and now — the next map retries.
             self.init.fail();
@@ -362,7 +371,7 @@ impl EngineInner {
         let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |result, environment| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.environment_ready(result, environment, parent);
+                    inner.environment_ready(result, environment);
                 }
                 Ok(())
             },
@@ -386,7 +395,6 @@ impl EngineInner {
         self: &Rc<Self>,
         result: windows::core::Result<()>,
         environment: Option<ICoreWebView2Environment>,
-        parent: HWND,
     ) {
         let environment = match (result, environment) {
             (Ok(()), Some(environment)) => environment,
@@ -401,11 +409,19 @@ impl EngineInner {
                 return;
             }
         };
+        // Re-query the current toplevel HWND: detaching or re-attaching the
+        // preview while the environment started changes the placeholder's parent.
+        let Some(parent) = self.parent_hwnd() else {
+            self.init.fail();
+            return;
+        };
         let weak = Rc::downgrade(self);
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
             move |result, controller| {
                 if let Some(inner) = weak.upgrade() {
                     inner.controller_ready(result, controller);
+                } else if let Some(controller) = controller {
+                    let _ = unsafe { controller.Close() };
                 }
                 Ok(())
             },
@@ -451,17 +467,37 @@ impl EngineInner {
                 return;
             }
         };
+        self.page_loaded.set(false);
+        *self.policy.borrow_mut() = NavigationPolicy::new();
         Self::lock_down(&webview);
         self.add_bridge_shim(&webview);
-        self.wire_events(&webview);
+        if let Err(error) = self.wire_events(&webview) {
+            let _ = unsafe { controller.Close() };
+            self.init.fail();
+            self.toast(format!("Markdown preview could not start: {}", error.message()));
+            return;
+        }
+        let page = match self.write_bootstrap_html() {
+            Ok(page) => page,
+            Err(detail) => {
+                let _ = unsafe { controller.Close() };
+                self.init.fail();
+                self.toast(format!("Markdown preview could not start: {detail}"));
+                return;
+            }
+        };
         *self.live.borrow_mut() = Some(Live {
             controller,
             webview: webview.clone(),
         });
-        self.init.succeed();
         self.last_sync.set(None);
+        self.follow_parent();
         self.sync();
-        Self::navigate(&webview);
+        let uri = gtk4::gio::File::for_path(&page).uri();
+        let uri = HSTRING::from(uri.as_str());
+        if let Err(error) = unsafe { webview.Navigate(&uri) } {
+            self.fail_and_reset(format!("Markdown preview could not start: {}", error.message()));
+        }
     }
 
     /// Match the WebKit build's fixed page: no DevTools, context menus, zoom
@@ -496,7 +532,7 @@ impl EngineInner {
         };
     }
 
-    fn wire_events(self: &Rc<Self>, webview: &ICoreWebView2) {
+    fn wire_events(self: &Rc<Self>, webview: &ICoreWebView2) -> windows::core::Result<()> {
         let mut token = 0i64;
         // Strict navigation: only the initial page load proceeds; anything
         // later is cancelled — user-initiated ones take the
@@ -512,11 +548,11 @@ impl EngineInner {
             let mut user = BOOL(0);
             unsafe { args.IsUserInitiated(&mut user)? };
             let uri = (!uri.is_empty()).then_some(uri);
-            match inner
+            let verdict = inner
                 .policy
                 .borrow_mut()
-                .navigate(uri.as_deref(), user.as_bool())
-            {
+                .navigate(uri.as_deref(), user.as_bool());
+            match verdict {
                 NavVerdict::Allow => {}
                 NavVerdict::Cancel => unsafe { args.SetCancel(true)? },
                 NavVerdict::Route(uri) => {
@@ -526,7 +562,7 @@ impl EngineInner {
             }
             Ok(())
         }));
-        let _ = unsafe { webview.add_NavigationStarting(&handler, &mut token) };
+        unsafe { webview.add_NavigationStarting(&handler, &mut token)? };
         // `target=_blank`/`window.open` — handled here means WebView2 never
         // opens its own window; the uri takes the same link route.
         let weak = Rc::downgrade(self);
@@ -543,8 +579,9 @@ impl EngineInner {
             }
             Ok(())
         }));
-        let _ = unsafe { webview.add_NewWindowRequested(&handler, &mut token) };
-        // Page load finished → mark ready and drain the queued render.
+        unsafe { webview.add_NewWindowRequested(&handler, &mut token)? };
+        // Page load finished → mark ready and drain the queued render, or
+        // tear down and reset the init gate if the initial load failed.
         let weak = Rc::downgrade(self);
         let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
             let (Some(inner), Some(args)) = (weak.upgrade(), args) else {
@@ -553,11 +590,24 @@ impl EngineInner {
             let mut success = BOOL(0);
             unsafe { args.IsSuccess(&mut success)? };
             if success.as_bool() {
+                inner.page_loaded.set(true);
+                inner.init.succeed();
                 inner.loaded();
+            } else if !inner.page_loaded.get() {
+                inner.schedule_failure("Markdown preview could not load.".to_string());
             }
             Ok(())
         }));
-        let _ = unsafe { webview.add_NavigationCompleted(&handler, &mut token) };
+        unsafe { webview.add_NavigationCompleted(&handler, &mut token)? };
+        // Browser or renderer crash → tear down cleanly and allow retry on remap.
+        let weak = Rc::downgrade(self);
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_, _| {
+            if let Some(inner) = weak.upgrade() {
+                inner.schedule_failure("Markdown preview stopped unexpectedly.".to_string());
+            }
+            Ok(())
+        }));
+        unsafe { webview.add_ProcessFailed(&handler, &mut token)? };
         // Preview→editor scroll sync — the shim posts the page's
         // `pitexScroll` payload (a bare JSON number).
         let weak = Rc::downgrade(self);
@@ -572,24 +622,47 @@ impl EngineInner {
             }
             Ok(())
         }));
-        let _ = unsafe { webview.add_WebMessageReceived(&handler, &mut token) };
+        unsafe { webview.add_WebMessageReceived(&handler, &mut token)? };
+        Ok(())
     }
 
-    /// The shared page as a `file:` document under the user-data dir —
-    /// relative `file:` images in Markdown then resolve like they do under
-    /// WebKit's `file:///`-origin `load_html`. Written on every launch so a
-    /// new app version replaces it.
-    fn navigate(webview: &ICoreWebView2) {
-        let Some(dir) = dirs::data_local_dir() else {
-            return;
-        };
-        let page = dir.join(crate::identity::current().xdg_dir_name).join("markdown-preview.html");
-        if std::fs::write(&page, PREVIEW_HTML).is_err() {
-            return;
+    /// Writes the shared page atomically under a per-PID filename in the
+    /// user-data dir so relative `file:` images in Markdown resolve like
+    /// WebKit's `file:///`-origin `load_html` without colliding across windows.
+    fn write_bootstrap_html(&self) -> Result<PathBuf, String> {
+        let dir = dirs::data_local_dir()
+            .ok_or_else(|| "local data folder is unavailable".to_string())?
+            .join(crate::identity::current().xdg_dir_name);
+        let page = write_bootstrap_html_atomic(&dir, PREVIEW_HTML)?;
+        if let Some(old) = self.bootstrap_file.borrow_mut().replace(page.clone()) {
+            let _ = std::fs::remove_file(old);
         }
-        let uri = gtk4::gio::File::for_path(&page).uri();
-        let uri = HSTRING::from(uri.as_str());
-        let _ = unsafe { webview.Navigate(&uri) };
+        Ok(page)
+    }
+
+    fn fail_and_reset(&self, message: String) {
+        self.page_loaded.set(false);
+        self.last_sync.set(None);
+        if let Some(live) = self.live.borrow_mut().take() {
+            let _ = unsafe { live.controller.Close() };
+        }
+        if let Some(page) = self.bootstrap_file.borrow_mut().take() {
+            let _ = std::fs::remove_file(page);
+        }
+        self.init.fail();
+        (self.hooks.reset)();
+        self.toast(message);
+    }
+
+    fn schedule_failure(self: &Rc<Self>, message: String) {
+        let weak = Rc::downgrade(self);
+        gtk4::glib::idle_add_local_once(move || {
+            if let Some(inner) = weak.upgrade() {
+                if inner.live.borrow().is_some() || inner.init.is_active() {
+                    inner.fail_and_reset(message);
+                }
+            }
+        });
     }
 
     /// Child-HWND placement — the placeholder's allocation in the pixels of

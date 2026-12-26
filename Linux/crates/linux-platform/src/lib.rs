@@ -173,20 +173,27 @@ impl app_ports::ProcessExecuting for LinuxProcessExecutor {
             });
         }
 
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
         let temporary_directory = std::env::temp_dir()
             .join(format!("texapp-process-{}", request.id.as_simple()));
-        std::fs::create_dir_all(&temporary_directory).map_err(|e| {
-            PlatformPortError::ProcessLaunchFailed {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&temporary_directory)
+            .map_err(|e| PlatformPortError::ProcessLaunchFailed {
                 executable: executable.clone(),
                 reason: e.to_string(),
-            }
-        })?;
+            })?;
         let output_path = temporary_directory.join("stdout");
         let error_path = temporary_directory.join("stderr");
-        let (output_file, error_file) = match (
-            std::fs::File::create(&output_path),
-            std::fs::File::create(&error_path),
-        ) {
+        let open_private = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+        };
+        let (output_file, error_file) = match (open_private(&output_path), open_private(&error_path)) {
             (Ok(o), Ok(e)) => (o, e),
             _ => {
                 let _ = std::fs::remove_dir_all(&temporary_directory);
@@ -226,14 +233,7 @@ impl app_ports::ProcessExecuting for LinuxProcessExecutor {
                 });
             }
         };
-        if let Some(input) = &request.standard_input {
-            if let Some(mut stdin) = child.stdin.take() {
-                if stdin.write_all(input).is_err() {
-                    let _ = child.kill();
-                }
-                drop(stdin);
-            }
-        }
+        let stdin = child.stdin.take();
         let pid = child.id() as libc::pid_t;
         let running = Arc::new(RunningProcess {
             child: Mutex::new(child),
@@ -241,8 +241,23 @@ impl app_ports::ProcessExecuting for LinuxProcessExecutor {
         });
         self.running.lock().unwrap().insert(request.id, running.clone());
 
+        // Write stdin on a helper thread AFTER registering `running` so
+        // inputs larger than the OS pipe buffer (>64 KiB) never deadlock
+        // `execute` before `terminate(request.id)` can signal the child.
+        let stdin_writer = request.standard_input.clone().and_then(|input| {
+            stdin.map(|mut pipe| {
+                std::thread::spawn(move || {
+                    let _ = pipe.write_all(&input);
+                    drop(pipe);
+                })
+            })
+        });
+
         let status = running.child.lock().unwrap().wait();
         self.running.lock().unwrap().remove(&request.id);
+        if let Some(writer) = stdin_writer {
+            let _ = writer.join();
+        }
 
         let termination_status = match status {
             Ok(s) => s.code().unwrap_or_else(|| {
@@ -467,16 +482,7 @@ impl LinuxDefaultEditorRegistration {
             .chain(Self::MARKDOWN_TYPES)
             .map(|t| format!("{t};"))
             .collect();
-        // Desktop Entry spec: inside a double-quoted Exec argument, `\`, `"`,
-        // `` ` `` and `$` are backslash-escaped, and a literal `%` doubles
-        // (field codes like `%u` must still reach the launcher verbatim).
-        let exec_path = exe
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('`', "\\`")
-            .replace('$', "\\$")
-            .replace('%', "%%");
+        let exec_path = Self::escape_desktop_exec_arg(&exe.to_string_lossy());
         let entry = format!(
             "[Desktop Entry]\nType=Application\nName={name}\nComment=LaTeX environment\n\
              Exec=\"{exec_path}\" %u\nIcon={icon}\nTerminal=false\n\
@@ -485,6 +491,21 @@ impl LinuxDefaultEditorRegistration {
             icon = app_ports::identity::current().linux_icon_name,
         );
         std::fs::write(applications.join(Self::desktop_id()), entry)
+    }
+
+    /// Escapes `path` for use inside a double-quoted `Exec=` argument in a
+    /// freedesktop `.desktop` file: Exec quoting first (`\`, `"`, `` ` ``,
+    /// `$` backslash-escaped, `%` doubled), then Desktop Entry `string`
+    /// escaping (`\` -> `\\`) so `GKeyFile` unescapes cleanly before
+    /// `GDesktopAppInfo` parses the Exec command line.
+    fn escape_desktop_exec_arg(path: &str) -> String {
+        let exec_quoted = path
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('`', "\\`")
+            .replace('$', "\\$")
+            .replace('%', "%%");
+        exec_quoted.replace('\\', "\\\\")
     }
 
     /// Resolves an existing entry across the XDG applications directories —
@@ -838,5 +859,170 @@ mod tests {
         }
         let outcome = result.expect("non-UTF-8 env var must not panic or fail process launch");
         assert_eq!(outcome.termination_status, 0);
+    }
+
+    /// R14L-65: Desktop Entry `Exec=` values undergo `GKeyFile` string
+    /// unescaping first (which rejects `\"`, `` \` ``, `\$`) and then Exec
+    /// argument unquoting.
+    #[test]
+    fn desktop_exec_escaping_round_trips_special_characters_through_keyfile_and_exec() {
+        fn unescape_keyfile_string(raw: &str) -> Result<String, String> {
+            let mut out = String::new();
+            let mut chars = raw.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next() {
+                        Some('s') => out.push(' '),
+                        Some('n') => out.push('\n'),
+                        Some('t') => out.push('\t'),
+                        Some('r') => out.push('\r'),
+                        Some('\\') => out.push('\\'),
+                        other => return Err(format!("invalid GKeyFile escape: \\{other:?}")),
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            Ok(out)
+        }
+
+        fn unescape_double_quoted_exec(val: &str) -> Result<String, String> {
+            let inner = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix("\" %u"))
+                .ok_or_else(|| format!("malformed Exec value: {val:?}"))?;
+            let mut out = String::new();
+            let mut chars = inner.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\\' => match chars.next() {
+                        Some(esc @ ('"' | '`' | '$' | '\\')) => out.push(esc),
+                        other => return Err(format!("invalid Exec escape: \\{other:?}")),
+                    },
+                    '%' => match chars.next() {
+                        Some('%') => out.push('%'),
+                        other => return Err(format!("unescaped field code: %{other:?}")),
+                    },
+                    '"' => return Err("unescaped quote inside Exec arg".to_string()),
+                    other => out.push(other),
+                }
+            }
+            Ok(out)
+        }
+
+        for path in [
+            "/opt/pitex/pitex",
+            "/tmp/my dir/pitex",
+            "/tmp/my$dir/pitex",
+            "/tmp/my\"dir/pitex",
+            "/tmp/my`dir/pitex",
+            "/tmp/my\\dir/pitex",
+            "/tmp/a\\nb/pitex",
+            "/tmp/a\\\\b/pitex",
+            "/tmp/100%dir/pitex",
+        ] {
+            let escaped = LinuxDefaultEditorRegistration::escape_desktop_exec_arg(path);
+            let exec_line_value = format!("\"{escaped}\" %u");
+            let after_keyfile = unescape_keyfile_string(&exec_line_value)
+                .unwrap_or_else(|e| panic!("keyfile parse failed for {path:?}: {e}"));
+            let argv0 = unescape_double_quoted_exec(&after_keyfile)
+                .unwrap_or_else(|e| panic!("exec parse failed for {path:?}: {e}"));
+            assert_eq!(argv0, path, "round-trip mismatch for {path:?}");
+        }
+    }
+
+    /// R14L-66: temp dir and stdio files are private (`0700`/`0600`), and
+    /// >64 KiB stdin writes happen on a helper thread after registering `pid`
+    /// so `terminate` can cancel a child that ignores stdin.
+    #[cfg(unix)]
+    #[test]
+    fn process_executor_uses_private_temp_files_and_terminates_during_large_stdin() {
+        use app_ports::ProcessExecuting;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pitex-proc-r14l66-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("child.pid");
+        let script = dir.join("ignore_stdin.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho $$ > '{}'\nsleep 15\n", pid_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let executor = Arc::new(LinuxProcessExecutor::new());
+        let req_id = Uuid::new_v4();
+        let expected_proc_dir = std::env::temp_dir()
+            .join(format!("texapp-process-{}", req_id.as_simple()));
+
+        let exec_bg = executor.clone();
+        let script_bg = script.clone();
+        let handle = std::thread::spawn(move || {
+            exec_bg.execute(&ProcessRequest {
+                id: req_id,
+                executable: script_bg,
+                arguments: vec![],
+                environment: BTreeMap::new(),
+                working_directory: None,
+                standard_input: Some(vec![b'A'; 128 * 1024]),
+            })
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pid_file.exists(), "child did not start");
+
+        let dir_mode = std::fs::metadata(&expected_proc_dir).unwrap().permissions().mode() & 0o777;
+        let out_mode = std::fs::metadata(expected_proc_dir.join("stdout"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let err_mode = std::fs::metadata(expected_proc_dir.join("stderr"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(out_mode, 0o600);
+        assert_eq!(err_mode, 0o600);
+
+        // `terminate` must succeed even while >64 KiB stdin is still blocked.
+        let mut terminated = false;
+        let term_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < term_deadline {
+            if executor.terminate(req_id).is_ok() {
+                terminated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(terminated, "terminate() failed while >64 KiB stdin was pending");
+
+        let outcome = handle.join().unwrap().unwrap();
+        assert_ne!(outcome.termination_status, 0);
+        assert!(!expected_proc_dir.exists());
+
+        // Also verify large (>64 KiB) stdin is delivered completely to a reader.
+        let payload = vec![b'B'; 128 * 1024];
+        let cat_out = executor
+            .execute(&ProcessRequest {
+                id: Uuid::new_v4(),
+                executable: PathBuf::from("/bin/cat"),
+                arguments: vec![],
+                environment: BTreeMap::new(),
+                working_directory: None,
+                standard_input: Some(payload.clone()),
+            })
+            .unwrap();
+        assert_eq!(cat_out.termination_status, 0);
+        assert_eq!(cat_out.standard_output, payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -683,25 +683,112 @@ struct RegistryKey {
 fn canonical_root(project_root: &Path) -> Result<String, DocumentSessionRegistryError> {
     // `standardizedFileURL + resolvingSymlinksInPath` on Linux: canonicalize
     // resolves symlinks and normalizes. Falls back to lexical cleanup when
-    // the path does not exist yet.
+    // the path does not exist yet (e.g. ejected drive or removed folder).
     match project_root.canonicalize() {
-        Ok(p) => Ok(p.to_string_lossy().into_owned()),
+        Ok(p) => Ok(normalize_absolute_path(&p)),
         Err(_) => Ok(normalize_absolute_path(project_root)),
     }
 }
 
-fn normalize_absolute_path(path: &Path) -> String {
-    let mut components: Vec<String> = Vec::new();
-    for comp in path.to_string_lossy().split('/') {
-        match comp {
-            "" | "." => {}
-            ".." => {
-                components.pop();
-            }
-            other => components.push(other.to_string()),
+fn strip_verbatim_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.len() >= 8 && raw.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        return std::borrow::Cow::Owned(format!(r"\\{}", &raw[8..]));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return std::borrow::Cow::Borrowed(rest);
         }
     }
-    format!("/{}", components.join("/"))
+    std::borrow::Cow::Borrowed(raw)
+}
+
+fn normalize_windows_segments(rest: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split(['\\', '/']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts
+}
+
+fn normalize_absolute_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let clean = strip_verbatim_prefix(raw.as_ref());
+    let clean_str = clean.as_ref();
+
+    // Preserve Windows drive, UNC, and verbatim Volume prefixes consistently
+    // on both Windows and non-Windows hosts (e.g. unit tests on Linux).
+    if let Some(rest) = clean_str.strip_prefix(r"\\?\") {
+        let mut iter = rest.split(['\\', '/']).filter(|s| !s.is_empty());
+        if let Some(volume) = iter.next() {
+            let tail = rest
+                .strip_prefix(volume)
+                .unwrap_or("")
+                .trim_start_matches(['\\', '/']);
+            let parts = normalize_windows_segments(tail);
+            return format!(r"\\?\{volume}\{}", parts.join("\\"));
+        }
+    }
+    if let Some(rest) = clean_str.strip_prefix(r"\\") {
+        let mut iter = rest.split(['\\', '/']).filter(|s| !s.is_empty());
+        if let (Some(server), Some(share)) = (iter.next(), iter.next()) {
+            let mut parts: Vec<&str> = Vec::new();
+            for seg in iter {
+                match seg {
+                    "." => {}
+                    ".." => {
+                        parts.pop();
+                    }
+                    other => parts.push(other),
+                }
+            }
+            return if parts.is_empty() {
+                format!(r"\\{server}\{share}")
+            } else {
+                format!(r"\\{server}\{share}\{}", parts.join("\\"))
+            };
+        }
+    }
+    let bytes = clean_str.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        let rest = &clean_str[2..];
+        let rooted = rest.starts_with(['\\', '/']);
+        let parts = normalize_windows_segments(rest);
+        return if rooted {
+            format!(r"{drive}:\{}", parts.join("\\"))
+        } else {
+            format!("{drive}:{}", parts.join("\\"))
+        };
+    }
+
+    use std::path::Component;
+    let mut has_root = false;
+    let mut components: Vec<String> = Vec::new();
+    for comp in Path::new(clean_str).components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                components.push(prefix.as_os_str().to_string_lossy().into_owned());
+            }
+            Component::RootDir => has_root = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                components.pop();
+            }
+            Component::Normal(seg) => components.push(seg.to_string_lossy().into_owned()),
+        }
+    }
+    if has_root {
+        format!("/{}", components.join("/"))
+    } else {
+        components.join("/")
+    }
 }
 
 #[derive(Default)]
@@ -1074,16 +1161,26 @@ enum Replaced {
 /// the destination's name. The rename needs only the folder's write permission,
 /// so a file the user cannot write is refused first.
 ///
-/// When `url` has additional hard links (`nlink > 1`) or sits in a folder where
-/// creating a temporary file is denied while `url` itself is writable, writes
-/// in place so hard links survive and writable files in read-only folders stay
-/// saveable.
+/// When `url` is a symlink (from `replace_bytes`; `save()` and
+/// `replace_bytes_following_symlink()` resolve valid symlinks first), the
+/// symlink entry itself is replaced cleanly without probing or copying
+/// metadata from its target.
+///
+/// When a non-symlink `url` has additional hard links (`nlink > 1`), is owned
+/// by another user on Unix, or sits in a folder where creating a temporary
+/// file is denied while `url` itself is writable, writes in place so hard
+/// links and foreign ownership/ACLs survive and writable files in read-only or
+/// sticky folders stay saveable.
 fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replaced, StoreError> {
-    if url.exists() && !is_writable(url) {
-        return Err(StoreError::Permission);
-    }
-    if has_multiple_hard_links(url) {
-        return write_in_place(bytes, url, destination);
+    let replacing_symlink = std::fs::symlink_metadata(url)
+        .is_ok_and(|meta| meta.file_type().is_symlink());
+    if !replacing_symlink {
+        if url.exists() && !is_writable(url) {
+            return Err(StoreError::Permission);
+        }
+        if has_multiple_hard_links(url) || is_foreign_owned(url) {
+            return write_in_place(bytes, url, destination);
+        }
     }
     let parent = url
         .parent()
@@ -1092,15 +1189,25 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
     // Not derived from the destination's name, which may already fill the
     // filesystem's 255-byte limit for one name.
     let temporary = parent.join(format!(".pitex-{}.tmp", uuid_v4()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(windows)]
-    adopt_attributes(&mut options, url);
-    let temp_file = match options.open(&temporary) {
+    let open_temp = || -> std::io::Result<std::fs::File> {
+        #[cfg(windows)]
+        if !replacing_symlink && url.exists() {
+            return create_temp_windows(&temporary, url);
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+    };
+    let temp_file = match open_temp() {
         Ok(file) => file,
         Err(error) => {
             let classified = classify_io(error);
-            if matches!(classified, StoreError::Permission) && url.exists() && is_writable(url) {
+            if !replacing_symlink
+                && matches!(classified, StoreError::Permission)
+                && url.exists()
+                && is_writable(url)
+            {
                 return write_in_place(bytes, url, destination);
             }
             return Err(classified);
@@ -1109,13 +1216,20 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
     #[cfg(windows)]
     let mut own_list = None;
     let result = (|| {
+        #[cfg(windows)]
+        let mut pending_dacl: Option<Vec<u32>> = None;
         {
             use std::io::Write;
             let mut file = temp_file;
             #[cfg(windows)]
-            copy_windows_metadata(&file, &temporary, url, &mut own_list).map_err(classify_io)?;
+            if !replacing_symlink {
+                pending_dacl = prepare_windows_metadata(&file, &temporary, url)
+                    .map_err(classify_io)?;
+            }
             #[cfg(unix)]
-            adopt_permissions(&file, url)?;
+            if !replacing_symlink {
+                adopt_permissions(&file, url)?;
+            }
             file.write_all(bytes).map_err(classify_io)?;
             file.sync_all().map_err(classify_io)?;
         }
@@ -1129,6 +1243,14 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
                 observed.is_none()
             }
         };
+        #[cfg(windows)]
+        if let Some(mut list) = pending_dacl {
+            let original = access_list(&temporary).map_err(classify_io)?;
+            if list != original {
+                own_list = Some(original);
+                set_access_list(&temporary, &mut list).map_err(classify_io)?;
+            }
+        }
         if !publish(&temporary, url, absent)? {
             return Ok(Replaced::Stale(observe(url)?));
         }
@@ -1148,6 +1270,20 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
         }
     }
     result
+}
+
+fn is_foreign_owned(url: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(url)
+            .is_ok_and(|meta| meta.is_file() && meta.uid() != unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = url;
+        false
+    }
 }
 
 fn has_multiple_hard_links(url: &Path) -> bool {
@@ -1236,6 +1372,12 @@ fn publish(temporary: &Path, url: &Path, absent: bool) -> Result<bool, StoreErro
 /// and user attributes, so the rename does not widen a private file's access,
 /// drop its executable bits, reset its group ownership or take the file from
 /// the people it is shared with.
+///
+/// On Linux, `user.*` extended attributes are copied BEFORE `fchmod` narrows
+/// owner write bits (e.g. `0o460`) because `fsetxattr("user.*")` checks live
+/// inode write permission and fails with `EACCES` once owner write is cleared;
+/// `system.posix_acl_access` is synchronized after `fchmod` so exact ACL and
+/// mode bits are preserved.
 #[cfg(unix)]
 fn adopt_permissions(file: &std::fs::File, destination: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::MetadataExt;
@@ -1247,11 +1389,13 @@ fn adopt_permissions(file: &std::fs::File, destination: &Path) -> Result<(), Sto
             let _ = unsafe {
                 libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, metadata.gid())
             };
+            #[cfg(target_os = "linux")]
+            copy_user_extended_attributes(file, destination).map_err(classify_io)?;
             file
                 .set_permissions(metadata.permissions())
                 .map_err(classify_io)?;
             #[cfg(target_os = "linux")]
-            copy_extended_attributes(file, destination).map_err(classify_io)?;
+            copy_posix_acl(file, destination).map_err(classify_io)?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1263,59 +1407,220 @@ fn adopt_permissions(file: &std::fs::File, destination: &Path) -> Result<(), Sto
 /// `destination` stays hidden, or encrypted, if that was. Not read-only: a
 /// read-only file is refused, and the flag would block removing a failed temp.
 #[cfg(windows)]
-fn adopt_attributes(options: &mut std::fs::OpenOptions, destination: &Path) {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+fn kept_attributes(destination: &Path) -> u32 {
+    use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
-        FILE_ATTRIBUTE_SYSTEM,
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_SYSTEM,
     };
     const KEPT: u32 = FILE_ATTRIBUTE_ARCHIVE
         | FILE_ATTRIBUTE_ENCRYPTED
         | FILE_ATTRIBUTE_HIDDEN
         | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
         | FILE_ATTRIBUTE_SYSTEM;
-    if let Ok(meta) = std::fs::symlink_metadata(destination) {
-        options.attributes(meta.file_attributes() & KEPT);
+    let kept = std::fs::symlink_metadata(destination)
+        .map_or(0, |meta| meta.file_attributes() & KEPT);
+    if kept == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        kept
     }
 }
 
+/// Wide path for creating `temporary`, using the canonicalized parent so
+/// paths exceeding `MAX_PATH` (260 chars) succeed with `CreateFileW`.
 #[cfg(windows)]
-fn copy_windows_metadata(
+fn temp_create_path(temporary: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let path = temporary
+        .parent()
+        .and_then(|parent| std::fs::canonicalize(parent).ok())
+        .and_then(|parent| temporary.file_name().map(|name| parent.join(name)))
+        .unwrap_or_else(|| temporary.to_path_buf());
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+/// Creates `temporary` exclusively with an owner-only protected DACL granting
+/// the creator `FILE_ALL_ACCESS`, so copying named data streams, writing the
+/// default stream, and cleaning up on stale-baseline conflicts never fail
+/// against `destination`'s restrictive DACL, while keeping draft bytes private
+/// before `destination`'s DACL is applied immediately prior to `publish`.
+#[cfg(windows)]
+fn create_temp_windows(temporary: &Path, destination: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAce, CreateWellKnownSid, GetLengthSid, GetTokenInformation, InitializeAcl,
+        InitializeSecurityDescriptor, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+        TokenOwner, WinCreatorOwnerRightsSid, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, PSID,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED, TOKEN_OWNER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ALL_ACCESS, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
+
+    // Pseudo-handle for the current process token (Windows 8+ GetCurrentProcessToken).
+    const CURRENT_PROCESS_TOKEN: HANDLE = (-4isize) as HANDLE;
+    let mut token_buf: Vec<u8> = Vec::new();
+    let mut well_known_sid: Vec<u8> = Vec::new();
+    let owner_sid: Option<PSID> = unsafe {
+        let mut needed = 0u32;
+        GetTokenInformation(
+            CURRENT_PROCESS_TOKEN,
+            TokenOwner,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        if needed > 0 {
+            token_buf.resize(needed as usize, 0);
+            if GetTokenInformation(
+                CURRENT_PROCESS_TOKEN,
+                TokenOwner,
+                token_buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            ) != 0
+            {
+                let owner = &*(token_buf.as_ptr().cast::<TOKEN_OWNER>());
+                Some(owner.Owner)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+    .or_else(|| unsafe {
+        let mut size = 68u32;
+        well_known_sid.resize(size as usize, 0);
+        if CreateWellKnownSid(
+            WinCreatorOwnerRightsSid,
+            std::ptr::null_mut(),
+            well_known_sid.as_mut_ptr().cast(),
+            &mut size,
+        ) != 0
+        {
+            Some(well_known_sid.as_mut_ptr().cast())
+        } else {
+            None
+        }
+    });
+
+    let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+    let mut acl: Vec<u32> = Vec::new();
+    let mut sa: SECURITY_ATTRIBUTES = unsafe { std::mem::zeroed() };
+    let sa_ptr = if let Some(sid) = owner_sid {
+        let sid_len = unsafe { GetLengthSid(sid) } as usize;
+        let acl_bytes = std::mem::size_of::<ACL>()
+            + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            - std::mem::size_of::<u32>()
+            + sid_len;
+        acl.resize(acl_bytes.div_ceil(4), 0);
+        let acl_len = (acl.len() * 4) as u32;
+        let ok = unsafe {
+            InitializeSecurityDescriptor(
+                std::ptr::addr_of_mut!(sd).cast(),
+                SECURITY_DESCRIPTOR_REVISION,
+            ) != 0
+                && SetSecurityDescriptorControl(
+                    std::ptr::addr_of_mut!(sd).cast(),
+                    SE_DACL_PROTECTED,
+                    SE_DACL_PROTECTED,
+                ) != 0
+                && InitializeAcl(acl.as_mut_ptr().cast(), acl_len, ACL_REVISION) != 0
+                && AddAccessAllowedAce(
+                    acl.as_mut_ptr().cast(),
+                    ACL_REVISION,
+                    FILE_ALL_ACCESS,
+                    sid,
+                ) != 0
+                && SetSecurityDescriptorDacl(
+                    std::ptr::addr_of_mut!(sd).cast(),
+                    1,
+                    acl.as_ptr().cast(),
+                    0,
+                ) != 0
+        };
+        if ok {
+            sa.nLength = std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32;
+            sa.lpSecurityDescriptor = std::ptr::addr_of_mut!(sd).cast();
+            sa.bInheritHandle = 0;
+            std::ptr::addr_of!(sa)
+        } else {
+            std::ptr::null()
+        }
+    } else {
+        std::ptr::null()
+    };
+
+    let wide = temp_create_path(temporary);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            sa_ptr,
+            CREATE_NEW,
+            kept_attributes(destination),
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_handle(handle as _) })
+}
+
+/// Reads `destination`'s DACL (returned to be applied immediately before
+/// `publish`) and copies any named data streams while `temporary` still has
+/// full creator access.
+#[cfg(windows)]
+fn prepare_windows_metadata(
     file: &std::fs::File,
     temporary: &Path,
     destination: &Path,
-    own_list: &mut Option<Vec<u32>>,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<Vec<u32>>> {
     use std::os::windows::io::AsRawHandle;
     use std::ptr::null_mut;
     use windows_sys::Win32::Security::{SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ};
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
     use windows_sys::Win32::System::SystemServices::{FILE_NAMED_STREAMS, FILE_PERSISTENT_ACLS};
     if !destination.try_exists()? {
-        return Ok(());
+        return Ok(None);
     }
     let mut flags = 0;
-    if unsafe { GetVolumeInformationByHandleW(
-        file.as_raw_handle(), null_mut(), 0, null_mut(), null_mut(), &mut flags, null_mut(), 0,
-    ) } == 0 {
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    } == 0
+    {
         return Err(std::io::Error::last_os_error());
     }
-    if flags & FILE_PERSISTENT_ACLS != 0 {
+    let pending_dacl = if flags & FILE_PERSISTENT_ACLS != 0 {
         let mut list = access_list(destination)?;
-        let original = access_list(temporary)?;
-        if list != original {
-            // Keep inherited entries marked as such when writing the descriptor.
-            if (list[0] >> 16) as u16 & SE_DACL_AUTO_INHERITED != 0 {
-                list[0] |= u32::from(SE_DACL_AUTO_INHERIT_REQ) << 16;
-            }
-            *own_list = Some(original);
-            set_access_list(temporary, &mut list)?;
+        // Keep inherited entries marked as such when writing the descriptor.
+        if (list[0] >> 16) as u16 & SE_DACL_AUTO_INHERITED != 0 {
+            list[0] |= u32::from(SE_DACL_AUTO_INHERIT_REQ) << 16;
         }
-    }
+        Some(list)
+    } else {
+        None
+    };
     if flags & FILE_NAMED_STREAMS != 0 {
         copy_named_streams(temporary, destination)?;
     }
-    Ok(())
+    Ok(pending_dacl)
 }
 
 /// Copy streams before publication so a failed read or write leaves the original intact.
@@ -1403,55 +1708,80 @@ fn set_access_list(path: &Path, list: &mut [u32]) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn read_xattr_buf(call: impl Fn(*mut u8, usize) -> isize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    let size = usize::try_from(call(std::ptr::null_mut(), 0)).map_err(|_| Error::last_os_error())?;
+    let mut value = vec![0u8; size];
+    let actual = usize::try_from(call(value.as_mut_ptr(), size)).map_err(|_| Error::last_os_error())?;
+    if actual != size {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(value)
+}
+
+#[cfg(target_os = "linux")]
+fn optional_xattr(result: std::io::Result<Vec<u8>>) -> std::io::Result<Option<Vec<u8>>> {
+    match result {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+/// Copies `user.*` extended attributes while `temporary` still has owner write
+/// bits (before `fchmod` can narrow them, e.g. `0o460`).
+#[cfg(target_os = "linux")]
+fn copy_user_extended_attributes(temporary: &std::fs::File, destination: &Path) -> std::io::Result<()> {
+    use std::io::Error;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    let fd = temporary.as_raw_fd();
+    let path = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+    let names = optional_xattr(read_xattr_buf(|buf, len| unsafe {
+        libc::listxattr(path.as_ptr(), buf.cast(), len)
+    }))?
+    .unwrap_or_default();
+    for name in names.split(|byte| *byte == 0).filter(|name| name.starts_with(b"user.")) {
+        let name = std::ffi::CString::new(name)?;
+        let value = read_xattr_buf(|buf, len| unsafe {
+            libc::getxattr(path.as_ptr(), name.as_ptr(), buf.cast(), len)
+        })?;
+        if unsafe { libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0) } != 0 {
+            return Err(Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// chmod updates the ACL mask but leaves entries inherited from a directory
 /// default. Match the source ACL, including its absence, before writing data.
 #[cfg(target_os = "linux")]
-fn copy_extended_attributes(temporary: &std::fs::File, destination: &Path) -> std::io::Result<()> {
+fn copy_posix_acl(temporary: &std::fs::File, destination: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::AsRawFd;
-    use std::io::{Error, ErrorKind};
-    fn read(call: impl Fn(*mut u8, usize) -> isize) -> std::io::Result<Vec<u8>> {
-        let size = usize::try_from(call(std::ptr::null_mut(), 0)).map_err(|_| Error::last_os_error())?;
-        let mut value = vec![0u8; size];
-        let actual = usize::try_from(call(value.as_mut_ptr(), size)).map_err(|_| Error::last_os_error())?;
-        if actual != size { return Err(ErrorKind::InvalidData.into()); }
-        Ok(value)
-    }
     let acl = b"system.posix_acl_access\0".as_ptr().cast();
     let fd = temporary.as_raw_fd();
     let path = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
-    let absent = |e: &Error| matches!(e.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP));
-    let optional = |result: std::io::Result<Vec<u8>>| match result {
-        Err(e) if absent(&e) => Ok(None),
-        other => other.map(Some),
-    };
-    let source = |name| read(|buf, len| unsafe { libc::getxattr(path.as_ptr(), name, buf.cast(), len) });
-    let target_acl = || optional(read(|buf, len| unsafe { libc::fgetxattr(fd, acl, buf.cast(), len) }));
-    let set = |name, value: &[u8]| {
-        if unsafe { libc::fsetxattr(fd, name, value.as_ptr().cast(), value.len(), 0) } != 0 {
+    let source = |name| read_xattr_buf(|buf, len| unsafe { libc::getxattr(path.as_ptr(), name, buf.cast(), len) });
+    let target_acl = || optional_xattr(read_xattr_buf(|buf, len| unsafe { libc::fgetxattr(fd, acl, buf.cast(), len) }));
+    let original = optional_xattr(source(acl))?;
+    if let Some(value) = &original {
+        if unsafe { libc::fsetxattr(fd, acl, value.as_ptr().cast(), value.len(), 0) } != 0 {
             return Err(Error::last_os_error());
         }
-        Ok(())
-    };
-    let original = optional(source(acl))?;
-    if let Some(value) = &original {
-        set(acl, value)?;
     } else if target_acl()?.is_some() && unsafe { libc::fremovexattr(fd, acl) } != 0 {
         return Err(Error::last_os_error());
     }
     if target_acl()? != original {
         return Err(ErrorKind::PermissionDenied.into());
     }
-    let names = optional(read(|buf, len| unsafe { libc::listxattr(path.as_ptr(), buf.cast(), len) }))?.unwrap_or_default();
-    for name in names.split(|byte| *byte == 0).filter(|name| name.starts_with(b"user.")) {
-        let name = std::ffi::CString::new(name)?;
-        set(name.as_ptr(), &source(name.as_ptr())?)?;
-    }
     Ok(())
 }
 
-/// `FileManager.isWritableFile`: access(2) on Unix, the read-only attribute on Windows.
-/// Writers that stream their own temporary file check it before the rename.
+/// `FileManager.isWritableFile`: `access(2)` on Unix; on Windows, checks both
+/// the read-only attribute and effective NTFS write permission via a
+/// non-truncating `CreateFileW(FILE_WRITE_DATA)` probe.
 pub fn is_writable(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -1459,7 +1789,48 @@ pub fn is_writable(path: &Path) -> bool {
         std::ffi::CString::new(path.as_os_str().as_bytes())
             .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_SHARING_VIOLATION, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_EXISTING,
+        };
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if meta.is_file() && meta.permissions().readonly() {
+            return false;
+        }
+        let flags = if meta.is_dir() {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
+        let handle = unsafe {
+            CreateFileW(
+                security_path(path).as_ptr(),
+                FILE_WRITE_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            unsafe { CloseHandle(handle) };
+            return true;
+        }
+        // NTFS checks the DACL before share access: a sharing violation means
+        // the caller has write permission, while another reader holds the file
+        // without FILE_SHARE_WRITE (atomic rename can still succeed when
+        // FILE_SHARE_DELETE is shared).
+        std::io::Error::last_os_error().raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::fs::metadata(path).map_or(true, |meta| !meta.permissions().readonly())
     }
@@ -1553,5 +1924,145 @@ fn getrandom_16(buf: &mut [u8; 16]) {
         state ^= state >> 7;
         state ^= state << 17;
         *byte = state as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_absolute_path_preserves_windows_and_unix_roots() {
+        assert_eq!(normalize_absolute_path(Path::new(r"E:\thesis\..\paper")), r"E:\paper");
+        assert_eq!(normalize_absolute_path(Path::new(r"\\?\E:\thesis\..\paper")), r"E:\paper");
+        assert_eq!(normalize_absolute_path(Path::new(r"E:\")), r"E:\");
+        assert_eq!(normalize_absolute_path(Path::new(r"\\?\E:\")), r"E:\");
+        assert_eq!(
+            normalize_absolute_path(Path::new(r"\\?\UNC\server\share\thesis\..\paper")),
+            r"\\server\share\paper"
+        );
+        assert_eq!(
+            normalize_absolute_path(Path::new(r"\\server\share\thesis\..\paper")),
+            r"\\server\share\paper"
+        );
+        assert_eq!(
+            normalize_absolute_path(Path::new(r"\\?\Volume{1234-5678}\a\..\b")),
+            r"\\?\Volume{1234-5678}\b"
+        );
+        assert_eq!(normalize_absolute_path(Path::new("/tmp/a/b/../c")), "/tmp/a/c");
+        assert_eq!(normalize_absolute_path(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn registry_closes_session_after_project_root_disappears() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "pitex-r14-reg-gone-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = root.canonicalize().unwrap();
+        let file = project_core::ProjectFile {
+            document_id: StableDocumentID::new("main").unwrap(),
+            path: NormalizedRelativePath::new("main.tex").unwrap(),
+        };
+        let registry = DocumentSessionRegistry::new();
+        let session = registry.open(&canonical, &file, "hello".into(), None).unwrap();
+        std::fs::remove_dir_all(&canonical).unwrap();
+
+        assert!(registry.session(&canonical, &file.path).unwrap().is_some());
+        assert!(registry.close(&canonical, &session).unwrap());
+        assert_eq!(registry.count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_foreign_owned_distinguishes_own_and_foreign_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let own = std::env::temp_dir().join(format!(
+            "pitex-r14-own-{}-{nanos}.tex",
+            std::process::id()
+        ));
+        std::fs::write(&own, "hi").unwrap();
+        assert!(!is_foreign_owned(&own));
+        let _ = std::fs::remove_file(&own);
+
+        if unsafe { libc::geteuid() } != 0 {
+            let foreign = Path::new("/etc/passwd");
+            if foreign.exists() {
+                assert!(is_foreign_owned(foreign));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn adopt_permissions_copies_user_xattr_before_narrowing_0460_mode() {
+        use std::ffi::CString;
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "pitex-r14-0460-xattr-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("dest.tex");
+        let temp = dir.join("temp.tex");
+        std::fs::write(&dest, "dest").unwrap();
+        let c_dest = CString::new(dest.to_str().unwrap()).unwrap();
+        let c_name = CString::new("user.pitex_origin").unwrap();
+        let val = b"origin-value";
+        let rc = unsafe {
+            libc::setxattr(
+                c_dest.as_ptr(),
+                c_name.as_ptr(),
+                val.as_ptr().cast(),
+                val.len(),
+                0,
+            )
+        };
+        if rc != 0 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o460)).unwrap();
+
+        let temp_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .unwrap();
+        let res = adopt_permissions(&temp_file, &dest);
+        drop(temp_file);
+
+        let mode = std::fs::metadata(&temp).unwrap().permissions().mode() & 0o777;
+        let c_temp = CString::new(temp.to_str().unwrap()).unwrap();
+        let mut buf = [0u8; 32];
+        let got = unsafe {
+            libc::getxattr(
+                c_temp.as_ptr(),
+                c_name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(res.is_ok(), "adopt_permissions failed on 0o460 file with user.* xattr");
+        assert_eq!(mode, 0o460);
+        assert_eq!(got, val.len() as isize);
+        assert_eq!(&buf[..val.len()], val);
     }
 }

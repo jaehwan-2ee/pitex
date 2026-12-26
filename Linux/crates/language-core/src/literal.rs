@@ -331,6 +331,12 @@ pub(crate) fn verbatim_declaration(line: &str, p: usize) -> Option<Vec<String>> 
     if bytes.get(p) != Some(&b'\\') {
         return None;
     }
+    let line_end = bytes[p..]
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .map_or(bytes.len(), |i| p + i);
+    let line = &line[..line_end];
+    let bytes = line.as_bytes();
     let name_end = (p + 1..bytes.len())
         .find(|&i| !bytes[i].is_ascii_alphabetic())
         .unwrap_or(bytes.len());

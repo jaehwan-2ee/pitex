@@ -5,7 +5,9 @@ use crate::{
     blank_inert, inline_literal_end, DeterministicTeXLexer, LanguageToken, LanguageTokenKind,
     SourceRange, TeXDialect, VERBATIM_ENVIRONMENTS,
 };
+use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::Arc;
 use tex_domain::line_end::lines_with_breaks;
 
 pub struct ProseText;
@@ -41,7 +43,11 @@ enum Pending {
 pub struct ProseState {
     /// 1 after `\begin`, 2 after `\end`, 0 after any other command.
     environment_command: u8,
-    verbatim: Option<&'static str>,
+    verbatim: Option<Cow<'static, str>>,
+    /// Custom verbatim environment names declared earlier in the document
+    /// (via `\lstnewenvironment`, `\newminted`, `\newtcblisting`,
+    /// `\DeclareTCBListing`, `\DefineVerbatimEnvironment`, etc.).
+    custom_verbatim: Option<Arc<Vec<String>>>,
     pending: Pending,
     /// (opening byte, closing byte, depth) of the argument being skipped.
     group: Option<(u8, u8, usize)>,
@@ -69,6 +75,29 @@ impl ProseState {
     pub(crate) fn in_verbatim(&self) -> bool {
         self.verbatim.is_some()
     }
+
+    pub(crate) fn custom_verbatim(&self) -> &[String] {
+        self.custom_verbatim.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn is_custom_verbatim(&self, name: &str) -> bool {
+        self.custom_verbatim().iter().any(|v| v == name)
+    }
+
+    fn add_custom_verbatim(&mut self, declared: Vec<String>) {
+        if declared.iter().all(|name| self.is_custom_verbatim(name)) {
+            return;
+        }
+        let names = Arc::make_mut(
+            self.custom_verbatim
+                .get_or_insert_with(|| Arc::new(Vec::new())),
+        );
+        for name in declared {
+            if !names.iter().any(|v| v == &name) {
+                names.push(name);
+            }
+        }
+    }
 }
 
 /// What one token did to the prose.
@@ -87,11 +116,24 @@ pub enum ProseEvent {
 pub struct ProseScanner<'a> {
     source: &'a str,
     pub state: ProseState,
+    track_custom_verbatim: bool,
 }
 
 impl<'a> ProseScanner<'a> {
     pub fn new(source: &'a str, state: ProseState) -> Self {
-        Self { source, state }
+        Self {
+            source,
+            state,
+            track_custom_verbatim: true,
+        }
+    }
+
+    pub(crate) fn new_for_dialect(source: &'a str, state: ProseState, dialect: TeXDialect) -> Self {
+        Self {
+            source,
+            state,
+            track_custom_verbatim: dialect == TeXDialect::Latex,
+        }
     }
 
     pub fn feed(&mut self, token: &LanguageToken) -> ProseEvent {
@@ -105,11 +147,20 @@ impl<'a> ProseScanner<'a> {
         }
         match &token.kind {
             LanguageTokenKind::EnvironmentName(name) => {
-                match (state.environment_command, name.as_str(), state.verbatim) {
+                match (state.environment_command, name.as_str(), state.verbatim.as_deref()) {
                     (1, "document", None) => return ProseEvent::DocumentBegin(start),
                     (2, "document", None) => return ProseEvent::DocumentEnd(start),
                     (1, name, None) => {
-                        state.verbatim = VERBATIM_ENVIRONMENTS.iter().copied().find(|v| *v == name);
+                        state.verbatim = VERBATIM_ENVIRONMENTS
+                            .iter()
+                            .copied()
+                            .find(|v| *v == name)
+                            .map(Cow::Borrowed)
+                            .or_else(|| {
+                                state
+                                    .is_custom_verbatim(name)
+                                    .then(|| Cow::Owned(name.to_string()))
+                            });
                         if state.verbatim.is_none() && bytes.get(end) == Some(&b'}') {
                             state.skip_until = end + 1;
                             state.pending = Pending::Arguments;
@@ -121,6 +172,11 @@ impl<'a> ProseScanner<'a> {
                 return ProseEvent::None;
             }
             LanguageTokenKind::ControlSequence(name) => {
+                if self.track_custom_verbatim && state.verbatim.is_none() {
+                    if let Some(declared) = crate::literal::verbatim_declaration(source, start) {
+                        state.add_custom_verbatim(declared);
+                    }
+                }
                 state.environment_command = match name.as_str() {
                     "begin" => 1,
                     "end" => 2,

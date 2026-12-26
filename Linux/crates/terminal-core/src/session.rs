@@ -70,6 +70,9 @@ impl EventListener for Proxy {
         };
         let event = match event {
             Event::PtyWrite(text) => {
+                if text.is_empty() {
+                    return;
+                }
                 if let Some(writer) = self.writer.lock().unwrap().as_ref() {
                     let _ = writer.send(Msg::Input(text.into_bytes().into()));
                 }
@@ -191,11 +194,16 @@ impl Session {
         }
     }
 
-    /// Bytes to the shell's stdin. No-op before `spawn` or after exit —
-    /// callers fall back to the external terminal then.
+    /// Bytes to the shell's stdin. No-op before `spawn`, after exit, or when
+    /// `bytes` is empty (alacritty's event loop wedges on 0-byte writes) —
+    /// callers fall back to the external terminal when unspawned.
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        let bytes = bytes.into();
+        if bytes.is_empty() {
+            return;
+        }
         if let Some(writer) = &self.writer {
-            let _ = writer.send(Msg::Input(bytes.into()));
+            let _ = writer.send(Msg::Input(bytes));
         }
     }
 
@@ -264,5 +272,63 @@ impl Drop for Session {
     /// on Windows) — no orphaned shells when the app quits.
     fn drop(&mut self) {
         self.shut_down();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::event::EventListener;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn proxy_empty_pty_write_does_not_wedge_terminal_input() {
+        let mut session = Session::new(80, 24, 1000);
+        #[cfg(unix)]
+        let shell = Shell::new("sh".into(), Vec::new());
+        #[cfg(windows)]
+        let shell = Shell::new("cmd.exe".into(), Vec::new());
+        session
+            .spawn(SpawnOptions {
+                shell: Some(shell),
+                working_directory: None,
+                env: vec![("TERM".into(), "xterm-256color".into())],
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            })
+            .unwrap();
+
+        session.proxy().send_event(Event::PtyWrite(String::new()));
+        #[cfg(unix)]
+        session.proxy().send_event(Event::PtyWrite("echo proxy-ok-99\n".into()));
+        #[cfg(windows)]
+        session.proxy().send_event(Event::PtyWrite("echo proxy-ok-99\r\n".into()));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_marker = false;
+        while Instant::now() < deadline {
+            {
+                let term = session.term.lock();
+                let text = term.bounds_to_string(
+                    alacritty_terminal::index::Point::new(
+                        alacritty_terminal::index::Line(0),
+                        alacritty_terminal::index::Column(0),
+                    ),
+                    alacritty_terminal::index::Point::new(
+                        alacritty_terminal::index::Line(23),
+                        alacritty_terminal::index::Column(79),
+                    ),
+                );
+                if text.contains("proxy-ok-99") {
+                    saw_marker = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        drop(session);
+        assert!(saw_marker, "empty Event::PtyWrite wedged subsequent terminal input");
     }
 }

@@ -26,6 +26,14 @@ use synctex_core::cli_workspace::{CliWorkspace, PDF_FILE};
 use synctex_core::cli_workspace::{metadata_path, read_metadata, usable_companion_path};
 use crate::model::standardize;
 
+/// Strips a parser-form directory prefix from `path` without doubling a
+/// trailing `'/'` when `root` already ends in `'/'` (such as `"/"` or a
+/// Windows drive root `"/Z:/"`).
+fn strip_parser_prefix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let trimmed = root.trim_end_matches('/');
+    path.strip_prefix(&format!("{trimmed}/"))
+}
+
 /// Re-roots a Windows path spelling (`C:\…`, `\\?\…`, `\\s\s`) to the
 /// parser's absolute form. It does NOT expand 8.3 short names — two spellings
 /// compare equal only when the transform yields the same string. Windows-only.
@@ -41,7 +49,7 @@ fn parser_form(p: &Path) -> String {
 #[cfg(windows)]
 fn path_is_within(child: &Path, ancestor: &Path) -> bool {
     let (c, a) = (parser_form(child), parser_form(ancestor));
-    c == a || c.starts_with(&format!("{a}/"))
+    c == a || strip_parser_prefix(&c, &a).is_some()
 }
 
 
@@ -201,7 +209,13 @@ impl SyncTeXRunner {
         }
         let metadata = match metadata {
             Some(metadata) => metadata,
-            None => read_metadata(&pdf).map_err(|_| SyncTeXSupportError::MissingMetadata)?,
+            None => read_metadata(&pdf).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::InvalidData {
+                    SyncTeXSupportError::Query(error.to_string())
+                } else {
+                    SyncTeXSupportError::MissingMetadata
+                }
+            })?,
         };
         let text = String::from_utf8_lossy(&metadata);
         // Parse inputs line by line — one malformed or unresolvable entry
@@ -376,23 +390,27 @@ impl SyncTeXRunner {
         // Windows: the resolved source and project root may disagree in
         // spelling (verbatim/8.3/long), so strip with a parser-form fallback.
         #[cfg(windows)]
-        let source_path = NormalizedSourcePath::new(&resolved_source
-            .to_string_lossy()
-            .strip_prefix(&format!("{}/", binding.project_root.to_string_lossy()))
+        let source_path = NormalizedSourcePath::new(
+            &strip_parser_prefix(
+                &resolved_source.to_string_lossy(),
+                &binding.project_root.to_string_lossy(),
+            )
             .map(str::to_string)
             .or_else(|| {
-                parser_form(&resolved_source.to_path_buf())
-                    .strip_prefix(&format!("{}/", parser_form(&binding.project_root)))
-                    .map(str::to_string)
+                let source = parser_form(resolved_source);
+                let root = parser_form(&binding.project_root);
+                strip_parser_prefix(&source, &root).map(str::to_string)
             })
-            .unwrap_or_else(|| resolved_source.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| resolved_source.to_string_lossy().into_owned()),
+        )
         .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?;
         #[cfg(not(windows))]
         let source_path = NormalizedSourcePath::new(
-            resolved_source
-                .to_string_lossy()
-                .strip_prefix(&format!("{}/", binding.project_root.to_string_lossy()))
-                .unwrap_or(&resolved_source.to_string_lossy()),
+            strip_parser_prefix(
+                &resolved_source.to_string_lossy(),
+                &binding.project_root.to_string_lossy(),
+            )
+            .unwrap_or(&resolved_source.to_string_lossy()),
         )
         .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?;
         let pdf_path = NormalizedSourcePath::new(&Self::parser_pdf_path(binding))
@@ -421,7 +439,7 @@ impl SyncTeXRunner {
         #[cfg(windows)]
         {
             let (pdf, root) = (parser_form(&binding.pdf_url), parser_form(&binding.project_root));
-            if let Some(rel) = pdf.strip_prefix(&format!("{root}/")) {
+            if let Some(rel) = strip_parser_prefix(&pdf, &root).filter(|rel| !rel.is_empty()) {
                 return rel.to_string();
             }
             return binding
@@ -894,7 +912,7 @@ fn map_source_paths(
             } else {
                 let recorded = normalize_recorded(&raw);
                 match original_root
-                    .and_then(|o| recorded.strip_prefix(&format!("{o}/")))
+                    .and_then(|o| strip_parser_prefix(&recorded, o))
                 {
                     Some(tail) => standardize(root.join(tail)),
                     None => continue,
@@ -906,7 +924,7 @@ fn map_source_paths(
             // lexically and map through the remote original root.
             let recorded = normalize_recorded(&raw);
             match original_root
-                .and_then(|o| recorded.strip_prefix(&format!("{o}/")))
+                .and_then(|o| strip_parser_prefix(&recorded, o))
             {
                 Some(tail) => standardize(root.join(tail)),
                 None => continue,
@@ -1240,6 +1258,24 @@ mod binding_tests {
         assert_eq!(from_bytes.output_hash, binding.output_hash);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_parser_prefix_handles_windows_drive_roots_without_double_slash() {
+        let drive_root = synctex_core::windows_spelling_to_parser_path(r"Z:\").unwrap();
+        let verbatim_root = synctex_core::windows_spelling_to_parser_path(r"\\?\Z:\").unwrap();
+        let main = synctex_core::windows_spelling_to_parser_path(r"Z:\main.tex").unwrap();
+        let nested = synctex_core::windows_spelling_to_parser_path(r"Z:\chapters\intro.tex").unwrap();
+        assert_eq!(strip_parser_prefix(&main, &drive_root), Some("main.tex"));
+        assert_eq!(strip_parser_prefix(&main, &verbatim_root), Some("main.tex"));
+        assert_eq!(strip_parser_prefix(&nested, &drive_root), Some("chapters/intro.tex"));
+
+        let folder = synctex_core::windows_spelling_to_parser_path(r"C:\proj").unwrap();
+        let inside = synctex_core::windows_spelling_to_parser_path(r"C:\proj\main.tex").unwrap();
+        let sibling = synctex_core::windows_spelling_to_parser_path(r"C:\projectile\main.tex").unwrap();
+        assert_eq!(strip_parser_prefix(&inside, &folder), Some("main.tex"));
+        assert_eq!(strip_parser_prefix(&sibling, &folder), None);
+        assert_eq!(strip_parser_prefix("/main.tex", "/"), Some("main.tex"));
     }
 }
 

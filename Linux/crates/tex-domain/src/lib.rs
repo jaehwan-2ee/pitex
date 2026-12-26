@@ -120,6 +120,17 @@ pub struct NormalizedRelativePath {
 }
 
 impl NormalizedRelativePath {
+    /// Whether one path component exceeds the host filesystem's 255-unit
+    /// limit: 255 UTF-16 code units on Windows (NTFS) and 255 UTF-8 bytes on
+    /// Unix.
+    pub fn component_too_long(component: &str) -> bool {
+        if cfg!(windows) {
+            component.encode_utf16().count() > 255
+        } else {
+            component.len() > 255
+        }
+    }
+
     pub fn new(raw_value: impl Into<String>) -> Result<Self, TexDomainValidationError> {
         let raw_value = raw_value.into();
         if raw_value.is_empty() {
@@ -150,7 +161,7 @@ impl NormalizedRelativePath {
                 normalized_components.pop();
                 continue;
             }
-            if component.len() > 255 {
+            if Self::component_too_long(component) {
                 return Err(TexDomainValidationError::PathComponentTooLong { maximum: 255 });
             }
             if component.contains('\\') || component.contains('\0') {

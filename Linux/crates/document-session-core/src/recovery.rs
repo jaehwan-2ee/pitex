@@ -115,7 +115,7 @@ impl RecoveredBuffer {
     }
 
     pub fn url(&self) -> PathBuf {
-        self.root.join(&self.path)
+        join_relative(&self.root, &self.path)
     }
 
     fn file_name(&self) -> String {
@@ -336,6 +336,17 @@ pub fn lock(path: &Path, create: bool) -> io::Result<Option<File>> {
         Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Joins a `/`-separated relative path component-wise onto `root` so Windows
+/// verbatim paths (`\\?\Volume{guid}\`, `\\?\UNC\...`), where Windows disables
+/// `/` to `\` normalization, receive native path separators.
+fn join_relative(root: &Path, relative: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for component in relative.split('/').filter(|part| !part.is_empty()) {
+        path.push(component);
+    }
+    path
 }
 
 /// The copies hold document text: keep them private to the user.

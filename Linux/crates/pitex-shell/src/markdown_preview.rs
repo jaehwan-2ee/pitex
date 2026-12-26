@@ -135,6 +135,7 @@ pub fn preview_link_action(uri: &str) -> PreviewLinkAction {
     let Ok(path) = std::fs::canonicalize(&path) else {
         return PreviewLinkAction::Ignore;
     };
+    let path = crate::workspace_ops::strip_verbatim_prefix(&path);
     let refused_extension = path
         .extension()
         .and_then(|e| e.to_str())
@@ -233,12 +234,42 @@ impl AsyncInitGate {
 
     pub(crate) fn fail(&self) {
         self.creating.set(false);
+        self.ready.set(false);
     }
 
     pub(crate) fn succeed(&self) {
         self.creating.set(false);
         self.ready.set(true);
     }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.creating.get() || self.ready.get()
+    }
+}
+
+/// Writes the WebView2 bootstrap HTML into `dir` under a per-PID unique name
+/// via temporary file + rename so concurrent windows or antivirus scans never
+/// collide on a shared file or observe partial writes.
+#[cfg_attr(not(any(all(windows, feature = "markdown-preview"), test)), allow(dead_code))]
+pub(crate) fn write_bootstrap_html_atomic(dir: &Path, html: &str) -> Result<PathBuf, String> {
+    static NEXT_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not prepare preview folder: {e}"))?;
+    let pid = std::process::id();
+    let seq = NEXT_PAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let page = dir.join(format!("markdown-preview-{pid}-{seq}.html"));
+    let tmp = dir.join(format!(
+        "markdown-preview-{pid}-{seq}-{}.tmp",
+        crate::model::uuid_v4()
+    ));
+    if let Err(e) = std::fs::write(&tmp, html) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not write preview page: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &page) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not stage preview page: {e}"));
+    }
+    Ok(page)
 }
 
 /// Handles the synchronous result of starting an async PDF print: on immediate
@@ -343,6 +374,10 @@ impl NavigationPolicy {
 pub(crate) struct EngineHooks {
     /// The initial page load finished — drain the queued render.
     pub loaded: Rc<dyn Fn()>,
+    /// The engine failed to load or crashed and reset — disable ready state
+    /// and re-queue the last render so recovery repaints the document.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub reset: Rc<dyn Fn()>,
     /// A cancelled navigation carrying user intent — the uri takes the
     /// `preview_link_action` route.
     pub open_link: Rc<dyn Fn(String)>,
@@ -359,6 +394,8 @@ struct WebState {
     /// Initial page load finished — render calls queue until then.
     loaded: Cell<bool>,
     queued: RefCell<Option<String>>,
+    /// Most recent render payload so recovery after a WebView2 crash replays it.
+    last_script: RefCell<Option<String>>,
 }
 
 #[cfg(feature = "markdown-preview")]
@@ -374,6 +411,17 @@ impl WebState {
         self.loaded.set(true);
         if let Some(script) = self.queued.borrow_mut().take() {
             self.eval(&script);
+        }
+    }
+
+    /// `reset` hook body — mark unloaded and restore the newest render script
+    /// into `queued` so the next successful load repaints the document.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn reset_load(&self) {
+        self.loaded.set(false);
+        let mut queued = self.queued.borrow_mut();
+        if queued.is_none() {
+            *queued = self.last_script.borrow().clone();
         }
     }
 
@@ -534,6 +582,7 @@ impl MarkdownPreview {
             let Some(web) = self.ensure_webview() else {
                 return;
             };
+            *web.last_script.borrow_mut() = Some(script.clone());
             if !web.loaded.get() {
                 *web.queued.borrow_mut() = Some(script);
                 return;
@@ -650,14 +699,23 @@ impl MarkdownPreview {
             engine: RefCell::new(None),
             loaded: Cell::new(false),
             queued: RefCell::new(None),
+            last_script: RefCell::new(None),
         });
         let weak = Rc::downgrade(&web);
+        let weak_reset = Rc::downgrade(&web);
         let download = self.download.clone();
+        let download_reset = self.download.clone();
         let hooks = EngineHooks {
             loaded: Rc::new(move || {
                 download.set_sensitive(true);
                 if let Some(web) = weak.upgrade() {
                     web.finish_load();
+                }
+            }),
+            reset: Rc::new(move || {
+                download_reset.set_sensitive(false);
+                if let Some(web) = weak_reset.upgrade() {
+                    web.reset_load();
                 }
             }),
             open_link: Rc::new(|uri| crate::app_ui::with_app_state_mut(move |st| st.open_preview_link(&uri))),
@@ -752,19 +810,22 @@ mod tests {
             preview_link_action(&file_uri(&dir.join("missing.pdf"))),
             PreviewLinkAction::Ignore
         );
-        // Plain file → open (the returned path is canonicalized).
+        // Plain file → open (canonicalized with any Windows `\\?\` prefix stripped).
         let pdf = dir.join("paper.pdf");
         std::fs::write(&pdf, b"%PDF").unwrap();
-        assert_eq!(
-            preview_link_action(&file_uri(&pdf)),
-            PreviewLinkAction::OpenFile(std::fs::canonicalize(&pdf).unwrap())
-        );
+        let expected_pdf = crate::workspace_ops::strip_verbatim_prefix(&std::fs::canonicalize(&pdf).unwrap());
+        let action = preview_link_action(&file_uri(&pdf));
+        assert_eq!(action, PreviewLinkAction::OpenFile(expected_pdf));
+        if let PreviewLinkAction::OpenFile(opened) = action {
+            assert!(!opened.to_string_lossy().starts_with(r"\\?\"), "R14W-19: verbatim prefix leaked: {opened:?}");
+        }
         // Percent-encoded path with spaces resolves.
         let spaced = dir.join("my notes.txt");
         std::fs::write(&spaced, b"x").unwrap();
+        let expected_spaced = crate::workspace_ops::strip_verbatim_prefix(&std::fs::canonicalize(&spaced).unwrap());
         assert_eq!(
             preview_link_action(&file_uri(&spaced)),
-            PreviewLinkAction::OpenFile(std::fs::canonicalize(&spaced).unwrap())
+            PreviewLinkAction::OpenFile(expected_spaced)
         );
         // A refused extension never reaches the OS handler (`sh` is on the
         // shared denylist; Windows adds its own executable/script list).
@@ -913,6 +974,30 @@ mod portable_tests {
     }
 
     #[test]
+    fn preview_link_action_strips_windows_verbatim_prefix() {
+        let dir = std::env::temp_dir().join(format!("pitex-r14w19-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("paper.pdf");
+        std::fs::write(&pdf, b"%PDF").unwrap();
+        let uri = gio::File::for_path(&pdf).uri().to_string();
+        let expected = crate::workspace_ops::strip_verbatim_prefix(&std::fs::canonicalize(&pdf).unwrap());
+        let action = preview_link_action(&uri);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(action, PreviewLinkAction::OpenFile(expected));
+        if let PreviewLinkAction::OpenFile(opened) = action {
+            assert!(!opened.to_string_lossy().starts_with(r"\\?\"), "{opened:?}");
+        }
+        assert_eq!(
+            crate::workspace_ops::strip_verbatim_prefix(Path::new(r"\\?\C:\Users\Alice\paper.pdf")),
+            PathBuf::from(r"C:\Users\Alice\paper.pdf")
+        );
+        assert_eq!(
+            crate::workspace_ops::strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\paper.pdf")),
+            PathBuf::from(r"\\server\share\paper.pdf")
+        );
+    }
+
+    #[test]
     fn render_dedup_detects_text_change_at_same_url_and_revision() {
         let mut dedup = RenderDedup::default();
         let url = Path::new("/tmp/notes.md");
@@ -926,13 +1011,53 @@ mod portable_tests {
     #[test]
     fn async_init_gate_allows_retry_after_failure_until_ready() {
         let gate = AsyncInitGate::default();
+        assert!(!gate.is_active());
         assert!(gate.begin(), "first attempt starts");
+        assert!(gate.is_active());
         assert!(!gate.begin(), "re-entry while creating is suppressed");
         // Async failure resets the guard so a subsequent remap can retry.
         gate.fail();
+        assert!(!gate.is_active());
         assert!(gate.begin(), "retry after failure starts");
         gate.succeed();
+        assert!(gate.is_active());
         assert!(!gate.begin(), "once live, further attempts short-circuit");
+        // R14W-40: a ProcessFailed or navigation error after succeed() also
+        // resets the gate so remapping can recover instead of staying blank.
+        gate.fail();
+        assert!(!gate.is_active());
+        assert!(gate.begin(), "retry after post-ready failure starts");
+    }
+
+    #[test]
+    fn write_bootstrap_html_atomic_writes_unique_files_without_leaving_temps() {
+        let dir = std::env::temp_dir().join(format!("pitex-md-bootstrap-{}", crate::model::uuid_v4()));
+        let first = write_bootstrap_html_atomic(&dir, "<html>first</html>").unwrap();
+        let second = write_bootstrap_html_atomic(&dir, "<html>second</html>").unwrap();
+        assert_ne!(first, second, "concurrent/retried bootstrap files must not collide");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "<html>first</html>");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "<html>second</html>");
+        let temps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+            .collect();
+        assert!(temps.is_empty(), "leftover temp files: {temps:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "markdown-preview")]
+    #[test]
+    fn web_state_reset_load_requeues_last_script_for_recovery() {
+        let state = WebState {
+            engine: RefCell::new(None),
+            loaded: Cell::new(true),
+            queued: RefCell::new(None),
+            last_script: RefCell::new(Some("pitexRender({})".to_string())),
+        };
+        state.reset_load();
+        assert!(!state.loaded.get());
+        assert_eq!(state.queued.borrow().as_deref(), Some("pitexRender({})"));
     }
 
     #[test]

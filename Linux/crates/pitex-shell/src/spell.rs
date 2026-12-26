@@ -397,6 +397,52 @@ mod enchant {
         CString::new(path.parent()?.parent()?.to_str()?).ok()
     }
 
+    #[cfg(any(windows, test))]
+    struct ThreadLocaleGuard {
+        configure: unsafe extern "C" fn(c_int) -> c_int,
+        locale: unsafe extern "C" fn(c_int, *const c_char) -> *const c_char,
+        category: c_int,
+        mode: c_int,
+        before: Option<CString>,
+    }
+
+    #[cfg(any(windows, test))]
+    impl Drop for ThreadLocaleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(before) = &self.before {
+                    (self.locale)(self.category, before.as_ptr());
+                }
+                (self.configure)(self.mode);
+            }
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) unsafe fn with_utf8_paths_using<R>(
+        configure: unsafe extern "C" fn(c_int) -> c_int,
+        locale: unsafe extern "C" fn(c_int, *const c_char) -> *const c_char,
+        call: impl FnOnce() -> R,
+    ) -> R {
+        const PER_THREAD: c_int = 1;
+        const LC_CTYPE: c_int = 2;
+        let mode = configure(PER_THREAD);
+        if mode == -1 {
+            return call();
+        }
+        let mut guard = ThreadLocaleGuard {
+            configure,
+            locale,
+            category: LC_CTYPE,
+            mode,
+            before: None,
+        };
+        let current = locale(LC_CTYPE, std::ptr::null());
+        guard.before = (!current.is_null()).then(|| CStr::from_ptr(current).to_owned());
+        locale(LC_CTYPE, b".UTF8\0".as_ptr().cast());
+        call()
+    }
+
     /// Runs a call in which Hunspell opens its dictionary or Enchant the
     /// personal word list. They hand a UTF-8 path to C functions, which on
     /// Windows read it in the system's code page, except under a UTF-8 locale
@@ -404,27 +450,20 @@ mod enchant {
     #[cfg(windows)]
     fn with_utf8_paths<R>(call: impl FnOnce() -> R) -> R {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-        const PER_THREAD: c_int = 1;
-        const LC_CTYPE: c_int = 2;
         unsafe {
             let runtime = GetModuleHandleW(windows_sys::w!("ucrtbase.dll"));
-            let (Some(configure), Some(locale)) =
-                (GetProcAddress(runtime, b"_configthreadlocale\0".as_ptr()), GetProcAddress(runtime, b"setlocale\0".as_ptr()))
-            else {
+            if runtime.is_null() {
+                return call();
+            }
+            let (Some(configure), Some(locale)) = (
+                GetProcAddress(runtime, b"_configthreadlocale\0".as_ptr()),
+                GetProcAddress(runtime, b"setlocale\0".as_ptr()),
+            ) else {
                 return call();
             };
             let configure: unsafe extern "C" fn(c_int) -> c_int = std::mem::transmute(configure);
             let locale: unsafe extern "C" fn(c_int, *const c_char) -> *const c_char = std::mem::transmute(locale);
-            let mode = configure(PER_THREAD);
-            let current = locale(LC_CTYPE, std::ptr::null());
-            let before = (!current.is_null()).then(|| CStr::from_ptr(current).to_owned());
-            locale(LC_CTYPE, b".UTF8\0".as_ptr().cast());
-            let result = call();
-            if let Some(before) = before {
-                locale(LC_CTYPE, before.as_ptr());
-            }
-            configure(mode);
-            result
+            with_utf8_paths_using(configure, locale, call)
         }
     }
 
@@ -698,6 +737,63 @@ mod tests {
         assert_eq!(
             flagged.iter().map(|r| &source[r.clone()]).collect::<Vec<_>>(),
             ["sentense"]
+        );
+    }
+
+    #[test]
+    fn with_utf8_paths_handles_configure_failure_and_restores_on_unwind() {
+        use std::ffi::{c_char, c_int, CStr};
+
+        thread_local! {
+            static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+            static FAIL_CONFIGURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        unsafe extern "C" fn fake_configure(mode: c_int) -> c_int {
+            LOG.with(|log| log.borrow_mut().push(format!("cfg({mode})")));
+            if FAIL_CONFIGURE.with(|f| f.get()) {
+                -1
+            } else {
+                2
+            }
+        }
+        unsafe extern "C" fn fake_locale(cat: c_int, loc: *const c_char) -> *const c_char {
+            if loc.is_null() {
+                LOG.with(|log| log.borrow_mut().push(format!("loc({cat},null)")));
+                b"Korean_Korea.949\0".as_ptr().cast()
+            } else {
+                let s = CStr::from_ptr(loc).to_string_lossy().into_owned();
+                LOG.with(|log| log.borrow_mut().push(format!("loc({cat},{s})")));
+                loc
+            }
+        }
+
+        // Normal path: switches to .UTF8 and restores previous locale + mode.
+        LOG.with(|log| log.borrow_mut().clear());
+        FAIL_CONFIGURE.with(|f| f.set(false));
+        let val = unsafe { enchant::with_utf8_paths_using(fake_configure, fake_locale, || 42) };
+        assert_eq!(val, 42);
+        assert_eq!(
+            LOG.with(|log| log.borrow().clone()),
+            vec!["cfg(1)", "loc(2,null)", "loc(2,.UTF8)", "loc(2,Korean_Korea.949)", "cfg(2)"]
+        );
+
+        // R14W-52: _configthreadlocale returning -1 skips setlocale and never calls cfg(-1).
+        LOG.with(|log| log.borrow_mut().clear());
+        FAIL_CONFIGURE.with(|f| f.set(true));
+        let val = unsafe { enchant::with_utf8_paths_using(fake_configure, fake_locale, || 7) };
+        assert_eq!(val, 7);
+        assert_eq!(LOG.with(|log| log.borrow().clone()), vec!["cfg(1)"]);
+
+        // R14W-52: panic inside call() still restores locale and mode via Drop guard.
+        LOG.with(|log| log.borrow_mut().clear());
+        FAIL_CONFIGURE.with(|f| f.set(false));
+        let panicked = std::panic::catch_unwind(|| unsafe {
+            enchant::with_utf8_paths_using(fake_configure, fake_locale, || panic!("boom"));
+        });
+        assert!(panicked.is_err());
+        assert_eq!(
+            LOG.with(|log| log.borrow().clone()),
+            vec!["cfg(1)", "loc(2,null)", "loc(2,.UTF8)", "loc(2,Korean_Korea.949)", "cfg(2)"]
         );
     }
 }

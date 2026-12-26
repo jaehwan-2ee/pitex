@@ -161,3 +161,34 @@ fn a_word_after_a_spaced_accent_command_is_a_piece() {
         assert!(!ProseText::touches_accent_macro(text, start..start + word.len()), "{text}");
     }
 }
+
+/// R14L-53: custom verbatim environments declared in the preamble are skipped
+/// by `ProseText::ranges` and `ProseText::word_count` just like `lstlisting`.
+#[test]
+fn custom_verbatim_environments_are_not_prose() {
+    let source = "\
+\\documentclass{article}
+\\lstnewenvironment{code}{}{}
+\\newminted{python}{}
+\\newtcblisting{boxcode}{}
+\\DefineVerbatimEnvironment{myverb}{Verbatim}{}
+\\begin{document}
+Before words.
+\\begin{code}
+alpha beta % not a comment
+\\end{code}
+\\begin{pythoncode}
+gamma delta
+\\end{pythoncode}
+\\begin{boxcode}
+epsilon zeta
+\\end{boxcode}
+\\begin{myverb}
+eta theta
+\\end{myverb}
+After words.
+\\end{document}
+";
+    assert_eq!(prose(source), ["Before", "words.", "After", "words."]);
+    assert_eq!(ProseText::word_count(source), 4);
+}

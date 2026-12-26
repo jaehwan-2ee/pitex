@@ -1309,3 +1309,171 @@ fn session_content_hash_follows_every_edit() {
     session.apply(DocumentMutation::ReplaceText("new".into()), 1).unwrap();
     assert_eq!(session.content_hash(), DiskContentHash::hashing("new"));
 }
+
+#[cfg(unix)]
+#[test]
+fn replace_bytes_does_not_write_through_symlink_to_hardlink() {
+    let root = temp_root();
+    let target = root.join("target.txt");
+    let alias = root.join("alias.txt");
+    let link = root.join("export.pdf");
+    std::fs::write(&target, "original").unwrap();
+    std::fs::hard_link(&target, &alias).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    AtomicDocumentStore::replace_bytes(b"exported", &link).unwrap();
+    let target_after = std::fs::read_to_string(&target).unwrap();
+    let alias_after = std::fs::read_to_string(&alias).unwrap();
+    let link_after = std::fs::read_to_string(&link).unwrap();
+    let still_symlink = std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink();
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(target_after, "original");
+    assert_eq!(alias_after, "original");
+    assert_eq!(link_after, "exported");
+    assert!(!still_symlink);
+}
+
+#[cfg(unix)]
+#[test]
+fn replace_bytes_does_not_write_through_symlink_in_readonly_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let root = temp_root();
+    let target = root.join("target.txt");
+    let ro_dir = root.join("locked");
+    std::fs::create_dir(&ro_dir).unwrap();
+    let link = ro_dir.join("export.pdf");
+    std::fs::write(&target, "original").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let res = AtomicDocumentStore::replace_bytes(b"exported", &link);
+    let target_after = std::fs::read_to_string(&target).unwrap();
+    let still_symlink = std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink();
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert!(res.is_err(), "replace_bytes must refuse replacing a symlink in a read-only parent");
+    assert_eq!(target_after, "original");
+    assert!(still_symlink);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replace_bytes_does_not_leak_symlink_target_xattr() {
+    use std::ffi::CString;
+    let root = temp_root();
+    let target = root.join("target.txt");
+    let link = root.join("export.pdf");
+    std::fs::write(&target, "secret").unwrap();
+    let c_target = CString::new(target.to_str().unwrap()).unwrap();
+    let c_name = CString::new("user.pitex_secret").unwrap();
+    let val = b"private";
+    let rc = unsafe {
+        libc::setxattr(
+            c_target.as_ptr(),
+            c_name.as_ptr(),
+            val.as_ptr().cast(),
+            val.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    AtomicDocumentStore::replace_bytes(b"exported", &link).unwrap();
+    let c_link = CString::new(link.to_str().unwrap()).unwrap();
+    let mut buf = [0u8; 32];
+    let got = unsafe {
+        libc::getxattr(
+            c_link.as_ptr(),
+            c_name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(got < 0, "replace_bytes leaked symlink target xattr ({got} bytes)");
+}
+
+#[cfg(unix)]
+#[test]
+fn save_and_replace_bytes_following_symlink_keep_valid_symlink_intact() {
+    let root = temp_root();
+    let target = root.join("real.tex");
+    let link = root.join("link.tex");
+    std::fs::write(&target, "v1").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let saved = AtomicDocumentStore::new().save("v2", &link, Some(DiskContentHash::hashing("v1")));
+    assert!(matches!(saved, DocumentSaveOutcome::Saved(_)), "{saved:?}");
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
+
+    AtomicDocumentStore::replace_bytes_following_symlink(b"v3", &link).unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v3");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn ntfs_dacl_denying_write_is_rejected_without_readonly_attribute() {
+    let root = temp_root();
+    let file = root.join("readonly_acl.tex");
+    std::fs::write(&file, "original").unwrap();
+    assert!(!std::fs::metadata(&file).unwrap().permissions().readonly());
+    // Deny write data to Everyone while allowing read; DOS read-only bit stays clear.
+    access_list::set(&file, "D:P(D;;GW;;;WD)(A;;FR;;;WD)");
+    let writable = is_writable(&file);
+    let outcome = AtomicDocumentStore::new().save(
+        "overwritten",
+        &file,
+        Some(DiskContentHash::hashing("original")),
+    );
+    let replace_res = AtomicDocumentStore::replace_bytes(b"overwritten", &file);
+    access_list::set(&file, "D:P(A;;FA;;;WD)");
+    let content = std::fs::read_to_string(&file).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert!(!writable, "is_writable must respect NTFS write-deny DACLs");
+    assert!(matches!(outcome, DocumentSaveOutcome::PermissionFailure { .. }), "{outcome:?}");
+    assert!(replace_res.is_err());
+    assert_eq!(content, "original");
+}
+
+#[cfg(windows)]
+#[test]
+fn named_streams_and_stale_baseline_succeed_with_restrictive_dacl() {
+    let root = temp_root();
+    let file = root.join("downloaded.tex");
+    let zone = root.join("downloaded.tex:Zone.Identifier");
+    std::fs::write(&file, "v1").unwrap();
+    std::fs::write(&zone, "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+    // Grant read/write without DELETE or WRITE_DAC on OWNER RIGHTS; parent has full control.
+    access_list::set(&file, "D:P(A;;0x1201bf;;;WD)(A;;0x1201bf;;;OW)");
+
+    let stale = AtomicDocumentStore::new().save(
+        "v2",
+        &file,
+        Some(DiskContentHash::hashing("wrong-baseline")),
+    );
+    assert!(matches!(stale, DocumentSaveOutcome::StaleBaseline(_)), "{stale:?}");
+    assert_eq!(entry_names(&root), ["downloaded.tex"], "stale baseline must not leak temp files");
+
+    let saved = AtomicDocumentStore::new().save(
+        "v2",
+        &file,
+        Some(DiskContentHash::hashing("v1")),
+    );
+    access_list::set(&file, "D:P(A;;FA;;;WD)");
+    assert!(matches!(saved, DocumentSaveOutcome::Saved(_)), "{saved:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "v2");
+    assert_eq!(std::fs::read_to_string(&zone).unwrap(), "[ZoneTransfer]\r\nZoneId=3\r\n");
+    let _ = std::fs::remove_dir_all(&root);
+}

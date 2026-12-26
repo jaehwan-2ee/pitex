@@ -166,12 +166,13 @@ fn shifted(token: &LanguageToken, by: isize) -> LanguageToken {
 /// anchor `converged` accepts and returns its position, if any.
 fn build(
     text: &str,
+    dialect: TeXDialect,
     start: usize,
     tokens: &[LanguageToken],
     state: ProseState,
     mut converged: impl FnMut(usize, &ProseState) -> bool,
 ) -> (Vec<Chunk>, Option<usize>) {
-    let mut scanner = ProseScanner::new(text, state);
+    let mut scanner = ProseScanner::new_for_dialect(text, state, dialect);
     let new_chunk = |at: usize, scanner: &ProseScanner| Chunk {
         start: at,
         state: scanner.state.stored_at(at),
@@ -227,10 +228,17 @@ fn build(
 /// The new-text bytes of the tokens in `new` that differ from those in
 /// `old` (same restart, `delta` past the edit): kind, extent, or whether
 /// they are prose.
-fn changed_tokens(old_text: &str, old: &[Chunk], new_text: &str, new: &[Chunk], delta: isize) -> Range<usize> {
+fn changed_tokens(
+    dialect: TeXDialect,
+    old_text: &str,
+    old: &[Chunk],
+    new_text: &str,
+    new: &[Chunk],
+    delta: isize,
+) -> Range<usize> {
     let flatten = |text: &str, chunks: &[Chunk]| -> Vec<(LanguageToken, bool)> {
         let Some(first) = chunks.first() else { return Vec::new() };
-        let mut scanner = ProseScanner::new(text, first.state.resumed_at(first.start));
+        let mut scanner = ProseScanner::new_for_dialect(text, first.state.resumed_at(first.start), dialect);
         chunks
             .iter()
             .flat_map(|chunk| chunk.tokens.iter().map(move |token| shifted(token, chunk.start as isize)))
@@ -268,7 +276,7 @@ fn finish(chunk: &mut Chunk) {
 impl SyntaxIndex {
     pub fn new(text: &str, dialect: TeXDialect) -> Self {
         let tokens = DeterministicTeXLexer::tokenize(text, dialect);
-        let (chunks, _) = build(text, 0, &tokens, ProseState::default(), |_, _| false);
+        let (chunks, _) = build(text, dialect, 0, &tokens, ProseState::default(), |_, _| false);
         Self { dialect, len: text.len(), chunks }
     }
 
@@ -317,11 +325,15 @@ impl SyntaxIndex {
         let state = self.chunks[first].state.resumed_at(restart);
         let chunks = &self.chunks;
         let lex = |end: usize| -> (Vec<Chunk>, Option<usize>, bool) {
-            let tokens: Vec<LanguageToken> = DeterministicTeXLexer::tokenize(&text[restart..end], self.dialect)
+            let tokens: Vec<LanguageToken> = DeterministicTeXLexer::tokenize_with_custom_verbatim(
+                &text[restart..end],
+                self.dialect,
+                state.custom_verbatim(),
+            )
                 .iter()
                 .map(|token| shifted(token, restart as isize))
                 .collect();
-            let (built, stop) = build(text, restart, &tokens, state.clone(), |at, live| {
+            let (built, stop) = build(text, self.dialect, restart, &tokens, state.clone(), |at, live| {
                 if at < edit_end {
                     return false;
                 }
@@ -400,7 +412,7 @@ impl SyntaxIndex {
         let changed = if document(&self.chunks[first..last], &in_new) != document(&built, &|at| at) {
             0..new_len
         } else {
-            changed_tokens(old, &self.chunks[first..last], text, &built, delta)
+            changed_tokens(self.dialect, old, &self.chunks[first..last], text, &built, delta)
         };
         self.chunks.splice(first..last, built);
         self.len = new_len;
@@ -450,7 +462,11 @@ impl SyntaxIndex {
             .filter(|at| *at < end)
             .last();
         let first = self.chunk_at(range.start);
-        let mut scanner = ProseScanner::new(text, self.chunks[first].state.resumed_at(self.chunks[first].start));
+        let mut scanner = ProseScanner::new_for_dialect(
+            text,
+            self.chunks[first].state.resumed_at(self.chunks[first].start),
+            self.dialect,
+        );
         let mut prose = Vec::new();
         'chunks: for chunk in &self.chunks[first..] {
             for token in &chunk.tokens {
@@ -497,7 +513,11 @@ impl SyntaxIndex {
                 total += chunk.words;
                 continue;
             }
-            let mut scanner = ProseScanner::new(text, chunk.state.resumed_at(chunk.start));
+            let mut scanner = ProseScanner::new_for_dialect(
+                text,
+                chunk.state.resumed_at(chunk.start),
+                self.dialect,
+            );
             for token in &chunk.tokens {
                 let token = shifted(token, chunk.start as isize);
                 let at = token.range.utf8_offset as usize;
@@ -597,7 +617,10 @@ impl SyntaxIndex {
                 } else {
                     continue;
                 }
-            } else if is_begin && crate::VERBATIM_ENVIRONMENTS.contains(&name.as_str()) {
+            } else if is_begin
+                && (crate::VERBATIM_ENVIRONMENTS.contains(&name.as_str())
+                    || self.chunks[self.chunk_at(m.at)].state.is_custom_verbatim(&name))
+            {
                 in_verbatim = Some(name.clone());
             }
             envs.push((span, is_begin, name));

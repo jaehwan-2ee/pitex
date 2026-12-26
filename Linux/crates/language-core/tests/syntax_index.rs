@@ -173,3 +173,102 @@ fn an_environment_name_ends_at_a_carriage_return() {
     let text = "\\begin{a}\r\\end{a}";
     assert_eq!(SyntaxIndex::new(text, TeXDialect::Latex).matching_environment_pair(text, 0), Some((0..9, 10..17)));
 }
+
+/// R14L-53: edits past chunk 0 preserve preamble custom verbatim declarations,
+/// and adding or removing a declaration re-lexes downstream chunks.
+#[test]
+fn incremental_edits_preserve_and_propagate_custom_verbatim_declarations() {
+    use language_core::LanguageTokenKind;
+
+    let mut doc = String::from(
+        "\\documentclass{article}\n\\lstnewenvironment{code}{}{}\n\\begin{document}\n",
+    );
+    for i in 0..300 {
+        doc.push_str(&format!("\\section{{S{i}}} word\n"));
+    }
+    let pos = doc.len();
+    doc.push_str("\\begin{code}\nint x = $1; % not a comment\n\\end{code}\n\\end{document}\n");
+
+    let mut idx = SyntaxIndex::new(&doc, TeXDialect::Latex);
+    let mut rng = Rng(53);
+    check(&idx, &doc, &mut rng, "initial custom verbatim");
+    assert!(!idx
+        .tokens_in(pos..doc.len())
+        .iter()
+        .any(|t| matches!(t.kind, LanguageTokenKind::Comment(_) | LanguageTokenKind::Math(_))));
+
+    // 1. Edit inside chunk 1+: preamble custom verbatim must still apply.
+    let mut edited = doc.clone();
+    let at = pos + "\\begin{code}\nint x = ".len();
+    edited.insert(at, ' ');
+    idx.update(&doc, &edited, at, doc.len() - at);
+    check(&idx, &edited, &mut rng, "edit in chunk 1+ custom verbatim");
+    assert!(!idx
+        .tokens_in(pos..edited.len())
+        .iter()
+        .any(|t| matches!(t.kind, LanguageTokenKind::Comment(_) | LanguageTokenKind::Math(_))));
+
+    // 2. Remove the preamble declaration: downstream \begin{code} must re-lex as live TeX.
+    let decl = "\\lstnewenvironment{code}{}{}\n";
+    let decl_at = edited.find(decl).unwrap();
+    let mut removed = edited.clone();
+    removed.replace_range(decl_at..decl_at + decl.len(), "");
+    idx.update(&edited, &removed, decl_at, edited.len() - (decl_at + decl.len()));
+    check(&idx, &removed, &mut rng, "removed custom verbatim declaration");
+    let shifted_pos = pos - decl.len();
+    assert!(idx
+        .tokens_in(shifted_pos..removed.len())
+        .iter()
+        .any(|t| matches!(t.kind, LanguageTokenKind::Comment(_))));
+
+    // 3. Re-add the preamble declaration: downstream \begin{code} becomes verbatim again.
+    let mut readded = removed.clone();
+    readded.insert_str(decl_at, decl);
+    idx.update(&removed, &readded, decl_at, removed.len() - decl_at);
+    check(&idx, &readded, &mut rng, "readded custom verbatim declaration");
+    assert!(!idx
+        .tokens_in(pos..readded.len())
+        .iter()
+        .any(|t| matches!(t.kind, LanguageTokenKind::Comment(_) | LanguageTokenKind::Math(_))));
+}
+
+#[test]
+fn random_edits_with_custom_verbatim_declarations_match_fresh_lex() {
+    let custom_pieces = [
+        "\\lstnewenvironment{code}{}{}\n",
+        "\\newminted{py}{}\n",
+        "\\begin{code}\n",
+        "\\end{code}\n",
+        "\\begin{pycode}\n",
+        "\\end{pycode}\n",
+        "x = $1 % comment\n",
+        "prose words\n",
+        "\\section{Title}\n",
+        "\\begin{document}\n",
+        "\\end{document}\n",
+    ];
+    for seed in 1..=8u64 {
+        let mut rng = Rng(seed * 104_729);
+        let mut text: String = (0..600)
+            .map(|_| custom_pieces[rng.next(custom_pieces.len())])
+            .collect();
+        let mut index = SyntaxIndex::new(&text, TeXDialect::Latex);
+        check(&index, &text, &mut rng, "custom initial");
+        for step in 0..30 {
+            let mut start = rng.next(text.len() + 1);
+            while !text.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = (start + rng.next(40)).min(text.len());
+            while !text.is_char_boundary(end) {
+                end += 1;
+            }
+            let inserted = custom_pieces[rng.next(custom_pieces.len())];
+            let tail = text.len() - end;
+            let before = text.clone();
+            text.replace_range(start..end, inserted);
+            index.update(&before, &text, start, tail);
+            check(&index, &text, &mut rng, &format!("custom seed {seed} step {step}"));
+        }
+    }
+}

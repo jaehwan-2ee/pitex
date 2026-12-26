@@ -336,4 +336,35 @@ fn resolve_with_magic_applies_document_engine_override() {
 
     let lua = ExactEquationProfile::resolve_with_magic("pdflatex", &lualatex).unwrap();
     assert_eq!(lua.engine, ExactEquationEngine::LuaLaTeX);
+
+    // R14L-08: resolve_with_magic must not enable shell-escape on its own
+    // without caller acknowledgment.
+    let magic_shell = build_core::TeXMagicComments::parse_header(
+        "% !TEX options = --shell-escape\n\\documentclass{article}\n",
+    );
+    assert!(magic_shell.shell_escape);
+    let preset = ExactEquationProfile::resolve_with_magic("pdflatex {file}", &magic_shell).unwrap();
+    assert_eq!(preset.shell_escape, ExactEquationShellEscape::ProjectDefault);
+}
+
+#[test]
+fn uppercase_and_mixed_case_windows_exe_resolve_exact_equation_profile() {
+    use ExactEquationEngine::*;
+    use ExactEquationShellEscape::*;
+    for (command, expected_engine, expected_shell) in [
+        ("PDFLATEX.EXE -interaction=nonstopmode {file}", PdfLaTeX, ProjectDefault),
+        (r"C:\texlive\2026\bin\windows\XeLaTeX.exe -shell-escape {file}", XeLaTeX, Enabled),
+        ("LUALATEX.EXE --no-shell-escape {file}", LuaLaTeX, Disabled),
+        ("LATEXMK.EXE -pdf {file}", PdfLaTeX, ProjectDefault),
+        ("LATEXMK.EXE -pdflatex=PDFLATEX.EXE {file}", PdfLaTeX, ProjectDefault),
+    ] {
+        assert_eq!(
+            ExactEquationProfile::resolve(command),
+            Some(ExactEquationProfile {
+                engine: expected_engine,
+                shell_escape: expected_shell,
+            }),
+            "{command}"
+        );
+    }
 }

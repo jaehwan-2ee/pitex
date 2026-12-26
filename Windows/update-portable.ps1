@@ -55,8 +55,15 @@ function Install-PortableBundle([string] $Root, [string] $Bundle, [string] $Exec
             $script:rollbackFailed = $true
             throw "Update failed ($failure). Recover the previous files from $stage. $errors"
         }
-        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+        if (Test-Path -LiteralPath $stage -ErrorAction SilentlyContinue) {
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+        }
         throw $failure
     }
-    Remove-Item -LiteralPath $stage -Recurse -Force
+    for ($attempt = 0; $attempt -lt 5 -and (Test-Path -LiteralPath $stage -ErrorAction SilentlyContinue); $attempt++) {
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+        if ($attempt -lt 4 -and (Test-Path -LiteralPath $stage -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 200
+        }
+    }
 }

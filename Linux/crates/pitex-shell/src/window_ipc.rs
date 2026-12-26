@@ -31,20 +31,63 @@ use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 /// for a request or a confirmation.
 const TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Canonicalizes `path` for project-ownership comparisons (`window_ipc::owns`
+/// and `app_ui::show_if_owned`). A file not on disk yet is placed by its
+/// existing ancestor so both sides carry the same canonical spelling (symlinks
+/// resolved on Unix, `\\?\` prefix on Windows).
+pub(crate) fn canonical_for_ownership(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canonical) = std::fs::canonicalize(parent) {
+            return canonical.join(name);
+        }
+    }
+    // Collapse lexical `.` / `..` before walking up missing directories so an
+    // escaping path like `project/missing/../../outside.tex` never appears to
+    // start with `project`.
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if let Ok(canonical) = std::fs::canonicalize(&normalized) {
+        return canonical;
+    }
+    let mut tail = Vec::new();
+    let mut cursor = normalized.as_path();
+    while let (Some(parent), Some(name)) = (cursor.parent(), cursor.file_name()) {
+        tail.push(name);
+        if let Ok(mut canonical) = std::fs::canonicalize(parent) {
+            for name in tail.into_iter().rev() {
+                canonical.push(name);
+            }
+            return canonical;
+        }
+        cursor = parent;
+    }
+    normalized
+}
+
 /// True when `file` lies inside `project` — the same test `show_if_owned`
 /// applies before it shows a file.
 fn owns(project: Option<&Path>, file: &Path) -> bool {
-    // A file not on disk yet is placed by its folder, so both sides carry the
-    // same canonical spelling (on Windows a `\\?\` prefix).
-    let canonical = |p: &Path| {
-        std::fs::canonicalize(p)
-            .or_else(|e| match (p.parent(), p.file_name()) {
-                (Some(parent), Some(name)) => std::fs::canonicalize(parent).map(|d| d.join(name)),
-                _ => Err(e),
-            })
-            .unwrap_or_else(|_| p.to_path_buf())
-    };
-    project.is_some_and(|root| canonical(file).starts_with(canonical(root)))
+    project.is_some_and(|root| {
+        canonical_for_ownership(file).starts_with(canonical_for_ownership(root))
+    })
 }
 
 /// The ownership check runs on the GTK thread, where `STATE` lives; the
@@ -533,13 +576,34 @@ mod tests {
     #[test]
     fn ownership_is_containment_in_the_project() {
         let dir = test_dir("owns");
-        std::fs::create_dir_all(dir.join("project")).unwrap();
-        assert!(owns(Some(&dir.join("project")), &dir.join("project/a.tex")));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        assert!(owns(Some(&project), &project.join("a.tex")));
+        assert!(owns(Some(&project), &project.join("nested/new.tex")));
         assert!(!owns(
-            Some(&dir.join("project")),
+            Some(&project),
             &dir.join("projectile/a.tex")
         ));
-        assert!(!owns(None, &dir.join("project/a.tex")));
+        assert!(!owns(
+            Some(&project),
+            &project.join("missing/../../escape.tex")
+        ));
+        assert!(!owns(None, &project.join("a.tex")));
+        assert_eq!(
+            canonical_for_ownership(&project.join("new.tex")),
+            std::fs::canonicalize(&project).unwrap().join("new.tex")
+        );
+        #[cfg(unix)]
+        {
+            let link = dir.join("project-link");
+            std::os::unix::fs::symlink(&project, &link).unwrap();
+            assert_eq!(
+                canonical_for_ownership(&link.join("new.tex")),
+                canonical_for_ownership(&project).join("new.tex")
+            );
+            assert!(owns(Some(&project), &link.join("new.tex")));
+            assert!(owns(Some(&project), &link.join("sub/new.tex")));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

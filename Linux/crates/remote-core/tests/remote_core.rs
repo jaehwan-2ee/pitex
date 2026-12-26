@@ -3581,22 +3581,23 @@ fn pull_skips_unreadable_remote_file_without_failing_or_deleting_cached_copy() {
     assert_eq!(read(&mirror.root().join("notes/cached.txt")).as_deref(), Some("cached"));
     assert!(!mirror.root().join("notes/private.txt").exists());
 
-    // Making a previously-synced file unreadable must not fail the pull or
-    // delete the cached local copy.
+    // Making a previously-synced file unreadable must fail the pull (never
+    // mark the stale mirror Synced) without deleting the cached local copy.
     std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o000)).unwrap();
     write(&remote.join("main.tex"), "doc v2");
-    let report2 = sync.pull().unwrap();
-    assert_eq!(report2.downloaded, ["main.tex"]);
-    assert!(report2.deleted.is_empty(), "{:?}", report2.deleted);
-    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("doc v2"));
+    let err = sync.pull().unwrap_err();
+    assert!(err.to_string().contains("notes/cached.txt"), "{err}");
     assert_eq!(read(&mirror.root().join("notes/cached.txt")).as_deref(), Some("cached"));
 
-    // Once permissions are restored, private.txt syncs normally.
+    // Once permissions are restored, both updated and newly readable files sync.
     std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o644)).unwrap();
     std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o644)).unwrap();
     let report3 = sync.pull().unwrap();
-    assert_eq!(report3.downloaded, ["notes/private.txt"]);
+    assert!(report3.downloaded.contains(&"main.tex".to_string()), "{:?}", report3.downloaded);
+    assert!(report3.downloaded.contains(&"notes/private.txt".to_string()), "{:?}", report3.downloaded);
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("doc v2"));
     assert_eq!(read(&mirror.root().join("notes/private.txt")).as_deref(), Some("secret"));
+    assert_eq!(read(&mirror.root().join("notes/cached.txt")).as_deref(), Some("cached"));
 }
 
 /// R6M-102: Uploading edits over an existing remote file preserves the
@@ -3668,4 +3669,574 @@ fn list_directory_keeps_edge_spaces_of_a_folder_name() {
     let listing = client.list_directory(&format!("{}/draft ", root.display())).unwrap();
     assert_eq!(listing.files, ["inside.tex"]);
     assert!(listing.path.ends_with("/draft "), "{}", listing.path);
+}
+
+// ─── Round 14 regression tests ───────────────────────────────────────────────
+
+/// R14L-15: unreadable directories, failing stat, unreadable synced files, and
+/// failing sha256sum must fail pull() rather than silently marking a stale
+/// mirror Synced.
+#[cfg(unix)]
+#[test]
+fn r14l_15_incomplete_listing_and_hash_errors_fail_pull() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Unreadable directory on device fails pull without deleting cached copy.
+    {
+        let directory = TempDir::new("r14l-15-dir");
+        let remote = directory.join("remote");
+        write(&remote.join("main.tex"), "v1");
+        write(&remote.join("chapters/ch1.tex"), "ch1-v1");
+        let client = local_shell_client(&directory);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+            &directory.join("store"),
+        )
+        .unwrap();
+        let sync = RemoteSync::new(mirror.clone(), client, None);
+        sync.pull().unwrap();
+
+        write(&remote.join("chapters/ch1.tex"), "ch1-v2");
+        let chapters = remote.join("chapters");
+        std::fs::set_permissions(&chapters, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let is_root = std::fs::read_dir(&chapters).is_ok();
+        if !is_root {
+            assert!(sync.pull().is_err(), "chmod 000 dir must fail pull");
+            assert_eq!(read(&mirror.root().join("chapters/ch1.tex")).as_deref(), Some("ch1-v1"));
+        }
+        std::fs::set_permissions(&chapters, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !is_root {
+            let retry = sync.pull().unwrap();
+            assert_eq!(retry.downloaded, ["chapters/ch1.tex"]);
+            assert_eq!(read(&mirror.root().join("chapters/ch1.tex")).as_deref(), Some("ch1-v2"));
+        }
+    }
+
+    // 2. Persistent stat or sha256sum failure fails pull and recovers cleanly once cleared.
+    for tool in ["stat", "sha256sum"] {
+        let directory = TempDir::new(&format!("r14l-15-{tool}"));
+        let remote = directory.join("remote");
+        let shims = directory.join("shims");
+        std::fs::create_dir_all(&shims).unwrap();
+        write(&remote.join("main.tex"), "v1");
+        let ssh = directory.join("ssh-shim");
+        write_test_executable(
+            &ssh,
+            &format!(
+                "#!/bin/sh\nfor a do cmd=$a; done\nPATH={}:$PATH exec /bin/sh -c \"exec $cmd\"\n",
+                SshClient::quote(shims.to_str().unwrap())
+            ),
+            0o700,
+        );
+        let mut client = SshClient::new(SshConnection::new("lab", "lab", None, None, None));
+        client.ssh_executable = ssh;
+        client.control_directory = None;
+        let client = transport(client);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+            &directory.join("store"),
+        )
+        .unwrap();
+        let sync = RemoteSync::new(mirror.clone(), client, None);
+        sync.pull().unwrap();
+
+        write(&remote.join("main.tex"), "v2");
+        let shim = shims.join(tool);
+        let script = if tool == "stat" {
+            "#!/bin/sh\ncase \" $* \" in *main.tex*) echo 'stat: I/O error' >&2; exit 1 ;; esac\nexec /usr/bin/stat \"$@\"\n"
+        } else {
+            "#!/bin/sh\nexit 1\n"
+        };
+        write_test_executable(&shim, script, 0o700);
+        assert!(sync.pull().is_err(), "failing {tool} must fail pull");
+        assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("v1"));
+        std::fs::remove_file(&shim).unwrap();
+        let retry = sync.pull().unwrap();
+        assert_eq!(retry.downloaded, ["main.tex"]);
+        assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("v2"));
+    }
+}
+
+/// R14L-16: Save As validation, symlink traversal refusal in push_paths,
+/// reporting excluded paths, and catching drifted device bytes when local
+/// matches manifest.
+#[cfg(unix)]
+#[test]
+fn r14l_16_save_as_validation_and_push_paths_verification() {
+    let directory = TempDir::new("r14l-16-save-as");
+    let remote = directory.join("remote");
+    let outside = directory.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    write(&remote.join("other.tex"), "v1");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+
+    // validate_save_as rejects excluded, unsafe, dirs, symlinks, and oversized destinations.
+    std::fs::create_dir_all(mirror.root().join("dir")).unwrap();
+    std::os::unix::fs::symlink(&outside, mirror.root().join("link")).unwrap();
+    for bad in ["../new.tex", "venv/new.tex", ".git/config", "dir", "link", "link/new.tex", "bad\nname.tex"] {
+        assert!(sync.validate_save_as(bad, 10).is_err(), "{bad}");
+    }
+    assert!(sync.validate_save_as("large.tex", RemoteSyncRules::MAXIMUM_FILE_SIZE).is_err());
+    sync.validate_save_as("dir/new.tex", 10).unwrap();
+
+    // push_paths reports excluded paths in report.failed instead of silent default report.
+    write(&mirror.root().join("venv/new.tex"), "saved in venv");
+    let venv_report = sync.push_paths(&["venv/new.tex".into()]).unwrap();
+    assert!(venv_report.failed.contains(&"venv/new.tex".to_string()), "{venv_report:?}");
+    assert!(venv_report.is_partial());
+
+    // push_paths fails when contained_url rejects symlink traversal while raw path exists.
+    write(&mirror.root().join("link/new.tex"), "via symlink");
+    assert!(sync.push_paths(&["link/new.tex".into()]).is_err());
+
+    // push_paths verifies unchanged-vs-manifest files and detects remote drift.
+    write(&remote.join("other.tex"), "v2-device-edit");
+    write(&mirror.root().join("other.tex"), "v1");
+    assert!(sync.push_paths(&["other.tex".into()]).is_err());
+
+    // verify_saved_as surfaces conflicts (status 2) and verifies device bytes.
+    write(&mirror.root().join("other.tex"), "local-edit");
+    let conflict = sync.push_paths(&["other.tex".into()]).unwrap();
+    assert!(conflict.conflicts.contains(&"other.tex".to_string()));
+    let err = sync.verify_saved_as("other.tex", b"local-edit", &conflict).unwrap_err();
+    assert!(matches!(err, remote_core::SshError::Remote { status: 2, .. }), "{err:?}");
+
+    write(&mirror.root().join("new.tex"), "copy");
+    let report = sync.push_paths(&["new.tex".into()]).unwrap();
+    sync.verify_saved_as("new.tex", b"copy", &report).unwrap();
+    write(&remote.join("new.tex"), "drifted");
+    assert!(sync.verify_saved_as("new.tex", b"copy", &report).is_err());
+}
+
+/// R14L-17 & R14L-26: duplicate_entry preserves replaced_outputs rollback
+/// protection, and multi-stage RemoteBuildExecutor preserves Stage 0's
+/// pre-build baseline across later stages.
+#[cfg(unix)]
+#[test]
+fn r14l_17_and_26_duplicate_and_multistage_preserve_pdf_rollback_protection() {
+    use build_core::{
+        BuildID, BuildProcessCommand, BuildProcessExecuting, BuildProcessRequest,
+        EnvironmentPolicy, LoginShellCommandPlan, ShellAuthority, ShellAuthoritySource,
+        WorkingDirectoryPolicy,
+    };
+    use std::sync::Arc;
+
+    let directory = TempDir::new("r14l-17-26-rollback");
+    let remote = directory.join("remote");
+    write(&remote.join("main.pdf"), "%PDF-preexisting-H1");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = Arc::new(RemoteSync::new(mirror.clone(), client, None));
+    sync.pull().unwrap();
+
+    let executor = RemoteBuildExecutor::new(sync.clone());
+    executor.set_outputs(vec!["main.pdf".into()], Some("main.pdf".into()));
+    let run_stage = |build_id: &str, stage_index: usize, cmd: &str| {
+        let req = BuildProcessRequest {
+            build_id: BuildID { raw_value: build_id.into() },
+            stage_index,
+            command: BuildProcessCommand::LoginShell(
+                LoginShellCommandPlan::new(
+                    "/bin/sh",
+                    cmd,
+                    WorkingDirectoryPolicy::ProjectRoot,
+                    EnvironmentPolicy::Inherit { overrides: HashMap::new() },
+                    ShellAuthority {
+                        source: ShellAuthoritySource::BuiltIn,
+                        approved_by_user: true,
+                        disclosure: String::new(),
+                    },
+                )
+                .unwrap(),
+            ),
+            project_root: mirror.root(),
+            source_directory: mirror.root(),
+        };
+        executor.execute(&req, &mut |_| {}).unwrap()
+    };
+
+    // Multi-stage build: Stage 0 writes H2, Stage 1 fails writing H3.
+    assert_eq!(run_stage("b1", 0, "printf '%s' '%PDF-stage0-H2' > main.pdf; exit 0").exit_code, 0);
+    assert_eq!(run_stage("b1", 1, "printf '%s' '%PDF-stage1-H3' > main.pdf; exit 1").exit_code, 1);
+    // BuildOrchestrator restores H1 locally: push() must NOT overwrite device H3 with H1.
+    write(&mirror.root().join("main.pdf"), "%PDF-preexisting-H1");
+    assert!(sync.push().unwrap().uploaded.is_empty());
+    assert_eq!(read(&remote.join("main.pdf")).as_deref(), Some("%PDF-stage1-H3"));
+
+    // Duplicating the rolled-back PDF copies replaced_outputs and persists it.
+    sync.duplicate_entry("main.pdf", "main copy.pdf").unwrap();
+    assert_eq!(read(&remote.join("main copy.pdf")).as_deref(), Some("%PDF-stage1-H3"));
+    assert_eq!(read(&mirror.root().join("main copy.pdf")).as_deref(), Some("%PDF-preexisting-H1"));
+    assert!(sync.push().unwrap().uploaded.is_empty());
+    assert_eq!(read(&remote.join("main copy.pdf")).as_deref(), Some("%PDF-stage1-H3"));
+
+    // Survives relaunch as well.
+    let reloaded = RemoteSync::new(mirror.clone(), local_shell_client(&directory), None);
+    assert!(reloaded.push().unwrap().uploaded.is_empty());
+    assert_eq!(read(&remote.join("main copy.pdf")).as_deref(), Some("%PDF-stage1-H3"));
+}
+
+/// R14L-18: create_file and duplicate_entry fail with AlreadyExists instead of
+/// clobbering files created concurrently while SSH is in flight.
+#[cfg(unix)]
+#[test]
+fn r14l_18_create_file_and_duplicate_do_not_clobber_concurrent_local_files() {
+    use std::sync::Arc;
+    struct ConcurrentCreator(PathBuf, &'static str);
+    impl MirrorWriteGate for ConcurrentCreator {
+        fn begin_sync_commit(&self) {
+            write(&self.0, self.1);
+        }
+        fn end_sync_commit(&self) {}
+    }
+
+    // create_file
+    {
+        let directory = TempDir::new("r14l-18-create");
+        let remote = directory.join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        let client = local_shell_client(&directory);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+            &directory.join("store"),
+        )
+        .unwrap();
+        let target = mirror.root().join("new.tex");
+        let sync = RemoteSync::new(
+            mirror,
+            client,
+            Some(Arc::new(ConcurrentCreator(target.clone(), "IMPORTANT DRAFT"))),
+        );
+        assert!(sync.create_file("new.tex").is_err());
+        assert_eq!(read(&target).as_deref(), Some("IMPORTANT DRAFT"));
+    }
+
+    // duplicate_entry
+    {
+        let directory = TempDir::new("r14l-18-dup");
+        let remote = directory.join("remote");
+        write(&remote.join("a.tex"), "original");
+        let client = local_shell_client(&directory);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+            &directory.join("store"),
+        )
+        .unwrap();
+        let target = mirror.root().join("a copy.tex");
+        let sync = RemoteSync::new(mirror.clone(), client.clone(), None);
+        sync.pull().unwrap();
+        let sync_gated = RemoteSync::new(
+            mirror,
+            client,
+            Some(Arc::new(ConcurrentCreator(target.clone(), "IMPORTANT CONCURRENT COPY"))),
+        );
+        assert!(sync_gated.duplicate_entry("a.tex", "a copy.tex").is_err());
+        assert_eq!(read(&target).as_deref(), Some("IMPORTANT CONCURRENT COPY"));
+    }
+}
+
+/// R14L-19 & R14L-24: leading-dash folders work for trash/replace, unreadable
+/// remote subdirs refuse trash instead of masking find errors, device-present
+/// symlinks and >=50MB files can be trashed, and 0555 local subdirs fail
+/// before SSH trash so the mirror is never left half-deleted.
+#[cfg(unix)]
+#[test]
+fn r14l_19_and_24_dash_folders_unreadable_subdirs_and_unmanifested_trash() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Leading-dash folder trash & move-replace.
+    {
+        let directory = TempDir::new("r14l-19-dash");
+        let remote = directory.join("remote");
+        let trash = directory.join("xdg");
+        std::fs::create_dir_all(&trash).unwrap();
+        write(&remote.join("-drafts/main.tex"), "v1");
+        write(&remote.join("-drafts/other.tex"), "v2");
+        write(&remote.join("src.tex"), "incoming");
+        let client = local_shell_client_with_trash(&directory, &trash);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+            &directory.join("store"),
+        )
+        .unwrap();
+        let sync = RemoteSync::new(mirror.clone(), client, None);
+        sync.pull().unwrap();
+
+        sync.trash_entry("-drafts/other.tex", &no_local_trash).unwrap();
+        assert!(!remote.join("-drafts/other.tex").exists());
+        assert!(trash.join("Trash/files/other.tex").is_file());
+
+        sync.move_entry("src.tex", "-drafts/main.tex", Some(&no_local_trash)).unwrap();
+        assert_eq!(read(&remote.join("-drafts/main.tex")).as_deref(), Some("incoming"));
+        assert_eq!(read(&mirror.root().join("-drafts/main.tex")).as_deref(), Some("incoming"));
+        assert!(trash.join("Trash/files/main.tex").is_file());
+    }
+
+    // 2. Unreadable remote subdir inside folder being trashed must fail (exit 18).
+    {
+        let directory = TempDir::new("r14l-19-unreadable-remote");
+        let remote = directory.join("remote");
+        let trash = directory.join("xdg");
+        std::fs::create_dir_all(&trash).unwrap();
+        write(&remote.join("drafts/synced.tex"), "synced");
+        let client = local_shell_client_with_trash(&directory, &trash);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+            &directory.join("store"),
+        )
+        .unwrap();
+        let sync = RemoteSync::new(mirror, client, None);
+        sync.pull().unwrap();
+
+        write(&remote.join("drafts/private/unsynced.tex"), "REMOTE ONLY");
+        let priv_dir = remote.join("drafts/private");
+        std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let is_root = std::fs::read_dir(&priv_dir).is_ok();
+        let res = sync.trash_entry("drafts", &no_local_trash);
+        let _ = std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o755));
+        if !is_root {
+            assert!(res.is_err(), "chmod 000 remote subdir must block trash");
+            assert!(remote.join("drafts/private/unsynced.tex").is_file());
+        }
+    }
+
+    // 3. Device-present symlink and >=50 MB file can be trashed explicitly.
+    {
+        let directory = TempDir::new("r14l-24-unmanifested");
+        let remote = directory.join("remote");
+        let trash = directory.join("xdg");
+        let local_bin = directory.join("local-trash");
+        std::fs::create_dir_all(&trash).unwrap();
+        write(&remote.join("target.tex"), "t");
+        std::os::unix::fs::symlink("target.tex", remote.join("link.tex")).unwrap();
+        write(&remote.join("huge.bin"), "");
+        std::fs::File::options()
+            .write(true)
+            .open(remote.join("huge.bin"))
+            .unwrap()
+            .set_len(RemoteSyncRules::MAXIMUM_FILE_SIZE)
+            .unwrap();
+        let client = local_shell_client_with_trash(&directory, &trash);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+            &directory.join("store"),
+        )
+        .unwrap();
+        let sync = RemoteSync::new(mirror.clone(), client, None);
+        sync.pull().unwrap();
+
+        // Both sides have symlink and oversized file.
+        std::os::unix::fs::symlink("target.tex", mirror.root().join("link.tex")).unwrap();
+        write(&mirror.root().join("huge.bin"), "");
+        std::fs::File::options()
+            .write(true)
+            .open(mirror.root().join("huge.bin"))
+            .unwrap()
+            .set_len(RemoteSyncRules::MAXIMUM_FILE_SIZE)
+            .unwrap();
+
+        let taken = Mutex::new(Vec::new());
+        sync.trash_entry("link.tex", &|urls| trash_into(&local_bin, &taken, urls)).unwrap();
+        assert!(std::fs::symlink_metadata(remote.join("link.tex")).is_err());
+        assert!(std::fs::symlink_metadata(mirror.root().join("link.tex")).is_err());
+
+        sync.trash_entry("huge.bin", &|urls| trash_into(&local_bin, &taken, urls)).unwrap();
+        assert!(!remote.join("huge.bin").exists());
+        assert!(!mirror.root().join("huge.bin").exists());
+
+        // Still refuses trashing an unsynced < 50 MB collaborator file on the device.
+        write(&remote.join("collab.tex"), "unsynced collaborator work");
+        assert!(sync.trash_entry("collab.tex", &no_local_trash).is_err());
+        assert_eq!(read(&remote.join("collab.tex")).as_deref(), Some("unsynced collaborator work"));
+    }
+
+    // 4. 0555 local subdir fails displacement_baseline BEFORE SSH runs so remote and mirror stay intact.
+    {
+        let directory = TempDir::new("r14l-24-ro-subdir");
+        let remote = directory.join("remote");
+        let trash = directory.join("xdg");
+        std::fs::create_dir_all(&trash).unwrap();
+        write(&remote.join("drafts/a.tex"), "a");
+        write(&remote.join("drafts/ro/b.tex"), "b");
+        let client = local_shell_client_with_trash(&directory, &trash);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+            &directory.join("store"),
+        )
+        .unwrap();
+        let sync = RemoteSync::new(mirror.clone(), client, None);
+        sync.pull().unwrap();
+
+        let ro = mirror.root().join("drafts/ro");
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let is_root = std::fs::write(ro.join(".probe"), "").is_ok();
+        let _ = std::fs::remove_file(ro.join(".probe"));
+        let res = sync.trash_entry("drafts", &no_local_trash);
+        let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755));
+        if !is_root {
+            assert!(res.is_err());
+            assert!(remote.join("drafts/a.tex").is_file(), "remote must stay intact");
+            assert!(mirror.root().join("drafts/a.tex").is_file(), "mirror must not be half-deleted");
+            assert!(mirror.root().join("drafts/ro/b.tex").is_file());
+        }
+    }
+}
+
+/// R14L-20: resolve("Take Remote") drops local_cache before re-hashing and
+/// re-verifies local_unhashable so same-mtime edits and arriving symlinks are
+/// not overwritten.
+#[cfg(unix)]
+#[test]
+fn r14l_20_resolve_take_remote_rehashes_and_checks_unhashable() {
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    // 1. Concurrent same-size same-mtime edit during download must abort resolve.
+    {
+        struct SameMtimeEdit {
+            path: PathBuf,
+            mtime: SystemTime,
+        }
+        impl MirrorWriteGate for SameMtimeEdit {
+            fn begin_sync_commit(&self) {
+                write(&self.path, "EDIT!");
+                std::fs::File::options()
+                    .write(true)
+                    .open(&self.path)
+                    .unwrap()
+                    .set_modified(self.mtime)
+                    .unwrap();
+            }
+            fn end_sync_commit(&self) {}
+        }
+        let directory = TempDir::new("r14l-20-cache");
+        let remote = directory.join("remote");
+        write(&remote.join("main.tex"), "base1");
+        let client = local_shell_client(&directory);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+            &directory.join("store"),
+        )
+        .unwrap();
+        let file = mirror.root().join("main.tex");
+        let old_time = SystemTime::now() - Duration::from_secs(10);
+        let sync = RemoteSync::new(mirror.clone(), client.clone(), None);
+        sync.pull().unwrap();
+        write(&remote.join("main.tex"), "devc1");
+        write(&file, "locl1");
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(old_time).unwrap();
+
+        let sync2 = RemoteSync::new(
+            mirror,
+            client,
+            Some(Arc::new(SameMtimeEdit { path: file.clone(), mtime: old_time })),
+        );
+        assert!(sync2.resolve("main.tex", false).is_err());
+        assert_eq!(read(&file).as_deref(), Some("EDIT!"));
+    }
+
+    // 2. Arriving symlink when mine == None must abort resolve.
+    {
+        struct ArrivingSymlink(PathBuf);
+        impl MirrorWriteGate for ArrivingSymlink {
+            fn begin_sync_commit(&self) {
+                let _ = std::os::unix::fs::symlink("/nonexistent/user-link", &self.0);
+            }
+            fn end_sync_commit(&self) {}
+        }
+        let directory = TempDir::new("r14l-20-symlink");
+        let remote = directory.join("remote");
+        write(&remote.join("main.tex"), "remote-v2");
+        let client = local_shell_client(&directory);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+            &directory.join("store"),
+        )
+        .unwrap();
+        let file = mirror.root().join("main.tex");
+        let sync = RemoteSync::new(
+            mirror,
+            client,
+            Some(Arc::new(ArrivingSymlink(file.clone()))),
+        );
+        assert!(sync.resolve("main.tex", false).is_err());
+        assert!(std::fs::symlink_metadata(&file).unwrap().file_type().is_symlink());
+    }
+}
+
+/// R14W-15: a local regular file blocking a non-empty remote directory records
+/// a per-file failure, continues syncing remaining files, and saves manifest.json.
+#[cfg(unix)]
+#[test]
+fn r14w_15_blocking_local_file_does_not_abort_pull_or_drop_manifest() {
+    let directory = TempDir::new("r14w-15-blocking-file");
+    let remote = directory.join("remote");
+    write(&remote.join("a_first.tex"), "first");
+    write(&remote.join("notes/a.tex"), "nested");
+    write(&remote.join("z_last.tex"), "last");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    write(&mirror.root().join("notes"), "local file");
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    let report = sync.pull().unwrap();
+    assert!(report.downloaded.contains(&"a_first.tex".to_string()), "{report:?}");
+    assert!(report.downloaded.contains(&"z_last.tex".to_string()), "{report:?}");
+    assert!(report.failed.contains(&"notes/a.tex".to_string()), "{report:?}");
+    assert!(mirror.manifest_path().exists(), "manifest.json must be saved");
+    assert_eq!(read(&mirror.root().join("notes")).as_deref(), Some("local file"));
+
+    // Symlink redirection aborts pull with a containment error, yet persists
+    // manifest.json for earlier applied downloads before returning Err.
+    let outside = directory.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    write(&remote.join("a_new.tex"), "applied first");
+    write(&remote.join("link/b.tex"), "redirected");
+    std::os::unix::fs::symlink(&outside, mirror.root().join("link")).unwrap();
+    let err = sync.pull().unwrap_err();
+    assert!(err.to_string().contains("not inside the project folder"), "{err}");
+    let saved_manifest: HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(mirror.manifest_path()).unwrap()).unwrap();
+    assert!(saved_manifest.contains_key("a_new.tex"), "already-applied download must be persisted in manifest.json");
+}
+
+/// R14W-04: pull() deletes a removed file even when hard-linked to a surviving
+/// sibling in the same folder (nlink > 1 must not trigger case-rename).
+#[cfg(unix)]
+#[test]
+fn r14w_04_hard_linked_sibling_is_not_treated_as_case_rename() {
+    let directory = TempDir::new("r14w-04-hardlink");
+    let remote = directory.join("remote");
+    write(&remote.join("a.tex"), "shared");
+    write(&remote.join("b.tex"), "shared");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    // Replace mirror/b.tex with a hard link to mirror/a.tex (same inode, nlink=2).
+    std::fs::remove_file(mirror.root().join("b.tex")).unwrap();
+    std::fs::hard_link(mirror.root().join("a.tex"), mirror.root().join("b.tex")).unwrap();
+    std::fs::remove_file(remote.join("a.tex")).unwrap();
+    let report = sync.pull().unwrap();
+    assert_eq!(report.deleted, ["a.tex"]);
+    assert!(!mirror.root().join("a.tex").exists());
+    assert_eq!(read(&mirror.root().join("b.tex")).as_deref(), Some("shared"));
 }

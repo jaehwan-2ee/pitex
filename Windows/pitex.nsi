@@ -62,37 +62,47 @@ RequestExecutionLevel user
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-Section "Install"
-  ; Refuse to overwrite this install tree while another instance of it is still
-  ; running; otherwise File /r replaces unlocked files before failing on the
-  ; locked executable, leaving a mixed-version tree.
-  checkRunning:
-  StrCpy $0 "$INSTDIR\bin\${BINARY}"
-  System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_INSTALL_EXE", t r0)'
-  nsExec::ExecToStack 'powershell -NoProfile -Command "if (-not $$env:PITEX_INSTALL_EXE) { exit 2 }; if (Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $$_.ExecutablePath -eq $$env:PITEX_INSTALL_EXE }) { exit 3 }; exit 0"'
-  Pop $0
-  Pop $1
-  ${If} $0 == "3"
-    MessageBox MB_ICONSTOP "Close ${NAME} before installing it." /SD IDOK
-    SetErrorLevel 1
-    Quit
-  ${ElseIf} $0 != "0"
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Could not check whether ${NAME} is running. Retry the check or cancel setup." /SD IDCANCEL IDRETRY checkRunning
-    SetErrorLevel 1
-    Quit
+!macro ResolvePowerShell OUT
+  ${If} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    StrCpy ${OUT} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  ${Else}
+    StrCpy ${OUT} "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
   ${EndIf}
-  ; Delete the files the installed bundle listed and this one dropped, so a
-  ; module an older release shipped is not loaded by this one. Names that
-  ; leave $INSTDIR are ignored; paths reach PowerShell through the environment.
-  ; The command sits in NSIS single quotes, so `\` and `/` are spelled as
-  ; character codes and split with String.Split, not the regex `-split`.
+!macroend
+
+Section "Install"
+  ; Refuse to overwrite this install tree while any executable under its bin\
+  ; folder is still running (pitex.exe, pitex-preview.exe, gspawn helpers);
+  ; otherwise File /r replaces unlocked files before failing on a locked one.
+  ; Skip the check on a fresh install where $INSTDIR\bin does not exist yet.
+  ${If} ${FileExists} "$INSTDIR\bin\*.*"
+    !insertmacro ResolvePowerShell $R0
+    StrCpy $0 "$INSTDIR\bin"
+    System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_INSTALL_BIN", t r0)'
+    nsExec::ExecToStack '"$R0" -NoProfile -Command "if (-not $$env:PITEX_INSTALL_BIN) { exit 2 }; $$dir = $$env:PITEX_INSTALL_BIN.Replace([char]47, [char]92).TrimEnd([char]92) + [char]92; if (Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.Replace([char]47, [char]92).StartsWith($$dir, [StringComparison]::OrdinalIgnoreCase) }) { exit 3 }; exit 0"'
+    Pop $0
+    Pop $1
+    ${If} $0 == "3"
+      MessageBox MB_ICONSTOP "Close ${NAME} before installing it." /SD IDOK
+      SetErrorLevel 1
+      Quit
+    ${ElseIf} $0 != "0"
+      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "Could not check whether ${NAME} is running. Close ${NAME} if it is open, then choose OK to install it." /SD IDCANCEL IDOK installChecked
+      SetErrorLevel 1
+      Quit
+    ${EndIf}
+  ${EndIf}
+  installChecked:
+  ; Snapshot the previous release's file list before extraction so we only
+  ; prune obsolete files and empty directories after File /r succeeds; a failed
+  ; extraction then leaves the prior install intact.
   InitPluginsDir
-  File "/oname=$PLUGINSDIR\installed-files.txt" "dist\${ZIPROOT}\installed-files.txt"
-  System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_INSTALL_DIR", t "$INSTDIR")'
-  System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_NEW_LIST", t "$PLUGINSDIR\installed-files.txt")'
-  nsExec::ExecToStack 'powershell -NoProfile -Command "$$old = Join-Path $$env:PITEX_INSTALL_DIR installed-files.txt; if (-not (Test-Path -LiteralPath $$old)) { exit 0 }; $$keep = @{}; foreach ($$n in Get-Content -LiteralPath $$env:PITEX_NEW_LIST) { $$keep[$$n.ToLowerInvariant()] = $$true }; foreach ($$n in Get-Content -LiteralPath $$old) { if (-not $$n -or $$keep.ContainsKey($$n.ToLowerInvariant()) -or [IO.Path]::IsPathRooted($$n) -or ($$n.Split([char[]](92, 47)) -contains [string]::new([char]46, 2))) { continue }; Remove-Item -LiteralPath (Join-Path $$env:PITEX_INSTALL_DIR $$n) -Force -ErrorAction SilentlyContinue }"'
-  Pop $0
-  Pop $1
+  Delete "$PLUGINSDIR\old-installed-files.txt"
+  ${If} ${FileExists} "$INSTDIR\installed-files.txt"
+    StrCpy $0 "$INSTDIR\installed-files.txt"
+    StrCpy $1 "$PLUGINSDIR\old-installed-files.txt"
+    System::Call 'kernel32::CopyFile(t r0, t r1, i 0)'
+  ${EndIf}
   SetOutPath "$INSTDIR"
   ; A locked file must fail the install instead of relaunching a partial copy.
   ClearErrors
@@ -100,6 +110,23 @@ Section "Install"
   ${If} ${Errors}
     SetErrorLevel 1
     Quit
+  ${EndIf}
+  ; Delete the files the installed bundle listed and this one dropped, plus any
+  ; directories emptied by that prune. Names that leave $INSTDIR are ignored;
+  ; paths reach PowerShell through the environment. The command sits in NSIS
+  ; single quotes, so `\` and `/` are spelled as character codes and split with
+  ; String.Split, not the regex `-split`.
+  ${If} ${FileExists} "$PLUGINSDIR\old-installed-files.txt"
+    !insertmacro ResolvePowerShell $R0
+    StrCpy $0 "$INSTDIR"
+    System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_INSTALL_DIR", t r0)'
+    StrCpy $0 "$PLUGINSDIR\old-installed-files.txt"
+    System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_OLD_LIST", t r0)'
+    StrCpy $0 "$INSTDIR\installed-files.txt"
+    System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_NEW_LIST", t r0)'
+    nsExec::ExecToStack '"$R0" -NoProfile -Command "$$o=$$env:PITEX_OLD_LIST;$$l=$$env:PITEX_NEW_LIST;$$i=$$env:PITEX_INSTALL_DIR;if(!$$i -or ![IO.File]::Exists($$o) -or ![IO.File]::Exists($$l)){exit 0};$$P=[IO.Path];$$s=[char[]](92,47);$$p=$$P::GetFullPath($$i).TrimEnd($$s)+$$P::DirectorySeparatorChar;$$k=@{};[IO.File]::ReadAllLines($$l)|%{$$k[$$_.Replace([char]47,[char]92).ToLowerInvariant()]=1};$$ds=@{};[IO.File]::ReadAllLines($$o)|%{if(!$$_ -or $$k[$$_.Replace([char]47,[char]92).ToLowerInvariant()] -or $$P::IsPathRooted($$_) -or ($$_.Split($$s) -contains [string]::new([char]46,2))){return};$$t=Join-Path $$p $$_;Remove-Item -LiteralPath $$t -Force -ErrorAction SilentlyContinue;for($$d=$$P::GetDirectoryName($$t);$$d -and $$d.StartsWith($$p,[StringComparison]::OrdinalIgnoreCase);$$d=$$P::GetDirectoryName($$d)){$$ds[$$d]=1}};$$ds.Keys|Sort-Object Length -Descending|%{try{[IO.Directory]::Delete($$_,$$false)}catch{}}"'
+    Pop $0
+    Pop $1
   ${EndIf}
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateDirectory "$SMPROGRAMS\${NAME}"
@@ -131,7 +158,7 @@ SectionEnd
 
 ; The copied tree, one Delete per file. RMDir runs only when the
 ; directory is empty, so a file the installer did not copy stays.
-!system 'node uninstall-files.mjs "dist\${ZIPROOT}" > uninstall-files.nsh'
+!system 'node uninstall-files.mjs "dist\${ZIPROOT}" > uninstall-files.nsh' = 0
 
 ; The app's default-editor buttons point HKCU\Software\Classes\<ext> at
 ; ${PROGID}<ext> and give that ProgID an open command for the running exe.
@@ -152,20 +179,23 @@ SectionEnd
 !macroend
 
 Section "Uninstall"
-  ; This install's executable holds its files. Other copies of ${BINARY}
-  ; are a different process and are left running. The path reaches
+  ; Any running executable under this install's bin\ holds its files. Other
+  ; copies are a different install and are left running. The path reaches
   ; PowerShell through the environment, never as script text.
-  StrCpy $0 "$INSTDIR\bin\${BINARY}"
-  System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_UNINSTALL_EXE", t r0)'
-  nsExec::ExecToStack 'powershell -NoProfile -Command "if (-not $$env:PITEX_UNINSTALL_EXE) { exit 2 }; if (Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $$_.ExecutablePath -eq $$env:PITEX_UNINSTALL_EXE }) { exit 3 }; exit 0"'
-  Pop $0
-  Pop $1
-  ${If} $0 == "3"
-    MessageBox MB_ICONSTOP "Close ${NAME} before uninstalling it."
-    Abort
-  ${ElseIf} $0 != "0"
-    MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "Could not check whether ${NAME} is running. Close ${NAME} if it is open, then choose OK to uninstall it." /SD IDCANCEL IDOK checked
-    Abort
+  ${If} ${FileExists} "$INSTDIR\bin\*.*"
+    !insertmacro ResolvePowerShell $R0
+    StrCpy $0 "$INSTDIR\bin"
+    System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_UNINSTALL_BIN", t r0)'
+    nsExec::ExecToStack '"$R0" -NoProfile -Command "if (-not $$env:PITEX_UNINSTALL_BIN) { exit 2 }; $$dir = $$env:PITEX_UNINSTALL_BIN.Replace([char]47, [char]92).TrimEnd([char]92) + [char]92; if (Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.Replace([char]47, [char]92).StartsWith($$dir, [StringComparison]::OrdinalIgnoreCase) }) { exit 3 }; exit 0"'
+    Pop $0
+    Pop $1
+    ${If} $0 == "3"
+      MessageBox MB_ICONSTOP "Close ${NAME} before uninstalling it."
+      Abort
+    ${ElseIf} $0 != "0"
+      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "Could not check whether ${NAME} is running. Close ${NAME} if it is open, then choose OK to uninstall it." /SD IDCANCEL IDOK checked
+      Abort
+    ${EndIf}
   ${EndIf}
   checked:
   !insertmacro RemoveOwnedAssociation ".tex"

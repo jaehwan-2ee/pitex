@@ -301,11 +301,17 @@ fn a_failed_build_keeps_its_output() {
     assert!(!log.starts_with('\n') && !log.contains("BrokenFirst"), "{log:?}");
 }
 
-/// R12M-10: LaTeX runs again until its references are right; what an earlier
-/// run said and the last one did not is no longer listed.
+/// R12M-10 + R14L-10: latexmk runs again until its references are right; what
+/// an earlier pass of the same rule said and the last one did not is no longer
+/// listed. (An arbitrary shell loop without `Run number` passes does not drop
+/// earlier issues because it may be building distinct papers.)
 fn a_failed_build_lists_the_issues_of_its_last_run() {
-    let run = "echo 'This is pdfTeX, Version 3.14'; echo '(./main.tex'; echo \"./main.tex:$line: Undefined.\"; echo ')'; echo 'Transcript written on main.log.'";
-    let mut fx = Fixture::open("last-run", "main.tex", &format!("for line in 4 3; do {run}; done; exit 12"));
+    let run = "echo \"Run number $pass of rule 'pdflatex'\"; echo 'This is pdfTeX, Version 3.14'; echo '(./main.tex'; echo \"./main.tex:$line: Undefined.\"; echo ')'; echo 'Transcript written on main.log.'";
+    let mut fx = Fixture::open(
+        "last-run",
+        "main.tex",
+        &format!("pass=0; for line in 4 3; do pass=$((pass + 1)); {run}; done; exit 12"),
+    );
     fx.model.start_build(&fx.store, "en");
     let _ = fx.finish_next();
     assert!(matches!(fx.model.build_state, WorkspaceBuildState::Failed(_)));

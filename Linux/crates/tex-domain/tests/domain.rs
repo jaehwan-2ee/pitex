@@ -102,6 +102,48 @@ fn relative_path_normalization() {
     );
 }
 
+/// R14W-35: NTFS limits components to 255 UTF-16 code units, while Unix limits
+/// them to 255 UTF-8 bytes.
+#[test]
+fn component_length_limit_matches_platform_units() {
+    // 84 Hangul syllables + ".tex" = 88 UTF-16 code units, 256 UTF-8 bytes.
+    let hangul_84 = format!("{}.tex", "가".repeat(84));
+    assert_eq!(hangul_84.encode_utf16().count(), 88);
+    assert_eq!(hangul_84.len(), 256);
+
+    // 251 Hangul syllables + ".tex" = 255 UTF-16 code units; 252 = 256 UTF-16 units.
+    let hangul_251 = format!("{}.tex", "가".repeat(251));
+    let hangul_252 = format!("{}.tex", "가".repeat(252));
+    // Surrogate pairs count as 2 UTF-16 code units each.
+    let emoji_127 = "\u{1F600}".repeat(127); // 254 UTF-16 units, 508 UTF-8 bytes
+    let emoji_128 = "\u{1F600}".repeat(128); // 256 UTF-16 units, 512 UTF-8 bytes
+
+    if cfg!(windows) {
+        assert!(!NormalizedRelativePath::component_too_long(&hangul_84));
+        assert_eq!(NormalizedRelativePath::new(&hangul_84).unwrap().raw_value(), hangul_84);
+        assert!(!NormalizedRelativePath::component_too_long(&hangul_251));
+        assert!(NormalizedRelativePath::new(&hangul_251).is_ok());
+        assert!(NormalizedRelativePath::component_too_long(&hangul_252));
+        assert_eq!(
+            NormalizedRelativePath::new(&hangul_252),
+            Err(TexDomainValidationError::PathComponentTooLong { maximum: 255 })
+        );
+        assert!(!NormalizedRelativePath::component_too_long(&emoji_127));
+        assert!(NormalizedRelativePath::component_too_long(&emoji_128));
+    } else {
+        assert!(NormalizedRelativePath::component_too_long(&hangul_84));
+        assert_eq!(
+            NormalizedRelativePath::new(&hangul_84),
+            Err(TexDomainValidationError::PathComponentTooLong { maximum: 255 })
+        );
+        let hangul_83 = format!("{}.tex", "가".repeat(83)); // 253 UTF-8 bytes
+        assert!(!NormalizedRelativePath::component_too_long(&hangul_83));
+        assert_eq!(NormalizedRelativePath::new(&hangul_83).unwrap().raw_value(), hangul_83);
+        assert!(NormalizedRelativePath::component_too_long(&emoji_127));
+        assert!(NormalizedRelativePath::component_too_long(&emoji_128));
+    }
+}
+
 #[test]
 fn ordering_matches_swift_comparable() {
     let a = StableDocumentID::new("a").unwrap();
