@@ -291,5 +291,31 @@ mod runtime_tests {
         assert_eq!(plan.updates.len(), 1);
         assert_eq!(plan.updates[0].updated_text, "\\input{chapters/overview}\n\\input{chapters/overview}\n");
         assert!(plan.unwritable.is_empty());
+
+        for name in ["COM¹", "com².tex", "COM³.aux", "Lpt¹", "LPT².tex", "lpt³.aux"] {
+            assert!(validate_entry_name(name).is_err(), "{name}");
+        }
+        assert_eq!(validate_entry_name("plot².tex").unwrap(), "plot².tex");
+    }
+
+    #[test]
+    fn renaming_a_chapter_keeps_references_to_a_distinct_directory_entry() {
+        use pitex_shell::workspace_ops::*;
+        let runtime = RuntimeDirectory::new();
+        let root = &runtime.0;
+        let old = create_new_file(root, "K.tex", root).unwrap();
+        let other = create_new_file(root, "K.tex", root).unwrap();
+        std::fs::write(&old, "one").unwrap();
+        std::fs::write(&other, "two").unwrap();
+        let renamed = rename_entry(&old, "renamed.tex", root).unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"two");
+        assert_eq!(std::fs::read(&renamed).unwrap(), b"one");
+        let plan = plan_reference_updates(
+            &[(old, renamed)],
+            root,
+            &[(root.join("main.tex"), "\\input{K}\n\\input{K}\n".into())],
+        );
+        assert_eq!(plan.updates.len(), 1);
+        assert_eq!(plan.updates[0].updated_text, "\\input{K}\n\\input{renamed}\n");
     }
 }

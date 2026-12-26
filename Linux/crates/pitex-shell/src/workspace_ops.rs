@@ -479,13 +479,7 @@ pub fn validate_entry_name(raw: &str) -> Result<String, WorkspaceOpError> {
                 "\"{trimmed}\" contains characters Windows does not allow."
             )));
         }
-        let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase();
-        if matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL"
-                | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-                | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-        ) {
+        if remote_core::RemoteSyncRules::is_reserved_windows_name(trimmed) {
             return Err(WorkspaceOpError::InvalidName(format!(
                 "\"{trimmed}\" is a reserved Windows filename."
             )));
@@ -764,8 +758,7 @@ pub fn entry_stamp(path: &Path) -> Option<EntryStamp> {
     })
 }
 
-/// Paths that name one entry on this platform's file systems: NTFS folds
-/// case, ext4 does not.
+/// A conservative collision check for proposed batch destinations.
 fn collision_key(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -860,26 +853,15 @@ pub fn commit_destination(
 /// A hidden name beside `dest` for an incoming item that is not in place
 /// yet. SSH projects never sync `.pitex-*.tmp` names.
 fn staging_name(dest: &Path) -> PathBuf {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let mut n = 0usize;
-    loop {
-        let candidate = parent.join(format!(".pitex-incoming-{}-{n}.tmp", std::process::id()));
-        if std::fs::symlink_metadata(&candidate).is_err() {
-            return candidate;
-        }
-        n += 1;
-    }
+    dest.with_file_name(format!(".pitex-incoming-{}.tmp", crate::model::uuid_v4()))
 }
 
-fn remove_entry(path: &Path) {
+fn remove_entry(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => {
-            let _ = std::fs::remove_dir_all(path);
-        }
-        Ok(_) => {
-            let _ = std::fs::remove_file(path);
-        }
-        Err(_) => {}
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -892,14 +874,18 @@ fn replace_staged(
     dest: &Path,
     stage: impl FnOnce(&Path) -> Result<(), WorkspaceOpError>,
     displace: impl FnOnce() -> Result<(), WorkspaceOpError>,
-    unstage: impl FnOnce(&Path),
+    unstage: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<(), WorkspaceOpError> {
     let staged = staging_name(dest);
-    if let Err(error) = stage(&staged).and_then(|()| displace()) {
-        unstage(&staged);
+    stage(&staged)?;
+    if let Err(error) = displace() {
+        unstage(&staged).map_err(|e| WorkspaceOpError::Io(format!(
+            "{error} Could not undo the transfer ({e}). The incoming item is at {}.",
+            staged.display()
+        )))?;
         return Err(error);
     }
-    std::fs::rename(&staged, dest).map_err(|e| {
+    remote_core::rename_noreplace(&staged, dest).map_err(|e| {
         WorkspaceOpError::Io(format!(
             "The replaced {} is in the Trash, but the new item could not take its name ({e}); it is at {}.",
             dest.display(),
@@ -1076,7 +1062,7 @@ pub fn execute_move(
                 return Ok(None);
             };
             let move_to = |to: &Path| {
-                std::fs::rename(&op.source, to)
+                remote_core::rename_noreplace(&op.source, to)
                     .map_err(|e| WorkspaceOpError::Io(format!("Could not move {}: {e}", op.source.display())))
             };
             if replace {
@@ -1084,11 +1070,7 @@ pub fn execute_move(
                     &final_dest,
                     move_to,
                     || trash_existing(&final_dest).map_err(WorkspaceOpError::Io),
-                    |staged| {
-                        if std::fs::symlink_metadata(staged).is_ok() {
-                            let _ = std::fs::rename(staged, &op.source);
-                        }
-                    },
+                    |staged| remote_core::rename_noreplace(staged, &op.source),
                 )?;
             } else {
                 move_to(&final_dest)?;
@@ -1328,8 +1310,14 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<Vec<PathBuf>, Work
 /// A copy that leaves nothing out, or none: what a Replace stages, since
 /// a partial item must not displace a whole one.
 fn copy_complete(from: &Path, to: &Path) -> Result<(), WorkspaceOpError> {
-    let skipped = copy_entry_recursive(from, to)?;
-    skipped_entries_error(&skipped).map_or(Ok(()), Err)
+    let result = copy_entry_recursive(from, to)
+        .and_then(|skipped| skipped_entries_error(&skipped).map_or(Ok(()), Err));
+    if let Err(error) = &result {
+        remove_entry(to).map_err(|e| WorkspaceOpError::Io(format!(
+            "{error} Could not remove the partial copy at {} ({e}).", to.display()
+        )))?;
+    }
+    result
 }
 
 /// The partial outcome of copies that left `skipped` out, if any.
@@ -1691,6 +1679,27 @@ struct FileName {
     bare: bool,
 }
 
+/// A comment consumes its line ending. A blank line begins a paragraph,
+/// so the next word no longer belongs to this input.
+fn input_argument_start(text: &str, at: usize) -> usize {
+    let mut rest = &text[at..];
+    let mut next_line = false;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.starts_with('%') {
+            rest = &rest[rest.find(['\r', '\n']).unwrap_or(rest.len())..];
+        } else if next_line {
+            break;
+        }
+        let Some(line) = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix(['\r', '\n'])) else {
+            break;
+        };
+        rest = line;
+        next_line = true;
+    }
+    text.len() - rest.len()
+}
+
 /// The names `file_command`'s commands read in the text TeX runs, past their
 /// star, options and Beamer overlay. `\input` may go without braces.
 fn file_names(text: &str) -> Vec<FileName> {
@@ -1760,11 +1769,11 @@ fn file_names(text: &str) -> Vec<FileName> {
             let Some(language) = closing(blanks(after), b'{', b'}') else { continue };
             after = language + 1;
         }
-        let group = closing(blanks(after), b'{', b'}');
+        let start = if command == "input" { input_argument_start(text, after) } else { blanks(after) };
+        let group = closing(start, b'{', b'}');
         let argument = match group {
-            Some(end) => blanks(after) + 1..end,
+            Some(end) => start + 1..end,
             None if command == "input" => {
-                let start = run(after, |b| matches!(b, b' ' | b'\t'));
                 let (mut end, mut quoted) = (start, false);
                 while let Some(&byte) = bytes.get(end) {
                     match byte {
@@ -1775,6 +1784,24 @@ fn file_names(text: &str) -> Vec<FileName> {
                         _ => {}
                     }
                     end += 1;
+                }
+                // A comment can join the prefix to a suffix on the next
+                // line. Never rewrite just the literal part of a name.
+                let next = if text.as_bytes().get(end) == Some(&b'%') {
+                    input_argument_start(text, end)
+                } else {
+                    end
+                };
+                match bytes.get(next) {
+                    Some(b'\\') => {
+                        let control = &source[next + 1..letters(next + 1)];
+                        if !matches!(control, "relax" | "par" | "end" | "input") {
+                            continue;
+                        }
+                    }
+                    Some(b'{' | b'}') | None => {}
+                    Some(b) if b.is_ascii_whitespace() => {}
+                    _ => continue,
                 }
                 start..end
             }
@@ -1812,14 +1839,72 @@ fn braced_stem(name: &str) -> Option<(&str, &str)> {
 /// What is left of `path` below `ancestor` (nothing when they are one entry),
 /// comparing names as this platform's file systems do (R12W-13).
 fn path_below(path: &Path, ancestor: &Path) -> Option<PathBuf> {
-    let mut rest = path.components();
-    for part in ancestor.components() {
-        let name = rest.next()?;
-        if name != part && (cfg!(not(windows)) || collision_key(name.as_ref()) != collision_key(part.as_ref())) {
-            return None;
+    if let Ok(tail) = path.strip_prefix(ancestor) {
+        return Some(tail.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let mut rest = path.components();
+        let prefix: PathBuf = rest.by_ref().take(ancestor.components().count()).collect();
+        if windows_name_alias(&prefix, ancestor) {
+            return Some(rest.as_path().to_path_buf());
         }
     }
-    Some(rest.as_path().to_path_buf())
+    None
+}
+
+#[cfg(windows)]
+fn windows_name_alias(candidate: &Path, original: &Path) -> bool {
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Globalization::{CompareStringOrdinal, CSTR_EQUAL},
+        Storage::FileSystem::{
+            FileCaseSensitiveInfo, GetFileInformationByHandleEx, FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        },
+        System::SystemServices::FILE_CS_FLAG_CASE_SENSITIVE_DIR,
+    };
+    let a: Vec<u16> = candidate.as_os_str().encode_wide().collect();
+    let b: Vec<u16> = original.as_os_str().encode_wide().collect();
+    if unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) } != CSTR_EQUAL {
+        return false;
+    }
+    match (build_core::file_identity(candidate), build_core::file_identity(original)) {
+        (Ok(Some(a)), Ok(Some(b))) => return a == b,
+        (Ok(None), Ok(None)) => {}
+        _ => return false,
+    }
+    // The rename removed the old name. Both spellings must have reached
+    // the same parent, and that parent must ignore case.
+    let (Some(parent), Some(other)) = (original.parent(), candidate.parent()) else { return false };
+    if parent != other && !is_same_filesystem_entry(parent, other) {
+        return false;
+    }
+    let Ok(dir) = std::fs::File::options().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(parent) else {
+        return false;
+    };
+    let mut info = FILE_CASE_SENSITIVE_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            dir.as_raw_handle().cast(), FileCaseSensitiveInfo,
+            std::ptr::addr_of_mut!(info).cast(), std::mem::size_of_val(&info) as u32,
+        )
+    };
+    if ok != 0 {
+        return info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR == 0;
+    }
+    // Older file systems may lack FileCaseSensitiveInfo. Require a real
+    // entry in the folder that Windows can open by another spelling.
+    let Ok(mut entries) = std::fs::read_dir(parent) else { return false };
+    entries.find_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        let alternate = if name.bytes().any(|b| b.is_ascii_lowercase()) {
+            name.to_ascii_uppercase()
+        } else {
+            name.to_ascii_lowercase()
+        };
+        (name != alternate).then(|| is_respelling(&entry.path(), &parent.join(alternate)))
+    }).unwrap_or(false)
 }
 
 /// Parses `\graphicspath` declarations in `text` while tracking TeX group
@@ -2144,8 +2229,21 @@ pub fn plan_reference_updates(
     let path_to_idx: std::collections::HashMap<PathBuf, usize> = norm_file_paths
         .iter()
         .enumerate()
-        .map(|(idx, p)| (collision_key(p), idx))
+        .map(|(idx, p)| (p.clone(), idx))
         .collect();
+    let file_index = |path: &Path| {
+        if let Some(&idx) = path_to_idx.get(path) {
+            return Some(idx);
+        }
+        #[cfg(windows)]
+        if let Ok(actual) = path.canonicalize() {
+            let &idx = path_to_idx.get(&lexical_normalize(&actual))?;
+            if is_same_filesystem_entry(path, &actual) {
+                return Some(idx);
+            }
+        }
+        None
+    };
 
     let file_dirs: Vec<PathBuf> = norm_file_paths
         .iter()
@@ -2166,11 +2264,11 @@ pub fn plan_reference_updates(
         for (cand, _) in reference_names(&name, &["tex"]) {
             for base in bases {
                 let resolved = lexical_normalize(&base.join(&cand));
-                if let Some(&idx) = path_to_idx.get(&collision_key(&resolved)) {
+                if let Some(idx) = file_index(&resolved) {
                     return Some(idx);
                 }
                 if let Some(moved) = moved_lookup(&resolved) {
-                    if let Some(&idx) = path_to_idx.get(&collision_key(&moved)) {
+                    if let Some(idx) = file_index(&moved) {
                         return Some(idx);
                     }
                 }
@@ -2569,33 +2667,32 @@ pub fn local_cd_command(
     is_windows: bool,
     windows_shell: Option<&str>,
 ) -> Result<String, WorkspaceOpError> {
+    cd_for_shell(dir, is_windows.then(|| crate::compat::windows_shell(windows_shell)))
+}
+
+pub(crate) fn cd_for_shell(
+    dir: &Path,
+    shell: Option<crate::compat::WindowsShell>,
+) -> Result<String, WorkspaceOpError> {
+    use crate::compat::WindowsShell;
     let clean = strip_verbatim_prefix(dir);
-    let text = clean.to_string_lossy();
+    let text = clean.to_str().ok_or_else(|| {
+        WorkspaceOpError::InvalidName("The terminal requires a Unicode folder name.".into())
+    })?;
     if text.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
         return Err(WorkspaceOpError::InvalidName(
             "Directory path contains control characters.".into(),
         ));
     }
-    if is_windows {
-        use crate::compat::WindowsShell;
-        let shell = crate::compat::windows_shell(windows_shell);
-        if shell == WindowsShell::PowerShell {
-            let escaped = text.replace('\'', "''");
-            Ok(format!("Set-Location -LiteralPath '{escaped}'"))
-        } else if shell == WindowsShell::Posix {
-            // R9W-10: Git Bash reads POSIX syntax, not `cd /d`.
-            Ok(crate::compat::unix_command_in_dir("", Some(&clean)))
-        } else {
-            if text.contains('%') || text.contains('"') {
-                return Err(WorkspaceOpError::InvalidName(
-                    "cmd.exe cannot safely open folders containing '%' or '\"'; switch the terminal shell to PowerShell.".into(),
-                ));
-            }
-            Ok(crate::compat::cmd_change_directory(&text))
-        }
-    } else {
-        let escaped = text.replace('\'', "'\\''");
-        Ok(format!("cd -- '{escaped}'"))
+    match shell {
+        Some(WindowsShell::Other) => Err(WorkspaceOpError::InvalidName(
+            "Pitex cannot change folders in this shell. Choose cmd, PowerShell, Git Bash or WSL.".into(),
+        )),
+        Some(WindowsShell::Cmd) if text.contains(['%', '"']) => Err(WorkspaceOpError::InvalidName(
+            "cmd.exe cannot safely open folders containing '%' or '\"'; switch the terminal shell to PowerShell.".into(),
+        )),
+        Some(shell) => Ok(crate::compat::windows_command_in_dir("", Some(&clean), shell)),
+        None => Ok(crate::compat::unix_command_in_dir("", Some(&clean))),
     }
 }
 
@@ -3064,6 +3161,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn open_in_terminal_uses_the_quoted_program_and_converts_paths_in_wsl() {
+        let dir = Path::new(r"\\?\C:\Users\O'Neil\My paper");
+        let pwsh = r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#;
+        assert_eq!(
+            local_cd_command(dir, true, Some(pwsh)).unwrap(),
+            r"Set-Location -LiteralPath 'C:\Users\O''Neil\My paper'"
+        );
+        for shell in ["wsl.exe", "wsl -d Ubuntu", r#""C:\Windows\System32\wsl.exe" -d Debian"#] {
+            assert_eq!(
+                local_cd_command(dir, true, Some(shell)).unwrap(),
+                r#"cd -- "$(wslpath -u 'C:\Users\O'\''Neil\My paper')""#
+            );
+        }
+        assert!(local_cd_command(dir, true, Some("nu.exe")).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn rename_does_not_overwrite_distinct_case_sibling_and_symlinks_stay_contained() {
@@ -3506,6 +3620,43 @@ mod tests {
             .unwrap()
             .flatten()
             .all(|e| !e.file_name().to_string_lossy().starts_with(".pitex-incoming-"))
+    }
+
+    #[test]
+    fn replace_keeps_both_a_concurrent_save_and_the_staged_item() {
+        for rollback in [false, true] {
+            let dir = TempDir::new("concurrent-replace");
+            let root = lexical_normalize(&dir.0.canonicalize().unwrap());
+            let source = root.join("paper.tex");
+            let dest = root.join("dst/paper.tex");
+            write(&source, "incoming");
+            write(&dest, "original");
+            let ops = plan_move(std::slice::from_ref(&source), dest.parent().unwrap(), &root).unwrap();
+            let (moved, error) = execute_move(&ops, ConflictChoice::Replace, &mut |path| {
+                if rollback {
+                    write(&source, "new source");
+                    Err("Trash refused".into())
+                } else {
+                    std::fs::rename(path, root.join("trashed")).unwrap();
+                    write(path, "new destination");
+                    Ok(())
+                }
+            });
+            assert!(moved.is_empty());
+            if rollback {
+                assert_eq!(read(&source), "new source");
+                assert_eq!(read(&dest), "original");
+            } else {
+                assert_eq!(read(&dest), "new destination");
+                assert_eq!(read(&root.join("trashed")), "original");
+            }
+            let staged = std::fs::read_dir(root.join("dst")).unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path != &dest)
+                .unwrap();
+            assert_eq!(read(&staged), "incoming");
+            assert!(error.unwrap().to_string().contains(&staged.display().to_string()));
+        }
     }
 
     /// LX-27: Replace displaces the destination only once the incoming item
@@ -4180,6 +4331,26 @@ mod tests {
             updated(&plan_reference_updates(&moves, &root, &texts).updates, &root),
             [("slides/sections/intro.tex".into(), "\\input figures/chart\n".into())]
         );
+    }
+
+    #[test]
+    fn bare_input_skips_inter_argument_comments_and_leaves_expanding_names_alone() {
+        let dir = TempDir::new("ref-expansion");
+        let root = dir.0.canonicalize().unwrap();
+        let text = concat!(
+            "\\def\\suffix{B}\n\\input intro\\suffix\n\\input intro\\relaxed\n",
+            "\\input intro% note\n\\suffix\n\\input intro% note\n B\n\\input\n\nintro\n",
+            "\\input\nintro\n\\input% 한글\r\n  intro\\relax\n\\input intro% note\n\\end{document}\n",
+        );
+        let files = [("main.tex", text), ("intro.tex", "short"), ("introB.tex", "expanded")];
+        let (moves, texts) = moved_project(&root, &files, &[("intro.tex", "moved.tex")]);
+        let plan = plan_reference_updates(&moves, &root, &texts);
+        assert_eq!(plan.updates.len(), 1);
+        assert_eq!(plan.updates[0].updated_text, concat!(
+            "\\def\\suffix{B}\n\\input intro\\suffix\n\\input intro\\relaxed\n",
+            "\\input intro% note\n\\suffix\n\\input intro% note\n B\n\\input\n\nintro\n",
+            "\\input\nmoved\n\\input% 한글\r\n  moved\\relax\n\\input moved% note\n\\end{document}\n",
+        ));
     }
 
     /// R12L-09: a link is named by its own name, never by its target's.

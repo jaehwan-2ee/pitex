@@ -191,6 +191,8 @@ impl Preferences {
 /// Whether `program`, a path or a name looked up on PATH, is a file on this
 /// machine.
 fn runs_here(program: &str) -> bool {
+    #[cfg(windows)]
+    let (program, _) = crate::compat::windows_shell_parts(program);
     let path = std::path::Path::new(program);
     if path.components().count() > 1 {
         return path.is_file();

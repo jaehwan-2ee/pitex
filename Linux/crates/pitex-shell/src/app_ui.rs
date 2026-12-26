@@ -5103,6 +5103,20 @@ impl AppState {
         });
     }
 
+    #[cfg(windows)]
+    pub(crate) fn terminal_shell(&self) -> crate::compat::WindowsShell {
+        UI.with(|ui| {
+            let terminal = ui.terminal.borrow();
+            let crate::compat::ShellTerminal::Embedded(term) = terminal.as_ref()?;
+            term.running_shell()
+        }).unwrap_or_else(|| {
+            let program = self.store.prefs().string("customShellExecutable")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("COMSPEC").ok());
+            crate::compat::windows_shell(program.as_deref())
+        })
+    }
+
     /// `on_terminal_send` — a full command line to the embedded shell's
     /// stdin (external-terminal fallback if no shell is running).
     pub fn terminal_send(&self, command: &str) {
@@ -6457,11 +6471,7 @@ impl AppState {
                             #[cfg(windows)]
                             let command = crate::compat::windows_batch_command(
                                 &script.display().to_string(),
-                                crate::compat::windows_shell(
-                                    crate::settings::Preferences::standard()
-                                        .string("customShellExecutable")
-                                        .as_deref(),
-                                ),
+                                st.terminal_shell(),
                             );
                             st.model.console_section = ConsoleSection::Terminal;
                             st.model.bottom_panel_visible = true;

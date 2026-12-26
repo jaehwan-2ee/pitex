@@ -479,8 +479,28 @@ pub(crate) enum WindowsShell {
     PowerShell,
     /// Git Bash, MSYS2 shells: `cd -- '<dir>' && …`.
     Posix,
-    /// WSL, Nushell, anything else: its own syntax, so commands go unprefixed.
+    /// Converts Windows paths inside the selected distribution.
+    Wsl,
+    /// Nushell or another shell with its own syntax.
     Other,
+}
+
+/// Keep the argument tail verbatim for CreateProcess. The setting also
+/// accepts an unquoted path with spaces and no arguments.
+pub(crate) fn windows_shell_parts(setting: &str) -> (&str, &str) {
+    let setting = setting.trim();
+    if let Some((path, arguments)) = setting.strip_prefix('"').and_then(|s| s.split_once('"')) {
+        return (path, arguments);
+    }
+    if let Some(space) = setting.find([' ', '\t']) {
+        let (word, rest) = setting.split_at(space);
+        if word.to_ascii_lowercase().ends_with(".exe")
+            || (!word.contains(['\\', '/', ':']) && rest.trim_start().starts_with(['-', '/']))
+        {
+            return (word, rest);
+        }
+    }
+    (setting, "")
 }
 
 /// Classifies the `customShellExecutable` setting by its file name; no
@@ -489,13 +509,18 @@ pub(crate) fn windows_shell(program: Option<&str>) -> WindowsShell {
     let Some(program) = program.map(str::trim).filter(|p| !p.is_empty()) else {
         return WindowsShell::Cmd;
     };
+    windows_executable_shell(windows_shell_parts(program).0)
+}
+
+pub(crate) fn windows_executable_shell(program: &str) -> WindowsShell {
     let name = program.rsplit(['\\', '/']).next().unwrap_or(program).to_ascii_lowercase();
     match name.strip_suffix(".exe").unwrap_or(&name) {
         "cmd" => WindowsShell::Cmd,
         "powershell" | "pwsh" => WindowsShell::PowerShell,
+        "wsl" => WindowsShell::Wsl,
         // R9W-11: System32's `bash.exe` is the WSL launcher, which has no
         // `C:\` paths; a bare `bash` finds it first when WSL is installed.
-        "bash" if is_wsl_launcher(program) => WindowsShell::Other,
+        "bash" if is_wsl_launcher(program) => WindowsShell::Wsl,
         "bash" | "sh" | "zsh" | "dash" | "ksh" | "mksh" | "fish" => WindowsShell::Posix,
         _ => WindowsShell::Other,
     }
@@ -527,6 +552,10 @@ fn is_wsl_launcher(program: &str) -> bool {
 pub(crate) fn windows_batch_command(script: &str, shell: WindowsShell) -> String {
     let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
     match shell {
+        WindowsShell::Wsl => match script.rsplit_once('\\') {
+            Some((folder, name)) => format!("({} && cmd.exe /c {})", wsl_change_directory(folder), quote(name)),
+            None => format!("cmd.exe /c {}", quote(script)),
+        },
         WindowsShell::Posix => match script.rsplit_once('\\') {
             Some((folder, name)) => format!("(cd {} && cmd //c {})", quote(folder), quote(name)),
             None => format!("cmd //c {}", quote(script)),
@@ -538,13 +567,16 @@ pub(crate) fn windows_batch_command(script: &str, shell: WindowsShell) -> String
 
 /// R9W-10: the SSH terminal command's dialect for the configured shell; a
 /// POSIX shell would expand `$1` inside `cmd.exe`'s double quotes.
-#[cfg(any(windows, test))]
 pub(crate) fn windows_local_shell(shell: WindowsShell) -> remote_core::LocalShell {
     match shell {
         WindowsShell::PowerShell => remote_core::LocalShell::PowerShell,
-        WindowsShell::Posix => remote_core::LocalShell::Posix,
+        WindowsShell::Posix | WindowsShell::Wsl => remote_core::LocalShell::Posix,
         WindowsShell::Cmd | WindowsShell::Other => remote_core::LocalShell::Cmd,
     }
+}
+
+fn wsl_change_directory(dir: &str) -> String {
+    format!(r#"cd -- "$(wslpath -u '{}')""#, dir.replace('\'', "'\\''"))
 }
 
 /// `cmd.exe` text that enters `dir`. `cd` refuses a UNC path, and `pushd`
@@ -568,7 +600,6 @@ pub(crate) fn cmd_unc_directory(dir: Option<&Path>, shell: WindowsShell) -> Opti
 }
 
 /// Windows counterpart of `unix_command_in_dir`, in the language of `shell`.
-#[cfg(any(windows, test))]
 pub(crate) fn windows_command_in_dir(command: &str, dir: Option<&Path>, shell: WindowsShell) -> String {
     let Some(dir) = dir.and_then(|d| d.to_str()).filter(|s| !s.is_empty()) else {
         return command.to_string();
@@ -591,7 +622,8 @@ pub(crate) fn windows_command_in_dir(command: &str, dir: Option<&Path>, shell: W
             }
         }
         WindowsShell::Posix => unix_command_in_dir(command, Some(Path::new(dir))),
-        WindowsShell::Other => command.to_string(),
+        WindowsShell::Wsl if command.trim().is_empty() => wsl_change_directory(dir),
+        WindowsShell::Wsl | WindowsShell::Other => command.to_string(),
     }
 }
 
@@ -1062,10 +1094,25 @@ mod tests {
         assert_eq!(run(Some(r"C:\msys64\usr\bin\zsh.exe")), run(Some("bash")));
         assert_eq!(run(Some("wsl.exe")), "pdflatex main.tex");
         // R9W-11: the WSL launcher is not Git Bash.
-        assert_eq!(windows_shell(Some(r"C:\Windows\System32\bash.exe")), WindowsShell::Other);
-        assert_eq!(windows_shell(Some(r"C:\WINDOWS\Sysnative\BASH.EXE")), WindowsShell::Other);
+        for launcher in [r"C:\Windows\System32\bash.exe", r"C:\WINDOWS\Sysnative\BASH.EXE"] {
+            assert_eq!(windows_shell(Some(launcher)), WindowsShell::Wsl);
+            assert_eq!(run(Some(launcher)), "pdflatex main.tex");
+        }
         assert_eq!(windows_shell(Some(r"C:\Program Files\Git\bin\bash.exe")), WindowsShell::Posix);
         assert_eq!(run(Some(r"C:\tools\nu.exe")), "pdflatex main.tex");
+    }
+
+    #[test]
+    fn quoted_shell_arguments_do_not_change_the_terminal_dialect() {
+        let shell = windows_shell(Some(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile"#));
+        assert_eq!(windows_local_shell(shell), remote_core::LocalShell::PowerShell);
+        assert_eq!(windows_batch_command(r"C:\a b\x.bat", shell), r#"cmd --% /s /c ""C:\a b\x.bat"""#);
+        let wsl = windows_shell(Some(r#""wsl.exe" -d Ubuntu"#));
+        assert_eq!(windows_local_shell(wsl), remote_core::LocalShell::Posix);
+        assert_eq!(
+            windows_batch_command(r"C:\My Apps\login.bat", wsl),
+            r#"(cd -- "$(wslpath -u 'C:\My Apps')" && cmd.exe /c 'login.bat')"#
+        );
     }
 
     /// R9W-10: Git Bash gets its own syntax for the sign-in script and the
