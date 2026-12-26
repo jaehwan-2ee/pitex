@@ -1149,6 +1149,89 @@ fn compute_commit_content_fingerprint(
     Ok(Some(format!("worktree:{}", remote_core::sha256_hex(&buf))))
 }
 
+fn resolve_local_git_dir(root: &Path) -> Option<PathBuf> {
+    if std::env::var_os("GIT_DIR").is_some() {
+        return None;
+    }
+    let dot_git = root.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    let git_dir = if meta.is_dir() {
+        dot_git
+    } else if meta.is_file() {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(target);
+        if path.is_absolute() { path } else { root.join(path) }
+    } else {
+        return None;
+    };
+    if git_dir.join("reftable").exists() || !git_dir.join("HEAD").is_file() {
+        return None;
+    }
+    Some(git_dir)
+}
+
+fn read_local_special_head(git_dir: &Path, name: &str) -> Result<Option<String>, ()> {
+    let path = git_dir.join(name);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            let line = raw.lines().next().unwrap_or("").trim();
+            if (line.len() == 40 || line.len() == 64)
+                && line.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                Ok(Some(line.to_ascii_lowercase()))
+            } else {
+                Err(())
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// Fast local read of symbolic `HEAD` and in-progress merge/cherry-pick/revert
+/// head files directly from `git_dir`, keeping steady-state local polls at
+/// 3 git subprocesses. Returns `None` for non-standard layouts (e.g. reftable
+/// or `GIT_DIR`), letting callers fall back to `commit_state_args`.
+fn read_local_commit_state(
+    root: &Path,
+    head_oid: Option<&str>,
+    status_raw: &[u8],
+) -> Option<git_core::CommitGuardState> {
+    let git_dir = resolve_local_git_dir(root)?;
+    let head_raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head_line = head_raw.lines().next()?.trim();
+    let symbolic_head = if let Some(rest) = head_line.strip_prefix("ref:") {
+        let name = rest.trim();
+        if name.is_empty() {
+            return None;
+        }
+        Some(name.to_string())
+    } else if (head_line.len() == 40 || head_line.len() == 64)
+        && head_line.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        None
+    } else {
+        return None;
+    };
+    let merge_head = read_local_special_head(&git_dir, "MERGE_HEAD").ok()?;
+    let cherry_pick_head = read_local_special_head(&git_dir, "CHERRY_PICK_HEAD").ok()?;
+    let revert_head = read_local_special_head(&git_dir, "REVERT_HEAD").ok()?;
+    let detached_head =
+        git_core::is_detached_head_status(status_raw) || (symbolic_head.is_none() && head_oid.is_some());
+    Some(git_core::CommitGuardState {
+        symbolic_head,
+        detached_head,
+        merge_head,
+        cherry_pick_head,
+        revert_head,
+        content_fingerprint: None,
+    })
+}
+
 fn read_commit_guard_state(
     runner: &GitRunner,
     root: &str,
@@ -1347,8 +1430,21 @@ fn collect_git_for_request(
     let commit_state = if let Some(remote_commit) = remote_commit {
         commit_guard_state_from_remote_read(runner, &root, &status, &status_raw, remote_commit)?
     } else if status.has_committable_changes() && status.hidden_in_commit() == 0 {
-        let (_, state) = read_commit_guard_state(runner, &root, &status, &status_raw)?;
-        state
+        if !matches!(runner, GitRunner::Remote(_)) {
+            if let Some(mut state) =
+                read_local_commit_state(Path::new(&root), status.head_oid.as_deref(), &status_raw)
+            {
+                state.content_fingerprint =
+                    compute_commit_content_fingerprint(runner, &root, &status)?;
+                state
+            } else {
+                let (_, state) = read_commit_guard_state(runner, &root, &status, &status_raw)?;
+                state
+            }
+        } else {
+            let (_, state) = read_commit_guard_state(runner, &root, &status, &status_raw)?;
+            state
+        }
     } else {
         git_core::CommitGuardState {
             detached_head: git_core::is_detached_head_status(&status_raw),
