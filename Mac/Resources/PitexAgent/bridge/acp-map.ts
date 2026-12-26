@@ -16,7 +16,7 @@
 
 import type { AcpProfile } from "./acp-profiles.ts";
 import { markOutcome, type ApprovalAction, type ErrorCode, type ModeState } from "./adapter.ts";
-import { argumentLines, capped, cleanDetail, newTurnId, readableCard, stampTurn, unifiedDiff, type ToolDetail, type ToolKind } from "./tool-detail.ts";
+import { argumentLines, bounded, capped, cleanDetail, newTurnId, readableCard, stampTurn, unifiedDiff, type ToolDetail, type ToolKind } from "./tool-detail.ts";
 import { userMessage } from "./session-index.ts";
 import { todosFromAcpPlan, type TodoItem } from "./todos.ts";
 
@@ -158,11 +158,6 @@ function chunkText(update: Json): string {
   if (content && typeof content.text === "string") return content.text;
   if (typeof update.content === "string") return update.content;
   return "";
-}
-
-function bounded(text: string, limit: number): string {
-  if (text.length <= limit) return text;
-  return text.slice(0, limit);
 }
 
 function commandText(tool: Json): string {

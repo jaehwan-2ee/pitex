@@ -53,6 +53,7 @@ import {
   type StreamState,
 } from "./acp-map.ts";
 import { parseRecord } from "./jsonrpc.ts";
+import { approvalProblem } from "./tool-detail.ts";
 import {
   appendUserMessage,
   importListedSessions,
@@ -329,7 +330,12 @@ export class AcpRpc {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new AcpRpcError(`${this.name} timed out waiting for ${method}.`));
+        const message = `${this.name} timed out waiting for ${method}.`;
+        if (method === "session/prompt") {
+          this.close();
+          this.onClose?.(message);
+        }
+        reject(new AcpRpcError(message));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       this.send({ jsonrpc: "2.0", id, method, params: params ?? {} });
@@ -359,6 +365,7 @@ export class AcpRpc {
   }
 
   private ingest(chunk: string): void {
+    if (this.closed) return;
     let start = 0;
     while (start < chunk.length) {
       const newline = chunk.indexOf("\n", start);
@@ -790,6 +797,7 @@ export class AcpAdapter implements CliAdapter {
     await this.stop();
     // The updates of the new process are for the session it is about to name.
     this.sessionId = null;
+    this.ignoreUpdates = false;
     await this.start({ cwd: this.cwd, sessionDir: this.sessionDir, developerInstructions: this.developerInstructions, env: this.env });
     if (this.unavailableReason) {
       this.sessionId = sessionId;
@@ -819,6 +827,7 @@ export class AcpAdapter implements CliAdapter {
     this.cliSettingsDir = null;
     this.dropPending();
     this.rpc?.close();
+    this.lastPrompt = null;
     this.child = null;
     this.rpc = null;
     if (child) {
@@ -865,7 +874,13 @@ export class AcpAdapter implements CliAdapter {
     try {
       // The cancelled turn's last updates come before the answer to its prompt (ACP), so they end there.
       const last = this.lastPrompt;
-      if (last && last.sessionId === this.sessionId) await settledWithin(last.answered, CANCEL_WAIT_LIMIT_MS);
+      if (last && last.sessionId === this.sessionId && !(await settledWithin(last.answered, CANCEL_WAIT_LIMIT_MS))) {
+        if (turn !== this.turn) return;
+        const reason = `${this.displayName} did not finish cancelling the previous prompt. Send the message again to reconnect.`;
+        this.rpc?.close();
+        this.markClosed(reason);
+        throw new Error(reason);
+      }
       if (!this.sessionId) await this.openSession(null);
       // The CLI's mode can change mid-session (`/plan`, its settings, an update dropped after an
       // abort), so set the selected one before every turn instead of trusting the cached value.
@@ -1520,13 +1535,19 @@ export class AcpAdapter implements CliAdapter {
       this.rpc?.respond(id, permissionResult("approve", options));
       return;
     }
-    const approval = approvalFromPermission(id, params, this.displayName);
-    this.pending.set(String(id), { rpcId: id, options, key });
-    this.host?.emit({
+    const event = {
       type: "approval_request",
-      ...approval,
+      ...approvalFromPermission(id, params, this.displayName),
       actions: permissionActions(options, key !== ""),
-    });
+    };
+    const error = approvalProblem(event);
+    if (error) {
+      this.rpc?.respond(id, permissionResult("deny", options));
+      this.host?.emit({ type: "extension_error", error });
+      return;
+    }
+    this.pending.set(String(id), { rpcId: id, options, key });
+    this.host?.emit(event);
   }
 
   /** Settles every open request without the user; the host drops those cards on approval_resolved. */
@@ -1561,10 +1582,16 @@ export class AcpAdapter implements CliAdapter {
   }
 }
 
-async function settledWithin(work: Promise<void>, limitMs: number): Promise<void> {
+async function settledWithin(work: Promise<void>, limitMs: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
-  await Promise.race([work, new Promise<void>((resolve) => (timer = setTimeout(resolve, limitMs)))]);
-  clearTimeout(timer);
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), limitMs);
+  });
+  try {
+    return await Promise.race([work.then(() => true), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function joinSession(sessionDir: string, name: string): string {

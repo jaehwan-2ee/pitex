@@ -48,8 +48,11 @@ const MAX_CELLS = 4_000_000;
 export const DIFF_TOO_LARGE = "\\ diff too large to show";
 const DIFF_TRUNCATED = "\\ diff truncated";
 
-function bounded(text: string, cap: number): string {
-  return text.length <= cap ? text : text.slice(0, cap);
+/** JSON decoders reject a string ending in the first half of a surrogate pair. */
+export function bounded(text: string, cap: number): string {
+  if (text.length <= cap) return text;
+  const last = text.charCodeAt(cap - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? cap - 1 : cap);
 }
 
 function splitLines(text: string): string[] {
@@ -63,7 +66,7 @@ function splitLines(text: string): string[] {
 export function capDiff(diff: string): string {
   if (diff.length <= DIFF_CAP) return diff;
   const cut = diff.lastIndexOf("\n", DIFF_CAP);
-  return `${diff.slice(0, cut > 0 ? cut : DIFF_CAP)}\n${DIFF_TRUNCATED}`;
+  return `${bounded(diff, cut > 0 ? cut : DIFF_CAP)}\n${DIFF_TRUNCATED}`;
 }
 
 /**
@@ -193,7 +196,9 @@ export const ARGUMENT_CAP = 20_000;
 
 /** Cut text always says so: the user approves what the card shows. */
 export function capped(text: string, cap = ARGUMENT_CAP): string {
-  return text.length <= cap ? text : `${text.slice(0, cap)}\n[${text.length - cap} more characters not shown]`;
+  if (text.length <= cap) return text;
+  const shown = bounded(text, cap);
+  return `${shown}\n[${text.length - shown.length} more characters not shown]`;
 }
 
 /** Every argument of a tool call for its approval card, one `name: value` each; nested ones read `ws.url: ...`. */
@@ -215,6 +220,18 @@ export function readableCard<T>(card: T): T {
   const readable = (text: string) =>
     text.replace(/\r(?=\n|$)/g, "").replace(UNSEEN, (char) => `\\u{${char.codePointAt(0)?.toString(16)}}`);
   return JSON.parse(JSON.stringify(card), (key, value) => (typeof value === "string" && key !== "id" ? readable(value) : value));
+}
+
+/** The hosts cannot answer a card they drop while reading the JSON line. */
+export function approvalProblem(card: Json): string | null {
+  let malformed = false;
+  const line = JSON.stringify(card, (_, value) => {
+    if (typeof value === "string" && !value.isWellFormed()) malformed = true;
+    return value;
+  });
+  if (malformed) return "Pitex denied an action because its approval contained invalid Unicode.";
+  if (Buffer.byteLength(line) > 64 * 1024 * 1024) return "Pitex denied an action because its approval exceeded 64 MiB.";
+  return null;
 }
 
 export function newTurnId(): string {

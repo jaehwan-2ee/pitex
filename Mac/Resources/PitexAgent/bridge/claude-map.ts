@@ -11,7 +11,7 @@
 // This file is original Pitex code written against that SDK reference.
 
 import { markOutcome, mergeUsage, usageEvent, type ApprovalAction, type ErrorCode, type ModeState, type Usage } from "./adapter.ts";
-import { argumentLines, capped, cleanDetail, newTurnId, patchDiff, readableCard, stampTurn, unifiedDiff, type ToolDetail } from "./tool-detail.ts";
+import { argumentLines, bounded, capDiff, capped, cleanDetail, newTurnId, patchDiff, readableCard, stampTurn, unifiedDiff, type ToolDetail } from "./tool-detail.ts";
 import { userMessage } from "./session-index.ts";
 import { foldClaudeTodo, sameTodos, TODO_TOOLS, type TodoItem } from "./todos.ts";
 
@@ -309,6 +309,11 @@ export function approvalPresentation(
           ? explicit
           : "Allow action";
   const described = options.description?.trim() || options.decisionReason?.trim() || "";
+  if (toolName === "NotebookEdit") {
+    const { edit_mode = "replace", cell_id, new_source, ...rest } = input;
+    const detail = argumentLines({ edit_mode, cell_id, ...rest, new_source }).join("\n");
+    return { kind, title, detail };
+  }
   // The user approves the whole call, so the card gets all of it.
   const detail =
     kind === "command"
@@ -416,7 +421,7 @@ export function claudeApprovalEvent(
         id,
         kind: "question",
         title: "Claude has a question",
-        detail: [first.question, choices].filter(Boolean).join("\n").slice(0, 4000),
+        detail: bounded([first.question, choices].filter(Boolean).join("\n"), 4000),
         questions,
       };
     }
@@ -428,13 +433,16 @@ export function claudeApprovalEvent(
       id,
       kind: "plan",
       title: "Review the plan",
-      detail: plan.slice(0, 4000),
-      plan: plan.slice(0, PLAN_CAP),
+      detail: bounded(plan, 4000),
+      plan: bounded(plan, PLAN_CAP),
       actions: PLAN_ACTIONS,
     };
   }
   const event: Json = { type: "approval_request", id, ...approvalPresentation(toolName, input, options) };
   const detail = claudeToolDetail(toolName, input);
+  if (toolName === "Edit" && detail.kind === "edit") {
+    detail.diff = capDiff(`\\ ${editScope(input)}\n${detail.diff ?? ""}`);
+  }
   // A shell card shows only its command, so a call that says more keeps to `detail`.
   const partial = detail.kind === "shell" && besideCommand(toolName, input).length > 0;
   if (detail.kind !== "other" && !partial) event.toolDetail = detail;
@@ -546,6 +554,10 @@ function numberField(input: Json, key: string): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
+function editScope(edit: Json): string {
+  return edit.replace_all === true ? "Replace all occurrences" : "Replace once";
+}
+
 /** Typed detail for one Claude Code tool call, from its name and input (Paseo's name sets). */
 export function claudeToolDetail(name: string, input: Json): ToolDetail {
   const path = filePathOf(input) || undefined;
@@ -564,15 +576,16 @@ export function claudeToolDetail(name: string, input: Json): ToolDetail {
     return cleanDetail({ kind: "edit", path, oldText, newText, diff: unifiedDiff(oldText, newText) });
   }
   if (name === "MultiEdit") {
-    const edits = Array.isArray(input.edits) ? input.edits : [];
-    const diff = edits
-      .map((edit) => asObject(edit))
-      .map((edit) =>
-        edit ? unifiedDiff(asString(edit.old_string) ?? "", asString(edit.new_string) ?? "") : ""
-      )
-      .filter(Boolean)
-      .join("\n");
-    return cleanDetail({ kind: "edit", path, diff });
+    const edits = Array.isArray(input.edits) ? input.edits.map(asObject) : [];
+    // Both hosts render diff metadata. A large first hunk can push later edits past the cap.
+    const all = edits.flatMap((edit, index) => edit?.replace_all === true ? [index + 1] : []);
+    const summary = all.length ? `Replace all in edits ${all.join(", ")}` : "All edits replace once";
+    const lines = [`\\ ${edits.length} edits. ${summary}.`];
+    for (const [index, edit] of edits.entries()) {
+      if (!edit) continue;
+      lines.push(`\\ Edit ${index + 1}: ${editScope(edit)}`, unifiedDiff(asString(edit.old_string) ?? "", asString(edit.new_string) ?? ""));
+    }
+    return cleanDetail({ kind: "edit", path, diff: lines.join("\n") });
   }
   if (name === "Write") {
     const newText = typeof input.content === "string" ? input.content : "";
