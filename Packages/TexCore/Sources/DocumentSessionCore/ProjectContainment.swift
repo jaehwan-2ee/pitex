@@ -59,27 +59,28 @@ public enum ProjectContainment {
         return .success(ContainedParent(descriptor: descriptor, name: name))
     }
 
-    /// Renames the entry `from` to `to`, never over an item already there, a
-    /// link included. SMB, NFS and FAT have no exclusive rename (`exclusive`
-    /// answers ENOTSUP or EINVAL), so there the new name is looked up first.
-    /// shortcut: an item that appears between the two calls is replaced;
-    /// drop the look-up if these file systems gain RENAME_EXCL.
+    /// Without exclusive rename, publish the destination with linkat, which
+    /// fails if another writer won the name. Directories cannot be hard linked.
     public static func rename(
         _ from: ContainedParent, to: ContainedParent,
         exclusive: (ContainedParent, ContainedParent) -> Int32 = exclusiveRename
     ) throws {
-        var failure = exclusive(from, to)
-        if failure == ENOTSUP || failure == EINVAL {
-            var existing = stat()
-            if fstatat(to.descriptor, to.name, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
-                failure = EEXIST
-            } else if errno != ENOENT {
-                failure = errno
-            } else {
-                failure = renameat(from.descriptor, from.name, to.descriptor, to.name) == 0 ? 0 : errno
-            }
+        let failure = exclusive(from, to)
+        if failure == 0 { return }
+        guard failure == ENOTSUP || failure == EINVAL else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(failure))
         }
-        guard failure == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(failure)) }
+        var source = stat()
+        guard fstatat(from.descriptor, from.name, &source, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard source.st_mode & S_IFMT != S_IFDIR else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP))
+        }
+        guard linkat(from.descriptor, from.name, to.descriptor, to.name, 0) == 0,
+              unlinkat(from.descriptor, from.name, 0) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
     }
 
     /// The system's exclusive rename: 0, or the `errno` it failed with.
