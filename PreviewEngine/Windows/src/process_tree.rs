@@ -13,6 +13,54 @@ use windows_sys::Win32::{
     },
 };
 
+#[cfg(any(windows, test))]
+fn resume_count(previous: u32, os_error: impl FnOnce() -> io::Error) -> io::Result<u32> {
+    if previous == u32::MAX {
+        Err(os_error())
+    } else {
+        Ok(previous)
+    }
+}
+
+/// Accounts for `ResumeThread` results across every thread of a
+/// `CREATE_SUSPENDED` child. Succeeds only if at least one thread was actually
+/// suspended (prior suspend count `> 0`) so an injected non-suspended thread
+/// cannot leave the primary thread suspended forever.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct ResumeOutcome {
+    resumed_suspended: bool,
+    error: Option<io::Error>,
+}
+
+#[cfg(any(windows, test))]
+impl ResumeOutcome {
+    fn record(&mut self, attempt: io::Result<u32>) {
+        match attempt {
+            Ok(previous) if previous > 0 => self.resumed_suspended = true,
+            Ok(_) => {}
+            Err(err) => {
+                if self.error.is_none() {
+                    self.error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> io::Result<()> {
+        if self.resumed_suspended {
+            Ok(())
+        } else {
+            Err(self.error.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Suspended compiler thread not found",
+                )
+            }))
+        }
+    }
+}
+
 #[cfg(windows)]
 fn resume(child: &Child) -> io::Result<()> {
     use windows_sys::Win32::{
@@ -25,9 +73,10 @@ fn resume(child: &Child) -> io::Result<()> {
             Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
         },
     };
-    // std::process retains only the process handle. Enumerating the primary
-    // thread lets us use its native Unicode/environment/stdio setup while
-    // still assigning the process to its job BEFORE it executes any code.
+    // std::process retains only the process handle. Enumerating every thread
+    // of the child lets us use its native Unicode/environment/stdio setup while
+    // still assigning the process to its job BEFORE it executes any code, even
+    // if an injected non-suspended thread appears first in the snapshot.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -35,31 +84,25 @@ fn resume(child: &Child) -> io::Result<()> {
     let mut entry = THREADENTRY32::default();
     entry.dwSize = std::mem::size_of_val(&entry) as u32;
     let mut found = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-    let mut result = Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Suspended compiler thread not found",
-    ));
+    let mut outcome = ResumeOutcome::default();
     while found {
         if entry.th32OwnerProcessID == child.id() {
             let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-            result = if thread.is_null() {
+            let attempt = if thread.is_null() {
                 Err(io::Error::last_os_error())
             } else {
-                let resumed = unsafe { ResumeThread(thread) };
-                let result = if resumed == u32::MAX {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                };
+                let previous = unsafe { ResumeThread(thread) };
+                let result = resume_count(previous, io::Error::last_os_error);
                 unsafe { CloseHandle(thread) };
                 result
             };
-            break;
+            outcome.record(attempt);
         }
+        entry.dwSize = std::mem::size_of_val(&entry) as u32;
         found = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
     }
     unsafe { CloseHandle(snapshot) };
-    result
+    outcome.finish()
 }
 
 pub struct ProcessTree {
@@ -179,5 +222,45 @@ impl Drop for ProcessTree {
         if !self.job.is_null() {
             unsafe { CloseHandle(self.job) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_requires_at_least_one_suspended_thread() {
+        let empty = ResumeOutcome::default();
+        assert_eq!(empty.finish().unwrap_err().kind(), io::ErrorKind::NotFound);
+
+        let mut only_running = ResumeOutcome::default();
+        only_running.record(resume_count(0, || io::Error::other("unused")));
+        assert_eq!(
+            only_running.finish().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let mut injected_then_primary = ResumeOutcome::default();
+        injected_then_primary.record(resume_count(0, || io::Error::other("unused")));
+        injected_then_primary.record(resume_count(1, || io::Error::other("unused")));
+        assert!(injected_then_primary.finish().is_ok());
+
+        let mut error_then_primary = ResumeOutcome::default();
+        error_then_primary.record(resume_count(u32::MAX, || {
+            io::Error::new(io::ErrorKind::PermissionDenied, "denied")
+        }));
+        error_then_primary.record(resume_count(1, || io::Error::other("unused")));
+        assert!(error_then_primary.finish().is_ok());
+
+        let mut running_then_error = ResumeOutcome::default();
+        running_then_error.record(resume_count(0, || io::Error::other("unused")));
+        running_then_error.record(resume_count(u32::MAX, || {
+            io::Error::new(io::ErrorKind::PermissionDenied, "denied")
+        }));
+        assert_eq!(
+            running_then_error.finish().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }
