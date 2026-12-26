@@ -1484,7 +1484,7 @@ fn create_temp_windows(temporary: &Path, destination: &Path) -> std::io::Result<
                 &mut needed,
             ) != 0
             {
-                let owner = &*(token_buf.as_ptr().cast::<TOKEN_OWNER>());
+                let owner = std::ptr::read_unaligned(token_buf.as_ptr().cast::<TOKEN_OWNER>());
                 Some(owner.Owner)
             } else {
                 None

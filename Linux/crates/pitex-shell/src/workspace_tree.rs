@@ -39,7 +39,7 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
     remote_core::join_relative(root, rel)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn resolve_windows_open_in_terminal_shell(
     running: Option<crate::compat::WindowsShell>,
 ) -> crate::compat::WindowsShell {
@@ -2078,18 +2078,10 @@ impl AppState {
         };
         #[cfg(windows)]
         let win_shell = {
-            // R14W-06: start the embedded ConPTY shell first so we know its
-            // actual running dialect; if ConPTY failed to spawn, `term.send`
-            // falls back to external `cmd /k`, so format for `WindowsShell::Cmd`.
-            let running = UI.with(|ui| {
-                ui.terminal.borrow().as_ref().and_then(|term| {
-                    if term.running_shell().is_none() {
-                        term.spawn_shell(None, |_| {});
-                    }
-                    term.running_shell()
-                })
-            });
-            Some(resolve_windows_open_in_terminal_shell(running))
+            // R14W-06: `terminal_shell()` starts the embedded ConPTY shell first
+            // so we know its actual running dialect; if ConPTY fails to spawn,
+            // it returns `WindowsShell::Cmd` to match the external `cmd /k` fallback.
+            Some(self.terminal_shell())
         };
         #[cfg(not(windows))]
         let win_shell = None;

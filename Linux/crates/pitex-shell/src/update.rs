@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(any(unix, test))]
 use std::time::Duration;
 
 const USER_AGENT: &str = "pitex-update";

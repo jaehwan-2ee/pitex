@@ -593,15 +593,16 @@ fn can_ship_bbl_checked(
     let aux = read_file(&aux_path).ok().and_then(|bytes| String::from_utf8(bytes).ok());
     if fresh {
         if !biber {
-            if blg_path.exists() && modified(bbl) > modified(&blg_path) {
-                if let Some(full_aux) = aux
-                    .as_deref()
-                    .filter(|s| s.contains("\\@abspage@last"))
-                    .and_then(|s| whole_aux(bbl, s))
-                {
-                    let Ok(entries) = read_file(bbl) else { return false };
-                    return bibtex_citations_match(&full_aux, &String::from_utf8_lossy(&entries), true);
+            if let Some(full_aux) = aux
+                .as_deref()
+                .filter(|s| s.contains("\\@abspage@last"))
+                .and_then(|s| whole_aux(bbl, s))
+            {
+                if full_aux.contains("\\abx@aux@read@bblrerun") {
+                    return false;
                 }
+                let Ok(entries) = read_file(bbl) else { return false };
+                return bibtex_citations_match(&full_aux, &String::from_utf8_lossy(&entries), true);
             }
             return true;
         }
@@ -619,19 +620,26 @@ fn can_ship_bbl_checked(
             let Some(a) = aux.as_deref().filter(|s| s.contains("\\@abspage@last")).and_then(|s| whole_aux(bbl, s)) else {
                 return false;
             };
+            if a.contains("\\abx@aux@read@bblrerun") {
+                return false;
+            }
             Some(a)
         } else {
             None
         };
         let Ok(entries) = read_file(bbl) else { return false };
-        // Fresh tool-generated `.bbl` (modified(bbl) <= modified(blg)), or
-        // verified by `\abx@aux@read@bbl@mdfivesum`, or pre-built without `.blg`:
-        // ship directly without rejecting crossref/related/ids/@set/XML/*/0-cite.
-        let tool_generated = blg_path.exists() && modified(bbl) <= modified(&blg_path);
+        // Converged Biber `.bbl` verified by `\abx@aux@read@bbl@mdfivesum` (without
+        // `bblrerun`), or tool-generated / pre-built `.bbl` at least as new as `.bcf`,
+        // ships directly without rejecting crossref/related/ids/@set/XML/*/0-cite.
         let md5_verified = full_aux
             .as_deref()
             .is_some_and(|a| aux_bbl_md5_matches(a, &entries));
-        if tool_generated || md5_verified || !blg_path.exists() {
+        let tool_generated = blg_path.exists() && modified(bbl) <= modified(&blg_path);
+        let bbl_not_older_than_bcf = match (modified(bbl), modified(&bcf_path)) {
+            (Some(b), Some(c)) => b >= c,
+            _ => false,
+        };
+        if md5_verified || (bbl_not_older_than_bcf && (tool_generated || !blg_path.exists())) {
             return true;
         }
         return biber_citations_match_checked(
@@ -655,6 +663,9 @@ fn can_ship_bbl_checked(
     let Some(aux) = aux.filter(|s| s.contains("\\@abspage@last")).and_then(|s| whole_aux(bbl, &s)) else {
         return false;
     };
+    if aux.contains("\\abx@aux@read@bblrerun") {
+        return false;
+    }
     let Ok(entries) = read_file(bbl) else { return false };
     if biber {
         let Some(bcf) = read_file(&bcf_path).ok().and_then(|bytes| String::from_utf8(bytes).ok()) else {
@@ -2399,5 +2410,85 @@ mod tests {
 
         let plain = "\u{FEFF}% plain comment\n\\documentclass{article} % tail\n";
         assert_eq!(strip_comments(plain), "\\documentclass{article} %\n");
+    }
+
+    #[test]
+    fn r14l01_rejects_stale_bbl_after_tex_pass_with_bblrerun_or_newer_bcf() {
+        let write_aged = |path: &Path, bytes: &[u8], age_secs: u64| {
+            if let Some(p) = path.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            std::fs::write(path, bytes).unwrap();
+            let t = SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        let stale_bbl = b"\\refsection{0}\n\\entry{a}{article}{}\n\\endentry\n\\endrefsection\n";
+        let md5 = gtk4::glib::compute_checksum_for_data(gtk4::glib::ChecksumType::Md5, stale_bbl).unwrap();
+        let bcf_b = "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\">b</bcf:citekey></bcf:section></bcf:controlfile>\n";
+
+        // 1. Biber-then-pdflatex: bbl <= blg AND mdfivesum matches, but aux records bblrerun.
+        {
+            let dir = TempDir::new("r14l01-biber-then-tex");
+            write_aged(&dir.0.join("main.tex"), b"\\cite{b}\n", 30);
+            write_aged(&dir.0.join("main.bbl"), stale_bbl, 20);
+            write_aged(&dir.0.join("main.blg"), b"INFO - This is Biber 2.19\n", 20);
+            let aux = format!(
+                "\\relax\n\\abx@aux@read@bbl@mdfivesum{{{md5}}}\n\\abx@aux@read@bblrerun\n\\abx@aux@cite{{0}}{{b}}\n\\gdef\\@abspage@last{{1}}\n"
+            );
+            write_aged(&dir.0.join("main.aux"), aux.as_bytes(), 10);
+            write_aged(&dir.0.join("main.bcf"), bcf_b.as_bytes(), 10);
+            let tex_t = std::fs::metadata(dir.0.join("main.tex")).unwrap().modified().ok();
+            assert!(!can_ship_bbl(&dir.0.join("main.bbl"), tex_t, true));
+        }
+
+        // 2. Hand-edited stale Biber bbl (bbl > blg) + single pdflatex (mdfivesum matches + bblrerun).
+        {
+            let dir = TempDir::new("r14l01-hand-edit-bblrerun");
+            write_aged(&dir.0.join("main.blg"), b"INFO - This is Biber 2.19\n", 60);
+            write_aged(&dir.0.join("main.tex"), b"\\cite{b}\n", 30);
+            write_aged(&dir.0.join("main.bbl"), stale_bbl, 20);
+            let aux = format!(
+                "\\relax\n\\abx@aux@read@bbl@mdfivesum{{{md5}}}\n\\abx@aux@read@bblrerun\n\\abx@aux@cite{{0}}{{b}}\n\\gdef\\@abspage@last{{1}}\n"
+            );
+            write_aged(&dir.0.join("main.aux"), aux.as_bytes(), 10);
+            write_aged(&dir.0.join("main.bcf"), bcf_b.as_bytes(), 10);
+            let tex_t = std::fs::metadata(dir.0.join("main.tex")).unwrap().modified().ok();
+            assert!(!can_ship_bbl(&dir.0.join("main.bbl"), tex_t, true));
+        }
+
+        // 3. Missing .blg, stale Biber bbl newer than .tex but older than .bcf citing b.
+        {
+            let dir = TempDir::new("r14l01-missing-blg-older-bbl");
+            write_aged(&dir.0.join("main.tex"), b"\\cite{b}\n", 30);
+            write_aged(&dir.0.join("main.bbl"), stale_bbl, 20);
+            write_aged(
+                &dir.0.join("main.aux"),
+                b"\\relax\n\\abx@aux@cite{0}{b}\n\\gdef\\@abspage@last{1}\n",
+                10,
+            );
+            write_aged(&dir.0.join("main.bcf"), bcf_b.as_bytes(), 10);
+            let tex_t = std::fs::metadata(dir.0.join("main.tex")).unwrap().modified().ok();
+            assert!(!can_ship_bbl(&dir.0.join("main.bbl"), tex_t, true));
+        }
+
+        // 4. biblatex(backend=bibtex) / BibTeX: bibtex-then-pdflatex (bbl <= blg, aux cites b).
+        {
+            let dir = TempDir::new("r14l01-bibtex-then-tex");
+            write_aged(&dir.0.join("main.tex"), b"\\cite{b}\n", 30);
+            write_aged(&dir.0.join("main.bbl"), b"\\entry{a}{article}{}\n\\endentry\n", 20);
+            write_aged(&dir.0.join("main.blg"), b"This is BibTeX, Version 0.99d\n", 20);
+            write_aged(
+                &dir.0.join("main.aux"),
+                b"\\relax\n\\citation{biblatex-control}\n\\citation{b}\n\\abx@aux@read@bblrerun\n\\gdef\\@abspage@last{1}\n",
+                10,
+            );
+            let tex_t = std::fs::metadata(dir.0.join("main.tex")).unwrap().modified().ok();
+            assert!(!can_ship_bbl(&dir.0.join("main.bbl"), tex_t, true));
+        }
     }
 }

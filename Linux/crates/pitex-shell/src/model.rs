@@ -9772,6 +9772,7 @@ fn windows_directory_identity(path: &Path) -> Option<(u64, u64)> {
 /// when the file system says so: a case-sensitive folder can hold both
 /// `a.tex` and `A.tex`.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn windows_entry_identity(path: &Path) -> Option<(u64, u64)> {
     build_core::file_identity(path)
         .ok()

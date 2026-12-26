@@ -492,12 +492,24 @@ pub(crate) fn windows_shell_parts(setting: &str) -> (&str, &str) {
     if let Some((path, arguments)) = setting.strip_prefix('"').and_then(|s| s.split_once('"')) {
         return (path, arguments.trim_start());
     }
+    let lower = setting.to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        let mut offset = 0;
+        while let Some(pos) = lower[offset..].find(ext) {
+            let end = offset + pos + ext.len();
+            let rest = &setting[end..];
+            if rest.is_empty() {
+                return (setting, "");
+            }
+            if rest.starts_with([' ', '\t']) {
+                return (&setting[..end], rest.trim_start());
+            }
+            offset = end;
+        }
+    }
     if let Some(space) = setting.find([' ', '\t']) {
         let (word, rest) = setting.split_at(space);
-        let lower = word.to_ascii_lowercase();
-        if [".exe", ".cmd", ".bat", ".com"].iter().any(|ext| lower.ends_with(ext))
-            || (!word.contains(['\\', '/', ':']) && rest.trim_start().starts_with(['-', '/']))
-        {
+        if !word.contains(['\\', '/', ':']) && rest.trim_start().starts_with(['-', '/']) {
             return (word, rest.trim_start());
         }
     }
@@ -568,7 +580,29 @@ pub(crate) fn windows_batch_command(script: &str, shell: WindowsShell) -> String
             "$env:PITEX_BATCH = {}; try {{ & cmd.exe /s /c '\"\"%PITEX_BATCH%\"\"' }} finally {{ Remove-Item Env:PITEX_BATCH -ErrorAction SilentlyContinue }}",
             remote_core::quote_powershell(script),
         ),
-        WindowsShell::Cmd | WindowsShell::Other => format!("cmd /s /c ^\"\"{script}\"^\""),
+        // R14W-32: under interactive `cmd.exe`, a bare `%VAR%` inside double
+        // quotes still expands before execution. Keep `cmd /s /c ^""<path>"^"`
+        // for normal paths (R10W-08), and when `script` contains `%`, invoke
+        // the batch file directly with `%` split outside quotes via `^%` so
+        // no two `%` enclose a live variable name and metacharacters stay quoted.
+        WindowsShell::Cmd | WindowsShell::Other => {
+            if script.contains('%') {
+                let mut out = String::new();
+                for (index, part) in script.split('%').enumerate() {
+                    if index > 0 {
+                        out.push_str("^%");
+                    }
+                    if !part.is_empty() {
+                        out.push('"');
+                        out.push_str(part);
+                        out.push('"');
+                    }
+                }
+                out
+            } else {
+                format!("cmd /s /c ^\"\"{script}\"^\"")
+            }
+        }
     }
 }
 
@@ -613,7 +647,7 @@ pub(crate) fn try_cmd_change_directory(dir: &str) -> Result<String, &'static str
 /// maps a drive letter for one that only `popd` releases (R9W-07): a UNC
 /// folder pops the previous command's letter first; any other uses `cd /d`.
 /// Returns empty when `dir` cannot be safely represented in `cmd.exe`.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) fn cmd_change_directory(dir: &str) -> String {
     try_cmd_change_directory(dir).unwrap_or_default()
 }
@@ -925,11 +959,19 @@ pub fn run_in_external_terminal(command: &str, dir: Option<&Path>) -> bool {
 /// Spawns a terminal emulator, briefly checks for immediate launch failure so
 /// we can try the next candidate, and always reaps the child so no zombie is
 /// left behind (R14L-64).
-fn spawn_and_reap_terminal(mut cmd: std::process::Command) -> bool {
+#[cfg(windows)]
+fn spawn_and_reap_terminal(cmd: std::process::Command) -> bool {
+    spawn_and_reap_terminal_with_probe(cmd, std::time::Duration::from_millis(500))
+}
+
+fn spawn_and_reap_terminal_with_probe(
+    mut cmd: std::process::Command,
+    probe: std::time::Duration,
+) -> bool {
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
-    let probe_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let probe_deadline = std::time::Instant::now() + probe;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
@@ -956,6 +998,15 @@ fn spawn_and_reap_terminal(mut cmd: std::process::Command) -> bool {
 /// command finishes so sign-in output remains readable.
 #[cfg(unix)]
 fn spawn_external_terminal(command: &str, dir: Option<&Path>) -> bool {
+    spawn_external_terminal_with_probe(command, dir, std::time::Duration::from_millis(500))
+}
+
+#[cfg(unix)]
+fn spawn_external_terminal_with_probe(
+    command: &str,
+    dir: Option<&Path>,
+    probe: std::time::Duration,
+) -> bool {
     // The native folder name: a lossy one could name another folder.
     let dir_arg = dir.map(|d| {
         let mut arg = std::ffi::OsString::from("--working-directory=");
@@ -991,7 +1042,7 @@ fn spawn_external_terminal(command: &str, dir: Option<&Path>) -> bool {
             }
         }
         cmd.args(&args);
-        if spawn_and_reap_terminal(cmd) {
+        if spawn_and_reap_terminal_with_probe(cmd, probe) {
             return true;
         }
     }
@@ -1397,6 +1448,15 @@ mod tests {
         let ps = windows_batch_command("C:\\100%TEMP%\\O\u{2019}Brien\\login.bat", WindowsShell::PowerShell);
         assert!(!ps.contains("--%"), "{ps}");
         assert!(ps.contains("& cmd.exe /s /c") && ps.contains("O\u{2019}\u{2019}Brien"), "{ps}");
+
+        let cmd_pct = windows_batch_command(r"C:\Users\100%TEMP%\Kim (Lab)\login.bat", WindowsShell::Cmd);
+        assert_eq!(cmd_pct, r#""C:\Users\100"^%"TEMP"^%"\Kim (Lab)\login.bat""#);
+        assert!(!cmd_pct.contains("%TEMP%"), "{cmd_pct}");
+
+        assert_eq!(
+            windows_shell_parts(r"C:\Program Files\PowerShell\7\pwsh.exe -NoLogo"),
+            (r"C:\Program Files\PowerShell\7\pwsh.exe", "-NoLogo")
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1411,6 +1471,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("PITEX_R14_TERM_REAP_CHILD", "1")
+                .env("TMPDIR", "/tmp")
                 .output()
                 .unwrap();
             assert!(
@@ -1440,8 +1501,10 @@ mod tests {
         let _cleanup = Cleanup(root.clone());
         std::env::set_var("PATH", &bin);
 
-        // Failing kgx must return false (no other emulator on PATH) and be reaped (no zombie).
-        assert!(!run_in_external_terminal("echo nope", None));
+        // Use a generous probe window under heavy parallel test load so a slow
+        // `/bin/sh` startup never beats the failure detector.
+        let probe = std::time::Duration::from_secs(3);
+        assert!(!spawn_external_terminal_with_probe("echo nope", None, probe));
         let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
         let state = stat
@@ -1457,7 +1520,7 @@ mod tests {
             &format!("#!/bin/sh\necho ok > '{}'\nexit 0\n", ran.display()),
             0o755,
         );
-        assert!(run_in_external_terminal("echo ok", None));
+        assert!(spawn_external_terminal_with_probe("echo ok", None, probe));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !ran.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));

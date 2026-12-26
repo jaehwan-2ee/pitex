@@ -11846,6 +11846,7 @@ mod history_before_launch_tests {
 #[cfg(test)]
 mod r14_agent_regression_tests {
     use super::*;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     fn event(value: Value) -> PiRPCEvent {

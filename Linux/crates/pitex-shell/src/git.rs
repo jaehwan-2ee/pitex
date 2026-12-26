@@ -5536,7 +5536,7 @@ mod tests {
         model.set_event_sink(tx);
         model.project_url = Some(project.0.clone());
         model.active_document_url = Some(project.0.join("main.tex"));
-        let mut load = |model: &mut WorkspaceModel| match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+        let load = |model: &mut WorkspaceModel| match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             WorkspaceMessage::GitHeadLoaded { path, request, text } => model.apply_git_head_loaded(path, request, text),
             other => panic!("expected GitHeadLoaded, got {other:?}"),
         };
