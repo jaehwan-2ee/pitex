@@ -1,6 +1,7 @@
 import DocumentSessionCore
 import Foundation
 import LanguageCore
+import ProjectCore
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -73,62 +74,27 @@ public enum SubmissionBundle {
         return (newest.url, .used)
     }
 
-    /// The `INPUT` and `OUTPUT` paths of a recorder, absolute and
-    /// standardized, relative ones resolved against the `PWD` line before
-    /// them. A `PWD` that is no folder here, or any when the project's builds
-    /// run `onDevice` (SSH; the same path may exist here too, R12M-24), is the
-    /// device's, where the build ran in the folder `root` mirrors: its paths
-    /// move onto `root` (R11M-08).
-    private static func recorderPaths(_ fls: String, root: URL, onDevice: Bool) -> (inputs: [String], outputs: Set<String>) {
-        let local = URL(fileURLWithPath: root.path, isDirectory: true)
-        var directory = URL(fileURLWithPath: "/", isDirectory: true)
-        var device: String?
-        var inputs: [String] = []
-        var outputs = Set<String>()
-        func resolve(_ raw: Substring) -> String {
-            let path = String(raw)
-            if let device, path.hasPrefix(device + "/") {
-                return local.appendingPathComponent(String(path.dropFirst(device.count + 1))).standardizedFileURL.path
-            }
-            return URL(fileURLWithPath: path, relativeTo: directory).standardizedFileURL.path
-        }
-        for line in fls.split(whereSeparator: \.isNewline) {
-            if line.hasPrefix("PWD ") {
-                let pwd = URL(fileURLWithPath: String(line.dropFirst(4)), isDirectory: true).standardizedFileURL
-                var isDirectory: ObjCBool = false
-                if !onDevice, FileManager.default.fileExists(atPath: pwd.path, isDirectory: &isDirectory), isDirectory.boolValue {
-                    (directory, device) = (pwd, nil)
-                } else {
-                    (directory, device) = (local, pwd.path)
-                }
-            } else if line.hasPrefix("INPUT ") {
-                inputs.append(resolve(line.dropFirst(6)))
-            } else if line.hasPrefix("OUTPUT ") {
-                outputs.insert(resolve(line.dropFirst(7)))
-            }
-        }
-        return (inputs, outputs)
-    }
-
     /// The project files under `root`, or beside the `recorder` itself (a live
     /// build's folder), that this TeX recorder (`.fls`) lists as `INPUT`,
     /// excluding files written as `OUTPUT`, standard generated auxiliary files
     /// and the paper's own `.bbl`, which `bblURL` picks.
     public static func recordedProjectInputs(
-        _ fls: String, root: URL, recorder: URL? = nil, onDevice: Bool = false
+        _ fls: String, root: URL, workingDirectory: URL? = nil, recorder: URL? = nil, onDevice: Bool = false
     ) -> (inputs: [URL], missing: [URL]) {
-        let (rawInputs, outputs) = recorderPaths(fls, root: root, onDevice: onDevice)
+        let paths = TeXRecorder(fls, workingDirectory: workingDirectory ?? root, onDevice: onDevice)
         let folders = [root, recorder?.deletingLastPathComponent()].compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL }
+        let jobDirectories = [workingDirectory ?? root, recorder?.deletingLastPathComponent()]
+            .compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL }
         let ownBBL = recorder.map { $0.deletingPathExtension().lastPathComponent + ".bbl" }
         var seen = Set<String>()
         var existing: [URL] = []
         var missing: [URL] = []
-        for path in rawInputs where !outputs.contains(path) {
+        for path in paths.inputs where !paths.outputs.contains(path) {
             let url = URL(fileURLWithPath: path)
             let resolvedParent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
             let canonicalURL = resolvedParent.appendingPathComponent(url.lastPathComponent).standardizedFileURL
             guard folders.contains(where: { isInside(canonicalURL, directory: $0) }) else { continue }
-            if canonicalURL.lastPathComponent == ownBBL, folders.contains(where: { $0.path == resolvedParent.path }) { continue }
+            if canonicalURL.lastPathComponent == ownBBL, jobDirectories.contains(where: { $0.path == resolvedParent.path }) { continue }
             let lower = canonicalURL.lastPathComponent.lowercased()
             let ext = canonicalURL.pathExtension.lowercased()
             if generatedRecorderExtensions.contains(ext) || lower.hasSuffix(".run.xml") || lower.hasSuffix(".synctex.gz") {
@@ -147,9 +113,9 @@ public enum SubmissionBundle {
     /// The files a TeX run read, as absolute standardized paths, from its
     /// recorder file (`.fls`, which latexmk writes by default): each
     /// `INPUT` line, relative ones resolved against the `PWD` line before
-    /// it, a device's moved onto `root` (see `recorderPaths`).
+    /// it, a device's moved onto `root`.
     public static func recordedInputs(_ fls: String, root: URL, onDevice: Bool = false) -> Set<String> {
-        Set(recorderPaths(fls, root: root, onDevice: onDevice).inputs)
+        Set(TeXRecorder(fls, workingDirectory: root, onDevice: onDevice).inputs)
     }
 
     /// What the bundle cannot take from `read`, the files only the
@@ -225,7 +191,7 @@ public enum SubmissionBundle {
     /// which the files it reads inherit: for a main file, where its body
     /// ends, before `\end{document}` closes the body's group. A list set
     /// inside any other group (braces, an environment) ends with it.
-    public static func graphics(in source: String) -> (
+    public static func graphics(in source: String, atCommand: ((Int, GraphicsPathInForce) -> Void)? = nil) -> (
         references: [Graphic], graphicsPaths: [[String]], atEnd: GraphicsPathInForce
     ) {
         enum Event { case figure(String), list([String]), readsFile, open, close(endsDocument: Bool) }
@@ -260,11 +226,15 @@ public enum SubmissionBundle {
         var outer: [GraphicsPathInForce] = []
         var bodyEnd: GraphicsPathInForce?
         var references: [Graphic] = []
-        for (_, event) in events.sorted(by: { $0.0 < $1.0 }) {
+        for (offset, event) in events.sorted(by: { $0.0 < $1.0 }) {
             switch event {
-            case let .figure(name): references.append(Graphic(name: name, graphicsPath: inForce))
+            case let .figure(name):
+                atCommand?(offset, inForce)
+                references.append(Graphic(name: name, graphicsPath: inForce))
             case let .list(paths): inForce = .declared(paths)
-            case .readsFile: inForce = .unknown
+            case .readsFile:
+                atCommand?(offset, inForce)
+                inForce = .unknown
             case .open: outer.append(inForce)
             case let .close(endsDocument):
                 if endsDocument, bodyEnd == nil { bodyEnd = inForce }
@@ -531,13 +501,33 @@ public enum SubmissionBundle {
     /// What may make a `%` print where `stripComments` sees a comment: a
     /// short verbatim character (shortvrb, fancyvrb, listings), a command or
     /// environment that reads verbatim text (minted, newverbs, a `v` argument,
-    /// `\endverbatim` in a definition), and a new catcode for `%` (R12M-06). The
-    /// same list as `submission.rs`.
+    /// `\endverbatim` in a definition), and a new catcode for `%` (R12M-06).
     private static let printedPercentRegex = try? NSRegularExpression(
         pattern: #"\\(?:(?:Make|Delete|Define|Undefine)ShortVerb|lst(?:Make|Delete)ShortInline|newmint(?:inline)?|(?:new|renew|provide)verbcommand|end(?:verbatim|Verbatim|alltt)|VerbatimEnvironment|dospecials|@sanitize)(?:[^a-zA-Z@]|$)"#
-            + #"|\\catcode\s*(?:`\\?%|37(?:[^0-9]|$)|"25(?:[^0-9A-F]|$)|'45(?:[^0-7]|$))|\\@makeother\s*\{?\s*\\%"#
+            + #"|\\@makeother\s*\{?\s*\\%"#
             + #"|\\(?:New|Renew|Provide|Declare)(?:DocumentCommand|DocumentEnvironment|(?:Total)?TCBox)\s*(?:\[[^\]]*\]\s*)?\{?\s*\\?[^\s{}\[\\]+\s*\}?\s*\{(?:[^{}v]|\{(?:[^{}]|\{[^{}]*\})*\})*v"#
     )
+
+    /// A TeX character number can be decimal, octal, hexadecimal or a
+    /// backtick character constant. Macro-expanded numbers are unknown.
+    private static let catcodeRegex = try? NSRegularExpression(
+        pattern: #"\\catcode(?![a-zA-Z@])\s*(?:\+\s*)*(?:([0-9]+)|'([0-7]+)|"([0-9A-F]+)|`\\?([^\r\n]))?"#
+    )
+
+    private static func mayChangePercentCatcode(_ text: String) -> Bool {
+        guard text.contains("\\catcode") else { return false }
+        guard let catcodeRegex else { return true }
+        let code = text as NSString
+        return catcodeRegex.matches(in: text, range: NSRange(location: 0, length: code.length)).contains { match in
+            for (group, radix) in [(1, 10), (2, 8), (3, 16)] where match.range(at: group).location != NSNotFound {
+                guard let number = Int(code.substring(with: match.range(at: group)), radix: radix) else { return true }
+                return number == 37
+            }
+            guard match.range(at: 4).location != NSNotFound else { return true }
+            let character = code.substring(with: match.range(at: 4))
+            return character == "%" || character == "^"
+        }
+    }
 
     /// A `%` between two texts on one line.
     private static let percentInLineRegex = try? NSRegularExpression(
@@ -562,10 +552,11 @@ public enum SubmissionBundle {
             guard let data = try? Data(contentsOf: url.resolvingSymlinksInPath()) else { continue }
             let text = String(decoding: data, as: UTF8.self)
             // Most sources name none of these at all.
-            guard matches(printedPercentRegex, text) else { continue }
+            guard matches(printedPercentRegex, text) || text.contains("\\catcode") else { continue }
             let code = NSMutableString(string: stripComments(text, verbatimEnvironments: verbatimEnvironments))
             _ = bodies?.replaceMatches(in: code, range: NSRange(location: 0, length: code.length), withTemplate: "")
-            guard matches(printedPercentRegex, blankingLiterals(code as String)) else { continue }
+            let commands = blankingLiterals(code as String)
+            guard matches(printedPercentRegex, commands) || mayChangePercentCatcode(commands) else { continue }
             if ["sty", "cls"].contains(url.pathExtension.lowercased()), isInTeXTree(url.lastPathComponent, path: path) { continue }
             return true
         }

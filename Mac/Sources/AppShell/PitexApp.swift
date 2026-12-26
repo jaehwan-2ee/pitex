@@ -6083,7 +6083,7 @@ final class WorkspaceModel: ObservableObject {
             do {
                 let (report, recorder) = try await Task.detached(priority: .userInitiated) {
                     var resolver = TeXProjectResolver()
-                    let found = resolver.submissionInputs(for: main, recorders: liveRecorder.map { [$0] } ?? [], onDevice: onDevice)
+                    let found = resolver.submissionInputs(for: main, projectRoot: root, recorders: liveRecorder.map { [$0] } ?? [], onDevice: onDevice)
                     let report = try SubmissionBundle.export(
                         root: root,
                         main: main,
