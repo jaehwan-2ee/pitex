@@ -195,8 +195,15 @@ actor SyncTeXRunner {
     /// folder (a live build's output hides under `.pitex-live`).
     /// `displayedPDF` is the bytes on screen; a PDF on disk that differs
     /// (rewritten after the build captured it) is refused.
+    /// `bufferValidatedSources` names open editor buffers whose freshness is
+    /// validated by live content hash (e.g. embedded preview's
+    /// `embeddedPreviewSourcesMatch()`) instead of on-disk `sourceStamps`, so
+    /// saving an already-previewed dirty buffer does not falsely invalidate
+    /// SyncTeX when atomic save changes the file's inode and size.
     func refreshBinding(projectRoot: URL, pdfURL: URL, buildID: String,
-                        mainRelativePath: String, displayedPDF: Data? = nil) async throws -> SyncTeXBinding {
+                        mainRelativePath: String, displayedPDF: Data? = nil,
+                        bufferValidatedSources: Set<URL> = [],
+                        isEmbeddedPreview: Bool = false) async throws -> SyncTeXBinding {
         // synctex reports canonicalized paths (e.g. /private/tmp/... for a
         // project opened as /tmp/...), so the binding stores resolved URLs and
         // every query path is formed against the resolved root.
@@ -204,7 +211,7 @@ actor SyncTeXRunner {
         let pdf = pdfURL.resolvingSymlinksInPath().standardizedFileURL
         // Restoring/re-entering an existing PDF must never promote a stale
         // companion that failed usability validation.
-        if buildID == "existing-pdf", !synctexCompanionUsable(pdfURL: pdf) {
+        if !isEmbeddedPreview, buildID == "existing-pdf", !synctexCompanionUsable(pdfURL: pdf) {
             throw SyncTeXSupportError.staleResult
         }
         digestCache.removeAll(keepingCapacity: true)
@@ -227,6 +234,7 @@ actor SyncTeXRunner {
         let recordedRoot = (inputs.first { $0.tag == 1 }?.path.value).flatMap {
             SyncTeXSourceMapper.recordedProjectRoot(originalMain: $0, mainRelative: mainRelativePath)
         }
+        let skippedStamps = bufferValidatedSources.map { $0.resolvingSymlinksInPath().standardizedFileURL }
         var sourcePaths: [String: URL] = [:]
         var recordedInputs: [String: String] = [:]
         var sourceStamps: [URL: [Int64]] = [:]
@@ -244,11 +252,12 @@ actor SyncTeXRunner {
                   FileManager.default.isReadableFile(atPath: mapped.path) else { continue }
             sourcePaths[path] = mapped
             if recordedInputs[path] == nil { recordedInputs[path] = input.recordedPath }
-            if sourceStamps[mapped] == nil, let stamp = try? Self.fileStamp(mapped) {
+            if !skippedStamps.contains(where: { Self.sameFile($0, mapped) }),
+               sourceStamps[mapped] == nil, let stamp = try? Self.fileStamp(mapped) {
                 sourceStamps[mapped] = stamp
             }
         }
-        if buildID != "existing-pdf" {
+        if !isEmbeddedPreview, buildID != "existing-pdf" {
             SyncTeXVerifiedPairs.record(pdfURL: pdf, outputHash: outputHash, fingerprint: fingerprint)
         }
         return SyncTeXBinding(
@@ -494,8 +503,8 @@ actor SyncTeXRunner {
             // symlinks. Normalize CLI paths exactly like the binding root.
             // Leave invalid paths intact for the strict parser to reject.
             if (key == "Input" || key == "Output"), !value.contains("\\"), !value.contains("\0") {
-                let path = (try? NormalizedSourcePath(value).value) ?? value
                 if key == "Input" {
+                    let path = (try? NormalizedSourcePath(preservingRelativeParents: value).value) ?? value
                     // An input the mapper could not anchor stays raw — the
                     // strict selector rejects it rather than following a
                     // fabricated path under the hidden .pitex-live output.

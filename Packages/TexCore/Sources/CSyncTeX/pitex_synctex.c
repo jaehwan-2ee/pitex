@@ -30,9 +30,22 @@ struct pitex_synctex {
  * them; a failed open then falls back to the CLI. */
 #define BUDGET_BASE ((size_t)16 << 20)
 #define BUDGET_PER_BYTE 16
+/* Hard ceiling on the per-call node allocation budget and estimated .synctex
+ * text size so neither an oversized plain file nor a crafted gzip ISIZE
+ * trailer (e.g. 4 GiB or a small gzip of trailing newlines) can defeat the
+ * runaway memory bound. Real .synctex.gz files compress ~4x, so capping ISIZE
+ * at 16x the compressed file size preserves legitimate large files while
+ * collapsing padded bombs near BUDGET_BASE. */
+#define BUDGET_MAX ((size_t)128 << 20)
+#define SYNCTEX_TEXT_SIZE_MAX ((BUDGET_MAX - BUDGET_BASE) / BUDGET_PER_BYTE)
+#define SYNCTEX_GZIP_MAX_RATIO 16
+#define READ_BUDGET_BASE ((size_t)1 << 20)
+#define READ_BUDGET_MAX ((size_t)64 << 20)
+#define READ_BUDGET_GZIP_RATIO 128
 
 void *_synctex_malloc(size_t size);
 static _Thread_local size_t budget_left;
+static _Thread_local size_t read_budget_left;
 static _Thread_local int budget_spent;
 
 void *pitex_synctex_malloc(size_t size)
@@ -43,6 +56,29 @@ void *pitex_synctex_malloc(size_t size)
     }
     budget_left -= size;
     return _synctex_malloc(size);
+}
+
+int pitex_synctex_gzread(gzFile file, void *buf, unsigned len)
+{
+    if (len == 0) {
+        return 0;
+    }
+    if (read_budget_left == 0) {
+        unsigned char extra;
+        int probe = gzread(file, &extra, 1);
+        if (probe > 0) {
+            budget_spent = 1;
+            budget_left = 0;
+            return -1;
+        }
+        return probe;
+    }
+    unsigned want = (size_t)len > read_budget_left ? (unsigned)read_budget_left : len;
+    int got = gzread(file, buf, want);
+    if (got > 0) {
+        read_budget_left -= (size_t)got;
+    }
+    return got;
 }
 
 int pitex_synctex_error(const char *reason, ...)
@@ -58,9 +94,10 @@ int pitex_synctex_error(const char *reason, ...)
     return written;
 }
 
-static void start_budget(size_t bytes)
+static void start_budget(size_t bytes, size_t read_bytes)
 {
     budget_left = bytes;
+    read_budget_left = read_bytes;
     budget_spent = 0;
 }
 
@@ -206,13 +243,14 @@ static char *finish(text_buffer *buffer)
     return buffer->bytes;
 }
 
-/* The .synctex text size upstream will read for `output`: it tries
- * "<base>.synctex" first, then "<base>.synctex.gz" (gzip ISIZE trailer). */
-static size_t synctex_text_size(const char *output)
+/* Estimates the .synctex text size and decompressed read cap for `output`:
+ * upstream tries "<base>.synctex" first, then "<base>.synctex.gz". */
+static size_t synctex_text_size(const char *output, size_t *read_cap)
 {
     size_t length = strlen(output), base = length, size = 0;
     char *name = malloc(length + sizeof ".synctex.gz");
     FILE *file;
+    *read_cap = READ_BUDGET_MAX;
     if (NULL == name) {
         return 0;
     }
@@ -225,14 +263,33 @@ static size_t synctex_text_size(const char *output)
     if (NULL == (file = open_read(name))) {
         strcpy(name + base, ".synctex.gz");
         if (NULL != (file = open_read(name))) {
-            unsigned char trailer[4];
-            if (0 == fseek(file, -4, SEEK_END) && 4 == fread(trailer, 1, 4, file)) {
-                size = (size_t)trailer[0] | (size_t)trailer[1] << 8 | (size_t)trailer[2] << 16 | (size_t)trailer[3] << 24;
+            if (0 == fseek(file, 0, SEEK_END)) {
+                long end = ftell(file);
+                if (end >= 4) {
+                    size_t gz_size = (size_t)end;
+                    size_t gz_bound = gz_size <= SYNCTEX_TEXT_SIZE_MAX / SYNCTEX_GZIP_MAX_RATIO
+                        ? gz_size * SYNCTEX_GZIP_MAX_RATIO
+                        : SYNCTEX_TEXT_SIZE_MAX;
+                    size_t gz_read_bound = gz_size <= READ_BUDGET_MAX / READ_BUDGET_GZIP_RATIO
+                        ? gz_size * READ_BUDGET_GZIP_RATIO
+                        : READ_BUDGET_MAX;
+                    *read_cap = gz_read_bound > READ_BUDGET_BASE ? gz_read_bound : READ_BUDGET_BASE;
+                    unsigned char trailer[4];
+                    if (0 == fseek(file, -4, SEEK_END) && 4 == fread(trailer, 1, 4, file)) {
+                        size = (size_t)trailer[0] | (size_t)trailer[1] << 8 | (size_t)trailer[2] << 16 | (size_t)trailer[3] << 24;
+                        if (size > gz_bound) {
+                            size = gz_bound;
+                        }
+                    }
+                }
             }
         }
     } else if (0 == fseek(file, 0, SEEK_END)) {
         long end = ftell(file);
         size = end > 0 ? (size_t)end : 0;
+    }
+    if (size > SYNCTEX_TEXT_SIZE_MAX) {
+        size = SYNCTEX_TEXT_SIZE_MAX;
     }
     if (file) {
         fclose(file);
@@ -249,8 +306,12 @@ pitex_synctex *pitex_synctex_open(const char *output)
         return NULL;
     }
     scope = enter_c_locale();
-    size_t budget = BUDGET_BASE + BUDGET_PER_BYTE * synctex_text_size(output);
-    start_budget(budget);
+    size_t read_cap = READ_BUDGET_MAX;
+    size_t text_size = synctex_text_size(output, &read_cap);
+    size_t budget = text_size <= (BUDGET_MAX - BUDGET_BASE) / BUDGET_PER_BYTE
+        ? BUDGET_BASE + BUDGET_PER_BYTE * text_size
+        : BUDGET_MAX;
+    start_budget(budget, read_cap);
     handle->scanner = synctex_scanner_new_with_output_file(output, NULL, 1);
     handle->parse_bytes = budget - budget_left;
     leave_c_locale(scope);
@@ -279,7 +340,7 @@ char *pitex_synctex_view(pitex_synctex *handle, const char *input, int line, int
     text_buffer buffer = {NULL, 0, 0, 0};
     synctex_node_p node;
     c_locale_scope scope = enter_c_locale();
-    start_budget(BUDGET_BASE + handle->parse_bytes);
+    start_budget(BUDGET_BASE + handle->parse_bytes, READ_BUDGET_MAX);
     if (synctex_display_query(handle->scanner, input, line, column, 0) > 0 && (node = synctex_scanner_next_result(handle->scanner)) != NULL) {
         append(&buffer, "SyncTeX result begin\n");
         do {
@@ -312,7 +373,7 @@ char *pitex_synctex_edit(pitex_synctex *handle, int page, double x, double y, co
     synctex_node_p node;
     const char *input;
     c_locale_scope scope = enter_c_locale();
-    start_budget(BUDGET_BASE + handle->parse_bytes);
+    start_budget(BUDGET_BASE + handle->parse_bytes, READ_BUDGET_MAX);
     if (synctex_edit_query(handle->scanner, page, (float)x, (float)y) > 0 && (node = synctex_scanner_next_result(handle->scanner)) != NULL &&
         (input = synctex_scanner_get_name(handle->scanner, synctex_node_tag(node))) != NULL) {
         append(&buffer, "SyncTeX result begin\n");
@@ -337,7 +398,7 @@ char *pitex_synctex_inputs(pitex_synctex *handle)
     text_buffer buffer = {NULL, 0, 0, 0};
     synctex_node_p input;
     const char *name;
-    start_budget(BUDGET_BASE + handle->parse_bytes); /* clears a stale budget_spent that finish() reads */
+    start_budget(BUDGET_BASE + handle->parse_bytes, READ_BUDGET_MAX); /* clears a stale budget_spent that finish() reads */
     for (input = synctex_scanner_input(handle->scanner); input; input = synctex_node_sibling(input)) {
         if ((name = synctex_node_get_name(input)) != NULL) {
             append(&buffer, "Input:%i:%s\n", synctex_node_tag(input), name);
