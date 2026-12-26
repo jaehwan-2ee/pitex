@@ -2468,7 +2468,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "Linux/crates/synctex-core/src/cli_workspace.rs",
-   "sha256": "4106974312d03509558613fd27208b99ca62cc3293f83cfc8c5a5b6232f74699"
+   "sha256": "d67d60413245a51cc515b685b4fb5ff72f4eff60e36449746b91716fea8d018a"
   }
  ],
  "upstream": {

@@ -2158,13 +2158,13 @@ fn live_sync_round_trip() {
     std::fs::remove_dir_all(mirror.root().join("out")).unwrap();
     std::fs::remove_file(remote.join("out")).unwrap();
 
-    // A file the listing cannot see (unsearchable directory) is not taken
-    // for deleted, and "take remote" refuses to guess.
+    // R14L-15: an unsearchable directory fails the listing rather than
+    // silently marking the mirror synced, and leaves cached mirror files intact.
     let locked = remote.join("chapters/sub dir");
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let hidden = sync.pull().unwrap();
+    let hidden = sync.pull();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(hidden.deleted.is_empty());
+    assert!(hidden.is_err(), "unsearchable remote directory must fail pull");
     assert!(mirror.root().join("chapters/sub dir/it's.md").exists());
 
     // A symlinked directory in the mirror never redirects a download.
