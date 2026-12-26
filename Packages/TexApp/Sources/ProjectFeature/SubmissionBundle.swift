@@ -150,14 +150,16 @@ public enum SubmissionBundle {
         let absent = read.missing.filter { toolOutputExtensions.contains($0.pathExtension.lowercased()) }
         let bibFiles = files.filter { $0.pathExtension.lowercased() == "bib" }
         let bstFiles = files.filter { $0.pathExtension.lowercased() == "bst" }
+        let built = [recorder, recorder.deletingPathExtension().appendingPathExtension("fdb_latexmk")]
+            .compactMap(modified).max() ?? .distantPast
         let outdated = read.inputs.filter { bbl in
             guard bbl.pathExtension.lowercased() == "bbl" else { return false }
-            return isSecondaryBBLOutdated(bbl, bibFiles: bibFiles, bstFiles: bstFiles)
+            return isSecondaryBBLOutdated(bbl, built: built, bibFiles: bibFiles, bstFiles: bstFiles)
         }
         return (absent, outdated)
     }
 
-    private static func isSecondaryBBLOutdated(_ bbl: URL, bibFiles: [URL], bstFiles: [URL]) -> Bool {
+    private static func isSecondaryBBLOutdated(_ bbl: URL, built: Date, bibFiles: [URL], bstFiles: [URL]) -> Bool {
         let stem = bbl.deletingPathExtension()
         let auxURL = stem.appendingPathExtension("aux")
         let aux = try? String(contentsOf: auxURL, encoding: .utf8)
@@ -194,7 +196,13 @@ public enum SubmissionBundle {
         let relevantEntries = matching(bibFiles, names: declaredBibs, ext: "bib")
             + matching(bstFiles, names: declaredBsts, ext: "bst")
         let bblMod = modified(bbl) ?? .distantPast
-        if let newestEntry = relevantEntries.compactMap(modified).max(), newestEntry > bblMod {
+        // Files written together in one checkout, copy, or test fixture can
+        // differ by a few milliseconds regardless of creation order; still
+        // flag any source newer than the recorder/fdb or strictly newer than
+        // the secondary `.bbl` itself (R14M-25).
+        if let newestEntry = relevantEntries.compactMap(modified).max(),
+           newestEntry > bblMod,
+           newestEntry > built || newestEntry.timeIntervalSince(bblMod) > 0.5 {
             return true
         }
         guard let aux else { return false }

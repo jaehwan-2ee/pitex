@@ -987,6 +987,14 @@ final class DocumentSessionPersistenceTests: XCTestCase {
             .saved(PersistedDocument(text: "v2\n"))
         )
         XCTAssertEqual([UInt8](try Data(contentsOf: bomURL)), mark + Array("v2\n".utf8))
+
+        // Background cross-project saves (`inside: root`) still require a writable
+        // containing folder so locked directories are not silently mutated in place.
+        XCTAssertEqual(
+            store.save(text: "batch\n", to: fileURL, expectedBaselineHash: .hashing("updated\n"), inside: root),
+            .permissionFailure(path: fileURL.path)
+        )
+        XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "updated\n")
     }
 
     func testSaveRefusesOversizedDocumentPastReaderLimit() throws {

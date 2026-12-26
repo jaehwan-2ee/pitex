@@ -1652,6 +1652,13 @@ final class SubmissionBundleTests: XCTestCase {
         try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: secBib.path)
         XCTAssertEqual(SubmissionBundle.unusableToolOutputs(([sBBL], []), recorder: recorder, files: files).outdated, [sBBL])
 
+        // Files created together in one batch (sub-second jitter with recorder >= .bib) stay usable.
+        let batch = Date(timeIntervalSinceNow: -10)
+        try fm.setAttributes([.modificationDate: batch], ofItemAtPath: sBBL.path)
+        try fm.setAttributes([.modificationDate: batch.addingTimeInterval(0.01)], ofItemAtPath: secBib.path)
+        try fm.setAttributes([.modificationDate: batch.addingTimeInterval(0.02)], ofItemAtPath: recorder.path)
+        XCTAssertEqual(SubmissionBundle.unusableToolOutputs(([sBBL], []), recorder: recorder, files: files).outdated, [])
+
         // Adding a new citation to s.aux invalidates s.bbl even when s.bbl is newer than sec.bib.
         try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -300)], ofItemAtPath: secBib.path)
         try "\\bibdata{sec}\n\\citation{a,b}\n".write(to: sAux, atomically: true, encoding: .utf8)
