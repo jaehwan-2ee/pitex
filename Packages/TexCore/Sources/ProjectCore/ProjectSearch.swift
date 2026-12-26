@@ -388,39 +388,48 @@ public enum ProjectSearch {
         do {
             let regex = try NSRegularExpression(pattern: pattern, options: flags)
             guard !options.caseSensitive else { return regex }
-            return (try? NSRegularExpression(pattern: foldingByCharacter(pattern), options: flags)) ?? regex
+            return try NSRegularExpression(pattern: foldingByCharacter(pattern), options: flags)
         } catch {
             throw ProjectSearchError.invalidPattern(error.localizedDescription)
         }
     }
 
-    /// One token of a pattern: in group 1 a letter that has a case or a
-    /// character given by its code, else what must stay as it is (other
-    /// escapes, sets, group names and flags).
+    /// Capture individual letters and character escapes in group 1, quoted
+    /// literals in group 2. Skip sets, group names, flags and other escapes.
     /// shortcut: sets nest two deep; the letters of a deeper one are read as text.
-    private static let patternToken = try? NSRegularExpression(
-        pattern: #"(\p{Changes_When_Casemapped}|\\x\{[^}]*\}|\\x[0-9A-Fa-f]{1,2}|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})"#
-            + #"|\\Q.*?(?:\\E|$)|\\[pPN]\{[^}]*\}|\\k<[^>]*>|\\c?."#
-            + #"|\[\^?\]?(?:\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|[^\]\[\\])*\]"#
-            + #"|\(\?#[^)]*\)|\(\?<[A-Za-z][^>]*>|\(\?[A-Za-z-]+"#,
-        options: .dotMatchesLineSeparators
-    )
+    private static let patternToken = Result {
+        try NSRegularExpression(
+            pattern: #"(\p{Changes_When_Casemapped}|\\[xN]\{[^}]*\}|\\x[0-9A-Fa-f]{1,2}|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})"#
+                + #"|\\Q(.*?)(?:\\E|\z)|\\[pP]\{[^}]*\}|\\k<[^>]*>|\\c?."#
+                + #"|\[\^?\]?(?:\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|[^\]\[\\])*\]"#
+                + #"|\(\?#[^)]*\)|\(\?<[A-Za-z][^>]*>|\(\?[A-Za-z-]+"#,
+            options: .dotMatchesLineSeparators
+        )
+    }
 
     /// `pattern` with each letter written as a set, which ICU compares one
     /// character at a time, as the Rust port does. ICU folds a run of
     /// letters as a whole, where `ß` equals `ss` and `ﬁ` equals `fi`:
     /// replacing every `ß` would also cut `\documentclass` apart.
-    private static func foldingByCharacter(_ pattern: String) -> String {
+    private static func foldingByCharacter(_ pattern: String) throws -> String {
         let ns = pattern as NSString
         var out = "", last = 0
-        for token in patternToken?.matches(in: pattern, range: NSRange(location: 0, length: ns.length)) ?? [] {
-            let letter = token.range(at: 1)
-            guard letter.location != NSNotFound else { continue }
+        let tokenizer = try patternToken.get()
+        for token in tokenizer.matches(in: pattern, range: NSRange(location: 0, length: ns.length)) {
+            let letter = token.range(at: 1), quoted = token.range(at: 2)
+            guard letter.location != NSNotFound || quoted.location != NSNotFound else { continue }
+            out += ns.substring(with: NSRange(location: last, length: token.range.location - last))
             // No text holds the lone surrogate: with it ICU keeps the set of
-            // a letter without other case (`ﬁ`) a set.
-            out += ns.substring(with: NSRange(location: last, length: letter.location - last))
-                + "[" + ns.substring(with: letter) + "\\x{D800}]"
-            last = NSMaxRange(letter)
+            // a letter without other case ('ﬁ') a set.
+            if quoted.location == NSNotFound {
+                out += "[" + ns.substring(with: letter) + "\\x{D800}]"
+            } else {
+                // Hex escapes keep regex punctuation and spaces literal even under (?x).
+                for scalar in ns.substring(with: quoted).unicodeScalars {
+                    out += "[\\x{\(String(scalar.value, radix: 16))}\\x{D800}]"
+                }
+            }
+            last = NSMaxRange(token.range)
         }
         return out + ns.substring(from: last)
     }
