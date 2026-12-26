@@ -275,23 +275,29 @@ public struct SSHClient: Sendable {
     /// Runs sh `script` with `arguments` in `remoteDir` through the login
     /// shell. Its stdout is what the script printed: anything the device's
     /// login profile printed comes before the `loginReady` line and is
-    /// dropped (R12M-12).
+    /// dropped (R12M-12), and `maxStdoutBytes` counts only bytes after that
+    /// marker (R14M-26).
     func runAfterLogin(
         _ script: String,
         arguments: [String] = [],
         in remoteDir: String,
         timeout: TimeInterval? = defaultCommandTimeout,
-        maxStdoutBytes: Int? = nil
+        maxStdoutBytes: Int? = nil,
+        maxPreMarkerBytes: Int = ProcessPipe.defaultMaxPreMarkerBytes
     ) async throws -> SSHCommandResult {
         let ready = Data((RemoteScripts.loginReady + "\n").utf8)
-        let result = try await run(
-            RemoteScripts.loginExec,
+        let argv = try self.arguments(
+            script: RemoteScripts.loginExec,
             arguments: [remoteDir, "/bin/sh", "-c", #"printf '%s\n' "$0"; "# + script, RemoteScripts.loginReady] + arguments,
-            timeout: timeout, maxStdoutBytes: maxStdoutBytes.map { $0 + ready.count })
-        // Without the line the script never ran.
-        let output = result.standardOutput.range(of: ready).map { Data(result.standardOutput[$0.upperBound...]) } ?? Data()
-        return SSHCommandResult(status: result.status, standardOutput: output,
-                                standardError: result.standardError, truncated: result.truncated)
+            tty: false)
+        let result = try await ProcessPipe.run(
+            executable: sshExecutable, arguments: argv, input: nil, outputFile: nil,
+            timeout: timeout, maxStdoutBytes: maxStdoutBytes,
+            stdoutMarker: ready, maxPreMarkerBytes: maxPreMarkerBytes)
+        if result.status == 255, !result.truncated {
+            throw SSHError.connection(Self.reason(result.stderrText) ?? "ssh exited with status 255")
+        }
+        return result
     }
 
     /// Streams stdout/stderr chunks as they arrive (builds). With `tty`,

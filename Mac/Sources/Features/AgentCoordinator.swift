@@ -168,9 +168,16 @@ final class AgentCoordinator: ObservableObject {
     @Published var draftImages: [AgentImage] = []
     /// The text of a message that could not go out, once, for the composer (its images are in `draftImages`).
     @Published var returnedDraft: String?
+    /// Direct prompts sent to the backend and awaiting acceptance, rendered below `transcript`.
+    @Published private(set) var inFlightPrompts: [AgentPendingPrompts.InFlight] = []
     /// The `prompt` id of the queued message in flight, and that message's queue id.
     private var drainRequest: (id: String, item: Int)?
-    private var pendingPrompts = AgentPendingPrompts()
+    private var pendingPrompts = AgentPendingPrompts() {
+        didSet {
+            let current = pendingPrompts.inFlight
+            if inFlightPrompts != current { inFlightPrompts = current }
+        }
+    }
     @Published private(set) var models: [PiModelDescriptor] = []
     @Published private(set) var currentModel: PiModelDescriptor?
     /// Session token/cost accounting, refreshed after every agent run.
@@ -1206,16 +1213,22 @@ final class AgentCoordinator: ObservableObject {
         }
         statusMessage = nil
         let chat = chatGeneration
+        let payload = AgentRetryPayload(text: trimmed, images: images)
+        let ticket = id == nil ? pendingPrompts.prepare(payload: payload, steer: steer) : nil
         Task {
             // A chat that replaced this one has settled the counter already.
             let releasePending: () -> Void = {
                 if !steer, chat == self.chatGeneration { self.pendingPromptDispatches = max(0, self.pendingPromptDispatches - 1) }
+            }
+            let cancelInFlight: () -> Void = {
+                if let ticket { self.pendingPrompts.cancel(ticket: ticket) }
             }
             let problem = await persistDirtySessions()
             // Slash commands go raw so pi expands /skill:name and extension
             // commands itself; the editor-context envelope is for prose.
             let message = problem != nil || trimmed.hasPrefix("/") ? trimmed : await envelope(for: trimmed)
             guard !retired else {
+                cancelInFlight()
                 releasePending()
                 return
             }
@@ -1231,6 +1244,7 @@ final class AgentCoordinator: ObservableObject {
                     role: .notice, title: "Assistant",
                     text: problem, status: .failed
                 ))
+                cancelInFlight()
                 releasePending()
                 refuse(trimmed, images: images, id: id)
                 return
@@ -1244,6 +1258,7 @@ final class AgentCoordinator: ObservableObject {
             guard let process, process.isRunning, !drainAfterReload else {
                 // The agent went away meanwhile, or is back and still reopens this chat.
                 contextSent = [:]
+                cancelInFlight()
                 releasePending()
                 if id == nil { waitForAgent(trimmed, images: images) } else { refuseDrain(id) }
                 return
@@ -1262,12 +1277,12 @@ final class AgentCoordinator: ObservableObject {
                 statusMessage = "The prompt could not be sent: \(error.localizedDescription)"
                 // The envelope never reached the session.
                 contextSent = [:]
+                cancelInFlight()
                 releasePending()
                 refuse(trimmed, images: images, id: id)
                 return
             }
-            let payload = AgentRetryPayload(text: trimmed, images: images)
-            if id == nil { pendingPrompts.record(id: requestID, payload: payload, steer: steer) }
+            if id == nil { pendingPrompts.record(id: requestID, payload: payload, steer: steer, ticket: ticket) }
             if !steer { lastSent = payload }
         }
     }
@@ -1375,7 +1390,7 @@ final class AgentCoordinator: ObservableObject {
     }
 
     func newSession() {
-        guard !isBranching else { return }
+        guard !isBranching, pendingPromptDispatches == 0 else { return }
         denyQueuedApprovals()
         clearTranscript()
         pendingResume = nil
@@ -1671,7 +1686,7 @@ final class AgentCoordinator: ObservableObject {
     /// Opens the history list. A bridge backend first mirrors sessions the
     /// CLI started elsewhere (`refresh_sessions`); the list opens on its reply.
     func showSessionHistory() {
-        guard !isRunning else { return }
+        guard !isRunning, pendingPromptDispatches == 0 else { return }
         if Self.bridgeAdapterID(sessionBackend) != nil, let process, process.isRunning {
             let id = UUID().uuidString
             refreshRequestID = id
@@ -1716,7 +1731,7 @@ final class AgentCoordinator: ObservableObject {
     /// backend first and opens once it is up; a turned-off backend says so.
     func open(_ session: AgentSessionSummary, settings: SettingsStore) {
         showingSessionHistory = false
-        guard !isRunning, !isBranching else { return }
+        guard !isRunning, pendingPromptDispatches == 0, !isBranching else { return }
         if session.source == sessionBackend {
             resume(session)
         } else if catalogSlots.contains(where: { $0.backend == session.source }) {
@@ -1737,7 +1752,7 @@ final class AgentCoordinator: ObservableObject {
     /// messages (`switch_session` → `get_messages`).
     func resume(_ session: AgentSessionSummary) {
         showingSessionHistory = false
-        guard !isRunning, !isBranching else { return }
+        guard !isRunning, pendingPromptDispatches == 0, !isBranching else { return }
         clearTranscript()
         guard let process, process.isRunning else {
             // No agent (crashed, starting or off): the next one opens this chat, not the one that was on screen.
@@ -2184,23 +2199,27 @@ final class AgentCoordinator: ObservableObject {
             if turnStarted == nil { turnStarted = Date() }
         case "agent_end":
             if let file = event.string("sessionFile") { sessionFile = file }
+            if AgentTurnError.willRetry(agentEnd: event.object) {
+                finalizeEntries()
+                return
+            }
             noteTurnDuration()
             isRunning = false
             pendingPromptDispatches = 0
             finishTurnRows()
             noteTurnEnd(event)
-            sendSilently(.getSessionStats)
-            SubscriptionUsageStore.shared.refresh(provider: currentModel?.provider)
-            let activity = takeActivity()
-            Task { await agentActivityDidFinish(activity.written, activity.mayHaveChangedFiles) }
-            if pendingDeferredConfigRestart {
-                pendingDeferredConfigRestart = false
-                restart()
-                return
-            }
-            drainQueue()
+            settleTurnTail()
+        case "agent_settled":
+            guard isRunning else { return }
+            noteTurnDuration()
+            isRunning = false
+            pendingPromptDispatches = 0
+            finishTurnRows()
+            settleTurnTail()
         case "line_too_long":
             handleLineTooLong(event)
+        case "decode_error":
+            handleDecodeError(event)
         case "message_start":
             handleMessageStart(event)
         case "usage_update":
@@ -2226,8 +2245,9 @@ final class AgentCoordinator: ObservableObject {
                 text: "Retrying (\(attempt)/\(maxAttempts)): \(reason)"
             ))
         case "auto_retry_end":
-            if !event.bool("success"),
-               let finalError = event.string("finalError") {
+            if event.bool("success") {
+                clearRetryOffers()
+            } else if let finalError = event.string("finalError") {
                 transcript.append(AgentTranscriptEntry(
                     role: .notice, title: "Assistant",
                     text: "The request failed after retrying: \(finalError)", status: .failed
@@ -2301,6 +2321,56 @@ final class AgentCoordinator: ObservableObject {
             }
         }
         return true
+    }
+
+    private func settleTurnTail() {
+        sendSilently(.getSessionStats)
+        SubscriptionUsageStore.shared.refresh(provider: currentModel?.provider)
+        let activity = takeActivity()
+        Task { await agentActivityDidFinish(activity.written, activity.mayHaveChangedFiles) }
+        if pendingDeferredConfigRestart {
+            pendingDeferredConfigRestart = false
+            restart()
+            return
+        }
+        drainQueue()
+    }
+
+    /// A JSON object line from the agent could not be decoded even after surrogate repair:
+    /// it may have been `agent_end`, `get_messages`, or a prompt response, so surface the
+    /// failure and settle any in-flight turn, reload, or dispatch instead of stalling forever.
+    private func handleDecodeError(_ event: PiRPCEvent) {
+        let reason = event.string("error") ?? "invalid JSON"
+        let message = "The agent sent an unreadable response (\(reason))."
+        let wasRunning = isRunning
+        let wasReloading = drainAfterReload
+        noteTurnDuration()
+        isRunning = false
+        pendingPromptDispatches = 0
+        abandonDrain()
+        finishTurnRows()
+        newChatRequest = nil
+        reopening = false
+        messagesRequestID = nil
+        forkRequest = nil
+        rewindOffer = nil
+        retryRewind = nil
+        if modelSettingsRequestID != nil {
+            modelSettingsRequestID = nil
+            isUpdatingModelSettings = false
+        }
+        statusMessage = message
+        if wasRunning || wasReloading || !transcript.isEmpty {
+            appendTurnError(.crashed, text: message, retry: wasRunning)
+        }
+        let activity = takeActivity()
+        Task { await agentActivityDidFinish(activity.written, activity.mayHaveChangedFiles) }
+        if pendingDeferredConfigRestart {
+            pendingDeferredConfigRestart = false
+            restart()
+            return
+        }
+        resendRetry()
     }
 
     /// A line past the stdout cap was dropped, most likely the `agent_end` or `get_messages` reply:
@@ -2382,7 +2452,7 @@ final class AgentCoordinator: ObservableObject {
             // Success or not (a signed-out backend refuses), the list shows what is on disk now;
             // a turn started meanwhile wins, since rows cannot be opened during it.
             guard refreshRequestID != nil, event.string("id") == refreshRequestID else { return }
-            if isRunning { refreshRequestID = nil } else { listPastSessions() }
+            if isRunning || pendingPromptDispatches > 0 { refreshRequestID = nil } else { listPastSessions() }
             return
         }
         if event.responseCommand == "switch_session" {

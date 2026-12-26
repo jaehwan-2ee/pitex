@@ -183,4 +183,69 @@ final class SyncTeXSourceMapperTests: XCTestCase {
             "shared/x.tex"
         )
     }
+
+    /// R14M-53: SyncTeXTextParser preserves leading relative `..` components
+    /// so SyncTeXSourceMapper can anchor them against the main directory while
+    /// enforcing project containment afterwards.
+    func testTextParserPreservesLeadingRelativeDotDotForMapperAnchoring() throws {
+        let synctex = """
+            SyncTeX Version:1
+            Input:1:paper/main.tex
+            Input:2:../common/ch1.tex
+            Input:3:./../common/./ch2.tex
+            Input:4:../../outside/secret.tex
+            """
+        let doc = try SyncTeXTextParser.parse(synctex)
+        XCTAssertEqual(doc.inputs.count, 4)
+
+        let ch1 = doc.inputs[1]
+        XCTAssertEqual(ch1.path.value, "../common/ch1.tex")
+        XCTAssertEqual(ch1.recordedPath, "../common/ch1.tex")
+        XCTAssertEqual(
+            SyncTeXSourceMapper.projectRelativePath(
+                recordedPath: ch1.path.value,
+                projectRoot: root,
+                mainRelative: "paper/main.tex",
+                recordedRoot: nil
+            ),
+            "common/ch1.tex"
+        )
+
+        let ch2 = doc.inputs[2]
+        XCTAssertEqual(ch2.path.value, "../common/ch2.tex")
+        XCTAssertEqual(ch2.recordedPath, "./../common/./ch2.tex")
+        XCTAssertEqual(
+            SyncTeXSourceMapper.projectRelativePath(
+                recordedPath: ch2.path.value,
+                projectRoot: root,
+                mainRelative: "paper/main.tex",
+                recordedRoot: nil
+            ),
+            "common/ch2.tex"
+        )
+
+        // Escaping the project root is still rejected after anchoring.
+        let escape = doc.inputs[3]
+        XCTAssertEqual(escape.path.value, "../../outside/secret.tex")
+        XCTAssertNil(
+            SyncTeXSourceMapper.projectRelativePath(
+                recordedPath: escape.path.value,
+                projectRoot: root,
+                mainRelative: "paper/main.tex",
+                recordedRoot: nil
+            )
+        )
+
+        // Strict NormalizedSourcePath still rejects leading `..` directly.
+        XCTAssertThrowsError(try NormalizedSourcePath("../common/ch1.tex")) {
+            XCTAssertEqual($0 as? SyncTeXError, .emptyPath)
+        }
+
+        // Absolute root escapes, bare `..`, and empty paths remain malformed.
+        for bad in ["Input:1:/../etc/passwd", "Input:1:..", "Input:1:../..", "Input:1:"] {
+            XCTAssertThrowsError(try SyncTeXTextParser.parse("SyncTeX Version:1\n\(bad)\n")) {
+                XCTAssertEqual($0 as? SyncTeXError, .malformedInput(line: 2))
+            }
+        }
+    }
 }

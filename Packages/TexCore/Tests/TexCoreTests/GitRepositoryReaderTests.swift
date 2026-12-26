@@ -528,4 +528,103 @@ final class GitRepositoryReaderTests: XCTestCase {
         XCTAssertEqual(try physicalPath(snapshot.status.root), try physicalPath(spaced.path))
         XCTAssertEqual(snapshot.status.unstaged.map(\.path), ["own.tex"])
     }
+
+    /// R14M-27: replacing a file's path bytes between NFC and NFD must invalidate
+    /// `GitRepositoryReader`'s status cache so subsequent Refresh and row actions
+    /// see the current path bytes rather than stale NFC bytes.
+    func testUnicodeNormalizationChangeInvalidatesStatusAndHistoryCaches() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let commands = GitTestCommands()
+        try await initialize(commands, root: root)
+
+        let nfc = "caf\u{00E9}.tex"
+        let nfd = "cafe\u{0301}.tex"
+        let nfcPath = root.path + "/" + nfc
+        let nfdPath = root.path + "/" + nfd
+        try Data("hello\n".utf8).write(to: URL(fileURLWithPath: nfcPath))
+        let reader = GitRepositoryReader()
+
+        let first = try await read(reader, commands: commands, root: root, elapsed: 0)
+        let firstChange = try XCTUnwrap(first.status.unstaged.first)
+        XCTAssertEqual(Array(firstChange.path.utf8), Array(nfc.utf8))
+
+        // Replace NFC filename with NFD bytes. On filesystems that preserve distinct
+        // byte spellings (Linux / remote devices), Refresh must not hit the NFC cache.
+        try FileManager.default.removeItem(atPath: nfcPath)
+        try Data("hello\n".utf8).write(to: URL(fileURLWithPath: nfdPath))
+        let diskNames = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        if diskNames.contains(where: { Array($0.utf8) == Array(nfd.utf8) }) {
+            let second = try await read(reader, commands: commands, root: root, elapsed: 4)
+            let secondChange = try XCTUnwrap(second.status.unstaged.first)
+            XCTAssertEqual(Array(secondChange.path.utf8), Array(nfd.utf8))
+            XCTAssertNotEqual(firstChange.id, secondChange.id)
+            XCTAssertNotEqual(first.status, second.status)
+
+            let probe = await commands.run(GitSupport.rowProbeArgs(secondChange), in: root.path)
+            XCTAssertEqual(probe.code, 0)
+            XCTAssertNil(GitSupport.rowRefusal(secondChange, probe: probe.stdout, rewritesWorktree: false))
+        }
+
+        // NFC vs NFD branch name change at the same HEAD must invalidate history cache.
+        let nfcBranch = "caf\u{00E9}"
+        let nfdBranch = "cafe\u{0301}"
+        try await commands.checked(["branch", nfcBranch], in: root)
+        try await commands.checked(["switch", nfcBranch], in: root)
+        _ = try await read(reader, commands: commands, root: root, elapsed: 8)
+        let createdNfd = await commands.run(["branch", nfdBranch], in: root.path)
+        if createdNfd.code == 0 {
+            try await commands.checked(["switch", nfdBranch], in: root)
+            await commands.clear()
+            let switched = try await read(reader, commands: commands, root: root, elapsed: 10)
+            let calls = await commands.recorded()
+            XCTAssertTrue(calls.contains { $0.first == "log" }, "NFD branch switch must reload history")
+            XCTAssertEqual(Array(switched.status.branch.utf8), Array(nfdBranch.utf8))
+        }
+    }
+
+    /// R14M-28: `GitRepositoryReader` records `headOid` and refreshes `stagedHashes`
+    /// even when `status --porcelain=v1` output is unchanged across a re-stage or
+    /// `git reset --soft`.
+    func testReaderRecordsHeadOidAndRefreshesStagedHashesWhenStatusTextIsUnchanged() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let commands = GitTestCommands()
+        try await initialize(commands, root: root, commit: false)
+        let reader = GitRepositoryReader()
+
+        let unborn = try await read(reader, commands: commands, root: root, elapsed: 0)
+        XCTAssertNil(unborn.status.headOid)
+        XCTAssertTrue(unborn.status.stagedHashes.isEmpty)
+
+        try "base\n".write(to: root.appendingPathComponent("paper.tex"), atomically: true, encoding: .utf8)
+        try await commands.checked(["add", "paper.tex"], in: root)
+        try await commands.checked(["commit", "-m", "First"], in: root)
+        let firstHead = await commands.run(["rev-parse", "HEAD"], in: root.path).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        try await commands.checked(["commit", "--allow-empty", "-m", "Second"], in: root)
+        let secondHead = await commands.run(["rev-parse", "HEAD"], in: root.path).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        try "reviewed-v1\n".write(to: root.appendingPathComponent("paper.tex"), atomically: true, encoding: .utf8)
+        try await commands.checked(["add", "paper.tex"], in: root)
+        let shown = try await read(reader, commands: commands, root: root, elapsed: 4)
+        XCTAssertEqual(shown.status.headOid, secondHead)
+        XCTAssertNotNil(shown.status.stagedHashes[Data("paper.tex".utf8)])
+
+        // Re-stage different bytes on the same path: status text is identical, but
+        // Refresh must update `stagedHashes` and detect the scope change.
+        try "unreviewed-v2\n".write(to: root.appendingPathComponent("paper.tex"), atomically: true, encoding: .utf8)
+        try await commands.checked(["add", "paper.tex"], in: root)
+        let refreshed = try await read(reader, commands: commands, root: root, elapsed: 8)
+        XCTAssertEqual(shown.status.staged, refreshed.status.staged)
+        XCTAssertNotEqual(shown.status.stagedHashes, refreshed.status.stagedHashes)
+        XCTAssertNotEqual(shown.status, refreshed.status)
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: shown.status, now: refreshed.status))
+
+        // `git reset --soft` moves HEAD while leaving status text identical.
+        try await commands.checked(["reset", "--soft", firstHead], in: root)
+        let afterSoft = try await read(reader, commands: commands, root: root, elapsed: 12)
+        XCTAssertEqual(afterSoft.status.headOid, firstHead)
+        XCTAssertEqual(refreshed.status.staged, afterSoft.status.staged)
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: refreshed.status, now: afterSoft.status))
+    }
 }

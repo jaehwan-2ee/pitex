@@ -234,6 +234,32 @@ final class ProjectContainmentTests: XCTestCase {
         }
     }
 
+    /// R14M-54: when linkat succeeds in the fallback path and unlinkat(from) fails,
+    /// the newly created destination link is cleaned up so no duplicate hard link leaks.
+    func testFallbackRenameRollsBackDestinationLinkWhenSourceUnlinkFails() throws {
+        try XCTSkipIf(getuid() == 0, "root can unlink inside read-only folders")
+        let roSrc = url("ro_src")
+        let rwDst = url("rw_dst")
+        try fm.createDirectory(at: roSrc, withIntermediateDirectories: true)
+        try fm.createDirectory(at: rwDst, withIntermediateDirectories: true)
+        try write("original", "ro_src/fig.tex")
+        XCTAssertEqual(chmod(roSrc.path, 0o555), 0)
+        defer { _ = chmod(roSrc.path, 0o755) }
+
+        let from = try XCTUnwrap(ProjectContainment.openParent(of: "ro_src/fig.tex", in: root))
+        let to = try XCTUnwrap(ProjectContainment.openParent(of: "rw_dst/fig.tex", in: root))
+        XCTAssertThrowsError(try ProjectContainment.rename(from, to: to, exclusive: { _, _ in ENOTSUP })) { error in
+            XCTAssertEqual((error as NSError).code, Int(EACCES))
+        }
+
+        var stSrc = stat()
+        var stDst = stat()
+        XCTAssertEqual(lstat(url("ro_src/fig.tex").path, &stSrc), 0)
+        XCTAssertEqual(stSrc.st_nlink, 1)
+        XCTAssertEqual(try read("ro_src/fig.tex"), "original")
+        XCTAssertNotEqual(lstat(url("rw_dst/fig.tex").path, &stDst), 0)
+    }
+
     func testAVeryDeepProjectPathStillResolves() throws {
         let deep = (0..<100).map { "d\($0)" }.joined(separator: "/")
         try fm.createDirectory(at: url(deep), withIntermediateDirectories: true)

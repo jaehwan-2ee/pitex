@@ -143,7 +143,8 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         defer { _ = close(folder) }
         return save(
             text: text, in: folder, name: destination.lastPathComponent,
-            expectedBaselineHash: expectedBaselineHash, reportedPath: url.path
+            expectedBaselineHash: expectedBaselineHash, reportedPath: url.path,
+            allowReadOnlyFolderInPlace: true
         )
     }
 
@@ -166,7 +167,8 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         }
         return save(
             text: text, in: parent.descriptor, name: parent.name,
-            expectedBaselineHash: expectedBaselineHash, reportedPath: url.path
+            expectedBaselineHash: expectedBaselineHash, reportedPath: url.path,
+            allowReadOnlyFolderInPlace: false
         )
     }
 
@@ -177,7 +179,8 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         in folder: Int32,
         name: String,
         expectedBaselineHash: DiskContentHash?,
-        reportedPath: String
+        reportedPath: String,
+        allowReadOnlyFolderInPlace: Bool
     ) -> DocumentSaveOutcome {
         guard text.utf8.count <= maxTextBytes else {
             return .interruptedWrite(path: reportedPath)
@@ -213,7 +216,14 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         do {
             let descriptor = openat(folder, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o666)
             if descriptor < 0 {
-                throw POSIXPersistenceError(code: errno)
+                let code = errno
+                if allowReadOnlyFolderInPlace, exists, code == EACCES || code == EPERM {
+                    return saveInPlace(
+                        text: text, in: folder, name: name,
+                        expectedBaselineHash: expectedBaselineHash, reportedPath: reportedPath
+                    )
+                }
+                throw POSIXPersistenceError(code: code)
             }
             ownsTemporaryFile = true
             let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)

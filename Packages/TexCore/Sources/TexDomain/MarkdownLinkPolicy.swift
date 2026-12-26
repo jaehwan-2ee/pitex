@@ -18,9 +18,11 @@ public enum MarkdownLinkPolicy {
     /// Extensions a Markdown file must never be able to launch. `.app`
     /// covers bundles (directories), so it is checked before the exec bit.
     static let refusedExtensions: Set<String> = [
-        "app", "command", "tool", "terminal", "workflow", "desktop",
+        "app", "command", "tool", "terminal", "term", "workflow", "action", "desktop",
         "appimage", "jar", "scpt", "applescript",
         "sh", "bash", "zsh", "fish", "csh", "ksh",
+        "inetloc", "fileloc", "webloc", "ftploc", "mailloc",
+        "pkg", "mpkg", "mobileconfig", "dmg", "sparseimage", "sparsebundle",
     ]
 
     public static func action(for url: URL) -> PreviewLinkAction {

@@ -783,6 +783,258 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertEqual(snippet.leftOut, [])
     }
 
+    // MARK: - Round 14
+
+    /// R14M-35: `\graphicspath` updates keep working on nested option brackets,
+    /// Beamer overlays after options, and multiple optional bracket groups.
+    func testGraphicsPathUpdatesNestedOptionBracketsOverlaysAndMultipleOptions() {
+        let cases: [(String, String)] = [
+            ("nested option brackets", """
+            \\documentclass{article}
+            \\usepackage{graphicx}
+            \\graphicspath{{figs/}}
+            \\begin{document}
+            \\includegraphics[alt={a [b] c}]{plot}
+            \\end{document}
+            """),
+            ("beamer overlay after options", """
+            \\documentclass{beamer}
+            \\usepackage{graphicx}
+            \\graphicspath{{figs/}}
+            \\begin{document}
+            \\includegraphics[width=0.5\\textwidth]<2->{plot}
+            \\end{document}
+            """),
+            ("multiple optional arguments", """
+            \\documentclass{article}
+            \\usepackage{graphicx}
+            \\graphicspath{{figs/}}
+            \\begin{document}
+            \\includegraphics[0,0][100,100]{plot}
+            \\end{document}
+            """),
+        ]
+        for (name, source) in cases {
+            let plan = TeXReferencePlan(
+                files: ["main.tex": source],
+                moves: [("figs/plot.png", "figs/chart.png", false)],
+                existingPaths: ["main.tex", "figs/plot.png"],
+                buildRootDirectory: "",
+                buildSourcePath: "main.tex"
+            )
+            XCTAssertEqual(plan.updates.count, 1, name)
+            XCTAssertEqual(plan.updates.first?.updatedText, source.replacingOccurrences(of: "{plot}", with: "{chart}"), name)
+            XCTAssertNil(plan.unwritableNotice, name)
+        }
+    }
+
+    /// R14M-35: verbatim environments (built-in and declared) never leak `%`, unbalanced
+    /// braces, `\graphicspath`, or `\documentclass` into reference planning.
+    func testReferenceUpdaterIgnoresVerbatimGraphicsPathCommentsAndDocumentClass() {
+        let listingMain = """
+        \\documentclass{article}
+        \\usepackage{graphicx}
+        \\graphicspath{{old/}}
+        \\graphicspath{{new/}}
+        \\begin{document}
+        \\begin{lstlisting}
+        if (x % 2 == 0) {
+            return 1;
+        }
+        \\end{lstlisting}
+        \\includegraphics{plot}
+        \\end{document}
+        """
+        let listingPlan = TeXReferencePlan(
+            files: ["main.tex": listingMain],
+            moves: [("new/plot.png", "new/renamed.png", false)],
+            existingPaths: ["main.tex", "old/plot.png", "new/plot.png"],
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(listingPlan.updates.first?.updatedText, listingMain.replacingOccurrences(of: "{plot}", with: "{renamed}"))
+
+        let verbatimGP = [
+            "main.tex": """
+            \\documentclass{article}
+            \\usepackage{graphicx}
+            \\graphicspath{{real/}}
+            \\lstnewenvironment{code}{}{}
+            \\begin{document}
+            \\begin{verbatim}
+            \\graphicspath{{fake/}}
+            \\end{verbatim}
+            \\begin{code}
+            \\graphicspath{{fake/}}
+            \\end{code}
+            \\input{ch}
+            \\end{document}
+            """,
+            "ch.tex": "\\includegraphics{plot}\n",
+        ]
+        let gpPlan = TeXReferencePlan(
+            files: verbatimGP,
+            moves: [("real/plot.png", "real/moved.png", false)],
+            existingPaths: ["main.tex", "ch.tex", "fake/plot.png", "real/plot.png"],
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(gpPlan.updates.map(\.fileRelativePath), ["ch.tex"])
+        XCTAssertEqual(gpPlan.updates.first?.updatedText, "\\includegraphics{moved}\n")
+
+        let verbatimDocClass = [
+            "paper/main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{../chapters/ch1}\n\\end{document}\n",
+            "chapters/ch1.tex": "\\begin{verbatim}\n\\documentclass{article}\n\\end{verbatim}\n\\includegraphics{fig}\n",
+        ]
+        let ownerPlan = TeXReferencePlan(
+            files: verbatimDocClass,
+            moves: [("paper/fig.png", "paper/fig2.png", false)],
+            existingPaths: ["paper/main.tex", "chapters/ch1.tex", "paper/fig.png"],
+            buildRootDirectory: "paper",
+            buildSourcePath: "paper/main.tex"
+        )
+        XCTAssertEqual(ownerPlan.updates.map(\.fileRelativePath), ["chapters/ch1.tex"])
+        XCTAssertEqual(
+            ownerPlan.updates.first?.updatedText,
+            "\\begin{verbatim}\n\\documentclass{article}\n\\end{verbatim}\n\\includegraphics{fig2}\n"
+        )
+    }
+
+    /// R14M-35: shared chapters included by multiple papers check every owner (combining
+    /// `reachableFrom` and `% !TeX root`) across all reference types.
+    func testSharedChapterRefusesAmbiguousUpdatesAcrossAllCommandsAndExplicitRoot() {
+        let sharedInputFiles = [
+            "paper1/main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{../shared/ch}\n\\end{document}\n",
+            "paper2/main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{../shared/ch}\n\\end{document}\n",
+            "shared/ch.tex": "\\input{data}\n\\graphicspath{{figs/}}\n\\import{sec/}{part}\n",
+        ]
+        let sharedExisting: Set<String> = [
+            "paper1/main.tex", "paper2/main.tex", "shared/ch.tex",
+            "paper1/data.tex", "paper2/data.tex",
+            "paper1/figs/a.png", "paper2/figs/a.png",
+            "paper1/sec/part.tex", "paper2/sec/part.tex",
+        ]
+        for move: TeXReferencePlan.Move in [
+            ("paper1/data.tex", "paper1/results.tex", false),
+            ("paper1/figs", "paper1/images", true),
+            ("paper1/sec/part.tex", "paper1/sec/section.tex", false),
+        ] {
+            let plan = TeXReferencePlan(
+                files: sharedInputFiles,
+                moves: [move],
+                existingPaths: sharedExisting,
+                buildRootDirectory: "paper1",
+                buildSourcePath: "paper1/main.tex"
+            )
+            XCTAssertEqual(plan.updates, [], move.oldPath)
+            XCTAssertTrue(plan.unwritableNotice?.contains("Check the references in shared/ch.tex") == true, move.oldPath)
+        }
+
+        // `% !TeX root = ../paper1/main.tex` must not hide paper2 which also includes shared/ch.tex.
+        let explicitRootFiles = [
+            "paper1/main.tex": "\\documentclass{article}\n\\graphicspath{{figs1/}}\n\\begin{document}\n\\input{../shared/ch}\n\\end{document}\n",
+            "paper2/main.tex": "\\documentclass{article}\n\\graphicspath{{figs2/}}\n\\begin{document}\n\\input{../shared/ch}\n\\end{document}\n",
+            "shared/ch.tex": "% !TeX root = ../paper1/main.tex\n\\includegraphics{fig}\n",
+        ]
+        let explicitPlan = TeXReferencePlan(
+            files: explicitRootFiles,
+            moves: [("paper1/figs1/fig.png", "paper1/figs1/chart.png", false)],
+            existingPaths: ["paper1/main.tex", "paper2/main.tex", "shared/ch.tex", "paper1/figs1/fig.png", "paper2/figs2/fig.png"],
+            buildRootDirectory: "paper1",
+            buildSourcePath: "paper1/main.tex"
+        )
+        XCTAssertEqual(explicitPlan.updates, [])
+        XCTAssertTrue(explicitPlan.unwritableNotice?.contains("shared/ch.tex") == true)
+
+        // When every owning paper agrees on the exact rewrite, the shared chapter still updates cleanly.
+        let agreedFiles = [
+            "paper1/main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{../shared/ch}\n\\end{document}\n",
+            "paper2/main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{../shared/ch}\n\\end{document}\n",
+            "shared/ch.tex": "\\input{../common/defs}\n",
+        ]
+        let agreedPlan = TeXReferencePlan(
+            files: agreedFiles,
+            moves: [("common/defs.tex", "common/macros.tex", false)],
+            existingPaths: ["paper1/main.tex", "paper2/main.tex", "shared/ch.tex", "common/defs.tex"],
+            buildRootDirectory: "paper1",
+            buildSourcePath: "paper1/main.tex"
+        )
+        XCTAssertEqual(agreedPlan.updates.map(\.fileRelativePath), ["shared/ch.tex"])
+        XCTAssertEqual(agreedPlan.updates.first?.updatedText, "\\input{../common/macros}\n")
+        XCTAssertNil(agreedPlan.unwritableNotice)
+    }
+
+    /// R14M-37 (#308 parity): unbraced `\input` skips blanks and `%` comments across at most
+    /// one line break and leaves macro-built or comment-joined names untouched.
+    func testBareInputSkipsCommentsAndMacroExpandedNames() {
+        let body = "\\def\\suffix{B}\n\\input intro\\suffix\n\\input intro\\relaxed\n"
+            + "\\input intro% note\n\\suffix\n\\input intro% note\n B\n\\input\n\nintro\n"
+            + "\\input\nintro\n\\input% 한글\r\n  intro\\relax\n\\input intro% note\n\\end{document}\n"
+        let expected = "\\def\\suffix{B}\n\\input intro\\suffix\n\\input intro\\relaxed\n"
+            + "\\input intro% note\n\\suffix\n\\input intro% note\n B\n\\input\n\nintro\n"
+            + "\\input\nmoved\n\\input% 한글\r\n  moved\\relax\n\\input moved% note\n\\end{document}\n"
+        let files = ["main.tex": "\\documentclass{article}\n" + body, "intro.tex": "short", "introB.tex": "expanded"]
+        let plan = TeXReferencePlan(
+            files: files,
+            moves: [("intro.tex", "moved.tex", false)],
+            existingPaths: Set(files.keys),
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(plan.updates.count, 1)
+        XCTAssertEqual(plan.updates.first?.updatedText, "\\documentclass{article}\n" + expected)
+    }
+
+    /// R14M-37: `%` comments inside optional `[...]` arguments and `{...}` groups do not
+    /// prematurely close options or groups on `]` or `}`.
+    func testReferenceUpdaterSkipsCommentsInsideOptionalArgumentsAndGroups() {
+        let source = """
+        \\documentclass{article}
+        \\graphicspath{
+          {figs/} % primary }
+          {extra/}
+        }
+        \\begin{document}
+        \\includegraphics[
+          width=0.5\\textwidth % range [0, 1]
+        ]{figs/plot}
+        \\includegraphics[
+          width=0.5\\textwidth % range [0, 1]
+        ] % trailing ]
+        {plot}
+        \\bibliography{
+          refs/core, % primary }
+          refs/extra
+        }
+        \\end{document}
+        """
+        let existing: Set<String> = ["main.tex", "figs/plot.png", "refs/core.bib", "refs/extra.bib"]
+        let plotPlan = TeXReferencePlan(
+            files: ["main.tex": source],
+            moves: [("figs/plot.png", "figs/chart.png", false)],
+            existingPaths: existing,
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(plotPlan.updates.count, 1)
+        XCTAssertEqual(
+            plotPlan.updates.first?.updatedText,
+            source
+                .replacingOccurrences(of: "{figs/plot}", with: "{figs/chart}")
+                .replacingOccurrences(of: "{plot}", with: "{chart}")
+        )
+
+        let bibPlan = TeXReferencePlan(
+            files: ["main.tex": source],
+            moves: [("refs/extra.bib", "refs/more.bib", false)],
+            existingPaths: existing,
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(bibPlan.updates.count, 1)
+        XCTAssertEqual(bibPlan.updates.first?.updatedText, source.replacingOccurrences(of: "refs/extra", with: "refs/more"))
+    }
+
     private var repositoryRoot: URL {
         var url = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { url.deleteLastPathComponent() }

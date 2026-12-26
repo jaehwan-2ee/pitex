@@ -188,9 +188,10 @@ final class BuildOutputCleanerTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: locked.appendingPathComponent("_minted-main").path))
     }
 
-    /// R6M-18: Clean preserves main.bbl when no .bib source exists to rebuild
-    /// it, and preserves main.ind when no .idx/.ilg exists, while removing
-    /// both when their sources are present.
+    /// R6M-18 & R14M-17: Clean preserves main.bbl unless `main.fdb_latexmk`
+    /// proves a `bibtex`/`biber` rule produced its exact bytes, `main.blg` is
+    /// at least as recent, and every recorded `.bib` exists inside `root`;
+    /// preserves main.ind when no `.idx`/`.ilg` exists.
     func testCleanPreservesNonRegenerableBblAndInd() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("clean-bbl-\(UUID().uuidString)")
@@ -210,17 +211,126 @@ final class BuildOutputCleanerTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("main.bbl").path))
         XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("main.ind").path))
 
-        // With refs.bib and main.idx present, both main.bbl and main.ind are cleaned.
-        try Data("x".utf8).write(to: root.appendingPathComponent("refs.bib"))
+        // An unrelated .bib or .blg alone never removes a hand-edited main.bbl,
+        // while main.idx allows main.ind to be cleaned.
+        try Data("@book{unrelated,title={T}}\n".utf8).write(to: root.appendingPathComponent("unrelated.bib"))
+        try Data("log\n".utf8).write(to: root.appendingPathComponent("main.blg"))
         try Data("x".utf8).write(to: root.appendingPathComponent("main.idx"))
-        let withSources = BuildOutputCleaner.targets(
-            stem: "main", extensions: ["aux", "bbl", "idx", "ind", "ilg"],
-            sources: ["main.tex", "refs.bib"]
+        let withUnrelated = BuildOutputCleaner.targets(
+            stem: "main", extensions: ["aux", "bbl", "blg", "fdb_latexmk", "idx", "ind", "ilg"],
+            sources: ["main.tex", "unrelated.bib"]
         )
-        XCTAssertTrue(withSources.contains("main.bbl"))
-        XCTAssertEqual(BuildOutputCleaner.clean(withSources, in: root), [])
-        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("main.bbl").path))
+        XCTAssertFalse(
+            BuildOutputCleaner.targets(
+                stem: "main", extensions: ["aux", "bbl"], sources: ["main.tex", "unrelated.bib"], in: root
+            ).contains("main.bbl")
+        )
+        XCTAssertEqual(BuildOutputCleaner.clean(withUnrelated, in: root), [])
+        XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("main.bbl").path))
         XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("main.idx").path))
         XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("main.ind").path))
+    }
+
+    /// R14M-17 & R14L-09: verifies bibtex/biber provenance in `.fdb_latexmk`,
+    /// pure-Swift MD5 (including RFC 1321 vectors and block boundaries), `.blg`
+    /// freshness, sibling `../` `.bib` inside `root` vs escaping `../`, edited
+    /// `.bib` files, and `remote: true` exclusion for SSH projects.
+    func testCleanBibliographyProvenanceAndRemoteExclusion() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("clean-prov-\(UUID().uuidString)")
+        let root = base.appendingPathComponent("proj", isDirectory: true)
+        let paper = root.appendingPathComponent("paper", isDirectory: true)
+        let shared = root.appendingPathComponent("shared", isDirectory: true)
+        try fm.createDirectory(at: paper, withIntermediateDirectories: true)
+        try fm.createDirectory(at: shared, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        let refsBib = shared.appendingPathComponent("refs.BIB")
+        try Data("@article{k,title={T}}\n".utf8).write(to: refsBib)
+        try Data("@article{out,title={O}}\n".utf8).write(to: base.appendingPathComponent("outside.bib"))
+
+        // RFC 1321 MD5 test vectors (including 56/64/80-byte multi-block inputs).
+        let rfcVectors: [(String, String)] = [
+            ("", "d41d8cd98f00b204e9800998ecf8427e"),
+            ("a", "0cc175b9c0f1b6a831c399e269772661"),
+            ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+            ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+            ("abcdefghijklmnopqrstuvwxyz", "c3fcd3d76192e4007dfb496cca67e13b"),
+            ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", "d174ab98d277d9f5a5611c2c9f419d9f"),
+            (String(repeating: "1234567890", count: 8), "57edf4a22be3c955ac49da2e2107b67a"),
+        ]
+
+        func writeFdb(tool: String, bibPath: String, bblDigest: String, bblText: String, blgOffset: TimeInterval = 0) throws {
+            let bbl = paper.appendingPathComponent("main.bbl")
+            let blg = paper.appendingPathComponent("main.blg")
+            let fdb = paper.appendingPathComponent("main.fdb_latexmk")
+            try Data(bblText.utf8).write(to: bbl)
+            try Data("log\n".utf8).write(to: blg)
+            let now = Date()
+            try fm.setAttributes([.modificationDate: now], ofItemAtPath: bbl.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(blgOffset)], ofItemAtPath: blg.path)
+            let db = """
+            # Fdb version 4
+            ["\(tool) main"] 100 "main.aux" "main.bbl" "main" 100 0
+              "\(bibPath)" 100 22 00000000000000000000000000000000 ""
+              (generated)
+              "main.bbl"
+              "main.blg"
+            ["pdflatex"] 100 "main.tex" "main.pdf" "main" 100 0
+              "main.bbl" 100 \(bblText.utf8.count) \(bblDigest) "\(tool) main"
+            """
+            try Data(db.utf8).write(to: fdb)
+        }
+
+        // 1. Both bibtex and biber clean sibling `../shared/refs.BIB` when MD5 matches
+        //    (even after refs.BIB is edited, per R14L-09), and preserve hand-edited `.bbl`.
+        for tool in ["bibtex", "biber"] {
+            for (text, md5) in rfcVectors {
+                try writeFdb(tool: tool, bibPath: "../shared/refs.BIB", bblDigest: md5, bblText: text)
+                // Edit refs.BIB after build: MD5 differs from .fdb_latexmk, file still exists.
+                try Data("@article{k,title={Edited \(tool) \(text.count)}}\n".utf8).write(to: refsBib)
+                XCTAssertTrue(BuildOutputCleaner.isGeneratedBibliography("paper/main.bbl", in: root), "\(tool) len=\(text.count)")
+                let localTargets = BuildOutputCleaner.targets(
+                    stem: "paper/main",
+                    extensions: ["fdb_latexmk", "bbl", "blg", "aux"],
+                    sources: ["paper/main.tex", "shared/refs.BIB"],
+                    in: root,
+                    remote: false
+                )
+                XCTAssertTrue(localTargets.contains("paper/main.bbl"), tool)
+                let remoteTargets = BuildOutputCleaner.targets(
+                    stem: "paper/main",
+                    extensions: ["fdb_latexmk", "bbl", "blg", "aux"],
+                    sources: ["paper/main.tex", "shared/refs.BIB"],
+                    in: root,
+                    remote: true
+                )
+                XCTAssertFalse(remoteTargets.contains("paper/main.bbl"), "SSH clean must never target .bbl")
+                XCTAssertEqual(BuildOutputCleaner.clean(localTargets, in: root), [])
+                XCTAssertFalse(fm.fileExists(atPath: paper.appendingPathComponent("main.bbl").path), "\(tool) len=\(text.count)")
+            }
+
+            // Hand-edited .bbl (mismatched MD5) must be preserved.
+            try writeFdb(tool: tool, bibPath: "../shared/refs.BIB", bblDigest: "900150983cd24fb0d6963f7d28e17f72", bblText: "hand-edited")
+            let targets = BuildOutputCleaner.targets(
+                stem: "paper/main", extensions: ["fdb_latexmk", "bbl", "blg"], sources: ["paper/main.tex", "shared/refs.BIB"]
+            )
+            XCTAssertEqual(BuildOutputCleaner.clean(targets, in: root), [])
+            XCTAssertTrue(fm.fileExists(atPath: paper.appendingPathComponent("main.bbl").path), "\(tool) hand-edited")
+
+            // Older .blg than .bbl (even with matching MD5) must be preserved.
+            try writeFdb(tool: tool, bibPath: "../shared/refs.BIB", bblDigest: "900150983cd24fb0d6963f7d28e17f72", bblText: "abc", blgOffset: -10)
+            XCTAssertFalse(BuildOutputCleaner.isGeneratedBibliography("paper/main.bbl", in: root))
+            XCTAssertEqual(BuildOutputCleaner.clean(targets, in: root), [])
+            XCTAssertTrue(fm.fileExists(atPath: paper.appendingPathComponent("main.bbl").path), "\(tool) stale blg")
+        }
+
+        // 2. Escaping `../../outside.bib` outside `root` must be rejected.
+        try writeFdb(tool: "bibtex", bibPath: "../../outside.bib", bblDigest: "900150983cd24fb0d6963f7d28e17f72", bblText: "abc")
+        XCTAssertFalse(BuildOutputCleaner.isGeneratedBibliography("paper/main.bbl", in: root))
+
+        // 3. Missing recorded `.bib` must be rejected.
+        try writeFdb(tool: "bibtex", bibPath: "../shared/missing.bib", bblDigest: "900150983cd24fb0d6963f7d28e17f72", bblText: "abc")
+        XCTAssertFalse(BuildOutputCleaner.isGeneratedBibliography("paper/main.bbl", in: root))
     }
 }

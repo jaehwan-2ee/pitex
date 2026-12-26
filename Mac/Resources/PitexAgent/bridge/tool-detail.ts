@@ -234,6 +234,24 @@ export function approvalProblem(card: Json): string | null {
   return null;
 }
 
+/** Replaces unpaired UTF-16 surrogates in non-approval outbound JSON so strict host decoders never drop lines. */
+export function sanitizeOutbound(value: unknown): unknown {
+  if (typeof value === "string") return value.isWellFormed() ? value : value.toWellFormed();
+  if (Array.isArray(value)) return value.map(sanitizeOutbound);
+  if (value && typeof value === "object") {
+    if ("toJSON" in value && typeof (value as { toJSON?: unknown }).toJSON === "function") {
+      return sanitizeOutbound((value as { toJSON: () => unknown }).toJSON());
+    }
+    const out: Json = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry === undefined) continue;
+      out[key.isWellFormed() ? key : key.toWellFormed()] = sanitizeOutbound(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
 export function newTurnId(): string {
   return randomUUID();
 }

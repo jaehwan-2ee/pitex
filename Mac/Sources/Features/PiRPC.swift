@@ -14,11 +14,11 @@ enum PiJSON {
     }
 
     static func decode(_ line: Data) -> [String: Any]? {
-        guard !line.isEmpty,
-              let object = try? JSONSerialization.jsonObject(with: line),
-              let dictionary = object as? [String: Any]
-        else { return nil }
-        return dictionary
+        AgentJSON.decodeObject(line)
+    }
+
+    static func decodeLine(_ line: Data) -> AgentJSON.DecodeResult {
+        AgentJSON.decodeLine(line)
     }
 }
 

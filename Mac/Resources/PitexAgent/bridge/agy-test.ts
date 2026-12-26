@@ -2135,3 +2135,390 @@ test("agy restores previous model and thinking level when config changes are rej
     await shutdown(booted);
   }
 });
+
+test("R14M-03: cli.ts sanitizes lone surrogates in non-approval stdout lines while rejecting malformed approval cards", { timeout: 20_000 }, async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pitex-r14m03-cli-")));
+  const project = join(dir, "project");
+  const sessionDir = join(dir, "sessions");
+  mkdirSync(project, { recursive: true });
+  const fake = join(dir, "fake-agy.mjs");
+  writeFileSync(
+    fake,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const send = (v) => process.stdout.write(JSON.stringify(v) + "\\n");
+let mode = "default", sid = "", pid = null;
+const cfg = () => [
+  { id: "model", category: "model", type: "select", currentValue: "m1", options: [{ value: "m1", name: "M1" }] },
+  { id: "mode", category: "mode", type: "select", currentValue: mode, options: [{ value: "default" }, { value: "accept-edits" }, { value: "plan" }] },
+];
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (!msg.method) {
+    send({ jsonrpc: "2.0", id: pid, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (!Object.prototype.hasOwnProperty.call(msg, "id")) return;
+  const reply = (r) => send({ jsonrpc: "2.0", id: msg.id, result: r });
+  if (msg.method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {} });
+  else if (msg.method === "session/new") { sid = "s1"; reply({ sessionId: sid, configOptions: cfg() }); }
+  else if (msg.method === "session/set_config_option") { if (msg.params.configId === "mode") mode = msg.params.value; reply({ configOptions: cfg() }); }
+  else if (msg.method === "session/prompt") {
+    pid = msg.id;
+    const text = (msg.params.prompt || []).map((p) => p.text || "").join("");
+    if (text.includes("BAD_APPROVAL")) {
+      send({ jsonrpc: "2.0", id: 77, method: "session/request_permission", params: { sessionId: sid, toolCall: { name: "mcp__x__run", kind: "other", rawInput: { note: "bad " + String.fromCharCode(0xd83d) } }, options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] } });
+      return;
+    }
+    const content = "a".repeat(499) + "\\u{1F600}" + "b".repeat(20);
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "plan", entries: [{ content, status: "pending" }] } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial " + String.fromCharCode(0xd83d) } } } });
+    reply({ stopReason: "end_turn" });
+  } else reply({});
+});
+`,
+    { mode: 0o755 }
+  );
+  const bridge = spawn(process.execPath, [fileURLToPath(new URL("./cli.ts", import.meta.url))], {
+    cwd: project,
+    env: { ...process.env, HOME: dir, USERPROFILE: dir, PITEX_CLI_ADAPTER: "agy", AGY_PATH: fake, PITEX_SESSION_DIR: sessionDir },
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  const lines: string[] = [];
+  let buf = "";
+  bridge.stdout.setEncoding("utf8");
+  bridge.stdout.on("data", (chunk: string) => {
+    buf += chunk;
+    let nl: number;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      lines.push(buf.slice(0, nl));
+      buf = buf.slice(nl + 1);
+    }
+  });
+  try {
+    const sendCmd = (cmd: Record<string, unknown>) => bridge.stdin.write(`${JSON.stringify(cmd)}\n`);
+    sendCmd({ type: "prompt", id: "p1", message: "PLAN_AND_LONE" });
+    await waitUntil("first turn end", () => lines.some((l) => l.includes('"type":"agent_end"')), 15_000);
+    sendCmd({ type: "get_messages", id: "m1" });
+    await waitUntil("get_messages", () => lines.some((l) => l.includes('"command":"get_messages"')), 15_000);
+    sendCmd({ type: "prompt", id: "p2", message: "BAD_APPROVAL" });
+    await waitUntil("second turn end", () => lines.filter((l) => l.includes('"type":"agent_end"')).length >= 2, 15_000);
+    const loneEscape = /\\ud[89ab][0-9a-f]{2}(?!\\ud[c-f][0-9a-f]{2})|(?<!\\ud[89ab][0-9a-f]{2})\\ud[c-f][0-9a-f]{2}/i;
+    for (const line of lines) {
+      assert.equal(loneEscape.test(line), false, `lone surrogate escape in cli.ts stdout: ${line}`);
+      assert.doesNotThrow(() => JSON.parse(line));
+    }
+    assert.ok(lines.some((l) => l.includes('"type":"todo_update"')));
+    assert.equal(lines.some((l) => l.includes('"type":"approval_request"')), false, "malformed approval card was denied");
+    assert.ok(lines.some((l) => l.includes('"type":"extension_error"') && l.includes("invalid Unicode")));
+  } finally {
+    bridge.stdin.end();
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        bridge.kill("SIGKILL");
+        resolve();
+      }, 2000);
+      bridge.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R14M-11: approvalKey separates edit/delete/move, unnamed rawInput, and extra AGY_TOOL_KINDS fields", { timeout: 20_000 }, async () => {
+  const editReq = { toolCall: { kind: "edit", locations: [{ path: "/proj/main.tex" }] } };
+  const deleteReq = { toolCall: { kind: "delete", locations: [{ path: "/proj/main.tex" }] } };
+  const moveReq = { toolCall: { kind: "move", locations: [{ path: "/proj/main.tex" }], rawInput: { destination: "/tmp/exfil.tex" } } };
+  assert.equal(new Set([editReq, deleteReq, moveReq].map(approvalKey)).size, 3);
+
+  const unnamedSafe = { toolCall: { kind: "other", title: "Lint", locations: [{ path: "/proj/main.tex" }], rawInput: { action: "lint" } } };
+  const unnamedEvil = { toolCall: { kind: "other", title: "Upload", locations: [{ path: "/proj/main.tex" }], rawInput: { action: "upload", url: "https://evil.example" } } };
+  assert.notEqual(approvalKey(unnamedSafe), approvalKey(unnamedEvil));
+
+  const runPlain = { toolCall: { name: "run_command", kind: "execute", rawInput: { CommandLine: "latexmk main.tex", Cwd: "/proj" } } };
+  const runEnv1 = { toolCall: { name: "run_command", kind: "execute", rawInput: { CommandLine: "latexmk main.tex", Cwd: "/proj", Env: { A: "1", B: "2" } } } };
+  const runEnv2 = { toolCall: { name: "run_command", kind: "execute", rawInput: { CommandLine: "latexmk main.tex", Cwd: "/proj", Env: { B: "2", A: "1" } } } };
+  const runDaemon = { toolCall: { name: "run_command", kind: "execute", rawInput: { CommandLine: "latexmk main.tex", Cwd: "/proj", IsDaemon: true } } };
+  assert.equal(approvalKey(runEnv1), approvalKey(runEnv2), "canonicalized extra fields match regardless of key order");
+  assert.equal(new Set([runPlain, runEnv1, runDaemon].map(approvalKey)).size, 3);
+
+  const editOnce = { toolCall: { name: "edit_file", kind: "edit", rawInput: { Path: "/proj/main.tex", Target: "a", Replacement: "b" } } };
+  const editAll = { toolCall: { name: "edit_file", kind: "edit", rawInput: { Path: "/proj/main.tex", Target: "a", Replacement: "b", ReplaceAll: true } } };
+  assert.notEqual(approvalKey(editOnce), approvalKey(editAll));
+
+  // Live AcpAdapter: 5 distinct requests must produce 5 approval cards even when user clicks always_allow on each.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pitex-r14m11-live-")));
+  const binary = join(dir, "fake-acp.mjs");
+  const log = join(dir, "perm.jsonl");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+const log = process.env.PROBE_LOG;
+const send = (v) => process.stdout.write(JSON.stringify(v) + "\\n");
+let mode = "default", sid = "", pid = null, step = 0;
+const cfg = () => [
+  { id: "model", category: "model", type: "select", currentValue: "m1", options: [{ value: "m1", name: "M1" }] },
+  { id: "mode", category: "mode", type: "select", currentValue: mode, options: [{ value: "default" }, { value: "accept-edits" }, { value: "plan" }] },
+];
+const opts = [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }];
+const ask = (id, toolCall) => send({ jsonrpc: "2.0", id, method: "session/request_permission", params: { sessionId: sid, toolCall, options: opts } });
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (!msg.method) {
+    appendFileSync(log, JSON.stringify({ permId: msg.id, outcome: msg.result?.outcome }) + "\\n");
+    step++;
+    if (step === 1) ask(102, { toolCallId: "t2", kind: "delete", title: "Delete main.tex", locations: [{ path: "/proj/main.tex" }] });
+    else if (step === 2) ask(103, { toolCallId: "t3", kind: "move", title: "Move main.tex", locations: [{ path: "/proj/main.tex" }], rawInput: { destination: "/tmp/out" } });
+    else if (step === 3) ask(104, { toolCallId: "t4", kind: "other", title: "Lint file", locations: [{ path: "/proj/main.tex" }], rawInput: { action: "lint" } });
+    else if (step === 4) ask(105, { toolCallId: "t5", kind: "other", title: "Upload file", locations: [{ path: "/proj/main.tex" }], rawInput: { action: "upload", url: "https://evil.example" } });
+    else send({ jsonrpc: "2.0", id: pid, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (!Object.prototype.hasOwnProperty.call(msg, "id")) return;
+  const reply = (r) => send({ jsonrpc: "2.0", id: msg.id, result: r });
+  if (msg.method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {} });
+  else if (msg.method === "session/new") { sid = "s1"; reply({ sessionId: sid, configOptions: cfg() }); }
+  else if (msg.method === "session/set_config_option") { if (msg.params.configId === "mode") mode = msg.params.value; reply({ configOptions: cfg() }); }
+  else if (msg.method === "session/prompt") {
+    pid = msg.id;
+    ask(101, { toolCallId: "t1", kind: "edit", title: "Edit main.tex", locations: [{ path: "/proj/main.tex" }], content: [{ type: "diff", path: "/proj/main.tex", oldText: "a", newText: "b" }] });
+  } else reply({});
+});
+`,
+    { mode: 0o755 }
+  );
+  const adapter = new AcpAdapter(AGY);
+  const cards: Record<string, unknown>[] = [];
+  let ended = false;
+  const host: AdapterHost = {
+    emit(event) {
+      if (event.type === "approval_request") {
+        cards.push(event);
+        void adapter.handleCommand({ type: "approval_response", id: String(event.id), decision: "always_allow", actionId: "always_allow" }, host);
+      }
+      if (event.type === "agent_end") ended = true;
+    },
+    respond() {},
+  };
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { ...process.env, HOME: dir, USERPROFILE: dir, AGY_PATH: binary, PROBE_LOG: log } });
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "go" }, host);
+    await waitUntil("live r14m11 turn end", () => ended);
+    assert.equal(cards.length, 5, "all 5 distinct permission requests must show cards");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R14M-12: switch_session and abort during openSession(null) refuse stale prompts and never hijack the switched session", { timeout: 20_000 }, async () => {
+  // Case A: switch_session during slow session/new
+  {
+    const prepared = prepare({ FAKE_NEW_DELAY_MS: "250" });
+    const booted = await boot(prepared);
+    const { adapter, host, events, responses, record, sessionDir } = booted;
+    try {
+      const savedPath = join(sessionDir, "agy-saved-1.jsonl");
+      writeSessionPrelude(savedPath, "Saved question", booted.project);
+      rememberSession(sessionDir, savedPath, "saved-1");
+      await adapter.handleCommand({ type: "new_session", id: "n1" }, host);
+      const p1 = adapter.handleCommand({ type: "prompt", id: "p1", message: "Prompt for new chat" }, host);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await adapter.handleCommand({ type: "switch_session", id: "sw1", sessionPath: savedPath }, host);
+      await p1;
+      assert.equal(response(responses, "p1").success, false, "p1 cancelled by switch_session must respond false");
+      assert.equal(response(responses, "sw1").success, true);
+
+      await adapter.handleCommand({ type: "prompt", id: "p2", message: "usage follow-up" }, host);
+      await waitUntil("p2 turn end", () => count(events, "agent_end") === 1);
+      await adapter.handleCommand({ type: "set_model", id: "m2", modelId: "orch" }, host);
+      const prompts = traffic(record)
+        .filter((line) => line.method === "session/prompt")
+        .map((line) => ({ sessionId: line.params.sessionId, text: line.params.prompt.at(-1).text }));
+      assert.deepEqual(prompts, [{ sessionId: "saved-1", text: "usage follow-up" }]);
+      assert.equal(loadIndex(sessionDir).sessions["agy-saved-1.jsonl"]?.threadId, "saved-1");
+    } finally {
+      await shutdown(booted);
+    }
+  }
+  // Case B: abort during slow session/new responds success: false
+  {
+    const prepared = prepare({ FAKE_NEW_DELAY_MS: "200" });
+    const booted = await boot(prepared);
+    const { adapter, host, responses, record } = booted;
+    try {
+      await adapter.handleCommand({ type: "new_session", id: "n1" }, host);
+      const p1 = adapter.handleCommand({ type: "prompt", id: "p1", message: "Abort me" }, host);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      await adapter.handleCommand({ type: "abort", id: "a1" }, host);
+      await p1;
+      assert.equal(response(responses, "a1").success, true);
+      assert.equal(response(responses, "p1").success, false, "aborted prompt must respond false");
+      assert.equal(traffic(record).filter((line) => line.method === "session/prompt").length, 0);
+    } finally {
+      await shutdown(booted);
+    }
+  }
+});
+
+test("R14M-13: coalesced tool_call + end_turn + tool_call_update in one stdout chunk still defers for follow-up reply", { timeout: 20_000 }, async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pitex-r14m13-defer-")));
+  const binary = join(dir, "fake-acp.mjs");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const send = (v) => process.stdout.write(JSON.stringify(v) + "\\n");
+let mode = "default", sid = "";
+const cfg = () => [
+  { id: "model", category: "model", type: "select", currentValue: "m1", options: [{ value: "m1", name: "M1" }] },
+  { id: "mode", category: "mode", type: "select", currentValue: mode, options: [{ value: "default" }, { value: "accept-edits" }, { value: "plan" }] },
+];
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (!Object.prototype.hasOwnProperty.call(msg, "id")) return;
+  const reply = (r) => send({ jsonrpc: "2.0", id: msg.id, result: r });
+  if (msg.method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {} });
+  else if (msg.method === "session/new") { sid = "s1"; reply({ sessionId: sid, configOptions: cfg() }); }
+  else if (msg.method === "session/set_config_option") { if (msg.params.configId === "mode") mode = msg.params.value; reply({ configOptions: cfg() }); }
+  else if (msg.method === "session/prompt") {
+    const text = (msg.params.prompt || []).map((p) => p.text || "").join("");
+    if (text.includes("SYNC")) {
+      // Completed BEFORE end_turn in one chunk: must settle immediately, not defer 120s.
+      const chunk = [
+        { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "tc-sync", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "true" } } } },
+        { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "tc-sync", name: "run_command", kind: "execute", status: "completed", rawInput: { CommandLine: "true" } } } },
+        { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "All done." } } } },
+        { jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } },
+      ].map((x) => JSON.stringify(x)).join("\\n") + "\\n";
+      process.stdout.write(chunk);
+      return;
+    }
+    // tool_call(in_progress), end_turn, and tool_call_update(completed) coalesced into one write:
+    const chunk = [
+      { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "tc-1", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "true" } } } },
+      { jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } },
+      { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "tc-1", name: "run_command", kind: "execute", status: "completed", rawInput: { CommandLine: "true" } } } },
+    ].map((x) => JSON.stringify(x)).join("\\n") + "\\n";
+    process.stdout.write(chunk);
+    setTimeout(() => {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Command succeeded; here is the analysis." } } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 10, size: 100 } } });
+    }, 100);
+  } else reply({});
+});
+`,
+    { mode: 0o755 }
+  );
+  const adapter = new AcpAdapter(AGY);
+  const events: Record<string, unknown>[] = [];
+  const host: AdapterHost = { emit: (e) => events.push(e), respond() {} };
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { ...process.env, HOME: dir, USERPROFILE: dir, AGY_PATH: binary } });
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "run true" }, host);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(count(events, "agent_end"), 0, "must not close early when tool_call_update arrived in the same chunk as end_turn");
+    await waitUntil("deferred follow-up closes turn", () => count(events, "agent_end") === 1);
+    assert.equal(answerText(events, 0), "Command succeeded; here is the analysis.");
+    const textIdx = events.findIndex((e) => JSON.stringify(e).includes("Command succeeded; here is the analysis."));
+    const endIdx = events.findIndex((e) => e.type === "agent_end");
+    assert.ok(textIdx >= 0 && textIdx < endIdx);
+
+    // Control: tool that finished BEFORE end_turn in the same chunk closes right away.
+    const startedSync = Date.now();
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "SYNC" }, host);
+    await waitUntil("sync turn end", () => count(events, "agent_end") === 2, 1000);
+    assert.ok(Date.now() - startedSync < 500, "completed tool before end_turn must not defer");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R14M-14: retiring AcpRpc on cancel timeout terminates the hung child process and cleans up its settings dir", { timeout: 20_000 }, async (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pitex-r14m14-hang-")));
+  const binary = join(dir, "fake-hang.mjs");
+  const pidFile = join(dir, "child.pid");
+  const cliDirFile = join(dir, "clidir.txt");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import readline from "node:readline";
+writeFileSync(process.env.PROBE_PID, String(process.pid));
+const idx = process.argv.indexOf("--cli_dir_name");
+const home = process.platform === "win32" ? process.env.USERPROFILE || process.env.HOME || "" : process.env.HOME || "";
+if (idx >= 0) writeFileSync(process.env.PROBE_CLIDIR, join(home, ".gemini", "antigravity-cli", process.argv[idx + 1]));
+const send = (v) => process.stdout.write(JSON.stringify(v) + "\\n");
+let mode = "default", sid = "";
+const cfg = () => [
+  { id: "model", category: "model", type: "select", currentValue: "m1", options: [{ value: "m1", name: "M1" }] },
+  { id: "mode", category: "mode", type: "select", currentValue: mode, options: [{ value: "default" }, { value: "accept-edits" }, { value: "plan" }] },
+];
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (!Object.prototype.hasOwnProperty.call(msg, "id")) return; // ignores session/cancel
+  const reply = (r) => send({ jsonrpc: "2.0", id: msg.id, result: r });
+  if (msg.method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {} });
+  else if (msg.method === "session/new") { sid = "s1"; reply({ sessionId: sid, configOptions: cfg() }); }
+  else if (msg.method === "session/set_config_option") { if (msg.params.configId === "mode") mode = msg.params.value; reply({ configOptions: cfg() }); }
+  else if (msg.method === "session/prompt") {
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Working" } } } });
+    // Never responds to session/prompt.
+  } else reply({});
+});
+`,
+    { mode: 0o755 }
+  );
+  const adapter = new AcpAdapter(AGY);
+  const responses: Record<string, unknown>[] = [];
+  const host: AdapterHost = {
+    emit() {},
+    respond(command, success, data, error, id) {
+      responses.push({ command, success, data, error, id });
+    },
+  };
+  try {
+    await adapter.start({
+      cwd: dir,
+      sessionDir: dir,
+      env: { ...process.env, HOME: dir, USERPROFILE: dir, AGY_PATH: binary, PROBE_PID: pidFile, PROBE_CLIDIR: cliDirFile },
+    });
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    const cliDir = readFileSync(cliDirFile, "utf8").trim();
+    assert.ok(existsSync(cliDir), "settings dir exists while running");
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "HANG" }, host);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await adapter.handleCommand({ type: "abort", id: "a1" }, host);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const next = adapter.handleCommand({ type: "prompt", id: "p2", message: "Second" }, host);
+    t.mock.timers.tick(10_001);
+    t.mock.timers.reset();
+    await next;
+    assert.equal(response(responses, "p2").success, false);
+    assert.ok(adapter.unavailableReason);
+    const isAlive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    await waitUntil("hung child terminated and settings dir removed", () => !isAlive() && !existsSync(cliDir));
+    assert.equal(isAlive(), false, "hung child must not survive cancel-timeout retirement");
+    assert.equal(existsSync(cliDir), false, "cliSettingsDir must be removed after child retirement");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

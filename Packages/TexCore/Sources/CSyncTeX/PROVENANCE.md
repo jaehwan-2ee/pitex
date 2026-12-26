@@ -10,6 +10,13 @@ Local changes, each marked `pitex patch` in the source:
 - `upstream/synctex_parser_utils.c`, `_synctex_base_name`: return early on an
   empty path. Upstream reads past the terminator when a `.synctex` carries an
   empty `Input:` name (found by fuzzing under AddressSanitizer).
+- `upstream/synctex_parser_utils.c`, `_synctex_strip_last_path_extension`: scan
+  UTF-8 bytes directly instead of calling ANSI `PathFindFileNameA` /
+  `PathFindExtensionA` on Windows, which mis-paired trailing UTF-8 bytes
+  (`0x80..0xBF`) with `.` or `\` under CJK code pages (CP949/936/950/932).
+- `upstream/synctex_parser_utils.h`, `SYNCTEX_ARE_PATH_CHARACTERS_EQUAL`: use
+  ASCII-only case folding on `unsigned char` instead of passing signed `char`
+  UTF-8 bytes `>= 0x80` to `toupper()` (undefined behavior / locale variance).
 - `upstream/synctex_parser.c`, `__synctex_replace_ref`: a corrupt file can put
   a form ref first (or last) in a sheet. Upstream then left the parent pointing
   at the ref it frees, a use-after-free that the TeX Live 2023 CLI also
@@ -32,8 +39,11 @@ pitex's own files:
 
 - Allocation budget: `synctex_parser_local.h` routes the parser's
   `_synctex_malloc` through `pitex_synctex_malloc`, which charges each node to a
-  per-call budget (16 MiB + 16 bytes per byte of `.synctex` text for a parse,
-  16 MiB + the parse's own use per query). A corrupt file with cyclic form refs once grew the parser
+  per-call budget (16 MiB + 16 bytes per byte of `.synctex` text capped at
+  128 MiB for a parse, with gzip ISIZE trailers bounded to 16x the compressed
+  file size; 16 MiB + the parse's own use per query), and routes `gzread`
+  through `pitex_synctex_gzread` to cap decompressed input bytes (max of 1 MiB
+  and 128x the compressed size, up to 64 MiB). A corrupt file with cyclic form refs once grew the parser
   without end. It now fails in about 0.1 s, and the app falls back to the CLI
   (`Fixtures/synctex/corrupt/cyclic-form-ref`).
 - `synctex_parser_local.h` is the embedding header upstream includes under

@@ -278,56 +278,128 @@ public enum BibliographyImport {
         return result
     }
 
-    /// The type and `name = value` fields of the first `@type{key, …}`
-    /// entry; values keep their delimiters. Fields that are empty, whose
-    /// name is not `[A-Za-z][A-Za-z0-9_:-]*` or whose value has unbalanced
-    /// braces are dropped; nil unless a `}` closes the entry.
+    /// The type and `name = value` fields of the first real `@type{key, …}`
+    /// (or `@type(key, …)`) entry, skipping `@string`, `@preamble`, and
+    /// `@comment` blocks. Values keep their delimiters. Fields that are empty,
+    /// whose name is not `[A-Za-z][A-Za-z0-9_:-]*` or whose value has
+    /// unbalanced braces are dropped; nil unless the entry closes cleanly.
     private static func bibTeXEntry(_ text: String) -> (type: String, fields: [(name: String, value: String)])? {
         let scalars = Array(text.unicodeScalars)
-        guard var index = scalars.firstIndex(of: "@") else { return nil }
-        index += 1
-        let typeStart = index
-        while index < scalars.count, scalars[index].properties.isAlphabetic, scalars[index].isASCII { index += 1 }
-        let type = string(scalars[typeStart..<index]).lowercased()
-        while index < scalars.count, scalars[index].properties.isWhitespace { index += 1 }
-        guard !type.isEmpty, index < scalars.count, scalars[index] == "{",
-              let comma = scalars[index...].firstIndex(where: { $0 == "," || $0 == "}" }), scalars[comma] == "," else { return nil }
-        var segments: [ArraySlice<Unicode.Scalar>] = []
-        var depth = 0
+        var cursor = 0
+        while cursor < scalars.count {
+            if scalars[cursor] == "%" {
+                while cursor < scalars.count, scalars[cursor] != "\n", scalars[cursor] != "\r" { cursor += 1 }
+                continue
+            }
+            guard scalars[cursor] == "@" else {
+                cursor += 1
+                continue
+            }
+            var index = cursor + 1
+            let typeStart = index
+            while index < scalars.count, scalars[index].properties.isAlphabetic, scalars[index].isASCII { index += 1 }
+            let type = string(scalars[typeStart..<index]).lowercased()
+            while index < scalars.count, scalars[index].properties.isWhitespace { index += 1 }
+            guard !type.isEmpty, index < scalars.count, scalars[index] == "{" || scalars[index] == "(" else {
+                cursor = index
+                continue
+            }
+            let opening = scalars[index]
+            let closing: Unicode.Scalar = opening == "{" ? "}" : ")"
+            if ["string", "preamble", "comment"].contains(type) {
+                guard let after = balancedBlockEnd(scalars, from: index + 1, opening: opening, closing: closing) else {
+                    return nil
+                }
+                cursor = after
+                continue
+            }
+            guard let comma = scalars[index...].firstIndex(where: { $0 == "," || $0 == closing }), scalars[comma] == "," else {
+                return nil
+            }
+            var segments: [ArraySlice<Unicode.Scalar>] = []
+            var braceDepth = 0
+            var parenDepth = 0
+            var quoted = false
+            var start = comma + 1
+            index = start
+            scan: while index < scalars.count {
+                switch scalars[index] {
+                case "\\":
+                    index += 1
+                case "\"" where braceDepth == 0:
+                    quoted.toggle()
+                case "{" where !quoted:
+                    braceDepth += 1
+                case "}" where !quoted:
+                    if opening == "{", braceDepth == 0 { break scan }
+                    if braceDepth > 0 { braceDepth -= 1 }
+                case "(" where !quoted && opening == "(" && braceDepth == 0:
+                    parenDepth += 1
+                case ")" where !quoted && opening == "(" && braceDepth == 0:
+                    if parenDepth == 0 { break scan }
+                    parenDepth -= 1
+                case "," where braceDepth == 0 && parenDepth == 0 && !quoted:
+                    segments.append(scalars[start..<index])
+                    start = index + 1
+                default:
+                    break
+                }
+                index += 1
+            }
+            guard index < scalars.count else { return nil }
+            segments.append(scalars[start..<index])
+            let fields = segments.compactMap { segment -> (name: String, value: String)? in
+                guard let equals = segment.firstIndex(of: "=") else { return nil }
+                let name = string(segment[..<equals]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let value = string(segment[(equals + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let inner = value.count >= 2 && ((value.hasPrefix("{") && value.hasSuffix("}")) || (value.hasPrefix("\"") && value.hasSuffix("\"")))
+                    ? String(value.dropFirst().dropLast()) : value
+                guard isFieldName(name), hasBalancedBraces(value),
+                      !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                // A bare word is a macro to BibTeX, which drops the field when it
+                // is undefined (Crossref sends `month=July`).
+                let macroOrNumber = value.utf8.allSatisfy { (48...57).contains($0) } || monthMacros.contains(value.lowercased())
+                return (name.lowercased(), inner.count == value.count && !macroOrNumber ? "{\(value)}" : value)
+            }
+            return (type, fields)
+        }
+        return nil
+    }
+
+    /// Index just past the matching `closing` delimiter (`}` or `)`) of a
+    /// skipped `@string`/`@preamble`/`@comment` block starting at `start`
+    /// (immediately after `opening`), respecting escapes, quoted strings, and
+    /// nested `{…}` / `(…)` groups.
+    private static func balancedBlockEnd(
+        _ scalars: [Unicode.Scalar], from start: Int, opening: Unicode.Scalar, closing: Unicode.Scalar
+    ) -> Int? {
+        var braceDepth = 0
+        var parenDepth = 0
         var quoted = false
-        var start = comma + 1
-        index = start
-        scan: while index < scalars.count {
+        var index = start
+        while index < scalars.count {
             switch scalars[index] {
-            case "\\": index += 1
-            case "\"" where depth == 0: quoted.toggle()
-            case "{" where !quoted: depth += 1
+            case "\\":
+                index = min(index + 2, scalars.count)
+                continue
+            case "\"" where braceDepth == 0:
+                quoted.toggle()
+            case "{" where !quoted:
+                braceDepth += 1
             case "}" where !quoted:
-                if depth == 0 { break scan }
-                depth -= 1
-            case "," where depth == 0 && !quoted:
-                segments.append(scalars[start..<index])
-                start = index + 1
-            default: break
+                if opening == "{", braceDepth == 0 { return index + 1 }
+                if braceDepth > 0 { braceDepth -= 1 }
+            case "(" where !quoted && opening == "(" && braceDepth == 0:
+                parenDepth += 1
+            case ")" where !quoted && opening == "(" && braceDepth == 0:
+                if parenDepth == 0 { return index + 1 }
+                parenDepth -= 1
+            default:
+                break
             }
             index += 1
         }
-        guard index < scalars.count else { return nil }
-        segments.append(scalars[start..<index])
-        let fields = segments.compactMap { segment -> (name: String, value: String)? in
-            guard let equals = segment.firstIndex(of: "=") else { return nil }
-            let name = string(segment[..<equals]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let value = string(segment[(equals + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let inner = value.count >= 2 && ((value.hasPrefix("{") && value.hasSuffix("}")) || (value.hasPrefix("\"") && value.hasSuffix("\"")))
-                ? String(value.dropFirst().dropLast()) : value
-            guard isFieldName(name), hasBalancedBraces(value),
-                  !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            // A bare word is a macro to BibTeX, which drops the field when it
-            // is undefined (Crossref sends `month=July`).
-            let macroOrNumber = value.utf8.allSatisfy { (48...57).contains($0) } || monthMacros.contains(value.lowercased())
-            return (name.lowercased(), inner.count == value.count && !macroOrNumber ? "{\(value)}" : value)
-        }
-        return (type, fields)
+        return nil
     }
 
     private static let monthMacros: Set<String> = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]

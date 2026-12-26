@@ -11,10 +11,13 @@ public enum TeXCode {
     }
 
     /// The innermost `\begin{…}` still open at the end of `text`; an `\end`
-    /// closes its matching `\begin` and anything left open inside it.
+    /// closes its matching `\begin` and anything left open inside it. Verbatim
+    /// environments (built-in and declared) skip to their matching `\end{…}`
+    /// or EOF so literal `\begin`/`\end` markers in their body are ignored.
     public static func innermostEnvironment(_ text: String) -> String? {
         let b = Array(text.utf8)
         var open: [String] = []
+        var verbatimNames = TeXSourceScan.verbatimEnvironments
         var i = 0
         while i < b.count {
             switch b[i] {
@@ -29,6 +32,7 @@ public enum TeXCode {
                     i = TeXSourceScan.lineBreakLength(b, at: nameStart) == 0 ? nameStart + 1 : nameStart
                     continue
                 }
+                verbatimNames.formUnion(TeXSourceScan.verbatimDeclaration(b, name: nameStart..<nameEnd))
                 if let end = TeXSourceScan.literalEnd(b, name: nameStart..<nameEnd) {
                     i = end
                     continue
@@ -42,6 +46,16 @@ public enum TeXCode {
                 let name = String(decoding: b[(nameEnd + 1)..<close], as: UTF8.self)
                 if word == "begin" {
                     open.append(name)
+                    if verbatimNames.contains(name) {
+                        let marker = Array(("\\end{" + name + "}").utf8)
+                        if let end = find(marker, in: b, from: close + 1) {
+                            open.removeLast()
+                            i = end + marker.count
+                        } else {
+                            i = b.count
+                        }
+                        continue
+                    }
                 } else if let match = open.lastIndex(of: name) {
                     open.removeSubrange(match...)
                 }
@@ -51,5 +65,19 @@ public enum TeXCode {
             }
         }
         return open.last
+    }
+
+    private static func find(_ needle: [UInt8], in bytes: [UInt8], from start: Int) -> Int? {
+        guard !needle.isEmpty, start + needle.count <= bytes.count else { return nil }
+        let last = bytes.count - needle.count
+        for index in start...last {
+            var matched = true
+            for offset in 0..<needle.count where bytes[index + offset] != needle[offset] {
+                matched = false
+                break
+            }
+            if matched { return index }
+        }
+        return nil
     }
 }

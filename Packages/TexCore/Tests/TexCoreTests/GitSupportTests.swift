@@ -1,6 +1,12 @@
 import BuildCore
+import RemoteCore
 import XCTest
 @testable import GitCore
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 final class GitSupportTests: XCTestCase {
     func testReferencesIncludeDetachedHEADAndIgnoreNotes() {
@@ -1366,7 +1372,31 @@ final class GitSupportTests: XCTestCase {
             ["rm", "--cached", "--", ":(literal)new.tex"],
             ["clean", "-fd", "--", ":(literal)new.tex"],
         ])
-        XCTAssertFalse(GitSupport.discardDeletesFile(GitChange(path: "new.tex", originalPath: nil, kind: .added, staged: true)))
+        XCTAssertTrue(GitSupport.discardDeletesFile(GitChange(path: "new.tex", originalPath: nil, kind: .added, staged: true)))
+    }
+
+    func testDiscardDeletesFileWarnsForStagedAddedAndCopied() {
+        for change in [
+            GitChange(path: "new.tex", originalPath: nil, kind: .untracked, staged: false),
+            GitChange(path: "new.tex", originalPath: nil, kind: .added, staged: false),
+            GitChange(path: "new.tex", originalPath: "old.tex", kind: .renamed, staged: false),
+            GitChange(path: "new.tex", originalPath: nil, kind: .added, staged: true),
+            GitChange(path: "copy.tex", originalPath: "base.tex", kind: .copied, staged: true),
+        ] {
+            XCTAssertTrue(GitSupport.discardDeletesFile(change), "Expected delete warning for \(change)")
+        }
+        for change in [
+            GitChange(path: "a.tex", originalPath: nil, kind: .modified, staged: false),
+            GitChange(path: "a.tex", originalPath: nil, kind: .deleted, staged: false),
+            GitChange(path: "a.tex", originalPath: nil, kind: .typeChanged, staged: false),
+            GitChange(path: "a.tex", originalPath: nil, kind: .conflicted, staged: false),
+            GitChange(path: "a.tex", originalPath: nil, kind: .modified, staged: true),
+            GitChange(path: "a.tex", originalPath: nil, kind: .deleted, staged: true),
+            GitChange(path: "a.tex", originalPath: nil, kind: .typeChanged, staged: true),
+            GitChange(path: "new.tex", originalPath: "old.tex", kind: .renamed, staged: true),
+        ] {
+            XCTAssertFalse(GitSupport.discardDeletesFile(change), "Did not expect delete warning for \(change)")
+        }
     }
 
     func testUnstageAllArgsIsPathLimited() {
@@ -1475,5 +1505,380 @@ final class GitSupportTests: XCTestCase {
         let unstaged = GitChange(path: "lib", originalPath: nil, kind: .modified, staged: false)
         XCTAssertTrue(GitSupport.rowProbeArgs(staged).contains("--ignore-submodules=dirty"))
         XCTAssertFalse(GitSupport.rowProbeArgs(unstaged).contains("--ignore-submodules=dirty"))
+    }
+
+    /// R14M-26: when a remote login shell prints a banner, the transport truncates
+    /// before `stdout` reaches `maxBytes`. `boundedCommandResult` must preserve
+    /// `truncated`, trim to a complete line, and treat the cut-off diff as code 0.
+    func testBoundedCommandResultHandlesTruncatedRemoteOutputWithBanner() async throws {
+        let cut = GitCommandResult(code: 9, stdout: "line1\nline2\npartial", stderr: "", truncated: true)
+        let finalized = GitSupport.boundedCommandResult(cut, maxBytes: 4096)
+        XCTAssertTrue(finalized.truncated)
+        XCTAssertTrue(finalized.result.truncated)
+        XCTAssertEqual(finalized.result.code, 0)
+        XCTAssertEqual(finalized.result.stdout, "line1\nline2\n")
+        XCTAssertTrue(GitSupport.diffCommandSucceeded(finalized.result, acceptsDifferences: false))
+
+        let realFailure = GitCommandResult(code: 128, stdout: "", stderr: "fatal: bad object", truncated: false)
+        let failed = GitSupport.boundedCommandResult(realFailure, maxBytes: 4096)
+        XCTAssertFalse(failed.truncated)
+        XCTAssertEqual(failed.result.code, 128)
+        XCTAssertFalse(GitSupport.diffCommandSucceeded(failed.result, acceptsDifferences: false))
+
+        // End-to-end with SSHClient and a login shell printing a greeting banner.
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        let fakeHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-git-banner-home-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fakeHome) }
+        try "echo 'Welcome!'\n".write(to: fakeHome.appendingPathComponent(".bash_profile"), atomically: true, encoding: .utf8)
+        try "echo 'Welcome!'\n".write(to: fakeHome.appendingPathComponent(".profile"), atomically: true, encoding: .utf8)
+
+        try repo.write("big.tex", "old\n")
+        try repo.commit()
+        let bigBody = String(repeating: String(repeating: "a", count: 100) + "\n", count: 150)
+        try repo.write("big.tex", bigBody)
+
+        let sshScript = fakeHome.appendingPathComponent("banner-ssh.sh")
+        let scriptText = """
+            #!/bin/sh
+            export HOME="\(fakeHome.path)"
+            export SHELL="/bin/bash"
+            for last; do :; done
+            eval "exec $last"
+            """
+        try scriptText.write(to: sshScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sshScript.path)
+
+        let cap = 4096
+        let client = SSHClient(
+            connection: SSHConnection(name: "bannerbox", destination: "localhost"),
+            sshExecutable: sshScript,
+            controlDirectory: nil
+        )
+        let sshRes = try await client.runGit(
+            GitSupport.workingFileDiffArgs(GitChange(path: "big.tex", originalPath: nil, kind: .modified, staged: false)),
+            in: repo.root.path,
+            timeout: 30,
+            maxStdoutBytes: cap + 1
+        )
+        XCTAssertTrue(sshRes.truncated)
+        XCTAssertEqual(sshRes.standardOutput.count, cap + 1)
+        let wrapped = GitCommandResult(
+            code: sshRes.status,
+            stdout: sshRes.stdoutText,
+            stderr: sshRes.stderrText,
+            truncated: sshRes.truncated
+        )
+        let bounded = GitSupport.boundedCommandResult(wrapped, maxBytes: cap)
+        XCTAssertTrue(bounded.truncated)
+        XCTAssertEqual(bounded.result.code, 0)
+        XCTAssertTrue(GitSupport.diffCommandSucceeded(bounded.result, acceptsDifferences: false))
+        XCTAssertTrue(bounded.result.stdout.hasSuffix("\n"))
+    }
+
+    /// R14M-27: UI row identifiers, status equality, and gitlink filtering must
+    /// preserve raw UTF-8 bytes so NFC and NFD paths never collide.
+    func testGitChangeAndCommitFileUseByteExactIdentity() {
+        let nfc = "caf\u{00E9}.tex"
+        let nfd = "cafe\u{0301}.tex"
+        let cNfc = GitChange(path: nfc, originalPath: nil, kind: .modified, staged: false)
+        let cNfd = GitChange(path: nfd, originalPath: nil, kind: .modified, staged: false)
+        XCTAssertNotEqual(cNfc, cNfd)
+        XCTAssertNotEqual(cNfc.id, cNfd.id)
+        let cNfcStaged = GitChange(path: nfc, originalPath: nil, kind: .modified, staged: true)
+        XCTAssertNotEqual(cNfc.id, cNfcStaged.id)
+
+        let fNfc = GitCommitFile(path: nfc, kind: .modified)
+        let fNfd = GitCommitFile(path: nfd, kind: .modified)
+        XCTAssertNotEqual(fNfc, fNfd)
+        XCTAssertNotEqual(fNfc.id, fNfd.id)
+
+        let sNfc = GitSupport.parseStatus("## caf\u{00E9}\0", root: "/tmp/caf\u{00E9}")
+        let sNfd = GitSupport.parseStatus("## cafe\u{0301}\0", root: "/tmp/caf\u{00E9}")
+        XCTAssertNotEqual(sNfc, sNfd)
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: sNfc, now: sNfd))
+
+        let status = "M  \(nfd)\0"
+        let index = "160000 cafebabe 0\t\(nfc)\0"
+        XCTAssertEqual(GitSupport.snapshotFiles(status, indexOutput: index), [nfd])
+    }
+
+    /// R14M-28: Commit must refuse when branch, HEAD OID, or staged content/mode
+    /// changed after review, even when the visible staged file list is unchanged.
+    func testCommitScopeChangedRejectsBranchHeadAndStagedContentChanges() throws {
+        XCTAssertEqual(GitSupport.parseHeadOid(fromReferences: "aaa111 HEAD\nbbb222 refs/heads/HEAD\nccc333 refs/remotes/origin/HEAD\n"), "aaa111")
+        XCTAssertNil(GitSupport.parseHeadOid(fromReferences: "bbb222 refs/heads/HEAD\nccc333 refs/heads/main\n"))
+        XCTAssertNil(GitSupport.parseHeadOid(fromReferences: ""))
+
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+
+        func review() throws -> GitStatus {
+            let statusOut = try repo.git(GitSupport.statusArgs)
+            let headOid = (try? repo.git(GitSupport.verifyRefArgs("HEAD")))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            var status = GitSupport.parseStatus(statusOut, root: repo.root.path, headOid: headOid?.isEmpty == true ? nil : headOid)
+            if status.hasCommittableStagedChanges {
+                status.stagedHashes = GitSupport.parseStagedHashes(try repo.git(GitSupport.stagedHashesArgs))
+            }
+            return status
+        }
+
+        // Unborn branch switch via symbolic-ref with identical staged rows.
+        try repo.write("main.tex", "first\n")
+        try repo.git(["add", "main.tex"])
+        let unborn = try review()
+        XCTAssertNil(unborn.headOid)
+        XCTAssertFalse(GitSupport.commitScopeChanged(shown: unborn, now: try review()))
+        try repo.git(["symbolic-ref", "HEAD", "refs/heads/other"])
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: unborn, now: try review()))
+
+        // Initial commit + second commit with same tree, then reset --soft and branch switches.
+        try repo.git(["symbolic-ref", "HEAD", "refs/heads/main"])
+        try repo.commit()
+        let firstHead = try repo.git(["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        try repo.git(["branch", "other"])
+        try repo.git(["commit", "--allow-empty", "-qm", "same tree"])
+        let secondHead = try repo.git(["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        try repo.write("main.tex", "reviewed\n")
+        try repo.git(["add", "main.tex"])
+        let shown = try review()
+        XCTAssertEqual(shown.headOid, secondHead)
+        XCTAssertFalse(GitSupport.commitScopeChanged(shown: shown, now: try review()))
+
+        // Unstaged/untracked edits and newly staged .pitex-live outputs do not trip scope.
+        try repo.write("notes.tex", "untracked\n")
+        try FileManager.default.createDirectory(
+            at: repo.root.appendingPathComponent(".pitex-live/main"),
+            withIntermediateDirectories: true
+        )
+        try repo.write(".pitex-live/main/main.pdf", "pdf\n")
+        try repo.git(["add", "-f", ".pitex-live/main/main.pdf"])
+        XCTAssertFalse(GitSupport.commitScopeChanged(shown: shown, now: try review()))
+        try repo.git(["rm", "-q", "-f", "--cached", ".pitex-live/main/main.pdf"])
+
+        // Same-path staged content replacement on the exact same branch and HEAD.
+        try repo.write("main.tex", "UNREVIEWED\n")
+        try repo.git(["add", "main.tex"])
+        let replaced = try review()
+        XCTAssertEqual(shown.staged, replaced.staged)
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: shown, now: replaced))
+
+        // Restore reviewed bytes -> matches again.
+        try repo.write("main.tex", "reviewed\n")
+        try repo.git(["add", "main.tex"])
+        XCTAssertFalse(GitSupport.commitScopeChanged(shown: shown, now: try review()))
+
+        // Mode-only change staged on the same path.
+        try repo.git(["update-index", "--chmod=+x", "main.tex"])
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: shown, now: try review()))
+        try repo.git(["update-index", "--chmod=-x", "main.tex"])
+        XCTAssertFalse(GitSupport.commitScopeChanged(shown: shown, now: try review()))
+
+        // HEAD moved via reset --soft on the same branch.
+        try repo.git(["reset", "--soft", firstHead])
+        let afterSoft = try review()
+        XCTAssertEqual(shown.staged, afterSoft.staged)
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: shown, now: afterSoft))
+
+        // Branch switch carrying staged change.
+        let onMain = try review()
+        try repo.git(["switch", "-q", "other"])
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: onMain, now: try review()))
+
+        // Detaching HEAD and moving detached HEAD.
+        let attached = try review()
+        try repo.git(["switch", "-q", "--detach"])
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: attached, now: try review()))
+        let detached = try review()
+        XCTAssertFalse(GitSupport.commitScopeChanged(shown: detached, now: try review()))
+        try repo.git(["reset", "--soft", secondHead])
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: detached, now: try review()))
+    }
+
+    /// R14M-30: Discard rowSnapshot must fingerprint broken symlinks, directory
+    /// symlinks, FIFO symlinks, and untracked folders holding them via lstat/readlink
+    /// without ever passing symlinks or FIFOs to `git hash-object`.
+    func testRowSnapshotHandlesBrokenDirAndFifoSymlinksLocallyAndRemotely() async throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        let fm = FileManager.default
+
+        try repo.write("fig.pdf", "pdf-bytes\n")
+        try repo.write("fifo_tracked.tex", "regular\n")
+        try fm.createDirectory(at: repo.root.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try repo.write("sub/a.tex", "a\n")
+        try fm.createSymbolicLink(
+            atPath: repo.root.appendingPathComponent("sym_to_reg").path,
+            withDestinationPath: "sub/a.tex"
+        )
+        try repo.commit()
+
+        let fifoPath = repo.root.appendingPathComponent("pipe.fifo").path
+        XCTAssertEqual(mkfifo(fifoPath, 0o600), 0)
+
+        // (a) Untracked broken symlink
+        try fm.createSymbolicLink(
+            atPath: repo.root.appendingPathComponent("broken_link").path,
+            withDestinationPath: "/nonexistent/target1"
+        )
+        // (b) Tracked file replaced by broken symlink (typechange)
+        try fm.removeItem(at: repo.root.appendingPathComponent("fig.pdf"))
+        try fm.createSymbolicLink(
+            atPath: repo.root.appendingPathComponent("fig.pdf").path,
+            withDestinationPath: "/nonexistent/pdf1"
+        )
+        // (c) Untracked directory symlink
+        try fm.createSymbolicLink(
+            atPath: repo.root.appendingPathComponent("dir_link").path,
+            withDestinationPath: "sub"
+        )
+        // (d) Untracked directory containing broken symlink, dir symlink, and regular file
+        try fm.createDirectory(at: repo.root.appendingPathComponent("trash_dir"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            atPath: repo.root.appendingPathComponent("trash_dir/dead").path,
+            withDestinationPath: "/nonexistent/dead1"
+        )
+        try fm.createSymbolicLink(
+            atPath: repo.root.appendingPathComponent("trash_dir/dirlink").path,
+            withDestinationPath: "../sub"
+        )
+        try repo.write("trash_dir/note.tex", "v1\n")
+        // (e) Symlinks to FIFO (untracked and tracked typechange)
+        try fm.createSymbolicLink(
+            atPath: repo.root.appendingPathComponent("fifo_link").path,
+            withDestinationPath: "pipe.fifo"
+        )
+        try fm.removeItem(at: repo.root.appendingPathComponent("fifo_tracked.tex"))
+        try fm.createSymbolicLink(
+            atPath: repo.root.appendingPathComponent("fifo_tracked.tex").path,
+            withDestinationPath: "pipe.fifo"
+        )
+        // (f) Staged broken symlink (index mode 120000)
+        try fm.createSymbolicLink(
+            atPath: repo.root.appendingPathComponent("staged_link").path,
+            withDestinationPath: "/nonexistent/staged"
+        )
+        try repo.git(["add", "staged_link"])
+        // (g) Tracked symlink (index mode 120000) replaced on disk by regular file
+        try fm.removeItem(at: repo.root.appendingPathComponent("sym_to_reg"))
+        try repo.write("sym_to_reg", "now-regular-1\n")
+        // (h) Leading-dash symlink and regular file
+        try fm.createSymbolicLink(
+            atPath: repo.root.appendingPathComponent("-dash_link").path,
+            withDestinationPath: "-target"
+        )
+        try repo.write("-dash.tex", "dash\n")
+
+        final class Recorder: @unchecked Sendable {
+            var calls: [[String]] = []
+        }
+
+        func runGit(_ args: [String], recorder: Recorder? = nil) async -> GitCommandResult {
+            recorder?.calls.append(args)
+            let p = Process(), out = Pipe(), err = Pipe()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = args
+            p.currentDirectoryURL = repo.root
+            p.standardOutput = out
+            p.standardError = err
+            guard (try? p.run()) != nil else { return GitCommandResult(code: -1, stdout: "", stderr: "spawn failed") }
+            let outData = out.fileHandleForReading.readDataToEndOfFile()
+            let errData = err.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return GitCommandResult(
+                code: p.terminationStatus,
+                stdout: String(decoding: outData, as: UTF8.self),
+                stderr: String(decoding: errData, as: UTF8.self)
+            )
+        }
+
+        let status = try repo.rows()
+        let allChanges = status.staged + status.unstaged
+        XCTAssertTrue(allChanges.contains { $0.path == "broken_link" })
+        XCTAssertTrue(allChanges.contains { $0.path == "fig.pdf" })
+        XCTAssertTrue(allChanges.contains { $0.path == "dir_link" })
+        XCTAssertTrue(allChanges.contains { $0.path == "trash_dir/" })
+        XCTAssertTrue(allChanges.contains { $0.path == "fifo_link" })
+        XCTAssertTrue(allChanges.contains { $0.path == "fifo_tracked.tex" })
+        XCTAssertTrue(allChanges.contains { $0.path == "staged_link" && $0.staged })
+        XCTAssertTrue(allChanges.contains { $0.path == "sym_to_reg" })
+        XCTAssertTrue(allChanges.contains { $0.path == "-dash_link" })
+        XCTAssertTrue(allChanges.contains { $0.path == "-dash.tex" })
+
+        for isRemote in [false, true] {
+            var baselines: [Data: String] = [:]
+            for change in allChanges {
+                let recorder = Recorder()
+                let outcome = await GitSupport.rowSnapshot(change, in: repo.root, isRemote: isRemote) { args in
+                    await runGit(args, recorder: recorder)
+                }
+                guard case let .ok(snap) = outcome else {
+                    return XCTFail("rowSnapshot(isRemote: \(isRemote)) failed for \(change.path): \(outcome)")
+                }
+                baselines[change.id] = snap
+                if !isRemote {
+                    let hashCalls = recorder.calls.filter { $0.first == "hash-object" }
+                    let nonRegularOnly = ["broken_link", "fig.pdf", "dir_link", "fifo_link", "fifo_tracked.tex", "staged_link", "-dash_link"]
+                    if nonRegularOnly.contains(change.path) {
+                        XCTAssertTrue(hashCalls.isEmpty, "hash-object must never run on symlink \(change.path): \(hashCalls)")
+                    }
+                    if change.path == "trash_dir/" {
+                        XCTAssertEqual(hashCalls, [["hash-object", "--no-filters", "--", "trash_dir/note.tex"]])
+                    }
+                }
+            }
+
+            // Mutating symlink targets or regular files inside trash_dir/ or sym_to_reg must change the snapshot.
+            try fm.removeItem(at: repo.root.appendingPathComponent("broken_link"))
+            try fm.createSymbolicLink(
+                atPath: repo.root.appendingPathComponent("broken_link").path,
+                withDestinationPath: "/nonexistent/target2"
+            )
+            let brokenRow = try XCTUnwrap(allChanges.first { $0.path == "broken_link" })
+            guard case let .ok(brokenAfter) = await GitSupport.rowSnapshot(brokenRow, in: repo.root, isRemote: isRemote, run: { await runGit($0) }) else {
+                return XCTFail("broken_link re-snapshot failed")
+            }
+            XCTAssertNotEqual(brokenAfter, baselines[brokenRow.id])
+            try fm.removeItem(at: repo.root.appendingPathComponent("broken_link"))
+            try fm.createSymbolicLink(
+                atPath: repo.root.appendingPathComponent("broken_link").path,
+                withDestinationPath: "/nonexistent/target1"
+            )
+
+            try fm.removeItem(at: repo.root.appendingPathComponent("trash_dir/dead"))
+            try fm.createSymbolicLink(
+                atPath: repo.root.appendingPathComponent("trash_dir/dead").path,
+                withDestinationPath: "/nonexistent/dead2"
+            )
+            let trashRow = try XCTUnwrap(allChanges.first { $0.path == "trash_dir/" })
+            guard case let .ok(trashAfterLink) = await GitSupport.rowSnapshot(trashRow, in: repo.root, isRemote: isRemote, run: { await runGit($0) }) else {
+                return XCTFail("trash_dir re-snapshot after link change failed")
+            }
+            XCTAssertNotEqual(trashAfterLink, baselines[trashRow.id])
+            try fm.removeItem(at: repo.root.appendingPathComponent("trash_dir/dead"))
+            try fm.createSymbolicLink(
+                atPath: repo.root.appendingPathComponent("trash_dir/dead").path,
+                withDestinationPath: "/nonexistent/dead1"
+            )
+
+            try repo.write("trash_dir/note.tex", "v2\n")
+            guard case let .ok(trashAfterFile) = await GitSupport.rowSnapshot(trashRow, in: repo.root, isRemote: isRemote, run: { await runGit($0) }) else {
+                return XCTFail("trash_dir re-snapshot after file edit failed")
+            }
+            XCTAssertNotEqual(trashAfterFile, baselines[trashRow.id])
+            try repo.write("trash_dir/note.tex", "v1\n")
+
+            try repo.write("sym_to_reg", "now-regular-2\n")
+            let symToRegRow = try XCTUnwrap(allChanges.first { $0.path == "sym_to_reg" })
+            guard case let .ok(regAfter) = await GitSupport.rowSnapshot(symToRegRow, in: repo.root, isRemote: isRemote, run: { await runGit($0) }) else {
+                return XCTFail("sym_to_reg re-snapshot failed")
+            }
+            XCTAssertNotEqual(regAfter, baselines[symToRegRow.id])
+            try repo.write("sym_to_reg", "now-regular-1\n")
+        }
     }
 }

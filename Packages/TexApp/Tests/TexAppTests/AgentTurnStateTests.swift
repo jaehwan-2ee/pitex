@@ -54,6 +54,29 @@ final class AgentTurnStateTests: XCTestCase {
         XCTAssertEqual(AgentErrorCode.cliName(provider: "apple-fm"), "Apple Foundation Models")
     }
 
+    /// R14M-15: pi 1.5.2 emits `agent_end` with `willRetry: true` before auto-retry backoff;
+    /// it must not be treated as a final turn failure or offer Retry.
+    func testWillRetryAgentEndIsNotAFinalTurnFailure() {
+        XCTAssertTrue(AgentTurnError.willRetry(agentEnd: ["type": "agent_end", "willRetry": true]))
+        XCTAssertFalse(AgentTurnError.willRetry(agentEnd: ["type": "agent_end", "willRetry": false]))
+        XCTAssertFalse(AgentTurnError.willRetry(agentEnd: ["type": "agent_end"]))
+        XCTAssertFalse(AgentTurnError.willRetry(agentEnd: ["type": "agent_end", "willRetry": "true"]))
+
+        XCTAssertNil(
+            AgentTurnError.failure(agentEnd: ["willRetry": true], fallback: "The server is overloaded (503)"),
+            "retrying pi agent_end must not create an error row or Retry button"
+        )
+        XCTAssertNil(
+            AgentTurnError.failure(agentEnd: ["willRetry": true, "outcome": "failed", "error": "503"], fallback: "503")
+        )
+        let finalFailure = AgentTurnError.failure(
+            agentEnd: ["willRetry": false],
+            fallback: "The server is overloaded (503)"
+        )
+        XCTAssertEqual(finalFailure?.code, .other)
+        XCTAssertEqual(finalFailure?.text, "The server is overloaded (503)")
+    }
+
     /// R12M-44: what a bridge sends for the turn New chat cut off leaves nothing in the new chat.
     func testEventsOfTheTurnNewChatCutOffDoNotReachTheNewChat() {
         func step(_ type: String, newChat: Bool = true) -> AgentLeftTurn.Step { AgentLeftTurn.step(eventType: type, newChat: newChat) }
@@ -64,11 +87,12 @@ final class AgentTurnStateTests: XCTestCase {
             }
             XCTAssertEqual(step("agent_start", newChat: newChat), .started)
             XCTAssertEqual(step("agent_end", newChat: newChat), .ended, "Stop goes away, and the files it wrote are read")
+            XCTAssertEqual(step("agent_settled", newChat: newChat), .ended, "pi's settled event also closes a left turn")
             XCTAssertEqual(step("tool_execution_start", newChat: newChat), .tool)
             XCTAssertEqual(step("tool_execution_end", newChat: newChat), .tool)
             XCTAssertEqual(step("approval_request", newChat: newChat), .deny, "no card asks for a chat that is gone")
             // The answers and what is not a turn's go on.
-            for type in ["response", "mode_changed", "backend_reconnected", "extension_ui_request", "extension_error", "approval_resolved"] {
+            for type in ["response", "mode_changed", "backend_reconnected", "extension_ui_request", "extension_error", "approval_resolved", "decode_error"] {
                 XCTAssertEqual(step(type, newChat: newChat), .handle, type)
             }
         }
@@ -122,6 +146,63 @@ final class AgentTurnStateTests: XCTestCase {
         pending.record(id: "old", payload: draft, steer: false)
         XCTAssertEqual(pending.abandon(), [draft])
         XCTAssertNil(pending.resolve(id: "old", accepted: true))
+    }
+
+    /// R14M-48: sent prompts stay visible via `inFlight` immediately on send (including during
+    /// pre-send async work and slow backend startup) without mutating `transcript` indices.
+    func testInFlightPromptsTrackLifecycleOrderWithoutDuplicates() throws {
+        let image = try AgentImage(name: "fig.png", mimeType: "image/png", data: Data([1, 2, 3]), attached: 0)
+        let first = AgentRetryPayload(text: "First prompt", images: [image])
+        let second = AgentRetryPayload(text: "Steer prompt", images: [])
+        var pending = AgentPendingPrompts()
+
+        // Stage 1: prepare exposes the prompt immediately before process.send completes.
+        let ticket1 = pending.prepare(payload: first, steer: false)
+        XCTAssertEqual(pending.inFlight.map(\.id), [ticket1])
+        XCTAssertEqual(pending.inFlight.map(\.payload), [first])
+        XCTAssertNil(pending.resolve(id: nil, accepted: true), "nil id must never match a preparing entry")
+        pending.started { _ in XCTFail("unsent preparing prompt must not bind to agent_start"); return UUID() }
+
+        // Stage 2: record upgrades the prepared entry in place with the same stable UI id.
+        pending.record(id: "req-1", payload: first, steer: false, ticket: ticket1)
+        XCTAssertEqual(pending.inFlight.map(\.id), [ticket1])
+        pending.cancel(ticket: ticket1)
+        XCTAssertEqual(pending.inFlight.map(\.id), [ticket1], "cancel only drops unsent preparing entries")
+
+        let ticket2 = pending.prepare(payload: second, steer: true)
+        pending.record(id: "req-2", payload: second, steer: true, ticket: ticket2)
+        XCTAssertEqual(pending.inFlight.map(\.payload), [first, second], "send order is preserved")
+
+        // Accepted removes from inFlight and hands payload to appendPrompt.
+        XCTAssertEqual(pending.resolve(id: "req-1", accepted: true), .append(first))
+        XCTAssertEqual(pending.inFlight.map(\.payload), [second])
+
+        // Refused removes from inFlight and restores to composer.
+        XCTAssertEqual(pending.resolve(id: "req-2", accepted: false), .restore(second, removeRow: nil))
+        XCTAssertTrue(pending.inFlight.isEmpty)
+
+        // Pre-send bailout removes the preparing entry cleanly.
+        let bailed = pending.prepare(payload: first, steer: false)
+        XCTAssertEqual(pending.inFlight.count, 1)
+        pending.cancel(ticket: bailed)
+        XCTAssertTrue(pending.inFlight.isEmpty)
+
+        // Early pi agent_start moves the row into transcript and hides it from inFlight immediately.
+        let piTicket = pending.prepare(payload: first, steer: false)
+        pending.record(id: "pi-1", payload: first, steer: false, ticket: piTicket)
+        let rowID = UUID()
+        pending.started { _ in rowID }
+        XCTAssertTrue(pending.inFlight.isEmpty, "prompt already appended to transcript must not show twice")
+        XCTAssertEqual(pending.resolve(id: "pi-1", accepted: true), .alreadyShown)
+
+        // abandon() restores only sent entries, leaving preparing entries for dispatch's own cancel/bailout.
+        let sentTicket = pending.prepare(payload: first, steer: false)
+        pending.record(id: "sent-1", payload: first, steer: false, ticket: sentTicket)
+        let prepTicket = pending.prepare(payload: second, steer: false)
+        XCTAssertEqual(pending.abandon(), [first])
+        XCTAssertEqual(pending.inFlight.map(\.id), [prepTicket])
+        pending.cancel(ticket: prepTicket)
+        XCTAssertTrue(pending.inFlight.isEmpty)
     }
 
     func testThinkingIsOpenWhileStreamingThenClosedUnlessToggled() {

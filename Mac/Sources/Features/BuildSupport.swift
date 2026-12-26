@@ -210,22 +210,24 @@ struct TeXProjectResolver {
         return resolved
     }
 
-    private static func parseFileInfo(file: URL, text: String) -> FileInfo? {
+    private static func parseFileInfo(file: URL, text: String, verbatimEnvironments: Set<String> = []) -> FileInfo? {
         guard let parsed = try? LanguageFileSnapshot(sourceID: file.path, revision: 0, source: text, includeTokens: false)
         else { return nil }
         let (commentFree, hasDocumentClass) = DeterministicTeXLexer.stripCommentsAndDetectDocumentClass(text)
-        let rootHint = (captures(rootHintRegex, in: text) + captures(subfilesClassRegex, in: text)).first
+        let activeCode = SubmissionBundle.blankingLiteralsAndVerbatim(commentFree, verbatimEnvironments: verbatimEnvironments)
+        let rootHint = (captures(rootHintRegex, in: text) + captures(subfilesClassRegex, in: activeCode)).first
         var rawLinks = parsed.includes.map { RawLink(name: $0.target, ext: "tex") }
-        rawLinks += captures(subfileRegex, in: commentFree).map { RawLink(name: $0, ext: "tex") }
-        for group in captures(bibliographyRegex, in: commentFree) {
+        rawLinks += captures(subfileRegex, in: activeCode).map { RawLink(name: $0, ext: "tex") }
+        for group in captures(bibliographyRegex, in: activeCode) {
             rawLinks += group.split(separator: ",").map {
                 RawLink(name: String($0).trimmingCharacters(in: .whitespaces), ext: "bib")
             }
         }
-        rawLinks += captures(addbibresourceRegex, in: commentFree).map { RawLink(name: $0, ext: "bib") }
-        let graphics = SubmissionBundle.graphics(in: commentFree)
-        let importLinks = SubmissionBundle.references(in: text).imports.map { RawLink(name: $0.name, ext: "tex") }
-            + captures(inputIfFileExistsRegex, in: commentFree).map { RawLink(name: $0, ext: "tex") }
+        rawLinks += captures(addbibresourceRegex, in: activeCode).map { RawLink(name: $0, ext: "bib") }
+        let graphics = SubmissionBundle.graphics(in: activeCode)
+        let importLinks = SubmissionBundle.references(in: text, verbatimEnvironments: verbatimEnvironments)
+            .imports.map { RawLink(name: $0.name, ext: "tex") }
+            + captures(inputIfFileExistsRegex, in: activeCode).map { RawLink(name: $0, ext: "tex") }
         return FileInfo(
             snapshot: parsed,
             isMain: hasDocumentClass,
@@ -449,6 +451,7 @@ struct TeXProjectResolver {
         struct Visit: Hashable { let file: URL, path: URL }
         let main = canonical(main)
         let base = main.deletingLastPathComponent()
+        let root = projectRoot.map { canonical($0) } ?? base
         // Each source with the directories its names are looked up in. The
         // import package puts the import path first, then the importing
         // file's directories, so `directories[0]` is the path `\subimport`
@@ -475,6 +478,7 @@ struct TeXProjectResolver {
         // Every list a file sets, and none: where a figure's own file does
         // not tell, any of them may be the one set last.
         var graphicsPaths: [[String]] = [[]]
+        var declaredVerbatim = Set<String>()
 
         while let (file, directories) = queue.popLast() {
             // The folder the file really lies in: a linked folder cannot nest names without end.
@@ -483,13 +487,27 @@ struct TeXProjectResolver {
             // Navigation keeps all links. Run every export scan (including
             // graphics, imports and bibliography) on just the active text.
             var parsed = original
-            if let snapshot = original?.snapshot, !snapshot.inactiveBranches.isEmpty {
+            if let snapshot = original?.snapshot, !snapshot.inactiveBranches.isEmpty || !declaredVerbatim.isEmpty {
                 var bytes = Array(snapshot.source.utf8)
                 for range in snapshot.inactiveBranches.reversed() { bytes.removeSubrange(range) }
-                parsed = Self.parseFileInfo(file: file, text: String(decoding: bytes, as: UTF8.self))
+                var activeText = String(decoding: bytes, as: UTF8.self)
+                if !declaredVerbatim.isEmpty {
+                    activeText = SubmissionBundle.blankingLiteralsAndVerbatim(
+                        SubmissionBundle.stripComments(activeText, verbatimEnvironments: declaredVerbatim),
+                        verbatimEnvironments: declaredVerbatim
+                    )
+                }
+                parsed = Self.parseFileInfo(file: file, text: activeText, verbatimEnvironments: declaredVerbatim)
             }
             sources.append((file, lookup, parsed))
             guard let info = parsed else { continue }
+            let declaredInFile = SubmissionBundle.declaredVerbatimEnvironments(
+                in: SubmissionBundle.blankingLiteralsAndVerbatim(
+                    SubmissionBundle.stripComments(info.snapshot.source, verbatimEnvironments: declaredVerbatim),
+                    verbatimEnvironments: declaredVerbatim
+                )
+            )
+            declaredVerbatim.formUnion(declaredInFile)
             for gp in info.graphicsPaths where !graphicsPaths.contains(gp) {
                 graphicsPaths.append(gp)
             }
@@ -497,7 +515,7 @@ struct TeXProjectResolver {
                 if seen.insert(Visit(file: target, path: directories[0])).inserted { queue.append((target, directories)) }
             }
             // The text just parsed: the file may have changed on disk since.
-            let references = SubmissionBundle.references(in: info.snapshot.source)
+            let references = SubmissionBundle.references(in: info.snapshot.source, verbatimEnvironments: declaredVerbatim)
             // `\IfFileExists{x}{\input{x}}{...}` reads `x` only when it exists.
             func stem(_ name: String) -> String { name.lowercased().hasSuffix(".tex") ? String(name.dropLast(4)) : name }
             let optional = Set(references.conditionals.map(stem))
@@ -572,13 +590,24 @@ struct TeXProjectResolver {
         var recorder = SubmissionBundle.newestRecorder(
             [main.deletingPathExtension().appendingPathExtension("fls")] + recorders, sources: sources.map { $0.file }
         )
-        let read = recordedInputs(recorder.recorder.map { [$0] } ?? [], root: projectRoot ?? base, workingDirectory: base, onDevice: onDevice)
+        var read = Set<String>()
         var recorded: (inputs: [URL], missing: [URL]) = ([], [])
         if let url = recorder.recorder, let data = try? RegularFile.read(url, maxBytes: WorkspaceModel.maxTextBytes) {
-            recorded = SubmissionBundle.recordedProjectInputs(String(decoding: data, as: UTF8.self),
-                root: projectRoot ?? base, workingDirectory: base, recorder: url, onDevice: onDevice)
-            recorded.inputs.removeAll { fileSet.contains($0) }
-            recorded.inputs.forEach(push)
+            let fls = String(decoding: data, as: UTF8.self)
+            let projectRecorded = SubmissionBundle.recordedProjectInputs(
+                fls, root: root, workingDirectory: base, recorder: url, onDevice: onDevice
+            )
+            if SubmissionBundle.hasNewerRecordedSource(projectRecorded.inputs, than: url) {
+                recorder = (nil, .stale)
+            } else {
+                for path in SubmissionBundle.recordedInputs(fls, root: root, workingDirectory: base, onDevice: onDevice) {
+                    let file = URL(fileURLWithPath: path)
+                    read.insert(canonical(file.deletingLastPathComponent()).appendingPathComponent(file.lastPathComponent).path)
+                }
+                recorded = projectRecorded
+                recorded.inputs.removeAll { fileSet.contains($0) }
+                recorded.inputs.forEach(push)
+            }
         }
         for file in absent {
             if read.contains(file.path) {
@@ -626,19 +655,6 @@ struct TeXProjectResolver {
             }
         }
         return (files, missing, listings, recorder.state)
-    }
-
-    /// The files the runs behind `recorders` read, as canonical paths.
-    private mutating func recordedInputs(_ recorders: [URL], root: URL, workingDirectory: URL, onDevice: Bool) -> Set<String> {
-        var read = Set<String>()
-        for recorder in recorders {
-            guard let data = try? RegularFile.read(recorder, maxBytes: WorkspaceModel.maxTextBytes) else { continue }
-            for path in SubmissionBundle.recordedInputs(String(decoding: data, as: UTF8.self), root: root, workingDirectory: workingDirectory, onDevice: onDevice) {
-                let file = URL(fileURLWithPath: path)
-                read.insert(canonical(file.deletingLastPathComponent()).appendingPathComponent(file.lastPathComponent).path)
-            }
-        }
-        return read
     }
 
     /// Where TeX finds `\includegraphics{name}` written in `file` (Go to

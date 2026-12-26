@@ -280,7 +280,15 @@ final class ProjectSearchTests: XCTestCase {
             let regex = try NSRegularExpression(pattern: pattern, options: flags)
             let ns = text as NSString
             func isWord(_ s: Unicode.Scalar) -> Bool {
-                s == "_" || s.properties.isAlphabetic || s.properties.numericType != nil
+                if s == "_" || s.properties.isAlphabetic || s.properties.numericType != nil {
+                    return true
+                }
+                switch s.properties.generalCategory {
+                case .nonspacingMark, .spacingMark, .enclosingMark:
+                    return true
+                default:
+                    return false
+                }
             }
             func before(_ loc: Int) -> Unicode.Scalar? {
                 guard loc > 0 else { return nil }
@@ -337,6 +345,7 @@ final class ProjectSearchTests: XCTestCase {
             "foo\rbar foo\r\rfoo\r",
             "é foo\rfoo\r\nfoo\n\rfoo\r\n\r\nfoo",
             "a\r\nb\ra\nb\r\n",
+            "cafe\u{0301} cafe foo\u{0301} foo",
         ]
         let queries: [SearchOptions] = [
             opts("foo"),
@@ -544,5 +553,84 @@ final class ProjectSearchTests: XCTestCase {
         task.cancel()
         _ = await task.value
         XCTAssertLessThan(Date().timeIntervalSince(start), 2.0)
+    }
+
+    /// R14M-36: `foldingByCharacter` tracks `(?x)`/`(?-x)`/`(?x:...)` comments,
+    /// arbitrary `[...]` character-class nesting (including POSIX and `\Q...\E`
+    /// inside `[...]`), and `\0` octal escapes.
+    func testFoldingByCharacterHandlesFreeSpacingCommentsNestedClassesAndOctalEscapes() throws {
+        // 1. (?x) free-spacing comments containing \Q, [, or (?< must not truncate or corrupt patterns.
+        XCTAssertEqual(try ranges("foobar", opts("(?x)foo # \\Q\nbar", regex: true)), [[1, 0, 6]])
+        XCTAssertEqual(try ranges("foo", opts("(?x)foo # \\Q\nbar", regex: true)), [])
+        XCTAssertEqual(try ranges("foo\\documentclass", opts("(?x)foo # \\Q\nß", regex: true)), [])
+        XCTAssertEqual(try ranges("fooß", opts("(?x)foo # \\Q\nß", regex: true)), [[1, 0, 4]])
+        XCTAssertEqual(try ranges("foo\\documentclass", opts("(?x)foo # [\nß # ]", regex: true)), [])
+        XCTAssertEqual(try ranges("foobar]", opts("(?x)foo # [\nbar]", regex: true)), [[1, 0, 7]])
+        XCTAssertEqual(try ranges("foobar", opts("(?x)foo # (?<\nbar", regex: true)), [[1, 0, 6]])
+        XCTAssertEqual(try ranges("foobar", opts("(?x)\n# match word\nfoo\n# another \\Q comment\nbar", regex: true)), [[1, 0, 6]])
+        // Scoped (?x:...) and (?-x) / (?imxs-x:...) restore outer free-spacing state properly.
+        XCTAssertEqual(try ranges("foobar # baz", opts("(?x:foo # \\Q\nbar) # baz", regex: true)), [[1, 0, 12]])
+        XCTAssertEqual(try ranges("foo # barbaz", opts("(?x)foo(?imxs-x: # bar) # \\Q\nbaz", regex: true)), [[1, 0, 12]])
+        XCTAssertEqual(try ranges("foo bar", opts("(?x)foo(?-x) bar", regex: true)), [[1, 0, 7]])
+        XCTAssertEqual(try ranges("b", opts("(?x)[a # ]\n b]", regex: true)), [[1, 0, 1]])
+        XCTAssertEqual(try ranges("# foo", opts("(?x)\\Q# foo\\E", regex: true)), [[1, 0, 5]])
+
+        // 2. Character classes: \Q...\E inside [...], nested POSIX/ICU sets, and leading ].
+        XCTAssertEqual(try ranges("D800\\x{}", opts(#"[\Q]a\E]"#, regex: true)), [])
+        XCTAssertEqual(try ranges("]a x", opts(#"[\Q]a\E]"#, regex: true)), [[1, 0, 1], [1, 1, 2]])
+        XCTAssertEqual(try ranges("]FOO", opts(#"[\Q]\E]\Qfoo\E"#, regex: true)), [[1, 0, 4]])
+        XCTAssertEqual(try ranges("m", opts(#"[[[a-z]]]"#, regex: true)), [[1, 0, 1]])
+        XCTAssertEqual(try ranges("ss", opts(#"[[[a-zß]]&&[ß]]"#, regex: true)), [])
+        XCTAssertEqual(try ranges("ß", opts(#"[[[a-zß]]&&[ß]]"#, regex: true)), [[1, 0, 1]])
+        XCTAssertEqual(try ranges("a", opts(#"[[:alpha:]a]"#, regex: true)), [[1, 0, 1]])
+        XCTAssertEqual(try ranges("c", opts(#"[a[b]c]"#, regex: true)), [[1, 0, 1]])
+        XCTAssertEqual(try ranges("]", opts(#"[]a-z]"#, regex: true)), [[1, 0, 1]])
+        XCTAssertEqual(try ranges("b", opts(#"[^]a]"#, regex: true)), [[1, 0, 1]])
+
+        // 3. Octal escapes (\0337 = ß, \0141 = a, \0400 = space + '0', \03377 = ß + '7').
+        XCTAssertEqual(try ranges(#"ß ẞ ss \documentclass"#, opts(#"\0337"#, regex: true)), [[1, 0, 1], [1, 2, 3]])
+        XCTAssertEqual(
+            try ProjectSearch.replaceAll(#"ß ss \documentclass"#, options: opts(#"\0337"#, regex: true), with: "@").text,
+            #"@ ss \documentclass"#
+        )
+        XCTAssertEqual(try ranges("A a", opts(#"\0141"#, regex: true)), [[1, 0, 1], [1, 2, 3]])
+        XCTAssertEqual(try ranges(" 0", opts(#"\0400"#, regex: true)), [[1, 0, 2]])
+        XCTAssertEqual(try ranges("ß7 ss7", opts(#"\03377"#, regex: true)), [[1, 0, 2]])
+
+        // 4. Empty \Q\E, \Q\Q\E, \p{L}, and expanding Unicode scalars.
+        XCTAssertEqual(try ranges("aaab", opts(#"a\Q\E+b"#, regex: true)), [[1, 0, 4]])
+        XCTAssertEqual(try ranges(#"\Q"#, opts(#"\Q\Q\E"#, regex: true)), [[1, 0, 2]])
+        XCTAssertEqual(try ranges("hello 123", opts(#"\p{L}+"#, regex: true)), [[1, 0, 5]])
+        for (scalar, expanded) in [
+            ("ß", "ss"), ("ẞ", "ss"), ("ﬁ", "fi"), ("ﬀ", "ff"), ("ﬂ", "fl"),
+            ("ﬃ", "ffi"), ("ﬄ", "ffl"), ("ﬅ", "st"), ("ﬆ", "st"),
+            ("\u{0149}", "\u{02BC}n"), ("\u{01F0}", "j\u{030C}"), ("\u{1E96}", "h\u{0331}"),
+            ("\u{0390}", "\u{03B9}\u{0308}\u{0301}"), ("\u{0130}", "i\u{0307}"),
+        ] {
+            XCTAssertEqual(try ranges(expanded, opts(scalar, regex: true)), [], "\(scalar) must not fold to \(expanded)")
+        }
+    }
+
+    /// R14M-41: Whole Word search and Replace All treat Unicode combining
+    /// marks (nonspacing, spacing, enclosing) as word characters so NFD text
+    /// is never split between a base letter and its combining mark.
+    func testWholeWordDoesNotSplitNFDCombiningMarks() throws {
+        for caseSensitive in [true, false] {
+            for regex in [false, true] {
+                let options = opts("cafe", caseSensitive: caseSensitive, wholeWord: true, regex: regex)
+                // Nonspacing mark (U+0301 COMBINING ACUTE ACCENT)
+                XCTAssertEqual(try ranges("cafe\u{0301} cafe", options), [[1, 6, 10]], "\(options)")
+                let replaced = try ProjectSearch.replaceAll("cafe\u{0301} cafe", options: options, with: "bar")
+                XCTAssertEqual(replaced.text, "cafe\u{0301} bar", "\(options)")
+                XCTAssertEqual(replaced.count, 1, "\(options)")
+                // Leading combining mark attached to prior letter
+                XCTAssertEqual(try ranges("e\u{0301}cafe cafe", options), [[1, 7, 11]], "\(options)")
+                // Spacing mark (U+093E DEVANAGARI VOWEL SIGN AA) and enclosing mark (U+20DD)
+                XCTAssertEqual(try ranges("cafe\u{093E} cafe\u{20DD} cafe", options), [[1, 12, 16]], "\(options)")
+            }
+        }
+        // An NFD whole-word query must also respect trailing letters or extra combining marks.
+        let nfdQuery = opts("cafe\u{0301}", wholeWord: true)
+        XCTAssertEqual(try ranges("cafe\u{0301}s cafe\u{0301}\u{0323} cafe\u{0301} ok", nfdQuery), [[1, 14, 19]])
     }
 }

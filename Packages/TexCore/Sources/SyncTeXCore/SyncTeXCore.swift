@@ -23,17 +23,33 @@ public struct SyncTeXRevision: Hashable, Codable, Sendable {
 public struct NormalizedSourcePath: Hashable, Codable, Sendable, Comparable {
     public let value: String
     public init(_ path: String) throws {
+        self = try Self(path, allowLeadingRelativeParents: false)
+    }
+    /// Normalizes a raw SyncTeX `Input:` path while preserving leading `..`
+    /// components on relative paths (such as `../common/ch1.tex`) so
+    /// `SyncTeXSourceMapper` can anchor them against the main source directory
+    /// and enforce project containment afterwards. Absolute paths still reject
+    /// `..` escapes above `/`.
+    public init(preservingRelativeParents path: String) throws {
+        self = try Self(path, allowLeadingRelativeParents: true)
+    }
+    private init(_ path: String, allowLeadingRelativeParents: Bool) throws {
         guard !path.isEmpty, !path.unicodeScalars.contains(where: { $0.value == 0 }) else { throw SyncTeXError.emptyPath }
         let absolute = path.hasPrefix("/")
         var components: [Substring] = []
         for component in path.split(separator: "/", omittingEmptySubsequences: true) {
             if component == "." { continue }
             if component == ".." {
-                guard !components.isEmpty, components.last != ".." else { throw SyncTeXError.emptyPath }
-                components.removeLast()
+                if !components.isEmpty, components.last != ".." {
+                    components.removeLast()
+                } else if !absolute, allowLeadingRelativeParents {
+                    components.append("..")
+                } else {
+                    throw SyncTeXError.emptyPath
+                }
             } else { components.append(component) }
         }
-        guard !components.isEmpty else { throw SyncTeXError.emptyPath }
+        guard !components.isEmpty, components.contains(where: { $0 != ".." }) else { throw SyncTeXError.emptyPath }
         self.value = (absolute ? "/" : "") + components.joined(separator: "/")
     }
     public static func < (lhs: Self, rhs: Self) -> Bool { lhs.value < rhs.value }
@@ -149,7 +165,7 @@ public enum SyncTeXTextParser {
                 throw SyncTeXError.malformedInput(line: index + 1)
             }
             let rawPath = String(body[body.index(after: separator)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            do { inputs.append(try SyncTeXInput(tag: tag, path: NormalizedSourcePath(rawPath), recordedPath: rawPath)) }
+            do { inputs.append(try SyncTeXInput(tag: tag, path: NormalizedSourcePath(preservingRelativeParents: rawPath), recordedPath: rawPath)) }
             catch { throw SyncTeXError.malformedInput(line: index + 1) }
         }
         guard !inputs.isEmpty else { throw SyncTeXError.malformedInput(line: 1) }

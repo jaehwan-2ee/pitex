@@ -486,15 +486,17 @@ export interface PermissionChoice {
 
 /**
  * Pitex Approve / Deny / Always allow → SDK PermissionResult.
- * Always allow rewrites every suggestion onto destination `session` so the
- * CLI does not persist a rule into a settings file. When the SDK marks the
- * ask `suppressAlwaysAllowRule`, Always allow is treated as allow once.
+ * Tool approvals never return `updatedPermissions` to the SDK: CLI-generated
+ * `suggestions[].rules` can authorize an entire MCP tool, host/domain, or
+ * directory tree and bypass `canUseTool`. Pitex relies solely on the bridge's
+ * exact-match `allowKeys` instead. When the SDK marks the ask
+ * `suppressAlwaysAllowRule`, Always allow is treated as allow once.
  */
 export function permissionForDecision(
   decision: string | undefined,
   toolName: string,
   input: Record<string, unknown>,
-  suggestions: unknown,
+  _suggestions: unknown,
   suppressAlwaysAllow: boolean,
   toolUseID?: string
 ): PermissionChoice {
@@ -513,38 +515,16 @@ export function permissionForDecision(
     };
   }
   const always = choice === "always_allow" && !suppressAlwaysAllow;
-  const updatedPermissions = always ? sessionScopedPermissions(suggestions, toolName, input) : undefined;
   return {
     remember: always && rememberKey !== "",
     rememberKey,
     result: {
       behavior: "allow",
       updatedInput: input,
-      ...(updatedPermissions && updatedPermissions.length > 0 ? { updatedPermissions } : {}),
       ...(toolUseID ? { toolUseID } : {}),
       decisionClassification: always ? "user_permanent" : "user_temporary",
     },
   };
-}
-
-function sessionScopedPermissions(suggestions: unknown, toolName: string, input: Record<string, unknown>): Json[] {
-  const updates: Json[] = [];
-  if (Array.isArray(suggestions)) {
-    for (const raw of suggestions) {
-      const row = asObject(raw);
-      if (!row || !Array.isArray(row.rules)) continue;
-      updates.push({
-        type: asString(row.type) ?? "addRules",
-        rules: row.rules,
-        behavior: asString(row.behavior) ?? "allow",
-        destination: "session",
-      });
-    }
-  }
-  if (updates.length > 0) return updates;
-  const ruleContent = allowKey(toolName, input);
-  // A rule without content would allow the whole tool.
-  return ruleContent ? [{ type: "addRules", behavior: "allow", destination: "session", rules: [{ toolName, ruleContent }] }] : [];
 }
 
 const SEARCH_TOOLS = new Set(["Grep", "Glob", "WebSearch"]);

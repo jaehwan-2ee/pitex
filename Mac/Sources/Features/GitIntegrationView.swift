@@ -93,7 +93,8 @@ enum GitRunner {
                 arguments, in: deviceDir,
                 timeout: timeout == nil ? nil : SSHClient.defaultCommandTimeout,
                 maxStdoutBytes: maxStdoutBytes)
-            return Result(code: result.status, stdout: result.stdoutText, stderr: result.stderrText)
+            return Result(code: result.status, stdout: result.stdoutText, stderr: result.stderrText,
+                          truncated: result.truncated)
         } catch SSHError.timedOut {
             return Result(code: -1, stdout: "", stderr: timedOutMessage)
         } catch {
@@ -170,9 +171,9 @@ enum GitRunner {
             // One byte more than the cap tells a cut-off diff from one that fits.
             let res = await runOnDevice(arguments, in: directory, remote: remote, timeout: timeout,
                                         maxStdoutBytes: maxStdoutBytes + 1)
-            let (text, truncated) = GitSupport.truncateUTF8ToLineBoundary(Data(res.stdout.utf8), maxBytes: maxStdoutBytes)
-            // ssh was ended on purpose when the output was cut: not a failure.
-            return (Result(code: truncated ? 0 : res.code, stdout: text, stderr: res.stderr), truncated)
+            // ssh was ended on purpose when the output was cut: not a failure,
+            // even when a login banner reduced stdout below maxStdoutBytes.
+            return GitSupport.boundedCommandResult(res, maxBytes: maxStdoutBytes)
         }
         guard let binary = binaryURL() else {
             return (Result(code: -1, stdout: "", stderr: "git is not installed"), false)
@@ -198,8 +199,8 @@ enum GitRunner {
             let snap = collector.snapshot()
             let stderrText = String(decoding: snap.stderr, as: UTF8.self)
             if snap.truncated {
-                let (text, _) = GitSupport.truncateUTF8ToLineBoundary(snap.stdout, maxBytes: maxStdoutBytes)
-                return (Result(code: 0, stdout: text, stderr: stderrText), true)
+                let (text, _) = GitSupport.truncateUTF8ToLineBoundary(snap.stdout, maxBytes: maxStdoutBytes, alreadyTruncated: true)
+                return (Result(code: 0, stdout: text, stderr: stderrText, truncated: true), true)
             }
             if result.stopReason == .timedOut {
                 return (Result(code: -1, stdout: "", stderr: timedOutMessage), false)
@@ -218,32 +219,15 @@ enum GitRunner {
         }
     }
 
-    enum SnapshotOutcome: Sendable {
-        case ok(String)
-        case failed(String)
-    }
+    typealias SnapshotOutcome = GitRowSnapshotOutcome
 
-    /// Captures status, index entries, and worktree blob hashes for a Changes
-    /// row so Discard refuses if anything under the row changed since the
-    /// confirmation opened.
+    /// Captures status, index entries, and worktree blob/symlink fingerprints for
+    /// a Changes row so Discard refuses if anything under the row changed since
+    /// the confirmation opened.
     static func rowSnapshot(_ change: GitChange, in root: URL, remote: RemoteSync?) async -> SnapshotOutcome {
-        let status = await run(GitSupport.snapshotStatusArgs(change), in: root, remote: remote, timeout: .seconds(30))
-        guard status.code == 0 else { return .failed(status.errorText) }
-        let index = await run(GitSupport.snapshotIndexArgs(change), in: root, remote: remote, timeout: .seconds(30))
-        guard index.code == 0 else { return .failed(index.errorText) }
-        var snapshot = index.stdout + "\0\0" + status.stdout
-        let files = GitSupport.snapshotFiles(status.stdout, indexOutput: index.stdout)
-        var offset = 0
-        while offset < files.count {
-            guard !Task.isCancelled else { return .failed("Git request cancelled") }
-            let end = min(offset + 200, files.count)
-            let chunk = Array(files[offset ..< end])
-            let hashed = await run(GitSupport.hashObjectArgs(chunk), in: root, remote: remote, timeout: .seconds(30))
-            guard hashed.code == 0 else { return .failed(hashed.errorText) }
-            snapshot += "\0\0" + hashed.stdout
-            offset = end
+        await GitSupport.rowSnapshot(change, in: root, isRemote: remote != nil) { args in
+            await run(args, in: root, remote: remote, timeout: .seconds(30))
         }
-        return .ok(snapshot)
     }
 }
 
@@ -277,7 +261,7 @@ extension GitRunner {
         do {
             let deviceDir = remote.remotePath(for: directory) ?? directory.path
             return try await remote.readGitState(in: deviceDir).map {
-                Result(code: $0.status, stdout: $0.stdoutText, stderr: $0.stderrText)
+                Result(code: $0.status, stdout: $0.stdoutText, stderr: $0.stderrText, truncated: $0.truncated)
             }
         } catch {
             return [Result(code: -1, stdout: "", stderr: error.localizedDescription)]
@@ -448,16 +432,20 @@ extension WorkspaceModel {
                 clearGitHistoryState()
                 return
             case let .snapshot(snapshot):
-                if gitStatus?.root != snapshot.status.root { clearGitHistoryState() }
+                if !(gitStatus?.root.utf8.elementsEqual(snapshot.status.root.utf8) ?? false) { clearGitHistoryState() }
                 if case .workingTree = gitDiff?.source,
-                   gitStatus?.branch != snapshot.status.branch
+                   !(gitStatus?.branch.utf8.elementsEqual(snapshot.status.branch.utf8) ?? false)
+                    || gitStatus?.headOid != snapshot.status.headOid
                     || gitCommits.first(where: \.isHead)?.fullHash != snapshot.commits.first(where: \.isHead)?.fullHash {
                     closeGitDiff()
                 }
                 gitError = GitSupport.errorAfterStatusRead(shown: gitError, lastReadError: gitRuntime.statusError, readError: nil)
                 gitRuntime.statusError = nil
                 if gitStatus != snapshot.status { gitStatus = snapshot.status }
-                if gitBranches != snapshot.branches { gitBranches = snapshot.branches }
+                if gitBranches.count != snapshot.branches.count
+                    || !zip(gitBranches, snapshot.branches).allSatisfy({ $0.utf8.elementsEqual($1.utf8) }) {
+                    gitBranches = snapshot.branches
+                }
                 if gitCommits != snapshot.commits { gitCommits = snapshot.commits }
                 refreshActiveGitHead(onlyIfHeadChanged: true)
                 let stashOut = await GitRunner.run(GitSupport.stashListArgs(), in: URL(fileURLWithPath: snapshot.status.root), remote: remoteSync)
@@ -751,7 +739,22 @@ extension WorkspaceModel {
             // Stage just before Commit never falls back to `commit -am`.
             let fresh = await GitRunner.run(GitSupport.statusArgs, in: root, remote: remoteSync, timeout: .seconds(30))
             guard fresh.code == 0 else { return fresh.errorText }
-            let freshStatus = GitSupport.parseStatus(fresh.stdout, root: root.path)
+            let head = await GitRunner.run(GitSupport.verifyRefArgs("HEAD"), in: root, remote: remoteSync, timeout: .seconds(30))
+            let headOid: String?
+            if head.code == 0 {
+                let oid = head.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                headOid = oid.isEmpty ? nil : oid
+            } else if head.code == 1 {
+                headOid = nil
+            } else {
+                return head.errorText
+            }
+            var freshStatus = GitSupport.parseStatus(fresh.stdout, root: root.path, headOid: headOid)
+            if freshStatus.hasCommittableStagedChanges {
+                let staged = await GitRunner.run(GitSupport.stagedHashesArgs, in: root, remote: remoteSync, timeout: .seconds(30))
+                guard staged.code == 0 else { return staged.errorText }
+                freshStatus.stagedHashes = GitSupport.parseStagedHashes(staged.stdout)
+            }
             guard let steps = GitSupport.commitSteps(status: freshStatus, message: committed) else {
                 if freshStatus.unstaged.contains(where: { $0.kind == .conflicted }) {
                     return "Resolve merge conflicts before committing."
@@ -787,7 +790,7 @@ extension WorkspaceModel {
         let steps = GitSupport.discardSteps(change)
         let rollback = GitSupport.discardRollbackArgs(change)
         runGit(pullRemoteChanges: true) { root in
-            if let expectedRoot, root.path != expectedRoot {
+            if let expectedRoot, !root.path.utf8.elementsEqual(expectedRoot.utf8) {
                 return GitSupport.rowChangedSincePromptMessage(change.path)
             }
             let expectedSnapshot: String?
@@ -806,7 +809,7 @@ extension WorkspaceModel {
             }
             if let expectedSnapshot {
                 switch await GitRunner.rowSnapshot(change, in: root, remote: remoteSync) {
-                case let .ok(current) where current == expectedSnapshot:
+                case let .ok(current) where current.utf8.elementsEqual(expectedSnapshot.utf8):
                     break
                 case .ok:
                     return GitSupport.rowChangedSincePromptMessage(change.path)
@@ -1541,9 +1544,9 @@ struct GitIntegrationView: View {
 
     private func branchMenu(_ status: GitStatus) -> some View {
         Menu {
-            ForEach(workspace.gitBranches, id: \.self) { branch in
+            ForEach(workspace.gitBranches, id: \.utf8Identity) { branch in
                 Button(branch) { workspace.switchGit(branch) }
-                    .disabled(branch == status.branch)
+                    .disabled(branch.utf8.elementsEqual(status.branch.utf8))
             }
             if !workspace.gitBranches.isEmpty { Divider() }
             Button("git.branch_new") {
@@ -1576,7 +1579,7 @@ struct GitIntegrationView: View {
                             help: "git.unstage_all",
                             action: { workspace.unstageAllGit() }
                         )
-                        ForEach(status.staged, id: \.path) { changeRow($0) }
+                        ForEach(status.staged) { changeRow($0) }
                     }
                     sectionHeader(
                         "git.changes",
@@ -1591,7 +1594,7 @@ struct GitIntegrationView: View {
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 4)
                     }
-                    ForEach(status.unstaged, id: \.path) { changeRow($0) }
+                    ForEach(status.unstaged) { changeRow($0) }
                 }
             }
             .accessibilityIdentifier("pitex.git.changes")
@@ -1893,7 +1896,7 @@ struct GitIntegrationView: View {
                     .controlSize(.small)
                     .padding(.vertical, 2)
             } else {
-                ForEach(workspace.gitCommitFiles[commit.fullHash] ?? [], id: \.path) { file in
+                ForEach(workspace.gitCommitFiles[commit.fullHash] ?? []) { file in
                     Button {
                         workspace.openGitDiff(commit, file: file)
                     } label: {
@@ -2277,4 +2280,8 @@ struct CommitDiffView: View {
         case .renamed, .copied: return .cyan
         }
     }
+}
+
+private extension String {
+    var utf8Identity: Data { Data(utf8) }
 }

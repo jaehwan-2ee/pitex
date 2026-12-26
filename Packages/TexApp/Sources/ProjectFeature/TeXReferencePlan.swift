@@ -53,7 +53,7 @@ public struct TeXReferencePlan: Sendable {
             notices.append("References in \(unwritable.joined(separator: ", ")) keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma, a space or an = this command does not take.")
         }
         if !ambiguous.isEmpty {
-            notices.append("Check the figure references in \(ambiguous.joined(separator: ", ")). The papers that include them need different paths, so those references were left unchanged.")
+            notices.append("Check the references in \(ambiguous.joined(separator: ", ")). The papers that include them need different paths, so those references were left unchanged.")
         }
         return notices.isEmpty ? nil : notices.joined(separator: " ")
     }

@@ -132,9 +132,16 @@ public struct AgentTurnError: Equatable, Sendable {
         self.retry = retry
     }
 
+    /// `pi` 1.5.2 emits `agent_end` with `willRetry: true` before auto-retry backoff;
+    /// the turn has not finished until a later non-retrying `agent_end` or `agent_settled`.
+    public static func willRetry(agentEnd event: [String: Any]) -> Bool {
+        event["willRetry"] as? Bool == true
+    }
+
     /// `agent_end` of a failed turn: `outcome` failed, or (pi, which sends no outcome) an
-    /// assistant error. nil for a completed or stopped turn.
+    /// assistant error. nil for a completed, stopped, or auto-retrying turn.
     public static func failure(agentEnd event: [String: Any], fallback: String?) -> (code: AgentErrorCode, text: String)? {
+        if willRetry(agentEnd: event) { return nil }
         let outcome = event["outcome"] as? String
         let text = (event["error"] as? String) ?? fallback
         switch outcome {
@@ -158,22 +165,62 @@ public struct AgentRetryPayload: Equatable, Sendable {
 
 /// Direct sends stay correlated until the backend answers the request.
 public struct AgentPendingPrompts: Sendable {
+    public struct InFlight: Equatable, Identifiable, Sendable {
+        public let id: UUID
+        public let payload: AgentRetryPayload
+        public let steer: Bool
+
+        public init(id: UUID = UUID(), payload: AgentRetryPayload, steer: Bool) {
+            self.id = id
+            self.payload = payload
+            self.steer = steer
+        }
+    }
+
     public enum Resolution: Equatable, Sendable {
         case append(AgentRetryPayload)
         case alreadyShown
         case restore(AgentRetryPayload, removeRow: UUID?)
     }
 
-    private var pending: [(id: String, payload: AgentRetryPayload, steer: Bool, row: UUID?)] = []
+    private var pending: [(uiID: UUID, id: String?, payload: AgentRetryPayload, steer: Bool, row: UUID?)] = []
 
     public init() {}
 
-    public mutating func record(id: String, payload: AgentRetryPayload, steer: Bool) {
-        pending.append((id, payload, steer, nil))
+    /// Ordered sent prompts not yet placed in `transcript`, so the UI keeps them visible
+    /// while waiting for `persistDirtySessions`, `openSession`/`openQuery`, or `response:prompt`.
+    public var inFlight: [InFlight] {
+        pending.compactMap { entry in
+            guard entry.row == nil else { return nil }
+            return InFlight(id: entry.uiID, payload: entry.payload, steer: entry.steer)
+        }
+    }
+
+    /// Shows a direct prompt immediately on send before async pre-send work finishes.
+    @discardableResult
+    public mutating func prepare(payload: AgentRetryPayload, steer: Bool) -> UUID {
+        let uiID = UUID()
+        pending.append((uiID, nil, payload, steer, nil))
+        return uiID
+    }
+
+    /// Removes a prepared entry when dispatch bails out before `process.send`.
+    public mutating func cancel(ticket: UUID) {
+        pending.removeAll { $0.uiID == ticket && $0.id == nil }
+    }
+
+    public mutating func record(id: String, payload: AgentRetryPayload, steer: Bool, ticket: UUID? = nil) {
+        if let ticket, let index = pending.firstIndex(where: { $0.uiID == ticket && $0.id == nil }) {
+            pending[index].id = id
+            pending[index].payload = payload
+            pending[index].steer = steer
+            return
+        }
+        pending.append((UUID(), id, payload, steer, nil))
     }
 
     public mutating func resolve(id: String?, accepted: Bool) -> Resolution? {
-        guard let index = pending.firstIndex(where: { $0.id == id }) else { return nil }
+        guard let id, let index = pending.firstIndex(where: { $0.id == id }) else { return nil }
         let request = pending.remove(at: index)
         if !accepted { return .restore(request.payload, removeRow: request.row) }
         return request.row == nil ? .append(request.payload) : .alreadyShown
@@ -181,13 +228,16 @@ public struct AgentPendingPrompts: Sendable {
 
     /// pi may begin streaming before its prompt response. A steer joins an existing turn.
     public mutating func started(append: (AgentRetryPayload) -> UUID) {
-        guard let index = pending.firstIndex(where: { !$0.steer && $0.row == nil }) else { return }
+        guard let index = pending.firstIndex(where: { $0.id != nil && !$0.steer && $0.row == nil }) else { return }
         pending[index].row = append(pending[index].payload)
     }
 
+    /// Drops sent prompts when the backend goes away and returns those not yet in `transcript`.
+    /// Entries still in `prepare` (not yet sent on the wire) stay for `dispatch`'s own bailout path.
     public mutating func abandon() -> [AgentRetryPayload] {
-        defer { pending.removeAll() }
-        return pending.filter { $0.row == nil }.map(\.payload)
+        let sent = pending.filter { $0.id != nil }
+        pending.removeAll { $0.id != nil }
+        return sent.filter { $0.row == nil }.map(\.payload)
     }
 }
 
@@ -211,7 +261,7 @@ public enum AgentLeftTurn {
     public static func step(eventType: String, newChat: Bool) -> Step {
         switch eventType {
         case "agent_start": .started
-        case "agent_end": .ended
+        case "agent_end", "agent_settled": .ended
         case "approval_request": .deny
         case "tool_execution_start", "tool_execution_end": .tool
         case "message_start", "message_update", "message_end", "turn_end", "tool_execution_update",

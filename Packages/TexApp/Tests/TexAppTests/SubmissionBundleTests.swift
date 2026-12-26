@@ -1098,16 +1098,22 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertTrue(flatten([])?.contains("--expand-bbl") == true)
     }
 
-    /// R12M-05: a chapter's bibliography is out of date once the `.bib`
-    /// changed after both BibTeX and the last build. One that build read and
-    /// that is not here (an SSH live build) is reported.
+    /// R12M-05 / R14M-25: a chapter's bibliography is out of date whenever a
+    /// relevant `.bib`/`.bst` changed after that `.bbl` itself was written, even
+    /// if a later TeX run updated `main.fls` or `main.fdb_latexmk` without
+    /// rerunning BibTeX. One that the build read and that is not here (an SSH
+    /// live build) is reported.
     func testAnOutdatedOrAbsentSecondBibliographyIsNamed() throws {
         let root = try project([("main.tex", ""), ("refs.bib", ""), ("c1.bbl", ""), ("main.fls", ""), ("main.fdb_latexmk", ""), ("main.ind", "")])
         let recorder = root.appendingPathComponent("main.fls"), chapter = root.appendingPathComponent("c1.bbl")
         let files = ["main.tex", "refs.bib", "c1.bbl", "main.ind"].map { root.appendingPathComponent($0) }
         let gone = ["s.bbl", "notes.tex"].map { root.appendingPathComponent($0) }
-        // A latexmk that ran BibTeX for another list only writes its .fdb_latexmk.
-        for (bibliography, build, latexmk, outdated) in [(400.0, 300.0, 300.0, [chapter]), (100, 300, 300, []), (400, 100, 300, []), (400, 300, 100, [])] {
+        for (bibliography, build, latexmk, outdated) in [
+            (400.0, 300.0, 300.0, [chapter]),
+            (100.0, 300.0, 300.0, []),
+            (400.0, 100.0, 300.0, [chapter]),
+            (400.0, 300.0, 100.0, [chapter]),
+        ] {
             for (name, age) in [("c1.bbl", bibliography), ("main.fls", build), ("main.fdb_latexmk", latexmk), ("refs.bib", 200), ("main.ind", 400)] {
                 try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)], ofItemAtPath: root.appendingPathComponent(name).path)
             }
@@ -1139,6 +1145,21 @@ final class SubmissionBundleTests: XCTestCase {
         ("\\catcode038=12", false),
         ("\\catcode'046=12", false),
         ("\\catcode\"026=12", false),
+        // R14M-21: expl3/LuaTeX catcode primitives and split/macro-tailed \catcode literals.
+        ("\\ExplSyntaxOn\\char_set_catcode_other:N \\%\\ExplSyntaxOff", true),
+        ("\\ExplSyntaxOn\\char_set_catcode_other:n {37}\\ExplSyntaxOff", true),
+        ("\\ExplSyntaxOn\\char_set_catcode:nn {37}{12}\\ExplSyntaxOff", true),
+        ("\\cctab_begin:N \\c_other_cctab", true),
+        ("\\catcodetable 1", true),
+        ("\\catcode3%\n7=12", true),
+        ("\\def\\seven{7}\\catcode3\\seven=12", true),
+        ("\\catcode'4%\n5=12", true),
+        ("\\catcode\"2%\n5=12", true),
+        ("\\catcode'4\\five=12", true),
+        ("\\catcode\"2\\five=12", true),
+        ("% \\char_set_catcode_other:N \\%", false),
+        ("\\verb|\\char_set_catcode_other:n {37}|", false),
+        ("\\begin{verbatim}\n\\cctab_begin:N \\c_other_cctab\n\\end{verbatim}", false),
         ("\\@makeother\\%", true),
         ("\\def\\code{\\begingroup\\let\\do\\@makeother\\dospecials\\codeaux}", true),
         ("\\NewDocumentCommand{\\code}{O{x} v}{\\texttt{#2}}", true),
@@ -1241,5 +1262,439 @@ final class SubmissionBundleTests: XCTestCase {
             ["plot.pdf", "ch1/plot.pdf"].contains($0)
         }
         XCTAssertEqual(found, ["ch1/plot.pdf"])
+    }
+
+    // MARK: - Round-14 fixes
+
+    /// R14M-05: editing any recorded project source (.tex/.sty/.cls/.def/.cfg)
+    /// invalidates the recorder even if static discovery never reached it.
+    func testHasNewerRecordedSourceDetectsEditedMacroIncludedSources() throws {
+        let root = try project([
+            ("main.tex", "\\documentclass{article}\n"),
+            ("sections/intro.tex", "Intro\n"),
+            ("local.sty", "\\ProvidesPackage{local}\n"),
+            ("paper.cls", "\\ProvidesClass{paper}\n"),
+            ("macros.def", "\\def\\x{1}\n"),
+            ("opts.cfg", "\\relax\n"),
+            ("figs/plot.pdf", "%PDF-1.4\n"),
+            ("main.fls", "PWD .\n"),
+        ])
+        let fm = FileManager.default
+        let fls = root.appendingPathComponent("main.fls")
+        let sourceNames = ["sections/intro.tex", "local.sty", "paper.cls", "macros.def", "opts.cfg"]
+        let fig = root.appendingPathComponent("figs/plot.pdf")
+        let allInputs = (sourceNames + ["main.tex", "figs/plot.pdf"]).map { root.appendingPathComponent($0) }
+        func resetAges() throws {
+            for url in allInputs {
+                try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -200)], ofItemAtPath: url.path)
+            }
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: fls.path)
+        }
+        try resetAges()
+        XCTAssertFalse(SubmissionBundle.hasNewerRecordedSource(allInputs, than: fls))
+
+        // A newer non-source figure alone does not invalidate the recorder.
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -10)], ofItemAtPath: fig.path)
+        XCTAssertFalse(SubmissionBundle.hasNewerRecordedSource(allInputs, than: fls))
+
+        for name in sourceNames {
+            try resetAges()
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -10)], ofItemAtPath: root.appendingPathComponent(name).path)
+            XCTAssertTrue(SubmissionBundle.hasNewerRecordedSource(allInputs, than: fls), name)
+        }
+
+        // A symlinked recorded source whose target was modified also marks it stale.
+        try resetAges()
+        let link = root.appendingPathComponent("linked-intro.tex")
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "sections/intro.tex")
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -10)], ofItemAtPath: root.appendingPathComponent("sections/intro.tex").path)
+        XCTAssertTrue(SubmissionBundle.hasNewerRecordedSource([link], than: fls))
+    }
+
+    /// R14M-18: a Biber `.bbl` ships only when its `.bcf` is complete, matches
+    /// every `\refsection`/`\entry` pair, has no `*` wildcard, and covers every
+    /// `\abx@aux@cite` — even when the `.bbl` itself is newer than every source.
+    func testBiberBBLValidatesBCFAndAuxCitationsEvenWhenFresh() throws {
+        let root = try project([
+            ("main.tex", "\\documentclass{article}\n\\usepackage[backend=biber]{biblatex}\n\\addbibresource{refs.bib}\n\\begin{document}\\cite{b}\\printbibliography\\end{document}\n"),
+            ("refs.bib", "@book{a,title={A}}\n@book{b,title={B}}\n"),
+            ("main.blg", "INFO - This is Biber 2.19\n"),
+        ])
+        let fm = FileManager.default
+        let main = root.appendingPathComponent("main.tex")
+        let bib = root.appendingPathComponent("refs.bib")
+        let bbl = root.appendingPathComponent("main.bbl")
+        let blg = root.appendingPathComponent("main.blg")
+        let aux = root.appendingPathComponent("main.aux")
+        let bcf = root.appendingPathComponent("main.bcf")
+
+        let bin = root.appendingPathComponent("bin")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        let fakeBiber = bin.appendingPathComponent("biber")
+        try "#!/bin/sh\nprintf 'REBUILT_BIBER\\n' > \"$1.bbl\"\n".write(to: fakeBiber, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBiber.path)
+
+        func writeBiber(bcfText: String, auxText: String, bblText: String, freshBBL: Bool) throws {
+            try bcfText.write(to: bcf, atomically: true, encoding: .utf8)
+            try auxText.write(to: aux, atomically: true, encoding: .utf8)
+            try bblText.write(to: bbl, atomically: true, encoding: .utf8)
+            let now = Date()
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-60)], ofItemAtPath: bib.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-50)], ofItemAtPath: blg.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-40)], ofItemAtPath: main.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-20)], ofItemAtPath: aux.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-20)], ofItemAtPath: bcf.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(freshBBL ? -10 : -45)], ofItemAtPath: bbl.path)
+        }
+
+        let validBBL = "\\refsection{0}\n\\entry{a}{book}{}\n\\endrefsection\n"
+        let validAux = "\\abx@aux@cite{0}{a}\n\\gdef\\@abspage@last{1}\n"
+        let validBCF = "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\">a</bcf:citekey></bcf:section></bcf:controlfile>\n"
+
+        // Matching Biber BBL ships directly (both fresh and hand-edited after .blg on prose edit).
+        for fresh in [true, false] {
+            try writeBiber(bcfText: validBCF, auxText: validAux, bblText: validBBL, freshBBL: fresh)
+            let chosen = try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib], path: bin.path)
+            XCTAssertEqual(chosen?.path, bbl.path, "fresh=\(fresh)")
+        }
+
+        // Mismatched citations, wrong refsection, stale extra entry, wildcard, or truncated .bcf must rebuild — even when fresh!
+        let staleCases: [(label: String, bcf: String, aux: String, bbl: String)] = [
+            ("new-citation-b",
+             "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\">b</bcf:citekey></bcf:section></bcf:controlfile>\n",
+             "\\abx@aux@cite{0}{b}\n\\gdef\\@abspage@last{1}\n",
+             validBBL),
+            ("wrong-refsection",
+             "<bcf:controlfile><bcf:section number=\"1\"><bcf:citekey order=\"1\">a</bcf:citekey></bcf:section></bcf:controlfile>\n",
+             validAux,
+             validBBL),
+            ("removed-only-citation-a",
+             "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\">b</bcf:citekey></bcf:section></bcf:controlfile>\n",
+             "\\abx@aux@cite{0}{b}\n\\gdef\\@abspage@last{1}\n",
+             "\\refsection{0}\n\\entry{a}{book}{}\n\\entry{b}{book}{}\n\\endrefsection\n"),
+            ("removed-all-citations",
+             "<bcf:controlfile><bcf:section number=\"0\"></bcf:section></bcf:controlfile>\n",
+             "\\gdef\\@abspage@last{1}\n",
+             validBBL),
+            ("obsolete-extra-entry",
+             validBCF,
+             validAux,
+             "\\refsection{0}\n\\entry{a}{book}{}\n\\entry{removed}{book}{}\n\\endrefsection\n"),
+            ("wildcard-nocite",
+             "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\">*</bcf:citekey></bcf:section></bcf:controlfile>\n",
+             validAux,
+             validBBL),
+            ("truncated-bcf",
+             "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\">a</bcf:citekey></bcf:section>",
+             validAux,
+             validBBL),
+            ("aux-cite-missing-from-bbl",
+             validBCF,
+             "\\abx@aux@cite{0}{a}\n\\abx@aux@cite{0}{extra}\n\\gdef\\@abspage@last{1}\n",
+             validBBL),
+        ]
+        for (label, bcfText, auxText, bblText) in staleCases {
+            for fresh in [true, false] {
+                try writeBiber(bcfText: bcfText, auxText: auxText, bblText: bblText, freshBBL: fresh)
+                let rebuilt = try XCTUnwrap(try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib], path: bin.path), "\(label) fresh=\(fresh)")
+                XCTAssertNotEqual(rebuilt.path, bbl.path, "\(label) fresh=\(fresh)")
+                XCTAssertEqual(try String(contentsOf: rebuilt, encoding: .utf8), "REBUILT_BIBER\n", "\(label) fresh=\(fresh)")
+                try? fm.removeItem(at: rebuilt.deletingLastPathComponent())
+
+                XCTAssertThrowsError(try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib], path: "/nonexistent"), "\(label) fresh=\(fresh)") {
+                    XCTAssertEqual(($0 as? SubmissionBundle.StaleBibliographyError)?.bbl, "main.bbl")
+                }
+            }
+        }
+    }
+
+    /// R14M-18 regression: `biblatex` with `backend=bibtex` (which writes
+    /// `\abx@aux@cite` with no `.bcf`) must not be classified as Biber, in
+    /// either manual or `.pitex-live` layouts.
+    func testBibLaTeXBackendBibTeXShipsDirectlyInManualAndLiveLayouts() throws {
+        let fm = FileManager.default
+        for live in [false, true] {
+            let root = try project([
+                ("main.tex", "\\documentclass{article}\n\\usepackage[backend=bibtex]{biblatex}\n\\addbibresource{refs.bib}\n\\begin{document}\\cite{a}\\printbibliography\\end{document}\n"),
+                ("refs.bib", "@book{a,title={A}}\n"),
+            ])
+            let main = root.appendingPathComponent("main.tex")
+            let bib = root.appendingPathComponent("refs.bib")
+            let outDir = live ? root.appendingPathComponent(".pitex-live/main", isDirectory: true) : root
+            try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+            let aux = outDir.appendingPathComponent("main.aux")
+            let bbl = outDir.appendingPathComponent("main.bbl")
+            let blxBib = outDir.appendingPathComponent("main-blx.bib")
+            let auxText = "\\relax\n\\bibstyle{biblatex}\n\\bibdata{main-blx,refs}\n\\citation{biblatex-control}\n\\citation{a}\n\\abx@aux@cite{0}{a}\n\\gdef\\@abspage@last{1}\n"
+            let bblText = "\\refsection{0}\n  \\entry{a}{book}{}\n    \\field{title}{HandPatched}\n  \\endentry\n\\endrefsection\n"
+            try auxText.write(to: aux, atomically: true, encoding: .utf8)
+            try bblText.write(to: bbl, atomically: true, encoding: .utf8)
+            try "@control{biblatex-control,}\n".write(to: blxBib, atomically: true, encoding: .utf8)
+
+            let now = Date()
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-60)], ofItemAtPath: bib.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-50)], ofItemAtPath: main.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-20)], ofItemAtPath: aux.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-10)], ofItemAtPath: bbl.path)
+
+            // Ships project .bbl directly even with no .blg and no local bibtex on PATH.
+            let chosen = try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib], path: "/nonexistent")
+            XCTAssertEqual(chosen?.standardizedFileURL, bbl.standardizedFileURL, "live=\(live)")
+            XCTAssertTrue(try String(contentsOf: XCTUnwrap(chosen), encoding: .utf8).contains("HandPatched"), "live=\(live)")
+
+            // Hand-edited non-fresh biblatex(backend=bibtex) also preserves edits on prose-only TeX changes.
+            let blg = outDir.appendingPathComponent("main.blg")
+            try "This is BibTeX, Version 0.99d\n".write(to: blg, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-45)], ofItemAtPath: blg.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-40)], ofItemAtPath: bbl.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-30)], ofItemAtPath: main.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-20)], ofItemAtPath: aux.path)
+            let kept = try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib], path: "/nonexistent")
+            XCTAssertEqual(kept?.standardizedFileURL, bbl.standardizedFileURL, "non-fresh live=\(live)")
+        }
+    }
+
+    /// R14M-18 regression: fresh Biber builds using `\nocite{*}`, `crossref`,
+    /// `related`, `@set`, `\keyalias`, or 0 citations ship cleanly without
+    /// clobbering hand edits or requiring `.blg` / local `biber`.
+    func testFreshBiberSupportsWildcardCrossrefRelatedSetAliasAndZeroCitations() throws {
+        let fm = FileManager.default
+        let cases: [(name: String, bcf: String, aux: String, bbl: String, testHandEdit: Bool)] = [
+            (
+                "nocite-star",
+                "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\" nocite=\"1\">*</bcf:citekey></bcf:section></bcf:controlfile>\n",
+                "\\abx@aux@nociteall\n\\gdef\\@abspage@last{1}\n",
+                "\\refsection{0}\n  \\entry{a}{book}{}\n  \\endentry\n  \\entry{b}{book}{}\n  \\endentry\n\\endrefsection\n",
+                true
+            ),
+            (
+                "crossref",
+                "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\">child</bcf:citekey></bcf:section></bcf:controlfile>\n",
+                "\\abx@aux@cite{0}{child}\n\\gdef\\@abspage@last{1}\n",
+                "\\refsection{0}\n  \\entry{child}{incollection}{}\n    \\strng{crossref}{parent}\n  \\endentry\n  \\entry{parent}{book}{}\n    \\true{crossrefsource}\n  \\endentry\n\\endrefsection\n",
+                true
+            ),
+            (
+                "related",
+                "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\">a</bcf:citekey></bcf:section></bcf:controlfile>\n",
+                "\\abx@aux@cite{0}{a}\n\\gdef\\@abspage@last{1}\n",
+                "\\refsection{0}\n  \\entry{a}{book}{}\n    \\field{related}{clonehash}\n  \\endentry\n  \\entry{clonehash}{book}{skipbib=true,skipbiblist=true,skiplab=true}\n  \\endentry\n\\endrefsection\n",
+                true
+            ),
+            (
+                "entryset",
+                "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\">myset</bcf:citekey></bcf:section></bcf:controlfile>\n",
+                "\\abx@aux@cite{0}{myset}\n\\gdef\\@abspage@last{1}\n",
+                "\\refsection{0}\n  \\entry{myset}{set}{}\n    \\set{s1,s2}\n  \\endentry\n  \\entry{s1}{book}{skipbib=true}\n    \\inset{myset}\n  \\endentry\n  \\entry{s2}{book}{skipbib=true}\n    \\inset{myset}\n  \\endentry\n\\endrefsection\n",
+                true
+            ),
+            (
+                "keyalias",
+                "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\">realkey</bcf:citekey><bcf:citekey order=\"2\">oldalias</bcf:citekey></bcf:section></bcf:controlfile>\n",
+                "\\abx@aux@cite{0}{realkey}\n\\gdef\\@abspage@last{1}\n",
+                "\\refsection{0}\n  \\entry{realkey}{book}{}\n  \\endentry\n  \\keyalias{oldalias}{realkey}\n\\endrefsection\n",
+                true
+            ),
+            (
+                "zero-citations",
+                "<bcf:controlfile><bcf:section number=\"0\">\n</bcf:section></bcf:controlfile>\n",
+                "\\gdef\\@abspage@last{1}\n",
+                "% $ biblatex auxiliary file $\n\\endinput\n",
+                true
+            ),
+        ]
+
+        for (name, bcfText, auxText, bblText, testHandEdit) in cases {
+            let root = try project([
+                ("main.tex", "\\documentclass{article}\n\\usepackage[backend=biber]{biblatex}\n\\addbibresource{refs.bib}\n\\begin{document}\\printbibliography\\end{document}\n"),
+                ("refs.bib", "@book{a,title={A}}\n"),
+            ])
+            let main = root.appendingPathComponent("main.tex")
+            let bib = root.appendingPathComponent("refs.bib")
+            let aux = root.appendingPathComponent("main.aux")
+            let bcf = root.appendingPathComponent("main.bcf")
+            let bbl = root.appendingPathComponent("main.bbl")
+            let blg = root.appendingPathComponent("main.blg")
+            try auxText.write(to: aux, atomically: true, encoding: .utf8)
+            try bcfText.write(to: bcf, atomically: true, encoding: .utf8)
+            try bblText.write(to: bbl, atomically: true, encoding: .utf8)
+
+            let now = Date()
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-60)], ofItemAtPath: bib.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-50)], ofItemAtPath: main.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-30)], ofItemAtPath: bbl.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-20)], ofItemAtPath: aux.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-20)], ofItemAtPath: bcf.path)
+
+            // 1. Fresh tool-generated without .blg and without local biber on PATH.
+            let noBlg = try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib], path: "/nonexistent")
+            XCTAssertEqual(noBlg?.standardizedFileURL, bbl.standardizedFileURL, "\(name) no-blg")
+
+            // 2. Fresh tool-generated with .blg (blg >= bbl) and without local biber.
+            try "INFO - This is Biber 2.19\n".write(to: blg, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-30)], ofItemAtPath: blg.path)
+            let withBlg = try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib], path: "/nonexistent")
+            XCTAssertEqual(withBlg?.standardizedFileURL, bbl.standardizedFileURL, "\(name) with-blg")
+
+            // 3. Fresh hand-edited (bbl > blg >= sources) preserves the hand edit without rebuilding.
+            if testHandEdit {
+                try fm.setAttributes([.modificationDate: now.addingTimeInterval(-10)], ofItemAtPath: bbl.path)
+                let handEdited = try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib], path: "/nonexistent")
+                XCTAssertEqual(handEdited?.standardizedFileURL, bbl.standardizedFileURL, "\(name) hand-edited")
+            }
+        }
+    }
+
+    /// R14M-20: verbatim, comment, and declared verbatim environments never leak
+    /// files in `references(in:)` or `graphics(in:)`, while preserving UTF-16 offsets.
+    func testReferencesAndGraphicsIgnoreVerbatimAndCommentEnvironments() {
+        let source = """
+        \\documentclass{article}
+        \\lstnewenvironment{mycode}{}{}
+        \\graphicspath{{real/}}
+        \\begin{document}
+        % \\begin{verbatim}
+        \\verb|\\begin{verbatim}|
+        \\\\begin{verbatim}
+        \\begin{comment}
+        \\includegraphics{draft}
+        \\graphicspath{{fake1/}}
+        \\subimport{./}{draft}
+        \\lstinputlisting{secret.py}
+        \\usepackage{hiddenpkg}
+        \\end{comment}
+        \\begin{verbatim}
+        \\includegraphics{verbfig}
+        \\graphicspath{{fake2/}}
+        \\addplot table {fake.dat};
+        \\end{verbatim}
+        \\begin{lstlisting}
+        한글 😀 if (x % 2 == 0) {
+            \\includegraphics{codefig}
+        }
+        \\end{lstlisting}
+        \\begin{mycode}
+        \\includegraphics{customfig}
+        \\lstinputlisting{custom.py}
+        \\end{mycode}
+        \\includegraphics{realfig}
+        \\lstinputlisting{real.py}
+        \\end{document}
+        """
+        let refs = SubmissionBundle.references(in: source)
+        XCTAssertEqual(refs.imports, [])
+        XCTAssertEqual(refs.listings, ["real.py"])
+        XCTAssertEqual(refs.styles.map(\.name), ["article"])
+        XCTAssertEqual(refs.data, [])
+
+        var offsets: [Int: SubmissionBundle.GraphicsPathInForce] = [:]
+        let graphics = SubmissionBundle.graphics(in: source) { offsets[$0] = $1 }
+        XCTAssertEqual(graphics.references, [.init(name: "realfig", graphicsPath: .declared(["real/"]))])
+        XCTAssertEqual(graphics.graphicsPaths, [["real/"]])
+        XCTAssertEqual(graphics.atEnd, .declared(["real/"]))
+
+        let expectedOffset = (source as NSString).range(of: "\\includegraphics{realfig}").location
+        XCTAssertEqual(offsets[expectedOffset], .declared(["real/"]))
+        XCTAssertEqual(SubmissionBundle.blankingLiteralsAndVerbatim(source).utf16.count, source.utf16.count)
+    }
+
+    /// R14M-22: multi-line `\href[options]{url%...}{text}` skips the optional
+    /// bracket group when tracking open braces across lines.
+    func testStripCommentsPreservesMultilineHrefWithOptions() {
+        let cases: [(String, String)] = [
+            (
+                "\\href[pdfnewwindow=true]{https://example.com/\na%20b}{Click here} % drop\n",
+                "\\href[pdfnewwindow=true]{https://example.com/\na%20b}{Click here} %\n"
+            ),
+            (
+                "\\href[opt={a]b}]{https://example.com/{x}\na%20b}{Click here} % drop\n",
+                "\\href[opt={a]b}]{https://example.com/{x}\na%20b}{Click here} %\n"
+            ),
+            (
+                "\\href[pdfnewwindow=true]{https://example.com/a%20b}\n{Click % drop\nhere}\n",
+                "\\href[pdfnewwindow=true]{https://example.com/a%20b}\n{Click %\nhere}\n"
+            ),
+        ]
+        for (input, expected) in cases {
+            let stripped = SubmissionBundle.stripComments(input)
+            XCTAssertEqual(stripped, expected, input)
+            XCTAssertEqual(SubmissionBundle.stripComments(stripped), stripped, input)
+        }
+    }
+
+    /// R14M-25: secondary `.bbl` provenance scopes by companion `.aux` `\bibdata`
+    /// and catches missing `\citation` keys even when `.bbl` is newer than `.bib`.
+    func testUnusableToolOutputsScopesByCompanionAuxAndChecksCitations() throws {
+        let root = try project([
+            ("main.tex", ""),
+            ("main.bib", "@misc{m,title={M}}\n"),
+            ("sec.bib", "@misc{a,title={A}}\n@misc{b,title={B}}\n"),
+            ("s.aux", "\\bibdata{sec}\n\\citation{a}\n"),
+            ("s.bbl", "\\begin{thebibliography}{1}\\bibitem{a}A\\end{thebibliography}\n"),
+            ("main.fls", "PWD .\n"),
+        ])
+        let fm = FileManager.default
+        let recorder = root.appendingPathComponent("main.fls")
+        let sBBL = root.appendingPathComponent("s.bbl")
+        let sAux = root.appendingPathComponent("s.aux")
+        let mainBib = root.appendingPathComponent("main.bib")
+        let secBib = root.appendingPathComponent("sec.bib")
+        let files = ["main.tex", "main.bib", "sec.bib", "s.bbl"].map { root.appendingPathComponent($0) }
+
+        // Editing unrelated main.bib does not invalidate s.bbl (whose s.aux declares \bibdata{sec}).
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -300)], ofItemAtPath: secBib.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -200)], ofItemAtPath: sBBL.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: mainBib.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -50)], ofItemAtPath: recorder.path)
+        XCTAssertEqual(SubmissionBundle.unusableToolOutputs(([sBBL], []), recorder: recorder, files: files).outdated, [])
+
+        // Editing sec.bib invalidates s.bbl even when main.fls is newer.
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: secBib.path)
+        XCTAssertEqual(SubmissionBundle.unusableToolOutputs(([sBBL], []), recorder: recorder, files: files).outdated, [sBBL])
+
+        // Files created together in one batch (sub-second jitter with recorder >= .bib) stay usable.
+        let batch = Date(timeIntervalSinceNow: -10)
+        try fm.setAttributes([.modificationDate: batch], ofItemAtPath: sBBL.path)
+        try fm.setAttributes([.modificationDate: batch.addingTimeInterval(0.01)], ofItemAtPath: secBib.path)
+        try fm.setAttributes([.modificationDate: batch.addingTimeInterval(0.02)], ofItemAtPath: recorder.path)
+        XCTAssertEqual(SubmissionBundle.unusableToolOutputs(([sBBL], []), recorder: recorder, files: files).outdated, [])
+
+        // Adding a new citation to s.aux invalidates s.bbl even when s.bbl is newer than sec.bib.
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -300)], ofItemAtPath: secBib.path)
+        try "\\bibdata{sec}\n\\citation{a,b}\n".write(to: sAux, atomically: true, encoding: .utf8)
+        XCTAssertEqual(SubmissionBundle.unusableToolOutputs(([sBBL], []), recorder: recorder, files: files).outdated, [sBBL])
+    }
+
+    /// R14M-35: `\includegraphics` parses balanced `[...]` options (nested braces
+    /// and brackets), multiple consecutive `[...][...]` options, pre- and
+    /// post-option Beamer overlays, and comments inside options, with exact UTF-16 offsets.
+    func testGraphicsParsesBalancedIncludeGraphicsOptionsOverlaysAndMultipleBrackets() {
+        let source = """
+        \\graphicspath{{figs/}}
+        \\includegraphics[alt={a [b] c}]{plot1}
+        \\includegraphics[alt={nested {deep [x]} y}]{plot2}
+        \\includegraphics[width=0.5\\textwidth]<2->{plot3}
+        \\includegraphics<2->[width=0.5\\textwidth]{plot4}
+        \\includegraphics*[0,0][100,100]{plot5}
+        \\includegraphics[0,0][100,100]<2->{plot6}
+        \\includegraphics[opt=[a,b]]{plot7}
+        \\includegraphics[
+          width=0.5\\textwidth % range [0, 1]
+        ]{plot8}
+        \\includegraphicsx[width=1cm]{ignored1}
+        \\\\includegraphics[width=1cm]{ignored2}
+        """
+        var offsets: [Int: SubmissionBundle.GraphicsPathInForce] = [:]
+        let found = SubmissionBundle.graphics(in: source) { offsets[$0] = $1 }
+        XCTAssertEqual(found.references.map(\.name), [
+            "plot1", "plot2", "plot3", "plot4", "plot5", "plot6", "plot7", "plot8",
+        ])
+        XCTAssertEqual(found.references.map(\.graphicsPath), Array(repeating: .declared(["figs/"]), count: 8))
+        let ns = source as NSString
+        for name in ["plot1", "plot2", "plot3", "plot4", "plot5", "plot6", "plot7", "plot8"] {
+            let nameRange = ns.range(of: "{\(name)}")
+            let cmdRange = ns.range(of: "\\includegraphics", options: .backwards, range: NSRange(location: 0, length: nameRange.location))
+            XCTAssertEqual(offsets[cmdRange.location], .declared(["figs/"]), name)
+        }
     }
 }
