@@ -37,7 +37,6 @@ final class UpdateChecker: ObservableObject {
         let url: URL
     }
 
-    private static let assetSuffix = AppIdentity.current.assetSuffix
     /// The signed bundle identifier — read from the running bundle; stable
     /// resolves to `app.pitex.desktop` and nightly to `app.pitex.desktop.nightly`.
     private static let bundleIdentifier = AppIdentity.current.bundleIdentifier
@@ -235,8 +234,7 @@ final class UpdateChecker: ObservableObject {
         }
         let tag: String
         if AppIdentity.current.isNightly {
-            let manifest = try await nightlyManifest(in: assets)
-            tag = manifest
+            tag = try await nightlyManifest(in: assets)
         } else {
             guard let t = json["tag_name"] as? String else {
                 throw NSError(domain: "PitexUpdate", code: 2,
@@ -245,7 +243,7 @@ final class UpdateChecker: ObservableObject {
             tag = t
         }
         for asset in assets {
-            if let name = asset["name"] as? String, name.hasSuffix(Self.assetSuffix),
+            if let name = asset["name"] as? String, AppIdentity.current.matchesReleaseAsset(name, version: tag),
                let raw = asset["browser_download_url"] as? String, let url = URL(string: raw) {
                 return (tag, ReleaseAsset(name: name, url: url))
             }

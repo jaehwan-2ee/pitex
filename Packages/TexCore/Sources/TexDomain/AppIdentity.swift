@@ -41,6 +41,11 @@ public struct AppIdentity: Sendable {
         self.isNightly = nightly
     }
 
+    /// The rolling nightly release can still list images from previous manifests.
+    public func matchesReleaseAsset(_ name: String, version: String) -> Bool {
+        isNightly ? name == "Pitex-Nightly-\(version)-\(assetSuffix)" : name.hasSuffix(assetSuffix)
+    }
+
     /// Identity of the running application.
     public static let current = AppIdentity(info: Bundle.main.infoDictionary ?? [:])
 
