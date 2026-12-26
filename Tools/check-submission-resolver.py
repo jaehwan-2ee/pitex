@@ -62,7 +62,7 @@ enum WorkspaceModel {
         }
         func inputs(_ root: URL, _ main: String = "main.tex", recorders: [URL] = [], onDevice: Bool = false) -> (files: [String], missing: [String]) {
             var resolver = TeXProjectResolver()
-            let found = resolver.submissionInputs(for: root.appendingPathComponent(main), recorders: recorders, onDevice: onDevice)
+            let found = resolver.submissionInputs(for: root.appendingPathComponent(main), projectRoot: root, recorders: recorders, onDevice: onDevice)
             let prefix = root.path + "/"
             return (found.files.map { $0.path.hasPrefix(prefix) ? String($0.path.dropFirst(prefix.count)) : $0.path }.sorted(),
                     found.missingFigures.sorted())
@@ -292,9 +292,7 @@ enum WorkspaceModel {
             try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -seconds)], ofItemAtPath: url.path)
         }
         // R11M-05: a recorder older than a source is not used: the line that
-        // read private-notes is gone. A recorder-only file that is gone now
-        // does not fail the export, and an old live recorder gives way to a
-        // newer final one.
+        // read private-notes is gone. An old live recorder gives way to a newer final one.
         let removed = try project("stale-recorder", [
             "main.tex": head + "\\begin{document}\n\\input{ch1}\n\\end{document}\n", "ch1.tex": "One\n", "private-notes.tex": "secret\n",
         ])
@@ -302,15 +300,55 @@ enum WorkspaceModel {
         require(inputs(removed).files == ["ch1.tex", "main.tex"] && state(removed).recorder == .stale,
                 "R11M-05 a stale recorder is not used: \(inputs(removed)) \(state(removed))")
         let renamed = try project("renamed-chapter", [
-            "main.tex": head + "\\begin{document}\n\\input{background}\n\\end{document}\n", "background.tex": "Background\n",
+            "main.tex": head + "\\begin{document}\n\\input{background}\n\\def\\file{gone-macro-input.tex}\\input{\\file}\n\\end{document}\n",
+            "background.tex": "Background\n",
         ])
         let oldLive = try record(renamed, ["./main.tex", "./intro.tex"], as: ".pitex-live/main/main.fls")
         try age(oldLive, 200)
         try age(renamed.appendingPathComponent("main.tex"), 300)
         try age(renamed.appendingPathComponent("background.tex"), 300)
         _ = try record(renamed, ["./main.tex", "./background.tex", "./gone-macro-input.tex"])
-        require(inputs(renamed, recorders: [oldLive]).files == ["background.tex", "main.tex"] && state(renamed, recorders: [oldLive]).recorder == .used,
-                "R11M-05 only the newest recorder counts and a gone recorder-only file is dropped: \(inputs(renamed, recorders: [oldLive]))")
+        let required = inputs(renamed, recorders: [oldLive]).files
+        require(required == ["background.tex", "gone-macro-input.tex", "main.tex"] && state(renamed, recorders: [oldLive]).recorder == .used,
+                "R13M-07 only the newest recorder counts and every input is required: \(required)")
+        do {
+            _ = try SubmissionBundle.bundleEntries(root: renamed, main: renamed.appendingPathComponent("main.tex"),
+                files: required.map { renamed.appendingPathComponent($0) }, flattened: nil, bbl: nil)
+            require(false, "R13M-07 exported a paper without a required input")
+        } catch let error as SubmissionBundle.UnreadableInputError {
+            require(error.path == "gone-macro-input.tex", "R13M-07 wrong unreadable input: \(error)")
+        }
+
+        let sibling = try project("sibling", [
+            "paper/main.tex": head + "\\def\\file{../common/readme.tex}\\input{\\file}\n",
+            "common/readme.tex": "Shared\n",
+        ])
+        let paper = sibling.appendingPathComponent("paper")
+        for (pwd, input) in [(paper.path, "../common/readme.tex"), ("/device/paper", "../common/readme.tex"),
+                             ("/device/paper", "/device/common/readme.tex")] {
+            try "PWD \(pwd)\nINPUT main.tex\nINPUT \(input)\nINPUT /device-other/notes.tex\nOUTPUT main.pdf\n"
+                .write(to: paper.appendingPathComponent("main.fls"), atomically: true, encoding: .utf8)
+            let names = inputs(sibling, "paper/main.tex", onDevice: pwd != paper.path).files
+            let bundle = try SubmissionBundle.bundleEntries(root: sibling, main: paper.appendingPathComponent("main.tex"),
+                files: names.map { sibling.appendingPathComponent($0) }, flattened: nil, bbl: nil)
+            require(bundle.map(\.path) == ["common/readme.tex", "paper/main.tex"], "R13M-08 missing sibling from \(pwd): \(names)")
+        }
+
+        let privateDraft = try project("disabled", [
+            "main.tex": head + "\\begin{document}\n\\iffalse\n\\input{draft}\\includegraphics{draft}\\bibliography{draft}\n"
+                + "\\else\n\\input{live}\n\\fi\n\\end{document}\n",
+            "draft.tex": "PRIVATE TEXT", "draft.pdf": "%PDF", "draft.bib": "PRIVATE BIB", "live.tex": "Published\n",
+        ])
+        for built in [false, true] {
+            if built { _ = try record(privateDraft, ["main.tex", "live.tex"]) }
+            let names = inputs(privateDraft).files
+            require(names == ["live.tex", "main.tex"], "R13M-09 disabled inputs in export: \(names)")
+            let main = privateDraft.appendingPathComponent("main.tex")
+            let files = names.map { privateDraft.appendingPathComponent($0) }
+            if let flat = SubmissionBundle.flatten(root: privateDraft, main: main, files: files, bbl: nil, path: "/usr/bin:/bin") {
+                require(!flat.contains("PRIVATE TEXT") && flat.contains("Published"), "R13M-09 incorrect flattened source")
+            }
+        }
 
         // R11M-08: an SSH build's recorder names the device's folder.
         let device = try project("device", [

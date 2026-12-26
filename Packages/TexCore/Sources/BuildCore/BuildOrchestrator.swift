@@ -1,4 +1,5 @@
 import Foundation
+import ProjectCore
 
 public enum BuildToolStage: String, CaseIterable, Codable, Sendable {
     case xelatex
@@ -486,8 +487,9 @@ public actor BuildOrchestrator {
         logSequence = 0
         await eventHandler(.lifecycle(.running(startedAtMilliseconds: started)))
 
-        let outputURL: URL
+        let source: URL, outputURL: URL
         do {
+            source = try target.url(for: target.sourcePath)
             outputURL = try target.url(for: target.outputPDFPath)
         } catch {
             // A setup error still clears the active build before throwing.
@@ -582,7 +584,9 @@ public actor BuildOrchestrator {
                     path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true)
                         : target.projectRoot.appendingPathComponent(path, isDirectory: true)
                 }
-                setLogDirectory(customWorkingDir, launchedFrom: customWorkingDir)
+                let known = LatexmkRun.workingDirectory(of: command.command, from: customWorkingDir)
+                let directory = known ?? customWorkingDir
+                setLogDirectory(directory, launchedFrom: directory, fixed: known != nil)
                 let request = BuildProcessRequest(
                     buildID: id,
                     stageIndex: 0,
@@ -642,7 +646,7 @@ public actor BuildOrchestrator {
         // file from before the build still at the output is the old paper,
         // not this run's; a latexmk run with nothing to do keeps its PDF.
         let noPages = active?.noPages == true
-        let reportedElsewhere = outputElsewhere(than: outputURL, found: preexistingPDF, target: target, startedAtMilliseconds: started)
+        let reportedElsewhere = outputElsewhere(than: outputURL, found: preexistingPDF, source: source)
         if noPages || reportedElsewhere != nil {
             let outputExists = fileManager.fileExists(atPath: outputURL.path)
             let isUnchanged = preexistingPDF.exists ? unchanged(preexistingPDF, at: outputURL) : !outputExists
@@ -657,6 +661,9 @@ public actor BuildOrchestrator {
                 )
                 let lifecycle = BuildLifecycle.failed(exitCode: nil, finishedAtMilliseconds: nowMilliseconds())
                 _ = await finish(id: id, lifecycle: lifecycle, disposition: disposition, eventHandler: eventHandler)
+                if reportedElsewhere == outputURL {
+                    throw BuildOrchestratorError.processError("The build did not verify that \(target.outputPDFPath) is up to date.")
+                }
                 let root = target.projectRoot.standardizedFileURL.resolvingSymlinksInPath().path + "/"
                 let shown = reportedElsewhere.path.hasPrefix(root) ? String(reportedElsewhere.path.dropFirst(root.count)) : reportedElsewhere.path
                 throw BuildOrchestratorError.processError(
@@ -697,7 +704,11 @@ public actor BuildOrchestrator {
         // still describes these sources; date it now so a source saved again
         // with the same text does not look newer to Export. With `$aux_dir`
         // the recorder is elsewhere, and the one beside the PDF is a leftover.
-        if active?.latexmkUpToDate == true, LatexmkRun.auxiliaryDirectory(settingsIn: [target.projectRoot, try? sourceDirectory(for: target)]) == nil {
+        let checked = active?.reportedOutputs.contains { $0.evidence == .checked(source) && $0.url == outputURL } == true
+            || (active?.currentStageIsLatexmk == true && active?.pendingCheck == .checked(source))
+        var customCommand: String?
+        if case let .custom(plan) = pipeline { customCommand = plan.command }
+        if checked, LatexmkRun.auxiliaryDirectory(command: customCommand, settingsIn: [target.projectRoot, source.deletingLastPathComponent()]) == nil {
             let recorder = outputURL.deletingPathExtension().appendingPathExtension("fls")
             if FileStamp.regularFile(recorder) != nil {
                 try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: recorder.path)
@@ -782,9 +793,10 @@ public actor BuildOrchestrator {
         await emit(parsed, superseding: superseded, for: id, eventHandler: eventHandler)
     }
 
-    private func setLogDirectory(_ directory: URL, launchedFrom launch: URL) {
-        active?.parser.setWorkingDirectory(directory, launchedFrom: launch)
-        if let root = target?.projectRoot { active?.logDirectory = LogDirectory(projectRoot: root, current: directory, launch: launch) }
+    private func setLogDirectory(_ directory: URL, launchedFrom launch: URL, fixed: Bool = true) {
+        active?.pendingCheck = nil
+        active?.parser.setWorkingDirectory(directory, launchedFrom: launch, fixed: fixed)
+        if let root = target?.projectRoot { active?.logDirectory = LogDirectory(projectRoot: root, current: directory, launch: launch, fixed: fixed) }
     }
 
     private func flushParser(for id: BuildID, eventHandler: EventHandler) async {
@@ -810,13 +822,7 @@ public actor BuildOrchestrator {
         guard let runs = active?.latexmkRuns, !runs.isEmpty, active?.cancellationRequested == false else { return }
         var command: String?
         if case let .custom(plan) = pipeline { command = plan.command }
-        let launch = active?.logDirectory.launch, output = try? target.url(for: target.outputPDFPath)
-        for var run in runs {
-            // `cd sub && latexmk main.tex` names `main.pdf` in a folder the log
-            // does not tell; another paper's logs may lie where it started.
-            if run.directory == launch, !run.pdfPath.hasPrefix("/"), let output, output.path.hasSuffix("/" + run.pdfPath) {
-                run.directory = URL(fileURLWithPath: String(output.path.dropLast(run.pdfPath.count)), isDirectory: true)
-            }
+        for run in runs {
             let auxiliary = LatexmkRun.auxiliaryDirectory(command: command, settingsIn: [run.directory, target.projectRoot])
             for log in run.logsOfSkippedTools(auxiliaryDirectory: auxiliary) {
                 guard let read = FileStamp.readFollowingLinks(log, maxBytes: Self.maxBuildPDFBytes), let data = read.data else { continue }
@@ -829,40 +835,41 @@ public actor BuildOrchestrator {
     /// The PDF the build wrote somewhere else than the output, when the one at
     /// the output is not its paper (R11M-09). A command may also build other
     /// documents and find this one up to date (R12M-08).
-    private func outputElsewhere(than outputURL: URL, found: PDFSnapshot, target: BuildTarget, startedAtMilliseconds started: UInt64) -> URL? {
+    private func outputElsewhere(than outputURL: URL, found: PDFSnapshot, source: URL) -> URL? {
         let output = outputURL.standardizedFileURL.resolvingSymlinksInPath()
-        var elsewhere: (url: URL, stamp: FileStamp)?
+        var elsewhere: URL?
+        if let pending = active?.pendingCheck, pending != .checked(source) { elsewhere = output }
         for report in active?.reportedOutputs ?? [] {
-            let url = report.url.resolvingSymlinksInPath()
-            if url == output { return nil }
-            guard let stamp = FileStamp.regularFile(url) else { continue }
-            // `cd sub && latexmk main.tex` names `main.pdf` in a folder the log
-            // does not tell; the one here is another paper's, not written now.
-            if !report.path.hasPrefix("/"), output.path.hasSuffix("/" + report.path), stamp.modified < Int64(started) * 1_000_000 { return nil }
-            if elsewhere?.url.lastPathComponent != output.lastPathComponent { elsewhere = (url, stamp) }
+            let url = report.url
+            if url == output, report.evidence == .written || report.evidence == .checked(source) { return nil }
+            if elsewhere?.lastPathComponent != output.lastPathComponent { elsewhere = url }
         }
-        guard let elsewhere, let current = FileStamp.regularFile(output) else { return elsewhere?.url }
+        guard let elsewhere, let current = FileStamp.regularFile(output) else { return elsewhere }
+        // A newer timestamp than another paper's PDF says nothing about
+        // whether this one includes the latest edits. An SSH build may not
+        // even have fetched the other paper's PDF.
+        if active?.lostPDF == true || hasNewerSource(than: current, output: output, source: source) { return elsewhere }
+        guard elsewhere != output, elsewhere.lastPathComponent == output.lastPathComponent,
+              let other = FileStamp.regularFile(elsewhere) else { return nil }
         // Made from the other one, as `cp build/main.pdf main.pdf` does.
-        if current.modified > elsewhere.stamp.modified { return nil }
-        if let bytes = found.bytes, (try? Data(contentsOf: elsewhere.url)) == bytes { return nil }
-        // Another document's PDF: this one may still be older than its sources.
-        if elsewhere.url.lastPathComponent != output.lastPathComponent, active?.lostPDF != true,
-           !hasNewerSource(than: current, output: output, target: target) { return nil }
-        return elsewhere.url
+        if current.modified > other.modified { return nil }
+        if let bytes = found.bytes, (try? Data(contentsOf: elsewhere)) == bytes { return nil }
+        return elsewhere
     }
 
     /// Whether the main file, or a file the recorder beside the PDF lists as
     /// read, changed after the PDF was made. The document's own files such as
     /// `main.bbl` can be written again without a new PDF.
-    private func hasNewerSource(than pdf: FileStamp, output: URL, target: BuildTarget) -> Bool {
-        guard let source = try? target.url(for: target.sourcePath) else { return false }
+    private func hasNewerSource(than pdf: FileStamp, output: URL, source: URL) -> Bool {
         let recorder = (try? String(contentsOf: output.deletingPathExtension().appendingPathExtension("fls"), encoding: .utf8)) ?? ""
-        let job = output.deletingPathExtension().lastPathComponent
-        let read = recorder.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("INPUT ") }.map { line in
-            let path = String(line.dropFirst(6))
-            return path.hasPrefix("/") ? URL(fileURLWithPath: path) : source.deletingLastPathComponent().appendingPathComponent(path)
-        }.filter { $0.deletingPathExtension().lastPathComponent != job }
-        return ([source] + Set(read)).contains { (FileStamp.regularFile($0)?.modified ?? .min) > pdf.modified }
+        let paths = TeXRecorder(recorder, workingDirectory: source.deletingLastPathComponent())
+        var generated = paths.outputs
+        // BibTeX, makeindex and makeglossaries run separately from TeX.
+        for ext in ["bbl", "ind", "gls", "acr", "nls"] {
+            generated.insert(output.deletingPathExtension().appendingPathExtension(ext).path)
+        }
+        let sources = Set(paths.inputs).subtracting(generated).union([source.path])
+        return sources.contains { (FileStamp.regularFile(URL(fileURLWithPath: $0))?.modified ?? .min) > pdf.modified }
     }
 
     /// R6M-66: carries an incomplete trailing UTF-8 sequence (1–3 bytes) into
@@ -929,15 +936,27 @@ public actor BuildOrchestrator {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.lowercased().contains("no pages of output.") { active?.noPages = true }
         if trimmed.hasSuffix("no output PDF file produced!") { active?.lostPDF = true }
-        if trimmed.hasPrefix("Latexmk: Nothing to do for ") { active?.latexmkUpToDate = true }
         active?.logDirectory.read(line)
         guard let directory = active?.logDirectory else { return }
+        let nothing = "Latexmk: Nothing to do for '"
+        if trimmed.hasPrefix(nothing), trimmed.hasSuffix("'.") {
+            let name = String(trimmed.dropFirst(nothing.count).dropLast(2))
+            // A shell can silently cd to another paper with the same name.
+            let scoped = directory.isKnown || name.hasPrefix("/")
+            active?.pendingCheck = scoped ? .checked(directory.url(for: name).resolvingSymlinksInPath()) : .unscoped
+            return
+        }
+        if trimmed.hasPrefix("Latexmk: This is Latexmk") || trimmed.hasPrefix("Latexmk: Changing directory")
+            || trimmed.hasPrefix("Latexmk: Undoing directory") {
+            active?.pendingCheck = nil
+        }
         // Where TeX and latexmk say the PDF is (R11M-09).
-        func report(_ name: Substring) {
+        func report(_ name: Substring, evidence: OutputEvidence = .written) {
             // XeTeX names its `main.xdv`; the PDF made from it lies beside it.
             let path = ((name.trimmingCharacters(in: CharacterSet(charactersIn: "\" ")) as NSString).deletingPathExtension as NSString)
                 .appendingPathExtension("pdf")
-            if let path { active?.reportedOutputs.append((path, directory.url(for: path))) }
+            if let path { active?.reportedOutputs.append((directory.url(for: path).resolvingSymlinksInPath(), evidence)) }
+            active?.pendingCheck = nil
         }
         let written = "Output written on ", finished = "Latexmk: All targets ("
         if trimmed.hasPrefix(written), let end = trimmed.range(of: " (", options: .backwards) {
@@ -953,7 +972,7 @@ public actor BuildOrchestrator {
             for made in [".dvi ", ".ps "] {
                 if let intermediate = name.range(of: made) { name = name[intermediate.upperBound...] }
             }
-            report(name)
+            report(name, evidence: active?.pendingCheck ?? .written)
             let run = LatexmkRun(directory: directory.current, pdfPath: String(name), auxiliaryDirectory: auxiliaryDirectory, shownLogs: active?.shownLogs ?? [])
             active?.latexmkRuns.append(run)
             active?.shownLogs = []
@@ -1562,6 +1581,12 @@ public actor BuildOrchestrator {
         return milliseconds > 0 ? UInt64(milliseconds) : 0
     }
 
+    private enum OutputEvidence: Equatable, Sendable {
+        case written
+        case checked(URL)
+        case unscoped
+    }
+
     private struct ActiveBuild: Sendable {
         let id: BuildID
         var lifecycle: BuildLifecycle
@@ -1583,13 +1608,12 @@ public actor BuildOrchestrator {
         var noPages = false
         /// A TeX run ended at a fatal error: a PDF this build did not touch may be the one it was to make.
         var lostPDF = false
-        /// The PDFs TeX and latexmk named in the log, as named and in full.
-        var reportedOutputs: [(path: String, url: URL)] = []
+        /// A no-work message identifies the source, the following targets line its PDF.
+        var pendingCheck: OutputEvidence?
+        var reportedOutputs: [(url: URL, evidence: OutputEvidence)] = []
         /// The documents latexmk finished, and the logs shown since the last one.
         var latexmkRuns: [LatexmkRun] = []
         var shownLogs: Set<String> = []
-        /// latexmk said "Nothing to do", so it ran no pass.
-        var latexmkUpToDate = false
     }
 
     private struct IssueKey: Hashable, Sendable {
@@ -1612,12 +1636,24 @@ public actor BuildOrchestrator {
 /// A document latexmk finished: it prints `All targets (main.pdf) are
 /// up-to-date` after it built one, and after it found nothing to do.
 struct LatexmkRun: Sendable {
-    var directory: URL
+    let directory: URL
     let pdfPath: String
     /// Where XeLaTeX's `.xdv` is, which is with the logs.
     let auxiliaryDirectory: String?
     /// The names of the logs whose tools ran in this build.
     let shownLogs: Set<String>
+
+    /// A single literal invocation has a known working directory, including
+    /// `cd sub && latexmk main.tex`. Do not guess the cwd of arbitrary shell code.
+    static func workingDirectory(of command: String, from launch: URL) -> URL? {
+        let literal = #"^\s*(?:cd[ \t]+([a-zA-Z0-9_./-]+)[ \t]*&&[ \t]*)?latexmk(?:[ \t]+[a-zA-Z0-9_./=+-]+)*\s*$"#
+        guard let match = try? NSRegularExpression(pattern: literal).firstMatch(
+            in: command, range: NSRange(command.startIndex..., in: command)) else { return nil }
+        guard let range = Range(match.range(at: 1), in: command) else { return launch }
+        let path = String(command[range])
+        return (path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true)
+                : launch.appendingPathComponent(path, isDirectory: true)).standardizedFileURL
+    }
 
     /// The logs of the tools latexmk did not run, as its database names them.
     /// None when the database is one of other sources: a leftover beside the

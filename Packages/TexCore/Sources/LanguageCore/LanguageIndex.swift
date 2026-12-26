@@ -218,6 +218,8 @@ public struct LanguageFileSnapshot: Hashable, Codable, Sendable {
     public let bibliographyResources: [String]
     /// The branches of each `\if…\else…\fi`: TeX runs one of them.
     public let conditionalBranches: [[SourceRange]]
+    /// UTF-8 ranges skipped by TeX. Navigation still indexes their file links.
+    public let inactiveBranches: [Range<Int>]
     /// Labels exist that no `\label{key}` in the text shows: a macro makes
     /// them from its arguments, or another document does (`xr`).
     public let definesHiddenLabels: Bool
@@ -244,6 +246,7 @@ public struct LanguageFileSnapshot: Hashable, Codable, Sendable {
         self.diagnostics = parsed.diagnostics
         self.bibliographyResources = parsed.bibliographyResources
         self.conditionalBranches = parsed.conditionalBranches
+        self.inactiveBranches = parsed.inactiveBranches
         self.definesHiddenLabels = parsed.definesHiddenLabels
         self.minimapRanges = parsed.minimap.sorted {
             ($0.range.utf8Offset, $0.range.utf8Length, $0.kind.rawValue) <
@@ -523,6 +526,7 @@ enum LanguageParser {
         var diagnostics: [LanguageDiagnostic] = []
         var bibliographyResources: [String] = []
         var conditionalBranches: [[SourceRange]] = []
+        var inactiveBranches: [Range<Int>] = []
         var definesHiddenLabels = false
     }
 
@@ -544,8 +548,8 @@ enum LanguageParser {
         var printedLabels = printedLabelEnvironments
         // The open conditionals: their finished branches and where the current one starts.
         var conditionals: [(branches: [SourceRange], start: Int)] = []
-        // The `\iffalse` branch around `index`: its end and how much was recorded before it.
-        var inactive: (end: Int, references: Int, outline: Int, minimap: Int, diagnostics: Int)?
+        // Parse a skipped branch separately so its declarations cannot affect live diagnostics.
+        var inactive: (end: Int, before: Parsed, verbatim: Set<String>, printed: Set<String>)?
         // Macro definitions: their bodies are not document content.
         let definitionCommands: Set<String> = [
             "newcommand", "renewcommand", "providecommand", "DeclareRobustCommand",
@@ -560,10 +564,11 @@ enum LanguageParser {
         while index < bytes.count || inactive != nil {
             if let skipped = inactive, index >= skipped.end {
                 // Files named there stay in the project; nothing else counts.
-                result.references.removeSubrange(skipped.references...)
-                result.outline.removeSubrange(skipped.outline...)
-                result.minimap.removeSubrange(skipped.minimap...)
-                result.diagnostics.removeSubrange(skipped.diagnostics...)
+                let links = result.includes
+                result = skipped.before
+                result.includes.append(contentsOf: links)
+                verbatimNames = skipped.verbatim
+                printedLabels = skipped.printed
                 index = skipped.end
                 inactive = nil
             }
@@ -616,7 +621,9 @@ enum LanguageParser {
                         .contains(command) else {
                 if inactive == nil, opensConditional(bytes, name: nameStart..<index) {
                     if command == "iffalse", !readsInactive, let end = inactiveEnd(bytes, from: index) {
-                        inactive = (end, result.references.count, result.outline.count, result.minimap.count, result.diagnostics.count)
+                        result.inactiveBranches.append(index..<end)
+                        inactive = (end, result, verbatimNames, printedLabels)
+                        result = Parsed()
                     }
                     conditionals.append(([], index))
                 } else if inactive == nil, ["else", "or", "fi"].contains(command), let last = conditionals.indices.last {

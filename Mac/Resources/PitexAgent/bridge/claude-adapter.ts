@@ -96,6 +96,7 @@ import {
   writeSessionPrelude,
 } from "./session-index.ts";
 import { withoutTodoTools } from "./todos.ts";
+import { approvalProblem, bounded } from "./tool-detail.ts";
 
 export const CLAUDE_MISSING =
   "Claude Code was not found. Install the official Claude Code CLI, then run `claude auth login`.";
@@ -836,25 +837,23 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   private async readLoop(generation: number, query: ClaudeQueryHandle): Promise<void> {
+    let failure: string | undefined;
     try {
       for await (const message of query) {
         if (generation !== this.generation) return;
         this.onSdkMessage(message);
       }
     } catch (error) {
-      if (generation !== this.generation) return;
-      const text = publicClaudeError(error instanceof Error ? error.message : "Claude Code stopped.");
-      const turnOpen = this.running || this.stream.turnOpen;
-      this.running = false;
-      // The next prompt starts the CLI again on this conversation (Retry).
-      this.closeActiveQuery();
-      if (!turnOpen) {
-        this.host?.emit({ type: "extension_error", error: text });
-        return;
-      }
-      // A CLI that died mid-turn ends the turn as failed, so the hosts offer Retry.
-      const failure = { type: "result", subtype: "error_during_execution", is_error: true, errors: [text] };
-      for (const event of mapClaudeMessage(failure, this.stream)) this.host?.emit(event);
+      failure = publicClaudeError(error instanceof Error ? error.message : "Claude Code stopped.");
+    }
+    if (generation !== this.generation) return;
+    // Even a clean EOF leaves the prompt pump without a reader.
+    this.closeActiveQuery();
+    if (this.running || this.stream.turnOpen) {
+      const text = failure ?? "Claude Code stopped before finishing the reply.";
+      this.onSdkMessage({ type: "result", subtype: "error_during_execution", is_error: true, errors: [text] });
+    } else if (failure) {
+      this.host?.emit({ type: "extension_error", error: failure });
     }
   }
 
@@ -1307,6 +1306,11 @@ export class ClaudeAdapter implements CliAdapter {
     }
     const id = options.toolUseID || options.requestId || randomUUID();
     const event = claudeApprovalEvent(id, toolName, safeInput, options);
+    const error = approvalProblem(event);
+    if (error) {
+      this.host?.emit({ type: "extension_error", error });
+      return Promise.resolve({ behavior: "deny", message: error });
+    }
     return new Promise((resolve) => {
       let settled = false;
       const decide = (command: PiCommand | null) => {
@@ -1477,7 +1481,7 @@ function joinSession(sessionDir: string, name: string): string {
 
 function publicClaudeError(text: string): string {
   if (/not logged in|unauthori[sz]ed|auth login/i.test(text)) return CLAUDE_SIGNED_OUT;
-  return text.slice(0, 500);
+  return bounded(text, 500);
 }
 
 function asObject(value: unknown): Json | null {

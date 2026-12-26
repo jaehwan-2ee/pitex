@@ -1,5 +1,5 @@
 #!/usr/bin/env swift
-// Compare native NSTextStorage colors and timing against v1.4.2 (macOS).
+// Check native colors against frozen tokens and time both highlighters with the current lexer.
 import Foundation
 import Darwin
 
@@ -316,18 +316,24 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
             new.highlightChanges()
         }
         checkColors()
-        print("{\"operation\":\"macOS highlighting after one-character edits\",\"before_ms\":\(baseline),\"after_ms\":\(optimized),\"speedup\":\(baseline / optimized)}")
+        print("{\"operation\":\"macOS highlighting after one-character edits\",\"reference\":\"v1.4.2 highlighter with current lexer\",\"before_ms\":\(baseline),\"after_ms\":\(optimized),\"speedup\":\(baseline / optimized)}")
         // Copying the bridged text with makeContiguousUTF8 held the pass to
         // about 7x the v1.4.2 baseline; now about 20x on an M4 but 9x on a
         // hosted macOS runner, so no ratio gate separates the two everywhere.
         before.textView.textStorage!.replaceCharacters(in: NSRange(location: 5, length: 0), with: "한글 👩🏽‍💻 ")
         after.textView.textStorage!.replaceCharacters(in: NSRange(location: 5, length: 0), with: "한글 👩🏽‍💻 ")
         old.highlightNow(); settle(new); checkColors()
+        // Freeze token kinds and ranges for syntax unaffected by the listing-body correction.
         // Old colors must disappear when a command becomes plain text; new
         // math/comment/BibTeX colors and Unicode offsets must still match.
         for (text, ext) in [("한글 e\u{301} 👩🏽‍💻 \\section{Title} $x$ % note\n", "tex"),
+                            ("\\begin{equation} x = 1 \\end{equation}\n\\% \\(x^2\\) $$y$$\n", "tex"),
                             ("plain words after deleting the commands\n", "tex"),
                             ("@article{한글, title={👩🏽‍💻 e\u{301}}, year={2026}}", "bib")] {
+            let dialect: TeXDialect = ext == "bib" ? .bibtex : .latex
+            let expected = BaselineTeXLexer.tokenize(text, dialect: dialect)
+            precondition(DeterministicTeXLexer.tokenize(text, dialect: dialect) == expected,
+                         "Tokens differ from v1.4.2 for \(text)")
             before.textView.string = text; after.textView.string = text
             old.attach(to: before, fileExtension: ext); new.attach(to: after, fileExtension: ext); settle(new)
             checkColors()
@@ -461,6 +467,9 @@ do {
     // SyntaxHighlighting limits spelling to ProseText ranges.
     let core = try read(corePath) + "\n" + stripImports(try read("Packages/TexCore/Sources/LanguageCore/ProseText.swift")) + "\n"
         + stripImports(try read("Packages/TexCore/Sources/LanguageCore/TeXSyntaxIndex.swift")) + "\n"
+    let oldCore = try read("Fixtures/baselines/v1.4.2/\(corePath).txt")
+    let oldLexer = try slice(oldCore, from: "public enum DeterministicTeXLexer", to: "public enum OutlineKind")
+        .replacingOccurrences(of: "DeterministicTeXLexer", with: "BaselineTeXLexer")
     let path = "Mac/Sources/Features/SyntaxHighlighting.swift"
     let current = try read(path)
     // The editor helpers the spliced sources call, from LanguageCore, TexDomain and EditorFeature.
@@ -478,7 +487,7 @@ do {
     try temporary("pitex-highlighting-") { root in
         let source = root.appendingPathComponent("Check.swift")
         let executable = root.appendingPathComponent("check")
-        try write(core + stripImports(current) + stripImports(prior) + editorText + "\n" + folding + host, to: source)
+        try write(core + oldLexer + stripImports(current) + stripImports(prior) + editorText + "\n" + folding + host, to: source)
         try run(["swiftc", "-swift-version", "6", "-O", "-parse-as-library", source.path, "-o", executable.path])
         try run([executable.path, repoPath + "/Fixtures/projects/large/main.tex"], timeout: 120)
     }

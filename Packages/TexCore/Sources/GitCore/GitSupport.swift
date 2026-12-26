@@ -51,6 +51,16 @@ public struct GitChange: Sendable, Equatable {
         self.kind = kind
         self.staged = staged
     }
+
+    // Git stores path bytes. Swift String equality folds canonical equivalents.
+    fileprivate func matchesPaths(_ path: String, _ originalPath: String?) -> Bool {
+        self.path.utf8.elementsEqual(path.utf8)
+            && self.originalPath.map { Array($0.utf8) } == originalPath.map { Array($0.utf8) }
+    }
+
+    public static func == (lhs: GitChange, rhs: GitChange) -> Bool {
+        lhs.kind == rhs.kind && lhs.staged == rhs.staged && lhs.matchesPaths(rhs.path, rhs.originalPath)
+    }
 }
 
 /// One row of the commit graph (`git log` summary + ref decorations).
@@ -589,18 +599,18 @@ public enum GitSupport {
             let original = hasOrigin
                 ? fields.next().map { String(decoding: $0, as: UTF8.self) } : nil
             if change.path.hasSuffix("/") {
-                guard entry.hasPrefix(change.path), code == "??" || code == "!!" else { return changed }
+                guard entry.utf8.starts(with: change.path.utf8), code == "??" || code == "!!" else { return changed }
                 shown = shown || code == "??"
                 continue
             }
-            if let name = names.first(where: { entry.hasPrefix($0 + "/") }) {
+            if let name = names.first(where: { entry.utf8.starts(with: ($0 + "/").utf8) }) {
                 return "Cannot change '\(name)': a folder is now at that path. Refresh and use the folder's own row."
             }
             let columnHasOrigin = change.staged
                 ? (code.first == "R" || code.first == "C")
                 : (code.last == "R" || code.last == "C")
             let expectedOrigin = columnHasOrigin ? original : nil
-            if entry == change.path, expectedOrigin == change.originalPath, rowShows(change, code: code) {
+            if change.matchesPaths(entry, expectedOrigin), rowShows(change, code: code) {
                 if rewritesWorktree, change.staged, code.last != " ", code.last != "D" {
                     return "'\(change.path)' also has unstaged edits. Stage or discard them first, then try again."
                 }

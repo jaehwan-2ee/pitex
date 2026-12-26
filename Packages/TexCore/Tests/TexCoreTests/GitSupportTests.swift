@@ -83,6 +83,19 @@ final class GitSupportTests: XCTestCase {
         XCTAssertTrue(GitSupport.commitScopeChanged(shown: all, now: status(" M chapter.tex\0UU .pitex-live/main/main.pdf\0")), "a merge began")
     }
 
+    func testGitScopeDistinguishesCanonicallyEquivalentPathBytes() throws {
+        func status(_ raw: String) -> GitStatus { GitSupport.parseStatus(raw, root: "/p") }
+        let nfc = "caf\u{e9}.tex", nfd = "cafe\u{301}.tex"
+        for pattern in ["A  file\0", " M file\0", "R  file\0old.tex\0", "R  new.tex\0file\0"] {
+            let shown = status(pattern.replacingOccurrences(of: "file", with: nfc))
+            let changed = pattern.replacingOccurrences(of: "file", with: nfd)
+            XCTAssertFalse(GitSupport.commitScopeChanged(shown: shown, now: shown))
+            XCTAssertTrue(GitSupport.commitScopeChanged(shown: shown, now: status(changed)))
+            let row = try XCTUnwrap((shown.staged + shown.unstaged).first)
+            XCTAssertNotNil(GitSupport.rowRefusal(row, probe: changed))
+        }
+    }
+
     /// R12M-04: after a `git reset` elsewhere the fresh status alone would run
     /// `commit -am`, which takes the file the user left out.
     func testAStagedListEmptiedElsewhereIsNotCommittedWhole() throws {

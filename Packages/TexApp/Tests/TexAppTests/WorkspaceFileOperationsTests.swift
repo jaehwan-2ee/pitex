@@ -482,6 +482,53 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertEqual(updates.first?.updatedText, "\\documentclass{article}\n\\input{sections/introduction}\n\\includegraphics{figures/arch}\n")
     }
 
+    func testGraphicsPathFollowsTheOwningPaperAndTheDeclarationAtEachFigure() {
+        let main = #"\documentclass{article}\graphicspath{{a/}}\includegraphics{fig}\input{chapter}"#
+        let other = #"\documentclass{article}\graphicspath{{b/}}\includegraphics{fig}\input{other-chapter}"#
+        let figure = #"\includegraphics{fig}"#
+        let files = ["main.tex": main, "other.tex": other, "chapter.tex": figure, "other-chapter.tex": figure]
+        for images in [["a/fig.pdf"], ["a/fig.pdf", "b/fig.pdf"]] {
+            let plan = TeXReferencePlan(
+                files: files, moves: [("a/fig.pdf", "a/chart.pdf", false)],
+                existingPaths: Set(files.keys).union(images), buildRootDirectory: "", buildSourcePath: "main.tex"
+            )
+            XCTAssertEqual(plan.updates.map(\.fileRelativePath), ["chapter.tex", "main.tex"])
+            XCTAssertEqual(plan.updates.map(\.updatedText), [#"\includegraphics{chart}"#, main.replacingOccurrences(of: "{fig}", with: "{chart}")])
+        }
+        let declarations = #"\graphicspath{{a/}}\includegraphics{fig}{\graphicspath{{b/}}\includegraphics{fig}}\includegraphics{fig}"#
+        let plan = TeXReferencePlan(
+            files: ["main.tex": declarations], moves: [("a/fig.pdf", "a/chart.pdf", false)],
+            existingPaths: ["main.tex", "a/fig.pdf", "b/fig.pdf"], buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(plan.updates.first?.updatedText, #"\graphicspath{{a/}}\includegraphics{chart}{\graphicspath{{b/}}\includegraphics{fig}}\includegraphics{chart}"#)
+    }
+
+    func testSharedChapterReportsConflictingFigureLookups() {
+        let files = [
+            "main.tex": #"\documentclass{article}\graphicspath{{a/}}\input{shared}"#,
+            "other.tex": #"\documentclass{article}\graphicspath{{b/}}\input{shared}"#,
+            "shared.tex": #"\includegraphics{fig}"#,
+        ]
+        let plan = TeXReferencePlan(
+            files: files, moves: [("a/fig.pdf", "a/chart.pdf", false)],
+            existingPaths: Set(files.keys).union(["a/fig.pdf", "b/fig.pdf"]), buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(plan.updates, [])
+        XCTAssertTrue(plan.unwritableNotice?.contains("shared.tex") == true)
+    }
+
+    func testEachPaperCanLoadItsGraphicsPathFromAnInput() {
+        let files = [
+            "main.tex": #"\documentclass{article}\input{first}\includegraphics{fig}"#,
+            "other.tex": #"\documentclass{article}\input{second}\includegraphics{fig}"#,
+            "first.tex": #"\graphicspath{{a/}}"#,
+            "second.tex": #"\graphicspath{{b/}}"#,
+        ]
+        let updates = plan(files, "a/fig.pdf", "a/chart.pdf", existing: Set(files.keys).union(["a/fig.pdf", "b/fig.pdf"]))
+        XCTAssertEqual(updates.map(\.fileRelativePath), ["main.tex"])
+        XCTAssertEqual(updates.first?.updatedText, #"\documentclass{article}\input{first}\includegraphics{chart}"#)
+    }
+
     func testReferenceUpdaterRewritesIncludeonlyGraphicspathListingsPdfImportAndMagicRoot() {
         let files = [
             "main.tex": """

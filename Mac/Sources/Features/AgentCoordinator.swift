@@ -138,9 +138,7 @@ final class AgentCoordinator: ObservableObject {
                 let overflow = transcript.count - historyLimit
                 droppedPrompts += transcript.prefix(overflow).filter { $0.role == .user }.count
                 transcript.removeFirst(overflow)
-                assistantEntryIndex = assistantEntryIndex.flatMap { $0 >= overflow ? $0 - overflow : nil }
-                thinkingEntryIndex = thinkingEntryIndex.flatMap { $0 >= overflow ? $0 - overflow : nil }
-                toolIndexByCallID = toolIndexByCallID.compactMapValues { $0 >= overflow ? $0 - overflow : nil }
+                adjustIndices(removing: 0..<overflow)
             }
         }
     }
@@ -172,6 +170,7 @@ final class AgentCoordinator: ObservableObject {
     @Published var returnedDraft: String?
     /// The `prompt` id of the queued message in flight, and that message's queue id.
     private var drainRequest: (id: String, item: Int)?
+    private var pendingPrompts = AgentPendingPrompts()
     @Published private(set) var models: [PiModelDescriptor] = []
     @Published private(set) var currentModel: PiModelDescriptor?
     /// Session token/cost accounting, refreshed after every agent run.
@@ -1249,14 +1248,15 @@ final class AgentCoordinator: ObservableObject {
                 if id == nil { waitForAgent(trimmed, images: images) } else { refuseDrain(id) }
                 return
             }
+            let requestID = id ?? UUID().uuidString
             do {
                 if steer {
-                    try process.send(.steer(message: message, images: images))
+                    try process.send(.steer(message: message, images: images), id: requestID)
                 } else {
                     // A drained message may meet pi still settling (retry, compaction):
                     // followUp waits for it there, and the bridges ignore it when idle.
                     let behavior = isRunning || id != nil ? "followUp" : nil
-                    try process.send(.prompt(message: message, images: images, streamingBehavior: behavior), id: id)
+                    try process.send(.prompt(message: message, images: images, streamingBehavior: behavior), id: requestID)
                 }
             } catch {
                 statusMessage = "The prompt could not be sent: \(error.localizedDescription)"
@@ -1266,14 +1266,9 @@ final class AgentCoordinator: ObservableObject {
                 refuse(trimmed, images: images, id: id)
                 return
             }
-            // The bubble comes once the message is out: Fork and Rewind count the bubbles as the
-            // backend's prompts (R12M-49). A drained message gets its bubble when the backend accepts
-            // it (`handleResponse`), so a refused one does not leave a duplicate.
-            if id == nil {
-                flushDeltas()
-                transcript.append(AgentTranscriptEntry(role: .user, title: "You", text: trimmed, images: images))
-            }
-            if !steer { lastSent = AgentRetryPayload(text: trimmed, images: images) }
+            let payload = AgentRetryPayload(text: trimmed, images: images)
+            if id == nil { pendingPrompts.record(id: requestID, payload: payload, steer: steer) }
+            if !steer { lastSent = payload }
         }
     }
 
@@ -1308,8 +1303,39 @@ final class AgentCoordinator: ObservableObject {
         returnedDraft = AgentComposer.returned(text, to: returnedDraft ?? "")
     }
 
-    /// The process went away with a queued message in flight: it goes back to the front.
+    @discardableResult
+    private func appendPrompt(_ payload: AgentRetryPayload) -> UUID {
+        flushDeltas()
+        let entry = AgentTranscriptEntry(role: .user, title: "You", text: payload.text, images: payload.images)
+        transcript.append(entry)
+        return entry.id
+    }
+
+    private func adjustIndices(removing range: Range<Int>) {
+        func adjusted(_ index: Int) -> Int? {
+            if range.contains(index) { return nil }
+            return index < range.lowerBound ? index : index - range.count
+        }
+        assistantEntryIndex = assistantEntryIndex.flatMap(adjusted)
+        thinkingEntryIndex = thinkingEntryIndex.flatMap(adjusted)
+        toolIndexByCallID = toolIndexByCallID.compactMapValues(adjusted)
+    }
+
+    private func removePrompt(_ id: UUID) {
+        guard let index = transcript.firstIndex(where: { $0.id == id }) else {
+            // The history cap already trimmed the row.
+            droppedPrompts = max(0, droppedPrompts - 1)
+            return
+        }
+        transcript.remove(at: index)
+        adjustIndices(removing: index..<(index + 1))
+    }
+
+    /// The process went away before it answered a send.
     private func abandonDrain() {
+        let unsent = pendingPrompts.abandon()
+        if !unsent.isEmpty, !isRunning { lastSent = nil }
+        for draft in unsent.reversed() { refuse(draft.text, images: draft.images, id: nil) }
         guard let drain = drainRequest else { return }
         drainRequest = nil
         queue.failed(drain.item)
@@ -1409,6 +1435,7 @@ final class AgentCoordinator: ObservableObject {
         queue.clear()
         contextSent = [:]
         drainRequest = nil
+        pendingPrompts = AgentPendingPrompts()
         transcript = []
         todos = []
         toolIndexByCallID = [:]
@@ -2149,6 +2176,9 @@ final class AgentCoordinator: ObservableObject {
         case "response":
             handleResponse(event)
         case "agent_start":
+            if sessionBackend == ShippedAgentProvider.pi.rawValue {
+                pendingPrompts.started(append: appendPrompt)
+            }
             isRunning = true
             pendingPromptDispatches = 0
             if turnStarted == nil { turnStarted = Date() }
@@ -2312,12 +2342,23 @@ final class AgentCoordinator: ObservableObject {
             drainRequest = nil
             if event.responseSucceeded {
                 if let item = queue.items.first(where: { $0.id == drain.item }) {
-                    flushDeltas()
-                    transcript.append(AgentTranscriptEntry(role: .user, title: "You", text: item.text, images: item.images))
+                    appendPrompt(AgentRetryPayload(text: item.text, images: item.images))
                 }
                 queue.sent(drain.item)
             } else {
                 queue.failed(drain.item)
+            }
+        } else if event.responseCommand == "prompt" || event.responseCommand == "steer" {
+            guard let result = pendingPrompts.resolve(id: event.string("id"), accepted: event.responseSucceeded) else { return }
+            switch result {
+            case .append(let payload):
+                appendPrompt(payload)
+            case .alreadyShown:
+                break
+            case .restore(let payload, let row):
+                if let row { removePrompt(row) }
+                if event.responseCommand == "prompt" { lastSent = nil }
+                refuse(payload.text, images: payload.images, id: nil)
             }
         }
         if event.responseCommand == "fork_session" {

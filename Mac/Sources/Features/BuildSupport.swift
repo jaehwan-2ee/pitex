@@ -443,7 +443,7 @@ struct TeXProjectResolver {
     /// `recorder` says which, and is `.stale` too when a `.bib` changed after a
     /// second bibliography was made. `listings` are the files the build prints.
     /// `onDevice` says that the builds run on an SSH project's device (R12M-24).
-    mutating func submissionInputs(for main: URL, recorders: [URL] = [], onDevice: Bool = false) -> (
+    mutating func submissionInputs(for main: URL, projectRoot: URL? = nil, recorders: [URL] = [], onDevice: Bool = false) -> (
         files: [URL], missingFigures: [String], listings: [URL], recorder: SubmissionBundle.RecorderState
     ) {
         struct Visit: Hashable { let file: URL, path: URL }
@@ -455,7 +455,7 @@ struct TeXProjectResolver {
         // extends.
         var queue = [(file: main, directories: [base])]
         var seen: Set<Visit> = [Visit(file: main, path: base)]
-        var sources: [(file: URL, directories: [URL])] = []
+        var sources: [(file: URL, directories: [URL], info: FileInfo?)] = []
         var bibStyles: [URL] = []
         var tested: [URL] = []
         var listings: [URL] = []
@@ -479,8 +479,17 @@ struct TeXProjectResolver {
         while let (file, directories) = queue.popLast() {
             // The folder the file really lies in: a linked folder cannot nest names without end.
             let lookup = directories + [canonical(file).deletingLastPathComponent()]
-            sources.append((file, lookup))
-            guard let info = sourceInfo(file) else { continue }
+            let original = sourceInfo(file)
+            // Navigation keeps all links. Run every export scan (including
+            // graphics, imports and bibliography) on just the active text.
+            var parsed = original
+            if let snapshot = original?.snapshot, !snapshot.inactiveBranches.isEmpty {
+                var bytes = Array(snapshot.source.utf8)
+                for range in snapshot.inactiveBranches.reversed() { bytes.removeSubrange(range) }
+                parsed = Self.parseFileInfo(file: file, text: String(decoding: bytes, as: UTF8.self))
+            }
+            sources.append((file, lookup, parsed))
+            guard let info = parsed else { continue }
             for gp in info.graphicsPaths where !graphicsPaths.contains(gp) {
                 graphicsPaths.append(gp)
             }
@@ -492,9 +501,12 @@ struct TeXProjectResolver {
             // `\IfFileExists{x}{\input{x}}{...}` reads `x` only when it exists.
             func stem(_ name: String) -> String { name.lowercased().hasSuffix(".tex") ? String(name.dropLast(4)) : name }
             let optional = Set(references.conditionals.map(stem))
-            for link in info.rawLinks where link.ext == "tex" {
+            let activeInputs = Set(info.rawLinks.filter { $0.ext == "tex" }.map(\.name))
+            // Keep missing-name warnings for skipped links, without adding
+            // existing files from those branches to the bundle.
+            for link in original?.rawLinks ?? [] where link.ext == "tex" {
                 if let target = namedTarget(link.name, ext: "tex", in: lookup) {
-                    push(target, directories)
+                    if activeInputs.contains(link.name) { push(target, directories) }
                 } else if !optional.contains(stem(link.name)) {
                     require(link.name, in: directories[0])
                 }
@@ -560,14 +572,13 @@ struct TeXProjectResolver {
         var recorder = SubmissionBundle.newestRecorder(
             [main.deletingPathExtension().appendingPathExtension("fls")] + recorders, sources: sources.map { $0.file }
         )
-        let read = recordedInputs(recorder.recorder.map { [$0] } ?? [], root: base, onDevice: onDevice)
+        let read = recordedInputs(recorder.recorder.map { [$0] } ?? [], root: projectRoot ?? base, workingDirectory: base, onDevice: onDevice)
         var recorded: (inputs: [URL], missing: [URL]) = ([], [])
         if let url = recorder.recorder, let data = try? RegularFile.read(url, maxBytes: WorkspaceModel.maxTextBytes) {
-            recorded = SubmissionBundle.recordedProjectInputs(String(decoding: data, as: UTF8.self), root: base, recorder: url, onDevice: onDevice)
+            recorded = SubmissionBundle.recordedProjectInputs(String(decoding: data, as: UTF8.self),
+                root: projectRoot ?? base, workingDirectory: base, recorder: url, onDevice: onDevice)
             recorded.inputs.removeAll { fileSet.contains($0) }
             recorded.inputs.forEach(push)
-            // A file only the recorder names that is gone now is no longer read.
-            recorded.missing.filter { FileManager.default.fileExists(atPath: $0.path) }.forEach(push)
         }
         for file in absent {
             if read.contains(file.path) {
@@ -578,8 +589,8 @@ struct TeXProjectResolver {
             }
         }
 
-        for (file, directories) in sources {
-            guard let info = sourceInfo(file) else { continue }
+        for (file, directories, parsed) in sources {
+            guard let info = parsed else { continue }
             for link in info.rawLinks where link.ext != "tex" {
                 if let target = namedTarget(link.name, ext: link.ext, in: [base, canonical(file).deletingLastPathComponent()]) {
                     push(target)
@@ -605,6 +616,9 @@ struct TeXProjectResolver {
         }
         if let url = recorder.recorder {
             let unusable = SubmissionBundle.unusableToolOutputs(recorded, recorder: url, files: files)
+            // Only separately generated tool outputs can be rebuilt from
+            // the bundle. A missing recorder-only input must fail export.
+            recorded.missing.filter { !unusable.absent.contains($0) }.forEach(push)
             missing += unusable.absent.map(\.lastPathComponent).filter { !missing.contains($0) }
             if !unusable.outdated.isEmpty {
                 files.removeAll { unusable.outdated.contains($0) }
@@ -615,11 +629,11 @@ struct TeXProjectResolver {
     }
 
     /// The files the runs behind `recorders` read, as canonical paths.
-    private mutating func recordedInputs(_ recorders: [URL], root: URL, onDevice: Bool) -> Set<String> {
+    private mutating func recordedInputs(_ recorders: [URL], root: URL, workingDirectory: URL, onDevice: Bool) -> Set<String> {
         var read = Set<String>()
         for recorder in recorders {
             guard let data = try? RegularFile.read(recorder, maxBytes: WorkspaceModel.maxTextBytes) else { continue }
-            for path in SubmissionBundle.recordedInputs(String(decoding: data, as: UTF8.self), root: root, onDevice: onDevice) {
+            for path in SubmissionBundle.recordedInputs(String(decoding: data, as: UTF8.self), root: root, workingDirectory: workingDirectory, onDevice: onDevice) {
                 let file = URL(fileURLWithPath: path)
                 read.insert(canonical(file.deletingLastPathComponent()).appendingPathComponent(file.lastPathComponent).path)
             }

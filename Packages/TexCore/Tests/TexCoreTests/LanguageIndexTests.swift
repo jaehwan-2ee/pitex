@@ -265,6 +265,9 @@ final class LanguageIndexTests: XCTestCase {
         let diagnostics = try ProjectLanguageIndex(snapshots: [main, bib]).diagnostics
         XCTAssertEqual(diagnostics.count, 1)
         guard case .missingCitation(key: "external", use: _) = diagnostics.first else { return XCTFail("\(diagnostics)") }
+        let skipped = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1,
+            source: main.source + #"\iffalse \bibliography{draft} \fi"#)
+        XCTAssertEqual(try ProjectLanguageIndex(snapshots: [skipped, bib]).diagnostics, diagnostics)
         // A second resource outside the project (a reference manager's
         // library) may hold any key.
         let zotero = try LanguageFileSnapshot(
@@ -423,6 +426,10 @@ final class LanguageIndexTests: XCTestCase {
     /// of a conditional. Every verdict is LaTeX's own.
     func testConditionalsDecideWhichLabelsMeet() throws {
         let cases: [(source: String, duplicate: [String], missing: [String])] = [
+            (#"\iffalse \newcommand{\tagit}[1]{\label{#1}} \fi \ref{missing}"#, [], ["missing"]),
+            (#"\iffalse \externaldocument{draft} \else \ref{missing} \fi"#, [], ["missing"]),
+            (#"\externaldocument{live} \iffalse \section{Draft} \fi \ref{external}"#, [], []),
+            (#"\iffalse \newlist{problems}{enumerate}{1} \fi \begin{problems}[label=key]\ref{key}"#, [], []),
             (#"\label{q}\iffalse \label{q}\ref{none}\section{Old}\fi \ref{q}"#, [], []),
             (#"\label{q}\iffalse{\label{q}}\fi \ref{q}"#, [], []),
             (#"\iffalse\label{q}\ref{none}\else\label{q}\fi\ref{q}"#, [], []),
@@ -457,7 +464,7 @@ final class LanguageIndexTests: XCTestCase {
         let snapshot = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source)
         XCTAssertEqual(snapshot.outline.map(\.title), ["A", "C"])
         XCTAssertEqual(snapshot.references, [])
-        // The file stays part of the project: its build target and the export.
+        // Navigation and build-target resolution still see the file.
         XCTAssertEqual(snapshot.includes.map(\.target), ["old"])
         // Branches of conditionals in two files are not alternatives.
         let main = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: #"\iflong\label{q}\else\label{r}\fi"#)

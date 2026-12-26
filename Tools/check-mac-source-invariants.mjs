@@ -463,7 +463,9 @@ function round12AssistSwiftRule() {
     [coordinator, 'finishTurnRows', [/finalizeEntries\(\)/, /\.role\s*==\s*\.tool\s*&&\s*transcript\[index\]\.status\s*==\s*\.running/, /\.status\s*=\s*\.canceled/], tools],
     ...['processDidExit', 'shutdown', 'handleLineTooLong'].map((name) => [coordinator, name, [/finishTurnRows\(\)/], tools]),
     [coordinator, 'resume', [/clearTranscript\(\)/, /guard\s+let\s+process,\s*process\.isRunning\s+else/, /pendingResume\s*=\s*session/, /prepare\(\)/], crashed],
-    [coordinator, 'dispatch', [/await\s+persistDirtySessions\(\)/, /chat\s*==\s*chatGeneration/, /if\s+let\s+problem\b/, /refuse\(/, /drainRequest\?\.id\s*==\s*id/, /process\.send\(\.prompt\(/, /role:\s*\.user\b/], unsent],
+    [coordinator, 'dispatch', [/await\s+persistDirtySessions\(\)/, /chat\s*==\s*chatGeneration/, /if\s+let\s+problem\b/, /refuse\(/, /drainRequest\?\.id\s*==\s*id/, /let\s+requestID\s*=\s*id\s*\?\?\s*UUID\(\)\.uuidString/, /process\.send\(\.prompt\(/, /id:\s*requestID\)/, /pendingPrompts\.record\(id:\s*requestID/], unsent],
+    [coordinator, 'handleResponse', [/pendingPrompts\.resolve\(id:\s*event\.string\("id"\),\s*accepted:\s*event\.responseSucceeded/, /case\s+\.append\(/, /appendPrompt\(/, /case\s+\.restore\(/, /refuse\(/], unsent],
+    [coordinator, 'appendPrompt', [/role:\s*\.user\b/], unsent],
     [coordinator, 'refuse', [/draftImages\s*=\s*images\s*\+\s*draftImages/, /returnedDraft\s*=/], unsent],
     [apple, 'send', [/case\s+\.newSession:/, /cancelTurn\(\)/, /forgetGrants\(\)/], grants],
     [apple, 'run', [/AppleFMTools\.permission\(for:\s*name,\s*arguments:\s*arguments,\s*granted:\s*host\.grants\(\)\)/, /AppleFMTools\.grantKey\(for:\s*name,\s*arguments:\s*arguments\)/, /host\.grant\(key,\s*token:/], grants],
@@ -481,6 +483,8 @@ function round12AssistSwiftRule() {
     });
     if (!missing.includes(null)) fail('round12-assistant', file, missing.length ? `${name}() has no ${missing[0]} (in the order of this rule)` : `func ${name} not found`, reason);
   }
+  if (/role:\s*\.user\b|appendPrompt\(/.test(functionBody(code(coordinator), 'dispatch') ?? ''))
+    fail('prompt-acceptance', coordinator, 'dispatch adds a user row before the backend accepts the message', unsent);
   const text = code(panel);
   const general = text.slice(text.search(/private\s+var\s+toolBody\b/), text.search(/private\s+var\s+buttons\b/));
   if (!/else\s+if\s+!approval\.detail\.isEmpty\s*\{\s*ScrollView\s*\{\s*Text\(verbatim:\s*approval\.detail\)/.test(general) || /\.lineLimit\s*\(/.test(general))
@@ -508,8 +512,8 @@ function round12ExportRule() {
   const file = 'Mac/Sources/AppShell/PitexApp.swift';
   const reason = 'R12M-24: the .fls of an SSH build names the device\'s folder; when this Mac has a folder of that path too, only the app can say that the build did not run in it';
   const body = functionBody(code(file), 'exportSubmissionBundle') ?? '';
-  if (!/let\s+onDevice\s*=\s*remote\s*!=\s*nil/.test(body) || !/submissionInputs\s*\([^\n]*onDevice\s*:\s*onDevice\s*\)/.test(body))
-    fail('export-says-build-on-device', file, 'exportSubmissionBundle does not tell the resolver that an SSH project builds on the device', reason);
+  if (!/let\s+onDevice\s*=\s*remote\s*!=\s*nil/.test(body) || !/submissionInputs\s*\([^\n]*projectRoot\s*:\s*root,[^\n]*onDevice\s*:\s*onDevice\s*\)/.test(body))
+    fail('export-says-build-on-device', file, 'exportSubmissionBundle must pass the project boundary and SSH build location', reason);
 }
 
 function round12RefsRule() {
@@ -534,9 +538,13 @@ function round12SshRule() {
   const src = code(app);
   const alone = 'R12M-01: Save As in an SSH project saved and uploaded every open document, so the original lost its earlier text on the device; only the new file goes up';
   const saveAs = functionBody(src, 'saveAs') ?? '';
-  if (count(saveAs, /uploadSavedAs\(url\)/) !== 2 || !/==\s*snapshot\.path\s*\{\s*if\s+let\s+problem\s*=\s*await\s+persistDirtySessions\(onlyPaths:\s*\[snapshot\.path\.rawValue\]\)/.test(saveAs)
-      || /saveAll\s*\(|saveRemoteSources\s*\(|pushRemote\s*\(/.test(saveAs) || !/uploadDiskEdits\(\[url\]\)/.test(functionBody(src, 'uploadSavedAs') ?? ''))
-    fail('ssh-save-as-uploads-one-file', app, 'saveAs does not upload exactly the file it wrote', alone);
+  const upload = functionBody(code('Mac/Sources/Features/RemoteSupport.swift'), 'uploadSavedAs') ?? '';
+  if (count(saveAs, /uploadSavedAs\(path\.rawValue,\s*text:\s*snapshot\.text,\s*in:\s*current\)/) !== 2
+      || !/==\s*snapshot\.path\s*\{\s*if\s+let\s+problem\s*=\s*await\s+persistDirtySessions\(onlyPaths:\s*\[snapshot\.path\.rawValue\]\)/.test(saveAs)
+      || /saveAll\s*\(|saveRemoteSources\s*\(|pushRemote\s*\(/.test(saveAs + upload)
+      || !/validateSaveAs\(path\.rawValue,[\s\S]*?snapshot\.text\.write\(/.test(saveAs)
+      || !/pushRemoteReport\(only:\s*\[path\]\)\.get\(\)[\s\S]*?verifySavedAs\(path,\s*text:\s*text,\s*report:\s*report\)/.test(upload))
+    fail('ssh-save-as-uploads-one-file', app, 'saveAs must validate, upload and verify only the selected file', alone);
   const kept = 'R12M-31: with an Assistant that would not stop, "Close Without Uploading" dropped unsaved text that was in neither copy, and a quit its recovery copy too';
   const may = functionBody(src, 'mayCloseWithoutUploading') ?? '';
   if (!/flushEditors\(\)\s*if\s+let\s+unsaved\s*=\s*await\s+persistDirtySessions\(\)\s*\{\s*showSaveFailure\(unsaved\)\s*return\s+false\s*\}\s*return\s+confirmCloseWithoutUploading\(/.test(may))

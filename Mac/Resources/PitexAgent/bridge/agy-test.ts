@@ -284,7 +284,9 @@ function askCommand() {
     method: "session/request_permission",
     params: {
       sessionId: session,
-      toolCall: runCommand("tc-1", "pending"),
+      toolCall: process.env.FAKE_BAD_CARD
+        ? { name: "mcp__example__note", kind: "other", rawInput: { note: String.fromCharCode(0xd800) } }
+        : runCommand("tc-1", "pending"),
       options: [
         { optionId: "allow", name: "Allow", kind: "allow_once" },
         { optionId: "deny", name: "Deny", kind: "reject_once" },
@@ -696,6 +698,20 @@ test("agy starts without authenticate, forces mode default, and reads models fro
   }
 });
 
+test("R13M-13: agy receives a denial when the approval cannot be decoded", async () => {
+  const booted = await boot(prepare({ FAKE_BAD_CARD: "1" }));
+  const { adapter, host, events, record } = booted;
+  try {
+    await adapter.handleCommand({ type: "prompt", message: "ask" }, host);
+    await waitUntil("the permission decision", () => events.some((event) => event.type === "approval_request" || event.type === "agent_end"));
+    assert.equal(count(events, "approval_request"), 0);
+    assert.equal(count(events, "extension_error"), 1);
+    assert.ok(traffic(record).some((row) => row.result?.outcome?.optionId === "deny"));
+  } finally {
+    await shutdown(booted);
+  }
+});
+
 test("agy approvals: deny, allow once, and a session-only always allow without allow_always", { timeout: 20_000 }, async () => {
   const booted = await boot();
   const { adapter, host, events, responses, record } = booted;
@@ -1059,6 +1075,32 @@ for (const leave of ["new_session", "abort"]) {
     }
   });
 }
+
+test("R13M-12: a cancellation timeout refuses the next prompt before reusing a live stream", { timeout: 20_000 }, async (t) => {
+  const booted = await boot();
+  const { adapter, host, events, responses, record } = booted;
+  try {
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "stream one" }, host);
+    await waitUntil("the first answer", () => answerText(events, 0).length > 0);
+    await adapter.handleCommand({ type: "abort" }, host);
+    const left = events.length;
+    // Advance the bridge's deadline while the child still has updates to send.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const next = adapter.handleCommand({ type: "prompt", id: "p2", message: "stream two" }, host);
+    t.mock.timers.tick(10_001);
+    t.mock.timers.reset();
+    await next;
+    assert.equal(response(responses, "p2").success, false);
+    assert.match(String(response(responses, "p2").error), /cancel/i);
+    assert.equal(traffic(record).filter((row) => row.method === "session/prompt").length, 1);
+    assert.equal(answerText(events, left), "");
+    await adapter.handleCommand({ type: "prompt", id: "p3", message: "usage" }, host);
+    await waitUntil("a clean reply", () => answerText(events, left).includes("Counted"));
+    assert.equal(answerText(events, left), "Counted");
+  } finally {
+    await shutdown(booted);
+  }
+});
 
 test("R12M-45: a History chat opened over a running answer replays without that answer", { timeout: 20_000 }, async () => {
   const booted = await boot();
