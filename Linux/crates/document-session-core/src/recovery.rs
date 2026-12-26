@@ -338,6 +338,20 @@ pub fn lock(path: &Path, create: bool) -> io::Result<Option<File>> {
     }
 }
 
+/// Releases a lock obtained via [`lock`] before closing the handle. On Unix,
+/// an explicit `LOCK_UN` unlocks the open file description immediately even if
+/// another thread is mid-`fork()` before `execve()` closes `O_CLOEXEC` fds.
+pub fn unlock(file: File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+    drop(file);
+}
+
 /// Joins a `/`-separated relative path component-wise onto `root` so Windows
 /// verbatim paths (`\\?\Volume{guid}\`, `\\?\UNC\...`), where Windows disables
 /// `/` to `\` normalization, receive native path separators.
