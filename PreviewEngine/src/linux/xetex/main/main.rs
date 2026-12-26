@@ -132,6 +132,11 @@ extern "C" {
         name: *const ::core::ffi::c_char,
         record_dependency: *mut FILE,
     ) -> *const ::core::ffi::c_char;
+    fn texlive_file_path_for_format(
+        name: *const ::core::ffi::c_char,
+        record_dependency: *mut FILE,
+        format: ::core::ffi::c_uint,
+    ) -> *const ::core::ffi::c_char;
     fn texlive_check_dependencies(record: *mut FILE) -> bool;
     fn cache_path_(
         folder: *const ::core::ffi::c_char,
@@ -543,12 +548,46 @@ unsafe extern "C" fn release_id(mut id: txp_file_id) {
     }
     let mut offset: ::core::ffi::c_int = id as ::core::ffi::c_int
         & 63 as ::core::ffi::c_int;
-    if allocated[cell as usize] & ((1 as ::core::ffi::c_int) << offset) as uint64_t
+    if allocated[cell as usize] & (1 as ::core::ffi::c_int as uint64_t) << offset
         == 0 as uint64_t
     {
         abort();
     }
     allocated[cell as usize] &= !((1 as ::core::ffi::c_int as uint64_t) << offset);
+}
+unsafe fn copy_c_path(
+    dst: *mut ::core::ffi::c_char,
+    cap: usize,
+    src: *const ::core::ffi::c_char,
+) -> bool {
+    if src.is_null() {
+        return false;
+    }
+    let n = snprintf(
+        dst,
+        cap as size_t,
+        b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+        src,
+    );
+    pitex_preview_engine::c_printf_fits(n, cap)
+}
+unsafe fn join_c_path(
+    dst: *mut ::core::ffi::c_char,
+    cap: usize,
+    prefix: *const ::core::ffi::c_char,
+    suffix: *const ::core::ffi::c_char,
+) -> bool {
+    if prefix.is_null() || suffix.is_null() {
+        return false;
+    }
+    let n = snprintf(
+        dst,
+        cap as size_t,
+        b"%s%s\0" as *const u8 as *const ::core::ffi::c_char,
+        prefix,
+        suffix,
+    );
+    pitex_preview_engine::c_printf_fits(n, cap)
 }
 unsafe extern "C" fn input_as_txp(mut h: *mut ttbc_input_handle_t) -> *mut txp_input {
     if texpresso.is_null() {
@@ -618,6 +657,7 @@ pub unsafe extern "C" fn ttstub_input_open(
         print_backtrace();
         abort();
     }
+    let last_open_cap: usize = ::core::mem::size_of_val(&*(&raw const last_open));
     if !texpresso.is_null()
         && format as ::core::ffi::c_uint
             == TTBC_FILE_FORMAT_FORMAT as ::core::ffi::c_int as ::core::ffi::c_uint
@@ -635,7 +675,14 @@ pub unsafe extern "C" fn ttstub_input_open(
         if f.is_null() {
             return ::core::ptr::null_mut::<ttbc_input_handle_t>();
         }
-        strcpy(&raw mut last_open as *mut ::core::ffi::c_char, cached);
+        if !copy_c_path(
+            &raw mut last_open as *mut ::core::ffi::c_char,
+            last_open_cap,
+            cached,
+        ) {
+            fclose(f);
+            return ::core::ptr::null_mut::<ttbc_input_handle_t>();
+        }
         let mut input: *mut txp_input_file = calloc(
             1 as size_t,
             ::core::mem::size_of::<txp_input_file>() as size_t,
@@ -657,8 +704,16 @@ pub unsafe extern "C" fn ttstub_input_open(
             TXP_READ,
         );
         if !ipath.is_null() {
-            strcpy(&raw mut last_open as *mut ::core::ffi::c_char, ipath);
+            let fits = copy_c_path(
+                &raw mut last_open as *mut ::core::ffi::c_char,
+                last_open_cap,
+                ipath,
+            );
             free(ipath as *mut ::core::ffi::c_void);
+            if !fits {
+                txp_close(texpresso, id);
+                return ::core::ptr::null_mut::<ttbc_input_handle_t>();
+            }
             let mut input_0: *mut txp_input = calloc(
                 1 as size_t,
                 ::core::mem::size_of::<txp_input>() as size_t,
@@ -685,6 +740,7 @@ pub unsafe extern "C" fn ttstub_input_open(
     >();
     let mut len: size_t = 0 as size_t;
     let mut tmp: [::core::ffi::c_char; 4097] = [0; 4097];
+    let tmp_cap: usize = ::core::mem::size_of_val(&tmp);
     if f_0.is_null()
         && format as ::core::ffi::c_uint
             == TTBC_FILE_FORMAT_FORMAT as ::core::ffi::c_int as ::core::ffi::c_uint
@@ -698,43 +754,71 @@ pub unsafe extern "C" fn ttstub_input_open(
         }
     }
     if !f_0.is_null() {
-        strcpy(&raw mut last_open as *mut ::core::ffi::c_char, path);
+        if !copy_c_path(
+            &raw mut last_open as *mut ::core::ffi::c_char,
+            last_open_cap,
+            path,
+        ) {
+            fclose(f_0);
+            return ::core::ptr::null_mut::<ttbc_input_handle_t>();
+        }
     }
     if f_0.is_null() {
         let mut exts: *mut *const ::core::ffi::c_char = format_extensions(format);
         while f_0.is_null() && !(*exts).is_null() {
-            strcpy(&raw mut tmp as *mut ::core::ffi::c_char, path);
-            strcat(&raw mut tmp as *mut ::core::ffi::c_char, *exts);
-            f_0 = fopen(
+            if join_c_path(
                 &raw mut tmp as *mut ::core::ffi::c_char,
-                b"rb\0" as *const u8 as *const ::core::ffi::c_char,
-            ) as *mut FILE;
-            if !f_0.is_null() {
-                strcpy(
-                    &raw mut last_open as *mut ::core::ffi::c_char,
+                tmp_cap,
+                path,
+                *exts,
+            ) {
+                f_0 = fopen(
                     &raw mut tmp as *mut ::core::ffi::c_char,
-                );
+                    b"rb\0" as *const u8 as *const ::core::ffi::c_char,
+                ) as *mut FILE;
+                if !f_0.is_null()
+                    && !copy_c_path(
+                        &raw mut last_open as *mut ::core::ffi::c_char,
+                        last_open_cap,
+                        &raw mut tmp as *mut ::core::ffi::c_char,
+                    )
+                {
+                    fclose(f_0);
+                    f_0 = ::core::ptr::null_mut::<FILE>();
+                }
             }
             exts = exts.offset(1);
         }
     }
     if f_0.is_null() {
-        let mut tlpath: *const ::core::ffi::c_char = texlive_file_path(
+        let mut tlpath: *const ::core::ffi::c_char = texlive_file_path_for_format(
             path,
             dependency_tape,
+            format,
         );
         let mut exts_0: *mut *const ::core::ffi::c_char = format_extensions(format);
         while tlpath.is_null() && !(*exts_0).is_null() {
-            strcpy(&raw mut tmp as *mut ::core::ffi::c_char, path);
-            strcat(&raw mut tmp as *mut ::core::ffi::c_char, *exts_0);
-            tlpath = texlive_file_path(
+            if join_c_path(
                 &raw mut tmp as *mut ::core::ffi::c_char,
-                dependency_tape,
-            );
+                tmp_cap,
+                path,
+                *exts_0,
+            ) {
+                tlpath = texlive_file_path_for_format(
+                    &raw mut tmp as *mut ::core::ffi::c_char,
+                    dependency_tape,
+                    format,
+                );
+            }
             exts_0 = exts_0.offset(1);
         }
-        if !tlpath.is_null() {
-            strcpy(&raw mut last_open as *mut ::core::ffi::c_char, tlpath);
+        if !tlpath.is_null()
+            && copy_c_path(
+                &raw mut last_open as *mut ::core::ffi::c_char,
+                last_open_cap,
+                tlpath,
+            )
+        {
             f_0 = fopen(tlpath, b"rb\0" as *const u8 as *const ::core::ffi::c_char)
                 as *mut FILE;
         }
@@ -1228,7 +1312,11 @@ pub unsafe extern "C" fn ttstub_output_close(
     mut handle: *mut ttbc_output_handle_t,
 ) -> ::core::ffi::c_int {
     if !texpresso.is_null() {
-        txp_close(texpresso, output_as_txp(handle));
+        let id: txp_file_id = output_as_txp(handle);
+        txp_close(texpresso, id);
+        if id != -(1 as txp_file_id) {
+            release_id(id);
+        }
         return 0 as ::core::ffi::c_int;
     }
     let mut f: *mut FILE = output_as_file(handle);
@@ -1313,6 +1401,9 @@ pub unsafe extern "C" fn ttstub_output_open(
         }
         if *p == 0 {
             path = format_path(path);
+            if path.is_null() {
+                return ::core::ptr::null_mut::<ttbc_output_handle_t>();
+            }
         }
     }
     return file_as_output(
@@ -1409,10 +1500,15 @@ pub unsafe extern "C" fn ttstub_fprintf(
         format,
         ap.clone(),
     );
+    if len < 0 as ::core::ffi::c_int {
+        return -(1 as ::core::ffi::c_int);
+    }
+    let write_len: size_t = ((FORMAT_BUF_SIZE - 1 as ::core::ffi::c_int) as size_t)
+        .min(len as size_t);
     return ttstub_output_write(
         handle,
         &raw mut format_buf as *mut ::core::ffi::c_char,
-        len as size_t,
+        write_len,
     ) as ::core::ffi::c_int;
 }
 #[no_mangle]
@@ -1532,15 +1628,21 @@ unsafe extern "C" fn diag_vprintf(
     mut format: *const ::core::ffi::c_char,
     mut ap: ::core::ffi::VaList,
 ) {
+    let len: ::core::ffi::c_int = vsnprintf(
+        &raw mut format_buf as *mut ::core::ffi::c_char,
+        FORMAT_BUF_SIZE as size_t,
+        format,
+        ap.clone(),
+    );
+    if len < 0 as ::core::ffi::c_int {
+        return;
+    }
+    let write_len: size_t = ((FORMAT_BUF_SIZE - 1 as ::core::ffi::c_int) as size_t)
+        .min(len as size_t);
     diag_write(
         diag,
         &raw mut format_buf as *mut ::core::ffi::c_char,
-        vsnprintf(
-            &raw mut format_buf as *mut ::core::ffi::c_char,
-            FORMAT_BUF_SIZE as size_t,
-            format,
-            ap.clone(),
-        ) as ssize_t,
+        write_len as ssize_t,
     );
 }
 #[no_mangle]
@@ -2037,5 +2139,56 @@ pub fn main() {
                 args_ptrs.as_mut_ptr() as *mut *mut ::core::ffi::c_char,
             ) as i32,
         )
+    }
+}
+
+#[cfg(test)]
+mod io_safety_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn alloc_and_release_id_cover_all_1024_slots_and_recycle() {
+        unsafe {
+            allocated = [0; 16];
+            for _ in 0..2 {
+                let mut ids = Vec::with_capacity(1024);
+                for _ in 0..1024 {
+                    let id = next_id();
+                    alloc_id(id);
+                    ids.push(id);
+                }
+                for id in ids {
+                    release_id(id);
+                }
+                assert_eq!(allocated, [0; 16]);
+            }
+        }
+    }
+
+    #[test]
+    fn input_open_rejects_overlong_path_and_fprintf_clamps_output() {
+        unsafe {
+            let cap = ::core::mem::size_of_val(&*(&raw const last_open));
+            let long_path = CString::new("a".repeat(cap + 128)).unwrap();
+            assert!(ttstub_input_open(long_path.as_ptr(), TTBC_FILE_FORMAT_TEX, 0).is_null());
+
+            let out_path = std::env::temp_dir().join(format!("pitex-fprintf-test-{}.txt", std::process::id()));
+            let c_out = CString::new(out_path.to_str().unwrap()).unwrap();
+            let handle = ttstub_output_open(c_out.as_ptr(), 0);
+            assert!(!handle.is_null());
+            let big = CString::new("x".repeat(FORMAT_BUF_SIZE as usize + 512)).unwrap();
+            let written = ttstub_fprintf(
+                handle,
+                b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+                big.as_ptr(),
+            );
+            assert_eq!(written, FORMAT_BUF_SIZE - 1);
+            assert_eq!(ttstub_output_close(handle), 0);
+            let contents = std::fs::read(&out_path).unwrap();
+            assert_eq!(contents.len(), (FORMAT_BUF_SIZE - 1) as usize);
+            assert!(contents.iter().all(|&b| b == b'x'));
+            let _ = std::fs::remove_file(&out_path);
+        }
     }
 }

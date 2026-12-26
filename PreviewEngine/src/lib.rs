@@ -19,7 +19,9 @@ fn wants_pdflatex(requested: Option<&str>, source: &[u8]) -> bool {
 
 /// `% !TEX program = x` or `% !TEX TS-program = x` among the leading comment lines.
 fn magic_program(source: &[u8]) -> Option<String> {
-    for line in String::from_utf8_lossy(source).lines() {
+    let text = String::from_utf8_lossy(source);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    for line in text.lines() {
         let line = line.trim().to_ascii_lowercase();
         if line.is_empty() {
             continue;
@@ -70,6 +72,9 @@ mod format_tests {
         assert_eq!(magic_program(b"% !TeX TS-program = XeLaTeX\n").as_deref(), Some("xelatex"));
         assert_eq!(magic_program(b"\n% intro\n% !TEX encoding = UTF-8\n% !TEX program = pdflatex\n").as_deref(), Some("pdflatex"));
         assert_eq!(magic_program(b"\\documentclass{article}\n% !TEX program = pdflatex\n"), None);
+        assert_eq!(magic_program(b"\xef\xbb\xbf% !TEX program = pdflatex\n\\documentclass{article}\n").as_deref(), Some("pdflatex"));
+        assert_eq!(magic_program(b"\xef\xbb\xbf\n% !TeX TS-program = pdflatex\n").as_deref(), Some("pdflatex"));
+        assert!(wants_pdflatex(None, b"\xef\xbb\xbf% !TEX program = pdflatex\n\\documentclass{article}\n"));
     }
 }
 

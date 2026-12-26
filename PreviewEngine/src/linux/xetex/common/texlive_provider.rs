@@ -546,6 +546,7 @@ pub static mut table: table = table {
     },
 };
 const LS_R_ENV: &str = "PITEX_PREVIEW_LS_R";
+const SEARCH_ENV: &str = "PITEX_PREVIEW_SEARCH";
 const CACHE_ENV: &str = "PITEX_PREVIEW_CACHE";
 const _: () = assert!(
     ::core::mem::size_of::<cell>() == 16 && ::core::mem::align_of::<cell>() == 8
@@ -561,6 +562,12 @@ unsafe fn install_mapped(mapped: pitex_preview_engine::lsr_cache::MappedLsrCache
         std::env::set_var(
             LS_R_ENV,
             <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&mapped.lsr_env),
+        );
+    }
+    if std::env::var_os(SEARCH_ENV).is_none() && !mapped.search.is_empty() {
+        std::env::set_var(
+            SEARCH_ENV,
+            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&mapped.search),
         );
     }
     user_trees = Some(pitex_preview_engine::lsr_cache::UserTrees::read(&mapped.search));
@@ -597,10 +604,31 @@ pub unsafe fn texlive_user_file(name: &std::ffi::CStr, extension: Option<&str>) 
     })?;
     std::ffi::CString::new(std::os::unix::ffi::OsStringExt::into_vec(found.into_os_string())).ok()
 }
+/// A file in TEXINPUTS / format path segments that precede `.` (CWD).
+pub unsafe fn texlive_user_file_before_cwd(name: &std::ffi::CStr, extension: Option<&str>) -> Option<std::ffi::CString> {
+    if !list_texlive_files() {
+        return None;
+    }
+    let trees = (*(&raw const user_trees)).as_ref()?;
+    let found = trees.find_before_cwd(name.to_bytes(), extension, || {
+        let path = find(&raw mut table, name.as_ptr());
+        (!path.is_null()).then(|| {
+            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(std::ffi::CStr::from_ptr(path).to_bytes()).into()
+        })
+    })?;
+    std::ffi::CString::new(std::os::unix::ffi::OsStringExt::into_vec(found.into_os_string())).ok()
+}
 /// The path of `name` in any TeX tree, in kpathsea's order.
 pub unsafe fn texlive_search(name: &std::ffi::CStr) -> Option<std::ffi::CString> {
     texlive_user_file(name, None).or_else(|| {
         let path = texlive_file_path(name.as_ptr(), ::core::ptr::null_mut::<FILE>());
+        (!path.is_null()).then(|| std::ffi::CStr::from_ptr(path).to_owned())
+    })
+}
+/// The path of `name` searched under `TEXINPUTS` (for TeX-format files like `.cmap`/`.enc`).
+pub unsafe fn texlive_search_tex(name: &std::ffi::CStr) -> Option<std::ffi::CString> {
+    texlive_user_file(name, Some("tex")).or_else(|| {
+        let path = texlive_file_path_for_format(name.as_ptr(), ::core::ptr::null_mut::<FILE>(), 26);
         (!path.is_null()).then(|| std::ffi::CStr::from_ptr(path).to_owned())
     })
 }
@@ -623,13 +651,18 @@ pub unsafe fn texlive_refresh() -> bool {
     let previous = table;
     let previous_trees = (*(&raw mut user_trees)).take();
     let list = lsr_paths();
+    let previous_search = std::env::var_os(SEARCH_ENV);
     std::env::remove_var(LS_R_ENV);
+    std::env::remove_var(SEARCH_ENV);
     loaded = 0 as ::core::ffi::c_int;
     if !list_texlive_files() {
         table = previous;
         user_trees = previous_trees;
         loaded = 1 as ::core::ffi::c_int;
         std::env::set_var(LS_R_ENV, <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&list));
+        if let Some(search) = previous_search {
+            std::env::set_var(SEARCH_ENV, search);
+        }
         return false;
     }
     // The new list can name other trees.
@@ -645,6 +678,7 @@ unsafe extern "C" fn list_texlive_files() -> bool {
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
     let env_list = std::env::var_os(LS_R_ENV);
+    let env_search = std::env::var_os(SEARCH_ENV).filter(|v| !v.is_empty());
     if let Some(ref dir) = cache_dir {
         let expected = env_list
             .as_deref()
@@ -666,12 +700,10 @@ unsafe extern "C" fn list_texlive_files() -> bool {
     let mut can_cache: bool = true;
     // The driver exports the ls-R list it found, so the engine it starts skips
     // a second kpsewhich run (about 0.1 s) per process launch.
-    if let Some(list) = env_list {
-        if let Some(search) = std::env::var_os("PITEX_PREVIEW_SEARCH") {
-            user_trees = Some(pitex_preview_engine::lsr_cache::UserTrees::read(
-                std::os::unix::ffi::OsStrExt::as_bytes(search.as_os_str()),
-            ));
-        }
+    if let (Some(list), Some(search)) = (env_list, env_search) {
+        user_trees = Some(pitex_preview_engine::lsr_cache::UserTrees::read(
+            std::os::unix::ffi::OsStrExt::as_bytes(search.as_os_str()),
+        ));
         for path in std::os::unix::ffi::OsStrExt::as_bytes(list.as_os_str()).split(|&c| c == b'\n') {
             if let Ok(cpath) = std::ffi::CString::new(path) {
                 if !cpath.as_bytes().is_empty() {
@@ -744,7 +776,7 @@ unsafe extern "C" fn list_texlive_files() -> bool {
         let Some(search) = search else { return false };
         loaded = 1 as ::core::ffi::c_int;
         std::env::set_var(LS_R_ENV, <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&found));
-        std::env::set_var("PITEX_PREVIEW_SEARCH", <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&search));
+        std::env::set_var(SEARCH_ENV, <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&search));
         if can_cache {
             if let Some(ref dir) = cache_dir {
                 let cells = std::slice::from_raw_parts(
@@ -808,10 +840,33 @@ unsafe extern "C" fn stat_path(
         *mtime = -(1 as ::core::ffi::c_int);
     };
 }
+fn format_for_ttbc(format: ::core::ffi::c_uint) -> Option<&'static str> {
+    match format {
+        1 => Some("pk"),
+        3 => Some("tfm"),
+        4 => Some("afm"),
+        6 => Some("bib"),
+        7 => Some("bst"),
+        11 => Some("map"),
+        20 => Some("ofm"),
+        23 => Some("ovf"),
+        25 | 26 | 59 => Some("tex"),
+        30 => Some("pro"),
+        32 => Some("pfb"),
+        33 => Some("vf"),
+        36 => Some("ttf"),
+        44 => Some("enc"),
+        45 => Some("cmap"),
+        46 => Some("sfd"),
+        47 => Some("otf"),
+        _ => None,
+    }
+}
 #[no_mangle]
-pub unsafe extern "C" fn texlive_file_path(
+pub unsafe extern "C" fn texlive_file_path_for_format(
     mut name: *const ::core::ffi::c_char,
     mut record_dependency: *mut FILE,
+    mut format: ::core::ffi::c_uint,
 ) -> *const ::core::ffi::c_char {
     if !list_texlive_files() {
         fprintf(
@@ -827,7 +882,7 @@ pub unsafe extern "C" fn texlive_file_path(
         if let Some(trees) = (*(&raw const user_trees)).as_ref() {
             use std::os::unix::ffi::OsStrExt;
             let file = std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(path).to_bytes());
-            if !trees.accepts_indexed(std::path::Path::new(file)) {
+            if !trees.accepts_indexed(std::path::Path::new(file), format_for_ttbc(format)) {
                 return ::core::ptr::null();
             }
         }
@@ -845,6 +900,13 @@ pub unsafe extern "C" fn texlive_file_path(
         );
     }
     return path;
+}
+#[no_mangle]
+pub unsafe extern "C" fn texlive_file_path(
+    mut name: *const ::core::ffi::c_char,
+    mut record_dependency: *mut FILE,
+) -> *const ::core::ffi::c_char {
+    return texlive_file_path_for_format(name, record_dependency, 0 as ::core::ffi::c_uint);
 }
 #[no_mangle]
 pub unsafe extern "C" fn texlive_check_dependencies(mut record: *mut FILE) -> bool {

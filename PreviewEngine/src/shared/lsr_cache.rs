@@ -82,17 +82,24 @@ mod unix {
     }
 
     fn is_tex_env_key(key: &[u8]) -> bool {
+        if key == b"TEXPRESSO_FD" {
+            return false;
+        }
+        let base = key.split(|&b| b == b'_' || b == b'.').next().unwrap_or(key);
         key == b"PATH"
             || key == b"HOME"
-            || key == b"WEB2C"
-            || key == b"VARTEXFONTS"
-            || key == b"OSFONTDIR"
+            || base == b"WEB2C"
+            || base == b"VARTEXFONTS"
+            || base == b"OSFONTDIR"
+            || base == b"SYSTEXMF"
             || key.starts_with(b"TEX")
             || key.starts_with(b"KPSE")
+            || base.ends_with(b"FONTS")
+            || base.ends_with(b"INPUTS")
             || key.ends_with(b"FONTS")
             || key.ends_with(b"INPUTS")
             || key == b"MAKETEX_MODE"
-            || key == b"PSHEADERS"
+            || base == b"PSHEADERS"
             || key.starts_with(b"SELFAUTO")
     }
 
@@ -273,15 +280,15 @@ mod unix {
         mapped.search = bytes.get(off..off.checked_add(search_len)?)?.to_vec();
         off += search_len;
 
+        if env_hash != current_env_hash() {
+            return None;
+        }
         let expected_list: Option<Vec<&[u8]>> = expected_lsr_env.map(|raw| {
             raw.split(|&b| b == b'\n')
                 .filter(|s| !s.is_empty())
                 .collect()
         });
         if expected_list.is_none() {
-            if env_hash != current_env_hash() {
-                return None;
-            }
             let kpse = resolve_kpsewhich()?;
             if kpse.as_os_str().as_bytes() != kpse_path_bytes {
                 return None;
@@ -524,9 +531,10 @@ mod unix {
             let at = name.iter().rposition(|&byte| byte == b'/').map_or(0, |slash| slash + 1);
             let (folder, base) = (Path::new(OsStr::from_bytes(&name[..at])), &name[at..]);
             let matches = |path: &Path| {
-                path.file_name().is_some_and(|found| found.as_bytes().eq_ignore_ascii_case(base))
-                    && path.parent().is_some_and(|parent| parent.ends_with(folder))
-                    && path.is_file()
+                path.strip_prefix(&self.root).ok().is_some_and(|relative| {
+                    relative.file_name().is_some_and(|found| found.as_bytes().eq_ignore_ascii_case(base))
+                        && relative.parent().is_some_and(|parent| parent.ends_with(folder))
+                }) && path.is_file()
             };
             if !self.recursive {
                 let entries = fs::read_dir(self.root.join(folder)).ok()?;
@@ -548,6 +556,11 @@ mod unix {
         ("pk", "PKFONTS"), (".pro", "TEXPSHEADERS"),
     ];
 
+    /// Sentinel path element placed between variables in `index_command`.
+    /// Wrapped in colons so kpathsea does not distribute brace expansion across it,
+    /// and distinct from kpathsea syntax (`!!`) that can legitimately appear in `TEXINPUTS`.
+    const FORMAT_SEP: &str = "\x1fPITEX_FMT\x1f";
+
     fn kpse_args() -> [&'static str; 2] {
         match crate::select_program(None) {
             "pdflatex" => ["-engine=pdftex", "-progname=pdflatex"],
@@ -557,8 +570,9 @@ mod unix {
 
     pub fn index_command() -> CString {
         let variables = FORMATS.iter().map(|(_, var)| format!("${var}")).collect::<Vec<_>>();
+        let joined = variables.join(&format!(":{FORMAT_SEP}:"));
         CString::new(format!("kpsewhich --all {} -expand-braces='{}' ls-R",
-            kpse_args().join(" "), variables.join(":!!:"))).unwrap()
+            kpse_args().join(" "), joined)).unwrap()
     }
 
     /// An empty path component asks kpathsea to splice in the default path.
@@ -569,7 +583,7 @@ mod unix {
         for (format, _) in FORMATS {
             let mut parts = Vec::new();
             for part in raw.by_ref() {
-                if part == b"!!" { break; }
+                if part == FORMAT_SEP.as_bytes() { break; }
                 parts.push(part);
             }
             if parts.is_empty() { return None; }
@@ -585,9 +599,20 @@ mod unix {
         }
         // Building the format still needs the distribution's own directory
         // order when the document replaces TEXINPUTS, e.g. for fonttext.cfg.
-        if std::env::var_os("TEXINPUTS").is_some() {
+        let prog_texinputs = match crate::select_program(None) {
+            "pdflatex" => "TEXINPUTS_pdflatex",
+            _ => "TEXINPUTS_xelatex",
+        };
+        if std::env::var_os("TEXINPUTS").is_some()
+            || std::env::var_os(prog_texinputs).is_some()
+        {
             let result = std::process::Command::new("kpsewhich")
-                .args(kpse_args()).arg("--show-path=tex").env_remove("TEXINPUTS").output().ok()?;
+                .args(kpse_args())
+                .arg("--show-path=tex")
+                .env_remove("TEXINPUTS")
+                .env_remove(prog_texinputs)
+                .output()
+                .ok()?;
             if !result.status.success() { return None; }
             paths.extend_from_slice(&result.stdout);
         }
@@ -607,8 +632,14 @@ mod unix {
         }
     }
 
+    struct FormatPath {
+        dirs: Vec<SearchDir>,
+        /// Number of leading entries in `dirs` that appear ahead of `.` (CWD).
+        before_cwd: usize,
+    }
+
     pub struct UserTrees {
-        paths: HashMap<&'static str, Vec<SearchDir>>,
+        paths: HashMap<&'static str, FormatPath>,
         format_dirs: Vec<SearchDir>,
     }
 
@@ -616,11 +647,19 @@ mod unix {
         pub fn read(search: &[u8]) -> Self {
             let directories = |line: &[u8]| {
                 let mut folders = Vec::new();
+                let mut before_cwd: Option<usize> = None;
                 for item in line.split(|&c| c == b':') {
                     let mut path = item.strip_prefix(b"!!").unwrap_or(item);
                     while path.len() > 1 && path.ends_with(b"/") { path = &path[..path.len() - 1]; }
                     let recursive = item.ends_with(b"//");
-                    if path.is_empty() || path == b"." && !recursive { continue; }
+                    if path.is_empty() { continue; }
+                    if path == b"." && !recursive {
+                        before_cwd.get_or_insert(folders.len());
+                        continue;
+                    }
+                    if path == b"." && recursive {
+                        before_cwd.get_or_insert(folders.len());
+                    }
                     folders.push(SearchDir {
                         root: PathBuf::from(OsStr::from_bytes(path)),
                         recursive,
@@ -628,17 +667,20 @@ mod unix {
                         tree: std::cell::OnceCell::new(),
                     });
                 }
-                folders
+                FormatPath {
+                    before_cwd: before_cwd.unwrap_or(folders.len()),
+                    dirs: folders,
+                }
             };
             let mut lines = search.split(|&c| c == b'\n');
             let paths = FORMATS.iter().zip(&mut lines)
                 .map(|((format, _), line)| (format.trim_start_matches('.'), directories(line)))
                 .collect();
-            let format_dirs = lines.next().map(directories).unwrap_or_default();
+            let format_dirs = lines.next().map(|line| directories(line).dirs).unwrap_or_default();
             Self { paths, format_dirs }
         }
 
-        fn format_path(&self, name: &[u8], extension: Option<&str>) -> Option<&[SearchDir]> {
+        fn format_entry(&self, name: &[u8], extension: Option<&str>) -> Option<&FormatPath> {
             let ext = extension.map(|s| s.trim_start_matches('.')).or_else(|| {
                 Path::new(OsStr::from_bytes(name)).extension()?.to_str()
             }).unwrap_or_default().to_ascii_lowercase();
@@ -649,19 +691,30 @@ mod unix {
                 "pfa" => "pfb",
                 _ => &ext,
             };
-            self.paths.get(format).map(Vec::as_slice)
+            self.paths.get(format)
+        }
+
+        fn format_path(&self, name: &[u8], extension: Option<&str>) -> Option<&[SearchDir]> {
+            self.format_entry(name, extension).map(|entry| entry.dirs.as_slice())
+        }
+
+        fn folders_entry(&self, name: &[u8], extension: Option<&str>) -> Option<&FormatPath> {
+            self.format_entry(name, extension)
+                .or_else(|| self.paths.get("tex"))
         }
 
         fn folders(&self, name: &[u8], extension: Option<&str>) -> &[SearchDir] {
-            self.format_path(name, extension)
-                .or_else(|| self.paths.get("tex").map(Vec::as_slice))
+            self.folders_entry(name, extension)
+                .map(|entry| entry.dirs.as_slice())
                 .unwrap_or_default()
         }
 
         /// ls-R covers the whole installation. Only formats whose paths we
         /// know can be filtered here. Other engine resources use their own lookup.
-        pub fn accepts_indexed(&self, path: &Path) -> bool {
-            self.format_path(path.as_os_str().as_bytes(), None)
+        /// When the caller opens a file with an explicit TeX format (e.g., `TTBC_FILE_FORMAT_TEX`),
+        /// pass `Some("tex")` so `.cmap`/`.enc`/`.bib`/`.map` files under `tex/` are accepted.
+        pub fn accepts_indexed(&self, path: &Path, extension: Option<&str>) -> bool {
+            self.format_path(path.as_os_str().as_bytes(), extension)
                 .is_none_or(|folders| folders.iter().any(|dir| dir.contains(path)))
         }
 
@@ -674,6 +727,25 @@ mod unix {
             rank(candidate) < rank(existing)
         }
 
+        /// Searches only directories appearing ahead of `.` (CWD) in kpathsea's path.
+        pub fn find_before_cwd(&self, name: &[u8], extension: Option<&str>, system: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+            if name.is_empty() || [b"/" as &[u8], b"./", b"../"].iter().any(|start| name.starts_with(start)) { return None; }
+            let entry = self.folders_entry(name, extension)?;
+            let prefix = &entry.dirs[..entry.before_cwd];
+            if prefix.is_empty() { return None; }
+            let system = system();
+            for dir in prefix {
+                if let Some(path) = system.as_ref().filter(|path| dir.contains(path) && path.is_file()) {
+                    return Some(path.clone());
+                }
+                if !dir.indexed {
+                    let tree = dir.tree.get_or_init(|| UserTree::read(dir.root.clone(), dir.recursive));
+                    if let Some(path) = tree.find(name) { return Some(path); }
+                }
+            }
+            prefix.iter().filter_map(|dir| dir.tree.get()).find_map(|tree| tree.find_ignoring_case(name))
+        }
+
         /// Return None when the ls-R entry comes first. A disk search only
         /// walks a subtree when kpathsea put // on that particular directory.
         pub fn find(&self, name: &[u8], extension: Option<&str>, system: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
@@ -681,7 +753,7 @@ mod unix {
             let system = system();
             let folders = self.folders(name, extension);
             for dir in folders {
-                if system.as_ref().is_some_and(|path| dir.contains(path)) { return None; }
+                if system.as_ref().is_some_and(|path| dir.contains(path) && (dir.indexed || path.is_file())) { return None; }
                 if !dir.indexed {
                     let tree = dir.tree.get_or_init(|| UserTree::read(dir.root.clone(), dir.recursive));
                     if let Some(path) = tree.find(name) { return Some(path); }
@@ -691,13 +763,13 @@ mod unix {
         }
 
         pub fn refresh(&mut self) {
-            let changed = self.paths.values().flatten()
+            let changed = self.paths.values().flat_map(|entry| &entry.dirs)
                 .filter_map(|dir| dir.tree.get())
                 .flat_map(|tree| &tree.directories)
                 .any(|(path, time)| directory_time(path) != *time);
             if changed {
                 // A recursive root can overlap several format-specific directories.
-                for dir in self.paths.values_mut().flatten() {
+                for dir in self.paths.values_mut().flat_map(|entry| &mut entry.dirs) {
                     dir.tree.take();
                 }
             }
@@ -792,7 +864,60 @@ mod unix {
             fs::write(&bin_path, &bad_sentinel).unwrap();
             assert!(try_load(&cache, None).is_none());
 
+            // R14L-28: env_hash mismatch must be rejected even when expected_lsr_env matches.
+            let mut bad_env = good.clone();
+            let stored_hash = u64::from_le_bytes(bad_env[48..56].try_into().unwrap());
+            bad_env[48..56].copy_from_slice(&(stored_hash ^ 1).to_le_bytes());
+            fs::write(&bin_path, &bad_env).unwrap();
+            assert!(try_load(&cache, None).is_none());
+            assert!(try_load(&cache, Some(&expected_env)).is_none());
+
             let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn tex_env_keys_cover_program_qualified_vars_and_exclude_ipc_fd() {
+            assert!(is_tex_env_key(b"BIBINPUTS_pdflatex"));
+            assert!(is_tex_env_key(b"BSTINPUTS_pdflatex"));
+            assert!(is_tex_env_key(b"TFMFONTS_pdflatex"));
+            assert!(is_tex_env_key(b"OPENTYPEFONTS_xelatex"));
+            assert!(is_tex_env_key(b"ENCFONTS_xelatex"));
+            assert!(is_tex_env_key(b"PSHEADERS_pdflatex"));
+            assert!(is_tex_env_key(b"TEXINPUTS_pdflatex"));
+            assert!(!is_tex_env_key(b"TEXPRESSO_FD"));
+            assert!(!is_tex_env_key(b"PITEX_PREVIEW_LS_R"));
+            assert!(!is_tex_env_key(b"PITEX_PREVIEW_SEARCH"));
+            assert!(!is_tex_env_key(b"UNRELATED_VAR"));
+        }
+
+        #[test]
+        fn expand_defaults_handles_bare_bang_bang_without_shifting_formats() {
+            if resolve_kpsewhich().is_none() {
+                return;
+            }
+            let sep = format!(":{FORMAT_SEP}:");
+            let mut raw = String::from("/dir_a:!!:/dir_b");
+            for (idx, _) in FORMATS.iter().enumerate().skip(1) {
+                raw.push_str(&sep);
+                raw.push_str(&format!("/fmt{idx}"));
+            }
+            let expanded = expand_defaults(raw.as_bytes()).expect("expand_defaults succeeds");
+            let lines: Vec<&[u8]> = expanded.split(|&b| b == b'\n').collect();
+            assert!(lines.len() >= FORMATS.len());
+            assert_eq!(lines[0], b"/dir_a:!!:/dir_b");
+            assert_eq!(lines[1], b"/fmt1");
+            assert_eq!(lines[FORMATS.len() - 1], format!("/fmt{}", FORMATS.len() - 1).as_bytes());
+
+            // Bare `!!:` at the start of TEXINPUTS also expands without failing.
+            let mut bang_raw = String::from("!!:");
+            for (idx, _) in FORMATS.iter().enumerate().skip(1) {
+                bang_raw.push_str(&sep);
+                bang_raw.push_str(&format!("/fmt{idx}"));
+            }
+            let expanded = expand_defaults(bang_raw.as_bytes()).expect("bare !!: expands");
+            let lines: Vec<&[u8]> = expanded.split(|&b| b == b'\n').collect();
+            assert!(lines.len() >= FORMATS.len());
+            assert_eq!(lines[1], b"/fmt1");
         }
     }
 }

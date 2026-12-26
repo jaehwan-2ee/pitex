@@ -510,12 +510,13 @@ unsafe extern "C" fn write_all(
         let mut n: ::core::ffi::c_int =
             write(fd, buf as *const ::core::ffi::c_void, size as size_t) as ::core::ffi::c_int;
         if n == -(1 as ::core::ffi::c_int) {
-            if *__error() == EINTR {
+            let err: ::core::ffi::c_int = *__error();
+            if err == EINTR {
                 continue;
             }
             perror(b"sprotocol.c write_all\0" as *const u8 as *const ::core::ffi::c_char);
             print_backtrace();
-            if *__error() == ECONNRESET {
+            if err == ECONNRESET || err == libc::EPIPE {
                 return;
             }
         }
@@ -1260,4 +1261,31 @@ pub unsafe extern "C" fn channel_get_buffer(
         resize_buf(t);
     }
     return (*t).buf as *mut ::core::ffi::c_void;
+}
+
+#[cfg(test)]
+mod sprotocol_tests {
+    use super::*;
+
+    #[test]
+    fn write_all_and_handshake_handle_epipe_without_aborting() {
+        unsafe {
+            let mut fds: [::core::ffi::c_int; 2] = [-1, -1];
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()),
+                0
+            );
+            libc::close(fds[1]);
+            // Writing to a peer-closed Unix socket returns EPIPE when SIGPIPE is ignored.
+            write_all(
+                fds[0],
+                b"TEXPRESSOS01\0" as *const u8 as *const ::core::ffi::c_char,
+                12,
+            );
+            let c = channel_new();
+            assert!(!channel_handshake(c, fds[0]));
+            channel_free(c);
+            libc::close(fds[0]);
+        }
+    }
 }
