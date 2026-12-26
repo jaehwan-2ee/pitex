@@ -324,8 +324,9 @@ enum WorkspaceModel {
             "common/readme.tex": "Shared\n",
         ])
         let paper = sibling.appendingPathComponent("paper")
-        for pwd in [paper.path, "/device/paper"] {
-            try "PWD \(pwd)\nINPUT main.tex\nINPUT ../common/readme.tex\nOUTPUT main.pdf\n"
+        for (pwd, input) in [(paper.path, "../common/readme.tex"), ("/device/paper", "../common/readme.tex"),
+                             ("/device/paper", "/device/common/readme.tex")] {
+            try "PWD \(pwd)\nINPUT main.tex\nINPUT \(input)\nINPUT /device-other/notes.tex\nOUTPUT main.pdf\n"
                 .write(to: paper.appendingPathComponent("main.fls"), atomically: true, encoding: .utf8)
             let names = inputs(sibling, "paper/main.tex", onDevice: pwd != paper.path).files
             let bundle = try SubmissionBundle.bundleEntries(root: sibling, main: paper.appendingPathComponent("main.tex"),

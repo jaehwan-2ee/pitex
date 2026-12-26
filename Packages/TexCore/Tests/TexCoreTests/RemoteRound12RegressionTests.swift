@@ -297,7 +297,7 @@ final class RemoteRound12RegressionTests: XCTestCase {
     }
 
     func testFailedMetadataOrHashReadCannotLeaveASurvivingFileSynced() async throws {
-        for tool in ["stat", "sha256sum"] {
+        for tool in ["find", "stat", "sha256sum"] {
             let fixture = try Fixture()
             defer { fixture.cleanup() }
             try put("v1", "main.tex", in: fixture.remote)
