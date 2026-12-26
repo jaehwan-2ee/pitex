@@ -4,6 +4,7 @@
 // the reason it cannot run there. Selection follows libtest: a test runs when a
 // filter is a substring of its path (`module::test`), or equals it with --exact.
 // Usage: node Tools/check-ignored-tests.mjs [--root DIR]
+import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -99,7 +100,7 @@ function ignoredTests() {
   return tests;
 }
 
-// [{pkg, target, filters, exact}] for each `--ignored` command in pull-request workflows.
+// [{pkg, target, filters, skips, exact}] for each `--ignored` command in pull-request workflows.
 function selectors() {
   const out = [];
   for (const file of walk('.github/workflows').filter((f) => /\.ya?ml$/.test(f))) {
@@ -115,42 +116,58 @@ function selectors() {
         if (loop) commands = commands.flatMap((c) => loop[1].trim().split(/\s+/).map((value) => c.replace(new RegExp(`\\$\\{?${v}\\}?`, 'g'), value)));
       }
       for (const command of commands) {
-        const tokens = command.replace(/["']/g, '').trim().split(/\s+/);
-        const cargo = tokens.findIndex((t, i) => t === 'cargo' && tokens[i + 1] === 'test');
-        // A test binary started directly (e.g. under gdb) is matched by filters alone.
-        const args = cargo >= 0 ? tokens.slice(cargo + 2) : tokens.slice(tokens.indexOf('--ignored') - 1);
-        let pkg = null, target = null, exact = false, after = cargo < 0;
-        const filters = [];
-        for (let i = 0; i < args.length; i++) {
-          const t = args[i];
-          if (t === '--') after = true;
-          else if (['&&', '||', '|', ';', '2>&1', '>'].includes(t)) break;
-          else if (t === '--exact') exact = true;
-          else if (!after && (t === '-p' || t === '--package')) pkg = args[++i];
-          else if (!after && /^(?:--package=|-p)\S/.test(t)) pkg = t.replace(/^(?:--package=|-p)/, '');
-          else if (!after && t === '--manifest-path') {
-            const manifest = args[++i].replace(/^(\.\.\/)+/, '');
-            const name = existsSync(join(ROOT, manifest)) && /^\[package\][^[]*?^name\s*=\s*"([^"]+)"/ms.exec(read(manifest));
-            if (name) pkg ??= name[1];
-          } else if (!after && t === '--lib') target = 'lib';
-          else if (!after && t === '--test') target = `test:${args[++i]}`;
-          else if (!after && ['--features', '-F', '--exclude', '-j', '--jobs', '--bin', '--target', '--profile'].includes(t)) i++;
-          else if (after && t === '--skip') i++;
-          else if (!t.startsWith('-') && !/^\w+=/.test(t)) filters.push(t);
-        }
-        out.push({ pkg, target, filters, exact, where: `${file}:${n + 1}` });
+        out.push(selector(command));
       }
     });
   }
   return out;
 }
 
+function selector(command) {
+  const tokens = command.replace(/["']/g, '').trim().split(/\s+/);
+  const cargo = tokens.findIndex((t, i) => t === 'cargo' && tokens[i + 1] === 'test');
+  // A test binary started directly (e.g. under gdb) is matched by filters alone.
+  const args = cargo >= 0 ? tokens.slice(cargo + 2) : tokens.slice(tokens.indexOf('--ignored') - 1);
+  let pkg = null, target = null, exact = false, after = cargo < 0;
+  const filters = [], skips = [];
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i];
+    if (t === '--') after = true;
+    else if (['&&', '||', '|', ';', '2>&1', '>'].includes(t)) break;
+    else if (t === '--exact') exact = true;
+    else if (!after && (t === '-p' || t === '--package')) pkg = args[++i];
+    else if (!after && /^(?:--package=|-p)\S/.test(t)) pkg = t.replace(/^(?:--package=|-p)/, '');
+    else if (!after && t === '--manifest-path') {
+      const manifest = args[++i].replace(/^(\.\.\/)+/, '');
+      const name = existsSync(join(ROOT, manifest)) && /^\[package\][^[]*?^name\s*=\s*"([^"]+)"/ms.exec(read(manifest));
+      if (name) pkg ??= name[1];
+    } else if (!after && t === '--lib') target = 'lib';
+    else if (!after && t === '--test') target = `test:${args[++i]}`;
+    else if (!after && ['--features', '-F', '--exclude', '-j', '--jobs', '--bin', '--target', '--profile'].includes(t)) i++;
+    else if (after && t === '--skip') skips.push(args[++i]);
+    else if (after && t.startsWith('--skip=')) skips.push(t.slice('--skip='.length));
+    else if (!t.startsWith('-') && !/^\w+=/.test(t)) filters.push(t);
+  }
+  return { pkg, target, filters, skips, exact };
+}
+
+function selects(run, test) {
+  const matches = (filter) => run.exact ? test.path === filter : test.path.includes(filter);
+  return (!run.pkg || run.pkg === test.pkg) && (!run.target || run.target === test.target)
+    && (!run.filters.length || run.filters.some(matches)) && !run.skips.some(matches);
+}
+
+const sample = { path: 'editor::keys' };
+const command = 'cargo test editor::keys -- --ignored ';
+assert(!selects(selector(command + '--skip other --skip keys'), sample));
+assert(selects(selector(command + '--exact --skip=keys'), sample));
+assert(!selects(selector(command + '--exact --skip=editor::keys'), sample));
+
 const runs = selectors();
 const missing = [];
 for (const test of ignoredTests()) {
   const key = `${test.pkg} ${test.target} ${test.path}`;
-  const selected = runs.some((r) => (!r.pkg || r.pkg === test.pkg) && (!r.target || r.target === test.target)
-    && (!r.filters.length || r.filters.some((f) => (r.exact ? test.path === f : test.path.includes(f)))));
+  const selected = runs.some((run) => selects(run, test));
   if (selected && MANUAL[key]) missing.push(`${key} (${test.file}): runs in CI, so drop it from MANUAL`);
   else if (!selected && !MANUAL[key]) missing.push(`${key} (${test.file})`);
   delete MANUAL[key];
