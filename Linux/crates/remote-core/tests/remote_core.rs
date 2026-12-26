@@ -2739,6 +2739,74 @@ fn local_shell_client_with_trash(directory: &TempDir, trash_dir: &Path) -> SshCl
     transport(client)
 }
 
+#[cfg(unix)]
+#[test]
+fn trash_and_replace_keep_a_save_that_finishes_while_waiting_for_the_write_gate() {
+    struct FinishingSave(PathBuf);
+    impl MirrorWriteGate for FinishingSave {
+        fn begin_sync_commit(&self) {
+            if self.0.exists() {
+                write(&self.0, "v2");
+            }
+        }
+        fn end_sync_commit(&self) {}
+    }
+
+    for operation in ["trash", "replace", "move"] {
+        let directory = TempDir::new(operation);
+        let remote = directory.join("remote");
+        let trash = directory.join("xdg");
+        std::fs::create_dir_all(&trash).unwrap();
+        write(&remote.join("main.tex"), "v1");
+        write(&remote.join("incoming.tex"), "incoming");
+        let client = local_shell_client_with_trash(&directory, &trash);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+            &directory.join("store"),
+        ).unwrap();
+        let file = mirror.root().join("main.tex");
+        let sync = RemoteSync::new(mirror, client, Some(Arc::new(FinishingSave(file.clone()))));
+        sync.pull().unwrap();
+        let result = match operation {
+            "trash" => sync.trash_entry("main.tex", &no_local_trash),
+            "replace" => sync.trash_replaced_entry("main.tex", &no_local_trash),
+            _ => sync.move_entry("incoming.tex", "main.tex", Some(&no_local_trash)),
+        };
+        assert_eq!(read(&trash.join("Trash/files/main.tex")).as_deref(), Some("v1"));
+        assert_eq!(read(&file).as_deref(), Some("v2"), "{operation}");
+        assert!(result.is_err(), "{operation}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn trash_preserves_excluded_and_non_utf8_entries_in_the_local_trash() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = TempDir::new("trash-native");
+    let remote = directory.join("remote");
+    let trash = directory.join("xdg");
+    std::fs::create_dir_all(&trash).unwrap();
+    write(&remote.join("drafts/old.tex"), "device");
+    let client = local_shell_client_with_trash(&directory, &trash);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    ).unwrap();
+    let drafts = mirror.root().join("drafts");
+    let sync = RemoteSync::new(mirror, client, None);
+    sync.pull().unwrap();
+    let name = std::ffi::OsStr::from_bytes(b"draft-\xff.tex");
+    write(&drafts.join(name), "only draft");
+    write(&drafts.join("venv/notes.tex"), "only notes");
+    let bin = directory.join("local-trash");
+    sync.trash_entry("drafts", &|urls| trash_into(&bin, &Mutex::default(), urls)).unwrap();
+    assert!(!drafts.exists());
+    assert_eq!(read(&bin.join(name)).as_deref(), Some("only draft"));
+    assert_eq!(read(&bin.join("venv/notes.tex")).as_deref(), Some("only notes"));
+    assert_eq!(read(&trash.join("Trash/files/drafts/old.tex")).as_deref(), Some("device"));
+}
+
 /// R6-06: Move to Trash, Rename, Duplicate, and New File must never destroy
 /// text that exists only in the local mirror.
 #[cfg(unix)]
@@ -2935,6 +3003,15 @@ fn an_output_put_back_after_a_failed_build_is_not_an_edit() {
     assert!(sync.push().unwrap().uploaded.is_empty());
     assert_eq!(read(&remote.join("main.pdf")).as_deref(), Some("%PDF-second, partial"));
     assert!(sync.pull().unwrap().downloaded.is_empty(), "the last good PDF stays here");
+    sync.move_entry("main.pdf", "moved.pdf", None).unwrap();
+    assert!(sync.push().unwrap().uploaded.is_empty(), "a rename must carry the rollback");
+    drop(executor);
+    drop(sync);
+    let sync = RemoteSync::new(mirror.clone(), local_shell_client(&directory), None);
+    assert!(sync.pull().unwrap().downloaded.is_empty());
+    assert!(sync.push().unwrap().uploaded.is_empty(), "a restart must retain the rollback");
+    assert_eq!(read(&remote.join("moved.pdf")).as_deref(), Some("%PDF-second, partial"));
+    sync.move_entry("moved.pdf", "main.pdf", None).unwrap();
     write(&remote.join("main.pdf"), "%PDF-third, built in a terminal there");
     let report = sync.pull().unwrap();
     assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
@@ -2942,6 +3019,23 @@ fn an_output_put_back_after_a_failed_build_is_not_an_edit() {
     write(&local_pdf, "%PDF-replaced by hand");
     assert_eq!(sync.push().unwrap().uploaded, ["main.pdf"]);
     assert_eq!(read(&remote.join("main.pdf")).as_deref(), Some("%PDF-replaced by hand"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_damaged_rollback_record_cannot_authorize_overwriting_device_output() {
+    let directory = TempDir::new("damaged-rollback");
+    let remote = directory.join("remote");
+    write(&remote.join("main.pdf"), "%PDF-device");
+    let (mirror, sync) = pulled_mirror(&directory, &remote);
+    drop(sync);
+    write(&mirror.root().join("main.pdf"), "%PDF-restored");
+    write(&mirror.directory.join("replaced-outputs.json"), "{");
+    let reopened = RemoteSync::new(mirror.clone(), local_shell_client(&directory), None);
+    assert_eq!(reopened.pull().unwrap().conflicts, ["main.pdf"]);
+    assert!(reopened.push().unwrap().uploaded.is_empty());
+    assert_eq!(read(&remote.join("main.pdf")).as_deref(), Some("%PDF-device"));
+    assert_eq!(read(&mirror.root().join("main.pdf")).as_deref(), Some("%PDF-restored"));
 }
 
 /// A bibliography corrected by hand again, after a device build wrote over
@@ -3073,6 +3167,25 @@ fn pull_mirrors_empty_remote_folder_and_create_directory_adopts_existing_remote_
     assert!(mirror.root().join("tables").is_dir());
     // Creating it again when already present in the mirror still refuses.
     assert!(sync.create_directory("tables").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_blocking_an_empty_device_folder_makes_the_pull_partial() {
+    let directory = TempDir::new("blocked-empty");
+    let remote = directory.join("remote");
+    std::fs::create_dir_all(remote.join("notes")).unwrap();
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    ).unwrap();
+    write(&mirror.root().join("notes"), "draft");
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    let report = sync.pull().unwrap();
+    assert_eq!(report.failed, ["notes"]);
+    assert!(report.is_partial());
+    assert_eq!(read(&mirror.root().join("notes")).as_deref(), Some("draft"));
 }
 
 /// An empty folder the device removed or renamed leaves the local copy
@@ -3300,13 +3413,31 @@ fn a_file_written_again_during_its_upload_is_not_reported_as_failed() {
     assert_eq!(read(&remote.join("chap.tex")).as_deref(), Some("% DONE: one\n% DONE: two\n"));
 }
 
-/// A file the device rewrites while the pull reads it (a log a job keeps
-/// writing) is not placed and is taken by the next pull; it is no failed
-/// transfer, so the sync is not partial and the project does not look
-/// offline.
 #[cfg(unix)]
 #[test]
-fn a_file_rewritten_while_it_is_read_waits_for_the_next_pull() {
+fn first_pull_reports_a_missing_source_rewritten_during_download() {
+    let directory = TempDir::new("first-pull");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "initial");
+    let arm = directory.join("arm");
+    let client = tearing_client(&directory, &remote, &arm);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    ).unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    write(&arm, "");
+    let first = sync.pull().unwrap();
+    assert!(!mirror.root().join("main.tex").exists());
+    assert!(first.is_partial());
+    assert_eq!(first.failed, ["main.tex"]);
+    assert_eq!(sync.pull().unwrap().downloaded, ["main.tex"]);
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("torn"));
+}
+
+#[cfg(unix)]
+#[test]
+fn pull_reports_partial_failure_on_mid_pull_device_edit() {
     let directory = TempDir::new("r6b-57-torn-partial");
     let remote = directory.join("remote");
     write(&remote.join("main.tex"), "base");
@@ -3324,8 +3455,8 @@ fn a_file_rewritten_while_it_is_read_waits_for_the_next_pull() {
     write(&arm, "");
     let report = sync.pull().unwrap();
     assert!(report.downloaded.is_empty());
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert!(!report.is_partial());
+    assert_eq!(report.failed, ["main.tex"]);
+    assert!(report.is_partial());
     assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("base"));
 
     let report2 = sync.pull().unwrap();

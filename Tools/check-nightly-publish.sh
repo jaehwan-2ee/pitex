@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-work=$(mktemp -d "/tmp/pitex-nightly-publish.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/pitex-nightly-publish.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 export PITEX_TEST_DIR="$work"
@@ -32,7 +32,7 @@ for a in \
   "Pitex-Nightly-${VERSION}-ubuntu24.04-amd64.deb" \
   "Pitex-Nightly-${VERSION}-ubuntu22.04-amd64.deb" \
   "Pitex-Nightly-${VERSION}-windows-amd64.zip" \
-  "Pitex-Nightly-${VERSION}-windows-setup.exe"; do
+  "Pitex-Nightly-${VERSION}-windows-amd64-setup.exe"; do
   echo "artifact $a" > "$work/dist/$a"
 done
 
@@ -80,6 +80,10 @@ if [ "$cmd" = "release view nightly --json assets -q .assets[].name" ]; then
     echo "stale-old-asset.exe"
   fi
   exit 0
+fi
+
+if [[ "$cmd" == "release upload nightly "*nightly.json* && "${FAIL_MANIFEST:-}" = "yes" ]]; then
+  exit 22
 fi
 
 if [[ "$cmd" == "release create nightly"* || "$cmd" == "release edit nightly"* || "$cmd" == "release upload nightly"* || "$cmd" == "release delete-asset nightly"* ]]; then
@@ -169,7 +173,7 @@ run_mode() {
   export PREV_SHA="$prev_sha"
   > "$PITEX_GH_LOG"
   for script in "$work"/run-*.sh; do
-    (cd "$work" && bash "$script")
+    (cd "$work" && bash "$script") || return $?
   done
 }
 
@@ -205,7 +209,7 @@ check_common() {
     "Pitex-Nightly-${VERSION}-ubuntu24.04-amd64.deb" \
     "Pitex-Nightly-${VERSION}-ubuntu22.04-amd64.deb" \
     "Pitex-Nightly-${VERSION}-windows-amd64.zip" \
-    "Pitex-Nightly-${VERSION}-windows-setup.exe"; do
+    "Pitex-Nightly-${VERSION}-windows-amd64-setup.exe"; do
     assert_contains "$work/dist/SHA256SUMS" "$a" "SHA256SUMS missing $a"
   done
 
@@ -238,7 +242,7 @@ check_common() {
 
   # uploads happen before any delete-asset
   local upload_line delete_line
-  upload_line=$(grep -n "release upload" "$PITEX_GH_LOG" | head -1 | cut -d: -f1)
+  upload_line=$(grep -n "release upload.*nightly.json" "$PITEX_GH_LOG" | head -1 | cut -d: -f1)
   delete_line=$(grep -n "release delete-asset" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || echo 9999)
   [ "$upload_line" -lt "$delete_line" ] || { echo "FAIL: upload not before delete" >&2; exit 1; }
 
@@ -287,5 +291,13 @@ if ! grep -qF -- "-f sha=" <<<"$put_line"; then
   echo "FAIL: existing cask PUT should set sha" >&2
   exit 1
 fi
+
+echo "=== failed manifest upload ==="
+status=0
+FAIL_MANIFEST=yes run_mode existing "$SHA" || status=$?
+[ "$status" -eq 22 ] || { echo "FAIL: manifest failure did not stop publication" >&2; exit 1; }
+assert_contains "$PITEX_GH_LOG" "release upload nightly dist/nightly.json" "manifest was attempted"
+assert_count "$PITEX_GH_LOG" "release delete-asset" 0 "failed publication removed a previous download"
+assert_count "$PITEX_GH_LOG" "git/refs" 0 "failed publication advanced the tag"
 
 echo "check-nightly-publish OK"

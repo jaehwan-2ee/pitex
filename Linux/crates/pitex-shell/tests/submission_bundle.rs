@@ -432,6 +432,43 @@ fn run(dir: &Path, tool: &str, args: &[&str]) -> Option<()> {
 }
 
 #[test]
+fn export_rebuilds_an_edited_biber_list_after_the_citation_changes() {
+    if !Command::new("kpsewhich").arg("biblatex.sty").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let document = |key| format!(
+        "\\documentclass{{article}}\n\\usepackage[backend=biber]{{biblatex}}\n\\addbibresource{{refs.bib}}\n\\begin{{document}}\\cite{{{key}}}\\printbibliography\\end{{document}}\n"
+    );
+    let (dir, main) = project("changed-cite", &[
+        ("main.tex", &document("a")),
+        ("refs.bib", "@book{a,author={A. Fox},title={Firsttitle},year={2020}}\n@book{b,author={B. Jay},title={Secondtitle},year={2021}}\n"),
+    ]);
+    let tex = || run(&dir.0, "pdflatex", &["-no-shell-escape", "-interaction=batchmode", "-halt-on-error", "main.tex"]);
+    if tex().is_none() || run(&dir.0, "biber", &["main"]).is_none() {
+        return;
+    }
+    tex().unwrap();
+    let bbl = dir.0.join("main.bbl");
+    let edited = std::fs::read_to_string(&bbl).unwrap().replace("Firsttitle", "Patchedtitle");
+    assert!(edited.contains("Patchedtitle"));
+    std::fs::write(&bbl, &edited).unwrap();
+    let now = std::time::SystemTime::now();
+    for (path, age) in [(dir.0.join("main.blg"), 2), (bbl.clone(), 1)] {
+        std::fs::File::options().write(true).open(path).unwrap()
+            .set_modified(now - std::time::Duration::from_secs(age)).unwrap();
+    }
+    let zip = dir.0.join("out.zip");
+    for (key, title) in [("a", "Patchedtitle"), ("b", "Secondtitle")] {
+        std::fs::write(&main, document(key)).unwrap();
+        tex().unwrap();
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        assert!(String::from_utf8_lossy(&read["main.bbl"]).contains(title));
+        assert_eq!(std::fs::read_to_string(&bbl).unwrap(), edited);
+    }
+}
+
+#[test]
 fn export_rebuilds_a_stale_bbl_with_the_program_that_wrote_it() {
     let bibtex = "\\documentclass{article}\n\\begin{document}\n\\include{sections/ch}\n\\bibliographystyle{plain}\n\\bibliography{bib/refs}\n\\end{document}\n";
     let biber = "\\documentclass{article}\n\\usepackage[backend=biber]{biblatex}\n\\addbibresource{bib/refs.bib}\n\\begin{document}\n\\include{sections/ch}\n\\printbibliography\n\\end{document}\n";

@@ -2559,7 +2559,7 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
     // Files with their age in seconds; the source is 100 and its PDF 50 seconds old.
     type Case<'a> = (&'a str, &'a str, &'a [(&'a str, u64)], String, Option<&'a str>);
     let died = "!  ==> Fatal error occurred, no output PDF file produced!\n".to_string();
-    let cases: [Case; 9] = [
+    let cases: [Case; 12] = [
         ("another document was built", "", &[("supplement.pdf", 0)], written("supplement.pdf"), None),
         ("both are up to date", "", &[("supplement.pdf", 40)], up_to_date("main.pdf") + &up_to_date("supplement.pdf"), None),
         (
@@ -2581,6 +2581,27 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
             Some("paper.pdf"),
         ),
         (
+            "a same-stem chapter read from the recorder working directory changed",
+            "sub/",
+            &[("sub/main.fls", 50), ("ch/main.tex", 10), ("paper.pdf", 0)],
+            written("paper.pdf"),
+            Some("paper.pdf"),
+        ),
+        (
+            "a potentially generated bibliography was only read",
+            "sub/",
+            &[("sub/main.fls", 50), ("sub/main.bbl", 10), ("paper.pdf", 0)],
+            written("paper.pdf"),
+            Some("paper.pdf"),
+        ),
+        (
+            "a rewritten recorder output is not a changed source",
+            "sub/",
+            &[("sub/main.fls", 50), ("ch/main.tex", 100), ("ch/notes.aux", 10), ("paper.pdf", 0)],
+            written("paper.pdf"),
+            None,
+        ),
+        (
             "the new PDF went to another folder",
             "",
             &[("main.tex", 10), ("build/main.pdf", 0)],
@@ -2594,7 +2615,9 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
         for (path, age) in [(source.as_str(), 100), (pdf.as_str(), 50)].iter().chain(files) {
             let file = fixture.root.join(path);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            let text = if path.ends_with(".fls") {
+            let text = if *path == "sub/main.fls" {
+                format!("PWD {}\nINPUT ch/main.tex\nINPUT sub/main.bbl\nINPUT ch/notes.aux\nOUTPUT ch/notes.aux\n", fixture.root.display())
+            } else if path.ends_with(".fls") {
                 "PWD /x\nINPUT ch/a.tex\nOUTPUT main.pdf\n".to_string()
             } else if path.ends_with("main.pdf") && elsewhere.is_none() && folder.is_empty() {
                 "%PDF-main".to_string()
@@ -2605,7 +2628,8 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
             let date = now - std::time::Duration::from_secs(*age);
             std::fs::File::options().write(true).open(&file).unwrap().set_modified(date).unwrap();
         }
-        let target = BuildTarget::new(&fixture.root, source, pdf.clone(), HashSet::from([pdf]), None).unwrap();
+        let potential_outputs = HashSet::from([pdf.clone(), format!("{folder}main.bbl")]);
+        let target = BuildTarget::new(&fixture.root, source, pdf, potential_outputs, None).unwrap();
         let command = LoginShellCommandPlan::new(
             "/bin/sh",
             "make",
@@ -2618,7 +2642,7 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
         let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
         orchestrator.select(target, BuildPipeline::Custom(command)).unwrap();
         let failure = orchestrator.build(BuildID::new("two").unwrap(), EventRecorder::new().handler()).err();
-        let expected = elsewhere.map(|path| format!("Build succeeded, but output was written to {path} instead of main.pdf."));
+        let expected = elsewhere.map(|path| format!("Build succeeded, but output was written to {path} instead of {folder}main.pdf."));
         assert_eq!(failure, expected.map(BuildOrchestratorError::ProcessError), "{name}");
     }
 }

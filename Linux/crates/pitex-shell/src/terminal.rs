@@ -142,6 +142,8 @@ struct Inner {
     /// Shell process running — `send` falls back to an external terminal
     /// when false.
     alive: Cell<bool>,
+    #[cfg(windows)]
+    dialect: Cell<crate::compat::WindowsShell>,
     preedit: RefCell<String>,
     /// Cursor blink phase and active timer (armed only while focused).
     cursor_on: Cell<bool>,
@@ -201,6 +203,8 @@ impl EmbeddedTerminal {
             font: RefCell::new(pango::FontDescription::from_string("Monospace 11")),
             cell: Cell::new(DEFAULT_CELL),
             alive: Cell::new(false),
+            #[cfg(windows)]
+            dialect: Cell::new(crate::compat::WindowsShell::Cmd),
             preedit: RefCell::new(String::new()),
             cursor_on: Cell::new(true),
             blink_source: RefCell::new(None),
@@ -240,12 +244,8 @@ impl EmbeddedTerminal {
     pub fn send(&self, command: &str, dir: Option<&Path>) {
         if !self.inner.alive.get() {
             self.spawn_shell(dir, |_| {});
-            if self.inner.alive.get() {
-                let line = Self::command_in_dir(command, dir);
-                self.inner.session.borrow().write(format!("{line}\r").into_bytes());
-                self.inner.scroll_to_bottom();
-                return;
-            }
+        }
+        if !self.inner.alive.get() {
             if crate::compat::run_in_external_terminal(command, dir) {
                 self.feed(&format!("\r\n\u{1b}[90m→ ran in external terminal: {command}\u{1b}[0m\r\n"));
             } else {
@@ -253,29 +253,36 @@ impl EmbeddedTerminal {
             }
             return;
         }
-        let line = Self::command_in_dir(command, dir);
+        let line = self.command_in_dir(command, dir);
         self.inner.session.borrow().write(format!("{line}\r").into_bytes());
         self.inner.scroll_to_bottom();
     }
 
-    fn command_in_dir(command: &str, dir: Option<&Path>) -> String {
+    #[cfg(windows)]
+    pub(crate) fn running_shell(&self) -> Option<crate::compat::WindowsShell> {
+        self.inner.alive.get().then(|| self.inner.dialect.get())
+    }
+
+    fn command_in_dir(&self, command: &str, dir: Option<&Path>) -> String {
         #[cfg(unix)]
         {
             crate::compat::unix_command_in_dir(command, dir)
         }
         #[cfg(windows)]
         {
-            let program = crate::settings::Preferences::standard().string("customShellExecutable");
-            crate::compat::windows_command_in_dir(command, dir, crate::compat::windows_shell(program.as_deref()))
+            crate::compat::windows_command_in_dir(command, dir, self.inner.dialect.get())
         }
     }
 
     /// Spawn the shell on the PTY. Setup doesn't block, so `on_result`
     /// fires synchronously — same outcome as the VTE path's callback.
     pub fn spawn_shell(&self, dir: Option<&Path>, on_result: impl Fn(bool) + 'static) {
-        let shell = Self::shell();
+        let shell = self.shell();
         let dir = dir.or_else(|| crate::app_ui::LAUNCH_FOLDER.get().map(|folder| folder.as_path()));
-        let unc = Self::cmd_unc_directory(dir);
+        #[cfg(windows)]
+        let unc = crate::compat::cmd_unc_directory(dir, self.inner.dialect.get());
+        #[cfg(unix)]
+        let unc = None::<String>;
         let (cell_w, cell_h) = self.inner.cell.get();
         // Before the first allocation there is no measured size — spawn at
         // the classic 80×24; the draw callback resizes (SIGWINCH) on show.
@@ -319,20 +326,7 @@ impl EmbeddedTerminal {
     /// `$SHELL -l` on Unix (24.04 parity); on Windows the configured shell
     /// (`customShellExecutable`, cmd.exe by default — powershell.exe if the
     /// user picks it) or `%COMSPEC%`.
-    fn cmd_unc_directory(dir: Option<&Path>) -> Option<String> {
-        #[cfg(windows)]
-        {
-            let program = crate::settings::Preferences::standard().string("customShellExecutable");
-            crate::compat::cmd_unc_directory(dir, crate::compat::windows_shell(program.as_deref()))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = dir;
-            None
-        }
-    }
-
-    fn shell() -> std::io::Result<terminal_core::Shell> {
+    fn shell(&self) -> std::io::Result<terminal_core::Shell> {
         #[cfg(unix)]
         {
             Ok(terminal_core::default_shell())
@@ -345,10 +339,14 @@ impl EmbeddedTerminal {
                     let path = std::env::var_os("PATH").unwrap_or_default();
                     let folders: Vec<_> = system.into_iter().chain(std::env::split_paths(&path)).collect();
                     let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-                    let program = shell_program(prog.trim(), &folders, &extensions)?;
+                    let (program, dialect) = shell_program(prog.trim(), &folders, &extensions)?;
+                    self.inner.dialect.set(dialect);
                     Ok(terminal_core::Shell::new(program, Vec::new()))
                 }
-                _ => Ok(terminal_core::default_shell()),
+                _ => {
+                    self.inner.dialect.set(crate::compat::windows_shell(std::env::var("COMSPEC").ok().as_deref()));
+                    Ok(terminal_core::default_shell())
+                }
             }
         }
     }
@@ -1837,12 +1835,20 @@ fn quoted_shell_program(program: &str) -> String {
 /// was started, a project someone else made, before it looks on `PATH`. So it
 /// is found here, in the absolute ones of `folders` only.
 #[cfg(any(windows, test))]
-fn shell_program(setting: &str, folders: &[std::path::PathBuf], extensions: &str) -> std::io::Result<String> {
-    let program = quoted_shell_program(setting);
-    let (name, arguments) =
-        program.strip_prefix('"').and_then(|rest| rest.split_once('"')).unwrap_or((program.as_str(), ""));
+fn shell_program(
+    setting: &str,
+    folders: &[std::path::PathBuf],
+    extensions: &str,
+) -> std::io::Result<(String, crate::compat::WindowsShell)> {
+    use crate::compat::{windows_executable_shell, windows_shell_parts};
+    let (name, arguments) = windows_shell_parts(setting);
     if name.contains(['\\', '/', ':']) {
-        return Ok(program);
+        let command = if setting.starts_with('"') {
+            setting.to_owned()
+        } else {
+            format!("{}{arguments}", quoted_shell_program(name))
+        };
+        return Ok((command, windows_executable_shell(name)));
     }
     // CreateProcess starts these; the rest of PATHEXT are scripts.
     let runs = |extension: &&str| [".com", ".exe", ".bat", ".cmd"].contains(&extension.to_ascii_lowercase().as_str());
@@ -1856,7 +1862,7 @@ fn shell_program(setting: &str, folders: &[std::path::PathBuf], extensions: &str
         .flat_map(|folder| names.iter().map(|name| folder.join(name)))
         // `metadata` cannot read the aliases of Store apps (`pwsh.exe`).
         .find(|file| std::fs::symlink_metadata(file).is_ok_and(|meta| !meta.is_dir()))
-        .map(|file| format!("\"{}\"{arguments}", file.display()))
+        .map(|file| (format!("\"{}\"{arguments}", file.display()), windows_executable_shell(&file.to_string_lossy())))
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{name} is not on PATH")))
 }
 
@@ -1874,11 +1880,12 @@ mod shell_program_tests {
             std::fs::write(folder.join(name), "").unwrap();
         }
         let folders = [system.clone(), "".into(), ".".into(), tools.clone()];
-        let find = |setting: &str| shell_program(setting, &folders, ".COM;.EXE;.CMD;.JS").ok();
+        let find = |setting: &str| shell_program(setting, &folders, ".COM;.EXE;.CMD;.JS").ok().map(|(cmd, _)| cmd);
         let at = |folder: &std::path::Path, name: &str| Some(format!("\"{}\"", folder.join(name).display()));
         // The last one is in the folder the tests run in.
         let found = ["wsl.exe", "pwsh", "nu", "zsh", "Cargo.toml"].map(find);
         let with_arguments = find("\"wsl\" -d Ubuntu");
+        assert_eq!(find("wsl.exe -d Ubuntu"), at(&system, "wsl.exe").map(|program| program + " -d Ubuntu"));
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(found, [at(&system, "wsl.exe"), at(&tools, "pwsh.EXE"), at(&tools, "nu.CMD").filter(|_| cfg!(windows)), None, None]);
         assert_eq!(with_arguments, at(&system, "wsl.EXE").map(|program| program + " -d Ubuntu").filter(|_| cfg!(windows)));
@@ -1889,6 +1896,8 @@ mod shell_program_tests {
 
     #[test]
     fn a_shell_path_with_a_space_is_quoted_once() {
+        let pwsh = r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#;
+        assert_eq!(shell_program(pwsh, &[], "").unwrap(), (pwsh.into(), crate::compat::WindowsShell::PowerShell));
         assert_eq!(
             quoted_shell_program(r"C:\Program Files\PowerShell\7\pwsh.exe"),
             r#""C:\Program Files\PowerShell\7\pwsh.exe""#

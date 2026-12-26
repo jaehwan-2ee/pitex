@@ -7,6 +7,72 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 
+/// The app passes the engine of the project's build command in
+/// PITEX_PREVIEW_PROGRAM; without it, the document's `% !TEX program` line decides.
+fn wants_pdflatex(requested: Option<&str>, source: &[u8]) -> bool {
+    match requested {
+        Some("pdflatex") => true,
+        Some("xelatex") => false,
+        _ => magic_program(source).as_deref() == Some("pdflatex"),
+    }
+}
+
+/// `% !TEX program = x` or `% !TEX TS-program = x` among the leading comment lines.
+fn magic_program(source: &[u8]) -> Option<String> {
+    for line in String::from_utf8_lossy(source).lines() {
+        let line = line.trim().to_ascii_lowercase();
+        if line.is_empty() {
+            continue;
+        }
+        let comment = line.strip_prefix('%')?;
+        let Some(rest) = comment.trim_start().strip_prefix("!tex") else { continue };
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix("ts-").unwrap_or(rest);
+        let Some(value) = rest.strip_prefix("program").and_then(|r| r.trim_start().strip_prefix('=')) else {
+            continue;
+        };
+        return value.split_whitespace().next().map(str::to_string);
+    }
+    None
+}
+
+/// Resolve the format before the driver builds the TeX file index. Its engine
+/// subprocess inherits the same choice even when the document supplied it.
+pub fn select_program(path: Option<&OsStr>) -> &'static str {
+    use std::io::Read;
+    let requested = std::env::var("PITEX_PREVIEW_PROGRAM").ok();
+    let mut source = Vec::new();
+    if !matches!(requested.as_deref(), Some("pdflatex" | "xelatex")) {
+        if let Some(file) = path.and_then(|path| std::fs::File::open(path).ok()) {
+            let _ = file.take(64 * 1024).read_to_end(&mut source);
+        }
+    }
+    if wants_pdflatex(requested.as_deref(), &source) { "pdflatex" } else { "xelatex" }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn build_program_overrides_the_magic_comment() {
+        let pdf = b"% !TEX program = pdflatex\n\\documentclass{article}";
+        assert!(wants_pdflatex(None, pdf));
+        assert!(!wants_pdflatex(Some("xelatex"), pdf));
+        assert!(wants_pdflatex(Some("pdflatex"), b"\\documentclass{article}"));
+        assert!(!wants_pdflatex(None, b"\\documentclass{article}"));
+        assert!(!wants_pdflatex(Some("lualatex"), b"\\documentclass{article}"));
+    }
+
+    #[test]
+    fn magic_comment_spellings() {
+        assert_eq!(magic_program(b"%!TEX program=pdflatex\n").as_deref(), Some("pdflatex"));
+        assert_eq!(magic_program(b"% !TeX TS-program = XeLaTeX\n").as_deref(), Some("xelatex"));
+        assert_eq!(magic_program(b"\n% intro\n% !TEX encoding = UTF-8\n% !TEX program = pdflatex\n").as_deref(), Some("pdflatex"));
+        assert_eq!(magic_program(b"\\documentclass{article}\n% !TEX program = pdflatex\n"), None);
+    }
+}
+
 pub fn c_arg_strings() -> Vec<Vec<u8>> {
     std::env::args_os().map(|arg| c_string_bytes(&arg)).collect()
 }

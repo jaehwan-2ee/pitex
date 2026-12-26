@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { installedTree, uninstallScript } from "./uninstall-files.mjs";
 
 test("uninstall deletes the bundle and leaves a file the installer did not copy", () => {
@@ -129,6 +130,18 @@ test("install refuses to overwrite files when another copy of this install is ru
   ]);
 });
 
+test("an indeterminate process check cancels silent setup before any file changes", () => {
+  const { sectionLines, at } = runningCopyCheck("Install", "PITEX_INSTALL_EXE");
+  const retry = sectionLines.indexOf("checkRunning:");
+  assert.ok(retry >= 0 && retry < at);
+  const reject = sectionLines.indexOf('${ElseIf} $0 != "0"');
+  assert.equal(reject, at + 7);
+  assert.match(sectionLines[reject + 1], /^MessageBox MB_RETRYCANCEL\|.*\/SD IDCANCEL IDRETRY checkRunning$/);
+  assert.deepEqual(sectionLines.slice(reject + 2, reject + 5), ["SetErrorLevel 1", "Quit", "${EndIf}"]);
+  assert.ok(sectionLines.findIndex((line) => line.startsWith("File ")) > reject + 4);
+  assert.ok(sectionLines.findIndex((line) => line.includes("PITEX_NEW_LIST")) > reject + 4);
+});
+
 test("uninstall hands its executable to the running-copy check as data, never as script text", () => {
   const { command, lines } = runningCopyCheck("Uninstall", "PITEX_UNINSTALL_EXE");
   assert.equal(
@@ -146,19 +159,47 @@ const powershell = process.platform === "win32" ? "powershell.exe" : "pwsh";
 const noPowershell = spawnSync(powershell, ["-NoProfile", "-Command", "exit 0"]).status !== 0;
 
 test("the running-copy check tells this copy, another copy and a failed probe apart", { skip: noPowershell && `${powershell} is not installed` }, () => {
-  const script = runningCopyCheck("Uninstall", "PITEX_UNINSTALL_EXE").command.match(/-Command "(.*)"$/)[1];
-  const { PITEX_UNINSTALL_EXE, ...environment } = process.env;
-  const check = (processes, exe = executable) =>
-    spawnSync(powershell, ["-NoProfile", "-Command", `function Get-CimInstance { ${processes} }; ${script}`], {
-      env: exe === null ? environment : { ...environment, PITEX_UNINSTALL_EXE: exe },
-    }).status;
-  const listed = (...paths) =>
-    paths.map((path) => `[pscustomobject]@{ ExecutablePath = ${path === null ? "$null" : `'${path.replaceAll("'", "''")}'`} }`).join("; ");
-  assert.equal(check(listed(null)), 0, "closed");
-  assert.equal(check(listed(null, "C:\\Other copy\\bin\\pitex-nightly.exe")), 0, "another copy");
-  assert.equal(check(listed(null, executable)), 3, "this copy");
-  assert.equal(check("throw 'WMI is unavailable'"), 1, "probe failure");
-  assert.equal(check(listed(null), null), 2, "no executable to look for");
+  for (const [section, envVar] of [["Install", "PITEX_INSTALL_EXE"], ["Uninstall", "PITEX_UNINSTALL_EXE"]]) {
+    const script = runningCopyCheck(section, envVar).command.match(/-Command "(.*)"$/)[1];
+    const { [envVar]: ignored, ...environment } = process.env;
+    const check = (processes, exe = executable) =>
+      spawnSync(powershell, ["-NoProfile", "-Command", `function Get-CimInstance { ${processes} }; ${script}`], {
+        env: exe === null ? environment : { ...environment, [envVar]: exe },
+      }).status;
+    const listed = (...paths) =>
+      paths.map((path) => `[pscustomobject]@{ ExecutablePath = ${path === null ? "$null" : `'${path.replaceAll("'", "''")}'`} }`).join("; ");
+    assert.equal(check(listed(null)), 0, "closed");
+    assert.equal(check(listed(null, "C:\\Other copy\\bin\\pitex-nightly.exe")), 0, "another copy");
+    assert.equal(check(listed(null, executable)), 3, "this copy");
+    assert.equal(check("throw 'WMI is unavailable'"), 1, "probe failure");
+    assert.equal(check(listed(null), null), 2, "no executable to look for");
+  }
+});
+
+test("a portable upgrade restores the old bundle if launch fails and prunes only on success", { skip: noPowershell }, () => {
+  const root = mkdtempSync(join(tmpdir(), "pitex portable ' "));
+  const install = join(root, "install");
+  const bundle = join(root, "bundle");
+  for (const [folder, version, dll] of [[install, "old", "old.dll"], [bundle, "new", "new.dll"]]) {
+    mkdirSync(join(folder, "bin"), { recursive: true });
+    writeFileSync(join(folder, "bin", "pitex.exe"), version);
+    writeFileSync(join(folder, "bin", dll), version);
+    writeFileSync(join(folder, "installed-files.txt"), "bin/pitex.exe\nbin/" + dll + "\n");
+  }
+  writeFileSync(join(install, "notes"), "keep");
+  const script = fileURLToPath(new URL("update-portable.ps1", import.meta.url));
+  for (const fail of [true, false]) {
+    const launch = fail ? "throw 'launch failed'" : "";
+    const result = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+      ". $env:SCRIPT; Install-PortableBundle $env:INSTALL $env:BUNDLE pitex.exe { " + launch + " }"],
+      { env: { ...process.env, SCRIPT: script, INSTALL: install, BUNDLE: bundle } });
+    assert.equal(result.status, fail ? 1 : 0, String(result.stderr));
+    if (fail) assert.match(String(result.stderr), /launch failed/);
+    assert.equal(readFileSync(join(install, "bin", "pitex.exe"), "utf8"), fail ? "old" : "new");
+    assert.equal(existsSync(join(install, "bin", "old.dll")), fail);
+    assert.equal(existsSync(join(install, "bin", "new.dll")), !fail);
+    assert.equal(readFileSync(join(install, "notes"), "utf8"), "keep");
+  }
 });
 
 test("an upgrade deletes only the files the installed bundle listed and this one dropped", () => {

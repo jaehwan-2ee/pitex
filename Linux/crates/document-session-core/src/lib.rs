@@ -1107,12 +1107,15 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
         }
     };
     #[cfg(windows)]
-    let own_list = access_list(&temporary);
+    let mut own_list = None;
     let result = (|| {
         {
             use std::io::Write;
             let mut file = temp_file;
-            adopt_permissions(&file, &temporary, url)?;
+            #[cfg(windows)]
+            copy_windows_metadata(&file, &temporary, url, &mut own_list).map_err(classify_io)?;
+            #[cfg(unix)]
+            adopt_permissions(&file, url)?;
             file.write_all(bytes).map_err(classify_io)?;
             file.sync_all().map_err(classify_io)?;
         }
@@ -1138,9 +1141,11 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
     // The copied list may let the user write but not delete. Whoever made a
     // file may always change its list, so it gets its first one back.
     #[cfg(windows)]
-    if let (Err(_), Some(mut list)) = (_removed, own_list) {
-        set_access_list(&temporary, &mut list);
-        let _ = std::fs::remove_file(&temporary);
+    if let (Err(error), Some(mut list)) = (_removed, own_list) {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            set_access_list(&temporary, &mut list).map_err(classify_io)?;
+            std::fs::remove_file(&temporary).map_err(classify_io)?;
+        }
     }
     result
 }
@@ -1231,35 +1236,26 @@ fn publish(temporary: &Path, url: &Path, absent: bool) -> Result<bool, StoreErro
 /// and user attributes, so the rename does not widen a private file's access,
 /// drop its executable bits, reset its group ownership or take the file from
 /// the people it is shared with.
-fn adopt_permissions(file: &std::fs::File, temporary: &Path, destination: &Path) -> Result<(), StoreError> {
-    #[cfg(windows)]
-    {
-        let _ = file;
-        copy_access_list(temporary, destination);
-        Ok(())
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        use std::os::unix::io::AsRawFd;
-        let _ = temporary;
-        match std::fs::metadata(destination) {
-            Ok(metadata) => {
-                // Best-effort group preservation: succeeds when the process
-                // belongs to the destination's group; ignored on EPERM.
-                let _ = unsafe {
-                    libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, metadata.gid())
-                };
-                file
-                    .set_permissions(metadata.permissions())
-                    .map_err(classify_io)?;
-                #[cfg(target_os = "linux")]
-                copy_extended_attributes(file, destination);
-                Ok(())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(classify_io(error)),
+#[cfg(unix)]
+fn adopt_permissions(file: &std::fs::File, destination: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+    match std::fs::metadata(destination) {
+        Ok(metadata) => {
+            // Best-effort group preservation: succeeds when the process
+            // belongs to the destination's group; ignored on EPERM.
+            let _ = unsafe {
+                libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, metadata.gid())
+            };
+            file
+                .set_permissions(metadata.permissions())
+                .map_err(classify_io)?;
+            #[cfg(target_os = "linux")]
+            copy_extended_attributes(file, destination).map_err(classify_io)?;
+            Ok(())
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(classify_io(error)),
     }
 }
 
@@ -1283,22 +1279,89 @@ fn adopt_attributes(options: &mut std::fs::OpenOptions, destination: &Path) {
     }
 }
 
-/// Copies the access list, best effort: a file system without them has none
-/// to copy. `ReplaceFileW` would do it too, but it moves the old file away
-/// before the new one has the name, so a crash or a refused second step
-/// leaves no file there; the rename that follows this has no such moment.
 #[cfg(windows)]
-fn copy_access_list(temporary: &Path, destination: &Path) {
+fn copy_windows_metadata(
+    file: &std::fs::File,
+    temporary: &Path,
+    destination: &Path,
+    own_list: &mut Option<Vec<u32>>,
+) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
     use windows_sys::Win32::Security::{SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ};
-    let Some(mut list) = access_list(destination).filter(|theirs| access_list(temporary).as_ref() != Some(theirs)) else {
-        return;
-    };
-    // The control word is the header's second half. Entries that came from the
-    // folder stay marked as inherited only when the request bit goes with them.
-    if (list[0] >> 16) as u16 & SE_DACL_AUTO_INHERITED != 0 {
-        list[0] |= u32::from(SE_DACL_AUTO_INHERIT_REQ) << 16;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    use windows_sys::Win32::System::SystemServices::{FILE_NAMED_STREAMS, FILE_PERSISTENT_ACLS};
+    if !destination.try_exists()? {
+        return Ok(());
     }
-    set_access_list(temporary, &mut list);
+    let mut flags = 0;
+    if unsafe { GetVolumeInformationByHandleW(
+        file.as_raw_handle(), null_mut(), 0, null_mut(), null_mut(), &mut flags, null_mut(), 0,
+    ) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags & FILE_PERSISTENT_ACLS != 0 {
+        let mut list = access_list(destination)?;
+        let original = access_list(temporary)?;
+        if list != original {
+            // Keep inherited entries marked as such when writing the descriptor.
+            if (list[0] >> 16) as u16 & SE_DACL_AUTO_INHERITED != 0 {
+                list[0] |= u32::from(SE_DACL_AUTO_INHERIT_REQ) << 16;
+            }
+            *own_list = Some(original);
+            set_access_list(temporary, &mut list)?;
+        }
+    }
+    if flags & FILE_NAMED_STREAMS != 0 {
+        copy_named_streams(temporary, destination)?;
+    }
+    Ok(())
+}
+
+/// Copy streams before publication so a failed read or write leaves the original intact.
+#[cfg(windows)]
+fn copy_named_streams(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, WIN32_FIND_STREAM_DATA,
+    };
+    struct Streams(HANDLE);
+    impl Drop for Streams {
+        fn drop(&mut self) { unsafe { FindClose(self.0) }; }
+    }
+    let end = || {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) { Ok(()) } else { Err(error) }
+    };
+    let mut info = WIN32_FIND_STREAM_DATA::default();
+    let handle = unsafe {
+        FindFirstStreamW(security_path(destination).as_ptr(), FindStreamInfoStandard, std::ptr::addr_of_mut!(info).cast(), 0)
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return end();
+    }
+    let streams = Streams(handle);
+    loop {
+        let len = info.cStreamName.iter().position(|&c| c == 0).unwrap_or(info.cStreamName.len());
+        let name = std::ffi::OsString::from_wide(&info.cStreamName[..len]);
+        if name != "::$DATA" {
+            let stream = |path: &Path| {
+                let mut value = path.as_os_str().to_owned();
+                value.push(&name);
+                value
+            };
+            let mut source = std::fs::File::open(stream(destination))?;
+            let mut target = std::fs::File::options().write(true).create_new(true).open(stream(temporary))?;
+            if std::io::copy(&mut source, &mut target)? != info.StreamSize as u64 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            target.sync_all()?;
+        }
+        if unsafe { FindNextStreamW(streams.0, std::ptr::addr_of_mut!(info).cast()) } == 0 {
+            return end();
+        }
+    }
 }
 
 /// The path for the two calls below, which take one of over 260 characters
@@ -1313,48 +1376,78 @@ fn security_path(path: &Path) -> Vec<u16> {
 /// The access list of `path` in a self-relative security descriptor, aligned
 /// as its header wants.
 #[cfg(windows)]
-fn access_list(path: &Path) -> Option<Vec<u32>> {
+fn access_list(path: &Path) -> std::io::Result<Vec<u32>> {
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows_sys::Win32::Security::{GetFileSecurityW, DACL_SECURITY_INFORMATION};
     let path = security_path(path);
     let mut size = 0;
     unsafe { GetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, std::ptr::null_mut(), 0, &mut size) };
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || size == 0 {
+        return Err(error);
+    }
     let mut list = vec![0u32; (size as usize).div_ceil(4)];
     let read = unsafe {
         GetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, list.as_mut_ptr().cast(), size, &mut size)
     };
-    (read != 0 && size > 0).then_some(list)
+    if read == 0 { return Err(std::io::Error::last_os_error()); }
+    Ok(list)
 }
 
 #[cfg(windows)]
-fn set_access_list(path: &Path, list: &mut [u32]) {
+fn set_access_list(path: &Path, list: &mut [u32]) -> std::io::Result<()> {
     use windows_sys::Win32::Security::{SetFileSecurityW, DACL_SECURITY_INFORMATION};
-    unsafe { SetFileSecurityW(security_path(path).as_ptr(), DACL_SECURITY_INFORMATION, list.as_mut_ptr().cast()) };
+    if unsafe { SetFileSecurityW(security_path(path).as_ptr(), DACL_SECURITY_INFORMATION, list.as_mut_ptr().cast()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
-/// Copies the ACL and the `user.*` attributes, best effort: a filesystem
-/// without them has none to copy. The ACL comes after the mode, whose group
-/// bits stand for the ACL's mask and would open the file to its group.
+/// chmod updates the ACL mask but leaves entries inherited from a directory
+/// default. Match the source ACL, including its absence, before writing data.
 #[cfg(target_os = "linux")]
-fn copy_extended_attributes(temporary: &std::fs::File, destination: &Path) {
+fn copy_extended_attributes(temporary: &std::fs::File, destination: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::AsRawFd;
-    const ACL: &[u8] = b"system.posix_acl_access";
-    let Ok(path) = std::ffi::CString::new(destination.as_os_str().as_bytes()) else { return };
-    let read = |call: &dyn Fn(*mut u8, usize) -> isize| -> Option<Vec<u8>> {
-        let size = usize::try_from(call(std::ptr::null_mut(), 0)).ok()?;
+    use std::io::{Error, ErrorKind};
+    fn read(call: impl Fn(*mut u8, usize) -> isize) -> std::io::Result<Vec<u8>> {
+        let size = usize::try_from(call(std::ptr::null_mut(), 0)).map_err(|_| Error::last_os_error())?;
         let mut value = vec![0u8; size];
-        let size = usize::try_from(call(value.as_mut_ptr(), size)).ok()?;
-        value.truncate(size);
-        Some(value)
-    };
-    let names = read(&|buffer, size| unsafe { libc::listxattr(path.as_ptr(), buffer.cast(), size) }).unwrap_or_default();
-    for name in names.split(|byte| *byte == 0).filter(|name| *name == ACL || name.starts_with(b"user.")) {
-        let Ok(name) = std::ffi::CString::new(name) else { continue };
-        let value = read(&|buffer, size| unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), buffer.cast(), size) });
-        if let Some(value) = value {
-            unsafe { libc::fsetxattr(temporary.as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
-        }
+        let actual = usize::try_from(call(value.as_mut_ptr(), size)).map_err(|_| Error::last_os_error())?;
+        if actual != size { return Err(ErrorKind::InvalidData.into()); }
+        Ok(value)
     }
+    let acl = b"system.posix_acl_access\0".as_ptr().cast();
+    let fd = temporary.as_raw_fd();
+    let path = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+    let absent = |e: &Error| matches!(e.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP));
+    let optional = |result: std::io::Result<Vec<u8>>| match result {
+        Err(e) if absent(&e) => Ok(None),
+        other => other.map(Some),
+    };
+    let source = |name| read(|buf, len| unsafe { libc::getxattr(path.as_ptr(), name, buf.cast(), len) });
+    let target_acl = || optional(read(|buf, len| unsafe { libc::fgetxattr(fd, acl, buf.cast(), len) }));
+    let set = |name, value: &[u8]| {
+        if unsafe { libc::fsetxattr(fd, name, value.as_ptr().cast(), value.len(), 0) } != 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    };
+    let original = optional(source(acl))?;
+    if let Some(value) = &original {
+        set(acl, value)?;
+    } else if target_acl()?.is_some() && unsafe { libc::fremovexattr(fd, acl) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    if target_acl()? != original {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    let names = optional(read(|buf, len| unsafe { libc::listxattr(path.as_ptr(), buf.cast(), len) }))?.unwrap_or_default();
+    for name in names.split(|byte| *byte == 0).filter(|name| name.starts_with(b"user.")) {
+        let name = std::ffi::CString::new(name)?;
+        set(name.as_ptr(), &source(name.as_ptr())?)?;
+    }
+    Ok(())
 }
 
 /// `FileManager.isWritableFile`: access(2) on Unix, the read-only attribute on Windows.

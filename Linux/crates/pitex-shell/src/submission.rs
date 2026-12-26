@@ -257,11 +257,9 @@ pub fn bbl_bytes(
         .max();
     let newest_input = newest_tex.max(newest_bib);
     let read = |p: &Path| read_file(p).map(Some).map_err(|e| ExportError::Failed(format!("{}: {e}", p.display())));
-    if let Some(fresh) = candidates.iter().find(|p| modified(p) >= newest_input) {
-        return read(fresh);
-    }
     let Some(newest) = candidates.into_iter().next() else { return Ok(None) };
-    if kept_by_last_build(&newest, newest_input) {
+    let fresh = modified(&newest) >= newest_input;
+    if can_ship_bbl(&newest, newest_input, fresh) {
         return read(&newest);
     }
     match rebuild_bbl(&newest, main_dir, newest_tex, path_env) {
@@ -270,24 +268,32 @@ pub fn bbl_bytes(
     }
 }
 
-/// Whether `bbl` was changed after the program that wrote it (its `.blg`
-/// is older) and the last finished LaTeX run beside it, newer than every
-/// input, found each citation in it: latexmk keeps such a file, and the
-/// paper shows it.
-fn kept_by_last_build(bbl: &Path, newest_input: Option<SystemTime>) -> bool {
+/// A newer, hand-edited BBL may still be current after a prose-only build.
+/// Biber records the requested keys in the BCF, even when a later edit
+/// makes the BBL itself newer than every source.
+fn can_ship_bbl(bbl: &Path, newest_input: Option<SystemTime>, fresh: bool) -> bool {
     let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let aux_path = bbl.with_extension("aux");
-    let (Some(edited), Some(written)) = (modified(bbl), modified(&bbl.with_extension("blg"))) else {
-        return false;
-    };
-    if edited <= written || modified(&aux_path) < newest_input {
-        return false;
+    let bcf_path = bbl.with_extension("bcf");
+    let aux = read_file(&aux_path).ok().and_then(|bytes| String::from_utf8(bytes).ok());
+    let biber = bcf_path.exists() || aux.as_ref().is_some_and(|s| s.contains("\\abx@aux@cite"));
+    if fresh && !biber {
+        return true;
     }
-    let (Ok(aux), Ok(entries)) = (read_file(&aux_path), read_file(bbl)) else { return false };
-    let Some(aux) = String::from_utf8(aux).ok().filter(|aux| aux.contains("\\@abspage@last")) else {
-        return false;
-    };
-    let Some(aux) = whole_aux(bbl, &aux) else { return false };
+    if !fresh {
+        let (Some(edited), Some(written)) = (modified(bbl), modified(&bbl.with_extension("blg"))) else {
+            return false;
+        };
+        if edited <= written || modified(&aux_path) < newest_input {
+            return false;
+        }
+    }
+    let Some(aux) = aux.filter(|s| s.contains("\\@abspage@last")).and_then(|s| whole_aux(bbl, &s)) else { return false };
+    let Ok(entries) = read_file(bbl) else { return false };
+    if biber {
+        let Some(bcf) = read_file(&bcf_path).ok().and_then(|bytes| String::from_utf8(bytes).ok()) else { return false };
+        return biber_citations_match(&bcf, &aux, &String::from_utf8_lossy(&entries));
+    }
     let entries = String::from_utf8_lossy(&entries);
     let citation = regex::Regex::new(r"\\citation\{([^}]*)\}").unwrap();
     let cited = citation.captures_iter(&aux).all(|found| {
@@ -298,6 +304,47 @@ fn kept_by_last_build(bbl: &Path, newest_input: Option<SystemTime>) -> bool {
             .all(|key| entries.contains(&format!("{{{key}}}")))
     });
     cited
+}
+
+/// Biber scopes keys by refsection. A wildcard needs the full database,
+/// so let Biber resolve it in the private export directory.
+fn biber_citations_match(bcf: &str, aux: &str, entries: &str) -> bool {
+    if !bcf.trim_end().ends_with("</bcf:controlfile>") {
+        return false;
+    }
+    let mut available = HashSet::new();
+    let mut section = None;
+    for line in entries.lines().map(str::trim) {
+        if let Some(number) = line.strip_prefix("\\refsection{").and_then(|s| s.strip_suffix('}')) {
+            section = Some(number);
+        } else if line.starts_with("\\endrefsection") {
+            section = None;
+        } else if let Some(key) = line.strip_prefix("\\entry{").and_then(|s| s.split_once('}')) {
+            if let Some(number) = section {
+                available.insert((number, key.0));
+            }
+        }
+    }
+    let cite = regex::Regex::new(r"\\abx@aux@cite\{(\d+)\}\{([^}]+)\}").unwrap();
+    for found in cite.captures_iter(aux) {
+        if !available.contains(&(&found[1], &found[2])) {
+            return false;
+        }
+    }
+    let sections = regex::Regex::new(r#"(?s)<bcf:section\s+number="(\d+)"[^>]*>(.*?)</bcf:section>"#).unwrap();
+    let keys = regex::Regex::new(r"<bcf:citekey\b[^>]*>([^<]+)</bcf:citekey>").unwrap();
+    let mut requested = HashSet::new();
+    let mut checked = 0;
+    for group in sections.captures_iter(bcf) {
+        let number = group.get(1).unwrap().as_str();
+        for found in keys.captures_iter(group.get(2).unwrap().as_str()) {
+            let key = found.get(1).unwrap().as_str().trim();
+            if key == "*" { return false; }
+            requested.insert((number, key));
+            checked += 1;
+        }
+    }
+    checked > 0 && checked == bcf.matches("<bcf:citekey").count() && requested == available
 }
 
 /// The `.aux` beside `bbl` with each chapter's `.aux` in place of its
@@ -1454,6 +1501,20 @@ mod tests {
         assert!(has_inclusion_in_printed_span("See \\verb|\\input{chapter}|.\n", &[]));
         // A plain comment with \input does not block flattening.
         assert!(!has_inclusion_in_printed_span("% \\input{chapter}\nReal: \\input{chapter}\n", &[]));
+    }
+
+    #[test]
+    fn biber_requires_the_requested_section_and_rebuilds_wildcards() {
+        let entries = "\\refsection{0}\n\\entry{a}{book}{}\n\\endrefsection\n";
+        let aux = "\\abx@aux@cite{0}{a}\n";
+        for (section, key, keep) in [(0, "a", true), (0, "b", false), (1, "a", false), (0, "*", false)] {
+            let bcf = format!(
+                "<bcf:controlfile><bcf:section number=\"{section}\"><bcf:citekey order=\"1\">{key}</bcf:citekey></bcf:section></bcf:controlfile>"
+            );
+            assert_eq!(biber_citations_match(&bcf, aux, entries), keep, "{section}/{key}");
+            let obsolete = entries.replace("\\endrefsection", "\\entry{removed}{book}{}\n\\endrefsection");
+            assert!(!biber_citations_match(&bcf, aux, &obsolete));
+        }
     }
 
     /// R6-27: Biber/biblatex `.bbl` files are never passed to

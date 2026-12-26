@@ -4492,22 +4492,25 @@ fn output_elsewhere(
     Some(url)
 }
 
-/// Whether the main file, or a file the recorder beside the PDF lists as read,
-/// changed after the PDF was made. The document's own files such as `main.bbl`
-/// can be written again without a new PDF.
+/// Only exact outputs are exempt. A chapter can have the same stem as the PDF.
 fn has_newer_source(pdf: SystemTime, output: &Path, target: &BuildTarget) -> bool {
-    let Ok(source) = target.url(&target.source_path) else { return false };
+    let Ok(source) = target.url(&target.source_path) else { return true };
+    let is_newer = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|modified| modified > pdf);
+    if is_newer(&source) {
+        return true;
+    }
     let recorder = std::fs::read(output.with_extension("fls")).unwrap_or_default();
     let recorder = String::from_utf8_lossy(&recorder);
-    let folder = source.parent().unwrap_or(&target.project_root).to_path_buf();
-    let read: HashSet<PathBuf> = recorder
-        .lines()
-        .filter_map(|line| line.strip_prefix("INPUT "))
-        .map(|path| folder.join(path))
-        .filter(|path| path.file_stem() != output.file_stem())
-        .collect();
-    let is_newer = |path: &PathBuf| std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|modified| modified > pdf);
-    is_newer(&source) || read.iter().any(is_newer)
+    let folder = recorder.lines().find_map(|line| line.strip_prefix("PWD "))
+        .map(Path::new)
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .unwrap_or_else(|| source.parent().unwrap_or(&target.project_root));
+    let paths = |prefix: &'static str| recorder.lines()
+        .filter_map(move |line| line.strip_prefix(prefix))
+        .map(|path| folder.join(path));
+    let generated: HashSet<_> = paths("OUTPUT ").collect();
+    let inputs: HashSet<_> = paths("INPUT ").collect();
+    inputs.difference(&generated).any(|path| is_newer(path))
 }
 
 /// A document latexmk finished: it prints `All targets (main.pdf) are

@@ -1414,6 +1414,27 @@ struct Name {
     prefix: String,
     suffix: String,
 }
+fn extended_name(parts: &[String]) -> Option<Name> {
+    let mut name = Name::default();
+    let mut found = false;
+    for part in parts {
+        let (key, value) = part.split_once('=')?;
+        let field = match key.trim() {
+            "family" => &mut name.family,
+            "given" => &mut name.given,
+            "prefix" => &mut name.prefix,
+            "suffix" => &mut name.suffix,
+            _ => continue,
+        };
+        let value = value.trim();
+        *field = match group(value, 0, b'{', b'}') {
+            Some((inner, end)) if end == value.len() => inner,
+            _ => value.into(),
+        };
+        found = true;
+    }
+    found.then_some(name)
+}
 /// Cuts a name into its parts. BibTeX also ends a word at a tie or a hyphen and
 /// finds a prefix by the first ASCII letter of a word; Biber looks at its first
 /// character. In both the last word always belongs to the family name.
@@ -1437,6 +1458,11 @@ fn name(s: &str, bibtex: bool) -> Name {
         text
     };
     let comma = split_top(s, ",");
+    if !bibtex {
+        if let Some(parts) = extended_name(&comma) {
+            return parts;
+        }
+    }
     let mut words = bibtex_style::name_tokens(&comma[0], if bibtex { "~-" } else { "" });
     let mut result = Name::default();
     if comma.len() > 1 {
@@ -1505,12 +1531,16 @@ fn names_text(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
-fn author_label(e: &Entry) -> String {
-    let ns = names(if field(e, "author").is_empty() {
+fn author_or_editor(e: &Entry) -> &str {
+    if field(e, "author").is_empty() {
         field(e, "editor")
     } else {
         field(e, "author")
-    });
+    }
+}
+fn author_label(e: &Entry, bibtex: bool) -> String {
+    let authors = author_or_editor(e);
+    let ns = if bibtex { names(authors) } else { name_list(authors).names };
     match ns.len() {
         0 => field(e, "key").to_string(),
         1 => ns[0].family.clone(),
@@ -1824,13 +1854,13 @@ fn bibliography(
     };
     if biblatex && !unsorted && !controlled_sort {
         entries.sort_by_key(|e| {
-            let n = format!("{} {}", author_label(e), field(e, "title")).to_lowercase();
+            let n = format!("{} {}", author_label(e, false), field(e, "title")).to_lowercase();
             if sorting.starts_with('y') {
                 format!("{} {n}", field(e, "year"))
             } else if sorting == "nyt" || sorting == "nyvt" {
                 format!(
                     "{} {} {}",
-                    author_label(e),
+                    author_label(e, false),
                     field(e, "year"),
                     field(e, "title")
                 )
@@ -2008,9 +2038,9 @@ fn bibtex_bbl(entries: &[Entry], style: &str, natbib: bool) -> String {
     );
     for (index, e) in entries.iter().enumerate() {
         let label = if natbib {
-            format!("[{}({})]", author_label(e), field(e, "year"))
+            format!("[{}({})]", author_label(e, true), field(e, "year"))
         } else if style == "alpha" {
-            let letters = author_label(e)
+            let letters = author_label(e, true)
                 .chars()
                 .filter(|c| c.is_alphabetic())
                 .take(3)
@@ -2020,11 +2050,7 @@ fn bibtex_bbl(entries: &[Entry], style: &str, natbib: bool) -> String {
             String::new()
         };
         s.push_str(&format!("\\bibitem{label}{{{}}}\n", e.key));
-        let author = names_text(if field(e, "author").is_empty() {
-            field(e, "editor")
-        } else {
-            field(e, "author")
-        });
+        let author = names_text(author_or_editor(e));
         if !author.is_empty() {
             s.push_str(&format!("{author}.\n\\newblock "));
         }
@@ -2170,6 +2196,13 @@ fn name_part(part: &str) -> String {
 /// Biber keeps a date as the integers of its parts, with an empty year for the
 /// open side of a range, and prefers it to the year and month fields.
 fn split_dates(e: &mut Entry) {
+    // ISO 8601-2 year divisions 21 through 41, in biblatex's spelling.
+    const DIVISIONS: [&str; 21] = [
+        "spring", "summer", "autumn", "winter",
+        "springN", "summerN", "autumnN", "winterN",
+        "springS", "summerS", "autumnS", "winterS",
+        "Q1", "Q2", "Q3", "Q4", "QD1", "QD2", "QD3", "S1", "S2",
+    ];
     for name in ["date", "urldate", "eventdate", "origdate"] {
         let Some(value) = e.fields.remove(name).filter(|value| !value.is_empty()) else {
             continue;
@@ -2181,9 +2214,41 @@ fn split_dates(e: &mut Entry) {
         };
         for (side, date) in [("", Some(start)), ("end", end)] {
             let Some(date) = date else { continue };
-            for (part, number) in ["year", "month", "day"].iter().zip(date.split('-')) {
-                let number = if number == ".." { "" } else { number.trim_start_matches('0') };
-                e.fields.insert(format!("{prefix}{side}{part}"), number.into());
+            let mut put = |part: &str, value: &str| {
+                e.fields.insert(format!("{prefix}{side}{part}"), value.into());
+            };
+            if date.is_empty() || date == ".." {
+                put("year", "");
+                continue;
+            }
+            let (date, time) = date.split_once('T').map_or((date, None), |(date, time)| (date, Some(time)));
+            let bce = date.starts_with('-');
+            let mut parts = date.trim_start_matches(['+', '-']).split('-');
+            let year = parts.next().unwrap_or_default().trim_start_matches('0');
+            put("year", if year.is_empty() { "0" } else { year });
+            put("dateera", if bce || year.is_empty() { "bce" } else { "ce" });
+            if let Some(month) = parts.next() {
+                let division = month.parse::<usize>().ok().and_then(|code| code.checked_sub(21));
+                if let Some(name) = division.and_then(|index| DIVISIONS.get(index)) {
+                    put("yeardivision", name);
+                } else {
+                    put("month", month.trim_start_matches('0'));
+                }
+            }
+            if let Some(day) = parts.next() {
+                put("day", day.trim_start_matches('0'));
+            }
+            if let Some(time) = time {
+                let (clock, zone) = time.split_at(time.find(['Z', '+', '-']).unwrap_or(time.len()));
+                for (part, number) in ["hour", "minute", "second"].iter().zip(clock.split(':')) {
+                    let number = number.trim_start_matches('0');
+                    put(part, if number.is_empty() { "0" } else { number });
+                }
+                match zone {
+                    "" => {}
+                    "Z" | "+00:00" | "-00:00" => put("timezone", "Z"),
+                    _ => put("timezone", &zone.replace(':', "\\bibtzminsep ")),
+                }
             }
         }
     }
@@ -2236,11 +2301,7 @@ fn page_ranges(value: &str) -> String {
         .join("\\bibrangessep ")
 }
 fn alpha_label(e: &Entry) -> String {
-    let ns = names(if field(e, "author").is_empty() {
-        field(e, "editor")
-    } else {
-        field(e, "author")
-    });
+    let ns = name_list(author_or_editor(e)).names;
     // Past three names biblatex keeps only the first (maxalphanames=3,
     // minalphanames=1) and marks the cut with "+".
     let family = if ns.len() == 1 || ns.len() > 3 {
@@ -2389,7 +2450,7 @@ fn biblatex_bbl(
         }
         let sort_init = label.sort_init.or_else(|| {
             let title = label.title.as_deref().map(|title| field(e, title).to_string());
-            [author_label(e), title.unwrap_or_default()].iter().find_map(|text| {
+            [author_label(e, false), title.unwrap_or_default()].iter().find_map(|text| {
                 bibliography_control::label_text(text).chars().find(|c| c.is_alphanumeric())
             })
         });
@@ -4122,6 +4183,43 @@ mod tests {
         let latin = r#"<bcf:options component="biber" type="global"><bcf:option type="singlevalued"><bcf:key>output_encoding</bcf:key><bcf:value>latin1</bcf:value></bcf:option></bcf:options>"#;
         let (bbl, _) = biber(&[], latin, bib);
         assert!(entry_text(&bbl, "v").contains(r"family={{\'A}lvarez},"), "{bbl}");
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn biber_named_parts_drive_sorting_labels_and_hashes() {
+        let (bbl, warnings) = biber(&[("labelalpha", "1"), ("sorting", "anyt")], "",
+            "@book{a,author={family=Smith, given=Jane},title={One},year={1998}}
+             @book{b,author={Smith, Jane},title={Two},year={1999}}
+             @book{c,author={given=Jan, prefix=van, family={Meer}, suffix=Jr.},title={Three},year={2000}}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(entry_keys(&bbl), ["c", "a", "b"]);
+        let author = entry_text(&bbl, "a");
+        assert!(author.contains(r"\field{labelalpha}{Smi98}"), "{author}");
+        let hashes = |key| entry_text(&bbl, key).lines().find(|line| line.starts_with(r"\strng{fullhash}")).unwrap();
+        assert_eq!(hashes("a"), hashes("b"));
+        let entry = entry_text(&bbl, "c");
+        for part in ["given={Jan}", "prefix={van}", "family={Meer}", "suffix={Jr.}"] {
+            assert!(entry.contains(part), "{part} missing in {entry}");
+        }
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn biber_dates_preserve_era_season_and_clock() {
+        let (bbl, _) = biber(&[("labelalpha", "1")], "",
+            "@book{a,author={Jane Smith},date={-0044-03-15},eventdate={2018-21/2020-24}}
+             @online{b,date={2021-02-03T09:15:06Z},urldate={2021-02-03T00:09:00-03:30}}");
+        for (key, fields) in [
+            ("a", "{dateera}{bce}|{year}{44}|{month}{3}|{day}{15}|{labelalpha}{Smi44}|{eventyeardivision}{spring}|{eventendyeardivision}{winter}"),
+            ("b", r"{dateera}{ce}|{year}{2021}|{day}{3}|{hour}{9}|{minute}{15}|{second}{6}|{timezone}{Z}|{urlhour}{0}|{urltimezone}{-03\bibtzminsep 30}"),
+        ] {
+            let entry = entry_text(&bbl, key);
+            for part in fields.split('|') {
+                assert!(entry.contains(&format!("\\field{part}\n")), "{part} missing in {entry}");
+            }
+        }
+        assert!(!bbl.contains(r"\field{eventmonth}"));
     }
 
     #[test]

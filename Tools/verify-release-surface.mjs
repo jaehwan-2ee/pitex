@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
@@ -89,16 +90,25 @@ const forbiddenPathPatterns = [
   ['LOG_FILE', /\.log$/, 'log file'],
   ['UNEXPECTED_BINARY', /\.(?:o|a|so|dylib|class|pyc|app|xctest|exe)$/, 'compiled binary is not a release-source input']
 ];
-async function scanCommits(range) {
-  const [base, head] = range.split('..');
-  const { stdout } = await execFileAsync('git', ['log', '--no-renames', '--diff-filter=A', '--format=%H', '--name-only', `${base}..${head}`], { cwd: ROOT, maxBuffer: 64 * 1024 * 1024 });
-  let commit = '';
-  for (const raw of stdout.split('\n')) {
-    const line = raw.trim();
-    if (!line) continue;
-    if (/^[0-9a-f]{40}$/.test(line)) { commit = line.slice(0, 12); continue; }
-    for (const [code, pattern, message] of forbiddenPathPatterns)
-      if (pattern.test(line)) fail(code, line, `${message} added in ${commit}`);
+// An extra NUL before each hash distinguishes commit boundaries from paths,
+// including paths that look like hashes or contain newlines.
+function scanAddedPaths(log, report) {
+  for (const block of log.split('\0\0')) {
+    if (!block) continue;
+    const split = block.indexOf('\0\n');
+    if (split < 0) throw new Error('Missing commit header in git log');
+    const commit = block.slice(0, split).replace(/^\0/, '').slice(0, 12);
+    for (const path of block.slice(split + 2).split('\0')) {
+      for (const [code, pattern, message] of forbiddenPathPatterns)
+        if (pattern.test(path)) report(code, path, message + ' added in ' + commit);
+    }
   }
 }
+async function scanCommits(range) {
+  const { stdout } = await execFileAsync('git', ['log', '--no-renames', '--diff-filter=A', '--format=%x00%H', '--name-only', '-z', range], { cwd: ROOT, maxBuffer: 64 * 1024 * 1024 });
+  scanAddedPaths(stdout, fail);
+}
+const found = [];
+scanAddedPaths('\0' + 'a'.repeat(40) + '\0\n한글.log\0\0' + 'b'.repeat(40) + '\0\nok\0\n .log\0', (code, path) => found.push([code, path]));
+assert.deepEqual(found, [['LOG_FILE', '한글.log'], ['LOG_FILE', '\n .log']]);
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((error) => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; });

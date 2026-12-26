@@ -633,6 +633,43 @@ fn saving_keeps_the_acl_and_the_user_attributes() {
     assert_eq!(get("user.tag").as_deref(), Some(b"thesis".as_slice()));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn replacing_a_plain_file_drops_the_directory_default_acl() {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    let root = temp_root();
+    let file = root.join("main.tex");
+    std::fs::write(&file, "before").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let path = std::ffi::CString::new(root.as_os_str().as_bytes()).unwrap();
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    let user = unsafe { libc::getuid() };
+    for (tag, bits, id) in [(1u16, 7u16, u32::MAX), (2, 4, user), (4, 0, u32::MAX), (16, 4, u32::MAX), (32, 0, u32::MAX)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(bits.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    let set = unsafe { libc::setxattr(path.as_ptr(), b"system.posix_acl_default\0".as_ptr().cast(), acl.as_ptr().cast(), acl.len(), 0) };
+    if set != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSUP) {
+        return;
+    }
+    assert_eq!(set, 0);
+    let has_acl = |path: &std::path::Path| {
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let size = unsafe { libc::getxattr(path.as_ptr(), b"system.posix_acl_access\0".as_ptr().cast(), std::ptr::null_mut(), 0) };
+        if size < 0 { assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENODATA)); }
+        size > 0
+    };
+    let control = root.join("new.tex");
+    AtomicDocumentStore::replace_bytes(b"inherits", &control).unwrap();
+    assert!(has_acl(&control));
+    assert!(!has_acl(&file));
+    let outcome = AtomicDocumentStore::new().save("saved", &file, Some(DiskContentHash::hashing("before")));
+    assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
+    assert!(!has_acl(&file));
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+}
+
 fn entry_names(dir: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -839,6 +876,43 @@ fn a_saved_file_keeps_its_access_list_and_attributes() {
     AtomicDocumentStore::replace_bytes(b"new", &new).unwrap();
     assert_eq!(access_list::of(&new), from_folder);
     assert_eq!(entry_names(&root).len(), 2, "{:?}", entry_names(&root));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_save_and_an_export_keep_named_data_streams() {
+    let root = temp_root();
+    let file = root.join("main.tex");
+    let notes = root.join("main.tex:notes");
+    let other = root.join("main.tex:메모");
+    std::fs::write(&file, "a much longer document").unwrap();
+    std::fs::write(&notes, b"private\0notes").unwrap();
+    std::fs::write(&other, b"second").unwrap();
+    let check = |expected: &[u8]| {
+        assert_eq!(std::fs::read(&file).unwrap(), expected);
+        assert_eq!(std::fs::read(&notes).unwrap(), b"private\0notes");
+        assert_eq!(std::fs::read(&other).unwrap(), b"second");
+    };
+    let outcome = AtomicDocumentStore::new().save("short", &file, Some(DiskContentHash::hashing("a much longer document")));
+    assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
+    check(b"short");
+    AtomicDocumentStore::replace_bytes(b"zip", &file).unwrap();
+    check(b"zip");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_save_with_an_unreadable_access_list_stops_before_publication() {
+    let root = temp_root();
+    let file = root.join("main.tex");
+    std::fs::write(&file, "original").unwrap();
+    // Owner Rights denies READ_CONTROL, while still granting writes and WRITE_DAC.
+    access_list::set(&file, "D:P(D;;RC;;;OW)(A;;FA;;;WD)");
+    let result = AtomicDocumentStore::replace_bytes(b"replacement", &file);
+    access_list::set(&file, "D:P(A;;FA;;;WD)");
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    assert_eq!(entry_names(&root), ["main.tex"]);
 }
 
 /// A shared folder whose users write each other's files but delete only their

@@ -2068,21 +2068,16 @@ impl AppState {
         let Some(root) = self.model.project_url.clone() else {
             return;
         };
-        let win_shell = {
-            #[cfg(windows)]
-            {
-                crate::settings::Preferences::standard().string("customShellExecutable")
-            }
-            #[cfg(not(windows))]
-            {
-                None::<String>
-            }
-        };
         #[cfg(windows)]
-        let local_shell = crate::compat::windows_local_shell(crate::compat::windows_shell(win_shell.as_deref()));
+        let win_shell = Some(self.terminal_shell());
         #[cfg(not(windows))]
-        let local_shell = remote_core::LocalShell::Posix;
+        let win_shell = None;
         let command = if let Some(remote) = &self.model.remote {
+            if win_shell == Some(crate::compat::WindowsShell::Other) {
+                self.toast("Pitex cannot start an SSH session in this shell. Choose cmd, PowerShell, Git Bash or WSL.");
+                return;
+            }
+            let local_shell = win_shell.map_or(remote_core::LocalShell::Posix, crate::compat::windows_local_shell);
             match remote
                 .sync
                 .interactive_shell_command((!dir_rel.is_empty()).then_some(dir_rel), local_shell)
@@ -2099,7 +2094,7 @@ impl AppState {
             } else {
                 join_rel(&root, dir_rel)
             };
-            match workspace_ops::local_cd_command(&dir, cfg!(windows), win_shell.as_deref()) {
+            match workspace_ops::cd_for_shell(&dir, win_shell) {
                 Ok(cmd) => cmd,
                 Err(err) => {
                     self.toast(&err.to_string());
@@ -2109,9 +2104,9 @@ impl AppState {
         };
         self.model.bottom_panel_visible = true;
         self.set_console_section(ConsoleSection::Terminal);
-        self.terminal_send(&command);
         UI.with(|ui| {
             if let Some(term) = ui.terminal.borrow().as_ref() {
+                term.send(&command, None);
                 term.widget().grab_focus();
             }
         });

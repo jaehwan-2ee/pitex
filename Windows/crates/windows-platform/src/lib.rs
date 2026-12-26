@@ -928,18 +928,46 @@ mod windows_platform_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn extend_sparse(file: &std::fs::File, setup: std::process::ExitStatus, size: u64) -> std::io::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+        if !setup.success() || file.metadata()?.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE == 0 {
+            return Err(std::io::Error::other("fsutil did not create a sparse file"));
+        }
+        file.set_len(size)
+    }
+
+    struct SparseFixture(PathBuf);
+    impl Drop for SparseFixture {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+
+    #[test]
+    fn sparse_setup_must_succeed_and_set_the_attribute_before_extending() {
+        use std::os::windows::process::ExitStatusExt;
+        let fixture = SparseFixture(std::env::temp_dir().join(format!("pitex-normal-{}.bin", Uuid::new_v4())));
+        let file = std::fs::File::create_new(&fixture.0).unwrap();
+        for status in [1, 0] {
+            assert!(extend_sparse(&file, std::process::ExitStatus::from_raw(status), 1024).is_err());
+            assert_eq!(file.metadata().unwrap().len(), 0);
+        }
+    }
+
     /// R12W-03: what the Recycle Bin cannot take was deleted for good and
     /// reported as moved. The file is sparse: 1 TiB long, nothing on disk.
     #[test]
     fn an_item_too_large_for_the_recycle_bin_stays_where_it_is() {
         use app_ports::WorkspaceOpening;
-        let file = std::env::temp_dir().join(format!("pitex-too-large-{}.bin", Uuid::new_v4()));
-        std::fs::write(&file, "keep me").unwrap();
-        let _ = std::process::Command::new("fsutil").args(["sparse", "setflag"]).arg(&file).output();
-        std::fs::File::options().write(true).open(&file).unwrap().set_len(1 << 40).unwrap();
-        let result = WindowsWorkspaceOpener.trash_items(std::slice::from_ref(&file));
-        let kept = std::fs::remove_file(&file).is_ok();
-        assert!(kept, "the file is gone: {result:?}");
+        let fixture = SparseFixture(std::env::temp_dir().join(format!("pitex-too-large-{}.bin", Uuid::new_v4())));
+        let file = &fixture.0;
+        {
+            std::fs::File::create_new(file).unwrap().write_all(b"keep me").unwrap();
+            let setup = std::process::Command::new("fsutil").args(["sparse", "setflag"]).arg(file).status().unwrap();
+            let opened = std::fs::File::options().write(true).open(file).unwrap();
+            extend_sparse(&opened, setup, 1 << 40).unwrap();
+        }
+        let result = WindowsWorkspaceOpener.trash_items(std::slice::from_ref(file));
+        assert_eq!(std::fs::metadata(file).unwrap().len(), 1 << 40, "the file is gone: {result:?}");
         assert!(matches!(result, Err(PlatformPortError::Unavailable { .. })), "{result:?}");
     }
 
