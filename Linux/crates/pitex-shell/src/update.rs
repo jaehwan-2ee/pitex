@@ -120,14 +120,23 @@ fn latest_release() -> Result<UpdateInfo, String> {
             .ok_or_else(|| "The latest release has no tag.".to_string())?
             .to_string()
     };
+    select_asset(assets, tag, crate::identity::current().is_nightly, asset_suffixes())
+}
+
+fn select_asset(
+    assets: &[serde_json::Value],
+    tag: String,
+    nightly: bool,
+    suffixes: &[&str],
+) -> Result<UpdateInfo, String> {
     // Preferred asset first — e.g. Windows favors the setup.exe installer
     // and only falls back to the portable zip if a release lacks one.
-    let asset = asset_suffixes()
+    let asset = suffixes
         .iter()
         .find_map(|suffix| {
             assets.iter().find_map(|asset| {
                 let name = asset.get("name")?.as_str()?;
-                if !name.ends_with(suffix) {
+                if !name.ends_with(suffix) || nightly && name != format!("Pitex-Nightly-{tag}-{suffix}") {
                     return None;
                 }
                 let url = asset.get("browser_download_url")?.as_str()?;
@@ -624,13 +633,12 @@ fn install_zip(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, S
         return Err(format!("Could not extract {}", info.asset_name));
     }
     let bundle = staging.join(crate::identity::current().windows_zip_root);
-    let action = format!(
-        "{}\n& robocopy {} {} /E /IS /IT /NFL /NDL /NJH /NJS /NP /R:10 /W:1\nif ($LASTEXITCODE -ge 8) {{ throw \"Bundle copy failed: $LASTEXITCODE\" }}",
-        windows_prune_script(&install_root, &bundle),
-        powershell_quote(&bundle.to_string_lossy()),
-        powershell_quote(&install_root.to_string_lossy())
-    );
     let exe = install_root.join("bin").join(crate::identity::current().windows_exe_name);
+    let action = format!(
+        "{} {{ Start-Process -FilePath {}; $script:launched = $true }}",
+        windows_bundle_script(&install_root, &bundle),
+        powershell_quote(&exe.to_string_lossy()),
+    );
     let request = downloaded.parent().unwrap_or(staging.as_path());
     launch_windows_update(&staging, request, &exe, &current_exe, &action, &info.tag)
 }
@@ -641,29 +649,46 @@ fn install_zip(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, S
 fn can_replace_bundle(root: &Path) -> bool {
     let probe = root.join(format!(".pitex-{}.tmp", crate::model::uuid_v4()));
     let list = root.join("installed-files.txt");
-    std::fs::File::options().write(true).create_new(true).open(&probe).is_ok()
-        && std::fs::remove_file(&probe).is_ok()
-        && (!list.exists() || std::fs::File::options().append(true).open(list).is_ok())
+    if std::fs::File::options().write(true).create_new(true).open(&probe).is_err()
+        || std::fs::remove_file(&probe).is_err() {
+        return false;
+    }
+    if !list.exists() {
+        return true;
+    }
+    if std::fs::File::options().append(true).open(&list).is_err() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // A mapped image need not be writable. A handle denying delete
+        // sharing, however, also blocks moving the file into the backup.
+        const DELETE: u32 = 0x0001_0000;
+        let Ok(names) = std::fs::read_to_string(list) else { return false };
+        for name in names.lines() {
+            if !Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                return false;
+            }
+            let path = root.join(name);
+            if let Err(error) = std::fs::File::options().access_mode(DELETE).open(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
-/// PowerShell that deletes the files `installed-files.txt` in `install_root`
-/// names and the new bundle's list does not: a copy over the old tree would
-/// leave modules the new release dropped, and plug-in folders load them.
-/// Names that leave the folder are ignored.
-#[cfg(any(windows, test))]
-fn windows_prune_script(install_root: &Path, bundle: &Path) -> String {
+#[cfg(windows)]
+fn windows_bundle_script(install_root: &Path, bundle: &Path) -> String {
     format!(
-        "$pitexOld = Join-Path {root} 'installed-files.txt'\n\
-         $pitexNew = Join-Path {bundle} 'installed-files.txt'\n\
-         if ((Test-Path -LiteralPath $pitexOld) -and (Test-Path -LiteralPath $pitexNew)) {{\n\
-         $pitexKeep = @{{}}; foreach ($name in Get-Content -LiteralPath $pitexNew) {{ $pitexKeep[$name.ToLowerInvariant()] = $true }}\n\
-         foreach ($name in Get-Content -LiteralPath $pitexOld) {{\n\
-         if (-not $name -or $pitexKeep.ContainsKey($name.ToLowerInvariant()) -or [IO.Path]::IsPathRooted($name) -or ($name -split '[\\\\/]' -contains '..')) {{ continue }}\n\
-         Remove-Item -LiteralPath (Join-Path {root} $name) -Force -ErrorAction SilentlyContinue\n\
-         }}\n\
-         }}",
-        root = powershell_quote(&install_root.to_string_lossy()),
-        bundle = powershell_quote(&bundle.to_string_lossy()),
+        "{}\nInstall-PortableBundle {} {} {}",
+        include_str!("../../../../Windows/update-portable.ps1"),
+        powershell_quote(&install_root.to_string_lossy()),
+        powershell_quote(&bundle.to_string_lossy()),
+        powershell_quote(crate::identity::current().windows_exe_name),
     )
 }
 
@@ -690,11 +715,11 @@ try {{
     $app = Get-Process -Id {pid} -ErrorAction SilentlyContinue
     if ($app) {{ Wait-Process -InputObject $app -Timeout 120 }}
     {action}
-    Start-Process -FilePath {executable}
+    if (!$script:launched) {{ Start-Process -FilePath {executable} }}
 }} catch {{
     $_ | Out-File -LiteralPath "$PSCommandPath.log"
     Invoke-Item -LiteralPath "$PSCommandPath.log"
-    if (Test-Path -LiteralPath {fallback_executable}) {{
+    if (!$script:launched -and !$script:rollbackFailed -and (Test-Path -LiteralPath {fallback_executable})) {{
         Start-Process -FilePath {fallback_executable}
     }}
     exit 1
@@ -783,7 +808,9 @@ pub fn try_start_armed() -> Result<(), String> {
     match helper.spawn() {
         Ok(_) => {
             if let Some(root) = request.parent() {
-                note_attempt(root, &tag);
+                if let Ok(marker) = attempt_marker(root) {
+                    note_attempt(&marker, &tag);
+                }
             }
             Ok(())
         }
@@ -838,21 +865,32 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Notes in the download directory `root` that the release `tag` was tried.
-fn note_attempt(root: &Path, tag: &str) {
-    let _ = std::fs::write(root.join("attempted"), tag);
+fn attempt_marker(root: &Path) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let bin = exe.parent().ok_or("Cannot locate the running application.")?;
+    let install = if cfg!(windows) { bin.parent().unwrap_or(bin) } else { bin };
+    marker_for_install(root, install, crate::identity::current().channel)
 }
 
-/// `tag` was tried once; still being newer than this app, it did not install.
-fn was_attempted(root: &Path, tag: &str) -> bool {
-    std::fs::read_to_string(root.join("attempted")).is_ok_and(|attempted| attempted == tag)
+fn marker_for_install(root: &Path, install: &Path, channel: &str) -> Result<PathBuf, String> {
+    let install = install.canonicalize().map_err(|error| error.to_string())?;
+    let key = document_session_core::DiskContentHash::hashing_bytes(install.as_os_str().as_encoded_bytes());
+    Ok(root.join(format!("attempted-{channel}-{key}")))
+}
+
+fn note_attempt(marker: &Path, tag: &str) {
+    let _ = std::fs::write(marker, tag);
+}
+
+fn was_attempted(marker: &Path, tag: &str) -> bool {
+    std::fs::read_to_string(marker).is_ok_and(|attempted| attempted == tag)
 }
 
 /// The whole auto-update pass for launch: check, download, install.
 /// Returns the outcome so the caller can toast or exit.
 pub fn auto_update(current: &str) -> Result<Option<(UpdateInfo, InstallOutcome)>, String> {
     match check_for_update(current)? {
-        Some(info) => install_once(info, &download_directory()?, download_and_install),
+        Some(info) => install_once(info, &attempt_marker(&download_directory()?)?, download_and_install),
         None => Ok(None),
     }
 }
@@ -862,15 +900,15 @@ pub fn auto_update(current: &str) -> Result<Option<(UpdateInfo, InstallOutcome)>
 /// time (R11W-18).
 fn install_once(
     info: UpdateInfo,
-    root: &Path,
+    marker: &Path,
     install: impl FnOnce(&UpdateInfo) -> Result<InstallOutcome, String>,
 ) -> Result<Option<(UpdateInfo, InstallOutcome)>, String> {
-    if was_attempted(root, &info.tag) {
+    if was_attempted(marker, &info.tag) {
         return Ok(None);
     }
     let outcome = install(&info)?;
     if outcome == InstallOutcome::ManualFallback {
-        note_attempt(root, &info.tag);
+        note_attempt(marker, &info.tag);
     }
     Ok(Some((info, outcome)))
 }
@@ -928,6 +966,18 @@ mod tests {
         assert!(version_newer("v1.0.2.1", "1.0.2"));
         assert!(!version_newer("v1.0", "1.0.1"));
         assert!(!version_newer("v1.1.4", "1.1.4-1"));
+    }
+
+    #[test]
+    fn nightly_download_uses_the_manifest_version_during_publication() {
+        let assets = ["old", "new"].map(|tag| serde_json::json!({
+            "name": format!("Pitex-Nightly-{tag}-windows-amd64.zip"), "browser_download_url": tag
+        }));
+        for tag in ["new", "old"] {
+            let selected = select_asset(&assets, tag.into(), true, &["windows-amd64.zip"]).unwrap();
+            assert_eq!(selected.asset_url, tag);
+        }
+        assert!(select_asset(&assets, "other".into(), true, &["windows-amd64.zip"]).is_err());
     }
 
     #[test]
@@ -1153,6 +1203,33 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_dll_keeps_the_complete_previous_bundle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("locked");
+        let (install, bundle) = (root.join("install"), root.join("bundle"));
+        let exe = format!("bin/{}", crate::identity::current().windows_exe_name);
+        for (folder, content) in [(&install, "before"), (&bundle, "after")] {
+            std::fs::create_dir_all(folder.join("bin")).unwrap();
+            std::fs::write(folder.join(&exe), content).unwrap();
+            std::fs::write(folder.join("bin/locked.dll"), content).unwrap();
+            std::fs::write(folder.join("installed-files.txt"), format!("{exe}\nbin/locked.dll\n")).unwrap();
+        }
+        let held = std::fs::File::options().read(true).share_mode(1).open(install.join("bin/locked.dll")).unwrap();
+        assert!(!can_replace_bundle(&install));
+        let status = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(windows_bundle_script(&install, &bundle))
+            .status().unwrap();
+        assert!(!status.success());
+        for path in [&exe[..], "bin/locked.dll"] {
+            assert_eq!(std::fs::read(install.join(path)).unwrap(), b"before");
+        }
+        drop(held);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// An upgrade deletes the files the old bundle listed and the new one
     /// dropped, and nothing outside the install folder.
     #[cfg(windows)]
@@ -1167,10 +1244,15 @@ mod tests {
         }
         std::fs::write(root.join("outside.txt"), "x").unwrap();
         std::fs::write(install.join("installed-files.txt"), "lib/old.dll\nlib/kept.dll\n../outside.txt\n").unwrap();
-        std::fs::write(bundle.join("installed-files.txt"), "lib/KEPT.dll\n").unwrap();
+        let exe = format!("bin/{}", crate::identity::current().windows_exe_name);
+        std::fs::create_dir_all(bundle.join("bin")).unwrap();
+        std::fs::create_dir_all(bundle.join("lib")).unwrap();
+        std::fs::write(bundle.join(&exe), "new").unwrap();
+        std::fs::write(bundle.join("lib/KEPT.dll"), "updated").unwrap();
+        std::fs::write(bundle.join("installed-files.txt"), format!("{exe}\nlib/KEPT.dll\n")).unwrap();
         let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command"])
-            .arg(windows_prune_script(&install, &bundle))
+            .arg(windows_bundle_script(&install, &bundle))
             .status()
             .unwrap();
         assert!(status.success());
@@ -1275,10 +1357,10 @@ mod tests {
         assert!(!first.exists());
         arm(touch(&second), second_request.clone(), "v9.9.9");
         assert!(!first_request.exists() && second_request.exists());
-        assert!(!was_attempted(&root, "v9.9.9"), "nothing ran yet");
+        assert!(!was_attempted(&attempt_marker(&root).unwrap(), "v9.9.9"), "nothing ran yet");
         assert!(try_start_armed().is_ok());
         // R11W-18: the next start does not install the same release again.
-        assert!(was_attempted(&root, "v9.9.9") && !was_attempted(&root, "v9.9.10"));
+        assert!(was_attempted(&attempt_marker(&root).unwrap(), "v9.9.9") && !was_attempted(&attempt_marker(&root).unwrap(), "v9.9.10"));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !second.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1326,12 +1408,20 @@ mod tests {
     #[test]
     fn an_automatic_update_is_tried_once_per_release() {
         let root = scratch("once");
+        let marker = marker_for_install(&root, &root, "stable").unwrap();
         let release = |tag: &str| UpdateInfo { tag: tag.into(), asset_name: "x.zip".into(), asset_url: String::new() };
-        assert!(install_once(release("v9.0.0"), &root, |_| Err("offline".into())).is_err());
-        let revealed = install_once(release("v9.0.0"), &root, |_| Ok(InstallOutcome::ManualFallback)).unwrap();
+        assert!(install_once(release("v9.0.0"), &marker, |_| Err("offline".into())).is_err());
+        let revealed = install_once(release("v9.0.0"), &marker, |_| Ok(InstallOutcome::ManualFallback)).unwrap();
         assert_eq!(revealed.unwrap().1, InstallOutcome::ManualFallback);
-        assert!(install_once(release("v9.0.0"), &root, |_| panic!("downloaded again")).unwrap().is_none());
-        assert!(install_once(release("v9.0.1"), &root, |_| Ok(InstallOutcome::AwaitingRestart)).unwrap().is_some());
+        assert!(install_once(release("v9.0.0"), &marker, |_| panic!("downloaded again")).unwrap().is_none());
+        assert!(install_once(release("v9.0.1"), &marker, |_| Ok(InstallOutcome::AwaitingRestart)).unwrap().is_some());
+        let other = root.join("portable");
+        std::fs::create_dir(&other).unwrap();
+        for (install, channel) in [(&other, "stable"), (&root, "nightly")] {
+            let second = marker_for_install(&root, install, channel).unwrap();
+            assert!(install_once(release("v9.0.0"), &second, |_| Ok(InstallOutcome::ExitRequested)).unwrap().is_some());
+        }
+        assert_eq!(marker_for_install(&root, &other.join(".."), "stable").unwrap(), marker);
         let _ = std::fs::remove_dir_all(root);
     }
 

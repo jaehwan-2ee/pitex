@@ -66,6 +66,7 @@ Section "Install"
   ; Refuse to overwrite this install tree while another instance of it is still
   ; running; otherwise File /r replaces unlocked files before failing on the
   ; locked executable, leaving a mixed-version tree.
+  checkRunning:
   StrCpy $0 "$INSTDIR\bin\${BINARY}"
   System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_INSTALL_EXE", t r0)'
   nsExec::ExecToStack 'powershell -NoProfile -Command "if (-not $$env:PITEX_INSTALL_EXE) { exit 2 }; if (Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $$_.ExecutablePath -eq $$env:PITEX_INSTALL_EXE }) { exit 3 }; exit 0"'
@@ -73,6 +74,10 @@ Section "Install"
   Pop $1
   ${If} $0 == "3"
     MessageBox MB_ICONSTOP "Close ${NAME} before installing it." /SD IDOK
+    SetErrorLevel 1
+    Quit
+  ${ElseIf} $0 != "0"
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Could not check whether ${NAME} is running. Retry the check or cancel setup." /SD IDCANCEL IDRETRY checkRunning
     SetErrorLevel 1
     Quit
   ${EndIf}

@@ -155,18 +155,15 @@ jobs:
               --title "Pitex Nightly ${VERSION}" \
               --notes-file "$NOTES_FILE"
           fi
-          # Upload first so the release is never empty, then remove stale assets.
-          # The manifest announces the version to installed apps, so it comes last.
+          # The old manifest must still have all its installers if either upload fails.
           find dist -type f ! -name nightly.json -exec gh release upload nightly --clobber {} +
-          NEW_NAMES=$(ls dist | sort)
-          if assets=$(gh release view nightly --json assets -q '.assets[].name' 2>/dev/null); then
-            for asset in $(printf '%s' "$assets" | sort); do
-              if ! grep -qx "$asset" <<<"$NEW_NAMES"; then
-                gh release delete-asset nightly "$asset" -y
-              fi
-            done
-          fi
           gh release upload nightly dist/nightly.json --clobber
+          assets=$(gh release view nightly --json assets -q '.assets[].name')
+          while IFS= read -r asset; do
+            if [[ -n "$asset" && ! -f "dist/$asset" ]]; then
+              gh release delete-asset nightly "$asset" -y
+            fi
+          done <<<"$assets"
           gh release edit nightly \
             --draft=false \
             --prerelease \
