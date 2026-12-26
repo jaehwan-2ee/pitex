@@ -344,6 +344,29 @@ test("R11M-03: always allow covers one address or notebook, never every call of 
   }
 });
 
+test("R13M-13: Claude receives a denial when the approval cannot be decoded", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-card-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery(opened, "record"),
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const { host, events } = collect();
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await adapter.handleCommand({ type: "get_state" }, host);
+    const result = opened[0].options.canUseTool("Bash", { command: "echo \ud800" }, bareTool("malformed"));
+    assert.equal(events.some((event) => event.type === "approval_request"), false);
+    assert.ok(events.some((event) => event.type === "extension_error"));
+    assert.equal((await result).behavior, "deny");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("R11M-04: an approval card gets the whole command", () => {
   const command = `cat > notes.tex <<'EOF'\n${"% filler line\n".repeat(400)}EOF\nrm -rf chapters`;
   assert.ok(command.length > 4_000);
@@ -1366,7 +1389,7 @@ test("claude question, plan, and edit approvals carry their card data", () => {
   const edit = claudeApprovalEvent("e", "Edit", { file_path: "intro.tex", old_string: "a\n", new_string: "b\n" }, {});
   assert.equal(edit.kind, "file");
   assert.equal(edit.detail, "intro.tex");
-  assert.deepEqual(edit.toolDetail, { kind: "edit", path: "intro.tex", oldText: "a\n", newText: "b\n", diff: "@@ -1,1 +1,1 @@\n-a\n+b" });
+  assert.deepEqual(edit.toolDetail, { kind: "edit", path: "intro.tex", oldText: "a\n", newText: "b\n", diff: "\\ Replace once\n@@ -1,1 +1,1 @@\n-a\n+b" });
   const shell = claudeApprovalEvent("b", "Bash", { command: "touch x" }, {});
   assert.deepEqual(shell.toolDetail, { kind: "shell", command: "touch x" });
   assert.equal("actions" in shell, false, "tool approvals keep the host's three buttons");
@@ -1792,6 +1815,41 @@ async function waitUntil(predicate: () => boolean, label: string): Promise<void>
   }
   throw new Error(`timed out waiting for ${label}`);
 }
+
+test("R13M-14: EOF after a partial reply fails the turn once and the next prompt reaches a new CLI", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-eof-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery(opened, "record"),
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const { host, events } = collect();
+  const ends = () => events.filter((event) => event.type === "agent_end");
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "one" }, host);
+    await waitUntil(() => opened[0].query.received.length === 1, "first prompt");
+    opened[0].query.push({
+      type: "stream_event",
+      event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } },
+    });
+    opened[0].query.close();
+    await waitUntil(() => ends().length > 0, "failed turn");
+    assert.deepEqual(ends().map((event) => event.outcome), ["failed"]);
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "two" }, host);
+    await waitUntil(() => opened[1]?.query.received.length === 1, "second prompt");
+    assert.equal(opened[1].options.resume, "sess-1");
+    assert.equal((opened[1].query.received[0].message as Json).content, "two");
+    opened[1].query.push({ type: "result", subtype: "success", result: "ok" });
+    await waitUntil(() => ends().length > 1, "completed turn");
+    assert.deepEqual(ends().map((event) => event.outcome), ["failed", "completed"]);
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("a Claude todo list survives switching away and resuming the chat", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pitex-claude-todos-"));

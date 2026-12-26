@@ -3,11 +3,57 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { closeTurn, createStreamState, mapSessionUpdate } from "./acp-map.ts";
-import { cancelOpenTools, createClaudeStreamState, mapClaudeMessage } from "./claude-map.ts";
-import { DIFF_CAP, DIFF_TOO_LARGE, unifiedDiff } from "./tool-detail.ts";
+import { approvalFromPermission, closeTurn, createStreamState, mapSessionUpdate } from "./acp-map.ts";
+import { cancelOpenTools, claudeApprovalEvent, createClaudeStreamState, mapClaudeMessage } from "./claude-map.ts";
+import { capDiff, DIFF_CAP, DIFF_TOO_LARGE, unifiedDiff } from "./tool-detail.ts";
 
 type Json = Record<string, unknown>;
+
+test("R13M-13: approval cards never send an unpaired surrogate at a UTF-16 limit", () => {
+  for (const n of [19_998, 19_999, 20_000]) {
+    const note = "a".repeat(n) + "🌳notes";
+    const claude = claudeApprovalEvent("c", "mcp__example__note", { note }, {});
+    const acp = approvalFromPermission(1, { toolCall: { name: "mcp__example__note", kind: "other", rawInput: { note } } });
+    for (const card of [claude, acp]) {
+      const detail = JSON.parse(JSON.stringify(card)).detail;
+      assert.ok(detail.isWellFormed());
+      assert.equal(detail.includes("🌳"), n === 19_998);
+      assert.match(detail, /more characters not shown/);
+    }
+  }
+  const long = "x".repeat(3_999) + "🌳" + "y".repeat(27_998) + "🌳";
+  const edit = claudeApprovalEvent("e", "Edit", { file_path: "x.tex", old_string: long, new_string: long }, {});
+  const plan = claudeApprovalEvent("p", "ExitPlanMode", { plan: long }, {});
+  const question = claudeApprovalEvent("q", "AskUserQuestion", { questions: [{ question: long, options: ["ok"] }] }, {});
+  const diff = capDiff("x".repeat(DIFF_CAP - 1) + "🌳");
+  for (const field of [(edit.toolDetail as Json).oldText, (edit.toolDetail as Json).newText, plan.plan, plan.detail, question.detail, diff]) {
+    assert.ok(typeof field === "string" && field.isWellFormed());
+  }
+});
+
+test("R13M-15: each proposed replacement shows its scope, and notebook cards identify the cell and operation", () => {
+  const file_path = "notes.tex";
+  const once = { old_string: "cell", new_string: "unit", replace_all: false };
+  const all = { ...once, replace_all: true };
+  const edit = (input: Json) => claudeApprovalEvent("id", "Edit", { file_path, ...input }, {});
+  const diff = (card: Json) => String((card.toolDetail as Json).diff);
+  assert.match(diff(edit(once)), /replace once/i);
+  assert.match(diff(edit(all)), /replace all/i);
+  assert.match(diff(edit({ old_string: "cell", new_string: "unit" })), /replace once/i);
+  const multi = claudeApprovalEvent("id", "MultiEdit", { file_path, edits: [once, all] }, {});
+  assert.match(diff(multi), /Edit 1.*replace once[\s\S]*-cell\n\+unit[\s\S]*Edit 2.*replace all[\s\S]*-cell\n\+unit/i);
+  const first = { ...once, new_string: "x\n".repeat(DIFF_CAP) };
+  const large = (last: Json) => claudeApprovalEvent("id", "MultiEdit", { file_path, edits: [first, last] }, {});
+  assert.match(diff(large(once)).split("\n")[0], /all edits replace once/i);
+  assert.match(diff(large(all)).split("\n")[0], /replace all in edits 2/i);
+  const notebook_path = "analysis.ipynb";
+  const insert = claudeApprovalEvent("id", "NotebookEdit", { notebook_path, cell_id: "one", edit_mode: "insert", cell_type: "code", new_source: "x = 2" }, {});
+  const remove = claudeApprovalEvent("id", "NotebookEdit", { notebook_path, cell_id: "two", edit_mode: "delete", new_source: "" }, {});
+  for (const part of [notebook_path, "one", "insert", "code", "x = 2"]) assert.ok(String(insert.detail).includes(part));
+  for (const part of [notebook_path, "two", "delete"]) assert.ok(String(remove.detail).includes(part));
+  const long = claudeApprovalEvent("id", "NotebookEdit", { new_source: "x".repeat(21_000), notebook_path, cell_id: "three" }, {});
+  assert.match(String(long.detail), /^edit_mode: replace\ncell_id: three\n/);
+});
 
 test("unifiedDiff: identical, insert, delete, replace, too large", () => {
   assert.equal(unifiedDiff("a\nb\n", "a\nb\n"), "");
