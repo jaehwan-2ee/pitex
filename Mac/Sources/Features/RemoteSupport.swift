@@ -215,6 +215,20 @@ extension WorkspaceModel {
         }
     }
 
+    func uploadSavedAs(_ path: String, text: String, in current: RemoteWorkspace) async {
+        await activeBuildTask?.value
+        guard remote?.instanceID == current.instanceID else { return }
+        do {
+            let report = try await pushRemoteReport(only: [path]).get()
+            try await current.sync.verifySavedAs(path, text: text, report: report)
+        } catch {
+            guard remote?.instanceID == current.instanceID else { return }
+            remote?.status = .offline(error.localizedDescription)
+            showRemoteSaveFailure(error.localizedDescription)
+        }
+        if remote?.instanceID == current.instanceID { refreshGit() }
+    }
+
     private func pushRemoteReport(only paths: Set<String>? = nil) async -> Result<SyncReport, Error> {
         guard let current = remote else { return .success(SyncReport()) }
         if remote?.status != .syncing { remote?.status = .syncing }

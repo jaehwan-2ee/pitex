@@ -296,6 +296,31 @@ final class RemoteRound12RegressionTests: XCTestCase {
         }
     }
 
+    func testFailedMetadataOrHashReadCannotLeaveASurvivingFileSynced() async throws {
+        for tool in ["stat", "sha256sum"] {
+            let fixture = try Fixture()
+            defer { fixture.cleanup() }
+            try put("v1", "main.tex", in: fixture.remote)
+            try await fixture.sync.pull()
+            try put("updated", "main.tex", in: fixture.remote)
+            let executable = fixture.shims.appendingPathComponent(tool)
+            let script = tool == "stat" ? """
+            case " $* " in *main.tex*) echo 'stat: Input/output error' >&2; exit 1 ;; esac
+            exec /usr/bin/stat "$@"
+            """ : "exit 1"
+            try Fixture.writeExecutable("#!/bin/sh\n" + script, to: executable)
+            do {
+                try await fixture.sync.pull()
+                XCTFail("A failed \(tool) must not mark the old mirror synced")
+            } catch SSHError.remote {}
+            XCTAssertEqual(readText("main.tex", in: fixture.mirror.root), "v1")
+            try FileManager.default.removeItem(at: executable)
+            let retry = try await fixture.sync.pull()
+            XCTAssertEqual(retry.downloaded, ["main.tex"])
+            XCTAssertEqual(readText("main.tex", in: fixture.mirror.root), "updated")
+        }
+    }
+
     /// R12M-35: a listing that failed for another reason still fails the
     /// pull, and nothing here goes.
     func testAListingThatFailsStillFailsThePull() async throws {
@@ -317,6 +342,55 @@ final class RemoteRound12RegressionTests: XCTestCase {
         } catch {}
         XCTAssertEqual(readText("main.tex", in: fixture.mirror.root), "main.tex")
         XCTAssertEqual(readText("ckpt.tmp", in: fixture.mirror.root), "ckpt.tmp")
+    }
+
+    func testSaveAsRejectsUnsupportedDestinationsBeforeWriting() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let root = fixture.mirror.root
+        try makeFolder("dir", in: root)
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: fixture.remote)
+        for path in ["../new.tex", "venv/new.tex", ".git/config", "dir", "link", "link/new.tex", "bad\nname.tex"] {
+            do {
+                try await fixture.sync.validateSaveAs(path, byteCount: 10)
+                XCTFail("Unsupported destination \(path)")
+            } catch SSHError.remote {}
+        }
+        do {
+            try await fixture.sync.validateSaveAs("large.tex", byteCount: RemoteSyncRules.maximumFileSize)
+            XCTFail("Too large to sync")
+        } catch SSHError.remote {}
+        try await fixture.sync.validateSaveAs("dir/new.tex", byteCount: 10)
+    }
+
+    func testSaveAsVerifiesOnlyTheChosenFileAndSurfacesConflictsAndOmissions() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let sync = fixture.sync, root = fixture.mirror.root
+        try put("original", "main.tex", in: fixture.remote)
+        try await sync.pull()
+        try put("device edit", "main.tex", in: fixture.remote)
+        try put("unsaved", "main.tex", in: root)
+        let conflict = try await sync.push(only: ["main.tex"])
+        do {
+            try await sync.verifySavedAs("main.tex", text: "unsaved", report: conflict)
+            XCTFail("A conflict cannot finish Save As")
+        } catch SSHError.remote(status: 2, message: _) {}
+        try put("copy", "new.tex", in: root)
+        let report = try await sync.push(only: ["new.tex"])
+        XCTAssertEqual(report.conflicts, ["main.tex"])
+        try await sync.verifySavedAs("new.tex", text: "copy", report: report)
+        XCTAssertEqual(readText("main.tex", in: fixture.remote), "device edit")
+        XCTAssertEqual(readText("new.tex", in: fixture.remote), "copy")
+        try put("another edit", "new.tex", in: fixture.remote)
+        for path in ["new.tex", "missing.tex"] {
+            let omitted = try await sync.push(only: [path])
+            XCTAssertTrue(omitted.uploaded.isEmpty)
+            do {
+                try await sync.verifySavedAs(path, text: "copy", report: omitted)
+                XCTFail("Save As must verify the device bytes even when the upload was skipped")
+            } catch SSHError.remote(status: -1, message: _) {}
+        }
     }
 
     /// R12M-36: an empty folder the device removed or renamed leaves the

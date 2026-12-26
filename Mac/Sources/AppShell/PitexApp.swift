@@ -1307,39 +1307,51 @@ final class WorkspaceModel: ObservableObject {
         await editor?.flushPendingChanges()
         guard origin.matches(generation: projectGeneration, snapshot: documentSnapshot), !isClosing,
               let snapshot = documentSnapshot else { return }
-        if remote != nil, let root = projectURL, (try? Self.relativePath(for: url, root: root)) == snapshot.path {
-            // Its own name is a Save of this document, refused when the file here changed meanwhile.
-            if let problem = await persistDirtySessions(onlyPaths: [snapshot.path.rawValue]) {
-                showSaveFailure(problem)
-            } else {
-                await uploadSavedAs(url)
+        let current = remote
+        let path = projectURL.flatMap { try? Self.relativePath(for: url, root: $0) }
+        if let current {
+            guard let path else {
+                showRemoteSaveFailure("Choose a destination inside the SSH project.")
+                return
             }
-            return
+            do {
+                try await current.sync.validateSaveAs(path.rawValue, byteCount: snapshot.text.utf8.count)
+            } catch {
+                if projectGeneration == context { showRemoteSaveFailure(error.localizedDescription) }
+                return
+            }
+            guard projectGeneration == context, !isClosing else { return }
+            if path == snapshot.path {
+                if let problem = await persistDirtySessions(onlyPaths: [snapshot.path.rawValue]) {
+                    showSaveFailure(problem)
+                } else {
+                    await uploadSavedAs(path.rawValue, text: snapshot.text, in: current)
+                }
+                return
+            }
         }
         do {
             await MirrorWrites.shared.enter()
+            guard projectGeneration == context, !isClosing else {
+                MirrorWrites.shared.leave()
+                return
+            }
             let written = Result { try snapshot.text.write(to: url, atomically: true, encoding: .utf8) }
             MirrorWrites.shared.leave()
             try written.get()
-            if let root = projectURL,
-               (try? Self.relativePath(for: url, root: root)) != nil {
+            if let path {
                 if !projectFiles.contains(url) {
                     folderScanGeneration &+= 1
                     projectFiles.append(url)
                     projectFiles.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
                 }
                 await activateDocument(url)
-                if remote != nil { await uploadSavedAs(url) }
+                if let current { await uploadSavedAs(path.rawValue, text: snapshot.text, in: current) }
             }
         } catch {
             guard projectGeneration == context else { return }
             showDocumentFailure(String(format: String(localized: "document.save_as_failed"), url.lastPathComponent), error)
         }
-    }
-
-    private func uploadSavedAs(_ url: URL) async {
-        if let problem = await uploadDiskEdits([url]) { showRemoteSaveFailure(problem) }
-        refreshGit()
     }
 
     /// The editor an edit command changes; none while a commit diff covers it, so no hidden document is edited.

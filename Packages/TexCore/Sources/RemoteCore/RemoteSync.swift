@@ -351,12 +351,10 @@ enum RemoteScripts {
     }
 
     /// `statTree` plus `D/./dir` lines for the real directories under $1,
-    /// so empty folders on the device are mirrored too (R11M-32). A file that
-    /// went away before `stat` reached it is left out (xargs exits 123, or 1
-    /// on BSD; R12M-35); any other failure fails the listing. Same text as
-    /// the Rust `stat_tree_with_dirs`.
+    /// so empty folders on the device are mirrored too (R11M-32). Preserve
+    /// the stat exit status even when listing the directories would succeed.
     static var statTreeWithDirs: String {
-        statTree + #"; s=$?; case $s in 0|1|123) ;; *) exit $s ;; esac; (find . "# + prune + #" -o -path "*$n*" -o -type d ! -path . -exec printf 'D/%s\n' {} + 2>/dev/null || true)"#
+        statTree + #" || exit $?; (find . "# + prune + #" -o -path "*$n*" -o -type d ! -path . -exec printf 'D/%s\n' {} + 2>/dev/null || true)"#
     }
 
     /// The `D/./dir` lines of `statTreeWithDirs`: safe, mirrored folders.
@@ -1145,6 +1143,25 @@ public actor RemoteSync {
         return report
     }
 
+    /// Save As must reject a destination the mirror would skip before it
+    /// writes the copy. The final component can be a new file.
+    public func validateSaveAs(_ path: String, byteCount: Int) throws {
+        try refuseCaseClash(path)
+        var info = stat()
+        guard !RemoteSyncRules.isExcludedPath(path), byteCount < RemoteSyncRules.maximumFileSize,
+              let url = containedURL(path, create: false),
+              lstat(url.path, &info) == 0 ? info.st_mode & S_IFMT == S_IFREG : errno == ENOENT else {
+            throw SSHError.remote(status: -1, message: "Cannot save \(path) to \(deviceName). Choose a regular file smaller than 50 MB outside excluded folders.")
+        }
+    }
+
+    public func verifySavedAs(_ path: String, text: String, report: SyncReport) async throws {
+        guard !report.conflicts.contains(path) else {
+            throw SSHError.remote(status: 2, message: "\(path) changed on \(deviceName). Resolve the conflict before saving.")
+        }
+        try await verifyUploaded([path: SHA256.hex(Data(text.utf8))])
+    }
+
     /// Confirms that each saved source reached the device. A successful
     /// transfer alone is insufficient when a file disappeared, was skipped,
     /// or changed during upload. This check does not modify either copy.
@@ -1836,7 +1853,14 @@ public actor RemoteSync {
     /// the device's mirrored folders. Only files whose stat moved since the
     /// last pull are read again on the device.
     private func remoteHashes() async throws -> (files: [String: String], paths: [String], directories: [String]) {
-        let listing = try await client.runChecked(RemoteScripts.statTreeWithDirs, arguments: [remoteRoot])
+        let listing: SSHCommandResult
+        do {
+            listing = try await client.runChecked(RemoteScripts.statTreeWithDirs, arguments: [remoteRoot])
+        } catch let SSHError.remote(status, _) where status == 1 || status == 123 {
+            // A file may have vanished between find and stat. Discard the
+            // partial listing and require a successful scan of what remains.
+            listing = try await client.runChecked(RemoteScripts.statTreeWithDirs, arguments: [remoteRoot])
+        }
         let (now, stats, paths) = RemoteScripts.parseStats(listing.stdoutText)
         let directories = RemoteScripts.parseDirectories(listing.stdoutText)
         var remote: [String: String] = [:]
@@ -1857,9 +1881,17 @@ public actor RemoteSync {
                 throw SSHError.remote(status: hashed.status, message: SSHClient.reason(hashed.stderrText) ?? "")
             }
             remote.merge(RemoteScripts.parseHashes(hashed.stdoutText)) { $1 }
-            let missing = hashed.status == 0 ? [] : stats.keys.filter { remote[$0] == nil }
+            let missing = stats.keys.filter { remote[$0] == nil && (hashed.status != 0 || manifest[$0] != nil) }
             if !missing.isEmpty {
-                for case let (path, .file(hash)) in try await probe(missing) { remote[path] = hash }
+                let states = try await probe(missing)
+                for path in missing {
+                    switch states[path] {
+                    case let .file(hash): remote[path] = hash
+                    case .absent: break
+                    case .unavailable, nil:
+                        throw SSHError.remote(status: -1, message: "Could not read \(path) on \(deviceName).")
+                    }
+                }
             }
         }
         var next: [String: (key: String, hash: String)] = [:]
