@@ -33,7 +33,6 @@ authorization from the copyright holders.
 
 // Only opaque XeTeXFontInst / XeTeXFontMgr class construction and method
 // access remain here. Shaping, enumeration, caches and Graphite logic are Rust.
-#include <string>
 #include "tectonic_xetex_layout.h"
 #include "xetex-XeTeXFontInst.h"
 #include "xetex-XeTeXFontMgr.h"

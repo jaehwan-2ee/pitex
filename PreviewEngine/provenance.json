@@ -2259,7 +2259,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "xetex/layout/xetex-XeTeXLayoutInterface.cpp",
-   "sha256": "45052d7f4df7bb5ecffc66ebc2a99a079244d7db23b7e0cc9db939842a65cb68",
+   "sha256": "2d5d4e5845eb53c9f569926744d515146940303fdc576e9f35177bd3413ea075",
    "upstream_license": "MIT/X11 (SIL International)",
    "upstream_path": "src/engine/layout/xetex-XeTeXLayoutInterface.cpp",
    "upstream_sha256": "a0e05dc1db31484c41f1901618dda164219240fa2ea0495bdb5b933eba898bfc"
