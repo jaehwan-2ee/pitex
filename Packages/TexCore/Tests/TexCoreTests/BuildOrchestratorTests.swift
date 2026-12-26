@@ -1377,7 +1377,8 @@ final class BuildOrchestratorTests: XCTestCase {
         let data = try Data(contentsOf: root.appendingPathComponent("Fixtures/build-log/cases.json"))
         for test in try JSONDecoder().decode(Cases.self, from: data).cases {
             func issues(_ log: Data, chunk: Int) -> [Cases.Issue] {
-                var parser = BuildLogParser(projectRoot: URL(fileURLWithPath: "/work/project"))
+                let directory = URL(fileURLWithPath: "/work/project")
+                var parser = BuildLogParser(projectRoot: directory, workingDirectory: directory)
                 var records: [BuildIssueRecord] = []
                 if test.file != nil {
                     records = parser.readLogFile(log)
@@ -1621,6 +1622,8 @@ final class BuildOrchestratorTests: XCTestCase {
             ("the command changed to the folder", "sub/", ["main.pdf": 500], upToDate("main.pdf"), nil),
             ("copied from the build folder", "", ["build/main.pdf": 50], upToDate("build/main.pdf"), nil),
             ("the source is newer than the PDF", "", ["main.tex": 10, "paper.pdf": 0], "Output written on paper.pdf (1 page, 8 bytes).\n", "paper.pdf"),
+            ("the other PDF was not fetched", "", ["main.tex": 10],
+             "Latexmk: Nothing to do for 'other.tex'.\nLatexmk: All targets (other.pdf) are up-to-date\n", "other.pdf"),
             ("this document died without a PDF", "", ["supplement.pdf": 0],
              "!  ==> Fatal error occurred, no output PDF file produced!\nOutput written on supplement.pdf (1 page, 8 bytes).\n", "supplement.pdf"),
             ("a chapter is newer than the PDF", "", ["main.fls": 50, "ch/a.tex": 10, "paper.pdf": 0], "Output written on paper.pdf (1 page, 8 bytes).\n", "paper.pdf"),
@@ -1641,8 +1644,96 @@ final class BuildOrchestratorTests: XCTestCase {
             let authority = try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "Test-approved custom build")
             try await orchestrator.select(target: target, pipeline: .custom(try LoginShellCommandPlan(shellExecutable: "/bin/sh", command: "make", authority: authority)))
             let failure: BuildOrchestratorError?
-            do { _ = try await orchestrator.build(id: try BuildID(rawValue: "two")); failure = nil } catch { failure = error as? BuildOrchestratorError }
+            do { _ = try await orchestrator.build(id: try BuildID(rawValue: "two")); failure = nil }
+            catch let error as BuildOrchestratorError { failure = error }
             XCTAssertEqual(failure, elsewhere.map { .processError("Build succeeded, but output was written to \($0) instead of main.pdf.") }, name)
+        }
+    }
+
+    func testUnrelatedLatexmkCheckCannotRefreshAnotherPapersRecorder() async throws {
+        let fm = FileManager.default
+        for (source, pdf) in [("supplement.tex", "supplement.pdf"), ("other/main.tex", "other/main.pdf")] {
+            let fixture = try Fixture()
+            defer { try? fm.removeItem(at: fixture.root) }
+            let recorder = fixture.resolved("main.fls")
+            let old = Date(timeIntervalSince1970: 1_700_000_000)
+            try fm.createDirectory(at: fixture.resolved("other"), withIntermediateDirectories: true)
+            for (path, text) in [
+                "main.fls": "PWD \(fixture.root.path)\nINPUT main.tex\nINPUT removed-notes.tex\nOUTPUT main.pdf\n",
+                "removed-notes.tex": "private draft", "main.pdf": "%PDF-draft", source: "other", pdf: "%PDF-other"
+            ] {
+                let file = fixture.resolved(path)
+                try Data(text.utf8).write(to: file)
+                let date = path == pdf ? old.addingTimeInterval(-60) : old
+                try fm.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+            }
+            let change = source.hasPrefix("other/") ? "Latexmk: Changing directory to 'other/'\n" : ""
+            let log = change + "Latexmk: Nothing to do for '\((source as NSString).lastPathComponent)'.\n"
+                + "Latexmk: All targets (\((pdf as NSString).lastPathComponent)) are up-to-date\n"
+            for edited in [false, true] {
+                try fm.setAttributes([.modificationDate: old.addingTimeInterval(edited ? 10 : -10)], ofItemAtPath: fixture.sourceURL.path)
+                let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [.success(chunks: [chunk(log)], pdf: nil)]))
+                let authority = try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "Test custom build")
+                try await orchestrator.select(target: fixture.target,
+                    pipeline: .custom(try LoginShellCommandPlan(shellExecutable: "/bin/sh", command: "make", authority: authority)))
+                let failure: BuildOrchestratorError?
+                do { _ = try await orchestrator.build(id: try BuildID(rawValue: "other")); failure = nil }
+                catch let error as BuildOrchestratorError { failure = error }
+                XCTAssertEqual(failure, edited ? .processError("Build succeeded, but output was written to \(pdf) instead of main.pdf.") : nil)
+                XCTAssertEqual(try fm.attributesOfItem(atPath: recorder.path)[.modificationDate] as? Date, old)
+            }
+        }
+    }
+
+    func testRecorderFreshnessUsesWorkingDirectoryAndOutputRoles() async throws {
+        for (input, generated) in [("ch/main.tex", false), ("main.bib", false), ("part.tex", false), ("../main.bbl", true), ("generated.tex", true)] {
+            let fixture = try Fixture()
+            let fm = FileManager.default
+            defer { try? fm.removeItem(at: fixture.root) }
+            let cwd = fixture.resolved("source")
+            try fm.createDirectory(at: cwd.appendingPathComponent("ch"), withIntermediateDirectories: true)
+            let recorder = "PWD \(cwd.path)\nINPUT \(input)\nOUTPUT ../main.pdf\nOUTPUT ./generated.tex\n"
+            try Data(recorder.utf8).write(to: fixture.resolved("main.fls"))
+            try Data("%PDF-old".utf8).write(to: fixture.outputURL)
+            try Data("%PDF-new".utf8).write(to: fixture.resolved("paper.pdf"))
+            try Data("changed".utf8).write(to: cwd.appendingPathComponent(input))
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: fixture.sourceURL.path)
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -50)], ofItemAtPath: fixture.outputURL.path)
+            let log = "Output written on paper.pdf (1 page, 8 bytes).\n"
+            let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [.success(chunks: [chunk(log)], pdf: nil)]))
+            try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+            let failure: BuildOrchestratorError?
+            do { _ = try await orchestrator.build(id: try BuildID(rawValue: "freshness")); failure = nil }
+            catch let error as BuildOrchestratorError { failure = error }
+            XCTAssertEqual(failure, generated ? nil : .processError("Build succeeded, but output was written to paper.pdf instead of main.pdf."), input)
+        }
+    }
+
+    func testOnlyIdentifiedNoWorkRunsMayRefreshARecorder() async throws {
+        let fm = FileManager.default
+        let log = "Latexmk: Nothing to do for 'main.tex'.\n\nLatexmk: All targets (main.pdf) are up-to-date\n"
+        let authority = try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "Test custom build")
+        for custom in [true, false] {
+            let fixture = try Fixture()
+            defer { try? fm.removeItem(at: fixture.root) }
+            let old = Date(timeIntervalSince1970: 1_700_000_000)
+            let recorder = fixture.resolved("main.fls")
+            try Data("INPUT main.tex\n".utf8).write(to: recorder)
+            try Data("%PDF-old".utf8).write(to: fixture.outputURL)
+            for file in [recorder, fixture.outputURL] {
+                try fm.setAttributes([.modificationDate: old], ofItemAtPath: file.path)
+            }
+            let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [.success(chunks: [chunk(log)], pdf: nil)]))
+            let command = try LoginShellCommandPlan(shellExecutable: "/bin/sh", command: "(cd other && latexmk main.tex)", authority: authority)
+            try await orchestrator.select(target: fixture.target, pipeline: custom ? .custom(command) : .singlePass(.latexmk))
+            do {
+                _ = try await orchestrator.build(id: try BuildID(rawValue: "checked"))
+                XCTAssertFalse(custom)
+            } catch BuildOrchestratorError.processError {
+                XCTAssertTrue(custom)
+            }
+            let modified = try XCTUnwrap(fm.attributesOfItem(atPath: recorder.path)[.modificationDate] as? Date)
+            XCTAssertEqual(modified > old, !custom)
         }
     }
 
@@ -1721,6 +1812,35 @@ final class BuildOrchestratorTests: XCTestCase {
         try await orchestrator.select(target: target, pipeline: .custom(command))
         let outcome = try await orchestrator.build(id: try BuildID(rawValue: "sub"))
         XCTAssertEqual(outcome.issues.map { "\($0.file ?? "-"):\($0.line ?? 0)" }, ["sub/main.tex:5"])
+    }
+
+    func testShellRunsWithUnqualifiedTranscriptNamesKeepEarlierWarnings() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let first = "This is pdfTeX, Version 3.14\n(./main.tex\nLaTeX Warning: Missing reference on input line 7.\n)\nTranscript written on main.log.\n"
+        let second = "This is pdfTeX, Version 3.14\n(./main.tex)\nTranscript written on main.log.\n"
+        let authority = try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "Test custom build")
+        let command = try LoginShellCommandPlan(shellExecutable: "/bin/sh", command: "(cd a && pdflatex main); (cd b && pdflatex main)", authority: authority)
+        let executor = FakeExecutor(behaviors: [.success(chunks: [chunk(first), chunk(second)], pdf: Data("%PDF-new".utf8))])
+        let orchestrator = BuildOrchestrator(executor: executor)
+        try await orchestrator.select(target: fixture.target, pipeline: .custom(command))
+        let events = EventRecorder()
+        let outcome = try await orchestrator.build(id: try BuildID(rawValue: "papers")) { await events.append($0) }
+        XCTAssertEqual(outcome.issues.map(\.line), [7])
+        let shown = await events.shownIssues()
+        XCTAssertEqual(shown, outcome.issues)
+
+        var shell = BuildLogParser(projectRoot: fixture.root)
+        let warnings = shell.consume(first + second, channel: .standardOutput) + shell.finish()
+        XCTAssertEqual(warnings.map(\.line), [7])
+        XCTAssertTrue(shell.takeSuperseded().isEmpty)
+
+        var parser = BuildLogParser(projectRoot: fixture.root)
+        let log = "Latexmk: This is Latexmk\nRun number 1 of rule 'pdflatex'\n" + first
+            + "Run number 2 of rule 'pdflatex'\n" + second
+        let issues = parser.consume(log, channel: .standardOutput) + parser.finish()
+        XCTAssertEqual(issues.map(\.line), [7])
+        XCTAssertEqual(parser.takeSuperseded(), Set(issues.map(\.sequence)))
     }
 
     /// R12M-10: the build ends with what the last run of the document said, and

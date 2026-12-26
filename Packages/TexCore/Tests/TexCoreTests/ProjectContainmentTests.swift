@@ -148,8 +148,8 @@ final class ProjectContainmentTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent("ch.tex"), encoding: .utf8), "outside")
     }
 
-    /// R12M-16: SMB, NFS and FAT volumes answer ENOTSUP or EINVAL to an
-    /// exclusive rename. The item still moves, and never onto another one.
+    /// R12M-16: a volume without exclusive rename can still move files
+    /// when it supports hard links.
     func testRenameWithoutAnExclusiveRenameStillReplacesNothing() throws {
         func rename(_ from: String, _ to: String, answers: Int32? = nil) throws {
             let source = try XCTUnwrap(ProjectContainment.openParent(of: from, in: root))
@@ -173,16 +173,65 @@ final class ProjectContainmentTests: XCTestCase {
                 assertFails(EEXIST) { try rename("moved.tex", taken, answers: answers) }
             }
             XCTAssertEqual(try read("taken.tex"), "other")
-            // Undo is the same rename back, and a folder moves with what it holds.
             try rename("moved.tex", "part/ch.tex", answers: answers)
-            try rename("part", "folder", answers: answers)
-            XCTAssertEqual(try read("folder/ch.tex"), "chapter")
-            try rename("folder", "part", answers: answers)
             assertFails(ENOENT) { try rename("missing.tex", "new.tex", answers: answers) }
+        }
+
+        #if canImport(Darwin)
+        try rename("part", "folder")
+        XCTAssertEqual(try read("folder/ch.tex"), "chapter")
+        try rename("folder", "part")
+        let unsupported: [Int32?] = [ENOTSUP, EINVAL]
+        #else
+        let unsupported: [Int32?] = [nil, ENOTSUP, EINVAL]
+        #endif
+        for answers in unsupported {
+            assertFails(ENOTSUP) { try rename("part", "folder", answers: answers) }
+            XCTAssertEqual(try read("part/ch.tex"), "chapter")
+            XCTAssertFalse(fm.fileExists(atPath: url("folder").path))
         }
         // Any other failure is the answer: nothing is tried a second way.
         assertFails(EACCES) { try rename("part/ch.tex", "moved.tex", answers: EACCES) }
         XCTAssertEqual(try read("part/ch.tex"), "chapter")
+    }
+
+    func testSimultaneousFallbackRenamesPreserveBothFiles() throws {
+        for index in 0..<32 {
+            let names = ["first-\(index)", "second-\(index)"]
+            let target = try XCTUnwrap(ProjectContainment.openParent(of: "dest-\(index)", in: root))
+            let sources = try names.map { name in
+                try write(name, name)
+                return try XCTUnwrap(ProjectContainment.openParent(of: name, in: root))
+            }
+            let start = DispatchSemaphore(value: 0), ready = DispatchSemaphore(value: 0)
+            let group = DispatchGroup()
+            for (writer, source) in sources.enumerated() {
+                DispatchQueue.global().async(group: group) {
+                    ready.signal()
+                    start.wait()
+                    if writer == 1 && index.isMultiple(of: 2) {
+                        // Another process can claim the name without going through Pitex.
+                        if linkat(source.descriptor, source.name, target.descriptor, target.name, 0) == 0 {
+                            XCTAssertEqual(unlinkat(source.descriptor, source.name, 0), 0)
+                        } else {
+                            XCTAssertEqual(errno, EEXIST)
+                        }
+                        return
+                    }
+                    do { try ProjectContainment.rename(source, to: target, exclusive: { _, _ in ENOTSUP }) }
+                    catch { XCTAssertEqual((error as NSError).code, Int(EEXIST)) }
+                }
+            }
+            ready.wait()
+            ready.wait()
+            start.signal()
+            start.signal()
+            group.wait()
+            let winner = try read(target.name)
+            let remaining = names.filter { fm.fileExists(atPath: url($0).path) }
+            XCTAssertEqual(remaining, names.filter { $0 != winner })
+            XCTAssertEqual(Set([winner] + (try remaining.map(read))), Set(names))
+        }
     }
 
     func testAVeryDeepProjectPathStillResolves() throws {
