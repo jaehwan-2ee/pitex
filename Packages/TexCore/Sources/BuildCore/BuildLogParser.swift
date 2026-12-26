@@ -144,6 +144,7 @@ public struct BuildLogParser: Sendable {
     private var run: [UInt64]?
     /// The issues of each document's last finished run, by the log file it wrote.
     private var finishedRuns: [String: [UInt64]] = [:]
+    private var latexmkPass = false
     private var superseded: Set<UInt64> = []
     /// Reading a `.log` file, which holds more than TeX prints to the terminal.
     private var isLogFile = false
@@ -163,16 +164,18 @@ public struct BuildLogParser: Sendable {
         case runaway
     }
 
+    /// Supply a working directory for a fixed job. With only a project root,
+    /// relative transcript names can belong to unrelated shell commands.
     public init(projectRoot: URL, workingDirectory: URL? = nil) {
         self.projectRoot = projectRoot.standardizedFileURL
-        self.directory = LogDirectory(projectRoot: projectRoot, current: workingDirectory ?? projectRoot)
+        self.directory = LogDirectory(projectRoot: projectRoot, current: workingDirectory ?? projectRoot, fixed: workingDirectory != nil)
     }
 
     /// Updates the directory against which relative log paths are resolved
     /// (for example the main source's folder when `latexmk -cd` runs, started
     /// from `launch`).
-    public mutating func setWorkingDirectory(_ directory: URL, launchedFrom launch: URL? = nil) {
-        self.directory = LogDirectory(projectRoot: projectRoot, current: directory, launch: launch)
+    public mutating func setWorkingDirectory(_ directory: URL, launchedFrom launch: URL? = nil, fixed: Bool = true) {
+        self.directory = LogDirectory(projectRoot: projectRoot, current: directory, launch: launch, fixed: fixed)
     }
 
     /// The records, by sequence, that a later run of the same document has
@@ -307,6 +310,10 @@ public struct BuildLogParser: Sendable {
         // It may build a document of the same name in another folder.
         if line.hasPrefix("Latexmk: This is Latexmk") || line.hasPrefix("make") && line.contains(": Entering directory ") {
             finishedRuns = [:]
+            latexmkPass = false
+        }
+        if line.hasPrefix("Run number "), line.contains(" of rule '") {
+            latexmkPass = true
         }
         // A TeX that starts inside a run belongs to it: TikZ externalization.
         if run == nil, line.hasPrefix("This is "), line.contains("TeX, Version ") {
@@ -329,14 +336,15 @@ public struct BuildLogParser: Sendable {
 
     /// `Transcript written on main.log.` ends a run: what an earlier run of the
     /// same document said no longer holds.
-    /// shortcut: two documents of one name count as one when the shell goes from
-    /// folder to folder and runs TeX itself; tell them apart if that matters.
     private mutating func endRun(_ line: String) -> Bool {
         guard line.hasPrefix(Self.transcript), line.hasSuffix(".") else { return false }
         echo = .none
         if let issues = run {
             let name = line.dropFirst(Self.transcript.count).dropLast().trimmingCharacters(in: ["\""])
-            superseded.formUnion(finishedRuns.updateValue(issues, forKey: directory.url(for: name).path) ?? [])
+            if directory.isKnown || latexmkPass || name.hasPrefix("/") {
+                superseded.formUnion(finishedRuns.updateValue(issues, forKey: directory.url(for: name).path) ?? [])
+            }
+            latexmkPass = false
             run = nil
         }
         return true
@@ -760,7 +768,13 @@ struct LogDirectory: Sendable {
     let launch: URL
     private(set) var current: URL
 
-    init(projectRoot: URL, current: URL, launch: URL? = nil) {
+    private let fixed: Bool
+    /// A direct command has a known working directory. A shell can change
+    /// folders silently unless the tool itself reports the change.
+    var isKnown: Bool { fixed || current != launch }
+
+    init(projectRoot: URL, current: URL, launch: URL? = nil, fixed: Bool = true) {
+        self.fixed = fixed
         self.projectRoot = projectRoot.standardizedFileURL
         self.current = current.standardizedFileURL
         self.launch = (launch ?? current).standardizedFileURL
