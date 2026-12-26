@@ -11,7 +11,7 @@ use serde_json::json;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fs,
     path::{Path, PathBuf},
@@ -73,20 +73,25 @@ fn facts(bbl: &str, sorted: bool) -> Vec<Vec<String>> {
 fn requested_lists(bcf: &str, oracle: &str, actual: &str) -> Result<String, Box<dyn Error>> {
     let section = regex::Regex::new(r"(?s)\\refsection\{(\d+)\}(.*?)\\endrefsection")?;
     let list = regex::Regex::new(r"(?s)\\datalist\[entry\]\{([^}]+)\}(.*?)\\enddatalist")?;
-    let index = |bbl: &str| -> Result<_, Box<dyn Error>> {
+    let index = |bbl: &str| -> Result<(BTreeSet<String>, BTreeMap<(String, String), String>), Box<dyn Error>> {
+        let mut sections = BTreeSet::new();
         let mut lists = BTreeMap::new();
         for block in section.captures_iter(bbl) {
+            let number = block[1].to_string();
+            if !sections.insert(number.clone()) {
+                return Err(format!("Duplicate refsection {number}").into());
+            }
             for item in list.captures_iter(&block[2]) {
-                let id = (block[1].to_string(), item[1].to_string());
+                let id = (number.clone(), item[1].to_string());
                 if lists.insert(id, item[2].to_string()).is_some() {
                     return Err(format!("Duplicate datalist {} in section {}", &item[1], &block[1]).into());
                 }
             }
         }
-        Ok(lists)
+        Ok((sections, lists))
     };
-    let oracle = index(oracle)?;
-    let mut preview = index(actual)?;
+    let (_, oracle) = index(oracle)?;
+    let (mut preview_sections, mut preview) = index(actual)?;
     let header = regex::Regex::new(r"<bcf:datalist\b[^>]*>")?;
     let attribute = regex::Regex::new(r#"(\w+)="([^"]*)""#)?;
     let mut expected = String::new();
@@ -97,19 +102,26 @@ fn requested_lists(bcf: &str, oracle: &str, actual: &str) -> Result<String, Box<
         if attrs.get("type").is_some_and(|kind| kind != "entry") {
             continue;
         }
+        let section_id = attrs.get("section").ok_or("Missing BCF section")?.clone();
         let id = (
-            attrs.get("section").ok_or("Missing BCF section")?.clone(),
+            section_id.clone(),
             attrs.get("name").ok_or("Missing BCF list name")?.clone(),
         );
         let reference = oracle.get(&id).ok_or_else(|| format!("Biber is missing list {id:?}"))?;
         let result = preview.remove(&id).ok_or_else(|| format!("Preview is missing list {id:?}"))?;
+        preview_sections.remove(&section_id);
         if entries(reference) != entries(&result) {
             return Err(format!("Different entries in list {id:?}: expected {:?}, got {:?}", entries(reference), entries(&result)).into());
         }
         expected.push_str(reference);
     }
-    if expected.is_empty() || !preview.is_empty() {
-        return Err(format!("Expected a BCF bibliography and no extra preview lists, got {:?}", preview.keys()).into());
+    if expected.is_empty() || !preview.is_empty() || !preview_sections.is_empty() {
+        return Err(format!(
+            "Expected a BCF bibliography and no extra preview sections/lists, got sections {:?} lists {:?}",
+            preview_sections,
+            preview.keys()
+        )
+        .into());
     }
     Ok(expected)
 }
@@ -119,13 +131,25 @@ fn requires_the_bcf_list_in_its_own_section() {
     let bcf = r#"<bcf:datalist section="1" type="entry" name="first"/>"#;
     let oracle = r"\refsection{1}\datalist[entry]{first}\entry{a}{book}{}\endentry\enddatalist\endrefsection";
     assert!(requested_lists(bcf, oracle, oracle).is_ok());
-    for omitted in [
+    for bad in [
         r"\refsection{1}\endrefsection".to_string(),
         oracle.replace("section{1}", "section{2}"),
         oracle.replace("{first}", "{second}"),
+        format!("{oracle}\\refsection{{99}}\\endrefsection"),
+        format!("{oracle}\\refsection{{1}}\\endrefsection"),
     ] {
-        assert!(requested_lists(bcf, oracle, &omitted).is_err());
+        assert!(requested_lists(bcf, oracle, &bad).is_err(), "expected error for {bad}");
     }
+    let multi_bcf = concat!(
+        r#"<bcf:datalist section="1" type="entry" name="first"/>"#,
+        r#"<bcf:datalist section="2" type="entry" name="second"/>"#,
+    );
+    let multi_bbl = concat!(
+        r"\refsection{1}\datalist[entry]{first}\entry{a}{book}{}\endentry\enddatalist\endrefsection",
+        r"\refsection{2}\datalist[entry]{second}\entry{b}{book}{}\endentry\enddatalist\endrefsection",
+    );
+    assert!(requested_lists(multi_bcf, multi_bbl, multi_bbl).is_ok());
+    assert!(requested_lists(multi_bcf, multi_bbl, &format!("{multi_bbl}\\refsection{{0}}\\endrefsection")).is_err());
 }
 struct Case {
     name: &'static str,
@@ -388,6 +412,48 @@ fn cases() -> Vec<Case> {
             options: "maxsortnames=1,minsortnames=1,uniquelist=false",
             preamble: r"\DeclareSortingTemplate{controls}{\sort{\field{author}}\sort{\field{title}}}\ExecuteBibliographyOptions{sorting=controls}",
             bib: r"@book{a,title={EntryA},author={Doe, Jane and Zebra, Zed},year={2025},publisher={Press}}@book{b,title={EntryB},author={Doe, Jane and Alpha, Ann},year={2025},publisher={Press}}",
+            body: r"\nocite{*}\printbibliography",
+        },
+        Case {
+            name: "multi-refsection",
+            options: "sorting=nyt",
+            preamble: "",
+            bib: r"@book{a,title={EntryA},author={Alpha, Ann},year={2025},publisher={Press}}
+@book{b,title={EntryB},author={Beta, Bob},year={2024},publisher={Press}}
+@book{c,title={EntryC},author={Gamma, Gus},year={2025},publisher={Press}}
+@book{d,title={EntryD},author={Delta, Dan},year={2023},publisher={Press}}",
+            body: r"\begin{refsection}\cite{a,b}\printbibliography\end{refsection}\begin{refsection}\cite{c,d}\printbibliography\end{refsection}",
+        },
+        Case {
+            name: "extended-names",
+            options: "labelalpha=true,sorting=anyt,useprefix=false,uniquename=full",
+            preamble: "",
+            bib: r"@article{ext_init,title={EntryInit},author={family=Smith, given=Jean-Luc, given-i={JL}, family-i={Sm}},date={2025}}
+@article{ext_init_hyph,title={EntryHyph},author={family=Smith, given=Jean-Luc, given-i={J-L}, prefix=van der, prefix-i={vd}, suffix=Jr., suffix-i={J}},date={2025}}
+@article{ext_prefix_true,title={EntryPrefTrue},author={family=Beethoven, given=Ludwig, prefix=van, useprefix=true},date={2025}}
+@article{ext_prefix_false,title={EntryPrefFalse},author={family=Beethoven, given=Ludwig, prefix=van, useprefix=false},date={2025}}
+@article{ext_opt_override,title={EntryOptOverride},author={family=Beethoven, given=Ludwig, prefix=van, useprefix=false},date={2025},options={useprefix=true}}
+@article{ext_mixed,title={EntryMixed},author={family=Beethoven, given=Ludwig, prefix=van, useprefix=true and family=Alpha, given=Ann, prefix=de la, useprefix=false},date={2025}}
+@article{ext_trailing,title={EntryTrailing},author={family=Smith, given=Jane,},date={2025}}",
+            body: r"\nocite{*}\printbibliography",
+        },
+        Case {
+            name: "edtf-dates-and-crossref",
+            options: "labelalpha=true,sorting=ynt,uniquename=false",
+            preamble: "",
+            bib: r"@article{edtf_pct,title={EntryPct},author={Alpha, Ann},date={2025%}}
+@article{edtf_unc,title={EntryUnc},author={Beta, Bob},date={2024?}}
+@article{edtf_cir,title={EntryCir},author={Gamma, Gus},date={2023~}}
+@article{edtf_sea,title={EntrySea},author={Delta, Dan},date={2022-21?}}
+@article{edtf_bce_unc,title={EntryBceUnc},author={Cicero, Marcus},date={-0044?}}
+@article{edtf_y_pos,title={EntryYPos},author={Future, Eve},date={Y12000}}
+@article{edtf_y_neg,title={EntryYNeg},author={Past, Adam},date={Y-12000}}
+@article{edtf_unk_end,title={EntryUnkEnd},author={Open, Frank},date={2021/}}
+@article{edtf_unk_start,title={EntryUnkStart},author={Start, Grace},date={/2021}}
+@article{edtf_open_range,title={EntryOpenRange},author={Range, Heidi},date={2018-21?/2020-24~},origdate={2010%/2011?}}
+@proceedings{pproc,title={ProcParent},editor={Ed, Ed},date={2019-06-15/2019-06-20},eventdate={2019-06-10/2019-06-12}}
+@inproceedings{cproc_own,title={ChildOwn},author={Child, Ivan},crossref={pproc},date={2025}}
+@inproceedings{cproc_inh,title={ChildInh},author={Child, Jane},crossref={pproc}}",
             body: r"\nocite{*}\printbibliography",
         },
     ]
