@@ -501,6 +501,23 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(try hits(#"(?i)\bda[^a-r\]]s\b|\Qfine\E|\x53TRA\u1E9E\p{Lu}"#, regex: true), ["Straße", "STRAẞE", "Dass", "fine"])
     }
 
+    func testQuotedAndNamedLiteralsUseSingleCharacterCaseFolding() throws {
+        let text = #"\documentclass ß ẞ ﬁ file. [ß] SS"#
+        for query in ["ß", #"\Qß\E"#, #"\x{df}"#, #"\N{LATIN SMALL LETTER SHARP S}"#] {
+            let options = opts(query, regex: true)
+            let result = try ProjectSearch.replaceAll(text, options: options, with: "@")
+            XCTAssertEqual(result.text, #"\documentclass @ @ ﬁ file. [@] SS"#, query)
+            XCTAssertEqual(try ProjectSearch.search(text, options: options).count, 3, query)
+        }
+        for (query, expected) in [
+            (#"\Qﬁ\E"#, #"\documentclass ß ẞ @ file. [ß] SS"#),
+            (#"\Q[ß]\E"#, #"\documentclass ß ẞ ﬁ file. @ SS"#),
+            (#"\QSS"#, #"\documentcla@ ß ẞ ﬁ file. [ß] @"#),
+        ] {
+            XCTAssertEqual(try ProjectSearch.replaceAll(text, options: opts(query, regex: true), with: "@").text, expected)
+        }
+    }
+
     /// A cancelled search stops inside the file instead of scanning it all.
     func testCancelledSearchStopsWithinALargeFile() async throws {
         let text = String(repeating: "ab\n", count: 200_000)
