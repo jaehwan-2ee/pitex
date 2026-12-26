@@ -316,7 +316,7 @@ struct AgentPanel: View {
     @ViewBuilder
     private var transcriptArea: some View {
         Group {
-            if coordinator.transcript.isEmpty {
+            if coordinator.transcript.isEmpty && coordinator.inFlightPrompts.isEmpty {
                 emptyState
             } else {
                 transcriptView
@@ -1007,6 +1007,20 @@ struct AgentPanel: View {
                             .id("summary-\(coordinator.transcript[prompt].id)")
                         }
                     }
+                    ForEach(coordinator.inFlightPrompts) { item in
+                        AgentInFlightPromptRow(payload: item.payload, fontSize: settings.aiFontSize)
+                            .id(item.id)
+                    }
+                    if !coordinator.inFlightPrompts.isEmpty {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("assistant.queue.sending")
+                                .font(.system(size: max(settings.aiFontSize - 2, 9)))
+                                .foregroundStyle(.secondary)
+                        }
+                        .id("pitex.assistant.sendingIndicator")
+                        .accessibilityIdentifier("pitex.assistant.sending")
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -1022,6 +1036,7 @@ struct AgentPanel: View {
             }
             .onChange(of: coordinator.transcript.count) { _, _ in followLatest(proxy) }
             .onChange(of: coordinator.transcript.last?.text) { _, _ in followLatest(proxy) }
+            .onChange(of: coordinator.inFlightPrompts.count) { _, _ in followLatest(proxy) }
             .overlay(alignment: .bottom) {
                 if scrollPin.unseen {
                     Button {
@@ -1074,11 +1089,57 @@ struct AgentPanel: View {
 
     /// The last drawn item: a subagent's newest call has no view of its own inside a closed card.
     private func scrollToLatest(_ proxy: ScrollViewProxy) {
+        if !coordinator.inFlightPrompts.isEmpty {
+            proxy.scrollTo("pitex.assistant.sendingIndicator", anchor: .bottom)
+            return
+        }
         switch coordinator.turnItems.last {
         case let .row(index, _)?: proxy.scrollTo(coordinator.transcript[index].id, anchor: .bottom)
         case let .summary(prompt, _, _)?: proxy.scrollTo("summary-\(coordinator.transcript[prompt].id)", anchor: .bottom)
         case nil: break
         }
+    }
+}
+
+/// A sent prompt awaiting backend acceptance, rendered below `transcript` without
+/// altering `transcript` indices (Fork/Rewind counts stay aligned with the backend).
+private struct AgentInFlightPromptRow: View {
+    let payload: AgentRetryPayload
+    let fontSize: Double
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 32)
+            VStack(alignment: .trailing, spacing: 6) {
+                if payload.text.isEmpty, payload.images.isEmpty {
+                    Text("assistant.image.label")
+                        .font(.system(size: fontSize))
+                        .foregroundStyle(.secondary)
+                } else if !payload.text.isEmpty {
+                    Text(verbatim: payload.text)
+                        .font(.system(size: fontSize))
+                        .textSelection(.enabled)
+                }
+                if !payload.images.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(payload.images) { image in
+                            if let thumbnail = NSImage(data: image.data) {
+                                Image(nsImage: thumbnail)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(maxWidth: 96, maxHeight: 96)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .accessibilityLabel(Text(verbatim: image.name))
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+        }
+        .accessibilityIdentifier("pitex.assistant.inFlightPrompt")
     }
 }
 

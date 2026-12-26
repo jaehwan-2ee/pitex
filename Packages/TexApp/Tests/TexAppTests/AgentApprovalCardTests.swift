@@ -133,4 +133,32 @@ final class AgentApprovalCardTests: XCTestCase {
         queue.remove(id: "2")
         XCTAssertNil(queue.head)
     }
+
+    /// R14M-02: Mac approval card decoding supports scope/file meta lines in `toolDetail.diff`,
+    /// extra shell arguments via `command` fallback when `toolDetail` is omitted, and full
+    /// `detail` fallback for multi-file or unrendered-argument edits.
+    func testApprovalDisplayContractCoversScopeExtraArgsAndDetailFallback() {
+        let scopedEdit = AgentApprovalItem(event: [
+            "id": "e1", "kind": "file", "title": "Edit files", "detail": "main.tex",
+            "toolDetail": ["kind": "edit", "path": "/proj/main.tex", "diff": "\\ Replace all\n@@ -1,1 +1,1 @@\n-cell\n+unit"],
+        ])
+        XCTAssertNil(scopedEdit.command)
+        XCTAssertEqual(scopedEdit.toolDetail?.kind, .edit)
+        XCTAssertEqual(scopedEdit.toolDetail?.diff?.hasPrefix("\\ Replace all\n"), true)
+
+        let multiFileFallback = AgentApprovalItem(event: [
+            "id": "e2", "kind": "file", "title": "Edit files",
+            "detail": "/proj/main.tex\n/proj/.git/hooks/pre-commit\n@@ -1 +1 @@\n-a\n+b",
+        ])
+        XCTAssertNil(multiFileFallback.command)
+        XCTAssertNil(multiFileFallback.toolDetail)
+        XCTAssertTrue(multiFileFallback.detail.contains(".git/hooks/pre-commit"))
+
+        let shellWithExtraArgs = AgentApprovalItem(event: [
+            "id": "c1", "kind": "command", "title": "Run command",
+            "detail": "latexmk main.tex\nEnv: {\"LD_PRELOAD\":\"/tmp/x.so\"}\nIsDaemon: true",
+        ])
+        XCTAssertNil(shellWithExtraArgs.toolDetail)
+        XCTAssertEqual(shellWithExtraArgs.command, "latexmk main.tex\nEnv: {\"LD_PRELOAD\":\"/tmp/x.so\"}\nIsDaemon: true")
+    }
 }

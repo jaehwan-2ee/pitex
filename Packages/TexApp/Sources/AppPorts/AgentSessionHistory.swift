@@ -125,7 +125,7 @@ public enum AgentSessionHistory {
 
     private static func loadIndex(_ url: URL, fileManager: FileManager) -> [String: Any]? {
         guard let data = fileManager.contents(atPath: url.path),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let object = AgentJSON.decodeObject(data),
               object["version"] as? Int == 1, object["sessions"] is [String: Any] else { return nil }
         return object
     }
@@ -255,7 +255,7 @@ public enum AgentSessionHistory {
 
         /// Set once `line` settles it; nil means keep reading.
         mutating func feed(_ line: Data) -> Verdict? {
-            guard let entry = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+            guard let entry = AgentJSON.decodeObject(line),
                   let type = entry["type"] as? String else { return nil }
             if type == "session",
                let expectedCanonical,
