@@ -8830,7 +8830,9 @@ impl WorkspaceModel {
             .filter_map(|url| Self::relative_path(url, &root).ok())
             .map(|rel| rel.raw_value().to_string())
             .collect();
-        let targets = clean_targets(&root, &stem, &sources);
+        // The mirror cannot prove the bytes currently on the device.
+        let generated_bbl = self.remote.is_none() && generated_bibliography(&root.join(format!("{stem}.bbl")));
+        let targets = clean_targets(&stem, &sources, generated_bbl);
         let kept = remove_build_outputs(&root, &targets);
         if let (Some(remote), Some(sink)) = (&self.remote, self.sink()) {
             let sync = remote.sync.clone();
@@ -9978,21 +9980,62 @@ fn append_build_log_capped(log: &mut String, text: &str, limit: usize) {
 /// `BuildOutputCleaner.auxiliaryExtensions`.
 const CLEAN_AUXILIARY_EXTENSIONS: [&str; 9] = ["glo", "gls", "glg", "glsdefs", "acn", "acr", "alg", "nlo", "nls"];
 
+/// latexmk records both the rule that produced the BBL and checksums of
+/// the files it read. A later TeX pass can record a hand edit as an input,
+/// so also require that the producer's log is at least as recent as the BBL.
+fn generated_bibliography(bbl: &Path) -> bool {
+    use gtk4::glib::{compute_checksum_for_data, ChecksumType};
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let Some(written) = modified(bbl) else { return false };
+    if modified(&bbl.with_extension("blg")) < Some(written) {
+        return false;
+    }
+    let Some(folder) = bbl.parent() else { return false };
+    let Some(name) = bbl.file_name().and_then(|n| n.to_str()) else { return false };
+    let Some(db) = read_bytes_capped(&bbl.with_extension("fdb_latexmk"), MAX_TEXT_BYTES)
+        .and_then(|bytes| String::from_utf8(bytes).ok()) else { return false };
+    let matches = |file: &Path, record: &str| {
+        let Some(digest) = record.split_whitespace().nth(2) else { return false };
+        read_bytes_capped(file, MAX_TEXT_BYTES)
+            .and_then(|bytes| compute_checksum_for_data(ChecksumType::Md5, &bytes))
+            .is_some_and(|sum| sum.as_str() == digest)
+    };
+    for tool in ["bibtex", "biber"] {
+        let rule = format!("{tool} {}", name.strip_suffix(".bbl").unwrap_or(name));
+        let mut producing = false;
+        let mut database = false;
+        let mut output = false;
+        for line in db.lines() {
+            if line.starts_with('[') {
+                producing = line.starts_with(&format!("[\"{rule}\"] "))
+                    && line.contains(&format!(" \"{name}\" ")) && line.ends_with(" 0");
+                continue;
+            }
+            let Some((path, record)) = line.strip_prefix("  \"").and_then(|line| line.split_once("\" ")) else { continue };
+            if producing && path.ends_with(".bib") {
+                let path = Path::new(path);
+                if !path.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+                    || !matches(&folder.join(path), record) {
+                    return false;
+                }
+                database = true;
+            }
+            if path == name && record.ends_with(&format!(" \"{rule}\"")) {
+                output = matches(bbl, record);
+            }
+        }
+        if database && output {
+            return true;
+        }
+    }
+    false
+}
+
 /// What Build → Clean removes, relative to the project root: the main
 /// document's `stem.ext` outputs, the `.aux` every TeX source of the project
 /// writes (`\include{chapters/ch1}` leaves `chapters/ch1.aux`), and
 /// minted's cache folders beside the main document. A folder ends in `/`.
-/// Keeps `{stem}.bbl` unless the build can recreate it (a `.bib` file exists
-/// in the project or `{stem}.bcf`/`{stem}.blg` is present).
-/// Port of `BuildOutputCleaner.targets`.
-fn clean_targets(root: &Path, stem: &str, sources: &[String]) -> Vec<String> {
-    let can_recreate_bbl = sources.iter().any(|s| {
-        Path::new(s)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("bib"))
-    }) || root.join(format!("{stem}.bcf")).is_file()
-        || root.join(format!("{stem}.blg")).is_file();
+fn clean_targets(stem: &str, sources: &[String], can_recreate_bbl: bool) -> Vec<String> {
     let mut paths: Vec<String> = WorkspaceModel::GENERATED_OUTPUT_EXTENSIONS
         .iter()
         .chain(&CLEAN_AUXILIARY_EXTENSIONS)
@@ -10721,18 +10764,33 @@ mod wave2a_fixes {
         assert!(root.join("main.bbl").exists(), "hand-supplied main.bbl must be preserved");
         assert!(!root.join("main.aux").exists(), "main.aux should still be removed");
 
-        // Once a .bib exists in the project, Clean can safely remove main.bbl.
+        std::fs::write(root.join("main.tex"), "\\input{main.bbl}\n").unwrap();
         std::fs::write(root.join("refs.bib"), "@article{k, title={T}}\n").unwrap();
         model.project_files.push(root.join("refs.bib"));
         model.clean_build_artifacts().unwrap();
-        assert!(!root.join("main.bbl").exists(), "regenerable main.bbl should be removed");
-
-        // Also regenerable when a .blg exists even without a listed .bib.
+        assert!(root.join("main.bbl").exists(), "unrelated database");
         model.project_files.retain(|p| p != &root.join("refs.bib"));
-        std::fs::write(root.join("main.bbl"), "generated\n").unwrap();
         std::fs::write(root.join("main.blg"), "log\n").unwrap();
         model.clean_build_artifacts().unwrap();
-        assert!(!root.join("main.bbl").exists(), "main.bbl with main.blg should be removed");
+        assert!(root.join("main.bbl").exists(), "a log alone is insufficient");
+
+        for tool in ["bibtex", "biber"] {
+            let digest = |path: &str| gtk4::glib::compute_checksum_for_data(
+                gtk4::glib::ChecksumType::Md5, &std::fs::read(root.join(path)).unwrap()
+            ).unwrap();
+            std::fs::write(root.join("main.bbl"), "generated\n").unwrap();
+            let db = format!(
+                "[\"{tool} main\"] 0 \"main.aux\" \"main.bbl\" \"main\" 0 0\n  \"refs.bib\" 0 23 {} \"\"\n[\"pdflatex\"]\n  \"main.bbl\" 0 10 {} \"{tool} main\"\n",
+                digest("refs.bib"), digest("main.bbl")
+            );
+            for text in ["corrected\n", "generated\n"] {
+                std::fs::write(root.join("main.bbl"), text).unwrap();
+                std::fs::write(root.join("main.blg"), "log\n").unwrap();
+                std::fs::write(root.join("main.fdb_latexmk"), &db).unwrap();
+                model.clean_build_artifacts().unwrap();
+                assert_eq!(root.join("main.bbl").exists(), text == "corrected\n", "{tool}: {text}");
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
