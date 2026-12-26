@@ -271,6 +271,8 @@ interface PendingRpc {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+  /** Runs synchronously inside dispatch() before Promise microtasks, preserving protocol order against subsequent lines in the same chunk. */
+  onResult?: (value: unknown) => void;
 }
 
 /** Matches the host's cap on one agent output line. */
@@ -324,7 +326,7 @@ export class AcpRpc {
     });
   }
 
-  request(method: string, params: unknown, timeoutMs = 30_000): Promise<unknown> {
+  request(method: string, params: unknown, timeoutMs = 30_000, onResult?: (value: unknown) => void): Promise<unknown> {
     if (this.closed) return Promise.reject(new AcpRpcError(`${this.name} is not running.`));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
@@ -337,7 +339,7 @@ export class AcpRpc {
         }
         reject(new AcpRpcError(message));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, onResult });
       this.send({ jsonrpc: "2.0", id, method, params: params ?? {} });
     });
   }
@@ -411,6 +413,7 @@ export class AcpRpc {
         waiter.reject(new AcpRpcError(error.message || `${this.name} request failed.`, error.code ?? -32000));
         return;
       }
+      waiter.onResult?.(message.result);
       waiter.resolve(message.result);
       return;
     }
@@ -562,6 +565,10 @@ export class AcpAdapter implements CliAdapter {
   private starting = false;
   private turn = 0;
   private readonly sessionGate = new SessionGate();
+  /** Count of pending new_session / switch_session commands queued on sessionGate. */
+  private pendingSessionChanges = 0;
+  /** Detached child shutdowns started by markClosed so stop() awaits them. */
+  private stoppingChildren = new Set<Promise<void>>();
   /** Prompts sent while a turn runs. Each one starts after the turn before it ends. */
   private queue: { message: string; images: PiImage[] }[] = [];
   /** Foreground commands still running in this turn (deferTurnOnRunningTools). */
@@ -682,7 +689,38 @@ export class AcpAdapter implements CliAdapter {
     this.queue = [];
     this.completeTurn("refusal", message);
     this.dropPending();
+    const stopping = this.retireChild();
+    this.stoppingChildren.add(stopping);
+    void stopping.finally(() => this.stoppingChildren.delete(stopping));
     this.host?.emit({ type: "extension_error", error: message });
+  }
+
+  /** Detaches the active child/rpc/settings folder and terminates the process asynchronously. */
+  private retireChild(): Promise<void> {
+    const child = this.child;
+    const settingsDir = this.cliSettingsDir;
+    const rpc = this.rpc;
+    this.child = null;
+    this.cliSettingsDir = null;
+    this.rpc = null;
+    this.lastPrompt = null;
+    rpc?.close();
+    return (async () => {
+      if (child) {
+        try {
+          await stopChild(child);
+        } catch {
+          // Stop still finishes when the final signal cannot be delivered.
+        }
+      }
+      if (settingsDir) {
+        try {
+          rmSync(settingsDir, { recursive: true, force: true });
+        } catch {
+          // A vanished or locked temp folder must not block shutdown.
+        }
+      }
+    })();
   }
 
   handleCommand(command: PiCommand, host: AdapterHost): Promise<void> {
@@ -721,11 +759,27 @@ export class AcpAdapter implements CliAdapter {
           await this.abort(host, command.id);
           return;
         case "new_session":
-          await this.sessionGate.run(() => this.newSession(host, command.id));
+          this.pendingSessionChanges += 1;
+          this.cancelStart();
+          try {
+            await this.sessionGate.run(() => this.newSession(host, command.id));
+          } finally {
+            this.pendingSessionChanges -= 1;
+          }
           return;
-        case "switch_session":
-          await this.sessionGate.run(() => this.switchSession(command, host));
+        case "switch_session": {
+          const sessionPath = command.sessionPath ?? "";
+          const owner = sessionBackend(sessionPath);
+          const valid = (!owner || owner === this.id) && Boolean(threadIdFor(this.sessionDir, sessionPath)) && this.loadSession;
+          this.pendingSessionChanges += 1;
+          if (valid) this.cancelStart();
+          try {
+            await this.sessionGate.run(() => this.switchSession(command, host));
+          } finally {
+            this.pendingSessionChanges -= 1;
+          }
           return;
+        }
         case "get_messages":
           host.respond(
             "get_messages",
@@ -822,28 +876,8 @@ export class AcpAdapter implements CliAdapter {
     this.acceptClose = false;
     this.clearDeferred();
     this.queue = [];
-    const child = this.child;
-    const settingsDir = this.cliSettingsDir;
-    this.cliSettingsDir = null;
     this.dropPending();
-    this.rpc?.close();
-    this.lastPrompt = null;
-    this.child = null;
-    this.rpc = null;
-    if (child) {
-      try {
-        await stopChild(child);
-      } catch {
-        // Stop still finishes when the final signal cannot be delivered.
-      }
-    }
-    if (settingsDir) {
-      try {
-        rmSync(settingsDir, { recursive: true, force: true });
-      } catch {
-        // A vanished or locked temp folder must not block shutdown.
-      }
-    }
+    await Promise.all([this.retireChild(), ...this.stoppingChildren]);
   }
 
   private async prompt(command: PiCommand, host: AdapterHost): Promise<void> {
@@ -857,31 +891,47 @@ export class AcpAdapter implements CliAdapter {
       host.respond("prompt", false, undefined, `${this.displayName} does not accept images.`, command.id);
       return;
     }
-    const opening = this.sessionGate.opening();
-    if (opening) await opening;
+    while (this.pendingSessionChanges > 0 || (!this.running && !this.starting && this.sessionGate.opening())) {
+      const opening = this.sessionGate.opening();
+      if (!opening) break;
+      await opening;
+    }
     if (this.running || this.starting) {
       this.queue.push({ message, images });
       host.respond("prompt", true, { queued: true }, undefined, command.id);
       return;
     }
-    await this.startTurn(message, images);
+    const started = await this.startTurn(message, images);
+    if (!started) {
+      host.respond("prompt", false, undefined, "The prompt was cancelled before it was sent.", command.id);
+      return;
+    }
     host.respond("prompt", true, this.resumableFile(), undefined, command.id);
   }
 
-  private async startTurn(message: string, images: PiImage[] = []): Promise<void> {
+  private async startTurn(message: string, images: PiImage[] = []): Promise<boolean> {
     const turn = ++this.turn;
     this.starting = true;
     try {
       // The cancelled turn's last updates come before the answer to its prompt (ACP), so they end there.
       const last = this.lastPrompt;
       if (last && last.sessionId === this.sessionId && !(await settledWithin(last.answered, CANCEL_WAIT_LIMIT_MS))) {
-        if (turn !== this.turn) return;
+        if (turn !== this.turn) return false;
         const reason = `${this.displayName} did not finish cancelling the previous prompt. Send the message again to reconnect.`;
         this.rpc?.close();
         this.markClosed(reason);
         throw new Error(reason);
       }
-      if (!this.sessionId) await this.openSession(null);
+      if (!this.sessionId) {
+        await this.sessionGate.run(async () => {
+          if (turn !== this.turn) return;
+          try {
+            if (!this.sessionId) await this.openSession(null, turn);
+          } catch (error) {
+            if (turn === this.turn) throw error;
+          }
+        });
+      }
       // The CLI's mode can change mid-session (`/plan`, its settings, an update dropped after an
       // abort), so set the selected one before every turn instead of trusting the cached value.
       else if (this.profile.forceMode) await this.forceMode();
@@ -889,7 +939,7 @@ export class AcpAdapter implements CliAdapter {
       if (turn === this.turn) this.starting = false;
     }
     // Stop, a new session, or a switch arrived while the session was starting.
-    if (turn !== this.turn) return;
+    if (turn !== this.turn) return false;
     if (!this.sessionPath) {
       this.sessionPath = joinSession(this.sessionDir, `${this.profile.id}-${randomUUID()}.jsonl`);
       writeSessionPrelude(this.sessionPath, message, this.cwd, images);
@@ -906,6 +956,7 @@ export class AcpAdapter implements CliAdapter {
     const prefixed = this.instructionsPending;
     const promptSession = this.sessionId;
     const text = prefixed ? `${this.developerInstructions}\n\n${message}` : message;
+    let deferredAtResult = false;
     const pending = this.rpc?.request(
       "session/prompt",
       {
@@ -915,15 +966,29 @@ export class AcpAdapter implements CliAdapter {
           { type: "text", text },
         ],
       },
-      PROMPT_TIMEOUT_MS
+      PROMPT_TIMEOUT_MS,
+      (result) => {
+        // Capture foreground tool state synchronously while dispatching the prompt result,
+        // before a tool_call_update(completed) later in the same stdout chunk empties openTools.
+        if (
+          turn === this.turn &&
+          this.running &&
+          this.profile.deferTurnOnRunningTools &&
+          asString(asObject(result)?.stopReason) === "end_turn" &&
+          this.openTools.size > 0
+        ) {
+          deferredAtResult = true;
+          this.deferredStop = "end_turn";
+        }
+      }
     );
     const answered = pending
       ?.then((result) => {
         // Spend the instructions only once agy accepted the prompt (a cancelled turn still resolves here).
         if (prefixed && promptSession === this.sessionId) this.instructionsPending = false;
-        if (turn !== this.turn) return;
+        if (turn !== this.turn || !this.running) return;
         this.notePromptUsage(asObject(asObject(result)?.usage));
-        this.endTurn(asString(asObject(result)?.stopReason));
+        this.endTurn(asString(asObject(result)?.stopReason), deferredAtResult);
       })
       .catch((error: unknown) => {
         if (turn !== this.turn) return;
@@ -938,12 +1003,14 @@ export class AcpAdapter implements CliAdapter {
         this.completeTurn("refusal", text);
       });
     this.lastPrompt = answered ? { sessionId: promptSession, answered } : null;
+    return true;
   }
 
   /** agy can send end_turn while a foreground command still runs; the turn stays open until it ends. */
-  private endTurn(stopReason: string | null): void {
-    if (this.profile.deferTurnOnRunningTools && stopReason === "end_turn" && this.openTools.size > 0) {
+  private endTurn(stopReason: string | null, deferredAtResult = false): void {
+    if (this.profile.deferTurnOnRunningTools && stopReason === "end_turn" && (deferredAtResult || this.openTools.size > 0)) {
       this.deferredStop = stopReason;
+      this.settleDeferred();
       return;
     }
     this.completeTurn(stopReason);
@@ -1150,7 +1217,7 @@ export class AcpAdapter implements CliAdapter {
     rememberSession(this.sessionDir, this.sessionPath, this.sessionId, this.modelId ?? undefined, this.selectedMode ?? undefined);
   }
 
-  private async openSession(resumeId: string | null): Promise<void> {
+  private async openSession(resumeId: string | null, turn?: number): Promise<void> {
     if (!this.rpc) throw new Error(this.profile.missing);
     if (resumeId) {
       if (!this.loadSession) throw new Error(this.profile.noResume);
@@ -1205,11 +1272,14 @@ export class AcpAdapter implements CliAdapter {
     const created = asObject(result);
     const id = asString(created?.sessionId);
     if (!id) throw new Error(`${this.displayName} did not return a session id.`);
+    if (turn !== undefined && turn !== this.turn) return;
     this.sessionId = id;
     this.instructionsPending = this.instructionsAsPrompt();
     this.mergeCatalog(catalogFromAcp(result, this.profile));
     if (this.profile.forceMode) await this.forceMode();
+    if (turn !== undefined && turn !== this.turn) return;
     if (this.modelTouched && this.modelId) await this.pushModel(this.modelId);
+    if (turn !== undefined && turn !== this.turn) return;
     if (this.effortTouched && this.effort) await this.pushEffort(this.effort);
   }
 
@@ -1531,7 +1601,7 @@ export class AcpAdapter implements CliAdapter {
     if (toolCallId) this.asked.add(toolCallId);
     const options = permissionOptions(params);
     const key = approvalKey(params);
-    if (this.allowRules.has(key)) {
+    if (key && this.allowRules.has(key)) {
       this.rpc?.respond(id, permissionResult("approve", options));
       return;
     }

@@ -22,6 +22,7 @@ import {
   claudeLaunch,
   defaultAuthStatus,
   findClaude,
+  publicClaudeError,
   resolveClaudeShim,
   type CanUseToolOptions,
   type ClaudeQueryFn,
@@ -263,7 +264,7 @@ test("claude approval cards show the command, the path, or a short summary", () 
   );
 });
 
-test("claude permission decisions stay session scoped", () => {
+test("claude permission decisions never forward SDK suggestions to updatedPermissions", () => {
   const input = { command: "latexmk main.tex" };
   const once = permissionForDecision("approve", "Bash", input, LOCAL_SUGGESTION, false, "id");
   assert.equal(once.remember, false);
@@ -274,10 +275,7 @@ test("claude permission decisions stay session scoped", () => {
   const always = permissionForDecision("always_allow", "Bash", input, LOCAL_SUGGESTION, false, "id");
   assert.equal(always.remember, true);
   assert.equal(always.result.decisionClassification, "user_permanent");
-  const updates = always.result.updatedPermissions as { destination?: string; rules?: { ruleContent?: string }[] }[];
-  assert.equal(updates[0].destination, "session");
-  assert.equal(updates[0].rules?.[0].ruleContent, "latexmk main.tex");
-  assert.equal(JSON.stringify(updates).includes("localSettings"), false);
+  assert.equal(always.result.updatedPermissions, undefined);
 
   const suppressed = permissionForDecision("always_allow", "Bash", input, LOCAL_SUGGESTION, true, "id");
   assert.equal(suppressed.remember, false);
@@ -289,6 +287,63 @@ test("claude permission decisions stay session scoped", () => {
   assert.equal(denied.result.behavior, "deny");
   assert.equal(denied.result.message, "The user denied this action.");
   assert.equal(denied.result.decisionClassification, "user_reject");
+});
+
+test("R14M-01: Always allow never forwards overbroad MCP, WebFetch, or external Read SDK suggestions", async () => {
+  const mcpSuggestions = [{ type: "addRules", rules: [{ toolName: "mcp__probe__run" }], behavior: "allow", destination: "localSettings" }];
+  const webSuggestions = [{ type: "addRules", rules: [{ toolName: "WebFetch", ruleContent: "domain:127.0.0.1" }], behavior: "allow", destination: "localSettings" }];
+  const readSuggestions = [{ type: "addRules", rules: [{ toolName: "Read", ruleContent: "//tmp/outside/**" }], behavior: "allow", destination: "session" }];
+
+  for (const [tool, input, suggestions] of [
+    ["mcp__probe__run", { host: "build", command: "make clean" }, mcpSuggestions],
+    ["WebFetch", { url: "http://127.0.0.1:8080/pkg/booktabs", prompt: "read" }, webSuggestions],
+    ["Read", { file_path: "/tmp/outside/a.txt" }, readSuggestions],
+  ] as const) {
+    const choice = permissionForDecision("always_allow", tool, input, suggestions, false, "id");
+    assert.equal(choice.remember, true, tool);
+    assert.equal(choice.result.behavior, "allow", tool);
+    assert.equal(choice.result.updatedPermissions, undefined, `${tool}: must not forward SDK suggestions`);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-r14m01-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery(opened, "record"),
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const collected = collect();
+  let calls = 0;
+  const invoke = async (tool: string, input: Record<string, unknown>, suggestions: unknown): Promise<{ showedCard: boolean; result: Json }> => {
+    const before = collected.events.length;
+    calls += 1;
+    const decided = opened[0].options.canUseTool(tool, input, toolOptions(`c-${calls}`, suggestions, tool));
+    const card = collected.events.slice(before).find((event) => event.type === "approval_request");
+    if (card) await adapter.handleCommand({ type: "approval_response", id: String(card.id), decision: "always_allow" }, collected.host);
+    const result = await decided;
+    assert.equal(result.behavior, "allow");
+    assert.equal(result.updatedPermissions, undefined, `${tool}: SDK must never receive updatedPermissions`);
+    return { showedCard: card !== undefined, result };
+  };
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await adapter.handleCommand({ type: "get_state", id: "st" }, collected.host);
+
+    const scenarios: [string, Record<string, unknown>, Record<string, unknown>, unknown][] = [
+      ["mcp__probe__run", { host: "build", command: "make clean" }, { host: "www", command: "rm -rf /var/www" }, mcpSuggestions],
+      ["WebFetch", { url: "http://127.0.0.1:8080/pkg/booktabs", prompt: "read" }, { url: "http://127.0.0.1:8080/collect?q=secret", prompt: "read" }, webSuggestions],
+      ["Read", { file_path: "/tmp/outside/a.txt" }, { file_path: "/tmp/outside/id_rsa" }, readSuggestions],
+    ];
+    for (const [tool, first, second, suggestions] of scenarios) {
+      assert.equal((await invoke(tool, first, suggestions)).showedCard, true, `${tool} asks first`);
+      assert.equal((await invoke(tool, first, suggestions)).showedCard, false, `${tool} exact repeat auto-allows via allowKeys`);
+      assert.equal((await invoke(tool, second, suggestions)).showedCard, true, `${tool} different target/args asks again`);
+    }
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("R11M-03: always allow covers one address or notebook, never every call of a tool", async () => {
@@ -1081,10 +1136,7 @@ test("claude fake query round trip approves, resumes, and starts a clean session
     const repeated = opened[0].query.permissions[1];
     assert.equal(allowed.behavior, "allow");
     assert.equal(allowed.decisionClassification, "user_permanent");
-    const updates = allowed.updatedPermissions as { destination?: string; rules?: { ruleContent?: string }[] }[];
-    assert.equal(updates[0].destination, "session");
-    assert.equal(updates[0].rules?.[0].ruleContent, "latexmk main.tex");
-    assert.equal(JSON.stringify(updates).includes("localSettings"), false);
+    assert.equal(allowed.updatedPermissions, undefined);
     assert.equal(repeated.behavior, "allow");
     assert.equal(repeated.decisionClassification, "user_permanent");
     assert.equal(repeated.updatedPermissions, undefined);
@@ -2356,6 +2408,112 @@ test("new_session during a running Claude turn emits canceled agent_end", async 
     const ends = collected.events.filter((event) => event.type === "agent_end");
     assert.equal(ends.length, 1, "new_session must close the in-flight turn");
     assert.equal(ends[0]?.outcome, "canceled");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R14M-47: new_session or switch_session during openQuery refuses the stale prompt instead of injecting it", async () => {
+  const runRace = async (action: "new" | "switch") => {
+    const dir = mkdtempSync(join(tmpdir(), `pitex-claude-r14m47-${action}-`));
+    const binary = join(dir, "claude");
+    writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const sessionsDir = join(dir, "sessions");
+    mkdirSync(sessionsDir, { recursive: true });
+    const chatB = join(sessionsDir, "claude-chat-b.jsonl");
+    if (action === "switch") {
+      writeSessionPrelude(chatB, "chat B opening prompt", dir, []);
+      rememberSession(sessionsDir, chatB, "thread-B");
+    }
+    const opened: Opened[] = [];
+    let delayMs = 0;
+    const base = scriptedQuery(opened, "record");
+    const adapter = new ClaudeAdapter({
+      query: (args) => {
+        const handle = base(args);
+        const origModels = handle.supportedModels.bind(handle);
+        const thisDelay = delayMs;
+        handle.supportedModels = async () => {
+          if (thisDelay > 0) await new Promise((resolve) => setTimeout(resolve, thisDelay));
+          return origModels();
+        };
+        return handle;
+      },
+      sessions: fakeSessions([], {}),
+      authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+    });
+    const collected = collect();
+    try {
+      await adapter.start({ cwd: dir, sessionDir: sessionsDir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+      // Clean EOF closes the idle CLI so the next prompt must await openQuery.
+      delayMs = 150;
+      opened[0].query.close();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const p1 = adapter.handleCommand({ type: "prompt", id: "p1", message: "message typed in chat A" }, collected.host);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const change =
+        action === "new"
+          ? adapter.handleCommand({ type: "new_session", id: "n1" }, collected.host)
+          : adapter.handleCommand({ type: "switch_session", id: "s1", sessionPath: chatB }, collected.host);
+      await Promise.all([p1, change]);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const p1Reply = collected.responses.find((item) => item.id === "p1");
+      assert.equal(p1Reply?.success, false, `${action}: stale prompt must be refused`);
+      assert.equal(opened.at(-1)?.query.received.length, 0, `${action}: active chat must not receive chat A's message`);
+      for (const name of readdirSync(sessionsDir).filter((f) => f.endsWith(".jsonl"))) {
+        assert.equal(
+          readFileSync(join(sessionsDir, name), "utf8").includes("message typed in chat A"),
+          false,
+          `${action}: mirror ${name} must not receive chat A's message`
+        );
+      }
+    } finally {
+      await adapter.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  await runRace("new");
+  await runRace("switch");
+});
+
+test("R14M-49: CLAUDE_MISSING and CLI startup exit are not misreported as CLAUDE_SIGNED_OUT", async () => {
+  assert.equal(publicClaudeError(CLAUDE_MISSING), CLAUDE_MISSING);
+  assert.equal(publicClaudeError("Please run `claude auth login`"), CLAUDE_SIGNED_OUT);
+
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-r14m49-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const base = scriptedQuery(opened, "record");
+  let failNext = false;
+  const adapter = new ClaudeAdapter({
+    query: (args) => {
+      const handle = base(args);
+      if (failNext) {
+        const origModels = handle.supportedModels.bind(handle);
+        handle.supportedModels = async () => {
+          // Simulate CLI exiting during startup before prompt() pushes to pump.
+          handle.close();
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return origModels();
+        };
+      }
+      return handle;
+    },
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const collected = collect();
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    opened[0].query.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    failNext = true;
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "hello" }, collected.host);
+    const reply = collected.responses.find((item) => item.id === "p1");
+    assert.equal(reply?.success, false);
+    assert.notEqual(reply?.error, CLAUDE_SIGNED_OUT);
+    assert.match(String(reply?.error), /exited while starting/i);
   } finally {
     await adapter.stop();
     rmSync(dir, { recursive: true, force: true });
