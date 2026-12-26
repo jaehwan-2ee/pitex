@@ -2366,6 +2366,10 @@ pub struct RemoteSync {
 
 type ReplacedOutputs = HashMap<String, (String, String)>;
 
+fn restorable_output(path: &str) -> bool {
+    [".pdf", ".synctex", ".synctex.gz"].iter().any(|end| path.ends_with(end))
+}
+
 struct SyncInner {
     manifest: HashMap<String, String>,
     /// Paths changed on both sides, kept here so every window sharing the
@@ -2445,11 +2449,17 @@ impl RemoteSync {
             .and_then(|_| std::fs::read(mirror.device_dirs_path()).ok())
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
-        let manifest = manifest.unwrap_or_default();
-        let mut replaced_outputs: ReplacedOutputs = std::fs::read(mirror.replaced_outputs_path())
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
+        let mut manifest = manifest.unwrap_or_default();
+        let mut replaced_outputs: ReplacedOutputs = match std::fs::read(mirror.replaced_outputs_path()) {
+            Ok(data) => serde_json::from_slice(&data).ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(HashMap::new()),
+            Err(_) => None,
+        }.unwrap_or_else(|| {
+            // Without a readable rollback record a differing PDF needs
+            // conflict resolution, never an automatic upload.
+            manifest.retain(|path, _| !restorable_output(path));
+            HashMap::new()
+        });
         replaced_outputs.retain(|path, (_, placed)| manifest.get(path) == Some(placed));
         Self {
             mirror,
@@ -3201,8 +3211,7 @@ impl RemoteSync {
                     // here by hand of exactly the PDF this build replaced is
                     // not uploaded either, until the next download or upload
                     // of the path.
-                    let restorable = [".pdf", ".synctex", ".synctex.gz"].iter().any(|end| path.ends_with(end));
-                    if let Some(before) = before.filter(|before| restorable && *before != file.hash) {
+                    if let Some(before) = before.filter(|before| restorable_output(path) && *before != file.hash) {
                         lock(&sync.replaced_outputs).insert(path.clone(), (before, file.hash.clone()));
                     }
                 }

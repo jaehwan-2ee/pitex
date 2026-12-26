@@ -3021,6 +3021,23 @@ fn an_output_put_back_after_a_failed_build_is_not_an_edit() {
     assert_eq!(read(&remote.join("main.pdf")).as_deref(), Some("%PDF-replaced by hand"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_damaged_rollback_record_cannot_authorize_overwriting_device_output() {
+    let directory = TempDir::new("damaged-rollback");
+    let remote = directory.join("remote");
+    write(&remote.join("main.pdf"), "%PDF-device");
+    let (mirror, sync) = pulled_mirror(&directory, &remote);
+    drop(sync);
+    write(&mirror.root().join("main.pdf"), "%PDF-restored");
+    write(&mirror.directory.join("replaced-outputs.json"), "{");
+    let reopened = RemoteSync::new(mirror.clone(), local_shell_client(&directory), None);
+    assert_eq!(reopened.pull().unwrap().conflicts, ["main.pdf"]);
+    assert!(reopened.push().unwrap().uploaded.is_empty());
+    assert_eq!(read(&remote.join("main.pdf")).as_deref(), Some("%PDF-device"));
+    assert_eq!(read(&mirror.root().join("main.pdf")).as_deref(), Some("%PDF-restored"));
+}
+
 /// A bibliography corrected by hand again, after a device build wrote over
 /// the correction, is an edit like any other: only the PDF and its SyncTeX
 /// data are ever put back by a build.
