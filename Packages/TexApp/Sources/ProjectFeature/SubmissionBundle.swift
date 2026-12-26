@@ -65,6 +65,12 @@ public enum SubmissionBundle {
         case absent
     }
 
+    /// Project source extensions whose edits invalidate a `.fls` recorder even
+    /// when TeX reached the file only through macro expansion.
+    public static let recorderSourceExtensions: Set<String> = [
+        "tex", "sty", "cls", "def", "cfg", "clo", "ldf", "fd",
+    ]
+
     /// The newest of `recorders` there is, unless a file of `sources`
     /// changed after it.
     public static func newestRecorder(_ recorders: [URL], sources: [URL]) -> (recorder: URL?, state: RecorderState) {
@@ -72,6 +78,15 @@ public enum SubmissionBundle {
         guard let newest = dated.max(by: { $0.date < $1.date }) else { return (nil, .absent) }
         if let newestSource = sources.compactMap(modified).max(), newestSource > newest.date { return (nil, .stale) }
         return (newest.url, .used)
+    }
+
+    /// True when any recorded project source in `inputs` changed after `recorder`.
+    public static func hasNewerRecordedSource(_ inputs: [URL], than recorder: URL) -> Bool {
+        guard let recorderDate = modified(recorder) else { return true }
+        return inputs.contains { url in
+            recorderSourceExtensions.contains(url.pathExtension.lowercased())
+                && (modified(url).map { $0 > recorderDate } ?? false)
+        }
     }
 
     /// The project files under `root`, or beside the `recorder` itself (a live
@@ -118,22 +133,84 @@ public enum SubmissionBundle {
         Set(TeXRecorder(fls, workingDirectory: workingDirectory ?? root, projectRoot: root, onDevice: onDevice).inputs)
     }
 
+    private static let auxBibDataRegex = try? NSRegularExpression(pattern: #"\\bibdata\{([^}]+)\}"#)
+    private static let auxBibStyleRegex = try? NSRegularExpression(pattern: #"\\bibstyle\{([^}]+)\}"#)
+    private static let auxCitationRegex = try? NSRegularExpression(pattern: #"\\citation\{([^}]+)\}"#)
+    private static let auxAbxCiteRegex = try? NSRegularExpression(pattern: #"\\abx@aux@cite\{(\d+)\}\{([^}]+)\}"#)
+
     /// What the bundle cannot take from `read`, the files only the
     /// `recorder` names: a tool's output that is not here (an SSH live build
-    /// does not fetch every one), and a bibliography (multibib, chapterbib)
-    /// whose `.bib` or `.bst` in `files` changed after both BibTeX and the
-    /// build behind the `recorder` ran, so it holds the old entries. A latexmk
-    /// that needed no TeX run writes only its `.fdb_latexmk`.
+    /// does not fetch every one), and a secondary bibliography (multibib,
+    /// chapterbib) whose relevant `.bib`/`.bst` sources changed after the
+    /// `.bbl` itself was written or whose companion `.aux` names citations
+    /// missing from that `.bbl`.
     public static func unusableToolOutputs(
         _ read: (inputs: [URL], missing: [URL]), recorder: URL, files: [URL]
     ) -> (absent: [URL], outdated: [URL]) {
         let absent = read.missing.filter { toolOutputExtensions.contains($0.pathExtension.lowercased()) }
-        let entries = files.filter { ["bib", "bst"].contains($0.pathExtension.lowercased()) }.compactMap(modified).max()
-        let built = [recorder, recorder.deletingPathExtension().appendingPathExtension("fdb_latexmk")].compactMap(modified).max()
-        guard let entries, entries > built ?? .distantPast else { return (absent, []) }
-        return (absent, read.inputs.filter {
-            $0.pathExtension.lowercased() == "bbl" && entries > modified($0) ?? .distantPast
-        })
+        let bibFiles = files.filter { $0.pathExtension.lowercased() == "bib" }
+        let bstFiles = files.filter { $0.pathExtension.lowercased() == "bst" }
+        let outdated = read.inputs.filter { bbl in
+            guard bbl.pathExtension.lowercased() == "bbl" else { return false }
+            return isSecondaryBBLOutdated(bbl, bibFiles: bibFiles, bstFiles: bstFiles)
+        }
+        return (absent, outdated)
+    }
+
+    private static func isSecondaryBBLOutdated(_ bbl: URL, bibFiles: [URL], bstFiles: [URL]) -> Bool {
+        let stem = bbl.deletingPathExtension()
+        let auxURL = stem.appendingPathExtension("aux")
+        let aux = try? String(contentsOf: auxURL, encoding: .utf8)
+
+        func captureLists(_ regex: NSRegularExpression?, in text: String) -> [String] {
+            guard let regex else { return [] }
+            let ns = text as NSString
+            return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).flatMap { match in
+                ns.substring(with: match.range(at: 1))
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            }
+        }
+
+        func matching(_ candidates: [URL], names: [String], ext: String) -> [URL] {
+            guard !names.isEmpty else { return candidates }
+            let normalized = names.map { name -> String in
+                let lower = name.lowercased()
+                return lower.hasSuffix(".\(ext)") ? lower : "\(lower).\(ext)"
+            }
+            let matched = candidates.filter { url in
+                let lowerPath = url.standardizedFileURL.path.lowercased()
+                let lowerName = url.lastPathComponent.lowercased()
+                return normalized.contains { name in
+                    name.contains("/") ? lowerPath.hasSuffix("/" + name) : lowerName == name
+                }
+            }
+            return matched.isEmpty ? candidates : matched
+        }
+
+        let declaredBibs = aux.map { captureLists(auxBibDataRegex, in: $0) } ?? []
+        let declaredBsts = aux.map { captureLists(auxBibStyleRegex, in: $0) } ?? []
+        let relevantEntries = matching(bibFiles, names: declaredBibs, ext: "bib")
+            + matching(bstFiles, names: declaredBsts, ext: "bst")
+        let bblMod = modified(bbl) ?? .distantPast
+        if let newestEntry = relevantEntries.compactMap(modified).max(), newestEntry > bblMod {
+            return true
+        }
+        guard let aux else { return false }
+        guard let bblData = try? Data(contentsOf: bbl) else { return true }
+        let bblText = String(decoding: bblData, as: UTF8.self)
+        for key in captureLists(auxCitationRegex, in: aux) where key != "*" {
+            if !bblText.contains("{\(key)}") { return true }
+        }
+        if let auxAbxCiteRegex {
+            let ns = aux as NSString
+            for match in auxAbxCiteRegex.matches(in: aux, range: NSRange(location: 0, length: ns.length)) {
+                let key = ns.substring(with: match.range(at: 2))
+                if !bblText.contains("\\entry{\(key)}") { return true }
+            }
+        }
+        return false
     }
 
     /// The `\graphicspath` list in force where a figure is included, as far
@@ -164,12 +241,12 @@ public enum SubmissionBundle {
     private static let addplot = #"\\addplot3?\s*\+?"# + plotOptions + #"\s*(?:plot"# + plotOptions + #"\s*)?"#
     private static let plotOptions = #"(?:\s*\[(?:[^\[\]{}]|\{(?:[^{}]|\{[^{}]*\})*\}|\[[^\[\]]*\])*\])?"#
 
-    /// `\includegraphics` (with a beamer overlay `<2->`), `\includepdf`, an
-    /// `overpic` environment and `\addplot graphics` read a figure; a name may
-    /// hold a braced part (`{fig.v1}.png`).
-    private static let includegraphicsRegex = try? NSRegularExpression(
-        pattern: #"(?:\\includegraphics\*?(?:\s*<[^>]*>)?|\\includepdf|\\begin\s*\{overpic\}|"# + addplot
-            + #"graphics)(?:\s*\[[^\]]*\])?\s*\{((?:[^{}]|\{[^{}]*\})+)\}"#
+    /// `\includepdf`, an `overpic` environment and `\addplot graphics` read a
+    /// figure; `\includegraphics` is scanned with balanced options and overlays
+    /// by `scanIncludeGraphics`. A name may hold a braced part (`{fig.v1}.png`).
+    private static let otherGraphicsRegex = try? NSRegularExpression(
+        pattern: #"(?:\\includepdf|\\begin\s*\{overpic\}|"# + addplot
+            + #"graphics)"# + plotOptions + #"\s*\{((?:[^{}]|\{[^{}]*\})+)\}"#
     )
     private static let graphicspathRegex = try? NSRegularExpression(pattern: #"\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}"#)
     private static let bracedPathRegex = try? NSRegularExpression(pattern: #"\{([^}]+)\}"#)
@@ -186,6 +263,145 @@ public enum SubmissionBundle {
     /// What follows the `\end` of `\end{document}`.
     private static let documentNameRegex = try? NSRegularExpression(pattern: #"\s*\{\s*document\s*\}"#)
 
+    /// Scans `\includegraphics` (optional `*`, interleaved balanced `[...]`
+    /// option groups and `<...>` Beamer overlays, `{name}`) in `source`,
+    /// returning UTF-16 command offsets and trimmed figure names.
+    private static func scanIncludeGraphics(in source: String) -> [(Int, String)] {
+        let units = Array(source.utf16)
+        let n = units.count
+        var results: [(Int, String)] = []
+        let target: [UInt16] = Array("includegraphics".utf16)
+
+        func isLetter(_ u: UInt16) -> Bool { (65...90).contains(u) || (97...122).contains(u) }
+        func isSpace(_ u: UInt16) -> Bool { u == 32 || u == 9 || u == 10 || u == 13 }
+
+        func skipSpaceAndComments(_ pos: Int) -> Int {
+            var p = pos
+            while p < n {
+                if isSpace(units[p]) {
+                    p += 1
+                } else if units[p] == 37 { // '%'
+                    p = TeXSourceScan.contentEnd(units, from: p)
+                } else {
+                    break
+                }
+            }
+            return p
+        }
+
+        func skipOneBracketGroup(from start: Int) -> Int? {
+            var p = skipSpaceAndComments(start)
+            guard p < n, units[p] == 91 else { return nil } // '['
+            p += 1
+            var braceDepth = 0
+            var bracketDepth = 1
+            while p < n, bracketDepth > 0 {
+                let u = units[p]
+                if u == 92 { // '\'
+                    p = min(p + 2, n)
+                    continue
+                }
+                if u == 37 { // '%'
+                    p = TeXSourceScan.contentEnd(units, from: p)
+                    continue
+                }
+                if u == 123 { // '{'
+                    braceDepth += 1
+                } else if u == 125 { // '}'
+                    if braceDepth > 0 {
+                        braceDepth -= 1
+                    } else {
+                        return nil
+                    }
+                } else if braceDepth == 0 {
+                    if u == 91 { bracketDepth += 1 }
+                    else if u == 93 { bracketDepth -= 1 }
+                }
+                p += 1
+            }
+            return bracketDepth == 0 ? p : nil
+        }
+
+        func skipOverlay(from start: Int) -> Int? {
+            var p = skipSpaceAndComments(start)
+            guard p < n, units[p] == 60 else { return nil } // '<'
+            let lineEnd = TeXSourceScan.contentEnd(units, from: p)
+            p += 1
+            while p < lineEnd {
+                if units[p] == 62 { return p + 1 } // '>'
+                p += 1
+            }
+            return nil
+        }
+
+        func parseBraced(from start: Int) -> (String, Int)? {
+            var p = skipSpaceAndComments(start)
+            guard p < n, units[p] == 123 else { return nil } // '{'
+            p += 1
+            let contentStart = p
+            var depth = 1
+            while p < n, depth > 0 {
+                let u = units[p]
+                if u == 92 { // '\'
+                    p = min(p + 2, n)
+                    continue
+                }
+                if u == 37 { // '%'
+                    p = TeXSourceScan.contentEnd(units, from: p)
+                    continue
+                }
+                if u == 123 { depth += 1 }
+                else if u == 125 { depth -= 1 }
+                p += 1
+            }
+            guard depth == 0 else { return nil }
+            let raw = String(decoding: units[contentStart..<(p - 1)], as: UTF16.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return raw.isEmpty ? nil : (raw, p)
+        }
+
+        var i = 0
+        while i < n {
+            let u = units[i]
+            if u == 37 { // '%'
+                i = TeXSourceScan.contentEnd(units, from: i)
+                continue
+            }
+            guard u == 92 else { i += 1; continue } // '\'
+            let cmdStart = i
+            i += 1
+            guard i < n else { break }
+            let nameStart = i
+            if isLetter(units[i]) {
+                while i < n, isLetter(units[i]) { i += 1 }
+            } else {
+                if TeXSourceScan.lineBreakLength(units, at: i) == 0 { i += 1 }
+                continue
+            }
+            guard i - nameStart == target.count,
+                  (0..<target.count).allSatisfy({ units[nameStart + $0] == target[$0] }) else {
+                continue
+            }
+            var after = i
+            let starPos = skipSpaceAndComments(after)
+            if starPos < n, units[starPos] == 42 { after = starPos + 1 } // optional '*'
+            while true {
+                if let next = skipOneBracketGroup(from: after) {
+                    after = next
+                } else if let next = skipOverlay(from: after) {
+                    after = next
+                } else {
+                    break
+                }
+            }
+            if let (name, end) = parseBraced(from: after) {
+                results.append((cmdStart, name))
+                i = end
+            }
+        }
+        return results
+    }
+
     /// The figures comment-free `source` includes, in source order, each
     /// `\graphicspath` list it sets, and the list in force where it ends,
     /// which the files it reads inherit: for a main file, where its body
@@ -195,7 +411,7 @@ public enum SubmissionBundle {
         references: [Graphic], graphicsPaths: [[String]], atEnd: GraphicsPathInForce
     ) {
         enum Event { case figure(String), list([String]), readsFile, open, close(endsDocument: Bool) }
-        let source = blankingLiterals(source)
+        let source = blankingLiteralsAndVerbatim(source)
         let text = source as NSString
         let full = NSRange(location: 0, length: text.length)
         func matches(_ regex: NSRegularExpression?, in range: NSRange = full) -> [NSTextCheckingResult] {
@@ -218,7 +434,8 @@ public enum SubmissionBundle {
             }
             return nil
         }
-        let events = matches(includegraphicsRegex).map { ($0.range.location, Event.figure(group($0))) }
+        let events = scanIncludeGraphics(in: source).map { ($0.0, Event.figure($0.1)) }
+            + matches(otherGraphicsRegex).map { ($0.range.location, Event.figure(group($0))) }
             + lists.map { ($0.match.range.location, Event.list($0.paths)) }
             + matches(readsFileRegex).map { ($0.range.location, Event.readsFile) }
             + groups
@@ -243,6 +460,99 @@ public enum SubmissionBundle {
             }
         }
         return (references, lists.map(\.paths), bodyEnd ?? (outer.isEmpty ? inForce : .unknown))
+    }
+
+    /// `text` with inline literal command arguments and verbatim/comment
+    /// environment blocks blanked to spaces, preserving line breaks and UTF-8 /
+    /// UTF-16 offsets so no command shown there names a file or alters groups.
+    public static func blankingLiteralsAndVerbatim(_ text: String, verbatimEnvironments: Set<String> = []) -> String {
+        var bytes = Array(text.utf8)
+        let n = bytes.count
+        var declared = verbatimEnvironments
+        var verbatimEnd: [UInt8]? = nil
+        let beginBytes = Array("begin".utf8)
+        let endBytes = Array("end".utf8)
+
+        func blank(_ range: Range<Int>) {
+            // Multi-byte UTF-8 sequences stay whole, keeping UTF-8 and UTF-16 offsets identical;
+            // no non-ASCII byte can start or participate in a TeX command or delimiter.
+            for k in range where bytes[k] < 0x80 && bytes[k] != 0x0A && bytes[k] != 0x0D {
+                bytes[k] = 0x20
+            }
+        }
+
+        func matchEnv(at pos: Int, keyword: [UInt8], limit: Int) -> (name: String, end: Int)? {
+            var p = pos
+            guard p < limit, bytes[p] == 0x5C else { return nil } // '\'
+            p += 1
+            guard p + keyword.count <= limit else { return nil }
+            for k in 0..<keyword.count where bytes[p + k] != keyword[k] { return nil }
+            p += keyword.count
+            if p < limit, (0x41...0x5A).contains(bytes[p]) || (0x61...0x7A).contains(bytes[p]) { return nil }
+            while p < limit, bytes[p] == 0x20 || bytes[p] == 0x09 { p += 1 }
+            guard p < limit, bytes[p] == 0x7B else { return nil } // '{'
+            p += 1
+            let nameStart = p
+            while p < limit, bytes[p] != 0x7D, bytes[p] != 0x0A, bytes[p] != 0x0D { p += 1 }
+            guard p < limit, bytes[p] == 0x7D else { return nil } // '}'
+            let name = String(decoding: bytes[nameStart..<p], as: UTF8.self)
+                .trimmingCharacters(in: .whitespaces)
+            return (name, p + 1)
+        }
+
+        var i = 0
+        while i < n {
+            let contentEnd = TeXSourceScan.contentEnd(bytes, from: i)
+            let lineEnd = contentEnd + TeXSourceScan.lineBreakLength(bytes, at: contentEnd)
+            var p = i
+            while p < contentEnd {
+                if let targetEnd = verbatimEnd {
+                    if bytes[p] == 0x5C,
+                       let (name, nextPos) = matchEnv(at: p, keyword: endBytes, limit: contentEnd),
+                       Array(name.utf8) == targetEnd {
+                        blank(p..<nextPos)
+                        p = nextPos
+                        verbatimEnd = nil
+                        continue
+                    }
+                    if bytes[p] < 0x80 && bytes[p] != 0x0A && bytes[p] != 0x0D {
+                        bytes[p] = 0x20
+                    }
+                    p += 1
+                    continue
+                }
+                if bytes[p] == 0x25 { // '%'
+                    break
+                }
+                guard bytes[p] == 0x5C else { p += 1; continue } // '\'
+                var nameEnd = p + 1
+                while nameEnd < contentEnd, (0x41...0x5A).contains(bytes[nameEnd]) || (0x61...0x7A).contains(bytes[nameEnd]) {
+                    nameEnd += 1
+                }
+                if nameEnd == p + 1 {
+                    p = min(p + 2, contentEnd)
+                    continue
+                }
+                let nameRange = (p + 1)..<nameEnd
+                if let (env, nextPos) = matchEnv(at: p, keyword: beginBytes, limit: contentEnd),
+                   verbatimEnvs.contains(env) || declared.contains(env) {
+                    blank(p..<nextPos)
+                    verbatimEnd = Array(env.utf8)
+                    p = nextPos
+                    continue
+                }
+                let added = TeXSourceScan.verbatimDeclaration(bytes, name: nameRange)
+                if !added.isEmpty { declared.formUnion(added) }
+                if let literalEnd = literalSpanEnd(bytes, name: nameRange, lineEnd: contentEnd) {
+                    blank(nameEnd..<literalEnd)
+                    p = literalEnd
+                    continue
+                }
+                p = nameEnd
+            }
+            i = lineEnd
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// `text` with the printed text of inline literal commands blanked, so
@@ -422,12 +732,15 @@ public enum SubmissionBundle {
     /// The imports, the `.sty`/`.cls`/`.bst` names, the literal names a
     /// conditional input tests, the listings, glossary files and data files
     /// written in `source`.
-    public static func references(in source: String) -> (
+    public static func references(in source: String, verbatimEnvironments: Set<String> = []) -> (
         imports: [Import], styles: [(name: String, ext: String)], conditionals: [String],
         listings: [String], glossaries: [String], data: [String]
     ) {
         // A list may break its lines with `%`, which `stripComments` keeps.
-        let stripped = blankingLiterals(stripComments(source))
+        let stripped = blankingLiteralsAndVerbatim(
+            stripComments(source, verbatimEnvironments: verbatimEnvironments),
+            verbatimEnvironments: verbatimEnvironments
+        )
             .replacingOccurrences(of: "%\r\n", with: "\n").replacingOccurrences(of: "%\n", with: "\n")
         let text = stripped as NSString
         let full = NSRange(location: 0, length: text.length)
@@ -457,11 +770,7 @@ public enum SubmissionBundle {
         return (imports, styles, conditionals, listings, glossaries, data)
     }
 
-    static let verbatimEnvs: Set<String> = [
-        "verbatim", "verbatim*", "Verbatim", "Verbatim*", "BVerbatim", "BVerbatim*", "LVerbatim", "LVerbatim*",
-        "SaveVerbatim", "lstlisting", "lstlisting*", "minted", "comment",
-        "luacode", "luacode*", "filecontents", "filecontents*", "tcblisting", "tcblisting*", "alltt",
-    ]
+    static let verbatimEnvs: Set<String> = TeXSourceScan.verbatimEnvironments
 
     private static let verbatimDeclarationRegex = try? NSRegularExpression(
         pattern: #"\\(?:lstnewenvironment|DefineVerbatimEnvironment|RecustomVerbatimEnvironment|newtcblisting|DeclareTCBListing)\s*(?:\[[^\]]*\])?\s*\{\s*([^{}\s]+)\s*\}"#
@@ -474,7 +783,7 @@ public enum SubmissionBundle {
     /// `verbatim_declaration` reads them: `\lstnewenvironment{name}`,
     /// fancyvrb's and tcolorbox's, and `\newminted[name]{lang}` (`name`, or
     /// `langcode`, each with its starred form).
-    static func declaredVerbatimEnvironments(in text: String) -> Set<String> {
+    public static func declaredVerbatimEnvironments(in text: String) -> Set<String> {
         let full = NSRange(location: 0, length: (text as NSString).length)
         func group(_ match: NSTextCheckingResult, _ index: Int) -> String? {
             match.range(at: index).location == NSNotFound ? nil : (text as NSString).substring(with: match.range(at: index))
@@ -504,12 +813,13 @@ public enum SubmissionBundle {
     /// `\endverbatim` in a definition), and a new catcode for `%` (R12M-06).
     private static let printedPercentRegex = try? NSRegularExpression(
         pattern: #"\\(?:(?:Make|Delete|Define|Undefine)ShortVerb|lst(?:Make|Delete)ShortInline|newmint(?:inline)?|(?:new|renew|provide)verbcommand|end(?:verbatim|Verbatim|alltt)|VerbatimEnvironment|dospecials|@sanitize)(?:[^a-zA-Z@]|$)"#
+            + #"|\\(?:char_set_catcode|cctab_)|\\(?:init|save|luatex)?catcodetable(?:[^a-zA-Z@]|$)"#
             + #"|\\@makeother\s*\{?\s*\\%"#
             + #"|\\(?:New|Renew|Provide|Declare)(?:DocumentCommand|DocumentEnvironment|(?:Total)?TCBox)\s*(?:\[[^\]]*\]\s*)?\{?\s*\\?[^\s{}\[\\]+\s*\}?\s*\{(?:[^{}v]|\{(?:[^{}]|\{[^{}]*\})*\})*v"#
     )
 
     /// A TeX character number can be decimal, octal, hexadecimal or a
-    /// backtick character constant. Macro-expanded numbers are unknown.
+    /// backtick character constant. Macro-expanded or line-continued numbers are unknown.
     private static let catcodeRegex = try? NSRegularExpression(
         pattern: #"\\catcode(?![a-zA-Z@])\s*(?:\+\s*)*(?:([0-9]+)|'([0-7]+)|"([0-9A-F]+)|`\\?([^\r\n]))?"#
     )
@@ -520,7 +830,13 @@ public enum SubmissionBundle {
         let code = text as NSString
         return catcodeRegex.matches(in: text, range: NSRange(location: 0, length: code.length)).contains { match in
             for (group, radix) in [(1, 10), (2, 8), (3, 16)] where match.range(at: group).location != NSNotFound {
-                guard let number = Int(code.substring(with: match.range(at: group)), radix: radix) else { return true }
+                let range = match.range(at: group)
+                let after = NSMaxRange(range)
+                if after < code.length {
+                    let next = code.character(at: after)
+                    if next == 0x5C || next == 0x25 { return true } // '\' or '%'
+                }
+                guard let number = Int(code.substring(with: range), radix: radix) else { return true }
                 return number == 37
             }
             guard match.range(at: 4).location != NSNotFound else { return true }
@@ -601,9 +917,22 @@ public enum SubmissionBundle {
 
         /// The braces a `\url{`-like argument from `name` leaves open at `end`.
         func openBraces(name: Range<Int>, end: Int) -> Int {
-            guard ["url", "nolinkurl", "path", "href", "doi"].contains(String(decoding: bytes[name], as: UTF8.self)) else { return 0 }
+            let cmd = String(decoding: bytes[name], as: UTF8.self)
+            guard ["url", "nolinkurl", "path", "href", "doi"].contains(cmd) else { return 0 }
             var k = name.upperBound
             while k < end, bytes[k] == 0x20 || bytes[k] == 0x09 { k += 1 }
+            if cmd == "href", k < end, bytes[k] == 0x5B { // optional [...]
+                var bracketBraceDepth = 0
+                k += 1
+                while k < end, bracketBraceDepth > 0 || bytes[k] != 0x5D {
+                    if bytes[k] == 0x7B { bracketBraceDepth += 1 }
+                    else if bytes[k] == 0x7D, bracketBraceDepth > 0 { bracketBraceDepth -= 1 }
+                    k += 1
+                }
+                guard k < end else { return 0 }
+                k += 1
+                while k < end, bytes[k] == 0x20 || bytes[k] == 0x09 { k += 1 }
+            }
             guard k < end, bytes[k] == 0x7B else { return 0 }
             var depth = 0
             while k < end {
@@ -815,11 +1144,11 @@ public enum SubmissionBundle {
         let sources = inputs.filter { !["bib", "bst"].contains($0.pathExtension.lowercased()) }
         let bibInputs = inputs.filter { ["bib", "bst"].contains($0.pathExtension.lowercased()) }
         guard let newestInput = inputs.compactMap(modified).max() else { return candidates.first }
-        if let fresh = candidates.first(where: { modified($0).map { $0 >= newestInput } ?? false }) { return fresh }
         guard let newest = candidates.first else { return nil }
         let newestTeX = sources.compactMap(modified).max()
         let newestBib = bibInputs.compactMap(modified).max()
-        if isHandEditedAndCurrent(newest, newestTeX: newestTeX, newestBib: newestBib) {
+        let fresh = modified(newest).map { $0 >= newestInput } ?? false
+        if canShipBBL(newest, newestTeX: newestTeX, newestBib: newestBib, fresh: fresh) {
             return newest
         }
         guard let staged = rebuildBBL(newest, mainDirectory: mainStd.deletingLastPathComponent(), newestTeX: newestTeX, path: path) else {
@@ -828,22 +1157,51 @@ public enum SubmissionBundle {
         return staged
     }
 
-    /// True when `bbl` was hand-edited after the `.blg` that produced it, no
-    /// `.bib`/`.bst` changed since, the last LaTeX run finished after `newestTeX`,
-    /// and every `\citation` in its `.aux` is already defined in `bbl`.
-    private static func isHandEditedAndCurrent(_ bbl: URL, newestTeX: Date?, newestBib: Date?) -> Bool {
+    private struct BiberCitation: Hashable {
+        let section: String
+        let key: String
+    }
+
+    private static let bcfSectionRegex = try? NSRegularExpression(
+        pattern: #"<bcf:section\s+number="(\d+)"[^>]*>([\s\S]*?)</bcf:section>"#
+    )
+    private static let bcfCitekeyRegex = try? NSRegularExpression(
+        pattern: #"<bcf:citekey\b[^>]*>([^<]+)</bcf:citekey>"#
+    )
+
+    /// True when `bbl` can ship as-is without rebuilding:
+    /// - Non-Biber (plain BibTeX and `biblatex` with `backend=bibtex`, which
+    ///   has no `.bcf`) fresh `.bbl` ships directly.
+    /// - Biber (`.bcf` exists) requires a current finished `.aux` and complete
+    ///   `.bcf` (`</bcf:controlfile>`) whose `(section, citekey)` set matches
+    ///   the `.bbl` (handling `crossref`/`xref`/`related`/`@set` auxiliary
+    ///   entries, `\keyalias`, 0-citation builds, and `\nocite{*}` when Biber
+    ///   already ran after all sources or `.blg` is absent on a fresh build)
+    ///   and covers every `\abx@aux@cite{sec}{key}` in the `.aux` files.
+    /// - A non-fresh `.bbl` must also have been hand-edited after its `.blg`,
+    ///   have no newer `.bib`/`.bst`, and have a current finished `.aux`.
+    private static func canShipBBL(_ bbl: URL, newestTeX: Date?, newestBib: Date?, fresh: Bool) -> Bool {
         let stem = bbl.deletingPathExtension()
-        guard let bblMod = modified(bbl),
-              let blgMod = modified(stem.appendingPathExtension("blg")),
-              bblMod > blgMod else { return false }
-        if let newestBib, newestBib > bblMod { return false }
-        guard let auxURL = Optional(stem.appendingPathExtension("aux")),
-              let aux = try? String(contentsOf: auxURL, encoding: .utf8),
-              aux.contains("\\@abspage@last") else { return false }
-        if let newestTeX, (modified(auxURL) ?? .distantPast) < newestTeX { return false }
-        guard let bblText = try? String(contentsOf: bbl, encoding: .utf8) else { return false }
+        let auxURL = stem.appendingPathExtension("aux")
+        let bcfURL = stem.appendingPathExtension("bcf")
+        let blgURL = stem.appendingPathExtension("blg")
+        let aux = try? String(contentsOf: auxURL, encoding: .utf8)
+        let biber = FileManager.default.fileExists(atPath: bcfURL.path)
+        if fresh && !biber {
+            return true
+        }
+        let bblMod = modified(bbl)
+        let blgMod = modified(blgURL)
+        if !fresh {
+            guard let bblMod, let blgMod, bblMod > blgMod else { return false }
+            if let newestBib, newestBib > bblMod { return false }
+            if let newestTeX, (modified(auxURL) ?? .distantPast) < newestTeX { return false }
+        }
+        guard let aux, aux.contains("\\@abspage@last") else { return false }
         var auxTexts = [aux]
-        for line in aux.components(separatedBy: .newlines) where line.hasPrefix("\\@input{") && line.hasSuffix("}") {
+        for rawLine in aux.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard line.hasPrefix("\\@input{"), line.hasSuffix("}") else { continue }
             let chapter = String(line.dropFirst("\\@input{".count).dropLast())
             guard let chapAux = try? String(contentsOf: bbl.deletingLastPathComponent().appendingPathComponent(chapter), encoding: .utf8) else {
                 return false
@@ -851,14 +1209,167 @@ public enum SubmissionBundle {
             auxTexts.append(chapAux)
         }
         let combinedAux = auxTexts.joined(separator: "\n")
-        guard let citeRegex = try? NSRegularExpression(pattern: #"\\citation\{([^}]+)\}"#) else { return false }
+        guard let bblData = try? Data(contentsOf: bbl) else { return false }
+        let bblText = String(decoding: bblData, as: UTF8.self)
+        if biber {
+            if let newestTeX,
+               (modified(auxURL) ?? .distantPast) < newestTeX || (modified(bcfURL) ?? .distantPast) < newestTeX {
+                return false
+            }
+            guard let bcf = try? String(contentsOf: bcfURL, encoding: .utf8) else { return false }
+            let newestInput = [newestTeX, newestBib].compactMap { $0 }.max()
+            let allowWildcard = fresh && (blgMod == nil || newestInput == nil || blgMod! >= newestInput!)
+            return biberCitationsMatch(bcf: bcf, aux: combinedAux, bbl: bblText, allowWildcard: allowWildcard)
+        }
+        guard let citeRegex = auxCitationRegex else { return false }
+        let isBibLaTeXBBL = bblText.contains("\\entry{")
         let nsAux = combinedAux as NSString
         for match in citeRegex.matches(in: combinedAux, range: NSRange(location: 0, length: nsAux.length)) {
             let keys = nsAux.substring(with: match.range(at: 1)).split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            for key in keys where !key.isEmpty && key != "*" {
+            for key in keys where !key.isEmpty {
+                if key == "*" { return false }
+                if isBibLaTeXBBL && key == "biblatex-control" { continue }
                 if !bblText.contains("{\(key)}") { return false }
             }
+        }
+        return true
+    }
+
+    /// Biber scopes keys by refsection. Wildcard (`\nocite{*}`) is accepted
+    /// only when `allowWildcard` is true (fresh build whose Biber run is not
+    /// older than the sources); otherwise Biber resolves it in staging.
+    static func biberCitationsMatch(bcf: String, aux: String, bbl: String, allowWildcard: Bool = false) -> Bool {
+        guard bcf.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("</bcf:controlfile>") else {
+            return false
+        }
+        var available = Set<BiberCitation>()
+        var intrinsicAuxiliary = Set<BiberCitation>()
+        var linkedTargets: [BiberCitation: [String]] = [:]
+        var aliases: [BiberCitation: String] = [:]
+        var section: String? = nil
+        var currentEntry: BiberCitation? = nil
+
+        func bracedArg(in line: String, after prefix: String) -> String? {
+            guard line.hasPrefix(prefix), line.hasSuffix("}") else { return nil }
+            let start = line.index(line.startIndex, offsetBy: prefix.count)
+            let end = line.index(before: line.endIndex)
+            return start <= end ? String(line[start..<end]) : nil
+        }
+
+        for rawLine in bbl.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if let number = bracedArg(in: line, after: "\\refsection{") {
+                section = number
+                currentEntry = nil
+            } else if line.hasPrefix("\\endrefsection") {
+                section = nil
+                currentEntry = nil
+            } else if line.hasPrefix("\\endentry") {
+                currentEntry = nil
+            } else if let number = section, line.hasPrefix("\\entry{") {
+                let rest = line.dropFirst("\\entry{".count)
+                if let closeKey = rest.firstIndex(of: "}") {
+                    let key = String(rest[..<closeKey])
+                    let entry = BiberCitation(section: number, key: key)
+                    available.insert(entry)
+                    currentEntry = entry
+                    let afterKey = rest[rest.index(after: closeKey)...]
+                    if let closeType = afterKey.firstIndex(of: "}") {
+                        let options = afterKey[afterKey.index(after: closeType)...]
+                        if options.contains("skipbib=true") || options.contains("dataonly=true") {
+                            intrinsicAuxiliary.insert(entry)
+                        }
+                    }
+                }
+            } else if let number = section, line.hasPrefix("\\keyalias{"), line.hasSuffix("}") {
+                let rest = line.dropFirst("\\keyalias{".count).dropLast()
+                if let sep = rest.range(of: "}{") {
+                    let alias = String(rest[..<sep.lowerBound])
+                    let target = String(rest[sep.upperBound...])
+                    if !alias.isEmpty && !target.isEmpty {
+                        aliases[BiberCitation(section: number, key: alias)] = target
+                    }
+                }
+            } else if let number = section, let entry = currentEntry {
+                if line == "\\true{crossrefsource}" || line == "\\true{xrefsource}" {
+                    intrinsicAuxiliary.insert(entry)
+                } else if let parent = bracedArg(in: line, after: "\\inset{") {
+                    intrinsicAuxiliary.insert(entry)
+                    linkedTargets[BiberCitation(section: number, key: parent), default: []].append(entry.key)
+                } else if let target = bracedArg(in: line, after: "\\strng{crossref}{")
+                    ?? bracedArg(in: line, after: "\\field{crossref}{")
+                    ?? bracedArg(in: line, after: "\\strng{xref}{")
+                    ?? bracedArg(in: line, after: "\\field{xref}{") {
+                    linkedTargets[entry, default: []].append(target)
+                } else if let list = bracedArg(in: line, after: "\\field{related}{")
+                    ?? bracedArg(in: line, after: "\\set{") {
+                    for key in list.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }) where !key.isEmpty {
+                        linkedTargets[entry, default: []].append(key)
+                    }
+                }
+            }
+        }
+
+        func canonical(_ cite: BiberCitation) -> BiberCitation {
+            if let target = aliases[cite] {
+                return BiberCitation(section: cite.section, key: target)
+            }
+            return cite
+        }
+
+        guard let citeRegex = auxAbxCiteRegex, let sectionRegex = bcfSectionRegex, let keyRegex = bcfCitekeyRegex else {
+            return false
+        }
+        let nsAux = aux as NSString
+        for match in citeRegex.matches(in: aux, range: NSRange(location: 0, length: nsAux.length)) {
+            let entry = canonical(BiberCitation(
+                section: nsAux.substring(with: match.range(at: 1)),
+                key: nsAux.substring(with: match.range(at: 2))
+            ))
+            if !available.contains(entry) { return false }
+        }
+        let nsBcf = bcf as NSString
+        var requested = Set<BiberCitation>()
+        var wildcardSections = Set<String>()
+        var checked = 0
+        for group in sectionRegex.matches(in: bcf, range: NSRange(location: 0, length: nsBcf.length)) {
+            let number = nsBcf.substring(with: group.range(at: 1))
+            let body = nsBcf.substring(with: group.range(at: 2))
+            let nsBody = body as NSString
+            for found in keyRegex.matches(in: body, range: NSRange(location: 0, length: nsBody.length)) {
+                let key = nsBody.substring(with: found.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                checked += 1
+                if key == "*" {
+                    guard allowWildcard else { return false }
+                    wildcardSections.insert(number)
+                    continue
+                }
+                requested.insert(canonical(BiberCitation(section: number, key: key)))
+            }
+        }
+        var totalCitekeys = 0
+        var searchStart = bcf.startIndex
+        while let range = bcf.range(of: "<bcf:citekey", range: searchStart..<bcf.endIndex) {
+            totalCitekeys += 1
+            searchStart = range.upperBound
+        }
+        guard checked == totalCitekeys else { return false }
+        guard requested.isSubset(of: available) else { return false }
+
+        var allowed = requested
+        var queue = Array(requested)
+        while let item = queue.popLast() {
+            for targetKey in linkedTargets[item] ?? [] {
+                let target = canonical(BiberCitation(section: item.section, key: targetKey))
+                if allowed.insert(target).inserted { queue.append(target) }
+            }
+        }
+        let requestedSections = Set(requested.map(\.section))
+        for entry in available {
+            if allowed.contains(entry) || wildcardSections.contains(entry.section) { continue }
+            if intrinsicAuxiliary.contains(entry) && requestedSections.contains(entry.section) { continue }
+            return false
         }
         return true
     }
@@ -925,6 +1436,11 @@ public enum SubmissionBundle {
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = path
             env["openout_any"] = "a" // BibTeX refuses absolute outputs otherwise
+            let bblDir = bbl.deletingLastPathComponent()
+            if tool == "bibtex", bblDir.standardizedFileURL != mainDirectory.standardizedFileURL {
+                let existing = env["BIBINPUTS"] ?? ""
+                env["BIBINPUTS"] = ".:\(bblDir.path):\(existing)"
+            }
             process.environment = env
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = FileHandle.nullDevice

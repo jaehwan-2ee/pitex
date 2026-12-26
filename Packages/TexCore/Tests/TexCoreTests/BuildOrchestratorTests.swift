@@ -1,5 +1,6 @@
 import BuildCore
 import Foundation
+import ProjectCore
 import XCTest
 
 final class BuildOrchestratorTests: XCTestCase {
@@ -2001,6 +2002,432 @@ final class BuildOrchestratorTests: XCTestCase {
         let kept = folder.appendingPathComponent("main (before failed build).pdf")
         XCTAssertEqual(try head(of: kept), Data("%PDF-ori".utf8))
         XCTAssertEqual(try restoreFiles(next: output), [])
+    }
+
+    /// R14M-04: a relative `Latexmk: Changing directory to 'sub/'` from an
+    /// unscoped custom shell command must never flip `LogDirectory.isKnown`
+    /// to true, validate a stale PDF, or refresh the recorder mtime; an
+    /// absolute path inside the project does identify the folder, while an
+    /// absolute path outside the project does not.
+    func testRelativeChangingDirectoryNeverFlipsIsKnownForUnscopedShell() async throws {
+        let fm = FileManager.default
+        let authority = try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "Test custom build")
+
+        func runCase(changePath: String, expectedError: String?) async throws {
+            let root = fm.temporaryDirectory.appendingPathComponent("BuildOrchestratorTests-r14m04-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: root) }
+            let sub = root.appendingPathComponent("sub", isDirectory: true)
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            let old = Date(timeIntervalSince1970: 1_700_000_000)
+            let mainURL = sub.appendingPathComponent("main.tex")
+            let pdfURL = sub.appendingPathComponent("main.pdf")
+            let flsURL = sub.appendingPathComponent("main.fls")
+            try Data("\\documentclass{article}\\begin{document}Edited\\end{document}\n".utf8).write(to: mainURL)
+            try Data("%PDF-old\n%%EOF\n".utf8).write(to: pdfURL)
+            try Data("PWD \(sub.path)\nINPUT main.tex\nINPUT removed-notes.tex\nOUTPUT main.pdf\n".utf8).write(to: flsURL)
+            try fm.setAttributes([.modificationDate: old], ofItemAtPath: pdfURL.path)
+            try fm.setAttributes([.modificationDate: old], ofItemAtPath: flsURL.path)
+            try fm.setAttributes([.modificationDate: Date()], ofItemAtPath: mainURL.path)
+
+            let target = try BuildTarget(
+                projectRoot: root,
+                sourcePath: "sub/main.tex",
+                outputPDFPath: "sub/main.pdf",
+                declaredGeneratedPaths: ["sub/main.pdf", "sub/main.fls"]
+            )
+            let log = "Latexmk: This is Latexmk\n"
+                + "Latexmk: Changing directory to '\(changePath)'\n"
+                + "Latexmk: Nothing to do for 'main.tex'.\n"
+                + "Latexmk: All targets (main.pdf) are up-to-date\n"
+                + "Latexmk: Undoing directory change\n"
+            let plan = try LoginShellCommandPlan(
+                shellExecutable: "/bin/sh",
+                command: "(cd other && latexmk -pdf -cd sub/main.tex)",
+                authority: authority
+            )
+            let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [.success(chunks: [chunk(log)], pdf: nil)]))
+            try await orchestrator.select(target: target, pipeline: .custom(plan))
+            if let expectedError {
+                await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "unscoped"))) {
+                    XCTAssertEqual($0 as? BuildOrchestratorError, .processError(expectedError))
+                }
+                let modified = try XCTUnwrap(fm.attributesOfItem(atPath: flsURL.path)[.modificationDate] as? Date)
+                XCTAssertEqual(modified, old, "unscoped check must not refresh .fls for \(changePath)")
+            } else {
+                let outcome = try await orchestrator.build(id: try BuildID(rawValue: "abs-inside"))
+                XCTAssertEqual(outcome.lifecycle.exitCode, 0)
+                let modified = try XCTUnwrap(fm.attributesOfItem(atPath: flsURL.path)[.modificationDate] as? Date)
+                XCTAssertGreaterThan(modified, old, "absolute path inside project should verify and refresh .fls")
+            }
+        }
+
+        try await runCase(changePath: "sub/", expectedError: "The build did not verify that sub/main.pdf is up to date.")
+        try await runCase(changePath: "/srv/other-project/sub/", expectedError: "Build succeeded, but output was written to main.pdf instead of sub/main.pdf.")
+        let absRoot = fm.temporaryDirectory.appendingPathComponent("BuildOrchestratorTests-r14m04-abs-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: absRoot) }
+        let absSub = absRoot.appendingPathComponent("sub", isDirectory: true)
+        try fm.createDirectory(at: absSub, withIntermediateDirectories: true)
+        let old = Date(timeIntervalSince1970: 1_700_000_000)
+        try Data("source".utf8).write(to: absSub.appendingPathComponent("main.tex"))
+        try Data("%PDF-old\n%%EOF\n".utf8).write(to: absSub.appendingPathComponent("main.pdf"))
+        try Data("PWD \(absSub.path)\nINPUT main.tex\nOUTPUT main.pdf\n".utf8).write(to: absSub.appendingPathComponent("main.fls"))
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: absSub.appendingPathComponent("main.pdf").path)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: absSub.appendingPathComponent("main.fls").path)
+        let absTarget = try BuildTarget(
+            projectRoot: absRoot,
+            sourcePath: "sub/main.tex",
+            outputPDFPath: "sub/main.pdf",
+            declaredGeneratedPaths: ["sub/main.pdf", "sub/main.fls"]
+        )
+        let absLog = "Latexmk: This is Latexmk\n"
+            + "Latexmk: Changing directory to '\(absSub.resolvingSymlinksInPath().path)/'\n"
+            + "Latexmk: Nothing to do for 'main.tex'.\n"
+            + "Latexmk: All targets (main.pdf) are up-to-date\n"
+            + "Latexmk: Undoing directory change\n"
+        let absPlan = try LoginShellCommandPlan(
+            shellExecutable: "/bin/sh",
+            command: "(cd other && latexmk -pdf -cd sub/main.tex)",
+            authority: authority
+        )
+        let absOrch = BuildOrchestrator(executor: FakeExecutor(behaviors: [.success(chunks: [chunk(absLog)], pdf: nil)]))
+        try await absOrch.select(target: absTarget, pipeline: .custom(absPlan))
+        let absOutcome = try await absOrch.build(id: try BuildID(rawValue: "abs-inside"))
+        XCTAssertEqual(absOutcome.lifecycle.exitCode, 0)
+        let absModified = try XCTUnwrap(fm.attributesOfItem(atPath: absSub.appendingPathComponent("main.fls").path)[.modificationDate] as? Date)
+        XCTAssertGreaterThan(absModified, old)
+    }
+
+    /// R14M-16: simple POSIX single- and double-quoted custom latexmk commands
+    /// (including `{outdir}` and apostrophe escapes) keep `fixed = true`, while
+    /// shell metacharacters outside single quotes and `$`/backtick/backslash
+    /// inside double quotes stay unscoped (`fixed = false`).
+    func testQuotedCustomLatexmkCommandsKeepFixedWorkingDirectory() async throws {
+        let fm = FileManager.default
+        let authority = try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "Test custom build")
+
+        let accepted: [(String, Bool)] = [
+            ("latexmk -pdf -outdir='.' main.tex", false),
+            ("latexmk -pdf -outdir='.pitex-live/main' 'main.tex'", true),
+            ("latexmk -pdf \"main.tex\"", false),
+            ("latexmk -pdf -outdir='.pitex-live/main' 'it'\\''s main.tex'", false),
+            ("/usr/bin/latexmk -pdf -outdir='.' 'main.tex'", false),
+        ]
+        for (command, live) in accepted {
+            let root = fm.temporaryDirectory.appendingPathComponent("BuildOrchestratorTests-r14m16-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: root) }
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            let mainURL = root.appendingPathComponent("main.tex")
+            try Data("source".utf8).write(to: mainURL)
+            let target: BuildTarget = live
+                ? try BuildTarget.live(projectRoot: root, sourcePath: "main.tex")
+                : try BuildTarget(projectRoot: root, sourcePath: "main.tex", outputPDFPath: "main.pdf",
+                                  declaredGeneratedPaths: ["main.pdf", "main.fls"])
+            let pdfURL = root.appendingPathComponent(target.outputPDFPath)
+            let flsURL = pdfURL.deletingPathExtension().appendingPathExtension("fls")
+            try fm.createDirectory(at: pdfURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let old = Date(timeIntervalSince1970: 1_700_000_000)
+            try Data("%PDF-old\n%%EOF\n".utf8).write(to: pdfURL)
+            try Data("PWD \(root.path)\nINPUT main.tex\nOUTPUT \(target.outputPDFPath)\n".utf8).write(to: flsURL)
+            try fm.setAttributes([.modificationDate: old], ofItemAtPath: pdfURL.path)
+            try fm.setAttributes([.modificationDate: old], ofItemAtPath: flsURL.path)
+            try fm.setAttributes([.modificationDate: Date()], ofItemAtPath: mainURL.path)
+
+            let log = "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (\(target.outputPDFPath)) are up-to-date\n"
+            let plan = try LoginShellCommandPlan(shellExecutable: "/bin/sh", command: command, authority: authority)
+            let orch = BuildOrchestrator(executor: FakeExecutor(behaviors: [.success(chunks: [chunk(log)], pdf: nil)]))
+            try await orch.select(target: target, pipeline: .custom(plan))
+            let outcome = try await orch.build(id: try BuildID(rawValue: "quoted"))
+            XCTAssertEqual(outcome.lifecycle.exitCode, 0, command)
+            let modified = try XCTUnwrap(fm.attributesOfItem(atPath: flsURL.path)[.modificationDate] as? Date)
+            XCTAssertGreaterThan(modified, old, command)
+        }
+
+        let rejected = [
+            "latexmk -pdf \"$FILE\"",
+            "latexmk -pdf \"`echo main.tex`\"",
+            "latexmk -pdf \"main\\.tex\"",
+            "latexmk -pdf $(echo main.tex)",
+            "latexmk -pdf main.tex > out.log",
+            "latexmk -pdf main.tex | tee out.log",
+            "latexmk -e 'chdir \"other\"' main.tex",
+            "(cd other && latexmk -pdf main.tex)",
+            "cd other && pdflatex main.tex",
+        ]
+        for command in rejected {
+            let fixture = try Fixture(extraGenerated: ["main.fls"])
+            defer { try? fm.removeItem(at: fixture.root) }
+            let old = Date(timeIntervalSince1970: 1_700_000_000)
+            let flsURL = fixture.resolved("main.fls")
+            try Data("%PDF-old\n%%EOF\n".utf8).write(to: fixture.outputURL)
+            try Data("PWD \(fixture.root.path)\nINPUT main.tex\nOUTPUT main.pdf\n".utf8).write(to: flsURL)
+            try fm.setAttributes([.modificationDate: old], ofItemAtPath: fixture.outputURL.path)
+            try fm.setAttributes([.modificationDate: old], ofItemAtPath: flsURL.path)
+            try fm.setAttributes([.modificationDate: Date()], ofItemAtPath: fixture.sourceURL.path)
+
+            let log = "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n"
+            let plan = try LoginShellCommandPlan(shellExecutable: "/bin/sh", command: command, authority: authority)
+            let orch = BuildOrchestrator(executor: FakeExecutor(behaviors: [.success(chunks: [chunk(log)], pdf: nil)]))
+            try await orch.select(target: fixture.target, pipeline: .custom(plan))
+            await XCTAssertThrowsErrorAsync(try await orch.build(id: try BuildID(rawValue: "rejected"))) {
+                XCTAssertEqual($0 as? BuildOrchestratorError,
+                               .processError("The build did not verify that main.pdf is up to date."), command)
+            }
+            let modified = try XCTUnwrap(fm.attributesOfItem(atPath: flsURL.path)[.modificationDate] as? Date)
+            XCTAssertEqual(modified, old, command)
+        }
+    }
+
+    /// R14M-50: simple `&&`/`;` chains of TeX/BibTeX/Biber/makeindex/latexmk
+    /// commands clear resolved pass-1 warnings on pass 2, while commands that
+    /// may change directory (`cd other && pdflatex ...`, subshells, `pushd`)
+    /// stay unscoped and preserve earlier warnings.
+    func testSimpleTexCommandChainsClearResolvedPassOneWarnings() async throws {
+        let fm = FileManager.default
+        let authority = try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "Test custom build")
+        let pass1 = "This is pdfTeX, Version 3.14\n(./main.tex\nLaTeX Warning: Reference `sec:end' on page 1 undefined on input line 3.\n)\nTranscript written on main.log.\n"
+        let pass2 = "This is pdfTeX, Version 3.14\n(./main.tex)\nTranscript written on main.log.\n"
+
+        for command in [
+            "pdflatex -interaction=nonstopmode main.tex && pdflatex -interaction=nonstopmode main.tex",
+            "pdflatex main.tex && bibtex main && pdflatex main.tex && pdflatex main.tex",
+            "xelatex \"main.tex\"; biber 'main'; makeindex main; xelatex \"main.tex\"",
+        ] {
+            let fixture = try Fixture()
+            defer { try? fm.removeItem(at: fixture.root) }
+            let plan = try LoginShellCommandPlan(shellExecutable: "/bin/sh", command: command, authority: authority)
+            let orch = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+                .success(chunks: [chunk(pass1), chunk(pass2)], pdf: Data("%PDF-new".utf8)),
+            ]))
+            try await orch.select(target: fixture.target, pipeline: .custom(plan))
+            let events = EventRecorder()
+            let outcome = try await orch.build(id: try BuildID(rawValue: "chain")) { await events.append($0) }
+            XCTAssertTrue(outcome.issues.isEmpty, "resolved pass-1 warning should clear for \(command)")
+            let shown = await events.shownIssues()
+            XCTAssertEqual(shown, outcome.issues, command)
+        }
+
+        for command in [
+            "cd other && pdflatex main.tex && pdflatex main.tex",
+            "(cd other && pdflatex main.tex) && pdflatex main.tex",
+            "pushd other && pdflatex main.tex",
+        ] {
+            let fixture = try Fixture()
+            defer { try? fm.removeItem(at: fixture.root) }
+            let plan = try LoginShellCommandPlan(shellExecutable: "/bin/sh", command: command, authority: authority)
+            let orch = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+                .success(chunks: [chunk(pass1), chunk(pass2)], pdf: Data("%PDF-new".utf8)),
+            ]))
+            try await orch.select(target: fixture.target, pipeline: .custom(plan))
+            let outcome = try await orch.build(id: try BuildID(rawValue: "unscoped-chain"))
+            XCTAssertEqual(outcome.issues.map(\.line), [3], "unscoped command must keep pass-1 warning: \(command)")
+        }
+    }
+
+    /// R14M-51: `BuildLogParser.lines(of:matching:)` and incremental `Filter`
+    /// split CRLF (`\r\n`) logs properly, including chunks split between `\r`
+    /// and `\n`.
+    func testBuildLogFilterSplitsCRLFAndStreamingCRLFChunks() {
+        let crlfLog = "Line 1 normal\r\nLine 2 error here\r\nLine 3 normal\r\n"
+        XCTAssertEqual(BuildLogParser.lines(of: crlfLog, matching: "error"), "Line 2 error here")
+        XCTAssertEqual(BuildLogParser.lines(of: crlfLog, matching: ""), crlfLog)
+
+        var filter = BuildLogParser.Filter()
+        XCTAssertEqual(filter.lines(of: crlfLog, matching: "error"), "Line 2 error here")
+
+        // Streaming chunks split right between `\r` and `\n`.
+        var streaming = BuildLogParser.Filter()
+        let chunks = ["Line 1 normal\r", "\nLine 2 err", "or here\r", "\nLine 3 normal\r", "\nLine 4 ERROR\r\n"]
+        var built = ""
+        for piece in chunks {
+            built += piece
+            XCTAssertEqual(
+                streaming.lines(of: built, matching: "error"),
+                BuildLogParser.lines(of: built, matching: "error"),
+                built.debugDescription
+            )
+        }
+        XCTAssertEqual(streaming.lines(of: built, matching: "error"), "Line 2 error here\nLine 4 ERROR")
+
+        // Randomized incremental invariant across LF, CRLF, lone CR, and UTF-8.
+        var seed: UInt64 = 97
+        func random(_ bound: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int((seed >> 33) % UInt64(bound))
+        }
+        let pieces = ["Warn", "warning", "\r", "\n", "\r\n", "ok\r\n", "한 warn\r", "ERROR\r\n"]
+        for _ in 0..<40 {
+            var inc = BuildLogParser.Filter()
+            var log = ""
+            var query = "warn"
+            for step in 0..<35 {
+                if random(10) == 0 { log = String(log.suffix(random(log.count + 1))) }
+                if step == 18 { query = "error" }
+                log += pieces[random(pieces.count)]
+                XCTAssertEqual(inc.lines(of: log, matching: query), BuildLogParser.lines(of: log, matching: query), log.debugDescription)
+            }
+        }
+    }
+
+    /// R14M-23: `hasNewerSource` canonicalizes symlinked recorder paths, checks
+    /// `$aux_dir` for `.fls`, and maps SSH sibling inputs via `projectRoot`.
+    func testHasNewerSourceHandlesSymlinksAuxDirAndSSHSiblings() async throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("BuildOrchestratorTests-r14m23-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        try fm.createDirectory(at: base, withIntermediateDirectories: true)
+        let old = Date(timeIntervalSinceNow: -100)
+        let mid = Date(timeIntervalSinceNow: -50)
+        let now = Date()
+
+        // P3a: symlinked project root in `.fls` PWD with newer same-stem `main.bbl`.
+        do {
+            let realProj = base.appendingPathComponent("real", isDirectory: true)
+            let linkProj = base.appendingPathComponent("link", isDirectory: true)
+            try fm.createDirectory(at: realProj, withIntermediateDirectories: true)
+            try fm.createSymbolicLink(at: linkProj, withDestinationURL: realProj)
+            try Data("\\documentclass{article}\n".utf8).write(to: realProj.appendingPathComponent("main.tex"))
+            try Data("%PDF-1.4\n%%EOF\n".utf8).write(to: realProj.appendingPathComponent("main.pdf"))
+            try Data("%PDF-1.4\n%%EOF\n".utf8).write(to: realProj.appendingPathComponent("paper.pdf"))
+            try Data("\\begin{thebibliography}{1}\\end{thebibliography}\n".utf8).write(to: realProj.appendingPathComponent("main.bbl"))
+            try Data("PWD \(linkProj.path)\nINPUT main.tex\nINPUT main.bbl\nOUTPUT main.pdf\n".utf8)
+                .write(to: realProj.appendingPathComponent("main.fls"))
+            try fm.setAttributes([.modificationDate: old], ofItemAtPath: realProj.appendingPathComponent("main.tex").path)
+            try fm.setAttributes([.modificationDate: mid], ofItemAtPath: realProj.appendingPathComponent("main.pdf").path)
+            try fm.setAttributes([.modificationDate: now], ofItemAtPath: realProj.appendingPathComponent("main.bbl").path)
+
+            let target = try BuildTarget(projectRoot: linkProj, sourcePath: "main.tex", outputPDFPath: "main.pdf",
+                                         declaredGeneratedPaths: ["main.pdf", "main.fls"])
+            let orch = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+                .success(chunks: [chunk("Output written on paper.pdf (1 page, 8 bytes).\n")], pdf: nil),
+            ]))
+            try await orch.select(target: target, pipeline: .singlePass(.pdflatex))
+            let outcome = try await orch.build(id: try BuildID(rawValue: "p3a"))
+            XCTAssertEqual(outcome.lifecycle.exitCode, 0)
+        }
+
+        // P3b: `$aux_dir = 'aux'` with `aux/main.fls` listing edited `ch1.tex`.
+        do {
+            let proj = base.appendingPathComponent("auxdir", isDirectory: true)
+            let aux = proj.appendingPathComponent("aux", isDirectory: true)
+            try fm.createDirectory(at: aux, withIntermediateDirectories: true)
+            try Data("$aux_dir = 'aux';\n".utf8).write(to: proj.appendingPathComponent(".latexmkrc"))
+            try Data("\\documentclass{article}\n".utf8).write(to: proj.appendingPathComponent("main.tex"))
+            try Data("Edited chapter\n".utf8).write(to: proj.appendingPathComponent("ch1.tex"))
+            try Data("%PDF-old\n%%EOF\n".utf8).write(to: proj.appendingPathComponent("main.pdf"))
+            try Data("%PDF-other\n%%EOF\n".utf8).write(to: proj.appendingPathComponent("paper.pdf"))
+            try Data("PWD \(proj.path)\nINPUT main.tex\nINPUT ch1.tex\nOUTPUT main.pdf\n".utf8)
+                .write(to: aux.appendingPathComponent("main.fls"))
+            try fm.setAttributes([.modificationDate: old], ofItemAtPath: proj.appendingPathComponent("main.tex").path)
+            try fm.setAttributes([.modificationDate: mid], ofItemAtPath: proj.appendingPathComponent("main.pdf").path)
+            try fm.setAttributes([.modificationDate: now], ofItemAtPath: proj.appendingPathComponent("ch1.tex").path)
+
+            let target = try BuildTarget(projectRoot: proj, sourcePath: "main.tex", outputPDFPath: "main.pdf",
+                                         declaredGeneratedPaths: ["main.pdf"])
+            let orch = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+                .success(chunks: [chunk("Output written on paper.pdf (1 page, 8 bytes).\n")], pdf: nil),
+            ]))
+            try await orch.select(target: target, pipeline: .singlePass(.latexmk))
+            await XCTAssertThrowsErrorAsync(try await orch.build(id: try BuildID(rawValue: "p3b"))) {
+                XCTAssertEqual($0 as? BuildOrchestratorError,
+                               .processError("Build succeeded, but output was written to paper.pdf instead of main.pdf."))
+            }
+        }
+
+        // P3c: SSH sibling input `/device/common/ch1.tex` (both with non-existent device path
+        // and when the device path also exists locally with `placedOutputs` / `onDevice: true`).
+        for collideLocally in [false, true] {
+            let proj = base.appendingPathComponent("ssh-\(collideLocally)", isDirectory: true)
+            let paper = proj.appendingPathComponent("paper", isDirectory: true)
+            let common = proj.appendingPathComponent("common", isDirectory: true)
+            let deviceRoot = base.appendingPathComponent("device-collision-\(collideLocally)", isDirectory: true)
+            let devicePaper = deviceRoot.appendingPathComponent("paper", isDirectory: true)
+            try fm.createDirectory(at: paper, withIntermediateDirectories: true)
+            try fm.createDirectory(at: common, withIntermediateDirectories: true)
+            if collideLocally {
+                try fm.createDirectory(at: devicePaper, withIntermediateDirectories: true)
+            }
+            let devicePrefix = collideLocally ? deviceRoot.path : "/device"
+            try Data("\\documentclass{article}\n".utf8).write(to: paper.appendingPathComponent("main.tex"))
+            try Data("Edited shared\n".utf8).write(to: common.appendingPathComponent("ch1.tex"))
+            try Data("%PDF-old\n%%EOF\n".utf8).write(to: paper.appendingPathComponent("main.pdf"))
+            try Data("%PDF-other\n%%EOF\n".utf8).write(to: paper.appendingPathComponent("paper.pdf"))
+            try Data("PWD \(devicePrefix)/paper\nINPUT main.tex\nINPUT \(devicePrefix)/common/ch1.tex\nOUTPUT main.pdf\n".utf8)
+                .write(to: paper.appendingPathComponent("main.fls"))
+            try fm.setAttributes([.modificationDate: old], ofItemAtPath: paper.appendingPathComponent("main.tex").path)
+            try fm.setAttributes([.modificationDate: mid], ofItemAtPath: paper.appendingPathComponent("main.pdf").path)
+            try fm.setAttributes([.modificationDate: now], ofItemAtPath: common.appendingPathComponent("ch1.tex").path)
+
+            let target = try BuildTarget(projectRoot: proj, sourcePath: "paper/main.tex", outputPDFPath: "paper/main.pdf",
+                                         declaredGeneratedPaths: ["paper/main.pdf"])
+            let executor = FakeExecutor(
+                behaviors: [.success(chunks: [chunk("Output written on paper.pdf (1 page, 8 bytes).\n")], pdf: nil)],
+                pdfPath: "paper/main.pdf",
+                writes: collideLocally ? .placed : .inPlace
+            )
+            let orch = BuildOrchestrator(executor: executor)
+            try await orch.select(target: target, pipeline: .singlePass(.pdflatex))
+            await XCTAssertThrowsErrorAsync(try await orch.build(id: try BuildID(rawValue: "p3c"))) {
+                XCTAssertEqual($0 as? BuildOrchestratorError,
+                               .processError("Build succeeded, but output was written to paper.pdf instead of paper/main.pdf."))
+            }
+        }
+    }
+
+    /// R14M-24: `TeXRecorder` canonicalizes symlinked `projectRoot` /
+    /// `workingDirectory` and anchors project-root device `PWD` at `root`
+    /// without doubling nested target prefixes (`paper/paper/main.tex`).
+    func testTeXRecorderCanonicalizesSymlinkedRootAndProjectRootDevicePWD() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("TeXRecorderTests-r14m24-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let realMirror = base.appendingPathComponent("real_mirror", isDirectory: true)
+        let linkMirror = base.appendingPathComponent("link_mirror", isDirectory: true)
+        try fm.createDirectory(at: realMirror.appendingPathComponent("paper"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: realMirror.appendingPathComponent("shared"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: linkMirror, withDestinationURL: realMirror)
+
+        let workingDir = linkMirror.appendingPathComponent("paper").resolvingSymlinksInPath().standardizedFileURL
+        let canonicalMirror = realMirror.resolvingSymlinksInPath().standardizedFileURL
+
+        // Symlinked projectRoot + nested device PWD maps sibling inputs to real mirror.
+        let nestedFls = """
+        PWD /srv/proj/paper
+        INPUT /srv/proj/shared/defs.tex
+        INPUT /srv/proj/paper/main.tex
+        """
+        let nested = TeXRecorder(nestedFls, workingDirectory: workingDir, projectRoot: linkMirror, onDevice: true)
+        XCTAssertEqual(nested.inputs, [
+            canonicalMirror.appendingPathComponent("shared/defs.tex").path,
+            canonicalMirror.appendingPathComponent("paper/main.tex").path,
+        ])
+
+        // Device PWD at remote project root with absolute inputs does not double `paper/`.
+        let rootAbsFls = """
+        PWD /srv/proj
+        INPUT /srv/proj/shared/defs.tex
+        INPUT /srv/proj/paper/main.tex
+        """
+        let rootAbs = TeXRecorder(rootAbsFls, workingDirectory: workingDir, projectRoot: linkMirror, onDevice: true)
+        XCTAssertEqual(rootAbs.inputs, [
+            canonicalMirror.appendingPathComponent("shared/defs.tex").path,
+            canonicalMirror.appendingPathComponent("paper/main.tex").path,
+        ])
+
+        // Device PWD at remote project root with relative inputs anchors at root without doubling.
+        let rootRelFls = """
+        PWD /srv/proj
+        INPUT paper/main.tex
+        INPUT ./paper/sec1.tex
+        INPUT shared/defs.tex
+        OUTPUT paper/main.pdf
+        """
+        let rootRel = TeXRecorder(rootRelFls, workingDirectory: workingDir, projectRoot: linkMirror, onDevice: true)
+        XCTAssertEqual(rootRel.inputs, [
+            canonicalMirror.appendingPathComponent("paper/main.tex").path,
+            canonicalMirror.appendingPathComponent("paper/sec1.tex").path,
+            canonicalMirror.appendingPathComponent("shared/defs.tex").path,
+        ])
+        XCTAssertEqual(rootRel.outputs, [canonicalMirror.appendingPathComponent("paper/main.pdf").path])
     }
 }
 

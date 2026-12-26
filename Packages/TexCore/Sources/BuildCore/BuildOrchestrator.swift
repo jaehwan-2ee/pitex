@@ -422,6 +422,7 @@ public actor BuildOrchestrator {
     private let fileManager: FileManager
     private var target: BuildTarget?
     private var pipeline: BuildPipeline?
+    private var selectedOnDevice = false
     private var active: ActiveBuild?
     private var lastSuccessfulPDF: Data?
     private var lastSuccessfulPDFPath: URL?
@@ -450,13 +451,14 @@ public actor BuildOrchestrator {
         self.fileManager = fileManager
     }
 
-    public func select(target: BuildTarget, pipeline: BuildPipeline) throws {
+    public func select(target: BuildTarget, pipeline: BuildPipeline, onDevice: Bool = false) throws {
         guard active == nil else { throw BuildOrchestratorError.buildAlreadyRunning }
         if case let .stages(stages) = pipeline {
             guard !stages.isEmpty else { throw BuildOrchestratorError.emptyPipeline }
         }
         self.target = target
         self.pipeline = pipeline
+        self.selectedOnDevice = onDevice
     }
 
     public func selectedTarget() -> BuildTarget? { target }
@@ -646,7 +648,14 @@ public actor BuildOrchestrator {
         // file from before the build still at the output is the old paper,
         // not this run's; a latexmk run with nothing to do keeps its PDF.
         let noPages = active?.noPages == true
-        let reportedElsewhere = outputElsewhere(than: outputURL, found: preexistingPDF, source: source)
+        let reportedElsewhere = outputElsewhere(
+            than: outputURL,
+            found: preexistingPDF,
+            source: source,
+            target: target,
+            pipeline: pipeline,
+            onDevice: selectedOnDevice || ownership.isPlaced
+        )
         if noPages || reportedElsewhere != nil {
             let outputExists = fileManager.fileExists(atPath: outputURL.path)
             let isUnchanged = preexistingPDF.exists ? unchanged(preexistingPDF, at: outputURL) : !outputExists
@@ -835,7 +844,14 @@ public actor BuildOrchestrator {
     /// The PDF the build wrote somewhere else than the output, when the one at
     /// the output is not its paper (R11M-09). A command may also build other
     /// documents and find this one up to date (R12M-08).
-    private func outputElsewhere(than outputURL: URL, found: PDFSnapshot, source: URL) -> URL? {
+    private func outputElsewhere(
+        than outputURL: URL,
+        found: PDFSnapshot,
+        source: URL,
+        target: BuildTarget,
+        pipeline: BuildPipeline,
+        onDevice: Bool
+    ) -> URL? {
         let output = outputURL.standardizedFileURL.resolvingSymlinksInPath()
         var elsewhere: URL?
         if let pending = active?.pendingCheck, pending != .checked(source) { elsewhere = output }
@@ -848,7 +864,14 @@ public actor BuildOrchestrator {
         // A newer timestamp than another paper's PDF says nothing about
         // whether this one includes the latest edits. An SSH build may not
         // even have fetched the other paper's PDF.
-        if active?.lostPDF == true || hasNewerSource(than: current, output: output, source: source) { return elsewhere }
+        if active?.lostPDF == true || hasNewerSource(
+            than: current,
+            output: output,
+            source: source,
+            target: target,
+            pipeline: pipeline,
+            onDevice: onDevice
+        ) { return elsewhere }
         guard elsewhere != output, elsewhere.lastPathComponent == output.lastPathComponent,
               let other = FileStamp.regularFile(elsewhere) else { return nil }
         // Made from the other one, as `cp build/main.pdf main.pdf` does.
@@ -857,18 +880,68 @@ public actor BuildOrchestrator {
         return elsewhere
     }
 
-    /// Whether the main file, or a file the recorder beside the PDF lists as
-    /// read, changed after the PDF was made. The document's own files such as
-    /// `main.bbl` can be written again without a new PDF.
-    private func hasNewerSource(than pdf: FileStamp, output: URL, source: URL) -> Bool {
-        let recorder = (try? String(contentsOf: output.deletingPathExtension().appendingPathExtension("fls"), encoding: .utf8)) ?? ""
-        let paths = TeXRecorder(recorder, workingDirectory: source.deletingLastPathComponent())
-        var generated = paths.outputs
-        // BibTeX, makeindex and makeglossaries run separately from TeX.
-        for ext in ["bbl", "ind", "gls", "acr", "nls"] {
-            generated.insert(output.deletingPathExtension().appendingPathExtension(ext).path)
+    /// Whether the main file, or a file the recorder beside the PDF (or in
+    /// `$aux_dir`) lists as read, changed after the PDF was made. The
+    /// document's own files such as `main.bbl` can be written again without a
+    /// new PDF.
+    private func hasNewerSource(
+        than pdf: FileStamp,
+        output: URL,
+        source: URL,
+        target: BuildTarget,
+        pipeline: BuildPipeline,
+        onDevice: Bool
+    ) -> Bool {
+        func canonicalPath(_ path: String) -> String {
+            URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
         }
-        let sources = Set(paths.inputs).subtracting(generated).union([source.path])
+        let sourceDir = source.deletingLastPathComponent()
+        var customCommand: String?
+        if case let .custom(plan) = pipeline { customCommand = plan.command }
+        let auxDir = active?.latexmkRuns.last?.auxiliaryDirectory.flatMap({ $0.isEmpty ? nil : $0 })
+            ?? LatexmkRun.auxiliaryDirectory(command: customCommand, settingsIn: [sourceDir, target.projectRoot])
+                .flatMap({ $0.isEmpty ? nil : $0 })
+        let flsName = output.deletingPathExtension().lastPathComponent + ".fls"
+        var candidates: [URL] = []
+        if let auxDir {
+            if auxDir.hasPrefix("/") {
+                candidates.append(URL(fileURLWithPath: auxDir, isDirectory: true).appendingPathComponent(flsName))
+            } else {
+                candidates.append(sourceDir.appendingPathComponent(auxDir, isDirectory: true).appendingPathComponent(flsName))
+                candidates.append(target.projectRoot.appendingPathComponent(auxDir, isDirectory: true).appendingPathComponent(flsName))
+            }
+        }
+        candidates.append(output.deletingPathExtension().appendingPathExtension("fls"))
+        var seenCandidates = Set<String>()
+        var recorder = ""
+        var recorderURL: URL?
+        for candidate in candidates {
+            let standardized = candidate.standardizedFileURL
+            guard seenCandidates.insert(standardized.path).inserted else { continue }
+            if let text = try? String(contentsOf: standardized, encoding: .utf8) {
+                recorder = text
+                recorderURL = standardized
+                break
+            }
+        }
+        let paths = TeXRecorder(
+            recorder,
+            workingDirectory: sourceDir,
+            projectRoot: target.projectRoot,
+            onDevice: onDevice
+        )
+        var generated = Set(paths.outputs.map(canonicalPath))
+        // BibTeX, makeindex and makeglossaries run separately from TeX.
+        var generatedBases = [output.deletingPathExtension()]
+        if let recorderURL { generatedBases.append(recorderURL.deletingPathExtension()) }
+        for base in generatedBases {
+            for ext in ["bbl", "ind", "gls", "acr", "nls"] {
+                generated.insert(canonicalPath(base.appendingPathExtension(ext).path))
+            }
+        }
+        let sources = Set(paths.inputs.map(canonicalPath))
+            .subtracting(generated)
+            .union([canonicalPath(source.path)])
         return sources.contains { (FileStamp.regularFile(URL(fileURLWithPath: $0))?.modified ?? .min) > pdf.modified }
     }
 
@@ -1643,16 +1716,174 @@ struct LatexmkRun: Sendable {
     /// The names of the logs whose tools ran in this build.
     let shownLogs: Set<String>
 
-    /// A single literal invocation has a known working directory, including
-    /// `cd sub && latexmk main.tex`. Do not guess the cwd of arbitrary shell code.
+    /// TeX toolchain executables that cannot change the parent shell's cwd.
+    private static let fixedWorkingDirectoryTools: Set<String> = [
+        "latexmk",
+        "pdflatex", "xelatex", "lualatex", "latex",
+        "pdftex", "xetex", "luatex", "tex",
+        "platex", "uplatex", "ptex", "uptex", "dvilualatex", "tectonic",
+        "bibtex", "bibtex8", "bibtexu", "pbibtex", "upbibtex", "biber",
+        "makeindex", "mendex", "upmendex", "xindex",
+        "makeglossaries", "makeglossaries-lite",
+        "dvips", "dvipdfmx", "ps2pdf",
+    ]
+
+    private enum CommandSeparator { case and, semicolon }
+
+    /// Tokenizes a single-line simple command chain separated only by `&&` or `;`,
+    /// supporting POSIX single- and double-quoted words while rejecting shell
+    /// metacharacters outside single quotes and `$`/backtick/backslash inside
+    /// double quotes. Returns `nil` for arbitrary shell code.
+    private static func tokenizeSimpleChain(_ command: String) -> [(words: [String], separatorAfter: CommandSeparator?)]? {
+        var result: [(words: [String], separatorAfter: CommandSeparator?)] = []
+        var i = command.startIndex
+        let end = command.endIndex
+
+        func skipHorizontalSpace() {
+            while i < end, command[i] == " " || command[i] == "\t" {
+                i = command.index(after: i)
+            }
+        }
+
+        func isSafeUnquoted(_ ch: Character) -> Bool {
+            guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else {
+                // Non-ASCII combining sequence (e.g. NFD filename): safe unquoted
+                // as long as no scalar is ASCII control/whitespace/metacharacter.
+                return !ch.unicodeScalars.isEmpty && ch.unicodeScalars.allSatisfy {
+                    $0.value >= 0x80
+                        && !CharacterSet.whitespacesAndNewlines.contains($0)
+                        && !CharacterSet.controlCharacters.contains($0)
+                }
+            }
+            let v = scalar.value
+            if v < 0x80 {
+                return (0x30...0x39).contains(v) // 0-9
+                    || (0x41...0x5A).contains(v) // A-Z
+                    || (0x61...0x7A).contains(v) // a-z
+                    || v == 0x5F // _
+                    || v == 0x2E // .
+                    || v == 0x2F // /
+                    || v == 0x3D // =
+                    || v == 0x2B // +
+                    || v == 0x2D // -
+                    || v == 0x3A // :
+                    || v == 0x2C // ,
+                    || v == 0x40 // @
+            }
+            return !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                && !CharacterSet.controlCharacters.contains(scalar)
+        }
+
+        while true {
+            skipHorizontalSpace()
+            if i == end { break }
+            var words: [String] = []
+            var separator: CommandSeparator?
+            while i < end {
+                skipHorizontalSpace()
+                if i == end { break }
+                let ch = command[i]
+                if ch == ";" {
+                    let next = command.index(after: i)
+                    if next < end, command[next] == ";" { return nil }
+                    separator = .semicolon
+                    i = next
+                    break
+                }
+                if ch == "&" {
+                    let next = command.index(after: i)
+                    guard next < end, command[next] == "&" else { return nil }
+                    let after = command.index(after: next)
+                    if after < end, command[after] == "&" { return nil }
+                    separator = .and
+                    i = after
+                    break
+                }
+                var word = ""
+                var hadPiece = false
+                while i < end {
+                    let c = command[i]
+                    if c == " " || c == "\t" || c == ";" || c == "&" { break }
+                    if c == "'" {
+                        i = command.index(after: i)
+                        while i < end, command[i] != "'" {
+                            if command[i].unicodeScalars.contains(where: { $0.value == 0 || $0 == "\n" || $0 == "\r" }) {
+                                return nil
+                            }
+                            word.append(command[i])
+                            i = command.index(after: i)
+                        }
+                        guard i < end else { return nil }
+                        i = command.index(after: i)
+                        hadPiece = true
+                    } else if c == "\"" {
+                        i = command.index(after: i)
+                        while i < end, command[i] != "\"" {
+                            let inner = command[i]
+                            if inner == "$" || inner == "`" || inner == "\\"
+                                || inner.unicodeScalars.contains(where: { $0.value == 0 || $0 == "\n" || $0 == "\r" }) {
+                                return nil
+                            }
+                            word.append(inner)
+                            i = command.index(after: i)
+                        }
+                        guard i < end else { return nil }
+                        i = command.index(after: i)
+                        hadPiece = true
+                    } else if c == "\\" {
+                        // Allow POSIX `\'` (from BuildCommandPlaceholders) and `\ ` outside quotes.
+                        let next = command.index(after: i)
+                        guard next < end, command[next] == "'" || command[next] == " " else { return nil }
+                        word.append(command[next])
+                        i = command.index(after: next)
+                        hadPiece = true
+                    } else if isSafeUnquoted(c) {
+                        word.append(c)
+                        i = command.index(after: i)
+                        hadPiece = true
+                    } else {
+                        return nil
+                    }
+                }
+                guard hadPiece else { return nil }
+                words.append(word)
+            }
+            guard !words.isEmpty else { return nil }
+            result.append((words, separator))
+            if separator == nil { break }
+        }
+        guard !result.isEmpty, result.last?.separatorAfter == nil else { return nil }
+        return result
+    }
+
+    private static func knownFixedTool(for words: [String]) -> String? {
+        guard let first = words.first, !first.isEmpty, !first.hasPrefix("-"), !first.contains("=") else { return nil }
+        if first.contains("/"), !first.hasPrefix("/") { return nil }
+        let tool = (first as NSString).lastPathComponent
+        guard fixedWorkingDirectoryTools.contains(tool) else { return nil }
+        if tool == "latexmk", words.dropFirst().contains(where: { $0 == "-e" || $0.hasPrefix("-e=") }) {
+            return nil
+        }
+        return tool
+    }
+
+    /// A simple invocation or `&&`/`;` chain of TeX/BibTeX/Biber/makeindex/latexmk
+    /// commands (or a single `cd <dir> && latexmk ...`) has a known working
+    /// directory. Do not guess the cwd of arbitrary shell code.
     static func workingDirectory(of command: String, from launch: URL) -> URL? {
-        let literal = #"^\s*(?:cd[ \t]+([a-zA-Z0-9_./-]+)[ \t]*&&[ \t]*)?latexmk(?:[ \t]+[a-zA-Z0-9_./=+-]+)*\s*$"#
-        guard let match = try? NSRegularExpression(pattern: literal).firstMatch(
-            in: command, range: NSRange(command.startIndex..., in: command)) else { return nil }
-        guard let range = Range(match.range(at: 1), in: command) else { return launch }
-        let path = String(command[range])
-        return (path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true)
-                : launch.appendingPathComponent(path, isDirectory: true)).standardizedFileURL
+        guard let commands = tokenizeSimpleChain(command) else { return nil }
+        if commands.count == 2,
+           commands[0].separatorAfter == .and,
+           commands[0].words.count == 2,
+           commands[0].words[0] == "cd",
+           knownFixedTool(for: commands[1].words) == "latexmk" {
+            let path = commands[0].words[1]
+            guard !path.isEmpty, !path.hasPrefix("-") else { return nil }
+            return (path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true)
+                    : launch.appendingPathComponent(path, isDirectory: true)).standardizedFileURL
+        }
+        guard commands.allSatisfy({ knownFixedTool(for: $0.words) != nil }) else { return nil }
+        return launch
     }
 
     /// The logs of the tools latexmk did not run, as its database names them.
@@ -1725,6 +1956,11 @@ private struct OutputOwnership {
     var loggedOutputWritten = false
 
     static var foundFile: Self { Self(mode: .foundFile) }
+
+    var isPlaced: Bool {
+        if case .placed = mode { return true }
+        return false
+    }
 
     mutating func add(_ placed: Set<FileIdentity>?) {
         guard let placed else { return }
