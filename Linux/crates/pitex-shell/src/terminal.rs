@@ -238,14 +238,21 @@ impl EmbeddedTerminal {
         self.inner.area.queue_draw();
     }
 
+    /// Ensures the embedded shell is spawned (starting it in `dir` if needed)
+    /// and returns whether it is alive.
+    #[allow(dead_code)]
+    pub(crate) fn ensure_spawned(&self, dir: Option<&Path>) -> bool {
+        if !self.inner.alive.get() {
+            self.spawn_shell(dir, |_| {});
+        }
+        self.inner.alive.get()
+    }
+
     /// A command line to the shell's stdin. If the shell exited or never
     /// spawned, tries respawning in `dir` first and falls back to an external
     /// terminal only if spawning fails (R6-41, R6-45).
     pub fn send(&self, command: &str, dir: Option<&Path>) {
-        if !self.inner.alive.get() {
-            self.spawn_shell(dir, |_| {});
-        }
-        if !self.inner.alive.get() {
+        if !self.ensure_spawned(dir) {
             if crate::compat::run_in_external_terminal(command, dir) {
                 self.feed(&format!("\r\n\u{1b}[90m→ ran in external terminal: {command}\u{1b}[0m\r\n"));
             } else {
@@ -253,9 +260,15 @@ impl EmbeddedTerminal {
             }
             return;
         }
-        let line = self.command_in_dir(command, dir);
-        self.inner.session.borrow().write(format!("{line}\r").into_bytes());
-        self.inner.scroll_to_bottom();
+        match self.try_command_in_dir(command, dir) {
+            Ok(line) => {
+                self.inner.session.borrow().write(format!("{line}\r").into_bytes());
+                self.inner.scroll_to_bottom();
+            }
+            Err(message) => {
+                self.feed(&format!("\r\n\u{1b}[31m{message}\u{1b}[0m\r\n"));
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -263,14 +276,14 @@ impl EmbeddedTerminal {
         self.inner.alive.get().then(|| self.inner.dialect.get())
     }
 
-    fn command_in_dir(&self, command: &str, dir: Option<&Path>) -> String {
+    fn try_command_in_dir(&self, command: &str, dir: Option<&Path>) -> Result<String, &'static str> {
         #[cfg(unix)]
         {
-            crate::compat::unix_command_in_dir(command, dir)
+            Ok(crate::compat::unix_command_in_dir(command, dir))
         }
         #[cfg(windows)]
         {
-            crate::compat::windows_command_in_dir(command, dir, self.inner.dialect.get())
+            crate::compat::try_windows_command_in_dir(command, dir, self.inner.dialect.get())
         }
     }
 
@@ -309,8 +322,10 @@ impl EmbeddedTerminal {
                 self.inner.alive.set(true);
                 #[cfg(windows)]
                 if let Some(unc) = unc {
-                    let line = crate::compat::cmd_change_directory(&unc);
-                    self.inner.session.borrow().write(format!("{line}\r").into_bytes());
+                    match crate::compat::try_cmd_change_directory(&unc) {
+                        Ok(line) => self.inner.session.borrow().write(format!("{line}\r").into_bytes()),
+                        Err(message) => self.feed(&format!("\r\n\u{1b}[31m{message}\u{1b}[0m\r\n")),
+                    }
                 }
                 on_result(true);
             }
@@ -750,11 +765,18 @@ impl Inner {
         keyval: gdk::Key,
         state: gdk::ModifierType,
     ) -> glib::Propagation {
-        let command = cfg!(windows) && crate::app_ui::is_command_key(state, crate::app_ui::consumed_modifiers(ctl));
+        let consumed = crate::app_ui::consumed_modifiers(ctl);
+        let command = cfg!(windows) && crate::app_ui::is_command_key(state, consumed);
         if let Some(ev) = ctl.current_event().filter(|_| !command) {
             if self.im.filter_keypress(&ev) {
                 return glib::Propagation::Stop;
             }
+        }
+        // R14W-33: strip Windows AltGr (Ctrl+Alt consumed by the layout) before
+        // building terminal modifiers, and ignore unbound Super/Win chords.
+        let state = crate::app_ui::without_altgr(state, consumed);
+        if state.contains(gdk::ModifierType::SUPER_MASK) {
+            return glib::Propagation::Proceed;
         }
         let mods = Modifiers {
             shift: state.contains(gdk::ModifierType::SHIFT_MASK),
@@ -809,27 +831,10 @@ impl Inner {
                 _ => {}
             }
         }
-        let modes = self.key_modes();
-        let encoded = match gdk_key(keyval) {
-            Some(key) => encode_key(key, mods, modes),
-            None => keyval
-                .to_unicode()
-                .and_then(|c| encode_key(Key::Char(c), mods, modes)),
-        };
-        if let Some(bytes) = encoded {
+        if let Some(bytes) = encode_terminal_key(keyval, state, gdk::ModifierType::empty(), self.key_modes()) {
             self.session.borrow().write(bytes);
             self.scroll_to_bottom();
             return glib::Propagation::Stop;
-        }
-        // Printable text without Ctrl/Alt — the IM filter already passed;
-        // feed it to the shell like a text widget would.
-        if !mods.ctrl && !mods.alt {
-            if let Some(c) = keyval.to_unicode().filter(|c| !c.is_control()) {
-                let mut buf = [0u8; 4];
-                self.session.borrow().write(c.encode_utf8(&mut buf).as_bytes().to_vec());
-                self.scroll_to_bottom();
-                return glib::Propagation::Stop;
-            }
         }
         glib::Propagation::Proceed
     }
@@ -1394,6 +1399,43 @@ fn resolve_color(
     }
 }
 
+/// Encodes a GTK key event for the PTY after stripping Windows AltGr
+/// modifiers and rejecting unbound `Super`/`Win` chords (R14W-33).
+fn encode_terminal_key(
+    keyval: gdk::Key,
+    state: gdk::ModifierType,
+    consumed: gdk::ModifierType,
+    modes: KeyModes,
+) -> Option<Vec<u8>> {
+    let state = crate::app_ui::without_altgr(state, consumed);
+    if state.contains(gdk::ModifierType::SUPER_MASK) {
+        return None;
+    }
+    let mods = Modifiers {
+        shift: state.contains(gdk::ModifierType::SHIFT_MASK),
+        ctrl: state.contains(gdk::ModifierType::CONTROL_MASK),
+        alt: state.contains(gdk::ModifierType::ALT_MASK),
+    };
+    let encoded = match gdk_key(keyval) {
+        Some(key) => encode_key(key, mods, modes),
+        None => keyval
+            .to_unicode()
+            .and_then(|c| encode_key(Key::Char(c), mods, modes)),
+    };
+    if encoded.is_some() {
+        return encoded;
+    }
+    // Printable text without Ctrl/Alt/Super — the IM filter already passed;
+    // feed it to the shell like a text widget would.
+    if !mods.ctrl && !mods.alt && !state.contains(gdk::ModifierType::SUPER_MASK) {
+        if let Some(c) = keyval.to_unicode().filter(|c| !c.is_control()) {
+            let mut buf = [0u8; 4];
+            return Some(c.encode_utf8(&mut buf).as_bytes().to_vec());
+        }
+    }
+    None
+}
+
 /// `gdk::Key` → portable key; `None` means "let the text path handle it".
 fn gdk_key(key: gdk::Key) -> Option<Key> {
     Some(match key {
@@ -1842,11 +1884,18 @@ fn shell_program(
 ) -> std::io::Result<(String, crate::compat::WindowsShell)> {
     use crate::compat::{windows_executable_shell, windows_shell_parts};
     let (name, arguments) = windows_shell_parts(setting);
+    let join_args = |program: String| {
+        if arguments.is_empty() {
+            program
+        } else {
+            format!("{program} {arguments}")
+        }
+    };
     if name.contains(['\\', '/', ':']) {
         let command = if setting.starts_with('"') {
             setting.to_owned()
         } else {
-            format!("{}{arguments}", quoted_shell_program(name))
+            join_args(quoted_shell_program(name))
         };
         return Ok((command, windows_executable_shell(name)));
     }
@@ -1862,13 +1911,13 @@ fn shell_program(
         .flat_map(|folder| names.iter().map(|name| folder.join(name)))
         // `metadata` cannot read the aliases of Store apps (`pwsh.exe`).
         .find(|file| std::fs::symlink_metadata(file).is_ok_and(|meta| !meta.is_dir()))
-        .map(|file| (format!("\"{}\"{arguments}", file.display()), windows_executable_shell(&file.to_string_lossy())))
+        .map(|file| (join_args(format!("\"{}\"", file.display())), windows_executable_shell(&file.to_string_lossy())))
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{name} is not on PATH")))
 }
 
 #[cfg(test)]
 mod shell_program_tests {
-    use super::{quoted_shell_program, shell_program};
+    use super::{encode_terminal_key, gdk, quoted_shell_program, shell_program, KeyModes};
 
     /// R12W-02: a `powershell.exe` that came with a project was run.
     #[test]
@@ -1892,6 +1941,10 @@ mod shell_program_tests {
         // A path stays as it is, wherever it leads.
         assert_eq!(find(r"C:\Program Files\Git\bin\bash.exe").as_deref(), Some(r#""C:\Program Files\Git\bin\bash.exe""#));
         assert_eq!(find(r#""C:\Git\bin\bash.exe" --login"#).as_deref(), Some(r#""C:\Git\bin\bash.exe" --login"#));
+        assert_eq!(
+            find(r"C:\msys64\msys2_shell.cmd -ucrt64").as_deref(),
+            Some(r"C:\msys64\msys2_shell.cmd -ucrt64")
+        );
     }
 
     #[test]
@@ -1904,5 +1957,60 @@ mod shell_program_tests {
         );
         assert_eq!(quoted_shell_program(r#""C:\Program Files\Git\bin\bash.exe""#), r#""C:\Program Files\Git\bin\bash.exe""#);
         assert_eq!(quoted_shell_program("cmd.exe"), "cmd.exe");
+    }
+
+    #[test]
+    fn r14_win_terminal_keys_preserve_altgr_and_block_super_chords() {
+        let modes = KeyModes {
+            app_cursor_keys: false,
+            app_keypad: false,
+            bracketed_paste: false,
+        };
+        let altgr = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+        for (key, expected) in [
+            (gdk::Key::backslash, "\\"),
+            (gdk::Key::bracketleft, "["),
+            (gdk::Key::bracketright, "]"),
+            (gdk::Key::at, "@"),
+            (gdk::Key::braceleft, "{"),
+            (gdk::Key::braceright, "}"),
+            (gdk::Key::bar, "|"),
+            (gdk::Key::asciitilde, "~"),
+            (gdk::Key::dollar, "$"),
+        ] {
+            assert_eq!(
+                encode_terminal_key(key, altgr, altgr, modes),
+                Some(expected.as_bytes().to_vec()),
+                "AltGr character {expected:?} must not be corrupted or dropped"
+            );
+        }
+        // Real Ctrl+Alt+[ (not consumed by layout) still encodes ESC+Ctrl+[.
+        assert_eq!(
+            encode_terminal_key(gdk::Key::bracketleft, altgr, gdk::ModifierType::empty(), modes),
+            Some(b"\x1b\x1b".to_vec())
+        );
+        // Unbound Super/Win chords must never type letters or control keys into the shell.
+        let super_mask = gdk::ModifierType::SUPER_MASK;
+        for (key, state) in [
+            (gdk::Key::a, super_mask),
+            (gdk::Key::A, super_mask | gdk::ModifierType::SHIFT_MASK),
+            (gdk::Key::Return, super_mask),
+            (gdk::Key::Left, super_mask),
+        ] {
+            assert_eq!(
+                encode_terminal_key(key, state, gdk::ModifierType::empty(), modes),
+                None,
+                "Super chord {key:?} should not emit PTY bytes"
+            );
+        }
+        // Plain text and Ctrl+C continue working.
+        assert_eq!(
+            encode_terminal_key(gdk::Key::a, gdk::ModifierType::empty(), gdk::ModifierType::empty(), modes),
+            Some(b"a".to_vec())
+        );
+        assert_eq!(
+            encode_terminal_key(gdk::Key::c, gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::empty(), modes),
+            Some(b"\x03".to_vec())
+        );
     }
 }

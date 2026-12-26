@@ -39,11 +39,50 @@ pub(crate) struct GitCache {
     context: Option<GitWorkspaceContext>,
     root: String,
     status: Option<Arc<git_core::GitStatus>>,
+    commit_state: Option<git_core::CommitGuardState>,
     refs: Option<String>,
     branch: String,
     min_valid_request: u64,
     diffs: VecDeque<((String, Option<String>), Arc<git_core::GitDiffContent>)>,
     diff_bytes: usize,
+}
+
+/// Associates each live `Arc<GitStatus>` snapshot produced by `collect_git_for_request`
+/// with the exact `CommitGuardState` captured at that moment so Commit verifies
+/// the state the user actually reviewed (even across separate caches or in-flight polls).
+static COMMIT_GUARD_STATES: std::sync::OnceLock<
+    Mutex<Vec<(std::sync::Weak<git_core::GitStatus>, git_core::CommitGuardState)>>,
+> = std::sync::OnceLock::new();
+
+fn commit_guard_registry(
+) -> &'static Mutex<Vec<(std::sync::Weak<git_core::GitStatus>, git_core::CommitGuardState)>> {
+    COMMIT_GUARD_STATES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn remember_commit_guard_state(
+    status: &Arc<git_core::GitStatus>,
+    state: git_core::CommitGuardState,
+) {
+    let mut entries = commit_guard_registry().lock().unwrap();
+    entries.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, existing)) = entries
+        .iter_mut()
+        .find(|(weak, _)| weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, status)))
+    {
+        *existing = state;
+    } else {
+        entries.push((Arc::downgrade(status), state));
+    }
+}
+
+fn lookup_commit_guard_state(
+    status: &Arc<git_core::GitStatus>,
+) -> Option<git_core::CommitGuardState> {
+    let entries = commit_guard_registry().lock().unwrap();
+    entries
+        .iter()
+        .find(|(weak, _)| weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, status)))
+        .map(|(_, state)| state.clone())
 }
 
 impl GitCache {
@@ -335,20 +374,74 @@ impl GitRunner {
     }
 
     /// rev-parse in `project_root`, then status and show-ref in the root it
-    /// found; `None` after a failed rev-parse. `Remote` sends all three in
-    /// one ssh call, which on Windows (no ControlMaster) is one handshake.
-    /// Local status stops at `MAX_STATUS_STDOUT` and kills git; a remote
-    /// status that is already buffered is refused at the same size.
-    fn read_repository(&self, project_root: &Path) -> Result<(GitOutput, Option<(GitOutput, GitOutput)>), String> {
+    /// found; `None` after a failed rev-parse. `Remote` sends all frames
+    /// (including commit-guard state and fingerprints) in one ssh call, which
+    /// on Windows (no ControlMaster) is one handshake. Local status stops at
+    /// `MAX_STATUS_STDOUT` and kills git; a remote status that is already
+    /// buffered is refused at the same size.
+    fn read_repository(&self, project_root: &Path) -> Result<RepositoryRead, String> {
         if let Self::Remote(sync) = self {
-            let frames = sync.read_git_state(&self.project_dir(project_root)).map_err(|error| error.to_string())?;
+            let alias = concat!(
+                "alias.pitex-read-repo=!f() { ",
+                "d=$(mktemp -d) || exit 127; trap 'rm -rf -- \"$d\"' 0; ",
+                "run() { \"$@\" >\"$d/o\" 2>\"$d/e\"; c=$?; printf '%s %s %s\\n' \"$c\" $(wc -c <\"$d/o\") $(wc -c <\"$d/e\"); cat -- \"$d/o\" \"$d/e\"; }; ",
+                "cs() { sym=$(git -C \"$1\" symbolic-ref -q HEAD 2>/dev/null || true); printf 'SYM=%s\\n' \"$sym\"; for ref in HEAD MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do o=$(git -C \"$1\" rev-parse -q --verify \"$ref\" 2>/dev/null || true); printf '%s=%s\\n' \"$ref\" \"$o\"; done; }; ",
+                "st() { cd -- \"$1\" || return 3; git diff --cached --name-only -z >\"$2/st\" || return 4; if [ -s \"$2/st\" ]; then xargs -0 git --literal-pathspecs ls-files --stage -z -- <\"$2/st\"; fi; }; ",
+                "wt() { cd -- \"$1\" || return 3; git diff --no-renames --name-only --diff-filter=AMT -z >\"$2/wt\" || return 4; if [ -s \"$2/wt\" ]; then xargs -0 sh -c 'for p in \"$@\"; do if [ -L \"$p\" ]; then t=$(readlink -- \"$p\" 2>/dev/null) || exit 4; printf \"%s\\0L:%s\\0\" \"$p\" \"$t\"; elif [ -f \"$p\" ]; then h=$(git hash-object --no-filters -- \"$p\") || exit 5; printf \"%s\\0F:%s\\0\" \"$p\" \"$h\"; elif [ -d \"$p\" ]; then printf \"%s\\0D\\0\" \"$p\"; elif [ -e \"$p\" ]; then printf \"%s\\0S\\0\" \"$p\"; else exit 6; fi; done' _ <\"$2/wt\"; fi; }; ",
+                "run env LC_ALL=C git rev-parse --show-toplevel; [ \"$c\" = 0 ] || exit 0; ",
+                "r=$(cat -- \"$d/o\"); ",
+                "run git -C \"$r\" --no-optional-locks status --porcelain=v1 -z --branch --untracked-files=normal; ",
+                "run git -C \"$r\" show-ref --head; ",
+                "run cs \"$r\"; ",
+                "run st \"$r\" \"$d\"; ",
+                "run wt \"$r\" \"$d\"; ",
+                "}; f"
+            );
+            let args = ["-c", alias, "pitex-read-repo"].map(String::from);
+            let result = sync
+                .run_git(&self.project_dir(project_root), &args)
+                .map_err(|error| error.to_string())?;
+            if result.standard_output.is_empty() && result.status != 0 {
+                return Ok(RepositoryRead {
+                    top: GitOutput::from(result),
+                    rest: None,
+                    remote_commit: None,
+                });
+            }
+            let frames = remote_core::remote_scripts::parse_git_state(&result.standard_output)
+                .filter(|frames| {
+                    frames.len() == 6 || (frames.len() == 1 && frames[0].status != 0)
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "{} sent unreadable Git output.",
+                        sync.mirror.project.connection.name
+                    )
+                })?;
             let mut frames = frames.into_iter().map(GitOutput::from);
             let top = frames.next().ok_or("The device sent no Git output.")?;
             let rest = frames.next().zip(frames.next());
-            if rest.as_ref().is_some_and(|(status, _)| status.stdout.len() > MAX_STATUS_STDOUT) {
+            if rest
+                .as_ref()
+                .is_some_and(|(status, _)| status.stdout.len() > MAX_STATUS_STDOUT)
+            {
                 return Err(status_too_large());
             }
-            return Ok((top, rest));
+            let remote_commit = match (frames.next(), frames.next(), frames.next()) {
+                (Some(commit_state), Some(staged_index), Some(worktree_hashes)) => {
+                    Some(RemoteCommitRead {
+                        commit_state,
+                        staged_index,
+                        worktree_hashes,
+                    })
+                }
+                _ => None,
+            };
+            return Ok(RepositoryRead {
+                top,
+                rest,
+                remote_commit,
+            });
         }
         let top_args: Vec<String> = git_core::top_level_args().map(String::from).to_vec();
         #[cfg(test)]
@@ -358,7 +451,11 @@ impl GitRunner {
         rev_parse.env("LC_ALL", "C");
         let top = git_output(rev_parse)?;
         if top.code != 0 {
-            return Ok((top, None));
+            return Ok(RepositoryRead {
+                top,
+                rest: None,
+                remote_commit: None,
+            });
         }
         let root = git_core::parse_top_level(&top.stdout)?;
         let args: Vec<String> = git_core::status_args().map(String::from).to_vec();
@@ -366,7 +463,11 @@ impl GitRunner {
         if let Self::CountingLocal(calls) = self { calls.lock().unwrap().push(args.clone()); }
         let status = local_git_output_capped(Path::new(&root), &args, MAX_STATUS_STDOUT)?;
         let refs = self.output(&root, git_core::refs_args().map(String::from).as_slice())?;
-        Ok((top, Some((status, refs))))
+        Ok(RepositoryRead {
+            top,
+            rest: Some((status, refs)),
+            remote_commit: None,
+        })
     }
 
     /// `output` with `dir` as a local/mirror path — `Remote` maps it to
@@ -588,36 +689,134 @@ fn collect_working_diff(
         .map(String::from)
         .to_vec();
         list_args.push(format!(":(literal){}", change.path));
-        let raw_list = runner.read_diff(root, &list_args, &[0], cancel)?;
-        let files = git_core::snapshot_files(&raw_list);
-        let files: Vec<String> = files.into_iter().take(MAX_UNTRACKED_DIR_DIFF_FILES).collect();
-        let contents = runner.read_small_files(root, &files)?;
+        let list_out = runner.read_diff_output(root, &list_args, cancel)?;
+        if list_out.code != 0 {
+            return Err(list_out.error_text());
+        }
+        let raw_files: Vec<Vec<u8>> = git_core::snapshot_files_bytes(&list_out.stdout)
+            .into_iter()
+            .take(MAX_UNTRACKED_DIR_DIFF_FILES)
+            .collect();
         let mut sections = Vec::new();
-        for (path, content) in files.into_iter().zip(contents) {
-            if cancel.is_cancelled() {
-                return Err("Git diff cancelled".into());
-            }
-            let stdout = match content {
-                Some(bytes) => git_core::untracked_file_diff(&path, &bytes),
-                None => {
-                    let child = GitChange {
-                        path: path.clone(),
-                        original_path: None,
-                        kind: GitChangeKind::Untracked,
-                        staged: false,
-                    };
-                    let args = git_core::working_file_diff_args(&child);
-                    runner.read_diff(root, args.as_slice(), &[0, 1], cancel)?
+        if runner.is_remote() {
+            let utf8_paths: Vec<String> = raw_files
+                .iter()
+                .filter_map(|raw| std::str::from_utf8(raw).ok().map(str::to_owned))
+                .collect();
+            let mut remote_contents = runner.read_small_files(root, &utf8_paths)?.into_iter();
+            for raw in raw_files {
+                if cancel.is_cancelled() {
+                    return Err("Git diff cancelled".into());
                 }
-            };
-            sections.push(git_core::GitDiffFileSection {
-                binary: is_binary_diff(&stdout),
-                rows: git_core::parse_file_diff(&stdout),
-                file: GitCommitFile {
-                    path,
-                    kind: GitChangeKind::Untracked,
-                },
-            });
+                let path = match String::from_utf8(raw) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        let display = String::from_utf8_lossy(error.as_bytes()).into_owned();
+                        sections.push(git_core::GitDiffFileSection {
+                            binary: false,
+                            rows: vec![git_core::GitDiffRow::Meta(
+                                "Cannot preview file: filename is not valid UTF-8.".into(),
+                            )],
+                            file: GitCommitFile {
+                                path: display,
+                                kind: GitChangeKind::Untracked,
+                            },
+                        });
+                        continue;
+                    }
+                };
+                let content = remote_contents.next().flatten();
+                let stdout = match content {
+                    Some(bytes) => git_core::untracked_file_diff(&path, &bytes),
+                    None => {
+                        let child = GitChange {
+                            path: path.clone(),
+                            original_path: None,
+                            kind: GitChangeKind::Untracked,
+                            staged: false,
+                        };
+                        let args = git_core::working_file_diff_args(&child);
+                        runner.read_diff(root, args.as_slice(), &[0, 1], cancel)?
+                    }
+                };
+                sections.push(git_core::GitDiffFileSection {
+                    binary: is_binary_diff(&stdout),
+                    rows: git_core::parse_file_diff(&stdout),
+                    file: GitCommitFile {
+                        path,
+                        kind: GitChangeKind::Untracked,
+                    },
+                });
+            }
+        } else {
+            let root_path = Path::new(root);
+            for raw in raw_files {
+                if cancel.is_cancelled() {
+                    return Err("Git diff cancelled".into());
+                }
+                let display_path = String::from_utf8_lossy(&raw).into_owned();
+                let Ok(full) = local_path_from_bytes(root_path, &raw) else {
+                    sections.push(git_core::GitDiffFileSection {
+                        binary: false,
+                        rows: vec![git_core::GitDiffRow::Meta(
+                            "Cannot preview file: filename is not valid UTF-8.".into(),
+                        )],
+                        file: GitCommitFile {
+                            path: display_path,
+                            kind: GitChangeKind::Untracked,
+                        },
+                    });
+                    continue;
+                };
+                let content = read_small_local_file(&full)?;
+                let stdout = match content {
+                    Some(bytes) => git_core::untracked_file_diff(&display_path, &bytes),
+                    None => match std::str::from_utf8(&raw) {
+                        Ok(path) => {
+                            let child = GitChange {
+                                path: path.to_owned(),
+                                original_path: None,
+                                kind: GitChangeKind::Untracked,
+                                staged: false,
+                            };
+                            let args = git_core::working_file_diff_args(&child);
+                            runner.read_diff(root, args.as_slice(), &[0, 1], cancel)?
+                        }
+                        Err(_) => {
+                            if std::fs::symlink_metadata(&full)
+                                .is_ok_and(|meta| meta.file_type().is_symlink())
+                            {
+                                let target = std::fs::read_link(&full)
+                                    .map_err(|e| format!("{display_path}: {e}"))?;
+                                git_core::untracked_file_diff(
+                                    &display_path,
+                                    target.as_os_str().as_encoded_bytes(),
+                                )
+                            } else {
+                                sections.push(git_core::GitDiffFileSection {
+                                    binary: false,
+                                    rows: vec![git_core::GitDiffRow::Meta(
+                                        "Cannot preview large or special non-UTF-8 file.".into(),
+                                    )],
+                                    file: GitCommitFile {
+                                        path: display_path,
+                                        kind: GitChangeKind::Untracked,
+                                    },
+                                });
+                                continue;
+                            }
+                        }
+                    },
+                };
+                sections.push(git_core::GitDiffFileSection {
+                    binary: is_binary_diff(&stdout),
+                    rows: git_core::parse_file_diff(&stdout),
+                    file: GitCommitFile {
+                        path: display_path,
+                        kind: GitChangeKind::Untracked,
+                    },
+                });
+            }
         }
         return Ok(Arc::new(git_core::GitDiffContent::new(sections)));
     }
@@ -652,13 +851,17 @@ fn guard_refusal(
     guard: Option<&git_core::RowGuard>,
 ) -> Option<String> {
     let guard = guard?;
-    runner.run(root, &guard.status_args()).map_or_else(Some, |raw| guard.refusal(&raw))
+    match runner.output(root, &guard.status_args()) {
+        Ok(output) if output.code == 0 => guard.refusal(&output.stdout),
+        Ok(output) => Some(output.error_text()),
+        Err(error) => Some(error),
+    }
 }
 
 /// The row's content captured before its confirmation prompt can be answered (`git_row_snapshot`).
 pub struct GitRowSnapshot {
     root: String,
-    baseline: Result<String, String>,
+    baseline: Result<Vec<u8>, String>,
 }
 
 impl GitRowSnapshot {
@@ -681,25 +884,45 @@ impl GitRowSnapshot {
     }
 }
 
+/// Joins raw Git relative path bytes onto `root` without lossy UTF-8 decoding
+/// on Unix, and refuses non-UTF-8 paths on platforms that cannot address them
+/// losslessly.
+fn local_path_from_bytes(root: &Path, raw: &[u8]) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(root.join(std::ffi::OsStr::from_bytes(raw)))
+    }
+    #[cfg(not(unix))]
+    {
+        let rel = std::str::from_utf8(raw).map_err(|_| {
+            format!(
+                "Cannot verify '{}': the folder contains a filename Pitex cannot verify safely.",
+                String::from_utf8_lossy(raw)
+            )
+        })?;
+        Ok(remote_core::join_relative(root, rel))
+    }
+}
+
 /// Snapshots a single local worktree entry without following symlinks and
 /// without opening special files (FIFOs, sockets, device nodes).
-fn snapshot_local_entry(root: &Path, rel: &str) -> Result<String, String> {
-    let full = root.join(rel);
-    let meta = std::fs::symlink_metadata(&full).map_err(|e| format!("{rel}: {e}"))?;
+fn snapshot_local_entry_path(full: &Path, label: &str) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(full).map_err(|e| format!("{label}: {e}"))?;
     let ft = meta.file_type();
     if ft.is_symlink() {
-        let target = std::fs::read_link(&full).map_err(|e| format!("{rel}: {e}"))?;
+        let target = std::fs::read_link(full).map_err(|e| format!("{label}: {e}"))?;
         let hash = remote_core::sha256_hex(target.as_os_str().as_encoded_bytes());
         return Ok(format!("L:{hash}"));
     }
     if ft.is_file() {
-        let mut file = std::fs::File::open(&full).map_err(|e| format!("{rel}: {e}"))?;
-        let open_meta = file.metadata().map_err(|e| format!("{rel}: {e}"))?;
+        let mut file = std::fs::File::open(full).map_err(|e| format!("{label}: {e}"))?;
+        let open_meta = file.metadata().map_err(|e| format!("{label}: {e}"))?;
         if !open_meta.file_type().is_file() {
             return Ok("S:changed".to_string());
         }
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|e| format!("{rel}: {e}"))?;
+        file.read_to_end(&mut bytes).map_err(|e| format!("{label}: {e}"))?;
         let hash = remote_core::sha256_hex(&bytes);
         return Ok(format!("F:{hash}"));
     }
@@ -720,7 +943,7 @@ fn snapshot_local_entry(root: &Path, rel: &str) -> Result<String, String> {
 /// Snapshots remote worktree entries without following symlinks or opening
 /// FIFOs/special files. The loop is a git alias so that it runs as the
 /// pane's other device commands do, through the login shell, at the root.
-fn snapshot_remote_entries(runner: &GitRunner, root: &str, files: &[String]) -> Result<String, String> {
+fn snapshot_remote_entries_raw(runner: &GitRunner, root: &str, files: &[String]) -> Result<Vec<u8>, String> {
     let alias = concat!(
         "alias.pitex-snapshot=!f() { shift; ",
         "for p in \"$@\"; do ",
@@ -743,50 +966,272 @@ fn snapshot_remote_entries(runner: &GitRunner, root: &str, files: &[String]) -> 
             err.to_string()
         });
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 /// Every index entry, listed file and file content/link-target under the row's
-/// names, as one comparable text.
-fn row_snapshot(runner: &GitRunner, root: &str, guard: &git_core::RowGuard) -> Result<String, String> {
-    let status = runner.run(root, &guard.snapshot_status_args())?;
-    let mut snapshot = runner.run(root, &guard.snapshot_index_args())?;
-    snapshot.push_str("\0\0");
-    snapshot.push_str(&status);
-    let files = git_core::snapshot_files(&status);
+/// names, as raw comparable bytes so non-UTF-8 siblings never collapse to U+FFFD.
+fn row_snapshot(runner: &GitRunner, root: &str, guard: &git_core::RowGuard) -> Result<Vec<u8>, String> {
+    let status_out = runner.output(root, &guard.snapshot_status_args())?;
+    if status_out.code != 0 {
+        return Err(status_out.error_text());
+    }
+    let index_out = runner.output(root, &guard.snapshot_index_args())?;
+    if index_out.code != 0 {
+        return Err(index_out.error_text());
+    }
+    let mut snapshot = index_out.stdout;
+    snapshot.extend_from_slice(b"\0\0");
+    snapshot.extend_from_slice(&status_out.stdout);
+    let files = git_core::snapshot_files_bytes(&status_out.stdout);
     match runner {
         GitRunner::Remote(_) => {
-            for chunk in files.chunks(200) {
-                snapshot.push_str("\0\0");
-                snapshot.push_str(&snapshot_remote_entries(runner, root, chunk)?);
+            let utf8_files: Vec<String> = files
+                .into_iter()
+                .map(|bytes| {
+                    String::from_utf8(bytes).map_err(|error| {
+                        format!(
+                            "Cannot discard '{}': the folder contains a filename Pitex cannot verify safely. Discard it from a terminal.",
+                            String::from_utf8_lossy(error.as_bytes())
+                        )
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            for chunk in utf8_files.chunks(200) {
+                snapshot.extend_from_slice(b"\0\0");
+                snapshot.extend_from_slice(&snapshot_remote_entries_raw(runner, root, chunk)?);
             }
         }
         GitRunner::Local => {
             let root_path = Path::new(root);
             for file in &files {
-                snapshot.push_str("\0\0");
-                snapshot.push_str(&snapshot_local_entry(root_path, file)?);
+                let full = local_path_from_bytes(root_path, file)?;
+                let label = String::from_utf8_lossy(file);
+                snapshot.extend_from_slice(b"\0\0");
+                snapshot.extend_from_slice(snapshot_local_entry_path(&full, &label)?.as_bytes());
             }
         }
         #[cfg(test)]
         GitRunner::CountingLocal(_) => {
             let root_path = Path::new(root);
             for file in &files {
-                snapshot.push_str("\0\0");
-                snapshot.push_str(&snapshot_local_entry(root_path, file)?);
+                let full = local_path_from_bytes(root_path, file)?;
+                let label = String::from_utf8_lossy(file);
+                snapshot.extend_from_slice(b"\0\0");
+                snapshot.extend_from_slice(snapshot_local_entry_path(&full, &label)?.as_bytes());
             }
         }
     }
     Ok(snapshot)
 }
 
-/// Rechecks the live index and commit scope on the worker right before
-/// committing so newly staged hidden (non-UTF-8) files or out-of-band
-/// staged/tracked edits never slip into a commit unseen.
+struct RepositoryRead {
+    top: GitOutput,
+    rest: Option<(GitOutput, GitOutput)>,
+    remote_commit: Option<RemoteCommitRead>,
+}
+
+struct RemoteCommitRead {
+    commit_state: GitOutput,
+    staged_index: GitOutput,
+    worktree_hashes: GitOutput,
+}
+
+/// Normalizes and hashes raw `git ls-files --stage -z` records into a stable
+/// staged-commit fingerprint, optionally restricting entries to `allowed_paths`.
+fn fingerprint_staged_index_bytes(
+    chunks: &[&[u8]],
+    allowed_paths: Option<&std::collections::HashSet<&[u8]>>,
+) -> String {
+    let mut normalized = Vec::new();
+    for chunk in chunks {
+        normalized.extend_from_slice(&git_core::normalize_index_stage_output(chunk));
+    }
+    let mut entries: Vec<&[u8]> = normalized
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| {
+            let Some(allowed) = allowed_paths else { return true };
+            entry
+                .iter()
+                .position(|&b| b == b'\t')
+                .is_some_and(|tab| allowed.contains(&entry[tab + 1..]))
+        })
+        .collect();
+    entries.sort_unstable();
+    entries.dedup();
+    let mut joined = Vec::with_capacity(normalized.len());
+    for entry in entries {
+        joined.extend_from_slice(entry);
+        joined.push(0);
+    }
+    format!("staged:{}", remote_core::sha256_hex(&joined))
+}
+
+fn staged_path_set(status: &git_core::GitStatus) -> std::collections::HashSet<&[u8]> {
+    let mut paths = std::collections::HashSet::new();
+    for change in &status.staged {
+        if change.path.starts_with(".pitex-live/") || change.path.contains("/.pitex-live/") {
+            continue;
+        }
+        paths.insert(change.path.as_bytes());
+        if change.kind == GitChangeKind::Renamed {
+            if let Some(original) = &change.original_path {
+                paths.insert(original.as_bytes());
+            }
+        }
+    }
+    paths
+}
+
+fn compute_commit_content_fingerprint(
+    runner: &GitRunner,
+    root: &str,
+    status: &git_core::GitStatus,
+) -> Result<Option<String>, String> {
+    if !status.has_committable_changes() || status.hidden_in_commit() > 0 {
+        return Ok(None);
+    }
+    if let Some(stage_commands) = git_core::commit_index_stage_args(status) {
+        let mut outputs = Vec::with_capacity(stage_commands.len());
+        for command in &stage_commands {
+            let out = runner.output(root, command)?;
+            if out.code != 0 {
+                return Err(out.error_text());
+            }
+            outputs.push(out.stdout);
+        }
+        let slices: Vec<&[u8]> = outputs.iter().map(Vec::as_slice).collect();
+        return Ok(Some(fingerprint_staged_index_bytes(&slices, None)));
+    }
+    let files = git_core::commit_worktree_files(status);
+    let mut buf = Vec::new();
+    match runner {
+        GitRunner::Remote(_) => {
+            for chunk in files.chunks(200) {
+                let raw = snapshot_remote_entries_raw(runner, root, chunk)?;
+                let mut tags = raw.split(|&b| b == 0);
+                for file in chunk {
+                    let Some(tag) = tags.next() else {
+                        return Err("Remote commit fingerprint ended early.".into());
+                    };
+                    buf.extend_from_slice(file.as_bytes());
+                    buf.push(0);
+                    buf.extend_from_slice(tag);
+                    buf.push(0);
+                }
+            }
+        }
+        GitRunner::Local => {
+            let root_path = Path::new(root);
+            for file in &files {
+                let full = remote_core::join_relative(root_path, file);
+                let tag = snapshot_local_entry_path(&full, file)?;
+                buf.extend_from_slice(file.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(tag.as_bytes());
+                buf.push(0);
+            }
+        }
+        #[cfg(test)]
+        GitRunner::CountingLocal(_) => {
+            let root_path = Path::new(root);
+            for file in &files {
+                let full = remote_core::join_relative(root_path, file);
+                let tag = snapshot_local_entry_path(&full, file)?;
+                buf.extend_from_slice(file.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(tag.as_bytes());
+                buf.push(0);
+            }
+        }
+    }
+    Ok(Some(format!("worktree:{}", remote_core::sha256_hex(&buf))))
+}
+
+fn read_commit_guard_state(
+    runner: &GitRunner,
+    root: &str,
+    status: &git_core::GitStatus,
+    status_raw: &[u8],
+) -> Result<(Option<String>, git_core::CommitGuardState), String> {
+    let state_out = runner.output(root, &git_core::commit_state_args())?;
+    if state_out.code != 0 {
+        return Err(state_out.error_text());
+    }
+    let (head_oid, mut state) = git_core::parse_commit_state(&state_out.text());
+    state.detached_head =
+        git_core::is_detached_head_status(status_raw) || (state.symbolic_head.is_none() && head_oid.is_some());
+    state.content_fingerprint = compute_commit_content_fingerprint(runner, root, status)?;
+    Ok((head_oid, state))
+}
+
+fn commit_guard_state_from_remote_read(
+    runner: &GitRunner,
+    root: &str,
+    status: &git_core::GitStatus,
+    status_raw: &[u8],
+    remote_commit: RemoteCommitRead,
+) -> Result<git_core::CommitGuardState, String> {
+    if remote_commit.commit_state.code != 0 {
+        return Err(remote_commit.commit_state.error_text());
+    }
+    let (head_oid, mut state) = git_core::parse_commit_state(&remote_commit.commit_state.text());
+    state.detached_head =
+        git_core::is_detached_head_status(status_raw) || (state.symbolic_head.is_none() && head_oid.is_some());
+    if !status.has_committable_changes() || status.hidden_in_commit() > 0 {
+        state.content_fingerprint = None;
+        return Ok(state);
+    }
+    if status.has_committable_staged_changes() {
+        if remote_commit.staged_index.code == 0 {
+            let allowed = staged_path_set(status);
+            state.content_fingerprint = Some(fingerprint_staged_index_bytes(
+                &[&remote_commit.staged_index.stdout],
+                Some(&allowed),
+            ));
+            return Ok(state);
+        }
+    } else if remote_commit.worktree_hashes.code == 0 {
+        let files = git_core::commit_worktree_files(status);
+        let mut map = std::collections::HashMap::new();
+        let mut fields = remote_commit.worktree_hashes.stdout.split(|&b| b == 0);
+        while let (Some(path), Some(tag)) = (fields.next(), fields.next()) {
+            if !path.is_empty() {
+                map.insert(path, tag);
+            }
+        }
+        let mut buf = Vec::new();
+        let mut all_found = true;
+        for file in &files {
+            if let Some(tag) = map.get(file.as_bytes()) {
+                buf.extend_from_slice(file.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(tag);
+                buf.push(0);
+            } else {
+                all_found = false;
+                break;
+            }
+        }
+        if all_found {
+            state.content_fingerprint = Some(format!("worktree:{}", remote_core::sha256_hex(&buf)));
+            return Ok(state);
+        }
+    }
+    state.content_fingerprint = compute_commit_content_fingerprint(runner, root, status)?;
+    Ok(state)
+}
+
+/// Rechecks the live index, active merge/cherry-pick/revert heads, detached vs
+/// literal-branch HEAD, and staged/worktree content fingerprint right before
+/// committing so newly staged hidden (non-UTF-8) files, in-progress merge
+/// states, or out-of-band content edits never slip into a commit unseen.
 fn commit_guard_refusal(
     runner: &GitRunner,
     root: &str,
     expected: &git_core::GitStatus,
+    expected_state: Option<&git_core::CommitGuardState>,
 ) -> Option<String> {
     let args: Vec<String> = git_core::status_args().map(String::from).to_vec();
     let output = match runner.output(root, &args) {
@@ -795,19 +1240,24 @@ fn commit_guard_refusal(
         Err(error) => return Some(error),
     };
     let mut now = git_core::parse_status(&output.stdout, root);
-    now.head_oid = match runner.output(root, &git_core::head_exists_args().map(String::from)) {
-        Ok(output) if output.code == 0 => Some(output.text().trim().to_string()),
-        Ok(output) if output.code == 1 => None,
-        Ok(output) => return Some(output.error_text()),
-        Err(error) => return Some(error),
-    };
     let hidden = now.hidden_in_commit();
     if hidden > 0 {
         return Some(format!(
             "{hidden} changed file(s) have names Pitex cannot show, so a commit here could include them unseen. Commit from a terminal."
         ));
     }
-    if git_core::commit_scope_changed(expected, &now) {
+    let (head_oid, now_state) = match read_commit_guard_state(runner, root, &now, &output.stdout) {
+        Ok(state) => state,
+        Err(error) => return Some(error),
+    };
+    now.head_oid = head_oid;
+    let Some(shown_state) = expected_state else {
+        return Some(
+            "Cannot commit: the pending changes changed after the list was shown. Review the list and try again."
+                .into(),
+        );
+    };
+    if git_core::commit_scope_changed_with_state(expected, shown_state, &now, &now_state) {
         return Some(
             "Cannot commit: the pending changes changed after the list was shown. Review the list and try again."
                 .into(),
@@ -853,7 +1303,11 @@ fn collect_git_for_request(
     request: u64,
 ) -> Result<Option<GitRefresh>, String> {
     // An unreachable device is `Err`, never "not a repo".
-    let (top, rest) = runner.read_repository(project_root)?;
+    let RepositoryRead {
+        top,
+        rest,
+        remote_commit,
+    } = runner.read_repository(project_root)?;
     if top.code != 0 {
         if !git_core::is_not_repository(&top.stderr) {
             let detail = top.error_text();
@@ -890,6 +1344,17 @@ fn collect_git_for_request(
     let refs = git_core::history_refs(&refs_raw);
     let mut status = git_core::parse_status(&status_raw, &root);
     status.head_oid = refs_raw.lines().find_map(|line| line.strip_suffix(" HEAD")).map(str::to_owned);
+    let commit_state = if let Some(remote_commit) = remote_commit {
+        commit_guard_state_from_remote_read(runner, &root, &status, &status_raw, remote_commit)?
+    } else if status.has_committable_changes() && status.hidden_in_commit() == 0 {
+        let (_, state) = read_commit_guard_state(runner, &root, &status, &status_raw)?;
+        state
+    } else {
+        git_core::CommitGuardState {
+            detached_head: git_core::is_detached_head_status(&status_raw),
+            ..Default::default()
+        }
+    };
     let mut cache = cache.lock().unwrap();
     cache.select(context, &root);
     let refs_changed = cache.refs.as_ref() != Some(&refs);
@@ -916,13 +1381,20 @@ fn collect_git_for_request(
         cache.branch = status.branch.clone();
         // Compare on the worker; an unchanged poll keeps the model and scroll position.
         let status = match cache.status.take() {
-            Some(old) if *old == status => old,
-            _ => Arc::new(status),
+            Some(old) if *old == status && cache.commit_state.as_ref() == Some(&commit_state) => old,
+            _ => {
+                let fresh = Arc::new(status);
+                remember_commit_guard_state(&fresh, commit_state.clone());
+                fresh
+            }
         };
+        cache.commit_state = Some(commit_state);
         cache.status = Some(status.clone());
         status
     } else {
-        Arc::new(status)
+        let fresh = Arc::new(status);
+        remember_commit_guard_state(&fresh, commit_state);
+        fresh
     };
     Ok(Some(GitRefresh {
         status,
@@ -1059,7 +1531,7 @@ impl WorkspaceModel {
         rollback: Option<Vec<String>>,
         guard: Option<git_core::RowGuard>,
         confirmed: Option<GitRowSnapshot>,
-        commit_guard: Option<Arc<git_core::GitStatus>>,
+        commit_guard: Option<(Arc<git_core::GitStatus>, Option<git_core::CommitGuardState>)>,
         clear_commit: bool,
     ) {
         if self.git_busy { return; }
@@ -1077,7 +1549,11 @@ impl WorkspaceModel {
         std::thread::spawn(move || {
             let refusal = guard_refusal(&runner, &root, guard.as_ref())
                 .or_else(|| confirmed.and_then(|confirmed| confirmed.refusal(&runner, &root, guard.as_ref()?)))
-                .or_else(|| commit_guard.as_deref().and_then(|expected| commit_guard_refusal(&runner, &root, expected)));
+                .or_else(|| {
+                    commit_guard.as_ref().and_then(|(expected, state)| {
+                        commit_guard_refusal(&runner, &root, expected, state.as_ref())
+                    })
+                });
             if let Some(error) = refusal {
                 let _ = tx.send(WorkspaceMessage::GitOpFinished { context, error: Some(error), clear_commit });
                 return;
@@ -1204,7 +1680,15 @@ impl WorkspaceModel {
         }) else {
             return;
         };
-        self.git_operation_with_rollback(steps, rollback, None, None, Some(status), true);
+        let commit_state = lookup_commit_guard_state(&status);
+        self.git_operation_with_rollback(
+            steps,
+            rollback,
+            None,
+            None,
+            Some((status, commit_state)),
+            true,
+        );
     }
 
     pub fn git_pull(&mut self) {
@@ -2071,22 +2555,28 @@ pub enum LatexdiffError {
 /// A PDF counts as success even when latexmk reports errors, since latexdiff
 /// markup often trips harmless ones.
 pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, engine: &str) -> Result<PathBuf, LatexdiffError> {
+    run_latexdiff_in(dir, main, rev, engine, &std::env::temp_dir())
+}
+
+fn run_latexdiff_in(
+    dir: &Path,
+    main: &str,
+    rev: &str,
+    engine: &str,
+    temp_base: &Path,
+) -> Result<PathBuf, LatexdiffError> {
     git_core::validate_latexdiff_inputs(rev, main).map_err(LatexdiffError::Failed)?;
-    let outdir = create_private_latexdiff_dir(rev)?;
+    let outdir = create_private_latexdiff_dir_in(temp_base, rev)?;
     let Some(outdir_str) = outdir.to_str().map(str::to_owned) else {
         let _ = std::fs::remove_dir(&outdir);
         return Err(LatexdiffError::Failed("The temporary folder path is not valid UTF-8.".into()));
     };
     let diff_file = git_core::latexdiff_output(main, rev);
     let diff_path = outdir.join(&diff_file);
-    let marked_up = if cfg!(windows) {
-        mark_up_without_shell(dir, main, rev, &outdir_str, &diff_path)
-    } else {
-        run_tex_tool(dir, "latexdiff-vc", git_core::latexdiff_args(rev, main, &outdir_str)).and_then(|_| {
-            std::fs::rename(outdir.join(main), &diff_path)
-                .map_err(|e| LatexdiffError::Failed(format!("latexdiff-vc: {e}")))
-        })
-    };
+    // Use `git archive` + strict `remote_core::unpack_archive` + direct
+    // `latexdiff --flatten` on all platforms so Perl `latexdiff-vc` never
+    // runs unquoted shell pipelines over `$TMPDIR` or extracts tracked symlinks.
+    let marked_up = mark_up_without_shell(dir, main, rev, &outdir_str, &diff_path);
     let result = marked_up.and_then(|()| {
         let compile = git_core::latexdiff_compile_args(
             engine,
@@ -2106,26 +2596,201 @@ pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, engine: &str) -> 
     }
 }
 
-/// What `latexdiff-vc --git --flatten` does, a step at a time: it runs
-/// `git archive … | ( cd … ; tar … )`, which `cmd.exe` cannot (R11W-08).
-fn mark_up_without_shell(dir: &Path, main: &str, rev: &str, outdir: &str, diff_path: &Path) -> Result<(), LatexdiffError> {
+/// Extracts a normalized Windows volume identifier (`disk:C`, `unc:HOST:SHARE`,
+/// or `vol:...`) from a Windows path string, returning `None` for POSIX or
+/// drive-relative paths.
+fn windows_volume_key(path: &str) -> Option<String> {
+    let normalized = path.replace('/', "\\");
+    if let Some(rest) = normalized
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| normalized.strip_prefix(r"\\?\unc\"))
+    {
+        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+        let server = parts.next()?.to_ascii_uppercase();
+        let share = parts.next()?.to_ascii_uppercase();
+        return Some(format!("unc:{server}:{share}"));
+    }
+    if let Some(rest) = normalized
+        .strip_prefix(r"\\?\")
+        .or_else(|| normalized.strip_prefix(r"\\.\"))
+    {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Some(format!("disk:{}", (bytes[0] as char).to_ascii_uppercase()));
+        }
+        let head = rest.split('\\').next().unwrap_or(rest).to_ascii_uppercase();
+        return (!head.is_empty()).then(|| format!("vol:{head}"));
+    }
+    if let Some(rest) = normalized.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+        let server = parts.next()?.to_ascii_uppercase();
+        let share = parts.next()?.to_ascii_uppercase();
+        return Some(format!("unc:{server}:{share}"));
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some(format!("disk:{}", (bytes[0] as char).to_ascii_uppercase()));
+    }
+    None
+}
+
+/// True when `old_dir` and `work_dir` sit on different Windows volumes (e.g.
+/// `C:` temp dir vs `D:\` or `\\server\share` project), where upstream
+/// `latexdiff`'s `File::Spec->splitpath` drops the drive/volume prefix during
+/// `--flatten`.
+fn differs_in_windows_volume(old_dir: &Path, work_dir: &Path) -> bool {
+    let resolve = |path: &Path| -> Option<String> {
+        if let Some(key) = path.to_str().and_then(windows_volume_key) {
+            return Some(key);
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(cwd) = std::env::current_dir() {
+                return cwd.join(path).to_str().and_then(windows_volume_key);
+            }
+        }
+        None
+    };
+    match (resolve(old_dir), resolve(work_dir)) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
+/// Removes the `%DIF PREAMBLE EXTENSION ADDED BY LATEXDIFF` wrapper block that
+/// `latexdiff --flatten` appends even when diffing a file against itself with
+/// an empty `--preamble`, leaving pure flattened TeX.
+fn strip_latexdiff_preamble(raw: &[u8]) -> Vec<u8> {
+    const START: &[u8] = b"%DIF PREAMBLE EXTENSION ADDED BY LATEXDIFF";
+    const END: &[u8] = b"%DIF END PREAMBLE EXTENSION ADDED BY LATEXDIFF";
+    let mut out = Vec::with_capacity(raw.len());
+    let mut skipping = false;
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        if !skipping && trimmed == START {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            if trimmed == END {
+                skipping = false;
+            }
+            continue;
+        }
+        out.extend_from_slice(line);
+    }
+    out
+}
+
+/// Flattens `old_main` in its own directory (so `cwd` shares the volume of
+/// `old_main`, avoiding upstream `latexdiff`'s cross-drive `splitpath` bug)
+/// and writes a standalone flattened TeX file into `outdir`.
+fn preflatten_old_revision(old_main: &Path, outdir: &Path) -> Result<PathBuf, LatexdiffError> {
     let failed = |e: std::io::Error| LatexdiffError::Failed(format!("latexdiff: {e}"));
-    let archive = Path::new(outdir).join("old.tar");
-    let old = Path::new(outdir).join("old");
-    let archive_args = ["archive", "--format=tar", "-o", &archive.to_string_lossy(), rev].map(String::from);
-    run_tex_tool(dir, "git", archive_args.to_vec())?;
-    remote_core::unpack_archive(&archive, &old).map_err(failed)?;
-    let arguments = ["--flatten", &old.join(main).to_string_lossy(), main].map(String::from);
-    let marked_up = run_tex_tool(dir, "latexdiff", arguments.to_vec())?;
-    std::fs::write(diff_path, marked_up).map_err(failed)?;
+    let old_dir = old_main.parent().ok_or_else(|| {
+        LatexdiffError::Failed("latexdiff: unpacked historical document has no parent folder.".into())
+    })?;
+    let old_name = old_main.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        LatexdiffError::Failed("latexdiff: unpacked historical filename is not valid UTF-8.".into())
+    })?;
+    let empty_preamble = outdir.join("empty-preamble.tex");
+    std::fs::write(&empty_preamble, b"").map_err(failed)?;
+    let args = vec![
+        "--flatten".into(),
+        "--no-label".into(),
+        format!("--preamble={}", empty_preamble.to_string_lossy()),
+        "--".into(),
+        old_name.into(),
+        old_name.into(),
+    ];
+    let flattened = run_tex_tool(old_dir, "latexdiff", args);
+    let _ = std::fs::remove_file(&empty_preamble);
+    let flattened = strip_latexdiff_preamble(&flattened?);
+    let flat_path = outdir.join("old-flat.tex");
+    std::fs::write(&flat_path, flattened).map_err(failed)?;
+    Ok(flat_path)
+}
+
+/// Archives `rev` from the Git repository root, unpacks it strictly without
+/// symlinks or shell commands, and runs `latexdiff --flatten` directly.
+fn mark_up_without_shell(dir: &Path, main: &str, rev: &str, outdir: &str, diff_path: &Path) -> Result<(), LatexdiffError> {
+    mark_up_without_shell_with_preflatten(dir, main, rev, outdir, diff_path, None)
+}
+
+fn mark_up_without_shell_with_preflatten(
+    dir: &Path,
+    main: &str,
+    rev: &str,
+    outdir: &str,
+    diff_path: &Path,
+    force_preflatten: Option<bool>,
+) -> Result<(), LatexdiffError> {
+    let failed = |e: std::io::Error| LatexdiffError::Failed(format!("latexdiff: {e}"));
+    // Run `git archive` from the repository root so nested manuscripts like
+    // `manuscript/main.tex` with `\input{../shared/macros}` include sibling trees.
+    let top_out = run_tex_tool(dir, "git", git_core::top_level_args().map(String::from).to_vec())?;
+    let repo_root = git_core::parse_top_level(&top_out).map_err(LatexdiffError::Failed)?;
+    let prefix_out = run_tex_tool(dir, "git", vec!["rev-parse".into(), "--show-prefix".into()])?;
+    let prefix_bytes = prefix_out.strip_suffix(b"\n").unwrap_or(&prefix_out);
+    let prefix_bytes = prefix_bytes.strip_suffix(b"\r").unwrap_or(prefix_bytes);
+    let prefix = std::str::from_utf8(prefix_bytes)
+        .map_err(|_| {
+            LatexdiffError::Failed("The document folder path inside Git is not valid UTF-8.".into())
+        })?
+        .trim_end_matches('/');
+    let main_rel = if prefix.is_empty() {
+        main.to_string()
+    } else {
+        format!("{prefix}/{main}")
+    };
+
+    let outdir_path = Path::new(outdir);
+    let archive = outdir_path.join("old.tar");
+    let old = outdir_path.join("old");
+    let archive_args = git_core::latexdiff_archive_args(&archive.to_string_lossy(), rev);
+    run_tex_tool(Path::new(&repo_root), "git", archive_args)?;
+    let unpack_result = remote_core::unpack_archive(&archive, &old).map_err(failed);
     let _ = std::fs::remove_file(&archive);
-    let _ = std::fs::remove_dir_all(&old);
+    unpack_result?;
+
+    let old_main = remote_core::join_relative(&old, &main_rel);
+    if !old_main.is_file() {
+        let _ = std::fs::remove_dir_all(&old);
+        return Err(LatexdiffError::Failed(format!(
+            "latexdiff: '{main_rel}' does not exist in revision '{rev}'."
+        )));
+    }
+    let old_dir = old_main.parent().unwrap_or(&old);
+    let should_preflatten =
+        force_preflatten.unwrap_or_else(|| differs_in_windows_volume(old_dir, dir));
+    let (old_arg, flat_path) = if should_preflatten {
+        let flat = match preflatten_old_revision(&old_main, outdir_path) {
+            Ok(flat) => flat,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&old);
+                return Err(err);
+            }
+        };
+        let _ = std::fs::remove_dir_all(&old);
+        (flat.clone(), Some(flat))
+    } else {
+        (old_main, None)
+    };
+
+    let arguments = git_core::latexdiff_direct_args(&old_arg.to_string_lossy(), main);
+    let marked_up = run_tex_tool(dir, "latexdiff", arguments);
+    if let Some(flat) = flat_path {
+        let _ = std::fs::remove_file(&flat);
+    } else {
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    std::fs::write(diff_path, marked_up?).map_err(failed)?;
     Ok(())
 }
 
-fn create_private_latexdiff_dir(rev: &str) -> Result<PathBuf, LatexdiffError> {
+fn create_private_latexdiff_dir_in(base: &Path, rev: &str) -> Result<PathBuf, LatexdiffError> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let base = std::env::temp_dir();
     let pid = std::process::id();
     for _ in 0..32 {
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2384,9 +3049,10 @@ mod tests {
         let runner = GitRunner::Local;
         let cache = Mutex::new(GitCache::default());
         let review = || collect_git(root, &runner, &context(root), &cache).unwrap().unwrap().status;
-        let refused = |shown: &git_core::GitStatus| {
+        let refused = |shown: &Arc<git_core::GitStatus>| {
             assert_eq!(shown.staged, review().staged);
-            commit_guard_refusal(&runner, root.to_str().unwrap(), shown).is_some()
+            let state = lookup_commit_guard_state(shown);
+            commit_guard_refusal(&runner, root.to_str().unwrap(), shown, state.as_ref()).is_some()
         };
         std::fs::write(root.join("main.tex"), "first").unwrap();
         run_git(root, ["add", "main.tex"]).unwrap();
@@ -2435,7 +3101,7 @@ mod tests {
         assert!(matches!(run_latexdiff(&paper, "main.tex", &rev[..8], "-pdf"), Err(LatexdiffError::Failed(e)) if e.starts_with("latexmk:")));
         let _ = std::fs::remove_dir_all(pdf.parent().unwrap());
 
-        assert!(matches!(run_latexdiff(&paper, "main.tex", "nosuchrev", "-pdf"), Err(LatexdiffError::Failed(e)) if e.starts_with("latexdiff-vc:")));
+        assert!(matches!(run_latexdiff(&paper, "main.tex", "nosuchrev", "-pdf"), Err(LatexdiffError::Failed(e)) if e.starts_with("git:")));
         assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), " M paper/ch/one.tex\n M paper/main.tex\n");
     }
 
@@ -3804,7 +4470,7 @@ mod tests {
         let snapshot = row_snapshot(&remote, &status.root, &git_core::row_guard(&change, &status));
         let _ = std::fs::remove_dir_all(&device);
         let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
-        assert!(snapshot.as_ref().is_ok_and(|s| s.contains("F:")), "{snapshot:?}");
+        assert!(snapshot.as_ref().is_ok_and(|s| s.windows(2).any(|w| w == b"F:")), "{snapshot:?}");
     }
 
     /// A commit's file list that could not be read is not kept as an empty
@@ -4964,5 +5630,453 @@ mod tests {
             &run_git(&project.0, git_core::stash_list_args()).unwrap(),
         );
         assert!(empty.is_empty());
+    }
+
+    /// R14L-14: `run_latexdiff` never invokes Perl `latexdiff-vc` on Linux, so
+    /// spaces and shell metacharacters in `TMPDIR` work safely without shell
+    /// injection, and tracked symlinks in Git history are rejected instead of
+    /// reading outside-repo files into the diff.
+    #[cfg(unix)]
+    #[test]
+    fn r14l14_latexdiff_handles_tmpdir_spaces_metachars_and_rejects_tracked_symlinks() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(
+            project.0.join("my paper.tex"),
+            "\\documentclass{article}\n\\begin{document}\nOld text.\n\\end{document}\n",
+        )
+        .unwrap();
+        let rev = project.commit("first");
+        std::fs::write(
+            project.0.join("my paper.tex"),
+            "\\documentclass{article}\n\\begin{document}\nNew text.\n\\end{document}\n",
+        )
+        .unwrap();
+
+        let scratch = TestProject::new();
+        let space_tmp = scratch.0.join("dir with space");
+        std::fs::create_dir_all(&space_tmp).unwrap();
+        let res_space = run_latexdiff_in(&project.0, "my paper.tex", &rev[..8], "-pdf", &space_tmp);
+
+        let pwned = scratch.0.join("pwned");
+        let meta_tmp = scratch.0.join(format!("bad;touch {};", pwned.display()));
+        std::fs::create_dir_all(&meta_tmp).unwrap();
+        let res_meta = run_latexdiff_in(&project.0, "my paper.tex", &rev[..8], "-pdf", &meta_tmp);
+
+        for (label, res) in [("space TMPDIR", res_space), ("meta TMPDIR", res_meta)] {
+            match res {
+                Err(LatexdiffError::Missing(tool)) => return eprintln!("skipped: {tool} is not installed"),
+                Ok(pdf) => {
+                    assert!(pdf.is_file(), "{label}: expected PDF at {}", pdf.display());
+                    let _ = std::fs::remove_dir_all(pdf.parent().unwrap());
+                }
+                Err(other) => panic!("{label} failed: {other:?}"),
+            }
+        }
+        assert!(!pwned.exists(), "TMPDIR shell metacharacters must never execute commands");
+
+        // Tracked symlink in Git history pointing outside the repository must be refused.
+        let outside = TestProject::new();
+        let secret = outside.0.join("secret.tex");
+        std::fs::write(&secret, "TOP_SECRET_OUTSIDE_REPO\n").unwrap();
+        std::os::unix::fs::symlink(&secret, project.0.join("link.tex")).unwrap();
+        std::fs::write(
+            project.0.join("my paper.tex"),
+            "\\documentclass{article}\n\\begin{document}\n\\input{link}\n\\end{document}\n",
+        )
+        .unwrap();
+        let sym_rev = project.commit("with symlink");
+        std::fs::write(
+            project.0.join("my paper.tex"),
+            "\\documentclass{article}\n\\begin{document}\nChanged \\input{link}\n\\end{document}\n",
+        )
+        .unwrap();
+        let outdir = scratch.0.join("sym-out");
+        std::fs::create_dir_all(&outdir).unwrap();
+        let diff = outdir.join("diff.tex");
+        let err = mark_up_without_shell(
+            &project.0,
+            "my paper.tex",
+            &sym_rev[..8],
+            outdir.to_str().unwrap(),
+            &diff,
+        )
+        .expect_err("tracked symlink in Git history must be rejected");
+        assert!(matches!(err, LatexdiffError::Failed(msg) if msg.contains("Cannot extract Git entry")));
+        assert!(!diff.exists(), "refused comparison must not write diff output");
+    }
+
+    /// R14W-37: `git archive` runs from the repository root so nested
+    /// manuscripts like `manuscript/main.tex` with `\input{../shared/macros}`
+    /// resolve sibling includes from the historical revision too.
+    #[test]
+    fn r14w37_latexdiff_archives_repo_root_for_nested_manuscript_parent_includes() {
+        let project = TestProject::new();
+        project.init();
+        let manuscript = project.0.join("manuscript");
+        let shared = project.0.join("shared");
+        std::fs::create_dir_all(&manuscript).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("macros.tex"), "OldSharedText\n").unwrap();
+        std::fs::write(
+            manuscript.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\n\\input{../shared/macros}\n\\end{document}\n",
+        )
+        .unwrap();
+        let rev = project.commit("first");
+        std::fs::write(shared.join("macros.tex"), "NewSharedText\n").unwrap();
+
+        let outdir = project.0.join("diff-out");
+        std::fs::create_dir_all(&outdir).unwrap();
+        let diff = outdir.join("diff.tex");
+        match mark_up_without_shell(
+            &manuscript,
+            "main.tex",
+            &rev[..8],
+            outdir.to_str().unwrap(),
+            &diff,
+        ) {
+            Err(LatexdiffError::Missing(tool)) => return eprintln!("skipped: {tool} is not installed"),
+            other => other.unwrap(),
+        }
+        let marked = std::fs::read_to_string(&diff).unwrap();
+        assert!(
+            marked.contains("\\DIFdel{OldSharedText") && marked.contains("\\DIFadd{NewSharedText"),
+            "expected diff across ../shared/macros.tex, got:\n{marked}"
+        );
+        assert_eq!(std::fs::read_dir(&outdir).unwrap().count(), 1);
+    }
+
+    /// R14W-18: Cross-drive and UNC Windows volume detection plus pre-flattening
+    /// of the unpacked historical revision so `latexdiff --flatten` expands old
+    /// includes without relying on `old` sharing `cwd`'s volume.
+    #[test]
+    fn r14w18_cross_drive_volume_detection_and_old_preflatten() {
+        assert!(!differs_in_windows_volume(
+            Path::new(r"C:\Temp\old\paper"),
+            Path::new(r"c:/Users/alice/paper"),
+        ));
+        assert!(!differs_in_windows_volume(
+            Path::new(r"\\?\C:\Temp\old"),
+            Path::new(r"C:\proj\paper"),
+        ));
+        assert!(differs_in_windows_volume(
+            Path::new(r"C:\Temp\old\paper"),
+            Path::new(r"D:\proj\paper"),
+        ));
+        assert!(differs_in_windows_volume(
+            Path::new(r"C:\Temp\old\paper"),
+            Path::new(r"\\server\share\proj\paper"),
+        ));
+        assert!(!differs_in_windows_volume(
+            Path::new(r"\\Server\Share\a"),
+            Path::new(r"\\?\UNC\server\share\b"),
+        ));
+        assert!(differs_in_windows_volume(
+            Path::new(r"\\server\share1\a"),
+            Path::new(r"\\server\share2\a"),
+        ));
+        assert!(!differs_in_windows_volume(
+            Path::new("/tmp/old/paper"),
+            Path::new("/home/alice/paper"),
+        ));
+
+        let project = TestProject::new();
+        project.init();
+        let manuscript = project.0.join("manuscript");
+        let shared = project.0.join("shared");
+        std::fs::create_dir_all(manuscript.join("ch")).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("macros.tex"), "\\newcommand{\\pet}{Cats}\n").unwrap();
+        std::fs::write(manuscript.join("ch/one.tex"), "Old chapter with \\pet.\n").unwrap();
+        std::fs::write(
+            manuscript.join("main.tex"),
+            "\\documentclass{article}\n\\input{../shared/macros}\n\\begin{document}\n\\input{ch/one}\n\\end{document}\n",
+        )
+        .unwrap();
+        let rev = project.commit("first");
+        std::fs::write(shared.join("macros.tex"), "\\newcommand{\\pet}{Dogs}\n").unwrap();
+        std::fs::write(manuscript.join("ch/one.tex"), "New chapter with \\pet.\n").unwrap();
+
+        let outdir = project.0.join("preflatten-out");
+        std::fs::create_dir_all(&outdir).unwrap();
+        let diff_preflatten = outdir.join("diff-preflatten.tex");
+        match mark_up_without_shell_with_preflatten(
+            &manuscript,
+            "main.tex",
+            &rev[..8],
+            outdir.to_str().unwrap(),
+            &diff_preflatten,
+            Some(true),
+        ) {
+            Err(LatexdiffError::Missing(tool)) => return eprintln!("skipped: {tool} is not installed"),
+            other => other.unwrap(),
+        }
+        assert_eq!(std::fs::read_dir(&outdir).unwrap().count(), 1, "only diff output remains");
+        let marked = std::fs::read_to_string(&diff_preflatten).unwrap();
+        assert!(
+            marked.contains("\\DIFdel{Old") && marked.contains("\\DIFadd{New"),
+            "preflattened old diff missing chapter changes:\n{marked}"
+        );
+        assert!(
+            !marked.contains("%DIF < %DIF PREAMBLE EXTENSION"),
+            "preflatten must strip its intermediate latexdiff preamble block:\n{marked}"
+        );
+
+        let direct_outdir = project.0.join("direct-out");
+        std::fs::create_dir_all(&direct_outdir).unwrap();
+        let diff_direct = direct_outdir.join("diff-direct.tex");
+        mark_up_without_shell_with_preflatten(
+            &manuscript,
+            "main.tex",
+            &rev[..8],
+            direct_outdir.to_str().unwrap(),
+            &diff_direct,
+            Some(false),
+        )
+        .unwrap();
+        let body = |text: &str| text.split_once("\\begin{document}").unwrap().1.to_string();
+        assert_eq!(
+            body(&marked),
+            body(&std::fs::read_to_string(&diff_direct).unwrap()),
+            "pre-flattened cross-drive output must match direct latexdiff --flatten"
+        );
+    }
+
+    /// R14L-22: Commit refuses when `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD`
+    /// starts, when staged or worktree content bytes change while porcelain
+    /// status stays identical, or when `HEAD` switches between detached and a
+    /// literal branch named `HEAD` at the same OID.
+    #[test]
+    fn r14l22_commit_guard_refuses_merge_state_content_edits_and_head_branch_switch() {
+        let project = TestProject::new();
+        project.init();
+        let root = &project.0;
+        std::fs::write(root.join("main.tex"), "base\n").unwrap();
+        let base_oid = project.commit("base");
+
+        // Prepare a feature branch with a non-conflicting change to main.tex.
+        run_git(root, ["checkout", "-qb", "feature"]).unwrap();
+        std::fs::write(root.join("main.tex"), "from feature\n").unwrap();
+        let feature_oid = project.commit("feature");
+        run_git(root, ["checkout", "-q", "main"]).unwrap();
+
+        let attempt_commit = |status: Arc<git_core::GitStatus>, message: &str| -> Option<String> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut model = WorkspaceModel::new();
+            model.set_event_sink(tx);
+            model.project_url = Some(root.clone());
+            model.git_status = Some(status);
+            model.git_commit_message = message.into();
+            model.git_commit();
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                WorkspaceMessage::GitOpFinished { error, .. } => error,
+                other => panic!("expected GitOpFinished, got {other:?}"),
+            }
+        };
+
+        // 1. Active MERGE_HEAD appearing with identical branch, head_oid, and `M  main.tex`.
+        std::fs::write(root.join("main.tex"), "from feature\n").unwrap();
+        run_git(root, ["add", "main.tex"]).unwrap();
+        let before_merge = listed_status(&project);
+        run_git(root, ["restore", "--staged", "main.tex"]).unwrap();
+        run_git(root, ["checkout", "--", "main.tex"]).unwrap();
+        run_git(root, ["merge", "--no-commit", "--no-ff", "feature"]).unwrap();
+        assert!(root.join(".git/MERGE_HEAD").exists());
+        let merge_err = attempt_commit(before_merge, "unintended merge commit");
+        assert!(
+            merge_err.as_deref().is_some_and(|e| e.contains("changed after")),
+            "expected MERGE_HEAD refusal, got {merge_err:?}"
+        );
+        assert_eq!(run_git(root, ["rev-parse", "HEAD"]).unwrap().trim(), base_oid);
+        run_git(root, ["merge", "--abort"]).unwrap();
+
+        // 2. Active CHERRY_PICK_HEAD / REVERT_HEAD appearing with identical staged bytes.
+        std::fs::write(root.join("main.tex"), "reviewed staged\n").unwrap();
+        run_git(root, ["add", "main.tex"]).unwrap();
+        let before_cp = listed_status(&project);
+        std::fs::write(root.join(".git/CHERRY_PICK_HEAD"), format!("{feature_oid}\n")).unwrap();
+        let cp_err = attempt_commit(before_cp.clone(), "cherry-pick hijack");
+        assert!(
+            cp_err.as_deref().is_some_and(|e| e.contains("changed after")),
+            "expected CHERRY_PICK_HEAD refusal, got {cp_err:?}"
+        );
+        std::fs::remove_file(root.join(".git/CHERRY_PICK_HEAD")).unwrap();
+        std::fs::write(root.join(".git/REVERT_HEAD"), format!("{feature_oid}\n")).unwrap();
+        let rev_err = attempt_commit(before_cp.clone(), "revert hijack");
+        assert!(
+            rev_err.as_deref().is_some_and(|e| e.contains("changed after")),
+            "expected REVERT_HEAD refusal, got {rev_err:?}"
+        );
+        std::fs::remove_file(root.join(".git/REVERT_HEAD")).unwrap();
+
+        // 3. Staged file re-staged with different bytes while staying `M  main.tex`.
+        std::fs::write(root.join("main.tex"), "unreviewed restaged bytes\n").unwrap();
+        run_git(root, ["add", "main.tex"]).unwrap();
+        let restaged_err = attempt_commit(before_cp, "stale staged bytes");
+        assert!(
+            restaged_err.as_deref().is_some_and(|e| e.contains("changed after")),
+            "expected staged-content refusal, got {restaged_err:?}"
+        );
+        assert_eq!(run_git(root, ["rev-parse", "HEAD"]).unwrap().trim(), base_oid);
+
+        // 4. Worktree file edited in `commit -am` mode while staying ` M main.tex`.
+        run_git(root, ["restore", "--staged", "main.tex"]).unwrap();
+        std::fs::write(root.join("main.tex"), "reviewed worktree\n").unwrap();
+        let before_wt = listed_status(&project);
+        assert!(before_wt.staged.is_empty());
+        std::fs::write(root.join("main.tex"), "unreviewed worktree edit\n").unwrap();
+        let wt_err = attempt_commit(before_wt, "stale worktree bytes");
+        assert!(
+            wt_err.as_deref().is_some_and(|e| e.contains("changed after")),
+            "expected worktree-content refusal, got {wt_err:?}"
+        );
+        assert_eq!(run_git(root, ["rev-parse", "HEAD"]).unwrap().trim(), base_oid);
+
+        // 5. Detached HEAD vs literal branch named `HEAD` at the exact same OID.
+        run_git(root, ["add", "main.tex"]).unwrap();
+        run_git(root, ["switch", "--detach", &base_oid]).unwrap();
+        let detached = listed_status(&project);
+        assert_eq!(detached.branch, "HEAD");
+        run_git(root, ["update-ref", "refs/heads/HEAD", &base_oid]).unwrap();
+        run_git(root, ["symbolic-ref", "HEAD", "refs/heads/HEAD"]).unwrap();
+        let head_branch = listed_status(&project);
+        assert_eq!(head_branch.branch, "HEAD");
+        assert_eq!(detached.head_oid, head_branch.head_oid);
+        let switch_err = attempt_commit(detached, "detached vs literal HEAD branch");
+        assert!(
+            switch_err.as_deref().is_some_and(|e| e.contains("changed after")),
+            "expected detached-vs-HEAD-branch refusal, got {switch_err:?}"
+        );
+        // Fresh status on literal branch `HEAD` succeeds.
+        assert_eq!(attempt_commit(head_branch, "fresh commit on HEAD branch"), None);
+        assert_eq!(
+            run_git(root, ["show", "refs/heads/HEAD:main.tex"]).unwrap(),
+            "unreviewed worktree edit\n"
+        );
+
+        // 6. Remote SSH refresh + commit guard catches MERGE_HEAD and worktree edits in 1 round trip.
+        #[cfg(unix)]
+        {
+            run_git(root, ["checkout", "-q", "main"]).unwrap();
+            std::fs::write(root.join("main.tex"), "remote v1\n").unwrap();
+            let (remote, mirror, _calls) = local_shell_remote(root, "");
+            let cache = Mutex::new(GitCache::default());
+            let shown = collect_git(&mirror.root(), &remote, &context(&mirror.root()), &cache)
+                .unwrap()
+                .unwrap()
+                .status;
+            let state = lookup_commit_guard_state(&shown);
+            assert_eq!(
+                commit_guard_refusal(&remote, &shown.root, &shown, state.as_ref()),
+                None
+            );
+            std::fs::write(root.join("main.tex"), "remote v2\n").unwrap();
+            assert!(
+                commit_guard_refusal(&remote, &shown.root, &shown, state.as_ref()).is_some(),
+                "remote worktree edit must refuse stale commit"
+            );
+            let _ = std::fs::remove_dir_all(root.with_extension("store"));
+        }
+    }
+
+    /// R14L-23: Raw byte handling in `guard_refusal`, `row_snapshot`, and
+    /// `collect_working_diff` preserves non-UTF-8 siblings (`a\xff.tex` beside
+    /// `a\u{FFFD}.tex`) without colliding or skipping hashing.
+    #[cfg(unix)]
+    #[test]
+    fn r14l23_non_utf8_files_in_untracked_dir_do_not_collide_or_skip_discard_hash() {
+        use std::os::unix::ffi::OsStrExt;
+        let project = TestProject::new();
+        project.init();
+        let root = &project.0;
+        std::fs::write(root.join("main.tex"), "base\n").unwrap();
+        project.commit("base");
+
+        let dump = root.join("dump");
+        std::fs::create_dir(&dump).unwrap();
+        let raw_file = dump.join(std::ffi::OsStr::from_bytes(b"a\xff.tex"));
+        if std::fs::write(&raw_file, "raw-v1\n").is_err() {
+            return eprintln!("skipped: filesystem refuses non-UTF-8 names");
+        }
+        let fffd_file = dump.join("a\u{FFFD}.tex");
+        std::fs::write(&fffd_file, "fffd-v1\n").unwrap();
+
+        // 1. Working diff of `dump/` reads the distinct actual contents of BOTH files.
+        let (status, row) = listed_row(&project, "dump/", false);
+        let cancel = build_core::CancellationToken::new();
+        let diff = collect_working_diff(&GitRunner::Local, &status.root, &row, &cancel).unwrap();
+        assert_eq!(diff.sections.len(), 2);
+        let all_added: Vec<String> = diff
+            .sections
+            .iter()
+            .flat_map(|s| s.rows.iter())
+            .filter_map(|r| match r {
+                git_core::GitDiffRow::Pair { right: Some(line), .. } => Some(line.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(all_added.iter().any(|t| t == "raw-v1"), "{all_added:?}");
+        assert!(all_added.iter().any(|t| t == "fffd-v1"), "{all_added:?}");
+
+        // 2. Editing ONLY `dump/a\xff.tex` after confirmation snapshot must refuse Discard.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(root.clone());
+        model.git_status = Some(status.clone());
+        let snapshot = model.git_row_snapshot(&row).unwrap()();
+        std::fs::write(&raw_file, "raw-v2-important\n").unwrap();
+        model.git_discard_confirmed(&row, Some(snapshot));
+        let err = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => error,
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        };
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains("changed after")),
+            "editing non-UTF-8 sibling must refuse Discard, got {err:?}"
+        );
+        assert_eq!(std::fs::read(&raw_file).unwrap(), b"raw-v2-important\n");
+        assert_eq!(std::fs::read(&fffd_file).unwrap(), b"fffd-v1\n");
+
+        // 3. Remote snapshot of an untracked dir with a non-UTF-8 file must refuse safely.
+        let (remote, _mirror, _calls) = local_shell_remote(root, "");
+        let remote_snap = row_snapshot(&remote, &status.root, &git_core::row_guard(&row, &status));
+        let _ = std::fs::remove_dir_all(root.with_extension("store"));
+        assert!(remote_snap.is_err(), "remote snapshot must refuse unaddressable non-UTF-8 file");
+
+        // 4. Without the U+FFFD sibling, diff and confirmed Discard both succeed cleanly.
+        std::fs::remove_file(&fffd_file).unwrap();
+        let solo_diff = collect_working_diff(&GitRunner::Local, &status.root, &row, &cancel).unwrap();
+        assert_eq!(solo_diff.sections.len(), 1);
+        model.git_busy = false;
+        let fresh_snap = model.git_row_snapshot(&row).unwrap()();
+        model.git_discard_confirmed(&row, Some(fresh_snap));
+        let ok = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => error,
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        };
+        assert_eq!(ok, None);
+        assert!(!dump.exists());
+
+        // 5. `guard_refusal` passes raw bytes to `RowGuard::refusal` so a non-UTF-8
+        // file placed inside a replaced file row is detected cleanly.
+        std::fs::write(root.join("chapter"), "base\n").unwrap();
+        project.commit("add chapter");
+        std::fs::write(root.join("chapter"), "edited\n").unwrap();
+        let (ch_status, ch_row) = listed_row(&project, "chapter", false);
+        std::fs::remove_file(root.join("chapter")).unwrap();
+        std::fs::create_dir(root.join("chapter")).unwrap();
+        std::fs::write(
+            root.join("chapter").join(std::ffi::OsStr::from_bytes(b"note\xff.tex")),
+            "draft\n",
+        )
+        .unwrap();
+        let guard = git_core::row_guard(&ch_row, &ch_status);
+        let refusal = guard_refusal(&GitRunner::Local, &ch_status.root, Some(&guard));
+        assert!(
+            refusal.as_deref().is_some_and(|e| e.contains("in its place")),
+            "expected entry_inside refusal for non-UTF-8 child, got {refusal:?}"
+        );
     }
 }

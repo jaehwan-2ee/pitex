@@ -174,7 +174,11 @@ impl Preferences {
                 .map_err(|e| format!("Invalid {key}: {e}"))?;
                 let normalized = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
                 applied.push((key.clone(), normalized));
-            } else if key == "customShellExecutable" && value.as_str().is_some_and(|v| !v.is_empty() && !runs_here(v)) {
+            } else if key == "customShellExecutable"
+                && value
+                    .as_str()
+                    .is_some_and(|v| !v.trim().is_empty() && !runs_here(v))
+            {
                 // Another platform's shell (`/bin/zsh` from a Mac): this
                 // machine keeps its own.
                 continue;
@@ -188,19 +192,62 @@ impl Preferences {
     }
 }
 
-/// Whether `program`, a path or a name looked up on PATH, is a file on this
-/// machine.
-fn runs_here(program: &str) -> bool {
-    #[cfg(windows)]
-    let (program, _) = crate::compat::windows_shell_parts(program);
-    let path = std::path::Path::new(program);
-    if path.components().count() > 1 {
-        return path.is_file();
+fn executable_entry_exists(path: &std::path::Path, is_windows: bool) -> bool {
+    if is_windows {
+        // `metadata` / `is_file` fails on Microsoft Store App Execution Aliases
+        // (`pwsh.exe`, `wsl.exe`), whereas `symlink_metadata` succeeds (R14W-05).
+        std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_dir())
+    } else {
+        path.is_file()
     }
-    let exe = format!("{program}.exe");
-    let names = if cfg!(windows) && path.extension().is_none() { vec![program, exe.as_str()] } else { vec![program] };
-    std::env::var_os("PATH")
-            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| names.iter().any(|name| dir.join(name).is_file())))
+}
+
+fn runs_here_with(program: &str, folders: &[PathBuf], is_windows: bool) -> bool {
+    let program = if is_windows {
+        crate::compat::windows_shell_parts(program).0
+    } else {
+        program.trim()
+    };
+    if program.is_empty() {
+        return false;
+    }
+    let path = std::path::Path::new(program);
+    if path.components().count() > 1 || (is_windows && program.contains(['\\', '/', ':'])) {
+        return executable_entry_exists(path, is_windows);
+    }
+    let names: Vec<String> = if is_windows && path.extension().is_none() {
+        [".com", ".exe", ".bat", ".cmd"]
+            .iter()
+            .map(|ext| format!("{program}{ext}"))
+            .collect()
+    } else {
+        vec![program.to_string()]
+    };
+    folders
+        .iter()
+        .filter(|dir| !dir.as_os_str().is_empty() && (!is_windows || dir.is_absolute()))
+        .any(|dir| {
+            names
+                .iter()
+                .any(|name| executable_entry_exists(&dir.join(name), is_windows))
+        })
+}
+
+/// Whether `program`, a path or a name looked up on PATH (and System32 on
+/// Windows), exists as a runnable file on this machine.
+fn runs_here(program: &str) -> bool {
+    let mut folders = Vec::new();
+    if cfg!(windows) {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            if !root.is_empty() {
+                folders.push(PathBuf::from(root).join("System32"));
+            }
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        folders.extend(std::env::split_paths(&paths));
+    }
+    runs_here_with(program, &folders, cfg!(windows))
 }
 
 /// `stored` with this window's change from `before` to `after` applied:
@@ -426,7 +473,10 @@ impl SettingsStore {
         // The Windows default is cmd — `LoginShellCommandPlan` pairs it with
         // `/c`, the counterpart of bash's `-l -c`.
         let default = if cfg!(windows) { "cmd.exe" } else { "/bin/bash" };
-        self.prefs.string("customShellExecutable").unwrap_or_else(|| default.into())
+        self.prefs
+            .string("customShellExecutable")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default.into())
     }
     pub fn set_custom_shell_executable(&mut self, v: &str) {
         self.prefs.set("customShellExecutable", v);
@@ -1830,5 +1880,76 @@ mod tests {
             .unwrap();
         assert_eq!(fallback.build_command(" \n"), "make");
         assert_eq!(fallback.build_command("xelatex {file}"), "xelatex {file}");
+    }
+
+    #[test]
+    fn r14_win_empty_custom_shell_falls_back_to_default() {
+        let dir = std::env::temp_dir().join(format!("pitex-r14-empty-shell-{}", crate::model::uuid_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = SettingsStore::new(Preferences::load(dir.join("prefs.json")).0);
+        for blank in ["", "   \t\n"] {
+            store.set_custom_shell_executable(blank);
+            let shell = store.custom_shell_executable();
+            assert!(
+                !shell.trim().is_empty(),
+                "custom_shell_executable() returned blank {shell:?} for {blank:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14_win_runs_here_supports_store_aliases_extensions_quotes_and_system32() {
+        let root = std::env::temp_dir().join(format!("pitex-r14-runs-here-{}", crate::model::uuid_v4()));
+        let system32 = root.join("System32");
+        let tools = root.join("tools");
+        let spaced = root.join("Program Files").join("PowerShell");
+        std::fs::create_dir_all(&system32).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&spaced).unwrap();
+
+        let cmd_shell = tools.join("msys2_shell.cmd");
+        let bat_shell = tools.join("launch.bat");
+        let com_shell = tools.join("shell.com");
+        let pwsh_path = spaced.join("pwsh.exe");
+        let wsl_sys = system32.join("wsl.exe");
+        for f in [&cmd_shell, &bat_shell, &com_shell, &pwsh_path, &wsl_sys] {
+            std::fs::write(f, b"").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            // Dangling symlink simulates a Store App Execution Alias where
+            // `is_file()` fails while `symlink_metadata()` succeeds.
+            std::os::unix::fs::symlink("/nonexistent/windowsapps/pwsh.exe", tools.join("store_pwsh.exe")).unwrap();
+        }
+
+        let folders = vec![system32.clone(), tools.clone()];
+        assert!(runs_here_with("wsl", &folders, true), "System32 wsl.exe");
+        assert!(runs_here_with("wsl -d Ubuntu", &folders, true), "System32 wsl with flags");
+        assert!(runs_here_with("msys2_shell", &folders, true), ".cmd extension lookup");
+        assert!(runs_here_with("launch", &folders, true), ".bat extension lookup");
+        assert!(runs_here_with("shell", &folders, true), ".com extension lookup");
+        assert!(
+            runs_here_with(&format!("{} -ucrt64", cmd_shell.display()), &folders, true),
+            "unquoted .cmd path with flags"
+        );
+        assert!(
+            runs_here_with(&format!("\"{}\" -NoLogo", pwsh_path.display()), &folders, true),
+            "quoted path with spaces and flags"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                runs_here_with("store_pwsh", &folders, true),
+                "Windows symlink_metadata must accept Store App Execution Aliases"
+            );
+            assert!(
+                !runs_here_with("store_pwsh.exe", &folders, false),
+                "Unix runs_here must reject broken symlinks"
+            );
+        }
+        assert!(!runs_here_with("missing_shell", &folders, true));
+        assert!(!runs_here_with("   ", &folders, true));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

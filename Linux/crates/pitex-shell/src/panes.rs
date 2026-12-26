@@ -1671,12 +1671,11 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
         entry.add_controller(keys);
     }
     {
-        // A pasted image becomes a chip; text pastes as usual.
+        // A pasted image becomes a chip; text and files paste as usual.
         let state = state.clone();
         entry.connect_paste_clipboard(move |view| {
             let clipboard = view.clipboard();
-            let formats = clipboard.formats();
-            if !formats.contains_type(gtk4::gdk::Texture::static_type()) || formats.contain_mime_type("text/plain") {
+            if !should_intercept_composer_image_paste(&clipboard.formats()) {
                 return;
             }
             view.stop_signal_emission_by_name("paste-clipboard");
@@ -5350,10 +5349,51 @@ fn picks_len(list: &gtk4::ListBox) -> i32 {
     count
 }
 
+/// True when a clipboard paste in the assistant composer carries only an image
+/// and should become an image chip instead of pasting text or files.
+fn should_intercept_composer_image_paste(formats: &gtk4::gdk::ContentFormats) -> bool {
+    formats.contains_type(gtk4::gdk::Texture::static_type())
+        && !formats.contain_mime_type("text/plain")
+        && !formats.contain_mime_type("text/plain;charset=utf-8")
+        && !formats.contains_type(gtk4::glib::Type::STRING)
+        && !formats.contains_type(gtk4::gdk::FileList::static_type())
+}
+
 #[cfg(test)]
 mod wave3b_pane_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// R14W-53: clipboards that carry UTF-8 text, GString, or FileList alongside
+    /// a bitmap preview (Office, browsers) must paste normally rather than attach
+    /// an image chip.
+    #[test]
+    fn composer_image_paste_only_intercepts_image_only_clipboards() {
+        let formats = |types: &[gtk4::glib::Type], mimes: &[&str]| {
+            let mut builder = gtk4::gdk::ContentFormatsBuilder::new();
+            for &ty in types {
+                builder = builder.add_type(ty);
+            }
+            for &mime in mimes {
+                builder = builder.add_mime_type(mime);
+            }
+            builder.build()
+        };
+        let texture = gtk4::gdk::Texture::static_type();
+        let file_list = gtk4::gdk::FileList::static_type();
+        let gstring = gtk4::glib::Type::STRING;
+
+        assert!(should_intercept_composer_image_paste(&formats(&[texture], &[])));
+        assert!(should_intercept_composer_image_paste(&formats(&[texture], &["image/png"])));
+        assert!(!should_intercept_composer_image_paste(&formats(&[], &["text/plain"])));
+        assert!(!should_intercept_composer_image_paste(&formats(&[texture], &["text/plain"])));
+        assert!(!should_intercept_composer_image_paste(&formats(
+            &[texture],
+            &["text/plain;charset=utf-8", "image/png"],
+        )));
+        assert!(!should_intercept_composer_image_paste(&formats(&[texture, gstring], &[])));
+        assert!(!should_intercept_composer_image_paste(&formats(&[texture, file_list], &[])));
+    }
 
     /// R6-41: normal shell exits respawn indefinitely; rapid consecutive crashes
     /// stop after MAX_FAST_EXITS so a broken `$SHELL` never spins.

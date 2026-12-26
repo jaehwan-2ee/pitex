@@ -36,11 +36,14 @@ thread_local! {
 }
 
 fn join_rel(root: &Path, rel: &str) -> PathBuf {
-    let mut out = root.to_path_buf();
-    for part in rel.split('/').filter(|p| !p.is_empty()) {
-        out.push(part);
-    }
-    out
+    remote_core::join_relative(root, rel)
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_open_in_terminal_shell(
+    running: Option<crate::compat::WindowsShell>,
+) -> crate::compat::WindowsShell {
+    running.unwrap_or(crate::compat::WindowsShell::Cmd)
 }
 
 pub(crate) fn dismiss_workspace_popover() {
@@ -1204,7 +1207,7 @@ impl AppState {
                 .model
                 .project_url
                 .as_ref()
-                .is_some_and(|r| r.join(first).is_dir());
+                .is_some_and(|r| remote_core::join_relative(r, first).is_dir());
         if is_dir {
             first.clone()
         } else {
@@ -1343,6 +1346,7 @@ impl AppState {
         } else {
             format!("{parent_rel}/{valid}")
         };
+        workspace_ops::ensure_project_key(&rel).map_err(|e| e.to_string())?;
         let parent = if parent_rel.is_empty() {
             root.clone()
         } else {
@@ -1387,6 +1391,7 @@ impl AppState {
         } else {
             format!("{parent_rel}/{valid}")
         };
+        workspace_ops::ensure_project_key(&rel).map_err(|e| e.to_string())?;
         let parent = if parent_rel.is_empty() {
             root.clone()
         } else {
@@ -1585,19 +1590,7 @@ impl AppState {
         let Some(url) = self.model.active_document_url.clone() else {
             return;
         };
-        let Some(root) = self.model.project_url.clone() else {
-            return;
-        };
-        let Ok(rel) = WorkspaceModel::relative_path(&url, &root) else {
-            return;
-        };
-        let Some(session) = self
-            .model
-            .registered_sessions
-            .iter()
-            .find(|s| s.path() == &rel)
-            .cloned()
-        else {
+        let Some(session) = self.model.session_for_url(&url) else {
             return;
         };
         self.attach_session(session);
@@ -1630,16 +1623,31 @@ impl AppState {
                 if st.model.project_url.as_ref() != Some(&root) {
                     return;
                 }
+                let mut notices = Vec::new();
                 if !plan.unwritable.is_empty() {
                     let names: Vec<String> = plan
                         .unwritable
                         .iter()
                         .map(|f| workspace_ops::relative_posix_path(f, &root).unwrap_or_else(|| f.display().to_string()))
                         .collect();
-                    st.toast(&format!(
+                    notices.push(format!(
                         "References in {} keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma, a space or an = this command does not take.",
                         names.join(", ")
                     ));
+                }
+                if !plan.ambiguous.is_empty() {
+                    let names: Vec<String> = plan
+                        .ambiguous
+                        .iter()
+                        .map(|f| workspace_ops::relative_posix_path(f, &root).unwrap_or_else(|| f.display().to_string()))
+                        .collect();
+                    notices.push(format!(
+                        "Check the figure references in {}. The papers that include them need different paths, so those references were left unchanged.",
+                        names.join(", ")
+                    ));
+                }
+                if !notices.is_empty() {
+                    st.toast(&notices.join(" "));
                 }
                 if !plan.updates.is_empty() {
                     st.prompt_reference_updates(plan.updates);
@@ -2069,7 +2077,20 @@ impl AppState {
             return;
         };
         #[cfg(windows)]
-        let win_shell = Some(self.terminal_shell());
+        let win_shell = {
+            // R14W-06: start the embedded ConPTY shell first so we know its
+            // actual running dialect; if ConPTY failed to spawn, `term.send`
+            // falls back to external `cmd /k`, so format for `WindowsShell::Cmd`.
+            let running = UI.with(|ui| {
+                ui.terminal.borrow().as_ref().and_then(|term| {
+                    if term.running_shell().is_none() {
+                        term.spawn_shell(None, |_| {});
+                    }
+                    term.running_shell()
+                })
+            });
+            Some(resolve_windows_open_in_terminal_shell(running))
+        };
         #[cfg(not(windows))]
         let win_shell = None;
         let command = if let Some(remote) = &self.model.remote {
@@ -3516,5 +3537,28 @@ mod gtk_tests {
         app.quit();
         let _ = std::fs::remove_dir_all(&base);
         eprintln!("PASS: workspace_tree_remote_ssh_operations_and_unavailable_actions");
+    }
+
+    #[test]
+    fn r14w06_r14w22_open_in_terminal_fallback_uses_cmd_and_wsl_uses_wsl_local_shell() {
+        use crate::compat::WindowsShell;
+        assert_eq!(
+            super::resolve_windows_open_in_terminal_shell(None),
+            WindowsShell::Cmd,
+            "external cmd /k fallback must format for Cmd"
+        );
+        for shell in [
+            WindowsShell::Cmd,
+            WindowsShell::PowerShell,
+            WindowsShell::Posix,
+            WindowsShell::Wsl,
+            WindowsShell::Other,
+        ] {
+            assert_eq!(super::resolve_windows_open_in_terminal_shell(Some(shell)), shell);
+        }
+        assert_eq!(
+            crate::compat::windows_local_shell(WindowsShell::Wsl),
+            remote_core::LocalShell::Wsl
+        );
     }
 }

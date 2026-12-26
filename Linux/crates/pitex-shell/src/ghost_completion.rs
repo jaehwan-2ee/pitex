@@ -672,8 +672,13 @@ impl GhostCompletionCoordinator {
             .unwrap_or(false)
     }
 
-    /// `processDidExit` — drop the dead handle so the next `fire` respawns.
+    /// `processDidExit` — drain any final stdout events before dropping the
+    /// dead handle so fast-exiting responses are not lost, then let the next
+    /// `fire` respawn.
     pub fn process_did_exit(&self) {
+        while let Some(event) = self.poll_event() {
+            self.handle(&event);
+        }
         let stderr = self.process.borrow_mut().take().map(|p| p.stderr_text()).unwrap_or_default();
         self.armed.set(false);
         self.run_started.set(false);
@@ -696,6 +701,19 @@ impl GhostCompletionCoordinator {
         if let Some(process) = self.process.borrow_mut().take() {
             process.terminate();
         }
+        self.clear_shutdown_state();
+    }
+
+    /// `shutdown`, waiting bounded for the completion subprocess to exit.
+    pub fn shutdown_and_wait(&self) {
+        let process = self.process.borrow_mut().take();
+        self.clear_shutdown_state();
+        if let Some(process) = process {
+            process.terminate_and_wait();
+        }
+    }
+
+    fn clear_shutdown_state(&self) {
         self.toolchain_rx.borrow_mut().take();
         self.pending_root.borrow_mut().take();
         self.staged_prompt.borrow_mut().take();
@@ -764,6 +782,12 @@ impl GhostCompletionCoordinator {
              nothing when there is no useful continuation.\n\n\
              File: {file_name}\n---\n{before}<CURSOR>{after}"
         )
+    }
+}
+
+impl Drop for GhostCompletionCoordinator {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -936,5 +960,78 @@ mod tests {
     fn prompt_at_document_start() {
         let prompt = GhostCompletionCoordinator::prompt("a.tex", "abc\ndef", 0);
         assert!(prompt.contains("<CURSOR>abc"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14l_50_dropping_ghost_completion_terminates_its_subprocess() {
+        let dir = std::env::temp_dir().join(format!("pitex-r14l50-ghost-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid.txt");
+        let script = dir.join("ghost.sh");
+        crate::write_test_executable(
+            &script,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$$\" > {:?}\nsleep 30\n", pid_file.to_str().unwrap()),
+            0o755,
+        );
+        let coordinator = GhostCompletionCoordinator::new();
+        let tools = PiToolchain {
+            environment: std::collections::HashMap::new(),
+            bun: None,
+            node: None,
+            npm: None,
+        };
+        coordinator.spawn_with_tools(&script, &dir, &tools);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        drop(coordinator);
+        let wait_dead = std::time::Instant::now() + Duration::from_secs(3);
+        let mut alive = true;
+        while std::time::Instant::now() < wait_dead {
+            alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if alive {
+            unsafe { libc::kill(-pid, libc::SIGKILL); }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!alive, "dropping GhostCompletionCoordinator left process {pid} alive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14l_54_ghost_process_did_exit_drains_buffered_stdout_events() {
+        let dir = std::env::temp_dir().join(format!("pitex-r14l54-ghost-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fast_reply.sh");
+        crate::write_test_executable(
+            &script,
+            "#!/bin/sh\nprintf '{\"type\":\"response\",\"command\":\"abort\",\"success\":true}\\n'\necho 'Error: transient' >&2\nexit 1\n",
+            0o755,
+        );
+        let coordinator = GhostCompletionCoordinator::new();
+        let tools = PiToolchain {
+            environment: std::collections::HashMap::new(),
+            bun: None,
+            node: None,
+            npm: None,
+        };
+        coordinator.spawn_with_tools(&script, &dir, &tools);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !coordinator.poll_exit() {
+            assert!(std::time::Instant::now() < deadline, "fast_reply never exited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Without calling poll_event() first, process_did_exit() must drain the stdout ack so
+        // `answered` latches true and transient stderr does not latch CompletionUnavailable::Failed.
+        coordinator.process_did_exit();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(coordinator.unavailable(), None);
     }
 }

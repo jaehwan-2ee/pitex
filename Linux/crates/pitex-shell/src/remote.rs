@@ -43,6 +43,9 @@ pub struct RemoteWorkspace {
     pub conflicts: Vec<String>,
     /// `lastPull` — `None` until the first successful pull (stale then).
     pub last_pull: Option<Instant>,
+    /// Last offline/partial-pull diagnostic preserved while `last_pull` is
+    /// `None` so an intervening push/resolve does not mask the failure.
+    pub(crate) pending_offline_reason: Option<String>,
 }
 
 /// Closing the project ends its SSH logins once no other window has the
@@ -65,6 +68,7 @@ impl RemoteWorkspace {
             status: RemoteStatus::Syncing,
             conflicts: Vec::new(),
             last_pull: None,
+            pending_offline_reason: None,
         }
     }
 
@@ -72,17 +76,30 @@ impl RemoteWorkspace {
         &self.project.connection.name
     }
 
+    /// Detailed offline or partial-sync diagnostic, if any, for tooltips and
+    /// user-facing error notices.
+    pub fn offline_reason(&self) -> Option<&str> {
+        match &self.status {
+            RemoteStatus::Offline(reason) if !reason.trim().is_empty() => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+
     /// What a finished pull shows: a file it could not bring over leaves the
     /// project out of sync, and the next check pulls again.
     pub(crate) fn note_pull(&mut self, report: &remote_core::SyncReport) {
         self.conflicts = report.conflicts.clone();
         if report.is_partial() {
-            self.status = RemoteStatus::Offline(format!(
+            let reason = format!(
                 "Partial sync: could not update {}.",
                 report.failed.join(", ")
-            ));
+            );
+            self.last_pull = None;
+            self.pending_offline_reason = Some(reason.clone());
+            self.status = RemoteStatus::Offline(reason);
         } else {
             self.last_pull = Some(Instant::now());
+            self.pending_offline_reason = None;
             self.status = RemoteStatus::Synced;
         }
     }
@@ -126,7 +143,9 @@ fn begin_remote_session_in_store(selected: &Path, store: &Path) -> RemoteOpen {
                     error: error.to_string(),
                 };
             }
-            workspace.status = RemoteStatus::Offline(error.to_string());
+            let reason = error.to_string();
+            workspace.pending_offline_reason = Some(reason.clone());
+            workspace.status = RemoteStatus::Offline(reason);
             RemoteOpen::Ready(Box::new(workspace))
         }
     }
@@ -160,8 +179,14 @@ pub fn status_text(language: &str, workspace: &RemoteWorkspace) -> String {
     match &workspace.status {
         RemoteStatus::Synced => crate::l10n::trn(language, "remote.status.synced", &[device]),
         RemoteStatus::Syncing => crate::l10n::trn(language, "remote.status.syncing", &[device]),
-        RemoteStatus::Offline(_) => {
-            crate::l10n::trn(language, "remote.status.offline", &[device])
+        RemoteStatus::Offline(reason) => {
+            let base = crate::l10n::trn(language, "remote.status.offline", &[device]);
+            let reason = reason.trim();
+            if reason.is_empty() {
+                base
+            } else {
+                format!("{base} ({reason})")
+            }
         }
     }
 }
@@ -406,5 +431,33 @@ mod tests {
         };
         assert!(reason.contains("refs"), "{reason}");
         assert!(workspace.last_pull.is_none(), "the next check pulls again");
+    }
+
+    #[test]
+    fn r14_win_partial_pull_clears_last_pull_and_surfaces_reason() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "pitex-r14-remote-status-{}-{nonce}",
+            std::process::id()
+        )));
+        let conn = SshConnection::new("lab", "host.test", None, None, None);
+        let mirror = RemoteMirror::prepare(RemoteProject::new(conn, "/remote/paper"), &dir.0).unwrap();
+        let mut ws = RemoteWorkspace::new(mirror);
+        ws.note_pull(&remote_core::SyncReport::default());
+        assert!(ws.last_pull.is_some());
+        assert!(ws.offline_reason().is_none());
+        let mut partial = remote_core::SyncReport::default();
+        partial.failed.push("main.tex".into());
+        ws.note_pull(&partial);
+        let label = status_text("en", &ws);
+        assert!(ws.last_pull.is_none(), "partial pull kept stale last_pull");
+        assert!(label.contains("main.tex"), "status_text discarded Offline reason: {label:?}");
+        assert!(
+            ws.offline_reason().is_some_and(|r| r.contains("main.tex")),
+            "offline_reason should surface partial-sync detail"
+        );
     }
 }

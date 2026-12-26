@@ -469,6 +469,12 @@ pub fn validate_entry_name(raw: &str) -> Result<String, WorkspaceOpError> {
             "Name cannot contain control characters.".into(),
         ));
     }
+    if tex_domain::NormalizedRelativePath::component_too_long(trimmed) {
+        let units = if cfg!(windows) { "UTF-16 units" } else { "bytes" };
+        return Err(WorkspaceOpError::InvalidName(format!(
+            "\"{trimmed}\" is too long (maximum 255 {units}). Choose a shorter name."
+        )));
+    }
     #[cfg(windows)]
     {
         if trimmed.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
@@ -490,15 +496,24 @@ pub fn validate_entry_name(raw: &str) -> Result<String, WorkspaceOpError> {
 
 /// Refuses a project-relative destination the project cannot key: a tab
 /// moved there could not keep its session, and its unsaved edits would go.
-/// At the top of the project a name with `:` as its second character reads
-/// as a drive (`1:2.tex`).
+/// Reports each `TexDomainValidationError` accurately (R14W-35).
 pub fn ensure_project_key(rel: &str) -> Result<(), WorkspaceOpError> {
+    use tex_domain::TexDomainValidationError;
     tex_domain::NormalizedRelativePath::new(rel)
         .map(|_| ())
-        .map_err(|_| {
-            WorkspaceOpError::InvalidName(format!(
+        .map_err(|err| match err {
+            TexDomainValidationError::PathComponentTooLong { maximum } => {
+                let units = if cfg!(windows) { "UTF-16 units" } else { "bytes" };
+                WorkspaceOpError::InvalidName(format!(
+                    "\"{rel}\" has a filename component longer than the {maximum}-{units} limit. Choose a shorter name."
+                ))
+            }
+            TexDomainValidationError::AbsolutePath => WorkspaceOpError::InvalidName(format!(
                 "Pitex cannot open a file at \"{rel}\" in this project (a top-level name with \":\" as its second character reads as a drive). Choose another name."
-            ))
+            )),
+            other => WorkspaceOpError::InvalidName(format!(
+                "Pitex cannot open a file at \"{rel}\" in this project ({other}). Choose another name."
+            )),
         })
 }
 
@@ -1009,7 +1024,7 @@ pub fn plan_move(
     let mut ops = Vec::new();
     let mut seen_dests: HashSet<PathBuf> = HashSet::new();
     for rel in top_level_targets(&rels) {
-        let source = canonical_root.join(&rel);
+        let source = remote_core::join_relative(&canonical_root, &rel);
         let meta = std::fs::symlink_metadata(&source)
             .map_err(|_| WorkspaceOpError::NotFound(source.clone()))?;
         let is_dir = meta.is_dir();
@@ -1336,6 +1351,9 @@ pub fn create_new_file(parent_dir: &Path, name: &str, project_root: &Path) -> Re
     let valid = validate_entry_name(name)?;
     let target_dir = ensure_dir_within_root(parent_dir, project_root)?;
     let path = ensure_within_root(&target_dir.join(&valid), project_root)?;
+    if let Some(rel) = relative_posix_path(&path, project_root) {
+        ensure_project_key(&rel)?;
+    }
     if std::fs::symlink_metadata(&path).is_ok() {
         return Err(WorkspaceOpError::AlreadyExists(path));
     }
@@ -1351,6 +1369,9 @@ pub fn create_new_folder(parent_dir: &Path, name: &str, project_root: &Path) -> 
     let valid = validate_entry_name(name)?;
     let target_dir = ensure_dir_within_root(parent_dir, project_root)?;
     let path = ensure_within_root(&target_dir.join(&valid), project_root)?;
+    if let Some(rel) = relative_posix_path(&path, project_root) {
+        ensure_project_key(&rel)?;
+    }
     if std::fs::symlink_metadata(&path).is_ok() {
         return Err(WorkspaceOpError::AlreadyExists(path));
     }
@@ -1360,26 +1381,10 @@ pub fn create_new_folder(parent_dir: &Path, name: &str, project_root: &Path) -> 
 }
 
 fn is_same_filesystem_entry(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
-            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
-            _ => false,
-        }
-    }
-    #[cfg(windows)]
-    {
-        // By identity, not by name: a case-sensitive folder holds `a.tex`
-        // and `A.tex` as two files, and the rename would replace the other.
-        match (
-            crate::model::windows_entry_identity(a),
-            crate::model::windows_entry_identity(b),
-        ) {
-            (Some(ia), Some(ib)) => ia == ib,
-            _ => false,
-        }
-    }
+    matches!(
+        (build_core::file_identity(a), build_core::file_identity(b)),
+        (Ok(Some((ia, _))), Ok(Some((ib, _)))) if ia == ib
+    )
 }
 
 /// True when `dest` reaches the entry at `src` only by another spelling of
@@ -1394,6 +1399,27 @@ fn is_respelling(src: &Path, dest: &Path) -> bool {
         && std::fs::read_dir(parent).is_ok_and(|entries| {
             !entries.flatten().any(|entry| entry.file_name() == name)
         })
+}
+
+/// Two-step exclusive case-only rename so casefold/FAT/SMB volumes never
+/// no-op and never clobber a concurrent destination (R14L-52 / R14W-26).
+fn rename_case(from: &Path, to: &Path) -> std::io::Result<()> {
+    let temporary = from.with_file_name(format!(".pitex-case-{}.tmp", crate::model::uuid_v4()));
+    remote_core::rename_noreplace(from, &temporary)?;
+    if let Err(error) = remote_core::rename_noreplace(&temporary, to) {
+        if let Err(restore) = remote_core::rename_noreplace(&temporary, from) {
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}. Could not restore {} ({restore}). Recover the original at {}.",
+                    from.display(),
+                    temporary.display()
+                ),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn rename_entry(source: &Path, new_name: &str, project_root: &Path) -> Result<PathBuf, WorkspaceOpError> {
@@ -1412,11 +1438,18 @@ pub fn rename_entry(source: &Path, new_name: &str, project_root: &Path) -> Resul
     if let Some(rel) = relative_posix_path(&dest, project_root) {
         ensure_project_key(&rel)?;
     }
-    if std::fs::symlink_metadata(&dest).is_ok() && !is_respelling(&src, &dest) {
-        return Err(WorkspaceOpError::AlreadyExists(dest));
-    }
-    std::fs::rename(&src, &dest)
-        .map_err(|e| WorkspaceOpError::Io(format!("Could not rename {}: {e}", src.display())))?;
+    let result = if is_respelling(&src, &dest) {
+        rename_case(&src, &dest)
+    } else {
+        remote_core::rename_noreplace(&src, &dest)
+    };
+    result.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            WorkspaceOpError::AlreadyExists(dest.clone())
+        } else {
+            WorkspaceOpError::Io(format!("Could not rename {}: {e}", src.display()))
+        }
+    })?;
     Ok(dest)
 }
 
@@ -1853,15 +1886,33 @@ fn path_below(path: &Path, ancestor: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(windows, test))]
+fn probe_fallback_case_insensitivity(
+    entry_probes: impl IntoIterator<Item = Option<bool>>,
+    volume_case_sensitive_flag: Option<bool>,
+) -> bool {
+    // Skip unreadable/non-ASCII entries (`None`) rather than short-circuiting
+    // with `false`; fall back to volume flags when no entry could prove case
+    // sensitivity (R14W-27).
+    for probe in entry_probes {
+        if let Some(result) = probe {
+            return result;
+        }
+    }
+    volume_case_sensitive_flag.is_some_and(|cs| !cs)
+}
+
 #[cfg(windows)]
 fn windows_name_alias(candidate: &Path, original: &Path) -> bool {
     use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::{
         Globalization::{CompareStringOrdinal, CSTR_EQUAL},
         Storage::FileSystem::{
-            FileCaseSensitiveInfo, GetFileInformationByHandleEx, FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FileCaseSensitiveInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+            FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
         },
-        System::SystemServices::FILE_CS_FLAG_CASE_SENSITIVE_DIR,
+        System::SystemServices::{FILE_CASE_SENSITIVE_SEARCH, FILE_CS_FLAG_CASE_SENSITIVE_DIR},
     };
     let a: Vec<u16> = candidate.as_os_str().encode_wide().collect();
     let b: Vec<u16> = original.as_os_str().encode_wide().collect();
@@ -1879,7 +1930,12 @@ fn windows_name_alias(candidate: &Path, original: &Path) -> bool {
     if parent != other && !is_same_filesystem_entry(parent, other) {
         return false;
     }
-    let Ok(dir) = std::fs::File::options().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(parent) else {
+    let Ok(dir) = std::fs::File::options()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(parent)
+    else {
         return false;
     };
     let mut info = FILE_CASE_SENSITIVE_INFO::default();
@@ -1892,36 +1948,77 @@ fn windows_name_alias(candidate: &Path, original: &Path) -> bool {
     if ok != 0 {
         return info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR == 0;
     }
-    // Older file systems may lack FileCaseSensitiveInfo. Require a real
-    // entry in the folder that Windows can open by another spelling.
-    let Ok(mut entries) = std::fs::read_dir(parent) else { return false };
-    entries.find_map(|entry| {
-        let entry = entry.ok()?;
-        let name = entry.file_name().into_string().ok()?;
-        let alternate = if name.bytes().any(|b| b.is_ascii_lowercase()) {
-            name.to_ascii_uppercase()
-        } else {
-            name.to_ascii_lowercase()
-        };
-        (name != alternate).then(|| is_respelling(&entry.path(), &parent.join(alternate)))
-    }).unwrap_or(false)
+    // Older file systems (FAT32, exFAT, ReFS, SMB/NAS) may lack
+    // FileCaseSensitiveInfo. Probe readable ASCII siblings first (skipping
+    // unreadable/locked entries), then fall back to volume flags.
+    let probes: Vec<Option<bool>> = std::fs::read_dir(parent)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    let alternate = if name.bytes().any(|b| b.is_ascii_lowercase()) {
+                        name.to_ascii_uppercase()
+                    } else {
+                        name.to_ascii_lowercase()
+                    };
+                    if name == alternate {
+                        return None;
+                    }
+                    let entry_path = entry.path();
+                    let Ok(Some((id_a, _))) = build_core::file_identity(&entry_path) else {
+                        return None;
+                    };
+                    let alt_path = parent.join(&alternate);
+                    match build_core::file_identity(&alt_path) {
+                        Ok(Some((id_b, _))) if id_a == id_b => {
+                            let distinct_hardlink = std::fs::read_dir(parent).is_ok_and(|all| {
+                                all.flatten().any(|e| e.file_name().to_str() == Some(alternate.as_str()))
+                            });
+                            Some(!distinct_hardlink)
+                        }
+                        Ok(None) => Some(false),
+                        _ => None,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut fs_flags: u32 = 0;
+    let vol_ok = unsafe {
+        GetVolumeInformationByHandleW(
+            dir.as_raw_handle().cast(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut fs_flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let volume_cs = (vol_ok != 0).then(|| (fs_flags & FILE_CASE_SENSITIVE_SEARCH) != 0);
+    probe_fallback_case_insensitivity(probes, volume_cs)
 }
 
-/// Parses `\graphicspath` declarations in `text` while tracking TeX group
-/// scopes (`{...}`, `\begingroup...\endgroup`, `\bgroup...\egroup`,
-/// `\begin{...}...\end{...}`). Returns `(timeline, all_declared)` where
-/// `timeline` records `(byte_offset, active_dirs)` transitions starting from
-/// `inherited`.
-fn extract_scoped_graphics_paths(
+#[derive(Clone, Debug)]
+enum GraphicsScopeEvent {
+    Push,
+    Pop,
+    Set(Vec<String>),
+}
+
+/// Parses TeX group scopes (`{...}`, `\begingroup...\endgroup`,
+/// `\bgroup...\egroup`, `\begin{...}...\end{...}`) and `\graphicspath`
+/// declarations in `text` into ordered `(byte_offset, GraphicsScopeEvent)`
+/// entries.
+fn extract_graphics_scope_events(
     text: &str,
     excluded: &[(usize, usize)],
-    inherited: &[String],
-) -> (Vec<(usize, Vec<String>)>, Vec<String>) {
+) -> Vec<(usize, GraphicsScopeEvent)> {
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let mut stack: Vec<Vec<String>> = vec![inherited.to_vec()];
-    let mut timeline: Vec<(usize, Vec<String>)> = Vec::new();
-    let mut all_declared: Vec<String> = Vec::new();
+    let mut events: Vec<(usize, GraphicsScopeEvent)> = Vec::new();
     let inner_re = Regex::new(r"\{([^}]+)\}").unwrap();
 
     let mut i = 0usize;
@@ -1936,18 +2033,11 @@ fn extract_scoped_graphics_paths(
         }
         match bytes[i] {
             b'{' => {
-                let top = stack.last().cloned().unwrap_or_default();
-                stack.push(top);
+                events.push((i, GraphicsScopeEvent::Push));
                 i += 1;
             }
             b'}' => {
-                if stack.len() > 1 {
-                    let prev = stack.pop().unwrap();
-                    let cur = stack.last().unwrap();
-                    if cur != &prev {
-                        timeline.push((i + 1, cur.clone()));
-                    }
-                }
+                events.push((i + 1, GraphicsScopeEvent::Pop));
                 i += 1;
             }
             b'\\' => {
@@ -1957,25 +2047,17 @@ fn extract_scoped_graphics_paths(
                     end += 1;
                 }
                 if end == i + 1 {
-                    // Control symbol (`\{`, `\}`, `\\`, etc.): skip both bytes.
                     i = (i + 2).min(len);
                     continue;
                 }
                 let cmd = &text[i + 1..end];
                 match cmd {
                     "begingroup" | "bgroup" => {
-                        let top = stack.last().cloned().unwrap_or_default();
-                        stack.push(top);
+                        events.push((start, GraphicsScopeEvent::Push));
                         i = end;
                     }
                     "endgroup" | "egroup" => {
-                        if stack.len() > 1 {
-                            let prev = stack.pop().unwrap();
-                            let cur = stack.last().unwrap();
-                            if cur != &prev {
-                                timeline.push((end, cur.clone()));
-                            }
-                        }
+                        events.push((end, GraphicsScopeEvent::Pop));
                         i = end;
                     }
                     "begin" | "end" => {
@@ -1987,14 +2069,9 @@ fn extract_scoped_graphics_paths(
                             if let Some(close) = text[p + 1..].find('}') {
                                 let after = p + 1 + close + 1;
                                 if cmd == "begin" {
-                                    let top = stack.last().cloned().unwrap_or_default();
-                                    stack.push(top);
-                                } else if stack.len() > 1 {
-                                    let prev = stack.pop().unwrap();
-                                    let cur = stack.last().unwrap();
-                                    if cur != &prev {
-                                        timeline.push((after, cur.clone()));
-                                    }
+                                    events.push((start, GraphicsScopeEvent::Push));
+                                } else {
+                                    events.push((after, GraphicsScopeEvent::Pop));
                                 }
                                 i = after;
                                 continue;
@@ -2033,14 +2110,10 @@ fn extract_scoped_graphics_paths(
                                         let cleaned = dir.as_str().trim().trim_end_matches('/');
                                         if !cleaned.is_empty() {
                                             dirs.push(cleaned.to_string());
-                                            if !all_declared.iter().any(|d| d == cleaned) {
-                                                all_declared.push(cleaned.to_string());
-                                            }
                                         }
                                     }
                                 }
-                                *stack.last_mut().unwrap() = dirs.clone();
-                                timeline.push((start, dirs));
+                                events.push((start, GraphicsScopeEvent::Set(dirs)));
                                 i = p;
                                 continue;
                             }
@@ -2053,22 +2126,18 @@ fn extract_scoped_graphics_paths(
             _ => i += 1,
         }
     }
-    (timeline, all_declared)
+    events
 }
 
 fn active_graphics_paths_at<'a>(
     timeline: &'a [(usize, Vec<String>)],
-    inherited: &'a [String],
-    all_declared: &'a [String],
     at: usize,
 ) -> &'a [String] {
-    if let Some(pos) = timeline.iter().rposition(|(off, _)| *off <= at) {
-        &timeline[pos].1
-    } else if !inherited.is_empty() {
-        inherited
-    } else {
-        all_declared
-    }
+    timeline
+        .iter()
+        .rposition(|(off, _)| *off <= at)
+        .map(|pos| timeline[pos].1.as_slice())
+        .unwrap_or(&[])
 }
 
 /// Whether a command reads nothing but `name.ext`: `\usepackage`,
@@ -2184,6 +2253,9 @@ pub struct ReferenceUpdatePlan {
     /// Files with a reference left at the old name because TeX cannot read
     /// the new one there.
     pub unwritable: Vec<PathBuf>,
+    /// Files shared by multiple papers whose active root or `\graphicspath`
+    /// contexts disagree on how to rewrite a reference, so it was left unchanged.
+    pub ambiguous: Vec<PathBuf>,
 }
 
 /// Scans `.tex` files for references to any moved/renamed file or directory and
@@ -2236,10 +2308,27 @@ pub fn plan_reference_updates(
             return Some(idx);
         }
         #[cfg(windows)]
-        if let Ok(actual) = path.canonicalize() {
-            let &idx = path_to_idx.get(&lexical_normalize(&actual))?;
-            if is_same_filesystem_entry(path, &actual) {
-                return Some(idx);
+        if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
+            // Canonicalize only `parent` so an in-project symlinked `.tex`
+            // leaf keeps its own identity instead of resolving to its target
+            // (R14W-27).
+            if let Ok(canon_parent) = parent.canonicalize() {
+                let candidate = lexical_normalize(&canon_parent).join(leaf);
+                if let Some(&idx) = path_to_idx.get(&candidate) {
+                    if is_same_filesystem_entry(path, &candidate) {
+                        return Some(idx);
+                    }
+                }
+                if let Ok(entries) = std::fs::read_dir(&canon_parent) {
+                    for entry in entries.flatten() {
+                        let on_disk = lexical_normalize(&entry.path());
+                        if let Some(&idx) = path_to_idx.get(&on_disk) {
+                            if is_same_filesystem_entry(path, &on_disk) {
+                                return Some(idx);
+                            }
+                        }
+                    }
+                }
             }
         }
         None
@@ -2359,48 +2448,136 @@ pub fn plan_reference_updates(
             }
         }
     }
-    let roots: Vec<Vec<PathBuf>> = read_by
+    // Pre-parse TeX group scopes and `\graphicspath` events for each file once.
+    let scope_events_per_file: Vec<Vec<(usize, GraphicsScopeEvent)>> = tex_files
         .iter()
-        .map(|mains| {
-            let mut dirs: Vec<PathBuf> = Vec::new();
-            for &main in mains.iter().filter(|&&main| read_by[main] == [main]) {
-                if !dirs.contains(&file_dirs[main]) {
-                    dirs.push(file_dirs[main].clone());
-                }
-            }
-            if dirs.is_empty() {
-                dirs.push(norm_build_root.clone());
-            }
-            dirs
-        })
+        .zip(&excluded_per_file)
+        .map(|((_, text), excluded)| extract_graphics_scope_events(text, excluded))
         .collect();
 
-    // Propagate `\graphicspath` in force at each include point into included
-    // `.tex` files (fixed-point with cycle bound).
-    let mut inherited_graphics: Vec<Vec<String>> = vec![Vec::new(); tex_files.len()];
-    for _ in 0..tex_files.len().min(16) {
-        let mut changed = false;
-        for idx in 0..tex_files.len() {
-            let (timeline, all_declared) =
-                extract_scoped_graphics_paths(&tex_files[idx].1, &excluded_per_file[idx], &inherited_graphics[idx]);
-            for root in &roots[idx] {
-                for (at, child_idx) in children(idx, root) {
-                    if child_idx == idx {
-                        continue;
-                    }
-                    let active =
-                        active_graphics_paths_at(&timeline, &inherited_graphics[idx], &all_declared, at).to_vec();
-                    for dir in active {
-                        if !inherited_graphics[child_idx].iter().any(|d| d == &dir) {
-                            inherited_graphics[child_idx].push(dir);
-                            changed = true;
+    // Trace each top-level main independently so per-main `(root_dir, graphics_timeline)`
+    // contexts never cross-contaminate sibling papers (R14L-48).
+    type GraphicsTimeline = Vec<(usize, Vec<String>)>;
+    let mut file_contexts: Vec<Vec<(PathBuf, GraphicsTimeline)>> = vec![Vec::new(); tex_files.len()];
+    let top_level_mains: Vec<usize> = (0..tex_files.len())
+        .filter(|&main| read_by[main] == [main])
+        .collect();
+
+    #[allow(clippy::too_many_arguments)]
+    fn trace_main_graphics(
+        idx: usize,
+        root_dir: &PathBuf,
+        entry_gp: Vec<String>,
+        depth: usize,
+        scope_events_per_file: &[Vec<(usize, GraphicsScopeEvent)>],
+        children: &dyn Fn(usize, &PathBuf) -> Vec<(usize, usize)>,
+        visiting: &mut HashSet<usize>,
+        exit_cache: &mut std::collections::HashMap<(usize, Vec<String>), Vec<String>>,
+        file_contexts: &mut [Vec<(PathBuf, GraphicsTimeline)>],
+    ) -> Vec<String> {
+        if let Some(cached) = exit_cache.get(&(idx, entry_gp.clone())) {
+            return cached.clone();
+        }
+        if depth >= 16 || !visiting.insert(idx) {
+            return entry_gp;
+        }
+        enum Step {
+            Scope(GraphicsScopeEvent),
+            Include(usize),
+        }
+        let mut steps: Vec<(usize, u8, Step)> = scope_events_per_file[idx]
+            .iter()
+            .map(|(off, ev)| (*off, 0u8, Step::Scope(ev.clone())))
+            .collect();
+        for (at, child_idx) in children(idx, root_dir) {
+            if child_idx != idx {
+                steps.push((at, 1u8, Step::Include(child_idx)));
+            }
+        }
+        steps.sort_by_key(|(off, ord, _)| (*off, *ord));
+
+        let mut stack: Vec<Vec<String>> = vec![entry_gp.clone()];
+        let mut timeline: GraphicsTimeline = vec![(0, entry_gp.clone())];
+        for (off, _, step) in steps {
+            match step {
+                Step::Scope(GraphicsScopeEvent::Push) => {
+                    let top = stack.last().cloned().unwrap_or_default();
+                    stack.push(top);
+                }
+                Step::Scope(GraphicsScopeEvent::Pop) => {
+                    if stack.len() > 1 {
+                        let prev = stack.pop().unwrap();
+                        let cur = stack.last().unwrap();
+                        if cur != &prev {
+                            timeline.push((off, cur.clone()));
                         }
+                    }
+                }
+                Step::Scope(GraphicsScopeEvent::Set(dirs)) => {
+                    *stack.last_mut().unwrap() = dirs.clone();
+                    timeline.push((off, dirs));
+                }
+                Step::Include(child_idx) => {
+                    let cur = stack.last().cloned().unwrap_or_default();
+                    let after = trace_main_graphics(
+                        child_idx,
+                        root_dir,
+                        cur.clone(),
+                        depth + 1,
+                        scope_events_per_file,
+                        children,
+                        visiting,
+                        exit_cache,
+                        file_contexts,
+                    );
+                    if after != cur {
+                        *stack.last_mut().unwrap() = after.clone();
+                        timeline.push((off + 1, after));
                     }
                 }
             }
         }
-        if !changed {
-            break;
+        visiting.remove(&idx);
+        let ctx = (root_dir.clone(), timeline);
+        if !file_contexts[idx].contains(&ctx) {
+            file_contexts[idx].push(ctx);
+        }
+        let exit_gp = stack.last().cloned().unwrap_or_default();
+        exit_cache.insert((idx, entry_gp), exit_gp.clone());
+        exit_gp
+    }
+
+    for main in top_level_mains {
+        let root_dir = file_dirs[main].clone();
+        let mut visiting = HashSet::new();
+        let mut exit_cache = std::collections::HashMap::new();
+        trace_main_graphics(
+            main,
+            &root_dir,
+            Vec::new(),
+            0,
+            &scope_events_per_file,
+            &children,
+            &mut visiting,
+            &mut exit_cache,
+            &mut file_contexts,
+        );
+    }
+    for idx in 0..tex_files.len() {
+        if file_contexts[idx].is_empty() {
+            let mut visiting = HashSet::new();
+            let mut exit_cache = std::collections::HashMap::new();
+            trace_main_graphics(
+                idx,
+                &norm_build_root,
+                Vec::new(),
+                0,
+                &scope_events_per_file,
+                &children,
+                &mut visiting,
+                &mut exit_cache,
+                &mut file_contexts,
+            );
         }
     }
 
@@ -2409,12 +2586,11 @@ pub fn plan_reference_updates(
         let excluded = &excluded_per_file[idx];
         let norm_file_path = &norm_file_paths[idx];
         let file_dir = &file_dirs[idx];
-        let (graphics_timeline, all_declared) =
-            extract_scoped_graphics_paths(text, excluded, &inherited_graphics[idx]);
 
-        // The (start, end, replacement) byte edits in `text` for a main in
-        // folder `root`; no replacement where TeX could not read the new name.
-        let edits_from = |root: &PathBuf| -> Vec<(usize, usize, Option<String>)> {
+        // The (start, end, replacement) byte edits in `text` for one owning
+        // paper's `(root, graphics_timeline)`; no replacement where TeX could
+        // not read the new name.
+        let edits_from = |root: &PathBuf, graphics_timeline: &GraphicsTimeline| -> Vec<(usize, usize, Option<String>)> {
             let mut standard_bases = vec![root.clone()];
             if file_dir != root {
                 standard_bases.push(file_dir.clone());
@@ -2430,12 +2606,7 @@ pub fn plan_reference_updates(
                 bases
             };
             let graphic_bases = |at: usize| {
-                let dirs = active_graphics_paths_at(
-                    &graphics_timeline,
-                    &inherited_graphics[idx],
-                    &all_declared,
-                    at,
-                );
+                let dirs = active_graphics_paths_at(graphics_timeline, at);
                 with_paths(dirs)
             };
             let mut edits: Vec<(usize, usize, Option<String>)> = Vec::new();
@@ -2554,10 +2725,22 @@ pub fn plan_reference_updates(
             }
             edits
         };
-        let mut edits = edits_from(&roots[idx][0]);
-        for root in &roots[idx][1..] {
-            let other = edits_from(root);
+        let context_edits: Vec<Vec<(usize, usize, Option<String>)>> = file_contexts[idx]
+            .iter()
+            .map(|(root, timeline)| edits_from(root, timeline))
+            .collect();
+        let mut edits = context_edits[0].clone();
+        let mut found_ambiguity = false;
+        for other in &context_edits[1..] {
+            if edits.iter().any(|edit| !other.contains(edit))
+                || other.iter().any(|edit| !context_edits[0].contains(edit))
+            {
+                found_ambiguity = true;
+            }
             edits.retain(|edit| other.contains(edit));
+        }
+        if found_ambiguity {
+            plan.ambiguous.push(file_path.clone());
         }
         if edits.iter().any(|(_, _, written)| written.is_none()) {
             plan.unwritable.push(file_path.clone());
@@ -3172,7 +3355,7 @@ mod tests {
         for shell in ["wsl.exe", "wsl -d Ubuntu", r#""C:\Windows\System32\wsl.exe" -d Debian"#] {
             assert_eq!(
                 local_cd_command(dir, true, Some(shell)).unwrap(),
-                r#"cd -- "$(wslpath -u 'C:\Users\O'\''Neil\My paper')""#
+                r#"p=$(wslpath -u 'C:\Users\O'\''Neil\My paper') && [ -n "$p" ] && cd -- "$p""#
             );
         }
         assert!(local_cd_command(dir, true, Some("nu.exe")).is_err());
@@ -3895,13 +4078,13 @@ mod tests {
             assert_eq!(updates[0].updated_text, expected, "{folder}");
             std::fs::rename(&new, &old).unwrap();
         }
-        // With no declaration before it, any of the file's may be in force.
+        // A `\graphicspath` declared after `\includegraphics` is NOT in force
+        // before it (R14L-48: no backward `all_declared` fallback).
         let text = "\\includegraphics{plot}\n\\graphicspath{{B/}}\n";
         let (old, new) = (root.join("B/plot.pdf"), root.join("B/renamed.pdf"));
         std::fs::rename(&old, &new).unwrap();
         let updates = plan_reference_updates(&[(old, new)], &root, &[(main, text.to_string())]).updates;
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].updated_text, "\\includegraphics{renamed}\n\\graphicspath{{B/}}\n");
+        assert!(updates.is_empty(), "later \\graphicspath must not apply backward: {updates:?}");
     }
 
     /// LX-30: a quoted input is renamed by the name TeX reads, and keeps its
@@ -4424,5 +4607,107 @@ mod tests {
             let texts: Vec<String> = updated(&plan_reference_updates(&moves, &root, &texts).updates, &root).into_iter().map(|(_, text)| text).collect();
             assert_eq!(texts, if cfg!(windows) { expected } else { Vec::new() }, "{step:?}");
         }
+    }
+
+    #[test]
+    fn r14l48_graphicspath_per_main_isolation_no_backward_fallback_and_ambiguous_plan() {
+        let dir = TempDir::new("r14l48-graphicspath");
+        let root = dir.0.canonicalize().unwrap();
+        write(&root.join("figsA/plot_v2.png"), "A");
+        write(&root.join("figsB/plot.png"), "B");
+        let moves = vec![(root.join("figsA/plot.png"), root.join("figsA/plot_v2.png"))];
+        let files = vec![
+            (
+                root.join("paperA.tex"),
+                "\\documentclass{article}\n\\graphicspath{{figsA/}}\n\\begin{document}\n\\input{shared}\n\\end{document}\n".into(),
+            ),
+            (
+                root.join("paperB.tex"),
+                "\\documentclass{article}\n\\graphicspath{{figsB/}}\n\\begin{document}\n\\input{shared}\n\\end{document}\n".into(),
+            ),
+            (root.join("shared.tex"), "\\includegraphics{plot}\n".into()),
+        ];
+        let plan = plan_reference_updates(&moves, &root, &files);
+        assert!(
+            plan.updates.is_empty(),
+            "shared.tex must not be rewritten when paperA and paperB disagree: {:?}",
+            plan.updates
+        );
+        assert_eq!(plan.ambiguous, vec![root.join("shared.tex")]);
+
+        // Also check reverse direction (only paperB's figure moved).
+        write(&root.join("figsA/plot.png"), "A");
+        write(&root.join("figsB/plot_v2.png"), "B");
+        let _ = std::fs::remove_file(root.join("figsB/plot.png"));
+        let moves_b = vec![(root.join("figsB/plot.png"), root.join("figsB/plot_v2.png"))];
+        let plan_b = plan_reference_updates(&moves_b, &root, &files);
+        assert!(plan_b.updates.is_empty());
+        assert_eq!(plan_b.ambiguous, vec![root.join("shared.tex")]);
+
+        // Forward `\input{setup}` declaring `\graphicspath` propagates into later figures in main.
+        let setup_files = vec![
+            (
+                root.join("paperA.tex"),
+                "\\documentclass{article}\n\\input{setup}\n\\begin{document}\n\\includegraphics{plot}\n\\end{document}\n".into(),
+            ),
+            (root.join("setup.tex"), "\\graphicspath{{figsB/}}\n".into()),
+        ];
+        let plan_setup = plan_reference_updates(&moves_b, &root, &setup_files);
+        assert_eq!(plan_setup.updates.len(), 1);
+        assert!(plan_setup.updates[0].updated_text.contains("plot_v2"));
+        assert!(plan_setup.ambiguous.is_empty());
+    }
+
+    #[test]
+    fn r14l52_r14w26_rename_entry_is_exclusive_and_rename_case_roundtrips() {
+        let dir = TempDir::new("r14l52-rename");
+        let root = dir.0.canonicalize().unwrap();
+        let src = root.join("src.tex");
+        let dst = root.join("dst.tex");
+        write(&src, "source");
+        write(&dst, "existing");
+        let err = rename_entry(&src, "dst.tex", &root).unwrap_err();
+        assert!(matches!(err, WorkspaceOpError::AlreadyExists(_)), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "existing");
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "source");
+
+        let upper = root.join("Src.tex");
+        rename_case(&src, &upper).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read_to_string(&upper).unwrap(), "source");
+    }
+
+    #[test]
+    fn r14w27_windows_fallback_skips_unreadable_and_uses_volume_flag() {
+        // Skips unreadable/non-ASCII `None` probes instead of short-circuiting with `false`.
+        assert!(probe_fallback_case_insensitivity([None, None, Some(true)], Some(true)));
+        assert!(!probe_fallback_case_insensitivity([None, Some(false), Some(true)], Some(false)));
+        // Empty / numeric-only / non-ASCII directory falls back to volume CS flag.
+        assert!(probe_fallback_case_insensitivity([None, None], Some(false)));
+        assert!(!probe_fallback_case_insensitivity([None, None], Some(true)));
+        assert!(!probe_fallback_case_insensitivity(std::iter::empty(), None));
+    }
+
+    #[test]
+    fn r14_win_cjk_84_char_filename_not_rejected_as_drive_letter() {
+        let rel = format!("{}.tex", "가".repeat(84));
+        assert_eq!(rel.encode_utf16().count(), 88);
+        assert_eq!(rel.len(), 256);
+        #[cfg(not(windows))]
+        {
+            let err = ensure_project_key(&rel).expect_err("expected 255-byte Unix failure");
+            let msg = format!("{err:?}");
+            assert!(
+                !msg.contains("reads as a drive"),
+                "84-char CJK filename produced bogus drive-letter error: {msg}"
+            );
+            assert!(msg.contains("255"), "expected length limit message: {msg}");
+            assert!(validate_entry_name(&rel).is_err());
+        }
+        // Top-level drive-like name is rejected before creation.
+        let dir = TempDir::new("r14w35-create");
+        let root = dir.0.canonicalize().unwrap();
+        assert!(create_new_file(&root, "1:2.tex", &root).is_err());
+        assert!(!root.join("1:2.tex").exists());
     }
 }

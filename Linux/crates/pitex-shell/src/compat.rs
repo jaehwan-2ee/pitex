@@ -490,14 +490,15 @@ pub(crate) enum WindowsShell {
 pub(crate) fn windows_shell_parts(setting: &str) -> (&str, &str) {
     let setting = setting.trim();
     if let Some((path, arguments)) = setting.strip_prefix('"').and_then(|s| s.split_once('"')) {
-        return (path, arguments);
+        return (path, arguments.trim_start());
     }
     if let Some(space) = setting.find([' ', '\t']) {
         let (word, rest) = setting.split_at(space);
-        if word.to_ascii_lowercase().ends_with(".exe")
+        let lower = word.to_ascii_lowercase();
+        if [".exe", ".cmd", ".bat", ".com"].iter().any(|ext| lower.ends_with(ext))
             || (!word.contains(['\\', '/', ':']) && rest.trim_start().starts_with(['-', '/']))
         {
-            return (word, rest);
+            return (word, rest.trim_start());
         }
     }
     (setting, "")
@@ -560,7 +561,13 @@ pub(crate) fn windows_batch_command(script: &str, shell: WindowsShell) -> String
             Some((folder, name)) => format!("(cd {} && cmd //c {})", quote(folder), quote(name)),
             None => format!("cmd //c {}", quote(script)),
         },
-        WindowsShell::PowerShell => format!("cmd --% /s /c \"\"{script}\"\""),
+        // R14W-32: avoid PowerShell `--%` (which expands `%VAR%`); pass the
+        // script through a single-quoted environment variable so neither
+        // PowerShell nor `cmd.exe /s /c` expands `%VAR%` inside the path.
+        WindowsShell::PowerShell => format!(
+            "$env:PITEX_BATCH = {}; try {{ & cmd.exe /s /c '\"\"%PITEX_BATCH%\"\"' }} finally {{ Remove-Item Env:PITEX_BATCH -ErrorAction SilentlyContinue }}",
+            remote_core::quote_powershell(script),
+        ),
         WindowsShell::Cmd | WindowsShell::Other => format!("cmd /s /c ^\"\"{script}\"^\""),
     }
 }
@@ -570,24 +577,45 @@ pub(crate) fn windows_batch_command(script: &str, shell: WindowsShell) -> String
 pub(crate) fn windows_local_shell(shell: WindowsShell) -> remote_core::LocalShell {
     match shell {
         WindowsShell::PowerShell => remote_core::LocalShell::PowerShell,
-        WindowsShell::Posix | WindowsShell::Wsl => remote_core::LocalShell::Posix,
+        WindowsShell::Posix => remote_core::LocalShell::Posix,
+        WindowsShell::Wsl => remote_core::LocalShell::Wsl,
         WindowsShell::Cmd | WindowsShell::Other => remote_core::LocalShell::Cmd,
     }
 }
 
 fn wsl_change_directory(dir: &str) -> String {
-    format!(r#"cd -- "$(wslpath -u '{}')""#, dir.replace('\'', "'\\''"))
+    format!(
+        "p=$(wslpath -u '{}') && [ -n \"$p\" ] && cd -- \"$p\"",
+        dir.replace('\'', "'\\''")
+    )
+}
+
+pub(crate) const CMD_UNSAFE_DIR_MESSAGE: &str =
+    "cmd.exe cannot safely open folders containing '%' or '\"'; switch the terminal shell to PowerShell.";
+
+/// Checked variant of `cmd_change_directory` that refuses `%`, `"`, and
+/// control characters so `cmd.exe` cannot expand `%VAR%` or split lines.
+pub(crate) fn try_cmd_change_directory(dir: &str) -> Result<String, &'static str> {
+    if dir.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err("Directory path contains control characters.");
+    }
+    if dir.contains(['%', '"']) {
+        return Err(CMD_UNSAFE_DIR_MESSAGE);
+    }
+    if dir.starts_with(r"\\") {
+        Ok(format!("popd 2>nul & pushd \"{dir}\""))
+    } else {
+        Ok(format!("cd /d \"{dir}\""))
+    }
 }
 
 /// `cmd.exe` text that enters `dir`. `cd` refuses a UNC path, and `pushd`
 /// maps a drive letter for one that only `popd` releases (R9W-07): a UNC
 /// folder pops the previous command's letter first; any other uses `cd /d`.
+/// Returns empty when `dir` cannot be safely represented in `cmd.exe`.
+#[cfg(any(windows, test))]
 pub(crate) fn cmd_change_directory(dir: &str) -> String {
-    if dir.starts_with(r"\\") {
-        format!("popd 2>nul & pushd \"{dir}\"")
-    } else {
-        format!("cd /d \"{dir}\"")
-    }
+    try_cmd_change_directory(dir).unwrap_or_default()
 }
 
 /// R10W-07: `cmd.exe` refuses a UNC current directory and starts in
@@ -595,36 +623,58 @@ pub(crate) fn cmd_change_directory(dir: &str) -> String {
 /// `cmd_change_directory` for the folder this returns.
 #[cfg(any(windows, test))]
 pub(crate) fn cmd_unc_directory(dir: Option<&Path>, shell: WindowsShell) -> Option<String> {
-    let dir = dir.and_then(Path::to_str).filter(|d| d.starts_with(r"\\"))?;
+    let clean = dir.map(crate::workspace_ops::strip_verbatim_prefix);
+    let dir = clean.as_deref().and_then(Path::to_str).filter(|d| d.starts_with(r"\\"))?;
     (shell == WindowsShell::Cmd).then(|| dir.to_owned())
 }
 
-/// Windows counterpart of `unix_command_in_dir`, in the language of `shell`.
-pub(crate) fn windows_command_in_dir(command: &str, dir: Option<&Path>, shell: WindowsShell) -> String {
-    let Some(dir) = dir.and_then(|d| d.to_str()).filter(|s| !s.is_empty()) else {
-        return command.to_string();
+/// Checked Windows counterpart of `unix_command_in_dir`, in the language of `shell`.
+pub(crate) fn try_windows_command_in_dir(
+    command: &str,
+    dir: Option<&Path>,
+    shell: WindowsShell,
+) -> Result<String, &'static str> {
+    let clean = dir.map(crate::workspace_ops::strip_verbatim_prefix);
+    let Some(dir) = clean.as_deref().and_then(|d| d.to_str()).filter(|s| !s.is_empty()) else {
+        return Ok(command.to_string());
     };
+    if dir.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err("Directory path contains control characters.");
+    }
     match shell {
         WindowsShell::PowerShell => {
-            let quoted = format!("'{}'", dir.replace('\'', "''"));
+            let quoted = remote_core::quote_powershell(dir);
             if command.trim().is_empty() {
-                format!("Set-Location -LiteralPath {quoted}")
+                Ok(format!("Set-Location -LiteralPath {quoted}"))
             } else {
-                format!("Set-Location -LiteralPath {quoted}; {command}")
+                Ok(format!("Set-Location -LiteralPath {quoted}; {command}"))
             }
         }
         WindowsShell::Cmd => {
-            let change = cmd_change_directory(&dir.replace('"', "\"\""));
+            let change = try_cmd_change_directory(dir)?;
             if command.trim().is_empty() {
-                change
+                Ok(change)
             } else {
-                format!("{change} && {command}")
+                Ok(format!("{change} && {command}"))
             }
         }
-        WindowsShell::Posix => unix_command_in_dir(command, Some(Path::new(dir))),
-        WindowsShell::Wsl if command.trim().is_empty() => wsl_change_directory(dir),
-        WindowsShell::Wsl | WindowsShell::Other => command.to_string(),
+        WindowsShell::Posix => Ok(unix_command_in_dir(command, Some(Path::new(dir)))),
+        WindowsShell::Wsl => {
+            let change = wsl_change_directory(dir);
+            if command.trim().is_empty() {
+                Ok(change)
+            } else {
+                Ok(format!("{change} && {command}"))
+            }
+        }
+        WindowsShell::Other => Ok(command.to_string()),
     }
+}
+
+/// Windows counterpart of `unix_command_in_dir`, in the language of `shell`.
+/// Never emits an unsafe `cmd.exe` directory change containing `%` or `"`.
+pub(crate) fn windows_command_in_dir(command: &str, dir: Option<&Path>, shell: WindowsShell) -> String {
+    try_windows_command_in_dir(command, dir, shell).unwrap_or_default()
 }
 
 /// R10W-09: the raw command line of the conhost fallback's `cmd`. The
@@ -633,6 +683,48 @@ pub(crate) fn windows_command_in_dir(command: &str, dir: Option<&Path>, shell: W
 #[cfg(any(windows, test))]
 fn windows_conhost_line(command: &str) -> String {
     format!("/k {command}")
+}
+
+/// R14W-06: raw command line for Windows Terminal (`wt.exe`). Passes `-d`
+/// with any verbatim prefix stripped, escapes `;` as `\;` so `wt.exe` does
+/// not split subcommands, and passes `cmd /k <command>` without `\"` mangling.
+#[cfg(any(windows, test))]
+fn windows_wt_line(command: &str, dir: Option<&Path>) -> String {
+    let mut line = String::new();
+    if let Some(clean) = dir.map(crate::workspace_ops::strip_verbatim_prefix) {
+        if let Some(text) = clean.to_str().filter(|s| !s.is_empty()) {
+            let escaped = text.replace(';', r"\;");
+            line.push_str("-d ");
+            line.push('"');
+            let mut backslashes = 0usize;
+            for ch in escaped.chars() {
+                match ch {
+                    '\\' => backslashes += 1,
+                    '"' => {
+                        for _ in 0..backslashes * 2 + 1 {
+                            line.push('\\');
+                        }
+                        line.push('"');
+                        backslashes = 0;
+                    }
+                    _ => {
+                        for _ in 0..backslashes {
+                            line.push('\\');
+                        }
+                        backslashes = 0;
+                        line.push(ch);
+                    }
+                }
+            }
+            for _ in 0..backslashes * 2 {
+                line.push('\\');
+            }
+            line.push_str("\" ");
+        }
+    }
+    line.push_str("cmd /k ");
+    line.push_str(&command.replace(';', r"\;"));
+    line
 }
 
 /// The bottom-console terminal. `vte` builds embed a real VTE widget
@@ -809,12 +901,55 @@ impl ShellTerminal {
             Self::Embedded(t) => Self::Embedded(t.clone()),
         }
     }
+
+    /// Ensures the embedded Windows terminal is spawned (falling back to
+    /// `WindowsShell::Cmd` for the external `cmd /k` fallback if ConPTY fails).
+    #[cfg(all(windows, not(feature = "vte")))]
+    #[allow(dead_code)]
+    pub(crate) fn ensure_running_shell(&self, dir: Option<&Path>) -> WindowsShell {
+        match self {
+            Self::Embedded(t) => {
+                t.ensure_spawned(dir);
+                t.running_shell().unwrap_or(WindowsShell::Cmd)
+            }
+        }
+    }
 }
 
 /// Fallback for a dead/unspawned embedded shell — the updater uses the
 /// same path for `sudo apt install`.
 pub fn run_in_external_terminal(command: &str, dir: Option<&Path>) -> bool {
     spawn_external_terminal(command, dir)
+}
+
+/// Spawns a terminal emulator, briefly checks for immediate launch failure so
+/// we can try the next candidate, and always reaps the child so no zombie is
+/// left behind (R14L-64).
+fn spawn_and_reap_terminal(mut cmd: std::process::Command) -> bool {
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let probe_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= probe_deadline {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return true;
+            }
+        }
+    }
 }
 
 /// Try common terminal emulators in order; each stays open after the
@@ -855,7 +990,8 @@ fn spawn_external_terminal(command: &str, dir: Option<&Path>) -> bool {
                 cmd.arg(d);
             }
         }
-        if cmd.args(&args).spawn().is_ok() {
+        cmd.args(&args);
+        if spawn_and_reap_terminal(cmd) {
             return true;
         }
     }
@@ -864,27 +1000,27 @@ fn spawn_external_terminal(command: &str, dir: Option<&Path>) -> bool {
 
 /// Windows counterpart: `cmd /k` keeps the console open after the command —
 /// the same "stay readable" contract the Unix `; exec bash` tail gives.
-/// Windows Terminal (`wt`) is preferred; the conhost `start` fallback works
-/// on every Windows install. `current_dir` carries the working directory
-/// into the new console (avoids quoting `start /D` edge cases).
+/// Windows Terminal (`wt`) is preferred; the conhost fallback works on every
+/// Windows install.
 #[cfg(windows)]
 fn spawn_external_terminal(command: &str, dir: Option<&Path>) -> bool {
+    use std::os::windows::process::CommandExt;
+    let clean_dir = dir.map(crate::workspace_ops::strip_verbatim_prefix);
     let mut wt = std::process::Command::new("wt");
-    wt.args(["cmd", "/k", command]);
-    if let Some(d) = dir {
+    wt.raw_arg(windows_wt_line(command, clean_dir.as_deref()));
+    if let Some(d) = &clean_dir {
         wt.current_dir(d);
     }
-    if wt.spawn().is_ok() {
+    if spawn_and_reap_terminal(wt) {
         return true;
     }
-    use std::os::windows::process::CommandExt;
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
     let mut conhost = std::process::Command::new("cmd");
     conhost.raw_arg(windows_conhost_line(command)).creation_flags(CREATE_NEW_CONSOLE);
-    if let Some(d) = dir {
+    if let Some(d) = &clean_dir {
         conhost.current_dir(d);
     }
-    conhost.spawn().is_ok()
+    spawn_and_reap_terminal(conhost)
 }
 
 // ─── Font / color pickers ────────────────────────────────────────────────
@@ -1092,11 +1228,14 @@ mod tests {
         assert_eq!(run(Some(r"C:\Program Files\PowerShell\7\pwsh.exe")), run(Some("powershell")));
         assert_eq!(run(Some(r"C:\Program Files\Git\bin\bash.exe")), r"cd -- 'C:\o'\''brien' && pdflatex main.tex");
         assert_eq!(run(Some(r"C:\msys64\usr\bin\zsh.exe")), run(Some("bash")));
-        assert_eq!(run(Some("wsl.exe")), "pdflatex main.tex");
+        assert_eq!(
+            run(Some("wsl.exe")),
+            r#"p=$(wslpath -u 'C:\o'\''brien') && [ -n "$p" ] && cd -- "$p" && pdflatex main.tex"#
+        );
         // R9W-11: the WSL launcher is not Git Bash.
         for launcher in [r"C:\Windows\System32\bash.exe", r"C:\WINDOWS\Sysnative\BASH.EXE"] {
             assert_eq!(windows_shell(Some(launcher)), WindowsShell::Wsl);
-            assert_eq!(run(Some(launcher)), "pdflatex main.tex");
+            assert_eq!(run(Some(launcher)), run(Some("wsl.exe")));
         }
         assert_eq!(windows_shell(Some(r"C:\Program Files\Git\bin\bash.exe")), WindowsShell::Posix);
         assert_eq!(run(Some(r"C:\tools\nu.exe")), "pdflatex main.tex");
@@ -1106,12 +1245,14 @@ mod tests {
     fn quoted_shell_arguments_do_not_change_the_terminal_dialect() {
         let shell = windows_shell(Some(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile"#));
         assert_eq!(windows_local_shell(shell), remote_core::LocalShell::PowerShell);
-        assert_eq!(windows_batch_command(r"C:\a b\x.bat", shell), r#"cmd --% /s /c ""C:\a b\x.bat"""#);
+        let ps_bat = windows_batch_command(r"C:\a b\x.bat", shell);
+        assert!(!ps_bat.contains("--%"), "PowerShell batch must not use --%: {ps_bat}");
+        assert!(ps_bat.contains("& cmd.exe /s /c") && ps_bat.contains(r"'C:\a b\x.bat'"), "{ps_bat}");
         let wsl = windows_shell(Some(r#""wsl.exe" -d Ubuntu"#));
-        assert_eq!(windows_local_shell(wsl), remote_core::LocalShell::Posix);
+        assert_eq!(windows_local_shell(wsl), remote_core::LocalShell::Wsl);
         assert_eq!(
             windows_batch_command(r"C:\My Apps\login.bat", wsl),
-            r#"(cd -- "$(wslpath -u 'C:\My Apps')" && cmd.exe /c 'login.bat')"#
+            r#"(p=$(wslpath -u 'C:\My Apps') && [ -n "$p" ] && cd -- "$p" && cmd.exe /c 'login.bat')"#
         );
     }
 
@@ -1140,6 +1281,7 @@ mod tests {
     fn cmd_enters_a_unc_folder_after_it_starts() {
         let unc = Some(Path::new(r"\\nas\share\paper"));
         assert_eq!(cmd_unc_directory(unc, WindowsShell::Cmd).as_deref(), Some(r"\\nas\share\paper"));
+        assert_eq!(cmd_unc_directory(Some(Path::new(r"\\?\UNC\nas\share\paper")), WindowsShell::Cmd).as_deref(), Some(r"\\nas\share\paper"));
         assert_eq!(cmd_unc_directory(unc, WindowsShell::PowerShell), None);
         assert_eq!(cmd_unc_directory(Some(Path::new(r"C:\paper")), WindowsShell::Cmd), None);
         assert_eq!(cmd_unc_directory(None, WindowsShell::Cmd), None);
@@ -1153,10 +1295,9 @@ mod tests {
             windows_batch_command(script, WindowsShell::Cmd),
             r#"cmd /s /c ^""C:\Users\Kim (Lab) & Co\pi\Pitex Agent Login.bat"^""#
         );
-        assert_eq!(
-            windows_batch_command(script, WindowsShell::PowerShell),
-            r#"cmd --% /s /c ""C:\Users\Kim (Lab) & Co\pi\Pitex Agent Login.bat"""#
-        );
+        let ps = windows_batch_command(script, WindowsShell::PowerShell);
+        assert!(!ps.contains("--%"), "must not use --%: {ps}");
+        assert!(ps.contains("& cmd.exe /s /c") && ps.contains(&format!("'{script}'")), "{ps}");
         assert_eq!(
             windows_batch_command(script, WindowsShell::Posix),
             r"(cd 'C:\Users\Kim (Lab) & Co\pi' && cmd //c 'Pitex Agent Login.bat')"
@@ -1174,5 +1315,153 @@ mod tests {
             (OsString::from_vec(vec![0x80]), OsString::from("ignored")),
         ]);
         assert_eq!(entries, vec!["OK=value".to_string()]);
+    }
+
+    #[test]
+    fn r14_win_powershell_quotes_unicode_smart_quotes() {
+        let cmd = windows_command_in_dir(
+            "",
+            Some(Path::new("C:\\paper\u{2019} ; whoami ; \u{2018}\u{201A}\u{201B}")),
+            WindowsShell::PowerShell,
+        );
+        assert!(
+            cmd.contains("\u{2019}\u{2019}")
+                && cmd.contains("\u{2018}\u{2018}")
+                && cmd.contains("\u{201A}\u{201A}")
+                && cmd.contains("\u{201B}\u{201B}"),
+            "PowerShell smart quotes were not escaped: {cmd}"
+        );
+    }
+
+    #[test]
+    fn r14_win_windows_shell_parts_splits_cmd_and_bat_with_flags() {
+        assert_eq!(
+            windows_shell_parts(r"C:\msys64\msys2_shell.cmd -ucrt64"),
+            (r"C:\msys64\msys2_shell.cmd", "-ucrt64")
+        );
+        assert_eq!(
+            windows_shell_parts(r"C:\tools\run.BAT /k foo"),
+            (r"C:\tools\run.BAT", "/k foo")
+        );
+        assert_eq!(
+            windows_shell_parts(r"C:\tools\shell.COM -flag"),
+            (r"C:\tools\shell.COM", "-flag")
+        );
+        assert_eq!(
+            windows_shell_parts(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#),
+            (r"C:\Program Files\PowerShell\7\pwsh.exe", "-NoLogo")
+        );
+        assert_eq!(
+            windows_shell_parts(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            (r"C:\Program Files\PowerShell\7\pwsh.exe", "")
+        );
+    }
+
+    #[test]
+    fn r14_win_wsl_unc_cd_guards_empty_wslpath_and_keeps_dir_for_commands() {
+        let unc = windows_command_in_dir("", Some(Path::new(r"\\server\share\paper")), WindowsShell::Wsl);
+        assert_ne!(
+            unc, r#"cd -- "$(wslpath -u '\\server\share\paper')""#,
+            "unguarded wslpath -u silently executes `cd -- \"\"` with exit 0 on unmounted UNC"
+        );
+        assert!(unc.contains(r#"[ -n "$p" ]"#) && unc.contains(r#"cd -- "$p""#), "{unc}");
+        let with_cmd = windows_command_in_dir("ls", Some(Path::new(r"C:\proj")), WindowsShell::Wsl);
+        assert!(with_cmd.contains("wslpath") && with_cmd.ends_with(" && ls"), "WSL terminal_send dropped dir: {with_cmd}");
+        assert_eq!(windows_local_shell(WindowsShell::Wsl), remote_core::LocalShell::Wsl);
+    }
+
+    #[test]
+    fn r14_win_wt_line_passes_dir_escapes_semicolons_and_keeps_raw_cmd_quotes() {
+        let bat = windows_batch_command(r"C:\Users\Kim (Lab)\pi\Pitex Agent Login.bat", WindowsShell::Cmd);
+        let line = windows_wt_line(&bat, Some(Path::new(r"\\?\C:\my;paper")));
+        assert!(line.starts_with(r#"-d "C:\my\;paper" cmd /k "#), "{line}");
+        assert!(line.ends_with(&bat), "{line}");
+        assert!(!line.contains(r#"\""#), "wt line mangled cmd quotes: {line}");
+
+        let root_line = windows_wt_line("echo a; echo b", Some(Path::new(r"C:\")));
+        assert_eq!(root_line, r#"-d "C:\\" cmd /k echo a\; echo b"#);
+
+        let unc_line = windows_wt_line("echo ok", Some(Path::new(r"\\?\UNC\server\share\paper")));
+        assert_eq!(unc_line, r#"-d "\\server\share\paper" cmd /k echo ok"#);
+    }
+
+    #[test]
+    fn r14_win_cmd_percent_and_powershell_batch_guards() {
+        assert!(try_cmd_change_directory(r"C:\100%TEMP%").is_err());
+        assert!(try_cmd_change_directory(r"\\server\share\100%TEMP%").is_err());
+        assert!(try_cmd_change_directory("C:\\bad\ncmd").is_err());
+        assert!(try_windows_command_in_dir("echo hi", Some(Path::new(r"C:\100%TEMP%")), WindowsShell::Cmd).is_err());
+        assert_eq!(windows_command_in_dir("echo hi", Some(Path::new(r"C:\100%TEMP%")), WindowsShell::Cmd), "");
+        assert_eq!(cmd_change_directory(r"C:\100%TEMP%"), "");
+
+        let ps = windows_batch_command("C:\\100%TEMP%\\O\u{2019}Brien\\login.bat", WindowsShell::PowerShell);
+        assert!(!ps.contains("--%"), "{ps}");
+        assert!(ps.contains("& cmd.exe /s /c") && ps.contains("O\u{2019}\u{2019}Brien"), "{ps}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r14_linux_external_terminal_reaps_children_and_detects_fast_failure() {
+        // Isolate PATH mutation in a child process so sibling test threads are unaffected.
+        if std::env::var("PITEX_R14_TERM_REAP_CHILD").as_deref() != Ok("1") {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "compat::tests::r14_linux_external_terminal_reaps_children_and_detects_fast_failure",
+                    "--nocapture",
+                ])
+                .env("PITEX_R14_TERM_REAP_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "isolated terminal reaper test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("pitex-r14-term-reap-{}", crate::model::uuid_v4()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let pid_file = root.join("kgx.pid");
+        crate::write_test_executable(
+            &bin.join("kgx"),
+            &format!("#!/bin/sh\necho $$ > '{}'\nexit 1\n", pid_file.display()),
+            0o755,
+        );
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        std::env::set_var("PATH", &bin);
+
+        // Failing kgx must return false (no other emulator on PATH) and be reaped (no zombie).
+        assert!(!run_in_external_terminal("echo nope", None));
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or("gone");
+        assert_ne!(state, "Z", "failed terminal child pid={pid} was left as zombie");
+
+        // Adding a succeeding fallback candidate (xterm) lets fallback succeed after failing kgx.
+        let ran = root.join("xterm.ran");
+        crate::write_test_executable(
+            &bin.join("xterm"),
+            &format!("#!/bin/sh\necho ok > '{}'\nexit 0\n", ran.display()),
+            0o755,
+        );
+        assert!(run_in_external_terminal("echo ok", None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !ran.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ran.exists());
     }
 }

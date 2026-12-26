@@ -43,16 +43,98 @@ pub fn strip_comments(source: &str) -> String {
 /// `SubmissionBundle.swift`.
 const PRINTED_PERCENT: &str = concat!(
     r"\\(?:(?:Make|Delete|Define|Undefine)ShortVerb|lst(?:Make|Delete)ShortInline|newmint(?:inline)?|(?:new|renew|provide)verbcommand|end(?:verbatim|Verbatim|alltt)|VerbatimEnvironment|dospecials|@sanitize)(?:[^a-zA-Z@]|$)",
-    r#"|\\catcode\s*(?:`\\?%|37(?:[^0-9]|$)|"25(?:[^0-9A-F]|$)|'45(?:[^0-7]|$))|\\@makeother\s*\{?\s*\\%"#,
+    r"|\\@makeother\s*\{?\s*\\%",
     r"|\\(?:New|Renew|Provide|Declare)(?:DocumentCommand|DocumentEnvironment|(?:Total)?TCBox)\s*(?:\[[^\]]*\]\s*)?\{?\s*\\?[^\s{}\[\\]+\s*\}?\s*\{(?:[^{}v]|\{(?:[^{}]|\{[^{}]*\})*\})*v",
 );
+
+/// TeX integer forms after `\catcode` (decimal, octal `'`, hex `"`, backtick
+/// character constant, optional leading `+` signs, or a macro argument).
+/// Conservatively returns `true` when the argument may evaluate to 37 (`%`).
+fn may_change_percent_catcode(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = text[i..].find("\\catcode") {
+        let cmd_end = i + rel + "\\catcode".len();
+        i = cmd_end;
+        if bytes
+            .get(cmd_end)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'@')
+        {
+            continue;
+        }
+        let mut p = cmd_end;
+        loop {
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if bytes.get(p) == Some(&b'+') {
+                p += 1;
+            } else {
+                break;
+            }
+        }
+        let Some(&first) = bytes.get(p) else {
+            return true;
+        };
+        let may_be_percent = match first {
+            b'0'..=b'9' => {
+                let end = bytes[p..]
+                    .iter()
+                    .position(|b| !b.is_ascii_digit())
+                    .map_or(bytes.len(), |n| p + n);
+                u64::from_str_radix(&text[p..end], 10).map_or(true, |n| n == 37)
+            }
+            b'\'' => {
+                p += 1;
+                let end = bytes[p..]
+                    .iter()
+                    .position(|b| !matches!(b, b'0'..=b'7'))
+                    .map_or(bytes.len(), |n| p + n);
+                end == p || u64::from_str_radix(&text[p..end], 8).map_or(true, |n| n == 37)
+            }
+            b'"' => {
+                p += 1;
+                let end = bytes[p..]
+                    .iter()
+                    .position(|b| !matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+                    .map_or(bytes.len(), |n| p + n);
+                end == p || u64::from_str_radix(&text[p..end], 16).map_or(true, |n| n == 37)
+            }
+            b'`' => {
+                p += 1;
+                if bytes.get(p) == Some(&b'\\') {
+                    p += 1;
+                }
+                match bytes.get(p) {
+                    None | Some(b'%' | b'^' | b'\r' | b'\n') => true,
+                    // `blank_inert` replaces an unescaped `%...` tail with spaces.
+                    Some(b' ') => bytes[p..]
+                        .iter()
+                        .take_while(|&&b| b != b'\n' && b != b'\r')
+                        .all(|&b| b == b' '),
+                    _ => false,
+                }
+            }
+            // Non-literal macro argument (e.g. `\catcode\percentCode=12`).
+            _ => true,
+        };
+        if may_be_percent {
+            return true;
+        }
+    }
+    false
+}
 
 /// Whether `source` has a `PRINTED_PERCENT` command outside inert spans, so
 /// that a `%` after it cannot be safely classified as a comment.
 fn has_unclassifiable_comment_syntax(source: &str) -> bool {
     let pattern = regex::Regex::new(PRINTED_PERCENT).unwrap();
     // Most sources name none of these at all.
-    pattern.is_match(source) && pattern.is_match(&language_core::blank_inert(source))
+    if !pattern.is_match(source) && !source.contains("\\catcode") {
+        return false;
+    }
+    let active = language_core::blank_inert(source);
+    pattern.is_match(&active) || may_change_percent_catcode(&active)
 }
 
 /// Whether some source in `layout` may print a `%` this code would take for a
@@ -90,7 +172,15 @@ fn strip_comments_with_declarations(source: &str, decl_lines: &[String]) -> Stri
     let mut out = String::with_capacity(source.len());
     let mut at_top = true;
     for (start, content_end, end) in tex_domain::line_end::lines_with_breaks(source) {
-        let line = &source[start..content_end];
+        let raw_line = &source[start..content_end];
+        let (bom, line) = if start == 0 {
+            match raw_line.strip_prefix('\u{feff}') {
+                Some(rest) => ("\u{feff}", rest),
+                None => ("", raw_line),
+            }
+        } else {
+            ("", raw_line)
+        };
         let in_verbatim = scan.in_verbatim();
         match scan.comment_start(line) {
             Some(at) if line[..at].trim_matches([' ', '\t']).is_empty() => {
@@ -99,6 +189,7 @@ fn strip_comments_with_declarations(source: &str, decl_lines: &[String]) -> Stri
                 }
             }
             Some(at) => {
+                out.push_str(bom);
                 out.push_str(&line[..=at]);
                 out.push_str(&source[content_end..end]);
                 at_top = false;
@@ -196,9 +287,11 @@ fn loads_biblatex(text: &str) -> bool {
     re.is_match(&active)
 }
 
-/// `% !TeX …`, spaces allowed around the `%`.
+/// `% !TeX …`, spaces and a leading UTF-8 BOM allowed before the `%`.
 fn is_magic_comment(line: &str) -> bool {
-    line.trim_start_matches([' ', '\t'])
+    line.strip_prefix('\u{feff}')
+        .unwrap_or(line)
+        .trim_start_matches([' ', '\t'])
         .strip_prefix('%')
         .map(|rest| rest.trim_start_matches([' ', '\t']))
         .and_then(|rest| rest.get(..4))
@@ -259,7 +352,7 @@ pub fn bbl_bytes(
     let read = |p: &Path| read_file(p).map(Some).map_err(|e| ExportError::Failed(format!("{}: {e}", p.display())));
     let Some(newest) = candidates.into_iter().next() else { return Ok(None) };
     let fresh = modified(&newest) >= newest_input;
-    if can_ship_bbl(&newest, newest_input, fresh) {
+    if can_ship_bbl_checked(&newest, newest_tex, newest_input, fresh) {
         return read(&newest);
     }
     match rebuild_bbl(&newest, main_dir, newest_tex, path_env) {
@@ -268,83 +361,429 @@ pub fn bbl_bytes(
     }
 }
 
-/// A newer, hand-edited BBL may still be current after a prose-only build.
-/// Biber records the requested keys in the BCF, even when a later edit
-/// makes the BBL itself newer than every source.
+/// Decodes XML character and named entities inside a `<bcf:citekey>` value.
+fn decode_xml_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push_str(&rest[amp..]);
+            return out;
+        };
+        let entity = &after[..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        match decoded {
+            Some(ch) => out.push(ch),
+            None => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses citation keys declared by `\bibitem[...]{key}` or `\bibitem{key}`
+/// in a BibTeX `.bbl`, ignoring comments and raw `{key}` substrings elsewhere.
+fn bibitem_keys(bbl: &str) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    let bytes = bbl.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'%' {
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            let start = i + 1;
+            let mut end = start;
+            while end < len && bytes[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            if &bbl[start..end] == "bibitem" {
+                let mut p = end;
+                let skip_ws_comments = |mut p: usize| -> usize {
+                    while p < len {
+                        if bytes[p].is_ascii_whitespace() {
+                            p += 1;
+                        } else if bytes[p] == b'%' {
+                            while p < len && bytes[p] != b'\n' && bytes[p] != b'\r' {
+                                p += 1;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    p
+                };
+                p = skip_ws_comments(p);
+                // Optional `[label]` may hold nested `{...}` or `[...]`.
+                if p < len && bytes[p] == b'[' {
+                    p += 1;
+                    let mut brace_depth = 0usize;
+                    let mut bracket_depth = 1usize;
+                    while p < len && bracket_depth > 0 {
+                        match bytes[p] {
+                            b'\\' => p = (p + 2).min(len),
+                            b'{' => {
+                                brace_depth += 1;
+                                p += 1;
+                            }
+                            b'}' => {
+                                brace_depth = brace_depth.saturating_sub(1);
+                                p += 1;
+                            }
+                            b'[' if brace_depth == 0 => {
+                                bracket_depth += 1;
+                                p += 1;
+                            }
+                            b']' if brace_depth == 0 => {
+                                bracket_depth -= 1;
+                                p += 1;
+                            }
+                            _ => p += 1,
+                        }
+                    }
+                    p = skip_ws_comments(p);
+                }
+                if p < len && bytes[p] == b'{' {
+                    p += 1;
+                    let key_start = p;
+                    let mut depth = 1usize;
+                    while p < len && depth > 0 {
+                        match bytes[p] {
+                            b'\\' => p = (p + 2).min(len),
+                            b'{' => {
+                                depth += 1;
+                                p += 1;
+                            }
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    let key = bbl[key_start..p].trim();
+                                    if !key.is_empty() {
+                                        keys.insert(key.to_string());
+                                    }
+                                    p += 1;
+                                    break;
+                                }
+                                p += 1;
+                            }
+                            _ => p += 1,
+                        }
+                    }
+                    i = p;
+                    continue;
+                }
+            }
+            i = if end == start { (i + 2).min(len) } else { end };
+            continue;
+        }
+        i += 1;
+    }
+    keys
+}
+
+/// Checks whether a BibTeX `.bbl` (plain or `biblatex(backend=bibtex)`)
+/// contains every `\citation{...}` key requested by `aux`. Rejects wildcard
+/// `\citation{*}` when `allow_wildcard` is false so stale `.bbl` files rebuild.
+fn bibtex_citations_match(aux: &str, entries: &str, allow_wildcard: bool) -> bool {
+    let biblatex_bibtex = entries.contains("\\entry{") && !entries.contains("\\begin{thebibliography}");
+    let available: HashSet<String> = if biblatex_bibtex {
+        entries
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| {
+                line.strip_prefix("\\entry{")
+                    .and_then(|rest| rest.split_once('}'))
+                    .map(|(key, _)| key.to_string())
+            })
+            .collect()
+    } else {
+        bibitem_keys(entries)
+    };
+    let citation = regex::Regex::new(r"\\citation\{([^}]*)\}").unwrap();
+    for found in citation.captures_iter(aux) {
+        for key in found[1].split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            if key == "*" {
+                if !allow_wildcard {
+                    return false;
+                }
+                continue;
+            }
+            if biblatex_bibtex && key == "biblatex-control" {
+                continue;
+            }
+            if !available.contains(key) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Checks whether `aux` recorded `\abx@aux@read@bbl@mdfivesum{<md5>}` matching
+/// `bbl_bytes`, proving the fresh TeX pass read this exact `.bbl`.
+fn aux_bbl_md5_matches(aux: &str, bbl_bytes: &[u8]) -> bool {
+    let Some(expected) = aux.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("\\abx@aux@read@bbl@mdfivesum{")
+            .and_then(|rest| rest.strip_suffix('}'))
+    }) else {
+        return false;
+    };
+    gtk4::glib::compute_checksum_for_data(gtk4::glib::ChecksumType::Md5, bbl_bytes)
+        .is_some_and(|sum| sum.as_str().eq_ignore_ascii_case(expected.trim()))
+}
+
+#[cfg(test)]
 fn can_ship_bbl(bbl: &Path, newest_input: Option<SystemTime>, fresh: bool) -> bool {
+    can_ship_bbl_checked(bbl, newest_input, newest_input, fresh)
+}
+
+/// A newer, hand-edited BBL may still be current after a prose-only build.
+/// Detect Biber from `bcf_path.exists()` (not `\abx@aux@cite`, which
+/// `biblatex(backend=bibtex)` also writes), always verify `.aux`/`.bcf` are
+/// at least as new as `.tex` inputs, ship fresh tool-generated or verified
+/// Biber `.bbl` files directly, and allow Biber-synthesized entries on
+/// hand-edited `.bbl` files.
+fn can_ship_bbl_checked(
+    bbl: &Path,
+    newest_tex: Option<SystemTime>,
+    newest_input: Option<SystemTime>,
+    fresh: bool,
+) -> bool {
     let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let aux_path = bbl.with_extension("aux");
     let bcf_path = bbl.with_extension("bcf");
-    let aux = read_file(&aux_path).ok().and_then(|bytes| String::from_utf8(bytes).ok());
-    let biber = bcf_path.exists() || aux.as_ref().is_some_and(|s| s.contains("\\abx@aux@cite"));
-    if fresh && !biber {
-        return true;
+    let blg_path = bbl.with_extension("blg");
+    let biber = bcf_path.exists();
+    // Stale `.aux`/`.bcf` relative to `.tex` sources means citations may have
+    // changed since TeX last ran — even if the user touched or hand-edited `.bbl`.
+    if aux_path.exists() && modified(&aux_path) < newest_tex {
+        return false;
     }
-    if !fresh {
-        let (Some(edited), Some(written)) = (modified(bbl), modified(&bbl.with_extension("blg"))) else {
-            return false;
-        };
-        if edited <= written || modified(&aux_path) < newest_input {
+    if biber && modified(&bcf_path) < newest_tex {
+        return false;
+    }
+    let aux = read_file(&aux_path).ok().and_then(|bytes| String::from_utf8(bytes).ok());
+    if fresh {
+        if !biber {
+            if blg_path.exists() && modified(bbl) > modified(&blg_path) {
+                if let Some(full_aux) = aux
+                    .as_deref()
+                    .filter(|s| s.contains("\\@abspage@last"))
+                    .and_then(|s| whole_aux(bbl, s))
+                {
+                    let Ok(entries) = read_file(bbl) else { return false };
+                    return bibtex_citations_match(&full_aux, &String::from_utf8_lossy(&entries), true);
+                }
+            }
+            return true;
+        }
+        // Fresh Biber `.bbl`: require complete `.bcf` (and complete `.aux` if present).
+        if !aux_path.exists() && newest_tex.is_some() {
             return false;
         }
+        let Some(bcf) = read_file(&bcf_path).ok().and_then(|bytes| String::from_utf8(bytes).ok()) else {
+            return false;
+        };
+        if !bcf.trim_end().ends_with("</bcf:controlfile>") {
+            return false;
+        }
+        let full_aux = if aux_path.exists() {
+            let Some(a) = aux.as_deref().filter(|s| s.contains("\\@abspage@last")).and_then(|s| whole_aux(bbl, s)) else {
+                return false;
+            };
+            Some(a)
+        } else {
+            None
+        };
+        let Ok(entries) = read_file(bbl) else { return false };
+        // Fresh tool-generated `.bbl` (modified(bbl) <= modified(blg)), or
+        // verified by `\abx@aux@read@bbl@mdfivesum`, or pre-built without `.blg`:
+        // ship directly without rejecting crossref/related/ids/@set/XML/*/0-cite.
+        let tool_generated = blg_path.exists() && modified(bbl) <= modified(&blg_path);
+        let md5_verified = full_aux
+            .as_deref()
+            .is_some_and(|a| aux_bbl_md5_matches(a, &entries));
+        if tool_generated || md5_verified || !blg_path.exists() {
+            return true;
+        }
+        return biber_citations_match_checked(
+            &bcf,
+            full_aux.as_deref().unwrap_or(""),
+            &String::from_utf8_lossy(&entries),
+            true,
+        );
     }
-    let Some(aux) = aux.filter(|s| s.contains("\\@abspage@last")).and_then(|s| whole_aux(bbl, &s)) else { return false };
+    // `!fresh`: only ship a hand-edited `.bbl` (`edited > written`) whose
+    // `.aux` (and `.bcf` for Biber) is at least as new as every input.
+    let (Some(edited), Some(written)) = (modified(bbl), modified(&blg_path)) else {
+        return false;
+    };
+    if edited <= written || modified(&aux_path) < newest_input {
+        return false;
+    }
+    if biber && modified(&bcf_path) < newest_input {
+        return false;
+    }
+    let Some(aux) = aux.filter(|s| s.contains("\\@abspage@last")).and_then(|s| whole_aux(bbl, &s)) else {
+        return false;
+    };
     let Ok(entries) = read_file(bbl) else { return false };
     if biber {
-        let Some(bcf) = read_file(&bcf_path).ok().and_then(|bytes| String::from_utf8(bytes).ok()) else { return false };
-        return biber_citations_match(&bcf, &aux, &String::from_utf8_lossy(&entries));
+        let Some(bcf) = read_file(&bcf_path).ok().and_then(|bytes| String::from_utf8(bytes).ok()) else {
+            return false;
+        };
+        return biber_citations_match_checked(&bcf, &aux, &String::from_utf8_lossy(&entries), false);
     }
-    let entries = String::from_utf8_lossy(&entries);
-    let citation = regex::Regex::new(r"\\citation\{([^}]*)\}").unwrap();
-    let cited = citation.captures_iter(&aux).all(|found| {
-        found[1]
-            .split(',')
-            .map(str::trim)
-            .filter(|key| !key.is_empty() && *key != "*")
-            .all(|key| entries.contains(&format!("{{{key}}}")))
-    });
-    cited
+    bibtex_citations_match(&aux, &String::from_utf8_lossy(&entries), false)
 }
 
-/// Biber scopes keys by refsection. A wildcard needs the full database,
-/// so let Biber resolve it in the private export directory.
+#[cfg(test)]
 fn biber_citations_match(bcf: &str, aux: &str, entries: &str) -> bool {
+    biber_citations_match_checked(bcf, aux, entries, false)
+}
+
+/// Biber scopes keys by refsection. Handles XML-escaped `<bcf:citekey>` keys,
+/// `\keyalias` (`ids=`), Biber-synthesized targets (`skipbib=true`,
+/// `crossref`, `related`, `@set`), zero citations, and fresh `\nocite{*}`.
+fn biber_citations_match_checked(bcf: &str, aux: &str, entries: &str, fresh: bool) -> bool {
     if !bcf.trim_end().ends_with("</bcf:controlfile>") {
         return false;
     }
-    let mut available = HashSet::new();
-    let mut section = None;
+    let mut available: HashSet<(String, String)> = HashSet::new();
+    let mut synthesized: HashSet<(String, String)> = HashSet::new();
+    let mut aliases: HashSet<(String, String)> = HashSet::new();
+    let mut section: Option<String> = None;
+    let mut current_entry: Option<String> = None;
     for line in entries.lines().map(str::trim) {
         if let Some(number) = line.strip_prefix("\\refsection{").and_then(|s| s.strip_suffix('}')) {
-            section = Some(number);
+            section = Some(number.to_string());
+            current_entry = None;
         } else if line.starts_with("\\endrefsection") {
             section = None;
-        } else if let Some(key) = line.strip_prefix("\\entry{").and_then(|s| s.split_once('}')) {
-            if let Some(number) = section {
-                available.insert((number, key.0));
+            current_entry = None;
+        } else if line.starts_with("\\endentry") {
+            current_entry = None;
+        } else if let Some(rest) = line.strip_prefix("\\entry{") {
+            if let (Some(sec), Some((key, tail))) = (section.as_deref(), rest.split_once('}')) {
+                let sec_s = sec.to_string();
+                let key_s = key.to_string();
+                available.insert((sec_s.clone(), key_s.clone()));
+                // `\entry{key}{type}{options}`: related clones / hidden targets carry skipbib=true.
+                if let Some(opts) = tail
+                    .strip_prefix('{')
+                    .and_then(|s| s.split_once('}'))
+                    .and_then(|(_, after_type)| after_type.strip_prefix('{'))
+                    .and_then(|s| s.strip_suffix('}'))
+                {
+                    if opts.split(',').map(str::trim).any(|o| o == "skipbib=true" || o == "skipbiblist=true") {
+                        synthesized.insert((sec_s, key_s.clone()));
+                    }
+                }
+                current_entry = Some(key_s);
+            }
+        } else if let Some(rest) = line.strip_prefix("\\keyalias{") {
+            if let (Some(sec), Some((alias, tail))) = (section.as_deref(), rest.split_once("}{")) {
+                if let Some(target) = tail.strip_suffix('}') {
+                    available.insert((sec.to_string(), alias.to_string()));
+                    aliases.insert((sec.to_string(), alias.to_string()));
+                    synthesized.insert((sec.to_string(), target.to_string()));
+                }
+            }
+        } else if let (Some(sec), Some(entry)) = (section.as_deref(), current_entry.as_deref()) {
+            if line == "\\true{crossrefsource}" || line.starts_with("\\inset{") {
+                synthesized.insert((sec.to_string(), entry.to_string()));
+            } else if let Some(target) = line
+                .strip_prefix("\\strng{crossref}{")
+                .or_else(|| line.strip_prefix("\\field{crossref}{"))
+                .and_then(|s| s.strip_suffix('}'))
+            {
+                synthesized.insert((sec.to_string(), target.to_string()));
+            } else if let Some(list) = line
+                .strip_prefix("\\field{related}{")
+                .or_else(|| line.strip_prefix("\\set{"))
+                .and_then(|s| s.strip_suffix('}'))
+            {
+                for target in list.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    synthesized.insert((sec.to_string(), target.to_string()));
+                }
             }
         }
     }
     let cite = regex::Regex::new(r"\\abx@aux@cite\{(\d+)\}\{([^}]+)\}").unwrap();
     for found in cite.captures_iter(aux) {
-        if !available.contains(&(&found[1], &found[2])) {
+        let key = &found[2];
+        if key == "*" {
+            if !fresh {
+                return false;
+            }
+            continue;
+        }
+        if !available.contains(&(found[1].to_string(), key.to_string())) {
             return false;
         }
     }
     let sections = regex::Regex::new(r#"(?s)<bcf:section\s+number="(\d+)"[^>]*>(.*?)</bcf:section>"#).unwrap();
     let keys = regex::Regex::new(r"<bcf:citekey\b[^>]*>([^<]+)</bcf:citekey>").unwrap();
-    let mut requested = HashSet::new();
+    let mut requested: HashSet<(String, String)> = HashSet::new();
     let mut checked = 0;
+    let mut has_wildcard = false;
     for group in sections.captures_iter(bcf) {
         let number = group.get(1).unwrap().as_str();
         for found in keys.captures_iter(group.get(2).unwrap().as_str()) {
-            let key = found.get(1).unwrap().as_str().trim();
-            if key == "*" { return false; }
-            requested.insert((number, key));
+            let key = decode_xml_entities(found.get(1).unwrap().as_str().trim());
             checked += 1;
+            if key == "*" {
+                if !fresh {
+                    return false;
+                }
+                has_wildcard = true;
+                continue;
+            }
+            requested.insert((number.to_string(), key));
         }
     }
-    checked > 0 && checked == bcf.matches("<bcf:citekey").count() && requested == available
+    if checked != bcf.matches("<bcf:citekey").count() {
+        return false;
+    }
+    if !requested.is_subset(&available) {
+        return false;
+    }
+    if !has_wildcard {
+        for entry in &available {
+            if !requested.contains(entry) && !synthesized.contains(entry) && !aliases.contains(entry) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The `.aux` beside `bbl` with each chapter's `.aux` in place of its
@@ -383,9 +822,26 @@ fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path
     let stage = create_private_stage_dir().ok()?;
     let result = (|| {
         let job = stage.join("main");
+        let mut copied_blx = false;
         if tool == "bibtex" {
             // The .bib names are relative to the main file's directory, where BibTeX runs.
             std::fs::write(job.with_extension(input), whole_aux(bbl, &aux)?).ok()?;
+            // biblatex(backend=bibtex) writes `<stem>-blx.bib` beside `.bbl` (e.g. `.pitex-live/<stem>/`).
+            if let Some(bbl_dir) = bbl.parent() {
+                if let Ok(entries) = std::fs::read_dir(bbl_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let lossy = name.to_string_lossy();
+                        if lossy.to_ascii_lowercase().ends_with("-blx.bib") {
+                            if let Ok(bytes) = read_file(&entry.path()) {
+                                if std::fs::write(stage.join(&name), bytes).is_ok() {
+                                    copied_blx = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         } else {
             std::fs::write(
                 job.with_extension(input),
@@ -401,6 +857,11 @@ fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if copied_blx {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            let existing = std::env::var("BIBINPUTS").unwrap_or_default();
+            cmd.env("BIBINPUTS", format!(".{sep}{}{sep}{existing}", stage.display()));
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -673,15 +1134,18 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
             .map_err(|e| failed(file, e))?;
         if file.starts_with(&root_canon) && target.starts_with(&root_canon) {
             shipped.push((file.strip_prefix(&live).map_or_else(|_| file.clone(), |rest| main_dir.join(rest)), target));
-        } else if sources.contains(file) {
-            return Err(outside(file));
-        } else if has_extension(file, &FIGURE_EXTENSIONS) {
+        } else if has_extension(file, &FIGURE_EXTENSIONS)
+            && !sources.contains(file)
+            && !inputs.listings.contains(file)
+        {
             external_figures.push(
                 file.strip_prefix(&main_dir)
                     .unwrap_or(file)
                     .to_string_lossy()
                     .replace('\\', "/"),
             );
+        } else {
+            return Err(outside(file));
         }
     }
 
@@ -1182,39 +1646,35 @@ fn fls_extra_inputs(
         return none();
     };
     let stale = newest_tex.is_some_and(|t| modified(&fls_path).is_none_or(|m| m < t));
-    let orphaned = stale
-        && modified(&fls_path.with_extension("pdf"))
-            .is_some_and(|pdf| newest_tex.is_some_and(|t| pdf >= t));
     let Ok(bytes) = read_file(&fls_path) else {
         return none();
     };
     let text = String::from_utf8_lossy(&bytes);
-    let mut recorded_pwd = None;
-    let mut raw_inputs = Vec::new();
-    let mut raw_outputs = Vec::new();
+    let mut current_pwd: Option<&str> = None;
+    let mut raw_inputs: Vec<(Option<&str>, &str)> = Vec::new();
+    let mut raw_outputs: Vec<(Option<&str>, &str)> = Vec::new();
     for line in text.lines() {
         if let Some(dir) = line.strip_prefix("PWD ") {
             let trimmed = dir.trim();
             if !trimmed.is_empty() {
-                recorded_pwd = Some(trimmed);
+                current_pwd = Some(trimmed);
             }
         } else if let Some(path) = line.strip_prefix("OUTPUT ") {
             let trimmed = path.trim();
             if !trimmed.is_empty() {
-                raw_outputs.push(trimmed);
+                raw_outputs.push((current_pwd, trimmed));
             }
         } else if let Some(path) = line.strip_prefix("INPUT ") {
             let trimmed = path.trim();
             if !trimmed.is_empty() {
-                raw_inputs.push(trimmed);
+                raw_inputs.push((current_pwd, trimmed));
             }
         }
     }
-    let pwd = recorded_pwd.map_or_else(|| main_dir.to_path_buf(), PathBuf::from);
     // A build on an SSH device records the device's folders. The path that
     // names `main` there gives the device's project root, which maps onto
     // this one as SyncTeX maps it.
-    let recorded = |raw: &str| match recorded_pwd {
+    let recorded = |line_pwd: Option<&str>, raw: &str| match line_pwd {
         Some(dir) if Path::new(raw).is_relative() && !raw.starts_with('/') => {
             crate::synctex::normalize_recorded(&format!("{dir}/{raw}"))
         }
@@ -1222,20 +1682,63 @@ fn fls_extra_inputs(
     };
     let device_root = main_canon.strip_prefix(&root_canon).ok().and_then(|rel| {
         let suffix = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
-        raw_inputs.iter().find_map(|raw| Some(format!("{}/", recorded(raw).strip_suffix(&suffix)?)))
+        raw_inputs
+            .iter()
+            .find_map(|&(line_pwd, raw)| Some(format!("{}/", recorded(line_pwd, raw).strip_suffix(&suffix)?)))
     });
-    let resolve = |raw: &str| {
-        let p = Path::new(raw);
-        let joined = if p.is_absolute() { p.to_path_buf() } else { pwd.join(p) };
-        match std::fs::canonicalize(&joined).map(standardize) {
-            Ok(canon) if canon.starts_with(&root_canon) => Some(canon),
-            _ => {
-                let tail = recorded(raw).strip_prefix(device_root.as_deref()?)?.to_string();
-                std::fs::canonicalize(root_canon.join(tail)).map(standardize).ok()
+    // Resolve an existing or deleted project-internal path without letting
+    // outside-project symlinks or missing non-local paths masquerade as local.
+    let resolve_candidate = |candidate: &Path| -> Option<PathBuf> {
+        match std::fs::canonicalize(candidate).map(standardize) {
+            Ok(canon) => canon.starts_with(&root_canon).then_some(canon),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut existing_ancestor = candidate;
+                let mut suffix_parts = Vec::new();
+                while let (Some(parent), Some(name)) = (existing_ancestor.parent(), existing_ancestor.file_name()) {
+                    suffix_parts.push(name.to_os_string());
+                    existing_ancestor = parent;
+                    if existing_ancestor.exists() {
+                        break;
+                    }
+                }
+                let canon_ancestor = std::fs::canonicalize(existing_ancestor).map(standardize).ok()?;
+                if !canon_ancestor.starts_with(&root_canon) {
+                    return None;
+                }
+                let mut resolved = canon_ancestor;
+                for part in suffix_parts.into_iter().rev() {
+                    resolved.push(part);
+                }
+                let resolved = crate::workspace_ops::lexical_normalize(&resolved);
+                resolved.starts_with(&root_canon).then_some(resolved)
             }
+            Err(_) => None,
         }
     };
-    let outputs: HashSet<PathBuf> = raw_outputs.into_iter().filter_map(&resolve).collect();
+    let resolve = |line_pwd: Option<&str>, raw: &str| -> Option<PathBuf> {
+        let p = Path::new(raw);
+        let local_pwd = match line_pwd {
+            Some(dir) if Path::new(dir).is_dir() => Some(PathBuf::from(dir)),
+            None => Some(main_dir.to_path_buf()),
+            Some(_) => None,
+        };
+        if let Some(pwd) = local_pwd {
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                crate::workspace_ops::lexical_normalize(&pwd.join(p))
+            };
+            if let Some(resolved) = resolve_candidate(&joined) {
+                return Some(resolved);
+            }
+        }
+        let tail = recorded(line_pwd, raw).strip_prefix(device_root.as_deref()?)?.to_string();
+        resolve_candidate(&remote_core::join_relative(&root_canon, &tail))
+    };
+    let outputs: HashSet<PathBuf> = raw_outputs
+        .into_iter()
+        .filter_map(|(line_pwd, raw)| resolve(line_pwd, raw))
+        .collect();
     let existing: HashSet<PathBuf> = existing_files
         .iter()
         .filter_map(|p| std::fs::canonicalize(p).map(standardize).ok())
@@ -1247,16 +1750,19 @@ fn fls_extra_inputs(
     let mut seen = HashSet::new();
     let mut extras = Vec::new();
     let mut absent = Vec::new();
-    for raw in raw_inputs {
-        let Some(canon) = resolve(raw) else {
+    for (line_pwd, raw) in raw_inputs {
+        let Some(canon) = resolve(line_pwd, raw) else {
             let file = Path::new(raw).file_name().unwrap_or_default();
             let label = file.to_string_lossy().into_owned();
-            if has_extension(Path::new(raw), TOOL_OUTPUT_EXTENSIONS) && *file != *own_bbl && !absent.contains(&label) {
+            if has_extension(Path::new(raw), TOOL_OUTPUT_EXTENSIONS)
+                && *file != *own_bbl
+                && !absent.contains(&label)
+            {
                 absent.push(label);
             }
             continue;
         };
-        if !canon.is_file()
+        if canon.is_dir()
             || !canon.starts_with(&root_canon)
             || (canon.starts_with(&live_root) && !canon.starts_with(&live))
             || own_bbls.contains(&canon)
@@ -1268,8 +1774,31 @@ fn fls_extra_inputs(
         {
             continue;
         }
+        if !canon.is_file() {
+            if has_extension(&canon, TOOL_OUTPUT_EXTENSIONS) {
+                let label = canon.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if !absent.contains(&label) {
+                    absent.push(label);
+                }
+                continue;
+            }
+            // A deleted non-tool recorder input (e.g. macro-included `.tex`)
+            // stays in `extras` so `layout()` fails export instead of dropping it.
+        }
         extras.push(canon);
     }
+    // Include recorder-discovered TeX sources in freshness checks so editing
+    // a macro-included chapter invalidates `.fls` and `.bbl`.
+    let newest_extra_tex = extras
+        .iter()
+        .filter(|p| has_extension(p, &["tex", "sty", "cls"]))
+        .filter_map(modified)
+        .max();
+    let newest_any_tex = newest_tex.max(newest_extra_tex);
+    let stale = stale || newest_any_tex.is_some_and(|t| modified(&fls_path).is_none_or(|m| m < t));
+    let orphaned = stale
+        && modified(&fls_path.with_extension("pdf"))
+            .is_some_and(|pdf| newest_any_tex.is_some_and(|t| pdf >= t));
     // A second bibliography (multibib, chapterbib) holds the old entries once a
     // `.bib` or `.bst` changed after both BibTeX and that build ran. A latexmk
     // that needed no TeX run writes only its `.fdb_latexmk`.
@@ -1309,6 +1838,9 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
     for path in recorded.files {
         if has_extension(&path, &["tex"]) {
             inputs.unflattened.push(path.clone());
+        }
+        if has_extension(&path, &["tex", "sty", "cls"]) && !inputs.sources.contains(&path) {
+            inputs.sources.push(path.clone());
         }
         inputs.files.push(path);
     }
@@ -1614,5 +2146,258 @@ mod tests {
         assert!(names.contains(&"data.csv".to_string()), "{names:?}");
         assert!(!names.contains(&"main.aux".to_string()), "{names:?}");
         assert!(!names.contains(&"main.pdf".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn r14_win_can_ship_bbl_accepts_fresh_biber_related_and_ids_alias() {
+        let dir = TempDir::new("r14-biber-related");
+        let bbl = dir.0.join("main.bbl");
+        let aux = dir.0.join("main.aux");
+        let bcf = dir.0.join("main.bcf");
+        std::fs::write(
+            &aux,
+            "\\relax\n\\abx@aux@cite{0}{orig}\n\\abx@aux@cite{0}{oldkey}\n\\gdef\\@abspage@last{1}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &bcf,
+            "<bcf:controlfile><bcf:section number=\"0\">\
+             <bcf:citekey order=\"1\">orig</bcf:citekey>\
+             <bcf:citekey order=\"2\">oldkey</bcf:citekey>\
+             </bcf:section></bcf:controlfile>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &bbl,
+            "\\refsection{0}\n\
+             \\entry{56bd7107802ebe56c6918992f0608ec6}{misc}{skipbib=true}\n\\endentry\n\
+             \\entry{orig}{article}{}\n\\endentry\n\
+             \\entry{aliased}{article}{}\n\\endentry\n\
+             \\endrefsection\n",
+        )
+        .unwrap();
+        assert!(
+            can_ship_bbl(&bbl, None, true),
+            "fresh Biber .bbl with related/ids was rejected by can_ship_bbl"
+        );
+    }
+
+    #[test]
+    fn r14l01_bbl_provenance_biber_features_bibtex_wildcards_and_stale_aux() {
+        use std::time::Duration;
+        let write_aged = |path: &Path, text: &str, age_secs: u64| {
+            if let Some(p) = path.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            std::fs::write(path, text).unwrap();
+            let t = SystemTime::now() - Duration::from_secs(age_secs);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+
+        // 1. biblatex(backend=bibtex) has \abx@aux@cite in .aux and NO .bcf -> must not be classified as Biber.
+        let d_blx = TempDir::new("r14l01-biblatex-bibtex");
+        write_aged(&d_blx.0.join("main.tex"), "\\documentclass{article}\\usepackage[backend=bibtex]{biblatex}\\begin{document}\\cite{a}\\end{document}\n", 100);
+        write_aged(&d_blx.0.join("main.aux"), "\\bibdata{main-blx,refs}\n\\citation{biblatex-control}\n\\citation{a}\n\\abx@aux@cite{0}{a}\n\\gdef\\@abspage@last{1}\n", 50);
+        write_aged(&d_blx.0.join("main.blg"), "This is BibTeX, Version 0.99d\n", 50);
+        write_aged(&d_blx.0.join("main.bbl"), "\\refsection{0}\n\\entry{a}{book}{}\n\\endentry\n\\endrefsection\n", 50);
+        let tex_t = std::fs::metadata(d_blx.0.join("main.tex")).unwrap().modified().ok();
+        assert!(can_ship_bbl_checked(&d_blx.0.join("main.bbl"), tex_t, tex_t, true));
+
+        // 2. Stale .aux/.bcf after editing main.tex must NEVER ship even when main.bbl is touched/edited newer.
+        let d_stale = TempDir::new("r14l01-stale-aux");
+        write_aged(&d_stale.0.join("main.tex"), "\\cite{b}\n", 20);
+        write_aged(&d_stale.0.join("main.aux"), "\\abx@aux@cite{0}{a}\n\\gdef\\@abspage@last{1}\n", 50);
+        write_aged(&d_stale.0.join("main.bcf"), "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\">a</bcf:citekey></bcf:section></bcf:controlfile>", 50);
+        write_aged(&d_stale.0.join("main.bbl"), "\\refsection{0}\n\\entry{a}{book}{}\n\\endentry\n\\endrefsection\n", 10);
+        let tex_t = std::fs::metadata(d_stale.0.join("main.tex")).unwrap().modified().ok();
+        assert!(
+            !can_ship_bbl_checked(&d_stale.0.join("main.bbl"), tex_t, tex_t, true),
+            "touched stale .bbl must not ship when .aux/.bcf predate main.tex"
+        );
+
+        // 3. Hand-edited Biber .bbl: XML-escaped keys, crossref, related (skipbib=true), ids (\keyalias), @set, 0 citations, fresh *.
+        let bcf = "<bcf:controlfile><bcf:section number=\"0\">\
+            <bcf:citekey order=\"1\">paper1</bcf:citekey>\
+            <bcf:citekey order=\"2\">amp&amp;key</bcf:citekey>\
+            <bcf:citekey order=\"3\">oldkey</bcf:citekey>\
+            <bcf:citekey order=\"4\">myset</bcf:citekey>\
+            </bcf:section></bcf:controlfile>";
+        let aux = "\\abx@aux@cite{0}{paper1}\n\\abx@aux@cite{0}{amp&key}\n\\abx@aux@cite{0}{oldkey}\n\\abx@aux@cite{0}{myset}\n";
+        let bbl = "\\refsection{0}\n\
+            \\entry{proc1}{proceedings}{}\n\\true{crossrefsource}\n\\endentry\n\
+            \\entry{paper1}{inproceedings}{}\n\\strng{crossref}{proc1}\n\\endentry\n\
+            \\entry{56bd71}{misc}{skipbib=true}\n\\endentry\n\
+            \\entry{amp&key}{article}{}\n\\endentry\n\
+            \\entry{aliased}{article}{}\n\\endentry\n\
+            \\keyalias{oldkey}{aliased}\n\
+            \\entry{myset}{set}{}\n\\set{m1}\n\\endentry\n\
+            \\entry{m1}{article}{}\n\\inset{myset}\n\\endentry\n\
+            \\endrefsection\n";
+        assert!(biber_citations_match_checked(bcf, aux, bbl, false));
+        assert!(biber_citations_match_checked(
+            "<bcf:controlfile><bcf:section number=\"0\"></bcf:section></bcf:controlfile>",
+            "",
+            "\\refsection{0}\n\\endrefsection\n",
+            false
+        ));
+        let star_bcf = "<bcf:controlfile><bcf:section number=\"0\"><bcf:citekey order=\"1\">*</bcf:citekey></bcf:section></bcf:controlfile>";
+        assert!(biber_citations_match_checked(star_bcf, "", "\\refsection{0}\n\\entry{a}{book}{}\n\\endentry\n\\endrefsection\n", true));
+        assert!(!biber_citations_match_checked(star_bcf, "", "\\refsection{0}\n\\entry{a}{book}{}\n\\endentry\n\\endrefsection\n", false));
+
+        // 4. !fresh BibTeX: rejects \citation{*} and matches actual \bibitem declarations (not raw `{key}` substrings).
+        assert!(!bibtex_citations_match("\\citation{*}\n", "\\begin{thebibliography}{1}\n\\bibitem{a} A.\n\\end{thebibliography}\n", false));
+        assert!(
+            !bibtex_citations_match(
+                "\\citation{foo}\n",
+                "\\begin{thebibliography}{1}\n\\bibitem{bar} Title {foo}.\n\\end{thebibliography}\n",
+                false
+            ),
+            "raw {{foo}} in title must not satisfy \\citation{{foo}}"
+        );
+        assert!(bibtex_citations_match(
+            "\\citation{foo}\n",
+            "\\begin{thebibliography}{1}\n\\bibitem[{Smith [2020]}]{foo} Title.\n\\end{thebibliography}\n",
+            false
+        ));
+    }
+
+    #[test]
+    fn r14l04_export_excludes_existing_files_inside_iffalse() {
+        let dir = TempDir::new("r14l04-iffalse");
+        let main = dir.0.join("main.tex");
+        std::fs::write(
+            &main,
+            "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\iffalse\n\\input{draft}\n\\includegraphics{secret}\n\\bibliography{private}\n\\else\n\\input{live}\n\\fi\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.0.join("draft.tex"), "TOP SECRET DRAFT TEXT\n").unwrap();
+        std::fs::write(dir.0.join("secret.pdf"), "%PDF-secret").unwrap();
+        std::fs::write(dir.0.join("private.bib"), "@misc{s, title={SECRET BIB}}\n").unwrap();
+        std::fs::write(dir.0.join("live.tex"), "Published text.\n").unwrap();
+
+        let inputs = TeXProjectResolver::new().submission_inputs(&main);
+        let names: Vec<String> = inputs
+            .files
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert!(names.contains(&"live.tex".to_string()), "{names:?}");
+        assert!(!names.contains(&"draft.tex".to_string()), "draft.tex leaked: {names:?}");
+        assert!(!names.contains(&"secret.pdf".to_string()), "secret.pdf leaked: {names:?}");
+        assert!(!names.contains(&"private.bib".to_string()), "private.bib leaked: {names:?}");
+
+        let lay = layout(&dir.0, &main, &inputs).unwrap();
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        if let Some(flat) = flatten(&lay, None, &path_env) {
+            assert!(!flat.contains("TOP SECRET DRAFT TEXT"), "latexpand leaked draft.tex:\n{flat}");
+            assert!(flat.contains("Published text."), "{flat}");
+        }
+    }
+
+    #[test]
+    fn r14l05_extended_catcode_forms_preserve_printed_percent() {
+        for (src, label) in [
+            ("\\catcode037=12\n50% increase\n", "leading zero dec"),
+            ("\\catcode+'045=12\n50% increase\n", "plus + leading zero oct"),
+            ("\\catcode\"0025=12\n50% increase\n", "leading zero hex"),
+            ("\\catcode`^^25=12\n50% increase\n", "caret hex"),
+            ("\\catcode\\percentCode=12\n50% increase\n", "macro code"),
+            ("\\catcode`%=12\n50% increase\n", "backtick raw percent"),
+        ] {
+            assert_eq!(strip_comments(src), src, "{label} lost printed percent text");
+        }
+        // Unrelated catcode changes still strip comments.
+        assert_eq!(
+            strip_comments("\\catcode64=11\nHi % drop\n"),
+            "\\catcode64=11\nHi %\n"
+        );
+        assert_eq!(
+            strip_comments("\\catcode`\\@=11\nHi % drop\n"),
+            "\\catcode`\\@=11\nHi %\n"
+        );
+    }
+
+    #[test]
+    fn r14l06_fls_multi_pwd_missing_input_edited_macro_tex_and_outside_bib() {
+        use std::time::Duration;
+        let write_aged = |path: &Path, bytes: &[u8], age_secs: u64| {
+            if let Some(p) = path.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            std::fs::write(path, bytes).unwrap();
+            let t = SystemTime::now() - Duration::from_secs(age_secs);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+
+        // 7a: Deleted non-tool recorder-only input must fail export instead of silently skipping.
+        {
+            let dir = TempDir::new("r14l06-missing-fls");
+            write_aged(&dir.0.join("main.tex"), b"\\documentclass{article}\\begin{document}\\def\\f{gone.tex}\\input{\\f}\\end{document}\n", 100);
+            let fls = format!("PWD {}\nINPUT main.tex\nINPUT ./gone.tex\nOUTPUT main.pdf\n", dir.0.display());
+            write_aged(&dir.0.join("main.fls"), fls.as_bytes(), 50);
+            let err = export(&dir.0, &dir.0.join("main.tex"), &dir.0.join("out.zip")).unwrap_err();
+            assert!(matches!(err, ExportError::Failed(ref msg) if msg.contains("gone.tex")), "{err:?}");
+        }
+
+        // 7b: Editing a macro-included `.tex` after build invalidates `.fls` and refuses stale export.
+        {
+            let dir = TempDir::new("r14l06-edited-macro");
+            write_aged(&dir.0.join("main.tex"), b"\\documentclass{article}\\begin{document}\\def\\d{sec}\\input{\\d/ch}\\end{document}\n", 100);
+            let fls = format!("PWD {}\nINPUT main.tex\nINPUT sec/ch.tex\nOUTPUT main.pdf\n", dir.0.display());
+            write_aged(&dir.0.join("main.fls"), fls.as_bytes(), 50);
+            write_aged(&dir.0.join("sec/ch.tex"), b"\\includegraphics{newfig}\n", 10);
+            let err = export(&dir.0, &dir.0.join("main.tex"), &dir.0.join("out.zip")).unwrap_err();
+            assert!(matches!(err, ExportError::Failed(ref msg) if msg.contains("sec/ch.tex")), "{err:?}");
+        }
+
+        // 7c: Outside-root required non-figure file (../shared.bib) fails layout() instead of silent drop.
+        {
+            let dir = TempDir::new("r14l06-outside-bib");
+            let proj = dir.0.join("proj");
+            std::fs::create_dir_all(&proj).unwrap();
+            std::fs::write(dir.0.join("shared.bib"), "@book{a,title={A}}\n").unwrap();
+            std::fs::write(proj.join("main.tex"), "\\documentclass{article}\\begin{document}\\cite{a}\\bibliography{../shared}\\end{document}\n").unwrap();
+            let err = export(&proj, &proj.join("main.tex"), &dir.0.join("out.zip")).unwrap_err();
+            assert!(matches!(err, ExportError::Failed(ref msg) if msg.contains("shared.bib")), "{err:?}");
+        }
+
+        // 7d: Multi-PWD `.fls` retains inputs recorded under earlier `PWD` lines.
+        {
+            let dir = TempDir::new("r14l06-multi-pwd");
+            write_aged(&dir.0.join("main.tex"), b"\\documentclass{article}\\begin{document}Hi\\end{document}\n", 100);
+            write_aged(&dir.0.join("dir1/extra1.csv"), b"1,2\n", 100);
+            write_aged(&dir.0.join("dir2/extra2.csv"), b"3,4\n", 100);
+            let fls = format!(
+                "PWD {}\nINPUT extra1.csv\nPWD {}\nINPUT extra2.csv\n",
+                dir.0.join("dir1").display(),
+                dir.0.join("dir2").display()
+            );
+            write_aged(&dir.0.join("main.fls"), fls.as_bytes(), 50);
+            let rec = fls_extra_inputs(&dir.0.join("main.tex"), &dir.0, &[dir.0.join("main.tex")], &[dir.0.join("main.tex")]);
+            let names: Vec<String> = rec.files.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+            assert!(names.contains(&"extra1.csv".to_string()), "{names:?}");
+            assert!(names.contains(&"extra2.csv".to_string()), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn r14l13_utf8_bom_preserves_magic_comment_in_strip_comments() {
+        let src = "\u{FEFF}% !TEX program = xelatex\n\\documentclass{article}\n% drop me\n";
+        let stripped = strip_comments(src);
+        assert_eq!(stripped, "\u{FEFF}% !TEX program = xelatex\n\\documentclass{article}\n");
+        assert_eq!(strip_comments(&stripped), stripped);
+
+        let plain = "\u{FEFF}% plain comment\n\\documentclass{article} % tail\n";
+        assert_eq!(strip_comments(plain), "\\documentclass{article} %\n");
     }
 }
