@@ -669,9 +669,10 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertEqual(takeHashed(in: directory), ["main.tex"])
     }
 
-    /// R7M-02: a device file the SSH user cannot read is left out of the
-    /// listing; the rest of the pull still goes through.
-    func testUnreadableDeviceFileDoesNotFailThePull() async throws {
+    /// R14M-32: `hashPaths` skips unreadable files and exits 0, so `pull()`
+    /// probes every listed file missing from `remote` and fails when a listed
+    /// file is unreadable instead of silently reporting `.synced`.
+    func testUnreadableDeviceFileFailsThePull() async throws {
         try XCTSkipIf(getuid() == 0, "root ignores file permissions")
         let manager = FileManager.default
         let directory = manager.temporaryDirectory.appendingPathComponent("pitex-unreadable-\(UUID().uuidString)")
@@ -693,13 +694,15 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertEqual(hashed.status, 0, hashed.stderrText)
         XCTAssertEqual(RemoteScripts.parseHashes(hashed.stdoutText).keys.sorted(), ["main.tex"])
         let sync = RemoteSync(mirror: mirror, client: client)
-        let report = try await sync.pull()
-        XCTAssertEqual(report.downloaded, ["main.tex"])
+        do {
+            _ = try await sync.pull()
+            XCTFail("An unreadable listed device file must fail the pull instead of reporting synced")
+        } catch SSHError.remote {}
         XCTAssertFalse(manager.fileExists(atPath: mirror.root.appendingPathComponent("secret.tex").path))
-        // A second pull must not take the file's absence for a deletion either.
-        try "open v2".write(to: remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
-        let again = try await sync.pull()
-        XCTAssertEqual(again.downloaded, ["main.tex"])
+        // Once readable, the pull downloads both files cleanly.
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: secret.path)
+        let recovered = try await sync.pull()
+        XCTAssertEqual(recovered.downloaded, ["main.tex", "secret.tex"])
     }
 
     /// R7M-03: a FIFO where a synced file was is reported unavailable at
@@ -951,21 +954,23 @@ final class RemoteCoreTests: XCTestCase {
         return (directory, remote, arm, mirror, RemoteSync(mirror: mirror, client: client))
     }
 
-    /// A download whose bytes differ from the listed hash is not the file
-    /// the pull planned for: it must not land in the mirror or become the
-    /// baseline.
-    func testPullSkipsDownloadThatDiffersFromTheListing() async throws {
+    /// R14M-31: a download whose bytes differ from the listed hash is not the
+    /// file the pull planned for: it must fail the pull instead of reporting
+    /// `.synced`, leave the local file untouched, and retry on the next pull.
+    func testPullFailsOnDownloadThatDiffersFromTheListing() async throws {
         let (directory, remote, arm, mirror, sync) = try tearingFixture("torn-pull")
         defer { try? FileManager.default.removeItem(at: directory) }
         let local = mirror.root.appendingPathComponent("main.tex")
         try await sync.pull()
         try "device".write(to: remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
         try Data().write(to: arm)
-        var report = try await sync.pull()
-        XCTAssertEqual(report.downloaded, [])
+        do {
+            _ = try await sync.pull()
+            XCTFail("A torn download must fail the pull instead of reporting synced")
+        } catch SSHError.remote {}
         XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), "base")
         // The next pull plans from the device's current bytes and takes them.
-        report = try await sync.pull()
+        let report = try await sync.pull()
         XCTAssertEqual(report.downloaded, ["main.tex"])
         XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), "torn")
         let pushed = try await sync.push()

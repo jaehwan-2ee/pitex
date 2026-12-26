@@ -143,7 +143,7 @@ final class RemoteRound12RegressionTests: XCTestCase {
             XCTAssertEqual(head.standardOutput, bytes, profile)
             let cut = try await fixture.sync.runGit(["show", "HEAD:./data.bin"], in: fixture.remote.path, maxStdoutBytes: 4)
             XCTAssertTrue(cut.truncated, profile)
-            XCTAssertTrue(bytes.starts(with: cut.standardOutput), profile)
+            XCTAssertEqual(cut.standardOutput, bytes.prefix(4), profile)
             let tool = try await fixture.client.which("git")
             XCTAssertEqual(tool?.hasPrefix("/"), true, profile)
             XCTAssertEqual(tool?.hasSuffix("/git"), true, profile)

@@ -78,15 +78,33 @@ public actor GitRepositoryReader {
         guard refsOutput.code == 0 || (refsOutput.code == 1 && refsOutput.stdout.isEmpty && refsOutput.stderr.isEmpty) else {
             return .failure(refsOutput, detectingRepository: false)
         }
-        let sameRepository = self.scope == scope && root == detectedRoot
-        let parsedStatus = sameRepository && statusText == statusOutput.stdout
-            ? status! : GitSupport.parseStatus(statusOutput.stdout, root: detectedRoot)
+        let sameRepository = self.scope == scope
+            && root?.utf8.elementsEqual(detectedRoot.utf8) == true
+        let headOid = GitSupport.parseHeadOid(fromReferences: refsOutput.stdout)
+        var parsedStatus: GitStatus
+        if sameRepository,
+           statusText?.utf8.elementsEqual(statusOutput.stdout.utf8) == true,
+           let cached = status {
+            parsedStatus = cached
+            parsedStatus.headOid = headOid
+            parsedStatus.stagedHashes = [:]
+        } else {
+            parsedStatus = GitSupport.parseStatus(statusOutput.stdout, root: detectedRoot, headOid: headOid)
+        }
+        if parsedStatus.hasCommittableStagedChanges {
+            let staged = await runner(GitSupport.stagedHashesArgs, detectedRoot)
+            guard !Task.isCancelled else { return .cancelled }
+            guard staged.code == 0 else { return .failure(staged, detectingRepository: false) }
+            parsedStatus.stagedHashes = GitSupport.parseStagedHashes(staged.stdout)
+        }
         let refs = GitSupport.parseReferences(refsOutput.stdout)
         // The branch distinguishes switching between branches at the same HEAD.
         let key = refs.fingerprint + "\0" + parsedStatus.branch
         let expired = historyDate.map { now.timeIntervalSince($0) >= 60 || now < $0 } ?? true
         var nextCommits = commits
-        let reloadHistory = !sameRepository || historyKey != key || expired
+        let reloadHistory = !sameRepository
+            || !(historyKey?.utf8.elementsEqual(key.utf8) == true)
+            || expired
         if reloadHistory {
             if refs.fingerprint.isEmpty {
                 nextCommits = []
