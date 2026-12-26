@@ -1180,6 +1180,7 @@ fn last_path_component(path: &str) -> String {
 /// ```text
 /// <store>/<slug>/remote.json              — which device/folder this mirrors
 /// <store>/<slug>/manifest.json            — content hashes at the last sync
+/// <store>/<slug>/replaced-outputs.json    — local rollback and device hashes
 /// <store>/<slug>/remote-stats.json        — device stat → hash, to skip rehashing
 /// <store>/<slug>/work/                    — transfer staging
 /// <store>/<slug>/project/<folder name>/   — the project root the editor opens
@@ -1260,6 +1261,9 @@ impl RemoteMirror {
     }
     pub fn remote_stats_path(&self) -> PathBuf {
         self.directory.join("remote-stats.json")
+    }
+    fn replaced_outputs_path(&self) -> PathBuf {
+        self.directory.join("replaced-outputs.json")
     }
     fn device_dirs_path(&self) -> PathBuf {
         self.directory.join("device-dirs.json")
@@ -1518,15 +1522,16 @@ impl RemoteSyncRules {
         if name.chars().any(|c| "<>:\"|?*\\".contains(c)) {
             return false;
         }
-        let base = &name[..name.find('.').unwrap_or(name.len())];
-        let upper = base.to_uppercase();
-        !matches!(
-            upper.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-                | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8"
-                | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7"
-                | "LPT8" | "LPT9"
-        )
+        !Self::is_reserved_windows_name(name)
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn is_reserved_windows_name(name: &str) -> bool {
+        let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ').to_ascii_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(|n| {
+                matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+            })
     }
 
     /// Windows-only: groups of distinct paths that fold to the same local
@@ -1590,6 +1595,10 @@ impl RemoteSyncRules {
 fn spellings<'a>(paths: impl Iterator<Item = &'a String>) -> HashMap<String, Option<&'a str>> {
     let mut known: HashMap<String, Option<&str>> = HashMap::new();
     for path in paths {
+        let relative = path.trim_end_matches('/');
+        if !RemoteSyncRules::is_safe_relative_path(relative) || !RemoteSyncRules::is_supported_local_path(relative) {
+            continue;
+        }
         for end in path.match_indices('/').map(|(slash, _)| slash + 1).chain([path.len()]) {
             let name = &path[..end];
             let spelled = known.entry(name.to_uppercase()).or_insert(Some(name));
@@ -1603,13 +1612,22 @@ fn spellings<'a>(paths: impl Iterator<Item = &'a String>) -> HashMap<String, Opt
 
 /// `path` as `known` spells it and the folders above it.
 #[cfg(any(windows, test))]
-fn respelled(path: &str, known: &HashMap<String, Option<&str>>) -> String {
+fn respelled(root: &Path, path: &str, known: &HashMap<String, Option<&str>>) -> String {
     let mut spelled = String::new();
     for part in path.split_inclusive('/') {
         spelled.push_str(part);
-        if let Some(Some(name)) = known.get(&spelled.to_uppercase()) {
-            spelled = name.to_string();
+        let Some(Some(name)) = known.get(&spelled.to_uppercase()) else { continue };
+        if *name == spelled {
+            continue;
         }
+        // Unicode case conversion proposes candidates. Only the filesystem
+        // can say whether two spellings address the same local entry.
+        let old = root.join(spelled.trim_end_matches('/'));
+        let new = root.join(name.trim_end_matches('/'));
+        if !matches!((file_identity(&old), file_identity(&new)), (Ok(a), Ok(b)) if a == b) {
+            return path.to_string();
+        }
+        spelled = name.to_string();
     }
     spelled
 }
@@ -1619,11 +1637,11 @@ fn respelled(path: &str, known: &HashMap<String, Option<&str>>) -> String {
 /// same folder, so its files keep the manifest's spelling instead of
 /// uploading as new ones beside it.
 #[cfg(any(windows, test))]
-fn manifest_spelling(local: HashMap<String, String>, manifest: &HashMap<String, String>) -> HashMap<String, String> {
+fn manifest_spelling<V>(root: &Path, local: HashMap<String, V>, manifest: &HashMap<String, String>) -> HashMap<String, V> {
     let known = spellings(manifest.keys());
     local
         .into_iter()
-        .map(|(path, hash)| if manifest.contains_key(&path) { (path, hash) } else { (respelled(&path, &known), hash) })
+        .map(|(path, hash)| if manifest.contains_key(&path) { (path, hash) } else { (respelled(root, &path, &known), hash) })
         .collect()
 }
 
@@ -1634,6 +1652,7 @@ fn manifest_spelling(local: HashMap<String, String>, manifest: &HashMap<String, 
 /// edit: the device still has to hold the manifest's bytes to take it.
 #[cfg(any(windows, test))]
 fn adopt_case_renames(
+    root: &Path,
     remote: &HashMap<String, String>,
     known: &HashMap<String, Option<&str>>,
     manifest: &mut HashMap<String, String>,
@@ -1643,7 +1662,7 @@ fn adopt_case_renames(
     let renamed: Vec<(String, String)> = manifest
         .keys()
         .filter(|old| !remote.contains_key(*old))
-        .map(|old| (old.clone(), respelled(old, known)))
+        .map(|old| (old.clone(), respelled(root, old, known)))
         .collect();
     for (old, new) in renamed {
         if manifest.contains_key(&new) {
@@ -1665,56 +1684,87 @@ fn adopt_case_renames(
 /// where only the case differs: a build, the Trash and an upload name the
 /// device's entry by the name it has here. Returns the renamed entries (the
 /// mirror path before and after, the inside of a folder before the folder)
-/// and the ones that stayed because a program holds something there open.
+/// and entries left in place because of a collision or a filesystem error.
 #[cfg(any(windows, test))]
 fn take_device_case(root: &Path, known: &HashMap<String, Option<&str>>) -> (Vec<(String, String)>, Vec<String>) {
     let mut renamed = Vec::new();
     let mut held = Vec::new();
     let mut folders = vec![(root.to_path_buf(), String::new())];
     while let Some((folder, prefix)) = folders.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-        let entries: Vec<(String, bool)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let meta = std::fs::symlink_metadata(entry.path()).ok()?;
-                let name = entry.file_name().into_string().ok()?;
-                (!is_reparse_point(&meta) && (meta.is_dir() || meta.is_file()) && !RemoteSyncRules::is_excluded(&name))
-                    .then(|| (name, meta.is_dir()))
-            })
-            .collect();
-        for (name, is_dir) in &entries {
-            let slash = if *is_dir { "/" } else { "" };
-            let old = format!("{prefix}{name}{slash}");
-            let new = respelled(&old, known);
-            let leaf = new.trim_end_matches('/').rsplit('/').next().unwrap_or(name);
-            let mut url = folder.join(name);
-            // An entry of that very name is another file (`straße`, `strasse`).
-            if leaf != name && !entries.iter().any(|(other, _)| other == leaf) {
-                let to = folder.join(leaf);
-                match rename_case(&url, &to) {
-                    Ok(()) => {
-                        renamed.push((old.trim_end_matches('/').to_string(), new.trim_end_matches('/').to_string()));
-                        url = to;
-                    }
-                    Err(_) => held.push(new.trim_end_matches('/').to_string()),
-                }
+        let entries = std::fs::read_dir(&folder).and_then(|dir| dir.collect::<std::io::Result<Vec<_>>>());
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(error) => {
+                held.push(format!("{}: {error}", folder.display()));
+                continue;
             }
-            if *is_dir {
+        };
+        // Plan the whole folder before moving anything. Two local names
+        // can have the same uppercase expansion but different identities.
+        let names: HashSet<_> = entries.iter().map(|entry| entry.file_name()).collect();
+        let mut moves = HashMap::new();
+        for entry in &entries {
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            if RemoteSyncRules::is_excluded(&name) {
+                continue;
+            }
+            let url = entry.path();
+            let meta = match std::fs::symlink_metadata(&url) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    held.push(format!("{prefix}{name}: {error}"));
+                    continue;
+                }
+            };
+            if is_reparse_point(&meta) || (!meta.is_file() && !meta.is_dir()) {
+                continue;
+            }
+            let slash = if meta.is_dir() { "/" } else { "" };
+            let old = format!("{prefix}{name}{slash}");
+            let new = known.get(&old.to_uppercase()).copied().flatten();
+            let leaf = new.and_then(|path| path.trim_end_matches('/').rsplit('/').next());
+            if let (Some(new), Some(leaf)) = (new, leaf.filter(|leaf| *leaf != name)) {
+                // An exact entry owns this name. Other local drafts stay put.
+                if names.contains(std::ffi::OsStr::new(leaf)) {
+                    continue;
+                }
+                let to = folder.join(leaf);
+                let source = (!cfg!(windows) || is_same_file(&url, &to)).then_some((url, to, old, meta.is_dir()));
+                moves.entry(new).and_modify(|plan| *plan = None).or_insert(source);
+            } else if meta.is_dir() {
                 folders.push((url, old));
+            }
+        }
+        for (new, source) in moves {
+            let destination = new.trim_end_matches('/');
+            let Some((url, to, old, is_dir)) = source else {
+                held.push(destination.to_owned());
+                continue;
+            };
+            match rename_case(&url, &to) {
+                Ok(()) => {
+                    renamed.push((old.trim_end_matches('/').to_string(), destination.to_string()));
+                    if is_dir {
+                        folders.push((to, old));
+                    }
+                }
+                Err(error) => held.push(format!("{destination}: {error}")),
             }
         }
     }
     renamed.sort_by(|a, b| b.cmp(a));
+    held.sort();
+    held.dedup();
     (renamed, held)
 }
 
 /// R10W-03: the manifest's spelling of one path, as `manifest_spelling`.
 #[cfg(any(windows, test))]
-fn manifest_key(path: &str, manifest: &HashMap<String, String>) -> String {
+fn manifest_key(root: &Path, path: &str, manifest: &HashMap<String, String>) -> String {
     if manifest.contains_key(path) {
         return path.to_string();
     }
-    respelled(path, &spellings(manifest.keys()))
+    respelled(root, path, &spellings(manifest.keys()))
 }
 
 /// Pure pull decisions over three hash maps (path → SHA-256): the remote
@@ -1793,7 +1843,7 @@ pub struct SyncReport {
     /// Entries of the local copy whose name took the case the device uses
     /// (Windows), before and after; the inside of a folder before the folder.
     pub renamed: Vec<(String, String)>,
-    /// Those whose name stayed, because a program holds something there open.
+    /// Names held back by collisions or filesystem errors.
     /// They are in `failed` too, and the next pull tries again.
     pub held: Vec<String>,
 }
@@ -2311,8 +2361,10 @@ pub struct RemoteSync {
     /// Path → (hash of the output a remote build replaced here, hash of
     /// the one it placed). A failed build puts the first back; that copy
     /// stands for the device's and is no edit to upload or to conflict.
-    replaced_outputs: Arc<Mutex<HashMap<String, (String, String)>>>,
+    replaced_outputs: Arc<Mutex<ReplacedOutputs>>,
 }
+
+type ReplacedOutputs = HashMap<String, (String, String)>;
 
 struct SyncInner {
     manifest: HashMap<String, String>,
@@ -2394,6 +2446,11 @@ impl RemoteSync {
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
         let manifest = manifest.unwrap_or_default();
+        let mut replaced_outputs: ReplacedOutputs = std::fs::read(mirror.replaced_outputs_path())
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        replaced_outputs.retain(|path, (_, placed)| manifest.get(path) == Some(placed));
         Self {
             mirror,
             client,
@@ -2407,7 +2464,7 @@ impl RemoteSync {
                 device_dirs,
             })),
             local_cache: Arc::new(Mutex::new(HashMap::new())),
-            replaced_outputs: Arc::default(),
+            replaced_outputs: Arc::new(Mutex::new(replaced_outputs)),
         }
     }
 
@@ -2502,6 +2559,15 @@ impl RemoteSync {
             .conflicts
             .retain(|path| !RemoteSyncRules::is_excluded_path(path));
         let (remote, remote_dirs) = self.remote_hashes_and_dirs(&mut inner)?;
+        self.apply_listing(&mut inner, remote, remote_dirs)
+    }
+
+    fn apply_listing(
+        &self,
+        inner: &mut SyncInner,
+        remote: HashMap<String, String>,
+        remote_dirs: Vec<String>,
+    ) -> Result<SyncReport, SshError> {
         let mut local: HashMap<String, String> = HashMap::new();
         let candidates: BTreeSet<String> = remote
             .keys()
@@ -2521,8 +2587,12 @@ impl RemoteSync {
         let device_spellings = spellings(device_names.iter());
         #[cfg(windows)]
         {
-            let inner = &mut *inner;
-            adopt_case_renames(&remote, &device_spellings, &mut inner.manifest, &mut inner.conflicts, &mut local);
+            let root = self.mirror.root();
+            adopt_case_renames(&root, &remote, &device_spellings, &mut inner.manifest, &mut inner.conflicts, &mut local);
+            let mut outputs = lock(&self.replaced_outputs);
+            if !outputs.is_empty() {
+                *outputs = manifest_spelling(&root, std::mem::take(&mut *outputs), &inner.manifest);
+            }
         }
         let mut plan = SyncPlanner::pull(&remote, &inner.manifest, &local);
         // `local` omits a path that is absent and one that is present but
@@ -2562,12 +2632,13 @@ impl RemoteSync {
         let (plan, blocked): (PullPlan, Vec<String>) = {
             let mut plan = plan;
             let groups = RemoteSyncRules::case_clashing_groups(
-                remote
-                    .keys()
+                device_names
+                    .iter()
                     .chain(inner.manifest.keys())
                     .chain(inner.conflicts.iter()),
             );
-            let clashing: HashSet<String> = groups.iter().flatten().cloned().collect();
+            let clashing: HashSet<String> =
+                groups.iter().flatten().map(|path| path.trim_end_matches('/').to_owned()).collect();
             inner.clashing = clashing.clone();
             plan.download.retain(|p| !clashing.contains(p));
             plan.adopt.retain(|p, _| !clashing.contains(p));
@@ -2642,8 +2713,9 @@ impl RemoteSync {
             .cloned()
             .collect();
         let unlisted = if unlisted.is_empty() { HashMap::new() } else { self.probe(&unlisted)? };
+        let mut mirrored_dirs = BTreeSet::new();
         let mut failed: Vec<String> = Vec::new();
-        self.commit_locally(&mut inner, |sync, inner| {
+        self.commit_locally(inner, |sync, inner| {
             // Before anything is written below a renamed folder.
             #[cfg(windows)]
             {
@@ -2670,8 +2742,8 @@ impl RemoteSync {
                             // A case-only rename on the device: on a
                             // case-insensitive mirror (ext4 casefold) the new
                             // spelling is this same file, so rename it.
-                            if rename_case(&url, &kept).is_err() {
-                                failed.push(path.clone());
+                            if let Err(error) = rename_case(&url, &kept) {
+                                failed.push(format!("{path}: {error}"));
                                 can_delete = false;
                             }
                         } else if std::fs::remove_file(&url).is_err() {
@@ -2697,12 +2769,11 @@ impl RemoteSync {
                     failed.push(path.clone());
                     continue;
                 };
-                // Bytes that differ from the listing were rewritten or torn
-                // while tar read them (a log a job keeps writing): never place
-                // them. The device is fine, so this is no failed sync; the
-                // next pull takes the file again.
+                // The next pull must retry a file rewritten during transfer,
+                // including a source missing from the first local copy.
                 if remote.get(path) != Some(&file.hash) {
                     inner.remote_stats.remove(path);
+                    failed.push(path.clone());
                     continue;
                 }
                 // Re-check under the gate: an edit saved while the download
@@ -2746,21 +2817,23 @@ impl RemoteSync {
             // tree without requiring a file inside them.
             for dir in &remote_dirs {
                 #[cfg(windows)]
-                if !RemoteSyncRules::is_supported_local_path(dir) || inner.clashing.contains(dir) {
+                if inner.clashing.contains(dir) {
                     continue;
                 }
-                if let Some(local_dir) = sync.contained_url(dir, true) {
-                    if !item_exists(&local_dir) {
-                        let _ = std::fs::create_dir_all(&local_dir);
-                    }
+                let made = sync.contained_url(dir, true).is_some_and(|url| {
+                    std::fs::create_dir_all(&url).is_ok()
+                        && std::fs::symlink_metadata(url).is_ok_and(|meta| meta.is_dir() && !is_reparse_point(&meta))
+                });
+                if made {
+                    mirrored_dirs.insert(dir.clone());
+                } else {
+                    failed.push(dir.clone());
                 }
             }
             sync.save_manifest(inner)
         })?;
-        inner.device_dirs = remote_dirs
-            .into_iter()
-            .chain(unlisted.into_iter().filter(|(_, state)| *state == RemoteFileState::Unavailable).map(|(dir, _)| dir))
-            .collect();
+        mirrored_dirs.extend(unlisted.into_iter().filter(|(_, state)| *state == RemoteFileState::Unavailable).map(|(dir, _)| dir));
+        inner.device_dirs = mirrored_dirs;
         // Best effort: a lost cache only costs the next launch a rehash.
         if let Ok(bytes) = serde_json::to_vec(&inner.remote_stats) {
             let _ = write_atomic(&self.mirror.remote_stats_path(), &bytes);
@@ -2795,7 +2868,7 @@ impl RemoteSync {
         #[cfg(windows)]
         let spelled: Vec<String> = {
             let inner = lock(&self.inner);
-            paths.iter().map(|p| manifest_key(p, &inner.manifest)).collect()
+            paths.iter().map(|p| manifest_key(&self.mirror.root(), p, &inner.manifest)).collect()
         };
         #[cfg(windows)]
         let paths = &spelled[..];
@@ -2846,7 +2919,7 @@ impl RemoteSync {
         let changed: Vec<String> = {
             let local = self.local_hashes();
             #[cfg(windows)]
-            let local = manifest_spelling(local, &inner.manifest);
+            let local = manifest_spelling(&self.mirror.root(), local, &inner.manifest);
             let mut changed: Vec<String> = local
                 .iter()
                 .filter(|(path, hash)| wanted(path) && inner.manifest.get(*path) != Some(*hash))
@@ -2936,7 +3009,7 @@ impl RemoteSync {
         }
         // R10W-03: the upload went to the manifest's spelling; probe that.
         #[cfg(windows)]
-        let spelled = manifest_spelling(expected.clone(), &lock(&self.inner).manifest);
+        let spelled = manifest_spelling(&self.mirror.root(), expected.clone(), &lock(&self.inner).manifest);
         #[cfg(windows)]
         let expected = &spelled;
         let mut paths: Vec<String> = expected.keys().cloned().collect();
@@ -3439,28 +3512,20 @@ impl RemoteSync {
             });
         }
         let mut inner = lock(&self.inner);
-        let case_only = cfg!(windows) && names_fold_together(from, to);
-        if !case_only {
-            if !replace {
-                if self.contained_url(to, false).is_some_and(|local| item_exists(&local)) {
-                    return Err(SshError::Remote {
-                        status: 17,
-                        message: format!("{to} already exists in the local copy."),
-                    });
-                }
-            } else {
-                let dirty = self.unuploaded_mirror_files(&inner, to);
-                if !dirty.is_empty() {
-                    return Err(SshError::Remote {
-                        status: -1,
-                        message: format!(
-                            "Cannot replace {to}: the local copy has unuploaded changes ({}). Save or sync first.",
-                            dirty.join(", ")
-                        ),
-                    });
-                }
+        let case_only = cfg!(windows) && names_fold_together(from, to)
+            && self.contained_url(from, false).zip(self.contained_url(to, false))
+                .is_some_and(|(a, b)| is_same_file(&a, &b));
+        let baseline = if replace && !case_only {
+            Some(self.displacement_baseline(&inner, to)?)
+        } else {
+            if !case_only && self.contained_url(to, false).is_some_and(|local| item_exists(&local)) {
+                return Err(SshError::Remote {
+                    status: 17,
+                    message: format!("{to} already exists in the local copy."),
+                });
             }
-        }
+            None
+        };
         let result = if replace {
             let (mode, expected_stdin) = self.expected_displaced_spec(&inner, to);
             let script = Self::verified_move_replace_script();
@@ -3502,12 +3567,14 @@ impl RemoteSync {
             if let Some(parent) = local_to.parent() {
                 std::fs::create_dir_all(parent).map_err(remote_io)?;
             }
-            if let Some(local_trash) = local_trash.filter(|_| item_exists(&local_to) && !case_only) {
-                discard_mirror_entry(&local_to, local_trash)?;
+            if let Some((before, trash)) = baseline.zip(local_trash) {
+                sync.discard_mirror_entry(inner, to, before, false, trash)?;
             }
-            if let Some(local_from) = local_from {
-                if item_exists(&local_from) {
-                    std::fs::rename(&local_from, &local_to).map_err(remote_io)?;
+            if let Some(local_from) = local_from.filter(|path| item_exists(path)) {
+                if case_only {
+                    rename_case(&local_from, &local_to).map_err(remote_io)?;
+                } else {
+                    rename_noreplace(&local_from, &local_to).map_err(remote_io)?;
                 }
             }
             if replace {
@@ -3515,11 +3582,13 @@ impl RemoteSync {
                 remove_prefix_from_set(&mut inner.conflicts, to);
                 remove_prefix_from_map(&mut inner.remote_stats, to);
                 remove_prefix_from_map(&mut lock(&sync.local_cache), to);
+                remove_prefix_from_map(&mut lock(&sync.replaced_outputs), to);
             }
             remap_manifest_prefix(&mut inner.manifest, from, to);
             remap_set_prefix(&mut inner.conflicts, from, to);
             remap_map_prefix(&mut inner.remote_stats, from, to);
             remap_map_prefix(&mut lock(&sync.local_cache), from, to);
+            remap_map_prefix(&mut lock(&sync.replaced_outputs), from, to);
             sync.save_manifest(inner)
         })
     }
@@ -3596,53 +3665,21 @@ impl RemoteSync {
     fn trash(&self, path: &str, as_shown: bool, local_trash: &LocalTrash<'_>) -> Result<(), SshError> {
         self.validate_workspace_path(path)?;
         let mut inner = lock(&self.inner);
-        let dirty = self.unuploaded_mirror_files(&inner, path);
-        if !dirty.is_empty() {
-            return Err(SshError::Remote {
-                status: -1,
-                message: format!(
-                    "Cannot move {path} to Trash: the local copy has unuploaded changes ({}). Save or sync before moving to Trash.",
-                    dirty.join(", ")
-                ),
-            });
-        }
-        let result = if as_shown {
-            let (mode, expected_stdin) = self.expected_displaced_spec(&inner, path);
-            let script = Self::verified_trash_script();
-            self.client.run(
-                &script,
-                &[self.remote_root().to_string(), path.to_string(), mode.to_string()],
-                Some(expected_stdin.as_bytes()),
-                None,
-            )?
-        } else {
-            let script = format!(
-                "cd -- \"$1\" || exit 3; {ancestry}; {trash_cmd}; p=$2; \
-                 a \"$p\" || exit 11; [ -e \"$p\" ] || [ -L \"$p\" ] || exit 14; \
-                 trash_one \"$p\"",
-                ancestry = remote_scripts::ANCESTRY_FN,
-                trash_cmd = remote_scripts::TRASH_TARGET_FN,
-            );
-            self.client.run(
-                &script,
-                &[self.remote_root().to_string(), path.to_string()],
-                None,
-                None,
-            )?
-        };
+        let before = self.displacement_baseline(&inner, path)?;
+        let (mode, expected_stdin) = self.expected_displaced_spec(&inner, path);
+        let result = self.client.run(
+            &Self::verified_trash_script(),
+            &[self.remote_root().to_string(), path.to_string(), mode.to_string()],
+            Some(expected_stdin.as_bytes()),
+            None,
+        )?;
         // Not on the device: the mirror holds the only copy.
         let local_only = !as_shown && result.status == 14;
         if !local_only {
             self.check_workspace_status(&result, path, "move to Trash")?;
         }
         self.commit_locally(&mut inner, |sync, inner| {
-            if let Some(local) = sync.contained_url(path, false) {
-                if local_only && item_exists(&local) {
-                    local_trash(&[local]).map_err(local_trash_error)?;
-                } else if item_exists(&local) {
-                    discard_mirror_entry(&local, local_trash)?;
-                }
-            }
+            sync.discard_mirror_entry(inner, path, before, local_only, local_trash)?;
             remove_prefix_from_map(&mut inner.manifest, path);
             remove_prefix_from_set(&mut inner.conflicts, path);
             remove_prefix_from_map(&mut inner.remote_stats, path);
@@ -3809,70 +3846,94 @@ impl RemoteSync {
         Ok(())
     }
 
-    /// A regular file at `path` that differs from the manifest. One of 50 MB
-    /// or more can never be uploaded, so it is local-only and never counts.
-    fn has_unuploaded_content(&self, inner: &SyncInner, path: &str, meta: &std::fs::Metadata) -> bool {
-        if meta.len() >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
-            return false;
+    /// Inventory the actual directory entries. Sync exclusions, native names
+    /// without a UTF-8 spelling and links never prove a second copy exists.
+    fn displacement_baseline(&self, inner: &SyncInner, path: &str) -> Result<Displacement, SshError> {
+        let mut before = Displacement::default();
+        let Some(root) = self.contained_url(path, false) else { return Ok(before) };
+        let mut stack = vec![(root.clone(), path.to_string())];
+        while let Some((url, key)) = stack.pop() {
+            let meta = match std::fs::symlink_metadata(&url) {
+                Ok(meta) => meta,
+                Err(e) if url == root && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(remote_io(e)),
+            };
+            if is_reparse_point(&meta) {
+                before.local_only.push(url);
+            } else if meta.is_dir() {
+                for entry in std::fs::read_dir(&url).map_err(remote_io)? {
+                    let entry = entry.map_err(remote_io)?;
+                    match entry.file_name().to_str() {
+                        Some(name) if RemoteSyncRules::is_safe_relative_path(name) && !RemoteSyncRules::is_excluded(name) => {
+                            stack.push((entry.path(), format!("{key}/{name}")));
+                        }
+                        _ => before.local_only.push(entry.path()),
+                    }
+                }
+                before.directories.insert(url);
+            } else if !meta.is_file() || meta.len() >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
+                before.local_only.push(url);
+            } else {
+                // Read raw bytes: a restored PDF may count as synced for Save
+                // without having a byte-identical copy on the device.
+                self.drop_local_cache(&key);
+                let hash = sha256_hex(&std::fs::read(&url).map_err(remote_io)?);
+                if inner.manifest.get(&key) != Some(&hash) {
+                    return Err(SshError::Remote {
+                        status: -1,
+                        message: format!("{key} has unuploaded changes. Save or sync first."),
+                    });
+                }
+                before.files.insert(url);
+            }
         }
-        self.drop_local_cache(path);
-        let hash = self.local_hash(path);
-        hash.is_none() || hash.as_deref() != inner.manifest.get(path).map(String::as_str)
+        before.local_only.sort();
+        Ok(before)
     }
 
-    /// Returns mirror paths at or under `path` that have unuploaded local
-    /// content (absent from `manifest` or hashed differently from `manifest`).
-    fn unuploaded_mirror_files(&self, inner: &SyncInner, path: &str) -> Vec<String> {
-        let Some(local_root) = self.contained_url(path, false) else {
-            return Vec::new();
-        };
-        let Ok(meta) = std::fs::symlink_metadata(&local_root) else {
-            return Vec::new();
-        };
-        let mut dirty = Vec::new();
-        if meta.is_file() {
-            if self.has_unuploaded_content(inner, path, &meta) {
-                dirty.push(path.to_string());
+    /// Called under the write gate, after the device request. The manifest
+    /// stayed locked throughout, so both inventories prove the same bytes.
+    fn discard_mirror_entry(
+        &self,
+        inner: &SyncInner,
+        path: &str,
+        mut before: Displacement,
+        local_only: bool,
+        trash: &LocalTrash<'_>,
+    ) -> Result<(), SshError> {
+        let verify = |expected: &Displacement| {
+            let current = self.displacement_baseline(inner, path).map_err(|error| SshError::Remote {
+                status: -1,
+                message: format!("Kept {path} here after the device operation. {error}"),
+            })?;
+            if &current != expected {
+                return Err(SshError::Remote {
+                    status: -1,
+                    message: format!("{path} changed here during the device operation. Kept the local copy."),
+                });
             }
-            return dirty;
-        }
-        if !meta.is_dir() || is_reparse_point(&meta) {
-            return dirty;
-        }
-        let root = self.mirror.root();
-        let mut stack = vec![local_root];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                let url = entry.path();
-                let name = entry.file_name();
-                if RemoteSyncRules::is_excluded(&name.to_string_lossy()) {
-                    continue;
-                }
-                let Ok(meta) = std::fs::symlink_metadata(&url) else { continue };
-                if meta.is_dir() && !is_reparse_point(&meta) {
-                    stack.push(url);
-                    continue;
-                }
-                if !meta.is_file() {
-                    continue;
-                }
-                let Ok(rel) = url.strip_prefix(&root) else { continue };
-                let Some(parts) = rel
-                    .components()
-                    .map(|c| c.as_os_str().to_str())
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    continue;
-                };
-                let rel_path = parts.join("/");
-                if self.has_unuploaded_content(inner, &rel_path, &meta) {
-                    dirty.push(rel_path);
-                }
+            Ok(())
+        };
+        verify(&before)?;
+        if local_only {
+            if let Some(url) = self.contained_url(path, false).filter(|url| item_exists(url)) {
+                trash(&[url]).map_err(local_trash_error)?;
             }
+            return Ok(());
         }
-        dirty.sort();
-        dirty
+        if !before.local_only.is_empty() {
+            trash(&before.local_only).map_err(local_trash_error)?;
+            before.local_only.clear();
+            verify(&before)?;
+        }
+        for file in before.files {
+            std::fs::remove_file(file).map_err(remote_io)?;
+        }
+        // Never recursively unlink entries that appeared after the scan.
+        for dir in before.directories.into_iter().rev() {
+            std::fs::remove_dir(dir).map_err(remote_io)?;
+        }
+        Ok(())
     }
 
     /// Builds the `(mode, stdin)` specification for atomic verified
@@ -3944,9 +4005,8 @@ impl RemoteSync {
         )
     }
 
-    /// Atomically stages a target being replaced-via-trash, verifies that exact
-    /// snapshot against the manifest, restores on mismatch (exit 18), and
-    /// trashes only on match.
+    /// Verify the staged device entry against the manifest before moving it
+    /// to Trash. Restore it on mismatch (exit 18).
     fn verified_trash_script() -> String {
         format!(
             "cd -- \"$1\" || exit 3; {ancestry}; {hash_cmd}; {trash_cmd}; p=$2; mode=$3; \
@@ -3954,7 +4014,7 @@ impl RemoteSync {
              case $p in */*) d=${{p%/*}}; b=${{p##*/}} ;; *) d=.; b=$p ;; esac; \
              o=$d/.pitex-displaced-$$.tmp; \
              rb() {{ if [ -e \"$o/$b\" ] || [ -L \"$o/$b\" ]; then if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then mv -- \"$o/$b\" \"$p\"; fi; rmdir \"$o\" 2>/dev/null; fi; }}; \
-             mkdir \"$o\" || exit 13; \
+             mkdir \"$o\" || exit $?; \
              mv -- \"$p\" \"$o/$b\" || {{ rmdir \"$o\" 2>/dev/null; exit 13; }}; \
              if [ \"$mode\" = F ]; then \
                IFS= read -r eh || {{ rb; exit 18; }}; \
@@ -4067,7 +4127,7 @@ impl RemoteSync {
             .collect();
         let wanted = |name: &str| wanted.contains(name);
         std::fs::File::open(&archive)
-            .and_then(|file| tar::unpack(&mut std::io::BufReader::new(file), &wanted, &self.mirror.staging_dir()))
+            .and_then(|file| tar::unpack(&mut std::io::BufReader::new(file), tar::Extraction::Requested(&wanted), &self.mirror.staging_dir()))
             .map_err(remote_io)?;
         let mut staged = HashMap::new();
         let staging_root = resolved(&self.mirror.staging_dir());
@@ -4357,10 +4417,16 @@ impl RemoteSync {
                 hash
             }
         };
-        match lock(&self.replaced_outputs).get(path) {
-            Some((before, placed)) if *before == hash => Some(placed.clone()),
-            _ => Some(hash),
+        let mut outputs = lock(&self.replaced_outputs);
+        if let Some((before, placed)) = outputs.get(path) {
+            if *before == hash {
+                return Some(placed.clone());
+            }
+            if *placed != hash {
+                outputs.remove(path);
+            }
         }
+        Some(hash)
     }
 
     /// Whether any of `paths` (mirror-relative) differs from the saved
@@ -4386,7 +4452,7 @@ impl RemoteSync {
                 continue;
             }
             #[cfg(windows)]
-            let known = manifest.get(&manifest_key(path, &manifest));
+            let known = manifest.get(&manifest_key(&self.mirror.root(), path, &manifest));
             #[cfg(not(windows))]
             let known = manifest.get(path);
             if self.local_hash(path).as_deref() != known.map(String::as_str) {
@@ -4499,6 +4565,12 @@ impl RemoteSync {
     }
 
     fn save_manifest(&self, inner: &mut SyncInner) -> Result<(), SshError> {
+        let mut outputs = lock(&self.replaced_outputs);
+        outputs.retain(|path, (_, placed)| inner.manifest.get(path) == Some(placed));
+        let path = self.mirror.replaced_outputs_path();
+        if !outputs.is_empty() || path.try_exists().map_err(remote_io)? {
+            write_atomic(&path, &serde_json::to_vec(&*outputs).map_err(remote_io_json)?)?;
+        }
         let bytes = serde_json::to_vec(&inner.manifest).map_err(remote_io_json)?;
         write_atomic(&self.mirror.manifest_path(), &bytes)
     }
@@ -4523,8 +4595,8 @@ fn remote_io_json(error: serde_json::Error) -> SshError {
     }
 }
 
-/// Whether two paths are one name once case is folded the way NTFS folds it
-/// (all of Unicode, as `pull` compares them).
+/// Candidate for a case-only move. File identity decides whether the
+/// destination is the same entry.
 fn names_fold_together(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
@@ -4533,33 +4605,71 @@ fn item_exists(url: &Path) -> bool {
     std::fs::symlink_metadata(url).is_ok()
 }
 
-#[cfg(unix)]
 fn is_same_file(first: &Path, second: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::symlink_metadata(first), std::fs::symlink_metadata(second)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
+    matches!((file_identity(first), file_identity(second)), (Ok(Some(a)), Ok(Some(b))) if a == b)
+}
+
+/// Moves an entry only if the destination is still vacant at the rename.
+pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+        let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+        let result = unsafe {
+            libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE)
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+        }
+        // A verbatim parent also handles a full path longer than MAX_PATH.
+        let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+            let leaf = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let full = std::fs::canonicalize(parent)?.join(leaf);
+            let mut name: Vec<u16> = full.as_os_str().encode_wide().collect();
+            if name.contains(&0) {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            name.push(0);
+            Ok(name)
+        };
+        let (from, to) = (wide(from)?, wide(to)?);
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (from, to);
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
-/// Linux rename(2) between two names of one inode does nothing, so a
-/// case-only rename on a casefold directory goes through a temporary name.
+/// Renaming one spelling of the same entry directly can be a no-op.
 fn rename_case(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut name = std::ffi::OsString::from(".pitex-case-");
-    name.push(from.file_name().unwrap_or_default());
-    let temporary = from.with_file_name(name);
-    std::fs::rename(from, &temporary)?;
-    std::fs::rename(&temporary, to).map_err(|error| {
-        let _ = std::fs::rename(&temporary, from);
-        error
-    })
-}
-
-/// Windows never gets here: pull() fails case-clashing paths before
-/// planning deletes (`case_clashing_groups`).
-#[cfg(not(unix))]
-fn is_same_file(_first: &Path, _second: &Path) -> bool {
-    false
+    let temporary = from.with_file_name(format!(".pitex-case-{}.tmp", uuid::Uuid::new_v4().simple()));
+    rename_noreplace(from, &temporary)?;
+    if let Err(error) = rename_noreplace(&temporary, to) {
+        if let Err(restore) = rename_noreplace(&temporary, from) {
+            return Err(std::io::Error::new(error.kind(), format!(
+                "{error}. Could not restore {} ({restore}). Recover the original at {}.",
+                from.display(), temporary.display()
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// `base` + a `/`-separated mirror-relative path, component by component —
@@ -4604,17 +4714,9 @@ fn is_free_of_symlinks(url: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Unpacks the files of the tar `archive` below `directory`, without those
-/// whose names would leave it or that this computer cannot hold.
+/// Git comparison needs every regular file, each with a distinct local path.
 pub fn unpack_archive(archive: &Path, directory: &Path) -> std::io::Result<()> {
-    let wanted = |name: &str| {
-        #[cfg(windows)]
-        if !RemoteSyncRules::is_supported_local_path(name) {
-            return false;
-        }
-        RemoteSyncRules::is_safe_relative_path(name)
-    };
-    tar::unpack(&mut std::io::BufReader::new(std::fs::File::open(archive)?), &wanted, directory)
+    tar::unpack(&mut std::io::BufReader::new(std::fs::File::open(archive)?), tar::Extraction::Git, directory)
 }
 
 struct RemoveOnDrop(PathBuf);
@@ -5189,7 +5291,7 @@ mod windows_tests {
             .collect();
         // As pull() runs them.
         let known = spellings(remote.keys());
-        adopt_case_renames(&remote, &known, &mut manifest, &mut BTreeSet::new(), &mut local);
+        adopt_case_renames(&root, &remote, &known, &mut manifest, &mut BTreeSet::new(), &mut local);
         assert_eq!(SyncPlanner::pull(&remote, &manifest, &local), PullPlan::default());
         let (renamed, held) = take_device_case(&root, &known);
         assert_eq!((renamed.len(), held.len()), (4, 0), "{renamed:?} {held:?}");
@@ -5205,9 +5307,53 @@ mod windows_tests {
         assert!(!sync.has_unsynced_changes(["main.tex", "figures/plot.pdf"]));
         assert!(sync.has_unsynced_changes(["edited.tex"]));
         let inner = lock(&sync.inner);
-        assert_eq!(sync.unuploaded_mirror_files(&inner, "main.tex"), Vec::<String>::new());
-        assert_eq!(sync.unuploaded_mirror_files(&inner, "figures"), Vec::<String>::new());
-        assert_eq!(sync.unuploaded_mirror_files(&inner, "edited.tex"), ["edited.tex"]);
+        assert_eq!(sync.displacement_baseline(&inner, "main.tex").unwrap().files.len(), 1);
+        assert_eq!(sync.displacement_baseline(&inner, "figures").unwrap().files.len(), 1);
+        let error = sync.displacement_baseline(&inner, "edited.tex").err().unwrap();
+        assert!(error.to_string().contains("edited.tex"), "{error}");
+    }
+
+    #[test]
+    fn device_case_changes_never_merge_distinct_local_spellings() {
+        let (_store, sync) = mirror("unicode");
+        let root = sync.mirror.root();
+        std::fs::write(root.join("straße.tex"), "draft").unwrap();
+        std::fs::write(root.join("strasse.tex"), "chapter").unwrap();
+        let mut inner = lock(&sync.inner);
+        inner.manifest.insert("strasse.tex".into(), sha256_hex(b"chapter"));
+        let remote = HashMap::from([("STRASSE.tex".into(), sha256_hex(b"chapter"))]);
+        let report = sync.apply_listing(&mut inner, remote, Vec::new()).unwrap();
+        assert!(report.renamed.is_empty());
+        assert!(report.is_partial());
+        assert_eq!(std::fs::read(root.join("straße.tex")).unwrap(), b"draft");
+        assert_eq!(std::fs::read(root.join("strasse.tex")).unwrap(), b"chapter");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        assert_eq!(manifest_key(&root, "straße.tex", &inner.manifest), "straße.tex");
+    }
+
+    #[test]
+    fn a_unicode_expansion_alone_never_renames_a_local_draft() {
+        let (_store, sync) = mirror("sharp-s");
+        let root = sync.mirror.root();
+        std::fs::write(root.join("straße.tex"), "draft").unwrap();
+        let device = ["strasse.tex".to_owned()];
+        let (renamed, held) = take_device_case(&root, &spellings(device.iter()));
+        assert!(renamed.is_empty());
+        assert_eq!(held, ["strasse.tex"]);
+        assert_eq!(std::fs::read(root.join("straße.tex")).unwrap(), b"draft");
+    }
+
+    #[test]
+    fn first_pull_reports_unrepresentable_and_colliding_empty_directories() {
+        let (_store, sync) = mirror("empty");
+        let dirs = ["Figures", "figures", "notes.", "valid"].map(String::from).to_vec();
+        let report = sync.apply_listing(&mut lock(&sync.inner), HashMap::new(), dirs).unwrap();
+        assert!(report.is_partial());
+        for name in ["Figures", "figures", "notes."] {
+            assert!(report.failed.iter().any(|error| error.contains(name)), "{report:?}");
+        }
+        assert!(!sync.mirror.root().join("Figures").exists());
+        assert!(sync.mirror.root().join("valid").is_dir());
     }
 
     /// R12W-15: a device folder whose name Windows trims or refuses opens as
@@ -5513,43 +5659,11 @@ fn local_trash_error(message: String) -> SshError {
     SshError::Remote { status: -1, message }
 }
 
-/// Removes a mirror entry whose device copy just went to the device's Trash.
-/// A file of 50 MB or more was never uploaded, so the mirror holds its only
-/// copy: it goes to this computer's Trash first, and nothing is removed if
-/// that fails. Excluded names (build caches) are regenerated, not kept.
-fn discard_mirror_entry(local: &Path, local_trash: &LocalTrash<'_>) -> Result<(), SshError> {
-    let mut unsyncable = Vec::new();
-    let mut stack = vec![local.to_path_buf()];
-    while let Some(url) = stack.pop() {
-        let Ok(meta) = std::fs::symlink_metadata(&url) else { continue };
-        if meta.is_dir() && !is_reparse_point(&meta) {
-            let entries = std::fs::read_dir(&url).map_err(remote_io)?.flatten();
-            stack.extend(
-                entries
-                    .filter(|e| !RemoteSyncRules::is_excluded(&e.file_name().to_string_lossy()))
-                    .map(|e| e.path()),
-            );
-        } else if meta.is_file() && meta.len() >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
-            unsyncable.push(url);
-        }
-    }
-    if !unsyncable.is_empty() {
-        unsyncable.sort();
-        local_trash(&unsyncable).map_err(local_trash_error)?;
-    }
-    if item_exists(local) {
-        remove_mirror_entry(local)?;
-    }
-    Ok(())
-}
-
-fn remove_mirror_entry(path: &Path) -> Result<(), SshError> {
-    let meta = std::fs::symlink_metadata(path).map_err(remote_io)?;
-    if meta.file_type().is_dir() {
-        std::fs::remove_dir_all(path).map_err(remote_io)
-    } else {
-        std::fs::remove_file(path).map_err(remote_io)
-    }
+#[derive(Default, PartialEq, Eq)]
+struct Displacement {
+    files: BTreeSet<PathBuf>,
+    directories: BTreeSet<PathBuf>,
+    local_only: Vec<PathBuf>,
 }
 
 /// Removes empty ancestor directories inside `mirror_root` after deleting a
@@ -5697,12 +5811,22 @@ mod git_tests {
         let manifest: HashMap<String, String> = [("sub/b.tex".to_string(), "h1".to_string())].into();
         let local: HashMap<String, String> =
             [("Sub/b.tex".to_string(), "h2".to_string()), ("new.tex".to_string(), "h3".to_string())].into();
-        let mut spelled: Vec<(String, String)> = manifest_spelling(local, &manifest).into_iter().collect();
+        let mut spelled: Vec<(String, String)> = manifest_spelling(Path::new("absent"), local, &manifest).into_iter().collect();
         spelled.sort();
         assert_eq!(spelled, [("new.tex".to_string(), "h3".to_string()), ("sub/b.tex".to_string(), "h2".to_string())]);
         // R10W-03: Save's check and a one-file push look the path up the same way.
-        assert_eq!(manifest_key("Sub/b.tex", &manifest), "sub/b.tex");
-        assert_eq!(manifest_key("new.tex", &manifest), "new.tex");
+        assert_eq!(manifest_key(Path::new("absent"), "Sub/b.tex", &manifest), "sub/b.tex");
+        assert_eq!(manifest_key(Path::new("absent"), "new.tex", &manifest), "new.tex");
+    }
+
+    #[test]
+    fn empty_directory_names_participate_in_windows_path_checks() {
+        let paths = ["Figures/", "figures/", "Notes", "notes/", "valid/"].map(String::from);
+        assert_eq!(
+            RemoteSyncRules::case_clashing_groups(paths.iter()),
+            [vec!["Figures/", "figures/"], vec!["Notes", "notes/"]]
+        );
+        assert!(!RemoteSyncRules::is_supported_local_path("notes."));
     }
 
     /// R10W-05: a device file and a folder that differ only in case clash as
@@ -5745,7 +5869,7 @@ mod git_tests {
             ("Both.tex", "mine"),
         ]);
         let mut conflicts = BTreeSet::from(["Both.tex".to_string()]);
-        adopt_case_renames(&remote, &spellings(remote.keys()), &mut manifest, &mut conflicts, &mut local);
+        adopt_case_renames(Path::new("absent"), &remote, &spellings(remote.keys()), &mut manifest, &mut conflicts, &mut local);
         assert_eq!(
             manifest,
             hashes(&[
@@ -5771,6 +5895,7 @@ mod git_tests {
         let remote = hashes(&[("Main.tex", "a"), ("MAIN.tex", "b")]);
         let mut manifest = hashes(&[("main.tex", "a")]);
         adopt_case_renames(
+            Path::new("absent"),
             &remote,
             &spellings(remote.keys()),
             &mut manifest,
@@ -5827,16 +5952,50 @@ mod git_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn a_blocked_case_rename_restores_the_source_without_replacing_the_destination() {
+        let root = std::env::temp_dir().join(format!("pitex-case-rollback-{}", std::process::id()));
+        let _cleanup = RemoveOnDrop(root.clone());
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("source.tex");
+        let target = root.join("target.tex");
+        std::fs::write(&source, "draft").unwrap();
+        std::fs::write(&target, "other").unwrap();
+        assert!(rename_case(&source, &target).is_err());
+        assert_eq!(std::fs::read(source).unwrap(), b"draft");
+        assert_eq!(std::fs::read(target).unwrap(), b"other");
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn device_case_changes_keep_unrelated_siblings_and_support_long_leaves() {
+        let root = std::env::temp_dir().join(format!("pitex-case-long-{}", std::process::id()));
+        let _cleanup = RemoveOnDrop(root.clone());
+        std::fs::create_dir(&root).unwrap();
+        let sibling = root.join(".pitex-case-Main.tex");
+        let long = format!("A{}.tex", "b".repeat(244));
+        std::fs::write(root.join("Main.tex"), "main").unwrap();
+        std::fs::write(root.join(&long), "long").unwrap();
+        std::fs::write(&sibling, "notes").unwrap();
+        let device = ["main.tex".into(), long.to_lowercase()];
+        let (renamed, held) = take_device_case(&root, &spellings(device.iter()));
+        assert!(held.is_empty(), "{held:?}");
+        assert_eq!(renamed.len(), 2);
+        assert_eq!(std::fs::read(sibling).unwrap(), b"notes");
+        assert_eq!(std::fs::read(root.join("main.tex")).unwrap(), b"main");
+        assert_eq!(std::fs::read(root.join(long.to_lowercase())).unwrap(), b"long");
+    }
+
     /// R12W-07: a file made in a folder the manifest spells another way goes
     /// into the device's folder, not into a second one beside it.
     #[test]
     fn a_new_file_uploads_into_the_devices_folder() {
         let manifest = hashes(&[("figures/a.tex", "a")]);
         assert_eq!(
-            manifest_spelling(hashes(&[("Figures/new.tex", "n")]), &manifest),
+            manifest_spelling(Path::new("absent"), hashes(&[("Figures/new.tex", "n")]), &manifest),
             hashes(&[("figures/new.tex", "n")])
         );
-        assert_eq!(manifest_key("Figures/new.tex", &manifest), "figures/new.tex");
+        assert_eq!(manifest_key(Path::new("absent"), "Figures/new.tex", &manifest), "figures/new.tex");
     }
 
     /// R12W-15: names Windows trims or refuses get one it can hold.
@@ -5850,6 +6009,12 @@ mod git_tests {
             ("draft?", "draft-"),
             ("aux", "_aux"),
             ("con.old", "_con.old"),
+            ("COM¹", "_COM¹"),
+            ("lpt².tex", "_lpt².tex"),
+            ("COM³.aux", "_COM³.aux"),
+            ("com²", "_com²"),
+            ("LPT¹", "_LPT¹"),
+            ("lpt³.log", "_lpt³.log"),
             ("a\\b", "a-b"),
             ("\\Users\\Public", "-Users-Public"),
             (". .", "root"),

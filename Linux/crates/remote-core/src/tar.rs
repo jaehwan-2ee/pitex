@@ -52,12 +52,33 @@ fn checksum(header: &[u8; BLOCK]) -> u64 {
     header.iter().enumerate().map(|(at, &byte)| if (148..156).contains(&at) { 32 } else { u64::from(byte) }).sum()
 }
 
-/// Writes the files whose name is `wanted` below `directory`. Any other
-/// entry is passed over, and only regular files are made, so an archive places
-/// nothing outside it. A file that cannot be written is left out; an
-/// archive that ends inside an entry is an error.
-pub(crate) fn unpack(archive: &mut impl Read, wanted: &dyn Fn(&str) -> bool, directory: &Path) -> io::Result<()> {
-    let place = |name: &[u8]| std::str::from_utf8(name).ok().filter(|name| wanted(name)).map(|name| directory.join(name));
+pub(crate) enum Extraction<'a> {
+    /// SSH checks the hash of each requested entry and reports missing ones individually.
+    Requested(&'a dyn Fn(&str) -> bool),
+    /// Git comparison requires a complete historical tree.
+    Git,
+}
+
+pub(crate) fn unpack(archive: &mut impl Read, mode: Extraction<'_>, directory: &Path) -> io::Result<()> {
+    let place = |name: &[u8]| -> io::Result<Option<std::path::PathBuf>> {
+        let text = std::str::from_utf8(name).ok();
+        let accepted = match mode {
+            Extraction::Requested(wanted) => text.filter(|path| wanted(path)),
+            Extraction::Git => text.filter(|path| {
+                #[cfg(windows)]
+                if !super::RemoteSyncRules::is_supported_local_path(path) {
+                    return false;
+                }
+                super::RemoteSyncRules::is_safe_relative_path(path)
+            }),
+        };
+        if accepted.is_none() && matches!(mode, Extraction::Git) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
+                "Cannot extract Git entry {}", String::from_utf8_lossy(name)
+            )));
+        }
+        Ok(accepted.map(|path| directory.join(path)))
+    };
     let mut extended = HashMap::new();
     while let Some(header) = next_header(archive)? {
         let kind = header[156];
@@ -93,21 +114,24 @@ pub(crate) fn unpack(archive: &mut impl Read, wanted: &dyn Fn(&str) -> bool, dir
             }
         });
         let mut data = archive.by_ref().take(size);
-        if let Some(target) = place(&name) {
-            match kind {
-                // A second name of a file already in the archive.
-                b'1' if size == 0 => {
+        if matches!(kind, 0 | b'0' | b'1' | b'7') {
+            if let Some(target) = place(&name)? {
+                let result = if kind == b'1' && size == 0 {
                     let link = extended.get("linkpath").map_or(field(&header[157..257]), |link| link.as_slice());
-                    if let Some(first) = place(link) {
-                        let _ = File::open(first)
-                            .and_then(|mut first| write_file(&target, &header, &mut first, None));
+                    match place(link)? {
+                        Some(first) => File::open(first)
+                            .and_then(|mut first| write_file(&target, &header, &mut first, None)),
+                        None => Ok(()),
                     }
-                }
-                0 | b'0' | b'1' | b'7' => {
+                } else {
                     let real_size = text("GNU.sparse.realsize").and_then(|size| size.parse().ok());
-                    let _ = write_file(&target, &header, &mut data, real_size);
+                    write_file(&target, &header, &mut data, real_size)
+                };
+                if matches!(mode, Extraction::Git) {
+                    result.map_err(|error| io::Error::new(error.kind(), format!(
+                        "Cannot extract Git entry {}: {error}", String::from_utf8_lossy(&name)
+                    )))?;
                 }
-                _ => {}
             }
         }
         let left = data.limit();
@@ -126,7 +150,7 @@ fn write_file(target: &Path, header: &[u8; BLOCK], data: &mut impl Read, sparse_
         std::fs::create_dir_all(parent)?;
     }
     let mut options = File::options();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, number(&header[100..108]) as u32 & 0o777);
     let mut file = options.open(target)?;
@@ -281,7 +305,7 @@ mod tests {
     }
 
     fn assert_unpacks(mut archive: &[u8], files: &[(String, Vec<u8>)], into: &Path) {
-        unpack(&mut archive, &|name| files.iter().any(|(wanted, _)| wanted == name), into).unwrap();
+        unpack(&mut archive, Extraction::Requested(&|name| files.iter().any(|(wanted, _)| wanted == name)), into).unwrap();
         for (name, data) in files {
             assert_eq!(&std::fs::read(into.join(name)).unwrap_or_else(|e| panic!("{name}: {e}")), data, "{name}");
         }
@@ -311,11 +335,32 @@ mod tests {
         append_entry(&mut archive, b"dir", b'2', 0o777, 0, b"");
         append_file(&mut archive, "dir/main.tex", 0o644, 0, b"yes");
         finish(&mut archive);
-        unpack(&mut archive.as_slice(), &|name| ["dir", "dir/main.tex"].contains(&name), &inside).unwrap();
+        unpack(&mut archive.as_slice(), Extraction::Requested(&|name| ["dir", "dir/main.tex"].contains(&name)), &inside).unwrap();
         assert_eq!(std::fs::read(inside.join("dir/main.tex")).unwrap(), b"yes");
         assert!(std::fs::symlink_metadata(inside.join("dir")).unwrap().is_dir());
         assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 1);
         assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn git_archive_refuses_a_collision_or_a_missing_regular_file() {
+        let scratch = Scratch::new("history");
+        let tar = scratch.0.join("history.tar");
+        let old = scratch.0.join("old");
+        let second = if cfg!(windows) { "chapter.tex" } else { "Chapter.tex" };
+        let archive = archive_of(&[
+            ("Chapter.tex".into(), b"old".to_vec()),
+            (second.into(), b"unrelated".to_vec()),
+        ]);
+        std::fs::write(&tar, archive).unwrap();
+        let error = crate::unpack_archive(&tar, &old).unwrap_err();
+        assert!(error.to_string().contains(second), "{error}");
+        assert_eq!(std::fs::read(old.join("Chapter.tex")).unwrap(), b"old");
+
+        std::fs::write(&tar, archive_of(&[("../lost.tex".into(), b"missing".to_vec())])).unwrap();
+        let error = crate::unpack_archive(&tar, &old).unwrap_err();
+        assert!(error.to_string().contains("lost.tex"), "{error}");
+        assert!(!scratch.0.join("lost.tex").exists());
     }
 
     /// A name this computer cannot hold (a long decomposed Korean title, as
@@ -340,7 +385,7 @@ mod tests {
         append_entry(&mut archive, b"holes.dat", b'0', 0o644, 0, b"zz\n");
         append_file(&mut archive, "a.tex", 0o644, 0, b"a");
         finish(&mut archive);
-        unpack(&mut archive.as_slice(), &|_| true, &scratch.0).unwrap();
+        unpack(&mut archive.as_slice(), Extraction::Requested(&|_| true), &scratch.0).unwrap();
         assert_eq!(std::fs::read(scratch.0.join("main.tex")).unwrap(), b"main");
         assert_eq!(std::fs::read(scratch.0.join("a.tex")).unwrap(), b"a");
         assert!(std::fs::read(scratch.0.join(&long)).is_err());
@@ -352,11 +397,11 @@ mod tests {
         let scratch = Scratch::new("cut");
         let archive = archive_of(&project());
         for cut in [BLOCK / 2, BLOCK + 3] {
-            assert!(unpack(&mut &archive[..cut], &|_| true, &scratch.0).is_err(), "cut at {cut}");
+            assert!(unpack(&mut &archive[..cut], Extraction::Requested(&|_| true), &scratch.0).is_err(), "cut at {cut}");
         }
         let mut damaged = archive;
         damaged[0] ^= 1;
-        assert!(unpack(&mut damaged.as_slice(), &|_| true, &scratch.0).is_err());
+        assert!(unpack(&mut damaged.as_slice(), Extraction::Requested(&|_| true), &scratch.0).is_err());
     }
 
     /// Both directions against the tar a Linux device runs, in each format
