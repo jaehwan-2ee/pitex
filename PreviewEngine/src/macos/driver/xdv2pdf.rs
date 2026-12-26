@@ -1832,6 +1832,21 @@ unsafe extern "C" fn skip_value(
     mut p: *const ::core::ffi::c_char,
     mut end: *const ::core::ffi::c_char,
 ) -> *const ::core::ffi::c_char {
+    thread_local! {
+        static DEPTH: ::core::cell::Cell<u32> = const { ::core::cell::Cell::new(0) };
+    }
+    struct DepthGuard;
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            DEPTH.with(|d| d.set(d.get() - 1));
+        }
+    }
+    let depth = DEPTH.with(|d| d.get());
+    if depth >= 256 {
+        return end;
+    }
+    DEPTH.with(|d| d.set(depth + 1));
+    let _guard = DepthGuard;
     p = skip_ws(p, end);
     if p >= end {
         return p;
@@ -6177,8 +6192,8 @@ pub unsafe extern "C" fn xdv2pdf_write(
     pdf_document::Document::info_body(c,o_0);
     pbuf_puts(o_0,b">>\0".as_ptr().cast());
     pdfw_end((*c).pw);
-    pdf_document::Document::finish_version(c);
     }
+    pdf_document::Document::finish_version(c);
     pdfw_finish((*c).pw, catalog, if omit_info {0}else{info});
     // Draft output typesets but leaves the displayed PDF unchanged.
     let draft = (*(*c).document).backend.integer("pdfdraftmode") > 0;
@@ -6227,5 +6242,111 @@ pub unsafe extern "C" fn xdv2pdf_write(
     } else {
         1 as ::core::ffi::c_int
     };
+}
+
+#[cfg(test)]
+mod r14_tests {
+    use super::*;
+
+    #[test]
+    fn skip_value_caps_nested_arrays_and_dicts_without_stack_overflow() {
+        unsafe {
+            let deep_arr = vec![b'['; 200_000];
+            let p = deep_arr.as_ptr().cast::<::core::ffi::c_char>();
+            let end = p.add(deep_arr.len());
+            assert_eq!(skip_value(p, end), end);
+
+            let deep_dict = "<<".repeat(100_000);
+            let p = deep_dict.as_ptr().cast::<::core::ffi::c_char>();
+            let end = p.add(deep_dict.len());
+            assert_eq!(skip_value(p, end), end);
+
+            let normal = b"[1 << /A [2] >>] tail";
+            let p = normal.as_ptr().cast::<::core::ffi::c_char>();
+            let end = p.add(normal.len());
+            let after = skip_value(p, end);
+            assert_eq!(after.offset_from(p), 16);
+        }
+    }
+
+    #[test]
+    fn omit_info_dict_still_raises_pdf_version_and_warns() {
+        extern "C" {
+            fn xdv_index_new() -> *mut xdv_index;
+            fn xdv_index_free(x: *mut xdv_index);
+            fn xdv_index_update(x: *mut xdv_index, data: *const u8, len: size_t);
+        }
+        unsafe {
+            let mut xdv = Vec::new();
+            xdv.extend_from_slice(&[247, 7]);
+            xdv.extend_from_slice(&25400000u32.to_be_bytes());
+            xdv.extend_from_slice(&473628672u32.to_be_bytes());
+            xdv.extend_from_slice(&1000u32.to_be_bytes());
+            xdv.push(0);
+            xdv.push(139);
+            for _ in 0..10 {
+                xdv.extend_from_slice(&0u32.to_be_bytes());
+            }
+            xdv.extend_from_slice(&(-1i32).to_be_bytes());
+            for sp in [
+                "pdf:pitexconfig <</pdfomitinfodict 1>>",
+                "pdf:pitexoutput 1 2 6",
+                "pdf:docview <</Collection <<>>>>",
+            ] {
+                xdv.push(242);
+                xdv.extend_from_slice(&(sp.len() as u32).to_be_bytes());
+                xdv.extend_from_slice(sp.as_bytes());
+            }
+            xdv.push(140);
+
+            let idx = xdv_index_new();
+            xdv_index_update(idx, xdv.as_ptr(), xdv.len());
+            let w = xdv2pdf_new(xdv_resolver {
+                env: ::core::ptr::null_mut(),
+                load: None,
+            });
+            let range = xdv_range {
+                data: xdv.as_ptr(),
+                len: xdv.len(),
+                index: idx,
+                first: 0,
+                count: xdv_index_page_count(idx),
+            };
+            let mut pdf = pbuf {
+                data: ::core::ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            };
+            let mut warn = pbuf {
+                data: ::core::ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            };
+            assert_eq!(
+                xdv2pdf_write(w, &raw const range, 1, &raw mut pdf, &raw mut warn),
+                0
+            );
+            let pdf_bytes = std::slice::from_raw_parts(pdf.data, pdf.len);
+            assert!(
+                pdf_bytes.starts_with(b"%PDF-1.7\n"),
+                "expected raised %PDF-1.7 header, got {:?}",
+                &pdf_bytes[..pdf_bytes.len().min(16)]
+            );
+            assert!(
+                !pdf_bytes.windows(b"/Info ".len()).any(|p| p == b"/Info "),
+                "Info dict should still be omitted when pdfomitinfodict=1"
+            );
+            let warn_text =
+                String::from_utf8_lossy(std::slice::from_raw_parts(warn.data, warn.len));
+            assert!(
+                warn_text.contains("PDF features require version 1.7"),
+                "expected version-raised warning, got {warn_text:?}"
+            );
+            pbuf_free(&raw mut pdf);
+            pbuf_free(&raw mut warn);
+            xdv2pdf_free(w);
+            xdv_index_free(idx);
+        }
+    }
 }
 pub const NULL: *mut ::core::ffi::c_void = __DARWIN_NULL;

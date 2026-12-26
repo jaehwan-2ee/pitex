@@ -33,6 +33,7 @@ authorization from the copyright holders.
 
 // Only opaque XeTeXFontInst / XeTeXFontMgr class construction and method
 // access remain here. Shaping, enumeration, caches and Graphite logic are Rust.
+#include <string>
 #include "tectonic_xetex_layout.h"
 #include "xetex-XeTeXFontInst.h"
 #include "xetex-XeTeXFontMgr.h"
@@ -76,7 +77,11 @@ const char *getGlyphName(XeTeXFont font, uint16_t glyph, int *length) { return r
 float ttxl_font_units_to_points(XeTeXFont font, float value) { return reinterpret_cast<XeTeXFontInst *>(font)->unitsToPoints(value); }
 float ttxl_font_points_to_units(XeTeXFont font, float value) { return reinterpret_cast<XeTeXFontInst *>(font)->pointsToUnits(value); }
 float ttxl_font_get_point_size(XeTeXFont font) { return reinterpret_cast<XeTeXFontInst *>(font)->getPointSize(); }
-const char *ttxl_platfont_get_desc(PlatformFontRef ref) { return XeTeXFontMgr::GetFontManager()->getPlatformFontDesc(ref).c_str(); }
+const char *ttxl_platfont_get_desc(PlatformFontRef ref) {
+    thread_local std::string desc;
+    desc = XeTeXFontMgr::GetFontManager()->getPlatformFontDesc(ref);
+    return desc.c_str();
+}
 
 extern "C" {
 hb_font_t *pitex_font_hb(XeTeXFont font) { return reinterpret_cast<XeTeXFontInst *>(font)->getHbFont(); }

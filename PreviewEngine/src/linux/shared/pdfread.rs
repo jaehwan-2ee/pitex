@@ -2124,37 +2124,36 @@ unsafe extern "C" fn reconstruct(mut d: *mut pr_doc) -> bool {
         }
         i = i.wrapping_add(1);
     }
-    let mut i_0: size_t = (*d).len;
+    let Some(mut i_0) = (*d).len.checked_sub(7 as size_t) else {
+        return false_0 != 0;
+    };
     loop {
-        let fresh2 = i_0;
-        i_0 = i_0.wrapping_sub(1);
-        if !(fresh2 > 7 as size_t) {
-            break;
-        }
-        if !(memcmp(
+        if memcmp(
             (*d).data.offset(i_0 as isize) as *const ::core::ffi::c_void,
             b"trailer\0" as *const u8 as *const ::core::ffi::c_char
                 as *const ::core::ffi::c_void,
             7 as size_t,
-        ) == 0 as ::core::ffi::c_int)
+        ) == 0 as ::core::ffi::c_int
         {
-            continue;
+            let mut lx: lexer = lexer {
+                p: (*d).data,
+                pos: i_0.wrapping_add(7 as size_t),
+                len: (*d).len,
+            };
+            let mut t: *mut pr_obj = parse_obj(d, &raw mut lx, 0 as ::core::ffi::c_int);
+            if (*t).type_0 as ::core::ffi::c_uint
+                == PR_DICT as ::core::ffi::c_int as ::core::ffi::c_uint
+                && !pr_dict_raw(t, b"Root\0" as *const u8 as *const ::core::ffi::c_char)
+                    .is_null()
+            {
+                (*d).trailer = t;
+                break;
+            }
         }
-        let mut lx: lexer = lexer {
-            p: (*d).data,
-            pos: i_0.wrapping_add(7 as size_t),
-            len: (*d).len,
-        };
-        let mut t: *mut pr_obj = parse_obj(d, &raw mut lx, 0 as ::core::ffi::c_int);
-        if !((*t).type_0 as ::core::ffi::c_uint
-            == PR_DICT as ::core::ffi::c_int as ::core::ffi::c_uint
-            && !pr_dict_raw(t, b"Root\0" as *const u8 as *const ::core::ffi::c_char)
-                .is_null())
-        {
-            continue;
+        if i_0 == 0 as size_t {
+            break;
         }
-        (*d).trailer = t;
-        break;
+        i_0 = i_0.wrapping_sub(1);
     }
     if (*d).trailer.is_null() {
         let mut n: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
@@ -2232,7 +2231,7 @@ pub unsafe extern "C" fn pr_open(
     mut data: *const ::core::ffi::c_uchar,
     mut len: size_t,
 ) -> *mut pr_doc {
-    if data.is_null() || len < 8 as size_t {
+    if data.is_null() || len < 9 as size_t {
         return ::core::ptr::null_mut::<pr_doc>();
     }
     let mut d: *mut pr_doc = calloc(
@@ -2721,4 +2720,44 @@ pub unsafe extern "C" fn pr_version(doc:*mut pr_doc)->i32 {
     let root=pr_get(doc,(*doc).trailer,b"Root\0".as_ptr().cast());let value=pr_get(doc,root,b"Version\0".as_ptr().cast());
     if !value.is_null()&&(*value).type_0==PR_NAME {let bytes=std::slice::from_raw_parts((*value).u.str_0.s.cast::<u8>(),(*value).u.str_0.len);if bytes.len()>=3&&bytes[0].is_ascii_digit()&&bytes[1]==b'.'&&bytes[2].is_ascii_digit(){version=version.max((bytes[0]-b'0') as i32*10+(bytes[2]-b'0') as i32);}}
     version
+}
+
+#[cfg(test)]
+mod r14_tests {
+    use super::*;
+
+    #[test]
+    fn pr_open_handles_short_and_8_byte_pdfs_without_underflow() {
+        unsafe {
+            let sample = b"%PDF-1.7\n";
+            for len in 0..=sample.len() {
+                let doc = pr_open(sample.as_ptr(), len);
+                assert!(doc.is_null(), "expected null for {len}-byte PDF");
+            }
+        }
+    }
+
+    #[test]
+    fn reconstruct_trailer_scan_stays_in_bounds() {
+        unsafe {
+            let short = b"trailer";
+            for len in 0..=short.len() {
+                let d = calloc(1, ::core::mem::size_of::<pr_doc>()) as *mut pr_doc;
+                assert!(!d.is_null());
+                (*d).data = short.as_ptr();
+                (*d).len = len;
+                (*d).resolve_budget = 256;
+                assert!(!reconstruct(d));
+                pr_close(d);
+            }
+
+            let trailing_only = b"%PDF-1.7\ntrailer";
+            assert!(pr_open(trailing_only.as_ptr(), trailing_only.len()).is_null());
+
+            let recoverable = b"%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 0/Kids[]>>endobj\ntrailer<</Root 1 0 R>>";
+            let doc = pr_open(recoverable.as_ptr(), recoverable.len());
+            assert!(!doc.is_null());
+            pr_close(doc);
+        }
+    }
 }

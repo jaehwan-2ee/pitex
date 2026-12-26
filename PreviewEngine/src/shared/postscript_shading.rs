@@ -12,7 +12,14 @@ pub struct Shading {
     pub objects: Vec<Object>,
     pub root: usize,
 }
+const MAX_SHADING_DEPTH: usize = 256;
 fn pdf(value: &Value, vm: &vm::Vm) -> Result<String, String> {
+    pdf_depth(value, vm, 0)
+}
+fn pdf_depth(value: &Value, vm: &vm::Vm, depth: usize) -> Result<String, String> {
+    if depth > MAX_SHADING_DEPTH {
+        return Err("limitcheck: PDF shading recursion".into());
+    }
     vm.read(value)?;
     Ok(match value {
         Value::Number(n) if n.is_finite() => { let mut text=format!("{n:.10}");while text.ends_with('0'){text.pop();}if text.ends_with('.'){text.pop();}if text=="-0"{text="0".into();}text },
@@ -40,7 +47,7 @@ fn pdf(value: &Value, vm: &vm::Vm) -> Result<String, String> {
             array
                 .borrow()
                 .iter()
-                .map(|v| pdf(v, vm))
+                .map(|v| pdf_depth(v, vm, depth + 1))
                 .collect::<Result<Vec<_>, _>>()?
                 .join(" ")
         ),
@@ -50,8 +57,8 @@ fn pdf(value: &Value, vm: &vm::Vm) -> Result<String, String> {
                 .iter()
                 .map(|(k, v)| Ok(format!(
                     "{} {}",
-                    pdf(&Value::Name(k.clone()), vm)?,
-                    pdf(v, vm)?
+                    pdf_depth(&Value::Name(k.clone()), vm, depth + 1)?,
+                    pdf_depth(v, vm, depth + 1)?
                 )))
                 .collect::<Result<Vec<_>, String>>()?
                 .join(" ")
@@ -88,6 +95,12 @@ fn entries(dict: &BTreeMap<String, Value>, keys: &[&str], vm: &vm::Vm) -> Result
     Ok(out)
 }
 pub(super) fn function(value: &Value, objects: &mut Vec<Object>, vm: &vm::Vm) -> Result<String, String> {
+    function_depth(value, objects, vm, 0)
+}
+fn function_depth(value: &Value, objects: &mut Vec<Object>, vm: &vm::Vm, depth: usize) -> Result<String, String> {
+    if depth > MAX_SHADING_DEPTH {
+        return Err("limitcheck: shading function recursion".into());
+    }
     vm.read(value)?;
     if let Value::Array(array) = value {
         return Ok(format!(
@@ -95,7 +108,7 @@ pub(super) fn function(value: &Value, objects: &mut Vec<Object>, vm: &vm::Vm) ->
             array
                 .borrow()
                 .iter()
-                .map(|v| function(v, objects, vm))
+                .map(|v| function_depth(v, objects, vm, depth + 1))
                 .collect::<Result<Vec<_>, _>>()?
                 .join(" ")
         ));
@@ -130,7 +143,7 @@ pub(super) fn function(value: &Value, objects: &mut Vec<Object>, vm: &vm::Vm) ->
         vm,
     )?;
     if let Some(children) = dict.get("Functions") {
-        body += &format!("/Functions {} ", function(children, objects, vm)?);
+        body += &format!("/Functions {} ", function_depth(children, objects, vm, depth + 1)?);
     }
     let data = if kind == 0 || kind == 4 {
         Some(source(
@@ -143,9 +156,6 @@ pub(super) fn function(value: &Value, objects: &mut Vec<Object>, vm: &vm::Vm) ->
     };
     Ok(add(objects, body, data))
 }
-fn colorspace(value:&Value,objects:&mut Vec<Object>,interpreter:&mut Interpreter)->Result<String,String>{
-    let space=interpreter.color_space(value)?;interpreter.color_pdf(&space,objects)
-}
 impl Interpreter {
     pub fn shading_resources(&self) -> Vec<Shading> {
         self.shadings.clone()
@@ -155,56 +165,73 @@ impl Interpreter {
             return Err("typecheck: shfill".into());
         };
         self.vm.read(&Value::Dict(dict.clone()))?;
-        let dict = dict.borrow();
-        let kind = dict
-            .get("ShadingType")
-            .ok_or("undefined: ShadingType")?
-            .number()? as i32;
-        if !(1..=7).contains(&kind) {
-            return Err("rangecheck: ShadingType".into());
-        }
+        let (kind, mut body, color_space_value, function_value, data_source_value) = {
+            let dict = dict.borrow();
+            let kind = dict
+                .get("ShadingType")
+                .ok_or("undefined: ShadingType")?
+                .number()? as i32;
+            if !(1..=7).contains(&kind) {
+                return Err("rangecheck: ShadingType".into());
+            }
+            let body = entries(
+                &dict,
+                &[
+                    "ShadingType",
+                    "BBox",
+                    "Background",
+                    "AntiAlias",
+                    "Coords",
+                    "Domain",
+                    "Matrix",
+                    "Extend",
+                    "BitsPerCoordinate",
+                    "BitsPerComponent",
+                    "BitsPerFlag",
+                    "Decode",
+                    "VerticesPerRow",
+                ],
+                &self.vm,
+            )?;
+            let color_space_value = dict
+                .get("ColorSpace")
+                .ok_or("undefined: shading ColorSpace")?
+                .clone();
+            let function_value = dict.get("Function").cloned();
+            let data_source_value = if kind >= 4 {
+                Some(
+                    dict.get("DataSource")
+                        .ok_or("undefined: mesh DataSource")?
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            (
+                kind,
+                body,
+                color_space_value,
+                function_value,
+                data_source_value,
+            )
+        };
         let mut objects = Vec::new();
-        let mut body = entries(
-            &dict,
-            &[
-                "ShadingType",
-                "BBox",
-                "Background",
-                "AntiAlias",
-                "Coords",
-                "Domain",
-                "Matrix",
-                "Extend",
-                "BitsPerCoordinate",
-                "BitsPerComponent",
-                "BitsPerFlag",
-                "Decode",
-                "VerticesPerRow",
-            ],
-            &self.vm,
-        )?;
-        body += &format!(
-            "/ColorSpace {} ",
-            colorspace(
-                dict.get("ColorSpace")
-                    .ok_or("undefined: shading ColorSpace")?,
-                &mut objects,
-                self
-            )?
-        );
-        if let Some(value) = dict.get("Function") {
-            let space=self.color_space(dict.get("ColorSpace").unwrap())?;
-            let normalized=self.normalized_color_function(value,&space,&mut objects)?;
-            let reference=if let Some(reference)=normalized{reference}else{function(value,&mut objects,&self.vm)?};
-            body += &format!("/Function {} ",reference);
+        let space = self.color_space(&color_space_value)?;
+        let space_pdf = self.color_pdf(&space, &mut objects)?;
+        body += &format!("/ColorSpace {space_pdf} ");
+        if let Some(value) = function_value {
+            let normalized = self.normalized_color_function(&value, &space, &mut objects)?;
+            let reference = if let Some(reference) = normalized {
+                reference
+            } else {
+                function(&value, &mut objects, &self.vm)?
+            };
+            body += &format!("/Function {} ", reference);
         } else if kind <= 3 {
             return Err("undefined: shading Function".into());
         }
-        let data = if kind >= 4 {
-            Some(source(
-                dict.get("DataSource").ok_or("undefined: mesh DataSource")?,
-                &self.vm,
-            )?)
+        let data = if let Some(value) = data_source_value {
+            Some(source(&value, &self.vm)?)
         } else {
             None
         };
@@ -268,5 +295,36 @@ mod tests {
         assert!(resources[0].objects[1]
             .dictionary
             .contains("/Function @@0@@"));
+    }
+    #[test]
+    fn shfill_separation_tint_mutating_shading_dict_does_not_panic() {
+        let mut i = Interpreter::new();
+        let output = i.special(
+            "ps: << /ShadingType 2 /ColorSpace [/Separation /Ink /DeviceGray { /x 1 def }] /Coords [0 0 10 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> dup begin shfill end",
+            0.,
+            0.,
+            |_| None,
+        ).unwrap().unwrap();
+        assert!(output.contains("/PSTshade0 sh"));
+    }
+    #[test]
+    fn shfill_cyclic_matrix_and_function_return_limitcheck() {
+        let mut i = Interpreter::new();
+        let err = i.special(
+            "pst: /a 1 array def a 0 a put << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 10 0] /Matrix a /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> shfill",
+            0.,
+            0.,
+            |_| None,
+        ).unwrap_err();
+        assert!(err.contains("limitcheck"), "{err}");
+
+        let mut i = Interpreter::new();
+        let err = i.special(
+            "pst: /f << /FunctionType 3 /Domain [0 1] /Bounds [] /Encode [0 1] >> def f /Functions [f] put << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 10 0] /Function f >> shfill",
+            0.,
+            0.,
+            |_| None,
+        ).unwrap_err();
+        assert!(err.contains("limitcheck"), "{err}");
     }
 }
