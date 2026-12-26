@@ -23,7 +23,21 @@ enum Value {
     Name(String),
 }
 
+const MAX_STYLE_NESTING: usize = 256;
+
 fn tokens(s: &str, i: &mut usize, nested: bool) -> Result<Vec<Token>, String> {
+    tokens_depth(s, i, nested, 0)
+}
+
+fn tokens_depth(
+    s: &str,
+    i: &mut usize,
+    nested: bool,
+    depth: usize,
+) -> Result<Vec<Token>, String> {
+    if depth > MAX_STYLE_NESTING {
+        return Err("Bibliography style nesting limit exceeded".into());
+    }
     let mut out = Vec::new();
     while *i < s.len() {
         let c = s.as_bytes()[*i];
@@ -46,7 +60,7 @@ fn tokens(s: &str, i: &mut usize, nested: bool) -> Result<Vec<Token>, String> {
         }
         if c == b'{' {
             *i += 1;
-            out.push(Token::Block(tokens(s, i, true)?));
+            out.push(Token::Block(tokens_depth(s, i, true, depth + 1)?));
             continue;
         }
         if c == b'"' {
@@ -1072,5 +1086,12 @@ mod tests {
         assert_eq!(format_name(names, 4, abbrv).unwrap(), "{\\'{E}}.~Zola");
         assert_eq!(format_name(names, 1, plain).unwrap(), "Ming-Wei Chang");
         assert_eq!(format_name(names, 3, plain).unwrap(), "Hyun~Woo Kim");
+    }
+    #[test]
+    fn deeply_nested_style_blocks_return_error() {
+        let deep = "{".repeat(50_000);
+        let err = render(&deep, &[]).unwrap_err();
+        assert!(err.contains("nesting limit"), "{err}");
+        assert!(macros(&deep).is_empty());
     }
 }

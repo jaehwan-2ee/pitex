@@ -328,58 +328,66 @@ pub unsafe extern "C" fn countScripts(font: Handle) -> u32 {
 pub unsafe extern "C" fn getIndScript(font: Handle, index: u32) -> u32 {
     scripts(font).get(index as usize).copied().unwrap_or(0)
 }
-#[no_mangle]
-pub unsafe extern "C" fn countLanguages(font: Handle, script: u32) -> u32 {
-    let face = face(font);
-    if let Some(index) = scripts(font).iter().position(|tag| *tag == script) {
-        [GSUB, GPOS]
-            .iter()
-            .map(|table| {
+unsafe fn count_languages_for_face(face: Handle, script: u32) -> u32 {
+    [GSUB, GPOS]
+        .iter()
+        .map(|&table| {
+            let mut script_index = 0;
+            if hb_ot_layout_table_find_script(face, table, script, &mut script_index) != 0 {
                 hb_ot_layout_script_get_language_tags(
                     face,
-                    *table,
-                    index as u32,
+                    table,
+                    script_index,
                     0,
                     ptr::null_mut(),
                     ptr::null_mut(),
                 )
-            })
-            .sum()
-    } else {
-        0
-    }
+            } else {
+                0
+            }
+        })
+        .sum()
 }
-#[no_mangle]
-pub unsafe extern "C" fn getIndLanguage(font: Handle, script: u32, index: u32) -> u32 {
-    let face = face(font);
-    if let Some(script) = scripts(font).iter().position(|tag| *tag == script) {
-        for table in [GSUB, GPOS] {
+unsafe fn ind_language_for_face(face: Handle, script: u32, index: u32) -> u32 {
+    let mut remaining = index;
+    for table in [GSUB, GPOS] {
+        let mut script_index = 0;
+        if hb_ot_layout_table_find_script(face, table, script, &mut script_index) != 0 {
             let mut count = hb_ot_layout_script_get_language_tags(
                 face,
                 table,
-                script as u32,
+                script_index,
                 0,
                 ptr::null_mut(),
                 ptr::null_mut(),
             );
-            let mut tags = vec![0; count as usize];
-            hb_ot_layout_script_get_language_tags(
-                face,
-                table,
-                script as u32,
-                0,
-                &mut count,
-                tags.as_mut_ptr(),
-            );
-            if let Some(value) = tags.get(index as usize) {
-                return *value;
+            if remaining < count {
+                let mut tags = vec![0; count as usize];
+                hb_ot_layout_script_get_language_tags(
+                    face,
+                    table,
+                    script_index,
+                    0,
+                    &mut count,
+                    tags.as_mut_ptr(),
+                );
+                tags.truncate(count as usize);
+                return tags.get(remaining as usize).copied().unwrap_or(0);
             }
+            remaining -= count;
         }
     }
     0
 }
-unsafe fn features(font: Handle, script: u32, language: u32) -> Vec<u32> {
-    let face = face(font);
+#[no_mangle]
+pub unsafe extern "C" fn countLanguages(font: Handle, script: u32) -> u32 {
+    count_languages_for_face(face(font), script)
+}
+#[no_mangle]
+pub unsafe extern "C" fn getIndLanguage(font: Handle, script: u32, index: u32) -> u32 {
+    ind_language_for_face(face(font), script, index)
+}
+unsafe fn features_for_face(face: Handle, script: u32, language: u32) -> Vec<u32> {
     let mut result = Vec::new();
     for table in [GSUB, GPOS] {
         let (mut script_index, mut language_index) = (0, 0);
@@ -418,6 +426,9 @@ unsafe fn features(font: Handle, script: u32, language: u32) -> Vec<u32> {
         }
     }
     result
+}
+unsafe fn features(font: Handle, script: u32, language: u32) -> Vec<u32> {
+    features_for_face(face(font), script, language)
 }
 #[no_mangle]
 pub unsafe extern "C" fn countFeatures(font: Handle, script: u32, language: u32) -> u32 {
@@ -1023,4 +1034,197 @@ pub unsafe extern "C" fn findNextGraphiteBreak() -> i32 {
     }
     GR_PREVIOUS = gr_seg_last_slot(GR_SEGMENT);
     GR_TEXT_LENGTH
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" {
+        fn hb_blob_create(
+            data: *const c_char,
+            length: u32,
+            mode: u32,
+            user_data: Handle,
+            destroy: Option<unsafe extern "C" fn(Handle)>,
+        ) -> Handle;
+        fn hb_blob_destroy(blob: Handle);
+        fn hb_face_create(blob: Handle, index: u32) -> Handle;
+        fn hb_face_destroy(face: Handle);
+    }
+
+    fn tag(bytes: &[u8; 4]) -> u32 {
+        u32::from_be_bytes(*bytes)
+    }
+
+    /// Build a minimal OpenType GSUB/GPOS table with the given `(script, &[(lang, &[feature_idx])])`
+    /// entries (scripts and languages must be sorted ascending by tag) and `feature_tags`.
+    fn build_ot_table(
+        scripts: &[(&[u8; 4], &[(&[u8; 4], &[u16])])],
+        feature_tags: &[&[u8; 4]],
+    ) -> Vec<u8> {
+        let mut script_list = Vec::new();
+        script_list.extend((scripts.len() as u16).to_be_bytes());
+        let mut script_bodies = Vec::new();
+        let header_size = 2 + 6 * scripts.len();
+        for &(script_tag, langs) in scripts {
+            let script_offset = (header_size + script_bodies.len()) as u16;
+            script_list.extend(script_tag);
+            script_list.extend(script_offset.to_be_bytes());
+            // Script table: defaultLangSysOffset = 0, langSysCount, records, LangSys bodies.
+            let mut body = Vec::new();
+            body.extend(0u16.to_be_bytes());
+            body.extend((langs.len() as u16).to_be_bytes());
+            let mut lang_bodies = Vec::new();
+            let lang_hdr_size = 4 + 6 * langs.len();
+            for &(lang_tag, feats) in langs {
+                let lang_off = (lang_hdr_size + lang_bodies.len()) as u16;
+                body.extend(lang_tag);
+                body.extend(lang_off.to_be_bytes());
+                lang_bodies.extend(0u16.to_be_bytes()); // lookupOrderOffset
+                lang_bodies.extend(0xFFFFu16.to_be_bytes()); // requiredFeatureIndex
+                lang_bodies.extend((feats.len() as u16).to_be_bytes());
+                for &f in feats {
+                    lang_bodies.extend(f.to_be_bytes());
+                }
+            }
+            body.extend(lang_bodies);
+            script_bodies.extend(body);
+        }
+        script_list.extend(script_bodies);
+
+        let mut feature_list = Vec::new();
+        feature_list.extend((feature_tags.len() as u16).to_be_bytes());
+        let feat_table_offset = (2 + 6 * feature_tags.len()) as u16;
+        for &ftag in feature_tags {
+            feature_list.extend(ftag);
+            feature_list.extend(feat_table_offset.to_be_bytes());
+        }
+        feature_list.extend([0u8; 4]); // shared empty Feature table
+
+        let lookup_list = [0u8, 0u8];
+        let script_list_off = 10u16;
+        let feature_list_off = script_list_off + script_list.len() as u16;
+        let lookup_list_off = feature_list_off + feature_list.len() as u16;
+        let mut table = Vec::new();
+        table.extend(1u16.to_be_bytes());
+        table.extend(0u16.to_be_bytes());
+        table.extend(script_list_off.to_be_bytes());
+        table.extend(feature_list_off.to_be_bytes());
+        table.extend(lookup_list_off.to_be_bytes());
+        table.extend(script_list);
+        table.extend(feature_list);
+        table.extend(lookup_list);
+        table
+    }
+
+    fn build_sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut sorted: Vec<_> = tables.iter().collect();
+        sorted.sort_by_key(|(t, _)| *t);
+        let mut out = vec![0, 1, 0, 0];
+        out.extend((sorted.len() as u16).to_be_bytes());
+        out.extend([0; 6]);
+        let mut offset = 12 + 16 * sorted.len();
+        for (tag_bytes, data) in &sorted {
+            out.extend(*tag_bytes);
+            out.extend([0; 4]);
+            out.extend((offset as u32).to_be_bytes());
+            out.extend((data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &sorted {
+            out.extend(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn languages_resolve_script_per_table_and_index_across_gsub_and_gpos() {
+        // GSUB: cyrl (index 0) -> [SRB ], latn (index 1) -> [TRK ]
+        // GPOS: cyrl (index 0) -> [BGR , MKD ], grek (index 1, GPOS-only) -> [PGR ], latn (index 2) -> [DEU , FRA ]
+        let gsub = build_ot_table(
+            &[
+                (b"cyrl", &[(b"SRB ", &[0])]),
+                (b"latn", &[(b"TRK ", &[0])]),
+            ],
+            &[b"liga"],
+        );
+        let gpos = build_ot_table(
+            &[
+                (b"cyrl", &[(b"BGR ", &[0]), (b"MKD ", &[0])]),
+                (b"grek", &[(b"PGR ", &[0])]),
+                (b"latn", &[(b"DEU ", &[0]), (b"FRA ", &[0])]),
+            ],
+            &[b"kern"],
+        );
+        let sfnt = build_sfnt(&[(b"GSUB", gsub), (b"GPOS", gpos), (b"head", vec![0; 54])]);
+        unsafe {
+            let blob = hb_blob_create(sfnt.as_ptr().cast(), sfnt.len() as u32, 0, ptr::null_mut(), None);
+            assert!(!blob.is_null());
+            let face = hb_face_create(blob, 0);
+            assert!(!face.is_null());
+
+            // latn is index 1 in GSUB but index 2 in GPOS!
+            assert_eq!(count_languages_for_face(face, tag(b"latn")), 3);
+            assert_eq!(ind_language_for_face(face, tag(b"latn"), 0), tag(b"TRK "));
+            assert_eq!(ind_language_for_face(face, tag(b"latn"), 1), tag(b"DEU "));
+            assert_eq!(ind_language_for_face(face, tag(b"latn"), 2), tag(b"FRA "));
+            assert_eq!(ind_language_for_face(face, tag(b"latn"), 3), 0);
+
+            // cyrl has 1 GSUB language and 2 GPOS languages.
+            assert_eq!(count_languages_for_face(face, tag(b"cyrl")), 3);
+            assert_eq!(ind_language_for_face(face, tag(b"cyrl"), 0), tag(b"SRB "));
+            assert_eq!(ind_language_for_face(face, tag(b"cyrl"), 1), tag(b"BGR "));
+            assert_eq!(ind_language_for_face(face, tag(b"cyrl"), 2), tag(b"MKD "));
+            assert_eq!(ind_language_for_face(face, tag(b"cyrl"), 3), 0);
+
+            // grek exists only in GPOS.
+            assert_eq!(count_languages_for_face(face, tag(b"grek")), 1);
+            assert_eq!(ind_language_for_face(face, tag(b"grek"), 0), tag(b"PGR "));
+            assert_eq!(ind_language_for_face(face, tag(b"grek"), 1), 0);
+
+            // Unknown script returns 0.
+            assert_eq!(count_languages_for_face(face, tag(b"arab")), 0);
+            assert_eq!(ind_language_for_face(face, tag(b"arab"), 0), 0);
+
+            // Verify features_for_face also resolves per table (GSUB + GPOS).
+            assert_eq!(features_for_face(face, tag(b"latn"), tag(b"TRK ")), vec![tag(b"liga")]);
+            assert_eq!(features_for_face(face, tag(b"latn"), tag(b"DEU ")), vec![tag(b"kern")]);
+            assert_eq!(features_for_face(face, tag(b"grek"), tag(b"PGR ")), vec![tag(b"kern")]);
+
+            hb_face_destroy(face);
+            hb_blob_destroy(blob);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn platfont_desc_returns_live_pointer_for_heap_allocated_path() {
+        extern "C" {
+            fn FcPatternCreate() -> Handle;
+            fn FcPatternAddString(pattern: Handle, object: *const c_char, value: *const u8) -> i32;
+            fn FcPatternDestroy(pattern: Handle);
+            fn ttxl_platfont_get_desc(ref_: Handle) -> *const c_char;
+        }
+        let long_path = "/usr/share/fonts/pitex-r14l32-non-sso-verification-directory/sub/TestFont-Regular.otf";
+        assert!(long_path.len() > 64);
+        unsafe {
+            let pat = FcPatternCreate();
+            assert!(!pat.is_null());
+            let mut c_path = long_path.as_bytes().to_vec();
+            c_path.push(0);
+            assert_ne!(FcPatternAddString(pat, b"file\0".as_ptr().cast(), c_path.as_ptr()), 0);
+            let ptr = ttxl_platfont_get_desc(pat);
+            assert!(!ptr.is_null());
+            // Churn same-sized heap allocations to expose any use-after-free of a temporary std::string.
+            let churn: Vec<Vec<u8>> = (0..64).map(|i| vec![0xA5u8 ^ (i as u8); long_path.len() + 1]).collect();
+            let desc = CStr::from_ptr(ptr).to_str().expect("valid UTF-8 desc");
+            assert_eq!(desc, long_path);
+            drop(churn);
+            FcPatternDestroy(pat);
+        }
+    }
 }

@@ -774,6 +774,7 @@ unsafe extern "C" fn find_on_disk(
     mut name: *const ::core::ffi::c_char,
     mut exts: *const *const ::core::ffi::c_char,
     mut buf: *mut ::core::ffi::c_char,
+    mut kind: xdv_res_kind,
 ) -> *const ::core::ffi::c_char {
     let mut st: stat = stat {
         st_dev: 0,
@@ -807,6 +808,37 @@ unsafe extern "C" fn find_on_disk(
         st_lspare: 0,
         st_qspare: [0; 2],
     };
+    if kind as ::core::ffi::c_uint
+        == RES_IMAGE as ::core::ffi::c_int as ::core::ffi::c_uint
+        && *name.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_int != '/' as i32
+    {
+        let base_bytes = std::ffi::CStr::from_ptr(name).to_bytes();
+        let mut i_pre: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+        while !(*exts.offset(i_pre as isize)).is_null() {
+            let ext_bytes = std::ffi::CStr::from_ptr(*exts.offset(i_pre as isize)).to_bytes();
+            let candidate = [base_bytes, ext_bytes].concat();
+            if let Ok(c_cand) = std::ffi::CString::new(candidate) {
+                if let Some(found) = crate::xetex_common_texlive_provider::texlive_user_file_before_cwd(
+                    &c_cand,
+                    Some("tex"),
+                ) {
+                    use std::os::unix::ffi::OsStrExt;
+                    if std::path::Path::new(std::ffi::OsStr::from_bytes(found.as_bytes())).is_file() {
+                        let written = snprintf(
+                            buf as *mut ::core::ffi::c_char,
+                            PATH_MAX as size_t,
+                            b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+                            found.as_ptr(),
+                        );
+                        if pitex_preview_engine::c_printf_fits(written, PATH_MAX as usize) {
+                            return buf as *const ::core::ffi::c_char;
+                        }
+                    }
+                }
+            }
+            i_pre += 1;
+        }
+    }
     let mut i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     while !(*exts.offset(i as isize)).is_null() {
         if !(snprintf(
@@ -839,9 +871,14 @@ unsafe extern "C" fn find_on_disk(
             *exts.offset(i_0 as isize),
         ) >= ::core::mem::size_of::<[::core::ffi::c_char; 1024]>() as ::core::ffi::c_int)
         {
-            let found = crate::xetex_common_texlive_provider::texlive_search(
-                std::ffi::CStr::from_ptr(&raw const tmp as *const ::core::ffi::c_char),
-            );
+            let tmp_cstr = std::ffi::CStr::from_ptr(&raw const tmp as *const ::core::ffi::c_char);
+            let found = crate::xetex_common_texlive_provider::texlive_search(tmp_cstr)
+                .or_else(|| {
+                    (kind as ::core::ffi::c_uint
+                        == RES_IMAGE as ::core::ffi::c_int as ::core::ffi::c_uint)
+                        .then(|| crate::xetex_common_texlive_provider::texlive_search_tex(tmp_cstr))
+                        .flatten()
+                });
             let mut p: *const ::core::ffi::c_char = found
                 .as_ref()
                 .map_or(::core::ptr::null(), |found| found.as_ptr());
@@ -964,7 +1001,7 @@ unsafe extern "C" fn resolve(
     }
     let mut buf: [::core::ffi::c_char; 1024] = [0; 1024];
     let mut path: *const ::core::ffi::c_char =
-        find_on_disk(name, exts, &raw mut buf as *mut ::core::ffi::c_char);
+        find_on_disk(name, exts, &raw mut buf as *mut ::core::ffi::c_char, kind);
     let mut data: *mut tbuf = if !path.is_null() {
         tbuf_read_file(path)
     } else {
@@ -2495,8 +2532,7 @@ unsafe extern "C" fn apply_update() {
         // first intermediate page of this one; the adaptive gap starts after it.
         last_publish_cost_ms = 0;
         page_progress.restart(generation_start_ms as i64);
-        was_running = txp_engine_get_status(engine) as ::core::ffi::c_uint
-            == DOC_RUNNING as ::core::ffi::c_int as ::core::ffi::c_uint;
+        was_running = true_0 != 0;
     } else if txp_engine_get_status(engine) as ::core::ffi::c_uint
         == DOC_TERMINATED as ::core::ffi::c_int as ::core::ffi::c_uint
     {
@@ -4228,6 +4264,7 @@ unsafe fn main_0(
             &raw mut fds as *mut pollfd,
             nfds as nfds_t,
             if upd.valid as ::core::ffi::c_int != 0
+                || was_running as ::core::ffi::c_int != 0 && efd < 0 as ::core::ffi::c_int
                 || efd >= 0 as ::core::ffi::c_int && txp_engine_has_buffered_query(engine)
             {
                 0 as ::core::ffi::c_int

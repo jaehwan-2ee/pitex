@@ -766,7 +766,6 @@ jobs:
       PITEX_PACKAGE: ${{ inputs.channel == 'nightly' && 'pitex-nightly' || 'pitex' }}
       PITEX_PROFILE: ${{ inputs.channel == 'nightly' && 'pitex-nightly' || 'pitex' }}
       PITEX_BINARY: ${{ inputs.channel == 'nightly' && 'pitex-nightly' || 'pitex' }}
-      PITEX_UPGRADE_PATTERN: ${{ inputs.channel == 'nightly' && 'Pitex-Nightly-*-ubuntu24.04-amd64.deb' || '*-ubuntu24.04-amd64.deb' }}
     # Proves the deb's AppArmor profile unblocks WebKit's bubblewrap sandbox
     # on a stock ubuntu-24.04 runner (restriction ON). Lives here (not
     # ci.yml) because it consumes the built deb artifacts.
@@ -815,19 +814,41 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -e
+          set -euo pipefail
           echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
           sudo apt-get update -qq
           # The repository's first release has no earlier deb; it still
           # installs this deb so the profile checks below run.
+          rm -rf /tmp/pitex-previous
+          mkdir -p /tmp/pitex-previous
+          PREV_DEB=""
           if [ "$PITEX_CHANNEL" = "nightly" ]; then
-            UPGRADE_TAG="nightly"
+            if gh release download nightly --repo "$GITHUB_REPOSITORY" \
+                --pattern "nightly.json" --dir /tmp/pitex-previous; then
+              PREV_VERSION=$(jq -er '.version | strings | select(length > 0)' /tmp/pitex-previous/nightly.json)
+              if ! [[ "$PREV_VERSION" =~ ^[0-9A-Za-z._+-]+$ ]]; then
+                echo "unexpected version in nightly.json: $PREV_VERSION" >&2
+                exit 1
+              fi
+              PREV_ASSET="Pitex-Nightly-${PREV_VERSION}-ubuntu24.04-amd64.deb"
+              if gh release download nightly --repo "$GITHUB_REPOSITORY" \
+                  --pattern "$PREV_ASSET" --dir /tmp/pitex-previous; then
+                PREV_DEB="/tmp/pitex-previous/$PREV_ASSET"
+              fi
+            fi
           else
-            UPGRADE_TAG=""
+            if gh release download --repo "$GITHUB_REPOSITORY" \
+                --pattern "*-ubuntu24.04-amd64.deb" --dir /tmp/pitex-previous; then
+              set -- /tmp/pitex-previous/*.deb
+              if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+                echo "expected 1 previous stable deb, found $#" >&2
+                exit 1
+              fi
+              PREV_DEB="$1"
+            fi
           fi
-          if gh release download ${UPGRADE_TAG:+$UPGRADE_TAG} --repo "$GITHUB_REPOSITORY" \
-              --pattern "$PITEX_UPGRADE_PATTERN" --dir /tmp/pitex-previous; then
-            sudo apt-get install -y /tmp/pitex-previous/*.deb
+          if [ -n "$PREV_DEB" ] && [ -f "$PREV_DEB" ]; then
+            sudo apt-get install -y "$PREV_DEB"
           else
             echo "::notice::No earlier release; installing this deb without an upgrade."
           fi
@@ -837,8 +858,22 @@ jobs:
           # silently mask a prompt.
           apt-config dump | grep -i 'dpkg::options' || true
           ls /etc/dpkg/dpkg.cfg.d/ || true
-          sudo apt-get install -y "$(readlink -f "$(ls dist/*ubuntu24.04*.deb)")" < /dev/null
+          NEW_DEB="$(readlink -f "$(ls dist/*ubuntu24.04*.deb)")"
+          sudo apt-get install -y --reinstall "$NEW_DEB" < /dev/null
           [ -f "/etc/apparmor.d/$PITEX_PROFILE" ] || { echo "profile missing after upgrade" >&2; exit 1; }
+          # Confirm the candidate deb payload actually unpacked over any
+          # previously installed same-version package.
+          payload=$(mktemp -d)
+          trap 'rm -rf -- "$payload"' EXIT
+          dpkg-deb -x "$NEW_DEB" "$payload"
+          for rel in "usr/bin/$PITEX_BINARY" "etc/apparmor.d/$PITEX_PROFILE"; do
+            want=$(sha256sum "$payload/$rel" | awk '{print $1}')
+            got=$(sha256sum "/$rel" | awk '{print $1}')
+            [ "$want" = "$got" ] || {
+              echo "installed /$rel digest ($got) does not match $NEW_DEB ($want)" >&2
+              exit 1
+            }
+          done
       - name: Confirm the profile loaded
         run: |
           set -e

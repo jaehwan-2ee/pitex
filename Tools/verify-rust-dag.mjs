@@ -4,8 +4,9 @@
 // member's path dependencies match Tools/rust-target-dag.json exactly, that
 // the crate graph is acyclic, that portable crates never reach GUI/system
 // dependencies, and that the `pitex` binary composes only `pitex-shell`.
+import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const TOOL_DIR = dirname(fileURLToPath(import.meta.url));
@@ -19,31 +20,296 @@ function add(violations, code, path, message) {
   violations.push({ code, path: path.replaceAll(sep, '/'), message });
 }
 
-// Minimal TOML-aware-enough dependency scanner: tracks [dependencies],
-// [dev-dependencies], [build-dependencies], and target-scoped
-// [target.'cfg(...)'.dependencies] sections and captures entries
-// of the forms `name = { path = "../x" }`, `name = { version = ... }`, and
-// `name.workspace = true`.
+const DEP_KINDS = new Set(['dependencies', 'dev-dependencies', 'build-dependencies']);
+
+function stripTomlComment(rawLine) {
+  let quote = null;
+  for (let i = 0; i < rawLine.length; i++) {
+    const c = rawLine[i];
+    if (quote === '"') {
+      if (c === '\\') { i++; continue; }
+      if (c === '"') quote = null;
+    } else if (quote === "'") {
+      if (c === "'") quote = null;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '#') {
+      return rawLine.slice(0, i);
+    }
+  }
+  return rawLine;
+}
+
+function parseTomlKeyPath(text) {
+  const parts = [];
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (i >= text.length) break;
+    if (text[i] === '"' || text[i] === "'") {
+      const q = text[i++];
+      let val = '';
+      while (i < text.length && text[i] !== q) {
+        if (q === '"' && text[i] === '\\' && i + 1 < text.length) { val += text[i + 1]; i += 2; }
+        else val += text[i++];
+      }
+      if (text[i] !== q) return null;
+      i++;
+      parts.push(val);
+    } else {
+      const start = i;
+      while (i < text.length && /[A-Za-z0-9_-]/.test(text[i])) i++;
+      if (i === start) return null;
+      parts.push(text.slice(start, i));
+    }
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (i < text.length) {
+      if (text[i] !== '.') return null;
+      i++;
+    }
+  }
+  return parts.length ? parts : null;
+}
+
+function parseTomlStringValue(text) {
+  const s = text.trim();
+  if (s.length < 2) return null;
+  const q = s[0];
+  if (q !== '"' && q !== "'") return null;
+  let val = '';
+  for (let i = 1; i < s.length; i++) {
+    if (q === '"' && s[i] === '\\' && i + 1 < s.length) { val += s[++i]; continue; }
+    if (s[i] === q) return s.slice(i + 1).trim() === '' ? val : null;
+    val += s[i];
+  }
+  return null;
+}
+
+function splitTopLevel(text, delimiter) {
+  const items = [];
+  let start = 0, quote = null, brace = 0, bracket = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote === '"') {
+      if (c === '\\') { i++; continue; }
+      if (c === '"') quote = null;
+    } else if (quote === "'") {
+      if (c === "'") quote = null;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '{') brace++;
+    else if (c === '}') brace--;
+    else if (c === '[') bracket++;
+    else if (c === ']') bracket--;
+    else if (c === delimiter && brace === 0 && bracket === 0) {
+      items.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  items.push(text.slice(start));
+  return items;
+}
+
+function bracketDelta(text) {
+  let quote = null, brace = 0, bracket = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote === '"') {
+      if (c === '\\') { i++; continue; }
+      if (c === '"') quote = null;
+    } else if (quote === "'") {
+      if (c === "'") quote = null;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '{') brace++;
+    else if (c === '}') brace--;
+    else if (c === '[') bracket++;
+    else if (c === ']') bracket--;
+  }
+  return { brace, bracket };
+}
+
+function parseInlineTableFields(valueText) {
+  const s = valueText.trim();
+  if (!s.startsWith('{') || !s.endsWith('}')) return null;
+  const fields = new Map();
+  for (const part of splitTopLevel(s.slice(1, -1), ',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = splitTopLevel(trimmed, '=');
+    if (eq.length < 2) continue;
+    const keyParts = parseTomlKeyPath(eq[0].trim());
+    if (!keyParts || keyParts.length !== 1) continue;
+    const strVal = parseTomlStringValue(eq.slice(1).join('='));
+    if (strVal !== null) fields.set(keyParts[0], strVal);
+  }
+  return fields;
+}
+
+// TOML dependency scanner: parses [dependencies], [dev-dependencies],
+// [build-dependencies], sub-tables ([dependencies.<name>], ...), and
+// target-scoped variants ([target.<cfg>.(dev-|build-)?dependencies(.<name>)?]),
+// including renamed `package = "..."` entries, dotted keys, and multi-line inline tables.
 function parseCargoToml(source) {
-  const sections = { dependencies: [], 'dev-dependencies': [], 'build-dependencies': [], 'target-dependencies': [] };
+  const sections = {
+    dependencies: [],
+    'dev-dependencies': [],
+    'build-dependencies': [],
+    'target-dependencies': [],
+    'target-dev-dependencies': [],
+    'target-build-dependencies': [],
+  };
   let section = null;
+  let subtableDep = null;
+  let tableEntries = null;
+  let pending = '';
+  let depthBrace = 0, depthBracket = 0;
+
+  function processStatement(stmt) {
+    if (!section || !stmt) return;
+    const eqIdx = splitTopLevel(stmt, '=')[0].length;
+    if (eqIdx >= stmt.length) return;
+    const keyParts = parseTomlKeyPath(stmt.slice(0, eqIdx).trim());
+    if (!keyParts) return;
+    const rhs = stmt.slice(eqIdx + 1).trim();
+
+    if (subtableDep) {
+      if (keyParts.length === 1) {
+        const strVal = parseTomlStringValue(rhs);
+        if (keyParts[0] === 'package' && strVal !== null) subtableDep.name = strVal;
+        else if (keyParts[0] === 'path' && strVal !== null) subtableDep.path = strVal;
+      }
+      return;
+    }
+
+    const alias = keyParts[0];
+    if (keyParts.length === 1) {
+      const fields = parseInlineTableFields(rhs);
+      const entry = {
+        name: fields?.get('package') ?? alias,
+        path: fields?.get('path') ?? null,
+      };
+      sections[section].push(entry);
+      tableEntries.set(alias, entry);
+    } else if (keyParts.length === 2) {
+      let entry = tableEntries.get(alias);
+      if (!entry) {
+        entry = { name: alias, path: null };
+        sections[section].push(entry);
+        tableEntries.set(alias, entry);
+      }
+      const strVal = parseTomlStringValue(rhs);
+      if (keyParts[1] === 'package' && strVal !== null) entry.name = strVal;
+      else if (keyParts[1] === 'path' && strVal !== null) entry.path = strVal;
+    }
+  }
+
   for (const rawLine of source.split('\n')) {
-    const line = rawLine.replace(/#.*$/, '').trim();
-    const header = line.match(/^\[\s*([^\]]+)\s*\]/);
-    if (header) {
-      const name = header[1].trim();
-      if (Object.prototype.hasOwnProperty.call(sections, name)) section = name;
-      else if (/^target\..*\.dependencies$/.test(name)) section = 'target-dependencies';
-      else section = null;
+    const line = stripTomlComment(rawLine).trim();
+    if (!line) continue;
+
+    if (pending) {
+      pending += ' ' + line;
+      const d = bracketDelta(line);
+      depthBrace += d.brace;
+      depthBracket += d.bracket;
+      if (depthBrace <= 0 && depthBracket <= 0) {
+        const complete = pending;
+        pending = '';
+        depthBrace = 0;
+        depthBracket = 0;
+        processStatement(complete);
+      }
       continue;
     }
-    if (!section || !line) continue;
-    const key = line.match(/^([A-Za-z0-9_-]+)(?:\.\w+)?\s*=/);
-    if (!key) continue;
-    const pathMatch = line.match(/\bpath\s*=\s*"([^"]+)"/);
-    sections[section].push({ name: key[1], path: pathMatch ? pathMatch[1] : null });
+
+    if (line.startsWith('[')) {
+      section = null;
+      subtableDep = null;
+      tableEntries = null;
+      if (line.startsWith('[[')) continue;
+      if (!line.endsWith(']')) continue;
+      const parts = parseTomlKeyPath(line.slice(1, -1).trim());
+      if (!parts) continue;
+      if (parts.length === 1 && DEP_KINDS.has(parts[0])) {
+        section = parts[0];
+        tableEntries = new Map();
+      } else if (parts.length === 2 && DEP_KINDS.has(parts[0])) {
+        section = parts[0];
+        subtableDep = { name: parts[1], path: null };
+        sections[section].push(subtableDep);
+      } else if (parts.length === 3 && parts[0] === 'target' && DEP_KINDS.has(parts[2])) {
+        section = `target-${parts[2]}`;
+        tableEntries = new Map();
+      } else if (parts.length === 4 && parts[0] === 'target' && DEP_KINDS.has(parts[2])) {
+        section = `target-${parts[2]}`;
+        subtableDep = { name: parts[3], path: null };
+        sections[section].push(subtableDep);
+      }
+      continue;
+    }
+
+    if (!section) continue;
+    const d = bracketDelta(line);
+    if (d.brace > 0 || d.bracket > 0) {
+      pending = line;
+      depthBrace = d.brace;
+      depthBracket = d.bracket;
+      continue;
+    }
+    processStatement(line);
   }
+  if (pending) processStatement(pending);
   return sections;
+}
+
+function resolvePathDepEdge(crateDir, depPath, dirToCrate) {
+  if (!depPath) return null;
+  const normalized = posix.normalize(depPath.replaceAll('\\', '/'));
+  const resolved = resolve(crateDir, normalized);
+  if (dirToCrate.has(resolved)) return dirToCrate.get(resolved);
+  return posix.basename(normalized);
+}
+
+function checkCrateManifest({ name, dir, manifestSource, rustRoot, dirToCrate, configured, externalEdges, guiDeps, nonPortable, violations }) {
+  const rel = `Linux/${dir}/Cargo.toml`;
+  const crateDir = resolve(rustRoot, dir);
+  const parsed = parseCargoToml(manifestSource);
+  const expected = [...(configured.get(name) ?? [])].sort();
+  const external = new Set(externalEdges.get(name) ?? []);
+  const internal = [...parsed.dependencies, ...parsed['target-dependencies']]
+    .filter((dep) => dep.path !== null)
+    .map((dep) => resolvePathDepEdge(crateDir, dep.path, dirToCrate));
+  const uniqueInternal = [...new Set(internal)].sort();
+  const workspaceInternal = uniqueInternal.filter((edge) => !external.has(edge));
+  if (internal.length !== uniqueInternal.length) {
+    add(violations, 'DUPLICATE_EDGE', rel, `${name} declares a duplicate internal dependency`);
+  }
+  for (const edge of external) {
+    if (!uniqueInternal.includes(edge)) add(violations, 'EXTERNAL_EDGE_MISSING', rel, `${name}: allowed external path dependency ${edge} is not declared`);
+  }
+  if (JSON.stringify(expected) !== JSON.stringify(workspaceInternal)) {
+    add(violations, 'EDGE_MISMATCH', rel, `${name}: expected [${expected}], declared [${workspaceInternal}]`);
+  }
+  for (const edge of workspaceInternal) {
+    if (!configured.has(edge)) add(violations, 'DAG_UNKNOWN_EDGE', rel, `${name} depends on non-workspace path crate ${edge}`);
+    else if (!configured.get(name).includes(edge)) add(violations, 'FORBIDDEN_EDGE', rel, `${name} -> ${edge}`);
+  }
+
+  if (!nonPortable.has(name)) {
+    // Portable crates must not reach GUI/system crates — directly via any
+    // dependency section, or transitively via an edge to a non-portable
+    // crate (mirrors the Swift appleOnlyModules confinement check).
+    for (const section of Object.values(parsed)) {
+      for (const dep of section) {
+        if (guiDeps.has(dep.name)) add(violations, 'GUI_DEPENDENCY', rel, `portable crate ${name} depends on ${dep.name}`);
+        const edge = resolvePathDepEdge(crateDir, dep.path, dirToCrate);
+        if (edge && nonPortable.has(edge)) {
+          add(violations, 'PORTABILITY_EDGE', rel, `portable crate ${name} depends on non-portable crate ${edge}`);
+        }
+      }
+    }
+  }
 }
 
 function workspaceMembers(source) {
@@ -94,6 +360,7 @@ export async function verifyRustDag({ root = DEFAULT_ROOT } = {}) {
     ])
   );
   const memberDirs = new Map(); // crate name -> directory
+  const dirToCrate = new Map(); // resolved dir -> crate name
   let members = null;
   try {
     members = workspaceMembers(await read(join(rustRoot, 'Cargo.toml')));
@@ -101,7 +368,11 @@ export async function verifyRustDag({ root = DEFAULT_ROOT } = {}) {
     add(violations, 'MANIFEST_MALFORMED', 'Linux/Cargo.toml', error.code === 'ENOENT' ? 'workspace manifest is missing' : error.message);
   }
   if (members) {
-    for (const dir of members) memberDirs.set(dir.split('/').pop(), dir);
+    for (const dir of members) {
+      const crateName = dir.split('/').pop();
+      memberDirs.set(crateName, dir);
+      dirToCrate.set(resolve(rustRoot, dir), crateName);
+    }
     const expected = [...configured.keys()].sort();
     const actual = [...memberDirs.keys()].sort();
     if (JSON.stringify(expected) !== JSON.stringify(actual)) {
@@ -136,45 +407,12 @@ export async function verifyRustDag({ root = DEFAULT_ROOT } = {}) {
     const manifest = join(rustRoot, dir, 'Cargo.toml');
     const rel = `Linux/${dir}/Cargo.toml`;
     evidence.push(rel);
-    let parsed;
-    try { parsed = parseCargoToml(await read(manifest)); } catch (error) {
+    let manifestSource;
+    try { manifestSource = await read(manifest); } catch (error) {
       add(violations, 'MANIFEST_MALFORMED', rel, error.code === 'ENOENT' ? 'crate manifest is missing' : error.message);
       continue;
     }
-    const expected = [...(configured.get(name) ?? [])].sort();
-    const external = new Set(externalEdges.get(name) ?? []);
-    const internal = [...parsed.dependencies, ...parsed['target-dependencies']]
-      .filter((dep) => dep.path?.startsWith('../'))
-      .map((dep) => dep.path.split('/').pop());
-    const uniqueInternal = [...new Set(internal)].sort();
-    const workspaceInternal = uniqueInternal.filter((edge) => !external.has(edge));
-    if (internal.length !== uniqueInternal.length) {
-      add(violations, 'DUPLICATE_EDGE', rel, `${name} declares a duplicate internal dependency`);
-    }
-    for (const edge of external) {
-      if (!uniqueInternal.includes(edge)) add(violations, 'EXTERNAL_EDGE_MISSING', rel, `${name}: allowed external path dependency ${edge} is not declared`);
-    }
-    if (JSON.stringify(expected) !== JSON.stringify(workspaceInternal)) {
-      add(violations, 'EDGE_MISMATCH', rel, `${name}: expected [${expected}], declared [${workspaceInternal}]`);
-    }
-    for (const edge of workspaceInternal) {
-      if (!configured.has(edge)) add(violations, 'DAG_UNKNOWN_EDGE', rel, `${name} depends on non-workspace path crate ${edge}`);
-      else if (!configured.get(name).includes(edge)) add(violations, 'FORBIDDEN_EDGE', rel, `${name} -> ${edge}`);
-    }
-
-    if (!nonPortable.has(name)) {
-      // Portable crates must not reach GUI/system crates — directly via any
-      // dependency section, or transitively via an edge to a non-portable
-      // crate (mirrors the Swift appleOnlyModules confinement check).
-      for (const section of Object.values(parsed)) {
-        for (const dep of section) {
-          if (guiDeps.has(dep.name)) add(violations, 'GUI_DEPENDENCY', rel, `portable crate ${name} depends on ${dep.name}`);
-          if (dep.path?.startsWith('../') && nonPortable.has(dep.path.split('/').pop())) {
-            add(violations, 'PORTABILITY_EDGE', rel, `portable crate ${name} depends on non-portable crate ${dep.path.split('/').pop()}`);
-          }
-        }
-      }
-    }
+    checkCrateManifest({ name, dir, manifestSource, rustRoot, dirToCrate, configured, externalEdges, guiDeps, nonPortable, violations });
   }
 
   // ── Composition root: the `pitex` binary composes only `pitex-shell` ────
@@ -189,6 +427,47 @@ export async function verifyRustDag({ root = DEFAULT_ROOT } = {}) {
   return report(violations, [...new Set(evidence)].sort());
 }
 
+function runSelfTests() {
+  const rustRoot = '/repo/Linux';
+  const configured = new Map([['tex-domain', []], ['pitex-shell', ['tex-domain']]]);
+  const dirToCrate = new Map([
+    [resolve(rustRoot, 'crates/tex-domain'), 'tex-domain'],
+    [resolve(rustRoot, 'crates/pitex-shell'), 'pitex-shell'],
+  ]);
+  const externalEdges = new Map();
+  const guiDeps = new Set(['gtk4']);
+  const nonPortable = new Set(['pitex-shell']);
+  const check = (toml) => {
+    const violations = [];
+    checkCrateManifest({
+      name: 'tex-domain',
+      dir: 'crates/tex-domain',
+      manifestSource: '[package]\nname = "tex-domain"\n' + toml,
+      rustRoot,
+      dirToCrate,
+      configured,
+      externalEdges,
+      guiDeps,
+      nonPortable,
+      violations,
+    });
+    return violations.map((v) => v.code);
+  };
+
+  assert.deepEqual(check('[dependencies]\nserde = "1"\n'), []);
+  assert(check('[dependencies.gtk4]\nversion = "0.8"\n').includes('GUI_DEPENDENCY'));
+  assert(check('[dependencies.pitex-shell]\npath = "../pitex-shell"\n').includes('FORBIDDEN_EDGE'));
+  assert(check('[dependencies]\nmy_ui = { package = "gtk4", version = "0.8" }\n').includes('GUI_DEPENDENCY'));
+  assert(check('[dependencies.my_ui]\npackage = "gtk4"\nversion = "0.8"\n').includes('GUI_DEPENDENCY'));
+  assert(check('[dependencies]\nmy_ui.package = "gtk4"\nmy_ui.version = "0.8"\n').includes('GUI_DEPENDENCY'));
+  assert(check("[target.'cfg(unix)'.dev-dependencies]\ngtk4 = \"0.8\"\n").includes('GUI_DEPENDENCY'));
+  assert(check("[target.'cfg(unix)'.build-dependencies.my_ui]\npackage = \"gtk4\"\nversion = \"0.8\"\n").includes('GUI_DEPENDENCY'));
+  assert(check('[dev-dependencies.pitex-shell]\npath = "sub/../../pitex-shell"\n').includes('PORTABILITY_EDGE'));
+  assert(check('[dependencies]\npitex-shell = { path = "./../pitex-shell" }\n').includes('FORBIDDEN_EDGE'));
+  assert(check('[dependencies]\npitex-shell = { path = "foo/../../pitex-shell/" }\n').includes('PORTABILITY_EDGE'));
+  assert(check("[target.'cfg(unix)'.dependencies.pitex-shell]\npath = \"./../pitex-shell\"\n").includes('FORBIDDEN_EDGE'));
+}
+
 function report(violations, evidence) {
   violations.sort((a, b) => `${a.code}:${a.path}:${a.message}`.localeCompare(`${b.code}:${b.path}:${b.message}`));
   return {
@@ -200,8 +479,13 @@ function report(violations, evidence) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  const root = process.argv[2] ? resolve(process.argv[2]) : DEFAULT_ROOT;
   try {
+    runSelfTests();
+    if (process.argv.includes('--self-test')) {
+      process.stdout.write('verify-rust-dag: self-tests passed\n');
+      process.exit(0);
+    }
+    const root = process.argv[2] ? resolve(process.argv[2]) : DEFAULT_ROOT;
     const result = await verifyRustDag({ root });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     if (result.status !== 'pass') process.exitCode = 1;

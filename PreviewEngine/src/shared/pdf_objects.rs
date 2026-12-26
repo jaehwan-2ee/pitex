@@ -2,6 +2,13 @@
 // Original PDF 1.5 object-stream and cross-reference-stream writer.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+fn cstring_no_nul(s: String) -> std::ffi::CString {
+    std::ffi::CString::new(s).unwrap_or_else(|e| {
+        let bytes: Vec<u8> = e.into_vec().into_iter().filter(|&b| b != 0).collect();
+        // SAFETY: all interior NUL bytes were removed above.
+        unsafe { std::ffi::CString::from_vec_unchecked(bytes) }
+    })
+}
 #[derive(Clone, Copy)]
 struct Record {
     start: usize,
@@ -120,9 +127,7 @@ impl ObjectStreams {
             let first = header.len();
             let mut data = header.into_bytes();
             data.extend_from_slice(&bodies);
-            let dict =
-                std::ffi::CString::new(format!("/Type/ObjStm/N {}/First {first}", group.len()))
-                    .unwrap();
+            let dict = cstring_no_nul(format!("/Type/ObjStm/N {}/First {first}", group.len()));
             pdfw_stream(
                 w,
                 object,
@@ -164,7 +169,7 @@ impl ObjectStreams {
                 (*w).trailer.len,
             )));
         }
-        let dict = std::ffi::CString::new(dict).unwrap();
+        let dict = cstring_no_nul(dict);
         pdfw_stream(
             w,
             xref_object,
@@ -321,6 +326,51 @@ mod tests {
                 );
             }
             pr_close(doc);
+        }
+    }
+
+    #[test]
+    fn pdfw_object_compression_handles_embedded_nul_in_trailer_without_panicking() {
+        unsafe {
+            let mut out = pbuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            };
+            let w = pdfw_new(&raw mut out);
+            (*w).requested_version = 15;
+            pdfw_object_compression(w, 2);
+
+            let root = pdfw_alloc(w);
+            let pages = pdfw_alloc(w);
+            let page = pdfw_alloc(w);
+            pdfw_begin(w, page);
+            let body = cstring_no_nul(format!(
+                "<</Type/Page/Parent {pages} 0 R/MediaBox[0 0 612 792]>>"
+            ));
+            pbuf_puts((*w).out, body.as_ptr());
+            pdfw_end(w);
+            pdfw_begin(w, pages);
+            let body = cstring_no_nul(format!("<</Type/Pages/Count 1/Kids[{page} 0 R]>>"));
+            pbuf_puts((*w).out, body.as_ptr());
+            pdfw_end(w);
+            pdfw_begin(w, root);
+            let body = cstring_no_nul(format!("<</Type/Catalog/Pages {pages} 0 R>>"));
+            pbuf_puts((*w).out, body.as_ptr());
+            pdfw_end(w);
+
+            let trailer = b"/ID [(a\0b) (c)]";
+            pdfw_trailer(w, trailer.as_ptr().cast(), trailer.len());
+            pdfw_finish(w, root, 0);
+
+            let bytes = std::slice::from_raw_parts(out.data, out.len).to_vec();
+            assert!(contains_subslice(&bytes, b"/Type/XRef"));
+            let doc = pr_open(bytes.as_ptr(), bytes.len());
+            assert!(!doc.is_null(), "PDF with NUL-sanitized trailer must parse");
+            assert_eq!(pr_page_count(doc), 1);
+            pr_close(doc);
+            pdfw_free(w);
+            pbuf_free(&raw mut out);
         }
     }
 }

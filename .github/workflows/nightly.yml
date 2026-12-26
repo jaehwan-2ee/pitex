@@ -155,15 +155,16 @@ jobs:
               --title "Pitex Nightly ${VERSION}" \
               --notes-file "$NOTES_FILE"
           fi
-          # The old manifest must still have all its installers if either upload fails.
-          find dist -type f ! -name nightly.json -exec gh release upload nightly --clobber {} +
+          # Upload only versioned installers first so the active nightly.json
+          # and SHA256SUMS stay consistent if any installer upload fails.
+          shopt -s nullglob
+          installers=(dist/Pitex-Nightly-*)
+          [ "${#installers[@]}" -gt 0 ] || { echo "No versioned installers in dist/" >&2; exit 1; }
+          gh release upload nightly --clobber "${installers[@]}"
+          # Advance the manifest before constant-name files so a failed
+          # manifest upload never clobbers the previous release's SHA256SUMS.
           gh release upload nightly dist/nightly.json --clobber
-          assets=$(gh release view nightly --json assets -q '.assets[].name')
-          while IFS= read -r asset; do
-            if [[ -n "$asset" && ! -f "dist/$asset" ]]; then
-              gh release delete-asset nightly "$asset" -y
-            fi
-          done <<<"$assets"
+          gh release upload nightly --clobber dist/install-pitex-deb.sh dist/SHA256SUMS
           gh release edit nightly \
             --draft=false \
             --prerelease \
@@ -231,3 +232,16 @@ jobs:
             -f message="pitex-nightly ${VERSION}" \
             -f content="$(base64 -w0 pitex-nightly.rb)" \
             ${CASK_SHA:+-f sha="$CASK_SHA"}
+      # Delete superseded assets only after the release, tag, and Homebrew cask
+      # point at the new version, so a cask failure never 404s the previous DMG.
+      # A skipped cask step (when HOMEBREW_TAP_TOKEN is unset) still satisfies success().
+      - name: Remove superseded nightly assets
+        if: success()
+        run: |
+          set -euo pipefail
+          assets=$(gh release view nightly --json assets -q '.assets[].name')
+          while IFS= read -r asset; do
+            if [[ -n "$asset" && ! -f "dist/$asset" ]]; then
+              gh release delete-asset nightly "$asset" -y
+            fi
+          done <<<"$assets"

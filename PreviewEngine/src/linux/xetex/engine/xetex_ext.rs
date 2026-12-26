@@ -2374,7 +2374,38 @@ pub unsafe extern "C" fn make_font_def(mut f: int32_t) -> ::core::ffi::c_int {
                 as *const ::core::ffi::c_char,
         );
     }
-    filenameLen = strlen(filename) as uint8_t;
+    let mut resolved_path: Vec<u8> = Vec::new();
+    let mut path_ptr: *const ::core::ffi::c_char = filename;
+    let mut path_len: usize = strlen(filename);
+    if path_len > 255 as usize {
+        let raw_bytes = std::slice::from_raw_parts(filename as *const u8, path_len);
+        if let Some(shorter) = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| shorten_native_font_path(raw_bytes, &cwd))
+        {
+            resolved_path = shorter;
+            path_len = resolved_path.len();
+            path_ptr = resolved_path.as_ptr() as *const ::core::ffi::c_char;
+        } else {
+            begin_diagnostic();
+            print_nl('!' as i32);
+            print_c_string(
+                b" Native font path exceeds 255-byte XDV limit (\0" as *const u8
+                    as *const ::core::ffi::c_char,
+            );
+            print_int(path_len.min(i32::MAX as usize) as int32_t);
+            print_c_string(b" bytes): \0" as *const u8 as *const ::core::ffi::c_char);
+            print_c_string(filename);
+            end_diagnostic(1 as ::core::ffi::c_int != 0);
+            free(filename as *mut ::core::ffi::c_void);
+            _tt_abort(
+                b"native font path exceeds 255-byte XDV limit (%zu bytes)\0" as *const u8
+                    as *const ::core::ffi::c_char,
+                path_len,
+            );
+        }
+    }
+    filenameLen = path_len as uint8_t;
     fontDefLength = 4 as ::core::ffi::c_int + 2 as ::core::ffi::c_int
         + 1 as ::core::ffi::c_int + filenameLen as ::core::ffi::c_int
         + 4 as ::core::ffi::c_int;
@@ -2411,7 +2442,7 @@ pub unsafe extern "C" fn make_font_def(mut f: int32_t) -> ::core::ffi::c_int {
     cp = cp.offset(1 as ::core::ffi::c_int as isize);
     memcpy(
         cp as *mut ::core::ffi::c_void,
-        filename as *const ::core::ffi::c_void,
+        path_ptr as *const ::core::ffi::c_void,
         filenameLen as size_t,
     );
     cp = cp.offset(filenameLen as ::core::ffi::c_int as isize);
@@ -3442,3 +3473,191 @@ pub const XETEX_OT_FEATURE_CODE: ::core::ffi::c_int = 48 as ::core::ffi::c_int;
 pub const true_0: ::core::ffi::c_int = 1 as ::core::ffi::c_int;
 pub const false_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
 pub const NATIVE_NODE_SIZE: ::core::ffi::c_int = 6 as ::core::ffi::c_int;
+
+fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn relative_path_between(
+    target: &std::path::Path,
+    base: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let target = normalize_lexical(target);
+    let base = normalize_lexical(base);
+    if !target.is_absolute() || !base.is_absolute() {
+        return None;
+    }
+    let t_comps: Vec<_> = target.components().collect();
+    let b_comps: Vec<_> = base.components().collect();
+    let mut common = 0;
+    while common < t_comps.len() && common < b_comps.len() && t_comps[common] == b_comps[common] {
+        common += 1;
+    }
+    if common == 0 {
+        return None;
+    }
+    let mut rel = std::path::PathBuf::new();
+    for _ in common..b_comps.len() {
+        rel.push("..");
+    }
+    for comp in &t_comps[common..] {
+        rel.push(comp.as_os_str());
+    }
+    (!rel.as_os_str().is_empty()).then_some(rel)
+}
+
+fn same_unix_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
+fn shorten_native_font_path(raw: &[u8], cwd: &std::path::Path) -> Option<Vec<u8>> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    if raw.len() <= 255 {
+        return Some(raw.to_vec());
+    }
+    let orig = Path::new(OsStr::from_bytes(raw));
+    let orig_abs = if orig.is_absolute() {
+        orig.to_path_buf()
+    } else {
+        cwd.join(orig)
+    };
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(rel) = relative_path_between(&orig_abs, cwd) {
+        candidates.push(rel);
+    }
+    if let (Ok(canon_orig), Ok(canon_cwd)) =
+        (std::fs::canonicalize(&orig_abs), std::fs::canonicalize(cwd))
+    {
+        if let Some(rel) = relative_path_between(&canon_orig, &canon_cwd) {
+            candidates.push(rel);
+        }
+        candidates.push(canon_orig);
+    }
+    for cand in candidates {
+        let bytes = cand.as_os_str().as_bytes();
+        if !bytes.is_empty()
+            && bytes.len() <= 255
+            && !bytes.contains(&0)
+            && same_unix_file(&orig_abs, &cwd.join(&cand))
+        {
+            return Some(bytes.to_vec());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod native_font_path_tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    struct TempTree(std::path::PathBuf);
+    impl TempTree {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "pitex-r14l44-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn shortens_long_project_and_sibling_paths_to_relative() {
+        let root = TempTree::new("rel");
+        let deep = root
+            .0
+            .join("d".repeat(80))
+            .join("e".repeat(80))
+            .join("f".repeat(80));
+        let proj = deep.join("proj");
+        let sub_font = proj.join("fonts/test.otf");
+        let sib_font = deep.join("shared/sib.otf");
+        std::fs::create_dir_all(sub_font.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(sib_font.parent().unwrap()).unwrap();
+        std::fs::write(&sub_font, b"OTTO").unwrap();
+        std::fs::write(&sib_font, b"OTTO").unwrap();
+
+        let sub_bytes = sub_font.as_os_str().as_bytes();
+        assert!(sub_bytes.len() > 255);
+        assert_eq!(
+            shorten_native_font_path(sub_bytes, &proj).as_deref(),
+            Some(b"fonts/test.otf".as_slice())
+        );
+
+        let sib_bytes = sib_font.as_os_str().as_bytes();
+        assert!(sib_bytes.len() > 255);
+        assert_eq!(
+            shorten_native_font_path(sib_bytes, &proj).as_deref(),
+            Some(b"../shared/sib.otf".as_slice())
+        );
+    }
+
+    #[test]
+    fn returns_none_when_even_relative_path_exceeds_255_bytes() {
+        let root = TempTree::new("toolong");
+        let nested = root
+            .0
+            .join("a".repeat(90))
+            .join("b".repeat(90))
+            .join("c".repeat(90))
+            .join("font.otf");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, b"OTTO").unwrap();
+
+        let bytes = nested.as_os_str().as_bytes();
+        assert!(bytes.len() > 255);
+        assert_eq!(shorten_native_font_path(bytes, &root.0), None);
+    }
+
+    #[test]
+    fn handles_symlinked_cwd_via_canonicalization() {
+        let root = TempTree::new("symlink");
+        let real_dir = root
+            .0
+            .join("r".repeat(85))
+            .join("s".repeat(85))
+            .join("t".repeat(85));
+        let font = real_dir.join("face.otf");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(&font, b"OTTO").unwrap();
+
+        let alias = root.0.join("alias");
+        std::os::unix::fs::symlink(&real_dir, &alias).unwrap();
+
+        let bytes = font.as_os_str().as_bytes();
+        assert!(bytes.len() > 255);
+        assert_eq!(
+            shorten_native_font_path(bytes, &alias).as_deref(),
+            Some(b"face.otf".as_slice())
+        );
+    }
+}
