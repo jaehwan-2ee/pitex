@@ -340,21 +340,21 @@ enum RemoteScripts {
         #"cd -- "$1" || exit 3; shift; "# + ancestry
         + #"; for p in "$@"; do case $p in ''|..|../*|*/../*|*/..|/*|./*|*/./*|*/.|.) printf 'R/%s\n' "$p"; exit 1 ;; esac; a "$p" || [ $? = 2 ] || { printf 'R/%s\n' "$p"; exit 1; }; [ -L "$p" ] && { printf 'R/%s\n' "$p"; exit 1; }; mkdir -p -- "$p" 2>/dev/null || { printf 'R/%s\n' "$p"; exit 1; }; printf 'D/%s\n' "$p"; done; [ -d .pitex-live ] && [ ! -L .pitex-live ] && [ ! -e .pitex-live/.gitignore ] && [ ! -L .pitex-live/.gitignore ] && printf '*\n' > .pitex-live/.gitignore 2>/dev/null; :"#
 
-    /// The device clock (`date +%s`), then `size mtime ctime inode ./path`
-    /// for every mirrored file under $1 (GNU/busybox `stat -c`, else BSD
-    /// `stat -f`; `/dev/null` keeps an empty tree from failing). Names
-    /// holding a newline are left out. A file missing here is only a
-    /// deletion candidate (`probe` decides).
-    static var statTree: String {
+    /// Print the device clock, select GNU or BSD stat and find mirrored files.
+    /// A missing file is only a deletion candidate until `probe` checks it.
+    private static var findFiles: String {
         #"cd -- "$1" || exit 3; date +%s; if stat -c %s . >/dev/null 2>&1; then o=-c; m='%s %Y %Z %i %n'; else o=-f; m='%z %m %c %i %N'; fi; n=$(printf '\nx'); n=${n%x}; find . "#
-            + prune + #" -o -path "*$n*" -o -type f -size -\#(RemoteSyncRules.maximumFileSize)c -print0 | xargs -0 stat "$o" "$m" /dev/null"#
+            + prune + #" -o -path "*$n*" -o -type f -size -\#(RemoteSyncRules.maximumFileSize)c"#
     }
 
-    /// `statTree` plus `D/./dir` lines for the real directories under $1,
-    /// so empty folders on the device are mirrored too (R11M-32). Preserve
-    /// the stat exit status even when listing the directories would succeed.
+    static var statTree: String {
+        findFiles + #" -print0 | xargs -0 stat "$o" "$m" /dev/null"#
+    }
+
+    /// A single traversal reports both directories and files. With -exec … +
+    /// find propagates a failed stat as well as its own traversal errors.
     static var statTreeWithDirs: String {
-        statTree + #" || exit $?; (find . "# + prune + #" -o -path "*$n*" -o -type d ! -path . -exec printf 'D/%s\n' {} + 2>/dev/null || true)"#
+        findFiles + #" -exec stat "$o" "$m" {} + -o -type d ! -path . -exec printf 'D/%s\n' {} +"#
     }
 
     /// The `D/./dir` lines of `statTreeWithDirs`: safe, mirrored folders.

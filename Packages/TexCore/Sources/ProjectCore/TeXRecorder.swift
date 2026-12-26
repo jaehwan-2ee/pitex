@@ -7,16 +7,16 @@ public struct TeXRecorder: Sendable {
     public let inputs: [String]
     public let outputs: Set<String>
 
-    public init(_ fls: String, workingDirectory: URL, onDevice: Bool = false) {
+    public init(_ fls: String, workingDirectory: URL, projectRoot: URL? = nil, onDevice: Bool = false) {
         let local = URL(fileURLWithPath: workingDirectory.path, isDirectory: true)
         var directory = local
-        var device: String?
+        var mapping: (device: String, mirror: URL)?
         var inputs: [String] = []
         var outputs = Set<String>()
         func resolve(_ raw: Substring) -> String {
             let path = String(raw)
-            if let device, path.hasPrefix(device + "/") {
-                return local.appendingPathComponent(String(path.dropFirst(device.count + 1))).standardizedFileURL.path
+            if let mapping, path.hasPrefix(mapping.device + "/") {
+                return mapping.mirror.appendingPathComponent(String(path.dropFirst(mapping.device.count + 1))).standardizedFileURL.path
             }
             return URL(fileURLWithPath: path, relativeTo: directory).standardizedFileURL.path
         }
@@ -25,9 +25,18 @@ public struct TeXRecorder: Sendable {
                 let pwd = URL(fileURLWithPath: String(line.dropFirst(4)), isDirectory: true).standardizedFileURL
                 var isDirectory: ObjCBool = false
                 if !onDevice, FileManager.default.fileExists(atPath: pwd.path, isDirectory: &isDirectory), isDirectory.boolValue {
-                    (directory, device) = (pwd, nil)
+                    (directory, mapping) = (pwd, nil)
                 } else {
-                    (directory, device) = (local, pwd.path)
+                    directory = local
+                    mapping = (pwd.path, local)
+                    // A nested main can read siblings by absolute device paths.
+                    // Widen the mapping only by the same project-relative suffix.
+                    if onDevice, let root = projectRoot, local.path.hasPrefix(root.path + "/") {
+                        let suffix = String(local.path.dropFirst(root.path.count))
+                        if pwd.path.hasSuffix(suffix), pwd.path.count > suffix.count {
+                            mapping = (String(pwd.path.dropLast(suffix.count)), root)
+                        }
+                    }
                 }
             } else if line.hasPrefix("INPUT ") {
                 inputs.append(resolve(line.dropFirst(6)))

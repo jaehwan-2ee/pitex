@@ -572,7 +572,7 @@ struct TeXProjectResolver {
         var recorder = SubmissionBundle.newestRecorder(
             [main.deletingPathExtension().appendingPathExtension("fls")] + recorders, sources: sources.map { $0.file }
         )
-        let read = recordedInputs(recorder.recorder.map { [$0] } ?? [], root: base, onDevice: onDevice)
+        let read = recordedInputs(recorder.recorder.map { [$0] } ?? [], root: projectRoot ?? base, workingDirectory: base, onDevice: onDevice)
         var recorded: (inputs: [URL], missing: [URL]) = ([], [])
         if let url = recorder.recorder, let data = try? RegularFile.read(url, maxBytes: WorkspaceModel.maxTextBytes) {
             recorded = SubmissionBundle.recordedProjectInputs(String(decoding: data, as: UTF8.self),
@@ -629,11 +629,11 @@ struct TeXProjectResolver {
     }
 
     /// The files the runs behind `recorders` read, as canonical paths.
-    private mutating func recordedInputs(_ recorders: [URL], root: URL, onDevice: Bool) -> Set<String> {
+    private mutating func recordedInputs(_ recorders: [URL], root: URL, workingDirectory: URL, onDevice: Bool) -> Set<String> {
         var read = Set<String>()
         for recorder in recorders {
             guard let data = try? RegularFile.read(recorder, maxBytes: WorkspaceModel.maxTextBytes) else { continue }
-            for path in SubmissionBundle.recordedInputs(String(decoding: data, as: UTF8.self), root: root, onDevice: onDevice) {
+            for path in SubmissionBundle.recordedInputs(String(decoding: data, as: UTF8.self), root: root, workingDirectory: workingDirectory, onDevice: onDevice) {
                 let file = URL(fileURLWithPath: path)
                 read.insert(canonical(file.deletingLastPathComponent()).appendingPathComponent(file.lastPathComponent).path)
             }

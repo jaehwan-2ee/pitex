@@ -81,7 +81,7 @@ public enum SubmissionBundle {
     public static func recordedProjectInputs(
         _ fls: String, root: URL, workingDirectory: URL? = nil, recorder: URL? = nil, onDevice: Bool = false
     ) -> (inputs: [URL], missing: [URL]) {
-        let paths = TeXRecorder(fls, workingDirectory: workingDirectory ?? root, onDevice: onDevice)
+        let paths = TeXRecorder(fls, workingDirectory: workingDirectory ?? root, projectRoot: root, onDevice: onDevice)
         let folders = [root, recorder?.deletingLastPathComponent()].compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL }
         let jobDirectories = [workingDirectory ?? root, recorder?.deletingLastPathComponent()]
             .compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL }
@@ -114,8 +114,8 @@ public enum SubmissionBundle {
     /// recorder file (`.fls`, which latexmk writes by default): each
     /// `INPUT` line, relative ones resolved against the `PWD` line before
     /// it, a device's moved onto `root`.
-    public static func recordedInputs(_ fls: String, root: URL, onDevice: Bool = false) -> Set<String> {
-        Set(TeXRecorder(fls, workingDirectory: root, onDevice: onDevice).inputs)
+    public static func recordedInputs(_ fls: String, root: URL, workingDirectory: URL? = nil, onDevice: Bool = false) -> Set<String> {
+        Set(TeXRecorder(fls, workingDirectory: workingDirectory ?? root, projectRoot: root, onDevice: onDevice).inputs)
     }
 
     /// What the bundle cannot take from `read`, the files only the
