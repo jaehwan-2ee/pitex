@@ -7527,6 +7527,9 @@ pub unsafe extern "C" fn begin_file_reading() {
         overflow(b"buffer size\0" as *const u8 as *const ::core::ffi::c_char, buf_size);
     }
     in_open += 1;
+    // A missing class can end a \read before this level opens a file.
+    // Fatal-error cleanup closes every non-null slot through in_open.
+    *input_file.offset(in_open as isize) = ::core::ptr::null_mut::<UFILE>();
     if input_ptr > max_in_stack {
         max_in_stack = input_ptr;
         if input_ptr == stack_size {

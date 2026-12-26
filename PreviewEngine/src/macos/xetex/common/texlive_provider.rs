@@ -312,79 +312,17 @@ unsafe extern "C" fn has_component(
     }
     return *component == 0 && (*path == 0 || *path as ::core::ffi::c_int == '/' as i32);
 }
-unsafe extern "C" fn rank_component(
-    mut existing: *const ::core::ffi::c_char,
-    mut dir: *const ::core::ffi::c_char,
+unsafe fn rank(
+    existing: *const ::core::ffi::c_char,
+    root: *const ::core::ffi::c_char,
+    dir: *const ::core::ffi::c_char,
 ) -> bool {
-    static mut components: [*const ::core::ffi::c_char; 5] = [
-        b"xelatex\0" as *const u8 as *const ::core::ffi::c_char,
-        b"latex\0" as *const u8 as *const ::core::ffi::c_char,
-        b"xetex\0" as *const u8 as *const ::core::ffi::c_char,
-        b"generic\0" as *const u8 as *const ::core::ffi::c_char,
-        ::core::ptr::null::<::core::ffi::c_char>(),
-    ];
-    let mut component: *mut *const ::core::ffi::c_char =
-        &raw mut components as *mut *const ::core::ffi::c_char;
-    while !(*component).is_null() {
-        if has_component(dir, *component) {
-            return 1 as ::core::ffi::c_int != 0;
-        }
-        if has_component(existing, *component) {
-            return 0 as ::core::ffi::c_int != 0;
-        }
-        component = component.offset(1);
-    }
-    return 0 as ::core::ffi::c_int != 0;
-}
-unsafe extern "C" fn rank(
-    mut existing: *const ::core::ffi::c_char,
-    mut root: *const ::core::ffi::c_char,
-    mut dir: *const ::core::ffi::c_char,
-) -> bool {
-    while *root as ::core::ffi::c_int != 0
-        && *existing as ::core::ffi::c_int != 0
-        && *existing as ::core::ffi::c_int == *root as ::core::ffi::c_int
-    {
-        existing = existing.offset(1);
-        root = root.offset(1);
-    }
-    if *root as ::core::ffi::c_int != 0 || *existing as ::core::ffi::c_int != '/' as i32 {
-        fprintf(
-            __stderrp,
-            b"rank: root differ, skipping\n\0" as *const u8 as *const ::core::ffi::c_char,
-        );
-        return 0 as ::core::ffi::c_int != 0;
-    }
-    existing = existing.offset(1);
-    let mut eslash: *const ::core::ffi::c_char = existing;
-    let mut dslash: *const ::core::ffi::c_char = dir;
-    while *existing as ::core::ffi::c_int != 0
-        && *dir as ::core::ffi::c_int == *existing as ::core::ffi::c_int
-    {
-        if *dir as ::core::ffi::c_int == '/' as i32 {
-            eslash = existing.offset(1 as ::core::ffi::c_int as isize);
-            dslash = dir.offset(1 as ::core::ffi::c_int as isize);
-        }
-        existing = existing.offset(1);
-        dir = dir.offset(1);
-    }
-    if rank_component(eslash, dslash) {
-        fprintf(
-            __stderrp,
-            b"%s has priority over %s\n\0" as *const u8 as *const ::core::ffi::c_char,
-            dslash,
-            eslash,
-        );
-        return 1 as ::core::ffi::c_int != 0;
-    } else {
-        fprintf(
-            __stderrp,
-            b"%s does not have priority over %s\n\0" as *const u8 as *const ::core::ffi::c_char,
-            dslash,
-            eslash,
-        );
-        return 0 as ::core::ffi::c_int != 0;
-    };
+    use std::os::unix::ffi::OsStrExt;
+    let path = |raw| std::path::Path::new(std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(raw).to_bytes()));
+    let existing = path(existing);
+    let Some(name) = existing.file_name() else { return false };
+    let candidate = path(root).join(path(dir)).join(name);
+    (*(&raw const user_trees)).as_ref().is_some_and(|trees| trees.precedes(&candidate, existing))
 }
 unsafe extern "C" fn add(
     mut table_0: *mut table,
@@ -612,14 +550,11 @@ unsafe fn install_mapped(mapped: pitex_preview_engine::lsr_cache::MappedLsrCache
             <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&mapped.lsr_env),
         );
     }
-    tree_search = mapped.search.clone();
+    user_trees = Some(pitex_preview_engine::lsr_cache::UserTrees::read(&mapped.search));
     std::mem::forget(mapped);
 }
 /// 0 before the file lists are read, 1 when they are usable, -1 without a TeX Live.
 static mut loaded: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-/// kpsewhich's expansion of `$TEXMF:!!:$TEXINPUTS`. The engine does not use it: its
-/// files outside the system trees come from the driver.
-static mut tree_search: Vec<u8> = Vec::new();
 static mut user_trees: Option<pitex_preview_engine::lsr_cache::UserTrees> = None;
 static mut lsr_stamps: Option<Vec<Option<pitex_preview_engine::lsr_cache::FileStamp>>> = None;
 
@@ -636,14 +571,12 @@ fn current_lsr_stamps() -> Vec<Option<pitex_preview_engine::lsr_cache::FileStamp
         .collect()
 }
 /// A file in the user's TEXMF trees or a TEXINPUTS entry, which have no `ls-R`.
-pub unsafe fn texlive_user_file(name: &std::ffi::CStr) -> Option<std::ffi::CString> {
+pub unsafe fn texlive_user_file(name: &std::ffi::CStr, extension: Option<&str>) -> Option<std::ffi::CString> {
     if !list_texlive_files() {
         return None;
     }
-    let trees = (*(&raw mut user_trees)).get_or_insert_with(|| {
-        pitex_preview_engine::lsr_cache::UserTrees::read(&*(&raw const tree_search), &lsr_paths())
-    });
-    let found = trees.find(name.to_bytes(), || {
+    let trees = (*(&raw const user_trees)).as_ref()?;
+    let found = trees.find(name.to_bytes(), extension, || {
         let path = find(&raw mut table, name.as_ptr());
         (!path.is_null()).then(|| {
             <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(std::ffi::CStr::from_ptr(path).to_bytes()).into()
@@ -653,7 +586,7 @@ pub unsafe fn texlive_user_file(name: &std::ffi::CStr) -> Option<std::ffi::CStri
 }
 /// The path of `name` in any TeX tree, in kpathsea's order.
 pub unsafe fn texlive_search(name: &std::ffi::CStr) -> Option<std::ffi::CString> {
-    texlive_user_file(name).or_else(|| {
+    texlive_user_file(name, None).or_else(|| {
         let path = texlive_file_path(name.as_ptr(), ::core::ptr::null_mut::<FILE>());
         (!path.is_null()).then(|| std::ffi::CStr::from_ptr(path).to_owned())
     })
@@ -675,18 +608,19 @@ pub unsafe fn texlive_refresh() -> bool {
     }
     // The previous table stays allocated: an installation is rare.
     let previous = table;
+    let previous_trees = (*(&raw mut user_trees)).take();
     let list = lsr_paths();
     std::env::remove_var(LS_R_ENV);
     loaded = 0 as ::core::ffi::c_int;
     if !list_texlive_files() {
         table = previous;
+        user_trees = previous_trees;
         loaded = 1 as ::core::ffi::c_int;
         std::env::set_var(LS_R_ENV, <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&list));
         return false;
     }
     // The new list can name other trees.
     lsr_stamps = Some(current_lsr_stamps());
-    user_trees = None;
     true
 }
 unsafe extern "C" fn list_texlive_files() -> bool {
@@ -718,6 +652,11 @@ unsafe extern "C" fn list_texlive_files() -> bool {
     // The driver exports the ls-R list it found, so the engine it starts skips
     // a second kpsewhich run (about 0.1 s) per process launch.
     if let Some(list) = env_list {
+        if let Some(search) = std::env::var_os("PITEX_PREVIEW_SEARCH") {
+            user_trees = Some(pitex_preview_engine::lsr_cache::UserTrees::read(
+                std::os::unix::ffi::OsStrExt::as_bytes(search.as_os_str()),
+            ));
+        }
         for path in std::os::unix::ffi::OsStrExt::as_bytes(list.as_os_str()).split(|&c| c == b'\n') {
             if let Ok(cpath) = std::ffi::CString::new(path) {
                 if !cpath.as_bytes().is_empty() {
@@ -730,10 +669,9 @@ unsafe extern "C" fn list_texlive_files() -> bool {
     }
     let mut found: Vec<u8> = Vec::new();
     let mut search: Option<Vec<u8>> = None;
+    let command = pitex_preview_engine::lsr_cache::index_command();
     let mut p: *mut FILE = popen(
-        // The expansion comes first, on one line, then every ls-R.
-        b"kpsewhich --all -engine=xetex -progname=xelatex -expand-braces='$TEXMF:!!:$TEXINPUTS' ls-R\0"
-            as *const u8 as *const ::core::ffi::c_char,
+        command.as_ptr(),
         b"r\0" as *const u8 as *const ::core::ffi::c_char,
     );
     if p.is_null() {
@@ -755,7 +693,13 @@ unsafe extern "C" fn list_texlive_files() -> bool {
         }
         let path_bytes = std::ffi::CStr::from_ptr(line).to_bytes();
         if search.is_none() {
-            search = Some(path_bytes.to_vec());
+            let Some(expanded) = pitex_preview_engine::lsr_cache::expand_defaults(path_bytes) else {
+                free(line as *mut ::core::ffi::c_void);
+                pclose(p);
+                return false;
+            };
+            user_trees = Some(pitex_preview_engine::lsr_cache::UserTrees::read(&expanded));
+            search = Some(expanded);
         } else if !path_bytes.is_empty() {
             if can_cache {
                 if let Some(stamp) = pitex_preview_engine::lsr_cache::stamp_path(path_bytes) {
@@ -780,9 +724,10 @@ unsafe extern "C" fn list_texlive_files() -> bool {
             ret,
         );
     } else {
+        let Some(search) = search else { return false };
         loaded = 1 as ::core::ffi::c_int;
         std::env::set_var(LS_R_ENV, <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&found));
-        tree_search = search.unwrap_or_default();
+        std::env::set_var("PITEX_PREVIEW_SEARCH", <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&search));
         if can_cache {
             if let Some(ref dir) = cache_dir {
                 let cells = std::slice::from_raw_parts(
@@ -796,7 +741,7 @@ unsafe extern "C" fn list_texlive_files() -> bool {
                 if pitex_preview_engine::lsr_cache::save(
                     dir,
                     &lsr_inputs,
-                    &*(&raw const tree_search),
+                    &search,
                     table.hash.pow,
                     table.hash.count,
                     cells,
@@ -874,6 +819,17 @@ pub unsafe extern "C" fn texlive_file_path(
         return ::core::ptr::null::<::core::ffi::c_char>();
     }
     let mut path: *const ::core::ffi::c_char = find(&raw mut table, name);
+    // Building the format reads installation files before the document
+    // search begins. A restricted TEXINPUTS applies to the document itself.
+    if record_dependency.is_null() && !path.is_null() {
+        if let Some(trees) = (*(&raw const user_trees)).as_ref() {
+            use std::os::unix::ffi::OsStrExt;
+            let file = std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(path).to_bytes());
+            if !trees.accepts_indexed(std::path::Path::new(file)) {
+                return ::core::ptr::null();
+            }
+        }
+    }
     if !record_dependency.is_null() {
         let mut size: ::core::ffi::c_int = 0;
         let mut mtime: ::core::ffi::c_int = 0;

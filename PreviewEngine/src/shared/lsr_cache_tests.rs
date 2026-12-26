@@ -129,6 +129,22 @@ fn find_terminates_on_full_table_and_matches_mapped_cache_parity() {
 }
 
 #[test]
+fn indexed_files_must_belong_to_their_formats_search_path() {
+    use pitex_preview_engine::lsr_cache::UserTrees;
+    use std::path::Path;
+    let trees = UserTrees::read(b"!!/dist/tex/latex//:!!/dist/flat\n!!/dist/fonts/tfm//");
+    assert!(trees.accepts_indexed(Path::new("/dist/tex/latex/base/article.cls")));
+    assert!(trees.accepts_indexed(Path::new("/dist/flat/custom.sty")));
+    assert!(!trees.accepts_indexed(Path::new("/dist/flat/sub/custom.sty")));
+    assert!(!trees.accepts_indexed(Path::new("/dist/fonts/map/dvips/base14flags.tex")));
+    assert!(trees.accepts_indexed(Path::new("/dist/fonts/tfm/public/cmr10.tfm")));
+    assert!(!trees.accepts_indexed(Path::new("/dist/tex/latex/cmr10.tfm")));
+    assert!(trees.accepts_indexed(Path::new("/dist/web2c/texmf.cnf")));
+    let restricted = UserTrees::read(b"/empty");
+    assert!(!restricted.accepts_indexed(Path::new("/dist/tex/latex/base/article.cls")));
+}
+
+#[test]
 fn user_trees_follow_kpathsea_order_and_notice_new_files() {
     use pitex_preview_engine::lsr_cache::UserTrees;
     let stamp = SystemTime::now()
@@ -148,6 +164,9 @@ fn user_trees_follow_kpathsea_order_and_notice_new_files() {
         "home/doc/latex/only-doc.sty",
         "home/.git/hidden.sty",
         "home/fonts/tfm/f.tfm",
+        "home/fonts/tfm/wrong.sty",
+        "home/unsearched/lost.sty",
+        "home/tex/latex/other.tfm",
         "first/deep/er/a.sty",
         "first/deep/er/b.sty",
         "flat/c.sty",
@@ -159,44 +178,48 @@ fn user_trees_follow_kpathsea_order_and_notice_new_files() {
     }
     let at = |path: &str| Some(root.join(path));
     let r = root.display();
-    let system = format!("{r}/system/ls-R\n");
-    let search = format!("{r}/home:!!{r}/system:!!:{r}/first//:.:{r}/flat::{r}/last//");
-    let mut trees = UserTrees::read(search.as_bytes(), system.as_bytes());
+    let search = format!(
+        "{r}/first//:.:{r}/flat:{r}/home/tex/latex//:!!{r}/system/tex/latex//:{r}/home/tex/generic//:!!{r}/system/tex/generic//:{r}/home/tex///:!!{r}/system/tex///:{r}/last//\n{r}/home/fonts/tfm//"
+    );
+    let mut trees = UserTrees::read(search.as_bytes());
     let missing = || None;
-    assert_eq!(trees.find(b"a.sty", missing), at("first/deep/er/a.sty"), "TEXINPUTS precedes TEXMFHOME");
-    assert_eq!(trees.find(b"er/b.sty", missing), at("first/deep/er/b.sty"));
-    assert_eq!(trees.find(b"other/b.sty", missing), None);
-    assert_eq!(trees.find(b"c.sty", missing), at("flat/c.sty"));
-    assert_eq!(trees.find(b"sub/d.sty", missing), at("flat/sub/d.sty"));
-    assert_eq!(trees.find(b"d.sty", missing), None, "without // a folder's subfolders are not searched");
-    assert_eq!(trees.find(b"f.tfm", missing), at("home/fonts/tfm/f.tfm"));
-    assert_eq!(trees.find(b"e.sty", missing), at("last/e.sty"));
+    assert_eq!(trees.find(b"a.sty", None, missing), at("first/deep/er/a.sty"), "TEXINPUTS precedes TEXMFHOME");
+    assert_eq!(trees.find(b"er/b.sty", None, missing), at("first/deep/er/b.sty"));
+    assert_eq!(trees.find(b"other/b.sty", None, missing), None);
+    assert_eq!(trees.find(b"c.sty", None, missing), at("flat/c.sty"));
+    assert_eq!(trees.find(b"sub/d.sty", None, missing), at("flat/sub/d.sty"));
+    assert_eq!(trees.find(b"d.sty", None, missing), None, "without // a folder's subfolders are not searched");
+    assert_eq!(trees.find(b"f.tfm", None, missing), at("home/fonts/tfm/f.tfm"));
+    assert_eq!(trees.find(b"other.tfm", None, missing), None);
+    assert_eq!(trees.find(b"wrong.sty", None, missing), None);
+    assert_eq!(trees.find(b"lost.sty", None, missing), None);
+    assert_eq!(trees.find(b"e.sty", None, missing), at("last/e.sty"));
     let system_has = |path: &'static str| move || at(path);
-    assert_eq!(trees.find(b"e.sty", system_has("system/tex/plain/e.sty")), None, "the system trees come before this entry");
-    assert_eq!(trees.find(b"g.sty", system_has("system/tex/generic/g.sty")), at("home/tex/generic/g.sty"));
-    assert_eq!(trees.find(b"g.sty", system_has("system/tex/latex/g.sty")), None, "tex/latex precedes tex/generic in every tree");
-    assert_eq!(trees.find(b"G.sty", missing), at("home/tex/generic/g.sty"), "case is ignored when nothing else matches");
+    assert_eq!(trees.find(b"e.sty", None, system_has("system/tex/plain/e.sty")), None, "the system trees come before this entry");
+    assert_eq!(trees.find(b"g.sty", None, system_has("system/tex/generic/g.sty")), at("home/tex/generic/g.sty"));
+    assert_eq!(trees.find(b"g.sty", None, system_has("system/tex/latex/g.sty")), None, "tex/latex precedes tex/generic in every tree");
+    assert_eq!(trees.find(b"G.sty", None, missing), at("home/tex/generic/g.sty"), "case is ignored when nothing else matches");
     // A disk that ignores letter case, as on macOS, finds the file under the name asked for.
     let asked = if root.join("flat/sub/D.STY").is_file() { "flat/sub/D.STY" } else { "flat/sub/d.sty" };
-    assert_eq!(trees.find(b"sub/D.STY", missing), at(asked));
-    assert_eq!(trees.find(b"G.sty", system_has("system/tex/latex/G.sty")), None);
+    assert_eq!(trees.find(b"sub/D.STY", None, missing), at(asked));
+    assert_eq!(trees.find(b"G.sty", None, system_has("system/tex/latex/G.sty")), None);
     for name in [b"only-doc.sty" as &[u8], b"hidden.sty", b"ls-R", b"./c.sty"] {
-        assert_eq!(trees.find(name, missing), None);
+        assert_eq!(trees.find(name, None, missing), None);
     }
 
     std::fs::remove_dir_all(root.join("first")).unwrap();
     put("home/tex/latex/new/new.sty");
     trees.refresh();
-    assert_eq!(trees.find(b"a.sty", missing), at("home/tex/latex/pkg/a.sty"), "tex/latex precedes tex/plain");
-    assert_eq!(trees.find(b"new.sty", missing), at("home/tex/latex/new/new.sty"));
+    assert_eq!(trees.find(b"a.sty", None, missing), at("home/tex/latex/pkg/a.sty"), "tex/latex precedes tex/plain");
+    assert_eq!(trees.find(b"new.sty", None, missing), at("home/tex/latex/new/new.sty"));
     put("first/deep/again.sty");
     trees.refresh();
-    assert_eq!(trees.find(b"again.sty", missing), at("first/deep/again.sty"), "a tree that appears later");
+    assert_eq!(trees.find(b"again.sty", None, missing), at("first/deep/again.sty"), "a tree that appears later");
 
     // Without TEXINPUTS, kpsewhich lists the default path, which is not a user entry.
-    let search = format!("{r}/home:!!{r}/system:!!:.:{r}/home/tex///:!!{r}/system/tex///");
-    let trees = UserTrees::read(search.as_bytes(), system.as_bytes());
-    assert_eq!(trees.find(b"a.sty", missing), at("home/tex/latex/pkg/a.sty"));
-    assert_eq!(trees.find(b"c.sty", missing), None);
+    let search = format!(".:{r}/home/tex/latex//:!!{r}/system/tex/latex//:{r}/home/tex///:!!{r}/system/tex///");
+    let trees = UserTrees::read(search.as_bytes());
+    assert_eq!(trees.find(b"a.sty", None, missing), at("home/tex/latex/pkg/a.sty"));
+    assert_eq!(trees.find(b"c.sty", None, missing), None);
     std::fs::remove_dir_all(&root).unwrap();
 }

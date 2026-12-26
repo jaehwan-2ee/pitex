@@ -1208,13 +1208,14 @@ unsafe fn user_tree_file(
 ) -> Option<std::ffi::CString> {
     use crate::xetex_common_texlive_provider::texlive_user_file;
     let name = std::ffi::CStr::from_ptr(path);
-    texlive_user_file(name).or_else(|| {
-        let extension = crate::embedded_aux::default_extension_for_kind(kind as u32)?;
+    let extension = crate::embedded_aux::default_extension_for_kind(kind as u32);
+    texlive_user_file(name, extension).or_else(|| {
+        let extension = extension?;
         if name.to_bytes().ends_with(extension.as_bytes()) {
             return None;
         }
         let name = [name.to_bytes(), extension.as_bytes()].concat();
-        texlive_user_file(&std::ffi::CString::new(name).ok()?)
+        texlive_user_file(&std::ffi::CString::new(name).ok()?, Some(extension))
     })
 }
 /// True when a file that TeX asked for and did not find is there now.
@@ -1232,7 +1233,7 @@ unsafe fn missing_file_appeared(self_0: *mut tex_engine, e: *mut fileentry_t) ->
     use std::os::unix::ffi::OsStrExt;
     if path.is_null() {
         *(*e).path != b'/' as ::core::ffi::c_char
-            && crate::xetex_common_texlive_provider::texlive_user_file(std::ffi::CStr::from_ptr((*e).path)).is_some()
+            && crate::xetex_common_texlive_provider::texlive_user_file(std::ffi::CStr::from_ptr((*e).path), None).is_some()
     } else {
         std::fs::File::open(std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(path).to_bytes())).is_ok()
     }

@@ -48,7 +48,7 @@ fn entries(bbl: &str) -> Vec<(String, String)> {
 fn facts(bbl: &str, sorted: bool) -> Vec<Vec<String>> {
     let hash = regex::Regex::new(r",?hash=[0-9a-f]+").unwrap();
     let ours = regex::Regex::new(
-        r"^\\(?:keyw|range|strng|true\{nocite|field\{(?:sortinithash|sortkey|extraname|\w*dateera))\b",
+        r"^\\(?:keyw|range|strng|true\{nocite|field\{(?:sortinithash|sortkey|extraname))\b",
     )
     .unwrap();
     bbl.split("\\entry{")
@@ -68,28 +68,64 @@ fn facts(bbl: &str, sorted: bool) -> Vec<Vec<String>> {
         })
         .collect()
 }
-/// The lists of the oracle that the preview wrote, too.
-fn requested_lists(oracle: &str, actual: &str) -> Result<String, Box<dyn Error>> {
-    let header = regex::Regex::new(r"\\datalist\[entry\]\{([^}]+)\}")?;
-    let mut lists = String::new();
-    for name in header
-        .captures_iter(actual)
-        .map(|capture| capture[1].to_string())
-    {
-        let Some(list) = header
-            .captures_iter(oracle)
-            .find(|capture| capture[1] == name)
-        else {
-            return Err(format!("Oracle is missing requested datalist {name}").into());
-        };
-        let start = list.get(0).unwrap().end();
-        let end = oracle[start..]
-            .find(r"\enddatalist")
-            .ok_or("Unclosed oracle datalist")?
-            + start;
-        lists.push_str(&oracle[start..end]);
+/// Biber can add a default list for a custom reference context. Only the
+/// contexts requested by biblatex in the BCF are required in the preview.
+fn requested_lists(bcf: &str, oracle: &str, actual: &str) -> Result<String, Box<dyn Error>> {
+    let section = regex::Regex::new(r"(?s)\\refsection\{(\d+)\}(.*?)\\endrefsection")?;
+    let list = regex::Regex::new(r"(?s)\\datalist\[entry\]\{([^}]+)\}(.*?)\\enddatalist")?;
+    let index = |bbl: &str| -> Result<_, Box<dyn Error>> {
+        let mut lists = BTreeMap::new();
+        for block in section.captures_iter(bbl) {
+            for item in list.captures_iter(&block[2]) {
+                let id = (block[1].to_string(), item[1].to_string());
+                if lists.insert(id, item[2].to_string()).is_some() {
+                    return Err(format!("Duplicate datalist {} in section {}", &item[1], &block[1]).into());
+                }
+            }
+        }
+        Ok(lists)
+    };
+    let oracle = index(oracle)?;
+    let mut preview = index(actual)?;
+    let header = regex::Regex::new(r"<bcf:datalist\b[^>]*>")?;
+    let attribute = regex::Regex::new(r#"(\w+)="([^"]*)""#)?;
+    let mut expected = String::new();
+    for tag in header.find_iter(bcf) {
+        let attrs = attribute.captures_iter(tag.as_str())
+            .map(|c| (c[1].to_string(), c[2].to_string()))
+            .collect::<BTreeMap<_, _>>();
+        if attrs.get("type").is_some_and(|kind| kind != "entry") {
+            continue;
+        }
+        let id = (
+            attrs.get("section").ok_or("Missing BCF section")?.clone(),
+            attrs.get("name").ok_or("Missing BCF list name")?.clone(),
+        );
+        let reference = oracle.get(&id).ok_or_else(|| format!("Biber is missing list {id:?}"))?;
+        let result = preview.remove(&id).ok_or_else(|| format!("Preview is missing list {id:?}"))?;
+        if entries(reference) != entries(&result) {
+            return Err(format!("Different entries in list {id:?}: expected {:?}, got {:?}", entries(reference), entries(&result)).into());
+        }
+        expected.push_str(reference);
     }
-    Ok(lists)
+    if expected.is_empty() || !preview.is_empty() {
+        return Err(format!("Expected a BCF bibliography and no extra preview lists, got {:?}", preview.keys()).into());
+    }
+    Ok(expected)
+}
+
+#[test]
+fn requires_the_bcf_list_in_its_own_section() {
+    let bcf = r#"<bcf:datalist section="1" type="entry" name="first"/>"#;
+    let oracle = r"\refsection{1}\datalist[entry]{first}\entry{a}{book}{}\endentry\enddatalist\endrefsection";
+    assert!(requested_lists(bcf, oracle, oracle).is_ok());
+    for omitted in [
+        r"\refsection{1}\endrefsection".to_string(),
+        oracle.replace("section{1}", "section{2}"),
+        oracle.replace("{first}", "{second}"),
+    ] {
+        assert!(requested_lists(bcf, oracle, &omitted).is_err());
+    }
 }
 struct Case {
     name: &'static str,
@@ -131,7 +167,8 @@ fn cases() -> Vec<Case> {
 @misc{s,title={EntryS},year=2025}
 @misc{t,title={EntryT},year=2025}
 @misc{u,title={EntryU},author={Smith, John}}
-@article{v,title={EntryV},author={Garc\'\i a, D.\ E. and Juan Mart\'\i nez},year=2025}";
+@article{v,title={EntryV},author={Garc\'\i a, D.\ E. and Juan Mart\'\i nez},year=2025}
+@article{w,title={EntryW},author={family=Smith, given=Jane},year=1998}";
     vec![
         Case {
             name: "tex-names",
@@ -152,6 +189,16 @@ fn cases() -> Vec<Case> {
             options: "labelalpha=true,sorting=anyt,singletitle=true,uniquename=init",
             preamble: "",
             bib: tex_names,
+            body: r"\nocite{*}\printbibliography",
+        },
+        Case {
+            name: "historic-and-seasonal-dates",
+            options: "",
+            preamble: "",
+            bib: r"@book{a,title={Caesar},author={Díaz, Javier},date={-0044-03-15}}
+@book{b,title={Spring},author={Hunt, A.},date={2020-21}}
+@book{c,title={Clock},author={Ray, Jan},date={2021-02-03T09:15:06Z}}
+@book{d,title={Earlier},author={Díaz, Javier},date={-0050-03-15}}",
             body: r"\nocite{*}\printbibliography",
         },
         Case {
@@ -345,14 +392,7 @@ fn cases() -> Vec<Case> {
         },
     ]
 }
-fn oracle(
-    root: &Path,
-    source: &str,
-    bib: &str,
-) -> Result<(String, String, String), Box<dyn Error>> {
-    fs::create_dir_all(root)?;
-    fs::write(root.join("main.tex"), source)?;
-    fs::write(root.join("refs.bib"), bib)?;
+fn typeset(root: &Path) -> Result<(), Box<dyn Error>> {
     let latex = preview_regression::output_timeout(
         Command::new("xelatex")
             .args(["-interaction=nonstopmode", "-halt-on-error", "main.tex"])
@@ -366,6 +406,18 @@ fn oracle(
         )
         .into());
     }
+    Ok(())
+}
+
+fn oracle(
+    root: &Path,
+    source: &str,
+    bib: &str,
+) -> Result<(String, String, String), Box<dyn Error>> {
+    fs::create_dir_all(root)?;
+    fs::write(root.join("main.tex"), source)?;
+    fs::write(root.join("refs.bib"), bib)?;
+    typeset(root)?;
     let bcf = fs::read_to_string(root.join("main.bcf"))?;
     let aux = fs::read_to_string(root.join("main.aux"))?;
     let biber = preview_regression::output_timeout(
@@ -467,14 +519,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .replace("Ångström", "Öström")
                     .replace("2025", "2026")
             };
-            let (bcf, aux, expected) = oracle(
-                &root
-                    .join("oracle")
-                    .join(case.name)
-                    .join(generation.to_string()),
-                &edited,
-                &bib,
-            )?;
+            let reference = root.join("oracle").join(case.name).join(generation.to_string());
+            let (bcf, aux, expected) = oracle(&reference, &edited, &bib)?;
             let files = BTreeMap::from([
                 ("main.tex", edited.clone()),
                 ("refs.bib", bib.clone()),
@@ -489,7 +535,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .get("main.bbl")
                 .ok_or("embedded BBL missing")?;
             let actual_entries = entries(bbl);
-            let expected = requested_lists(&expected, bbl)?;
+            let expected = requested_lists(&bcf, &expected, bbl)
+                .map_err(|error| format!("{} generation {generation}: {error}", case.name))?;
             let expected_entries = entries(&expected);
             if actual_entries != expected_entries {
                 return Err(format!("{} generation {generation}: BBL mismatch\nexpected={expected_entries:?}\nactual={actual_entries:?}\nwarnings={:?}\nBCF tail={}\nactual BBL={bbl}",case.name,prepared.warnings,bcf.chars().rev().take(3500).collect::<String>().chars().rev().collect::<String>()).into());
@@ -525,6 +572,18 @@ fn run() -> Result<(), Box<dyn Error>> {
                     true,
                 )?;
                 let text = String::from_utf8(text.stdout)?;
+                if expected.contains(r"\field{dateera}") {
+                    typeset(&reference)?;
+                    let stock = preview_regression::output(
+                        Command::new("pdftotext").arg(reference.join("main.pdf")).arg("-"),
+                        None,
+                        true,
+                    )?;
+                    let stock = String::from_utf8(stock.stdout)?;
+                    if !stock.split_whitespace().eq(text.split_whitespace()) {
+                        return Err(format!("{} rendered dates differ\nBiber: {stock}\nPreview: {text}", case.name).into());
+                    }
+                }
                 if !text.contains(&marker) {
                     return Err(format!("{} unsaved marker missing: {text}", case.name).into());
                 }

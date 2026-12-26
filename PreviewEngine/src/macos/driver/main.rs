@@ -4164,6 +4164,9 @@ unsafe fn main_0(
                 as *const ::core::ffi::c_char,
         );
     }
+    let document = std::ffi::CStr::from_ptr(cfg.tex_name.as_ptr());
+    let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(document.to_bytes());
+    std::env::set_var("PITEX_PREVIEW_PROGRAM", pitex_preview_engine::select_program(Some(path)));
     if !texlive_available() {
         emit_simple(
             b"error\0" as *const u8 as *const ::core::ffi::c_char,

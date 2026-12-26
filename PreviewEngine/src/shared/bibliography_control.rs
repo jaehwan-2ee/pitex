@@ -1329,6 +1329,10 @@ pub(super) fn sort(
                         root.child("presort")
                             .map(|n| n.text.clone())
                             .unwrap_or_default()
+                    } else if field.strip_suffix("year").is_some_and(|prefix| {
+                        super::field(entry, &format!("{prefix}dateera")) == "bce"
+                    }) {
+                        format!("-{}", super::field(entry, field))
                     } else {
                         sort_text(&without_nosort(super::field(entry, field), field, root))
                     };

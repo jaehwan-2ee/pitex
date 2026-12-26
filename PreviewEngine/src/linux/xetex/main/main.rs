@@ -729,7 +729,7 @@ pub unsafe extern "C" fn ttstub_input_open(
             strcat(&raw mut tmp as *mut ::core::ffi::c_char, *exts_0);
             tlpath = texlive_file_path(
                 &raw mut tmp as *mut ::core::ffi::c_char,
-                ::core::ptr::null_mut::<FILE>(),
+                dependency_tape,
             );
             exts_0 = exts_0.offset(1);
         }
@@ -1853,6 +1853,7 @@ unsafe fn main_0(
         }
         i += 1;
     }
+    select_format(doc_path);
     if !texlive_available() {
         fprintf(
             stderr,
@@ -1863,7 +1864,6 @@ unsafe fn main_0(
         return 1 as ::core::ffi::c_int;
     }
     fprintf(stderr, b"Using TeX Live.\n\0" as *const u8 as *const ::core::ffi::c_char);
-    select_format(doc_path);
     lock_format();
     if !validate_format() && !bootstrap_format() {
         fprintf(
@@ -1988,46 +1988,12 @@ const PDFLATEX_INI: &str = include_str!("../../../../format/pitex-pdflatex.ini")
 /// below 256 is one byte in every output file, special and file name, as in pdfTeX.
 pub static mut byte_characters: bool = false;
 
-/// The app passes the engine of the project's build command in
-/// PITEX_PREVIEW_PROGRAM; without it, the document's `% !TEX program` line decides.
-fn wants_pdflatex(requested: Option<&str>, source: &[u8]) -> bool {
-    match requested {
-        Some("pdflatex") => true,
-        Some("xelatex") => false,
-        _ => magic_program(source).as_deref() == Some("pdflatex"),
-    }
-}
-
-/// `% !TEX program = x` or `% !TEX TS-program = x` among the leading comment lines.
-fn magic_program(source: &[u8]) -> Option<String> {
-    for line in String::from_utf8_lossy(source).lines() {
-        let line = line.trim().to_ascii_lowercase();
-        if line.is_empty() {
-            continue;
-        }
-        let comment = line.strip_prefix('%')?;
-        let Some(rest) = comment.trim_start().strip_prefix("!tex") else { continue };
-        let rest = rest.trim_start();
-        let rest = rest.strip_prefix("ts-").unwrap_or(rest);
-        let Some(value) = rest.strip_prefix("program").and_then(|r| r.trim_start().strip_prefix('=')) else {
-            continue;
-        };
-        return value.split_whitespace().next().map(str::to_string);
-    }
-    None
-}
-
 unsafe fn select_format(doc_path: *const ::core::ffi::c_char) {
-    use std::io::Read;
-    let mut source = Vec::new();
-    if !doc_path.is_null() {
-        let path = std::ffi::CStr::from_ptr(doc_path).to_string_lossy().into_owned();
-        if let Ok(file) = std::fs::File::open(path) {
-            let _ = file.take(64 * 1024).read_to_end(&mut source);
-        }
-    }
-    let requested = std::env::var("PITEX_PREVIEW_PROGRAM").ok();
-    byte_characters = wants_pdflatex(requested.as_deref(), &source);
+    use std::os::unix::ffi::OsStrExt;
+    let path = (!doc_path.is_null()).then(|| std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(doc_path).to_bytes()));
+    let program = pitex_preview_engine::select_program(path);
+    std::env::set_var("PITEX_PREVIEW_PROGRAM", program);
+    byte_characters = program == "pdflatex";
     format_name = if byte_characters {
         b"pitex-pdflatex.ini\0".as_ptr().cast()
     } else {
@@ -2052,28 +2018,6 @@ unsafe fn format_source() -> *const ::core::ffi::c_char {
     path.into_raw()
 }
 
-#[cfg(test)]
-mod format_tests {
-    use super::*;
-
-    #[test]
-    fn build_program_overrides_the_magic_comment() {
-        let pdf = b"% !TEX program = pdflatex\n\\documentclass{article}";
-        assert!(wants_pdflatex(None, pdf));
-        assert!(!wants_pdflatex(Some("xelatex"), pdf));
-        assert!(wants_pdflatex(Some("pdflatex"), b"\\documentclass{article}"));
-        assert!(!wants_pdflatex(None, b"\\documentclass{article}"));
-        assert!(!wants_pdflatex(Some("lualatex"), b"\\documentclass{article}"));
-    }
-
-    #[test]
-    fn magic_comment_spellings() {
-        assert_eq!(magic_program(b"%!TEX program=pdflatex\n").as_deref(), Some("pdflatex"));
-        assert_eq!(magic_program(b"% !TeX TS-program = XeLaTeX\n").as_deref(), Some("xelatex"));
-        assert_eq!(magic_program(b"\n% intro\n% !TEX encoding = UTF-8\n% !TEX program = pdflatex\n").as_deref(), Some("pdflatex"));
-        assert_eq!(magic_program(b"\\documentclass{article}\n% !TEX program = pdflatex\n"), None);
-    }
-}
 pub const TECTONIC_FORMAT_VERSION: ::core::ffi::c_int = 37 as ::core::ffi::c_int;
 pub const O_RDWR: ::core::ffi::c_int = 0o2 as ::core::ffi::c_int;
 pub const O_CREAT: ::core::ffi::c_int = 0o100 as ::core::ffi::c_int;
