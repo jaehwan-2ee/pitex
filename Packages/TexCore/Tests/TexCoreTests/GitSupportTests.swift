@@ -1937,4 +1937,78 @@ final class GitSupportTests: XCTestCase {
         let normal = GitChange(path: "notes.tex", originalPath: nil, kind: .untracked, staged: false)
         XCTAssertEqual(GitSupport.workingFileDiffArgs(normal).last, "notes.tex")
     }
+
+    /// R16M-10: `commit -am` also takes the owner's execute bit and a submodule's commit, so the
+    /// local and the remote fingerprint see both, in a linked worktree too.
+    func testCommitFingerprintSeesTheExecuteBitAndTheSubmoduleCommit() async throws {
+        let repo = try Repository()
+        let linked = repo.root.appendingPathExtension("linked")
+        defer {
+            try? FileManager.default.removeItem(at: linked)
+            try? FileManager.default.removeItem(at: repo.root)
+        }
+        try repo.git(["config", "core.filemode", "true"])
+        try repo.write("script.sh", "base\n")
+        try repo.commit()
+        try repo.git(["worktree", "add", "-q", linked.path])
+
+        for root in [repo.root, linked] {
+            func git(_ args: [String]) throws { try repo.git(["-C", root.path] + args) }
+            let author = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"]
+            func commitInside(_ text: String) throws {
+                try Data(text.utf8).write(to: root.appendingPathComponent("refs/db"))
+                try git(["-C", "refs"] + author + ["commit", "-qam", text])
+            }
+            try git(["init", "-q", "refs"])
+            try Data("v1".utf8).write(to: root.appendingPathComponent("refs/db"))
+            try git(["-C", "refs", "add", "db"])
+            try commitInside("v1")
+            try git(["-c", "advice.addEmbeddedRepo=false", "add", "refs"])
+            try git(["commit", "-qm", "add refs"])
+
+            let script = root.appendingPathComponent("script.sh")
+            func chmodScript(_ mode: Int) throws {
+                try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: script.path)
+            }
+            try Data("reviewed\n".utf8).write(to: script)
+            try chmodScript(0o644)
+            try commitInside("v2")
+
+            let status = GitSupport.parseStatus(try repo.git(["-C", root.path] + GitSupport.statusArgs), root: root.path)
+            XCTAssertEqual(GitSupport.commitWorktreeFiles(status), ["refs", "script.sh"])
+            func fingerprint(remote: Bool) async throws -> String {
+                let outcome = await GitSupport.commitWorktreeFingerprint(for: status, in: root, isRemote: remote) { args in
+                    do { return GitCommandResult(code: 0, stdout: try repo.git(["-C", root.path] + args), stderr: "") }
+                    catch { return GitCommandResult(code: 1, stdout: "", stderr: "\(error)") }
+                }
+                guard case let .ok(print?) = outcome else { throw NSError(domain: "fingerprint: \(outcome)", code: 1) }
+                return print
+            }
+            for remote in [false, true] {
+                let name = "\(root.lastPathComponent), remote: \(remote)"
+                let shown = try await fingerprint(remote: remote)
+                // Git ignores the group's bit.
+                try chmodScript(0o654)
+                let groupOnly = try await fingerprint(remote: remote)
+                XCTAssertEqual(groupOnly, shown, name)
+                try chmodScript(0o744)
+                let executable = try await fingerprint(remote: remote)
+                XCTAssertNotEqual(executable, shown, name)
+                try chmodScript(0o644)
+                let restored = try await fingerprint(remote: remote)
+                XCTAssertEqual(restored, shown, name)
+                try commitInside("v3 \(remote)")
+                let moved = try await fingerprint(remote: remote)
+                XCTAssertNotEqual(moved, shown, name)
+                // Packing the branch is no new commit, and a commit after it is seen.
+                try git(["-C", "refs", "pack-refs", "--all"])
+                let packed = try await fingerprint(remote: remote)
+                XCTAssertEqual(packed, moved, name)
+                try commitInside("v4 \(remote)")
+                try git(["-C", "refs", "pack-refs", "--all"])
+                let repacked = try await fingerprint(remote: remote)
+                XCTAssertNotEqual(repacked, moved, name)
+            }
+        }
+    }
 }
