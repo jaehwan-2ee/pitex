@@ -625,6 +625,8 @@ extension WorkspaceModel {
             let box = UndoCreatedItemsBox(createdURLs: createdURLs, replacedPairs: [])
             registerUndoForCreatedItems(box, actionName: String(localized: "workspace.undo_duplicate"))
         }
+        // The device copied its own file, which may be newer than the mirror's.
+        if remote != nil, !createdPaths.isEmpty { await pullRemote() }
         await rescanProjectNow()
         if !createdPaths.isEmpty { workspaceSelectRequest = createdPaths }
         refreshGit()
@@ -1751,13 +1753,20 @@ extension WorkspaceModel {
         guard let root = projectURL, remote == nil, ensureWritableProject() else { return false }
         let replaced = box.replacedPairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
         guard await confirmAndCloseAffectedOpenDocuments(for: replaced, root: root) else { return false }
+        var restored: [URL] = []
         var retrashedReplaced: [TrashedItemRecord] = []
         var unrestored: [String] = []
         await MirrorWrites.shared.enter()
         // Each replaced item goes back to the Trash only as its copy returns in its place.
         for pair in box.trashedCreatedPairs where FileManager.default.fileExists(atPath: pair.trashed.path) {
             let replaces = box.replacedPairs.contains { $0.original == pair.original }
-            guard replaces || !Self.itemExists(pair.original) else { continue }
+            guard replaces || !Self.itemExists(pair.original) else {
+                workspaceOperationNotice = String(
+                    format: String(localized: "workspace.conflict_title"),
+                    pair.original.lastPathComponent
+                )
+                continue
+            }
             guard pair.identity == nil || FileIdentity.of(pair.trashed) == pair.identity else {
                 unrestored.append(pair.original.lastPathComponent)
                 continue
@@ -1769,17 +1778,20 @@ extension WorkspaceModel {
                 ) {
                     retrashedReplaced.append(replaced)
                 }
+                restored.append(pair.original)
             } catch {
                 unrestored.append(pair.original.lastPathComponent)
             }
         }
+        // The next Undo removes only what came back here.
+        box.createdURLs = restored
         box.replacedPairs = retrashedReplaced
         MirrorWrites.shared.leave()
         noteUnrestored(unrestored)
         await rescanProjectNow()
-        workspaceSelectRequest = box.createdURLs.compactMap { try? Self.relativePath(for: $0, root: root).rawValue }
+        workspaceSelectRequest = restored.compactMap { try? Self.relativePath(for: $0, root: root).rawValue }
         refreshGit()
-        return true
+        return !restored.isEmpty
     }
 
     @discardableResult
