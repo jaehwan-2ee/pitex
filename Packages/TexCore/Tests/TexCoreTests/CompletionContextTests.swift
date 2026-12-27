@@ -259,6 +259,8 @@ final class CompletionContextTests: XCTestCase {
         ] {
             XCTAssertEqual(inserted(source, at: "p. 2"), source.replacingOccurrences(of: "{old}", with: "{old,new}"), source)
         }
+        // R17M-11: the group's end is not the brace in a comment.
+        XCTAssertEqual(inserted("\\cite[see p. 2]{old,% } gone\nreal}", at: "p. 2"), "\\cite[see p. 2]{old,% } gone\nreal,new}")
         XCTAssertNil(inserted(#"\cite[see]{old} p. 2"#, at: "p. 2"))
         XCTAssertNil(inserted(#"\footnote{\cite{old} p. 2}"#, at: "p. 2"))
     }

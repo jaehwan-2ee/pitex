@@ -1598,6 +1598,14 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertEqual(SubmissionBundle.blankingLiteralsAndVerbatim(source).utf16.count, source.utf16.count)
     }
 
+    /// R17M-04: listings prints `\end {lstlisting}`, and the names after it.
+    func testNamesPrintedAfterASpacedEndAreNoReferences() {
+        let listing = "\\begin{lstlisting}\n\\end {lstlisting}\n\\lstinputlisting{notes.txt}\n\\end{lstlisting}\n"
+        XCTAssertEqual(SubmissionBundle.references(in: listing + "\\lstinputlisting{real.py}\n").listings, ["real.py"])
+        // The verbatim package ends at the spaced form.
+        XCTAssertEqual(SubmissionBundle.references(in: "\\begin{verbatim}\nx\n\\end {verbatim}\n\\lstinputlisting{real.py}\n").listings, ["real.py"])
+    }
+
     /// R14M-22: multi-line `\href[options]{url%...}{text}` skips the optional
     /// bracket group when tracking open braces across lines.
     func testStripCommentsPreservesMultilineHrefWithOptions() {

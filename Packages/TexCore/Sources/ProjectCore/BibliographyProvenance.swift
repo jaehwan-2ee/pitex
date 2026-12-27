@@ -144,9 +144,8 @@ public enum BibliographyProvenance {
 
         func pathMatches(_ recorded: String, url: URL) -> Bool {
             let resolved = url.resolvingSymlinksInPath().standardizedFileURL
-            if let local = resolveRecordedPath(recorded), local.path == resolved.path {
-                return true
-            }
+            // A file that is here is that file: `a/text.tex` is not the `text.tex` beside main.
+            if let local = resolveRecordedPath(recorded) { return local.path == resolved.path }
             let relToRoot = resolved.path.hasPrefix(rootPrefix) ? String(resolved.path.dropFirst(rootPrefix.count)) : nil
             let mainDirPrefix = mainDir.path.hasSuffix("/") ? mainDir.path : mainDir.path + "/"
             let relToMain = resolved.path.hasPrefix(mainDirPrefix) ? String(resolved.path.dropFirst(mainDirPrefix.count)) : nil
