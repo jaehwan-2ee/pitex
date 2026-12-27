@@ -9,7 +9,7 @@ import test from "node:test";
 import type { AdapterHost } from "./adapter.ts";
 import { ClaudeAdapter, insideProject, type ClaudeQueryFn, type ClaudeQueryOptions, type ClaudeSessionApi } from "./claude-adapter.ts";
 import { claudePromptCount, claudeTurnCut, createClaudeStreamState, keepTurnsOf, mapClaudeMessage, replayClaudeMessages, type Json } from "./claude-map.ts";
-import { threadIdFor } from "./session-index.ts";
+import { sessionTodosFor, threadIdFor } from "./session-index.ts";
 
 const AGENT = "toolu_agent";
 
@@ -505,5 +505,39 @@ test("R15M-34: real rewind serializes with prompt via sessionGate while dryRun r
   } finally {
     await adapter.stop();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R16M-17: Fork and Rewind keep the checklist of the turns they keep", async () => {
+  const todo = (id: string, text: string): Json[] => [
+    { type: "assistant", uuid: `${id}-call`, message: { role: "assistant", content: [{ type: "tool_use", id, name: "TodoWrite", input: { todos: [{ content: text, status: "in_progress" }] } }] } },
+    { type: "user", uuid: `${id}-result`, message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] } },
+  ];
+  // The first turn has its own list, or none.
+  for (const early of [todo("t1", "Outline"), []]) {
+    for (const command of ["fork_session", "rewind"]) {
+      const { dir, adapter, saved, collected, reply } = await twoTurns();
+      try {
+        const first = [...SAVED.slice(0, 2), ...early, said("a1", "Re: First")];
+        saved["sess-1"] = [...first, { type: "user", uuid: "u2", message: { role: "user", content: "Second" } }, ...todo("t2", "Rewrite"), said("a2", "Re: Second")];
+        saved["forked-1"] = first;
+        const todos = async () => {
+          await adapter.handleCommand({ type: "get_messages", id: "m" }, collected.host);
+          return ((reply("get_messages").data as Json).todos as Json[] | undefined)?.map((item) => item.text) ?? [];
+        };
+        const file = (reply("prompt").data as Json).sessionFile as string;
+        await adapter.handleCommand({ type: "switch_session", id: "open", sessionPath: file }, collected.host);
+        assert.deepEqual(await todos(), ["Rewrite"]);
+        await adapter.handleCommand({ type: command, id: "cut", keepTurns: 1, turns: 2, conversation: true, files: false }, collected.host);
+        assert.equal(reply(command).success, true, String(reply(command).error));
+        const expected = early.length > 0 ? ["Outline"] : [];
+        assert.deepEqual(await todos(), expected, command);
+        const kept = command === "fork_session" ? ((reply(command).data as Json).sessionPath as string) : file;
+        assert.deepEqual((sessionTodosFor(dir, kept) ?? []).map((item) => item.text), expected, command);
+      } finally {
+        await adapter.stop();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
   }
 });
