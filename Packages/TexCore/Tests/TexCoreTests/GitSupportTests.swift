@@ -1505,6 +1505,59 @@ final class GitSupportTests: XCTestCase {
         let unstaged = GitChange(path: "lib", originalPath: nil, kind: .modified, staged: false)
         XCTAssertTrue(GitSupport.rowProbeArgs(staged).contains("--ignore-submodules=dirty"))
         XCTAssertFalse(GitSupport.rowProbeArgs(unstaged).contains("--ignore-submodules=dirty"))
+        // R17M-01: discarding a new name runs `git rm -f`, which deletes the submodule's folder.
+        for kind in [GitChangeKind.added, .renamed] {
+            let new = GitChange(path: "lib", originalPath: kind == .renamed ? "old" : nil, kind: kind, staged: true)
+            XCTAssertTrue(GitSupport.rowProbeArgs(new).contains("--ignore-submodules=none"))
+            XCTAssertTrue(GitSupport.snapshotStatusArgs(new).contains("--ignore-submodules=none"))
+        }
+    }
+
+    /// R17M-01: Discard of a submodule just added or renamed keeps the work inside; Unstage still runs.
+    func testDiscardOfANewSubmoduleKeepsTheWorkInside() throws {
+        for renamed in [false, true] {
+            let (library, repo) = (try Repository(), try Repository())
+            defer { for each in [library, repo] { try? FileManager.default.removeItem(at: each.root) } }
+            try Data("one\n".utf8).write(to: library.root.appendingPathComponent("a.tex"))
+            for args in [["add", "a.tex"], ["commit", "-qm", "one"]] { try library.git(args) }
+            try repo.git(["commit", "-q", "--allow-empty", "-m", "start"])
+            try repo.git(["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", library.root.path, "parts"])
+            if renamed {
+                try repo.git(["commit", "-qam", "parts"])
+                try repo.git(["mv", "parts", "moved"])
+            }
+            let change = GitChange(path: renamed ? "moved" : "parts", originalPath: renamed ? "parts" : nil,
+                                   kind: renamed ? .renamed : .added, staged: true)
+            let work = repo.root.appendingPathComponent(change.path + "/a.tex")
+            try Data("mine\n".utf8).write(to: work)
+            XCTAssertThrowsError(try repo.act(change, GitSupport.discardSteps(change)))
+            XCTAssertEqual(try String(contentsOf: work, encoding: .utf8), "mine\n")
+            // Unstage leaves the folder alone, so it still runs; so does Discard of a clean submodule.
+            XCTAssertNil(GitSupport.rowRefusal(change, probe: try repo.git(GitSupport.rowProbeArgs(change))))
+            try Data("one\n".utf8).write(to: work)
+            XCTAssertNil(GitSupport.rowRefusal(change, probe: try repo.git(GitSupport.rowProbeArgs(change)), rewritesWorktree: true))
+        }
+    }
+
+    /// R17M-16: Discard restores the mode too, so a `chmod` after the prompt is a change.
+    func testLocalRowSnapshotNotesTheExecutableBit() async throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        let script = repo.root.appendingPathComponent("run.sh")
+        try Data("echo\n".utf8).write(to: script)
+        func snapshot() async throws -> String {
+            let row = GitChange(path: "run.sh", originalPath: nil, kind: .untracked, staged: false)
+            let outcome = await GitSupport.rowSnapshot(row, in: repo.root, isRemote: false) { args in
+                let output = try? repo.git(args)
+                return GitCommandResult(code: output == nil ? 1 : 0, stdout: output ?? "")
+            }
+            guard case let .ok(text) = outcome else { throw CocoaError(.fileReadUnknown) }
+            return text
+        }
+        let before = try await snapshot()
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let after = try await snapshot()
+        XCTAssertNotEqual(before, after)
     }
 
     /// R14M-26: when a remote login shell prints a banner, the transport truncates
