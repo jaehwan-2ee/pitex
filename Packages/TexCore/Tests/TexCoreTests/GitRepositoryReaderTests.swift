@@ -537,6 +537,10 @@ final class GitRepositoryReaderTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let commands = GitTestCommands()
         try await initialize(commands, root: root)
+        // Disable macOS Git's automatic NFD->NFC precomposition so git status
+        // reports the actual raw path bytes stored on disk (matching Linux/SSH remotes).
+        try await commands.checked(["config", "core.precomposeunicode", "false"], in: root)
+        await commands.clear()
 
         let nfc = "caf\u{00E9}.tex"
         let nfd = "cafe\u{0301}.tex"
@@ -550,7 +554,7 @@ final class GitRepositoryReaderTests: XCTestCase {
         XCTAssertEqual(Array(firstChange.path.utf8), Array(nfc.utf8))
 
         // Replace NFC filename with NFD bytes. On filesystems that preserve distinct
-        // byte spellings (Linux / remote devices), Refresh must not hit the NFC cache.
+        // byte spellings (Linux, APFS, remote devices), Refresh must not hit the NFC cache.
         try FileManager.default.removeItem(atPath: nfcPath)
         try Data("hello\n".utf8).write(to: URL(fileURLWithPath: nfdPath))
         let diskNames = try FileManager.default.contentsOfDirectory(atPath: root.path)
@@ -581,6 +585,49 @@ final class GitRepositoryReaderTests: XCTestCase {
             XCTAssertTrue(calls.contains { $0.first == "log" }, "NFD branch switch must reload history")
             XCTAssertEqual(Array(switched.status.branch.utf8), Array(nfdBranch.utf8))
         }
+
+        // Synthetic runner check: exercises both status-cache and history-cache
+        // UTF-8 byte invalidation deterministically on every filesystem (including APFS).
+        let synthetic = GitRepositoryReader()
+        let oid = String(repeating: "a", count: 40)
+        actor SyntheticState {
+            var useNFD = false
+            var logCalls = 0
+            func setNFD(_ value: Bool) { useNFD = value }
+            func incrementLog() { logCalls += 1 }
+        }
+        let state = SyntheticState()
+        let runSynthetic: @Sendable ([String], String) async -> GitCommandResult = { args, _ in
+            let nfdMode = await state.useNFD
+            let branch = nfdMode ? nfdBranch : nfcBranch
+            let file = nfdMode ? nfd : nfc
+            if args == GitSupport.topLevelArgs {
+                return GitCommandResult(code: 0, stdout: "\(root.path)\n", stderr: "")
+            }
+            if args == GitSupport.statusArgs {
+                return GitCommandResult(code: 0, stdout: "## \(branch)\0?? \(file)\0", stderr: "")
+            }
+            if args == GitSupport.referencesArgs {
+                return GitCommandResult(code: 0, stdout: "\(oid) HEAD\n\(oid) refs/heads/\(branch)\n", stderr: "")
+            }
+            if args.first == "log" {
+                await state.incrementLog()
+                return GitCommandResult(code: 0, stdout: "", stderr: "")
+            }
+            return GitCommandResult(code: 0, stdout: "", stderr: "")
+        }
+        guard case let .snapshot(s1) = await synthetic.read(in: root.path, scope: "synthetic", now: epoch, runner: runSynthetic) else {
+            return XCTFail("Expected synthetic NFC snapshot")
+        }
+        await state.setNFD(true)
+        guard case let .snapshot(s2) = await synthetic.read(in: root.path, scope: "synthetic", now: epoch.addingTimeInterval(4), runner: runSynthetic) else {
+            return XCTFail("Expected synthetic NFD snapshot")
+        }
+        XCTAssertEqual(Array(try XCTUnwrap(s1.status.unstaged.first).path.utf8), Array(nfc.utf8))
+        XCTAssertEqual(Array(try XCTUnwrap(s2.status.unstaged.first).path.utf8), Array(nfd.utf8))
+        XCTAssertEqual(Array(s2.status.branch.utf8), Array(nfdBranch.utf8))
+        let totalLogCalls = await state.logCalls
+        XCTAssertEqual(totalLogCalls, 2)
     }
 
     /// R14M-28: `GitRepositoryReader` records `headOid` and refreshes `stagedHashes`

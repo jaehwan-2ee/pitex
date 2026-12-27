@@ -102,9 +102,24 @@ final class RemoteRound14RegressionTests: XCTestCase {
             try await fixture.sync.validateSaveAs(allowed, byteCount: 16)
         }
 
-        // On a case-sensitive volume (`foldsCase: false`), distinct-case names are allowed.
+        // On a case-sensitive volume (`foldsCase: false`), distinct-case names are allowed
+        // when the remote filesystem itself is case-sensitive; on a case-insensitive remote
+        // (such as local APFS during macOS tests), probing `Main.tex` sees `main.tex` as an
+        // existing untracked file and rejects with conflict status 2 rather than a case clash.
         let caseSensitive = fixture.relaunched(foldsCase: false)
-        try await caseSensitive.validateSaveAs("Main.tex", byteCount: 16)
+        let remoteIsCaseSensitive = !FileManager.default.fileExists(
+            atPath: fixture.remote.appendingPathComponent("Main.tex").path
+        )
+        if remoteIsCaseSensitive {
+            try await caseSensitive.validateSaveAs("Main.tex", byteCount: 16)
+        } else {
+            do {
+                try await caseSensitive.validateSaveAs("Main.tex", byteCount: 16)
+                XCTFail("Expected conflict status 2 when case-insensitive remote already holds main.tex")
+            } catch let SSHError.remote(status, _) {
+                XCTAssertEqual(status, 2)
+            }
+        }
     }
 
     func testValidateSaveAsRejectsUnpulledRemoteConflictBeforeLocalWrite() async throws {
