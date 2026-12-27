@@ -578,6 +578,9 @@ export class ClaudeAdapter implements CliAdapter {
   private effort: string | null = null;
   /** Permission mode of this conversation (CLAUDE_MODES). A new conversation starts in default. */
   private mode = "default";
+  /** The mode the running CLI took last: a refused pick goes back to it. */
+  private acceptedMode = "default";
+  private modePicks = 0;
   private models: ListedClaudeModel[] = [];
   private allowKeys = new Set<string>();
   private pending = new Map<string, PendingApproval>();
@@ -760,6 +763,7 @@ export class ClaudeAdapter implements CliAdapter {
       options: this.buildOptions(this.binary, resumeId, controller),
     });
     this.query = query;
+    this.acceptedMode = this.mode;
     void this.readLoop(generation, query);
     const models = await this.loadModels(query);
     if (generation === this.generation && models.length > 0) {
@@ -1144,18 +1148,23 @@ export class ClaudeAdapter implements CliAdapter {
       host.respond("set_mode", false, undefined, "Claude Code cannot use that permission mode.", command.id);
       return;
     }
-    const previous = this.mode;
     const query = this.query;
+    const pick = ++this.modePicks;
     this.mode = command.modeId;
     if (query?.setPermissionMode) {
       try {
         await query.setPermissionMode(command.modeId);
       } catch (error) {
         // Another conversation (its own CLI) or a later pick has set the mode since.
-        if (this.query === query && this.mode === command.modeId) this.mode = previous;
+        if (this.query === query && pick === this.modePicks) {
+          this.mode = this.acceptedMode;
+          this.remember();
+        }
         throw error;
       }
     }
+    // The CLI may have moved to another mode itself while this pick was open.
+    if (this.query === query) this.acceptedMode = pick === this.modePicks ? this.mode : command.modeId;
     this.remember();
     this.emitMode();
     host.respond("set_mode", true, { mode: this.modeState() }, undefined, command.id);
@@ -1163,7 +1172,7 @@ export class ClaudeAdapter implements CliAdapter {
 
   /** Records the mode for this conversation, tells the CLI when `push`, and tells the host. */
   private async applyMode(mode: string, push: boolean): Promise<void> {
-    this.mode = mode;
+    this.mode = this.acceptedMode = mode;
     this.remember();
     if (push && this.query?.setPermissionMode) {
       try {
