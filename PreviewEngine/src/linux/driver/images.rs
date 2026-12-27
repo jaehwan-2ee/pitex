@@ -1619,7 +1619,7 @@ unsafe extern "C" fn bmp_encode(
     let mut ncol: uint32_t = le32(d.offset(46 as ::core::ffi::c_int as isize));
     let mut topdown: bool = h < 0 as int32_t;
     if h < 0 as int32_t {
-        h = -h;
+        h = h.wrapping_neg();
     }
     if w <= 0 as int32_t || h <= 0 as int32_t || w > 30000 as int32_t
         || h > 30000 as int32_t || comp != 0 as uint32_t
@@ -1645,11 +1645,17 @@ unsafe extern "C" fn bmp_encode(
     {
         return -(1 as ::core::ffi::c_int);
     }
-    let mut pal: *const ::core::ffi::c_uchar = d
-        .offset(14 as ::core::ffi::c_int as isize)
-        .offset(hsize as isize);
-    if bpp == 8 as ::core::ffi::c_uint && ncol == 0 as uint32_t {
-        ncol = 256 as uint32_t;
+    let pal_off: size_t = match (14 as size_t).checked_add(hsize as size_t) {
+        Some(p) if p <= n => p,
+        _ => return -(1 as ::core::ffi::c_int),
+    };
+    if bpp == 8 as ::core::ffi::c_uint {
+        if pal_off.checked_add(4 as size_t).is_none_or(|end| end > n) {
+            return -(1 as ::core::ffi::c_int);
+        }
+        if ncol == 0 as uint32_t {
+            ncol = 256 as uint32_t;
+        }
     }
     let mut rgb: *mut ::core::ffi::c_uchar = malloc(
         (w as size_t).wrapping_mul(h as size_t).wrapping_mul(3 as size_t),
@@ -1683,20 +1689,22 @@ unsafe extern "C" fn bmp_encode(
             if bpp == 8 as ::core::ffi::c_uint {
                 let mut i: ::core::ffi::c_uint = *row.offset(x as isize)
                     as ::core::ffi::c_uint;
-                let mut c: *const ::core::ffi::c_uchar = pal
-                    .offset(
-                        (4 as ::core::ffi::c_uint)
-                            .wrapping_mul(
-                                (if (i as uint32_t) < ncol {
-                                    i
-                                } else {
-                                    0 as ::core::ffi::c_uint
-                                }),
-                            ) as isize,
-                    );
-                if c.offset(3 as ::core::ffi::c_int as isize) > d.offset(n as isize) {
-                    c = pal;
-                }
+                let idx: size_t = (if (i as uint32_t) < ncol {
+                    i
+                } else {
+                    0 as ::core::ffi::c_uint
+                }) as size_t;
+                let entry_off: size_t = match pal_off
+                    .checked_add(idx.wrapping_mul(4 as size_t))
+                {
+                    Some(pos)
+                        if pos.checked_add(4 as size_t).is_some_and(|end| end <= n) =>
+                    {
+                        pos
+                    }
+                    _ => pal_off,
+                };
+                let mut c: *const ::core::ffi::c_uchar = d.offset(entry_off as isize);
                 *o.offset(0 as ::core::ffi::c_int as isize) = *c
                     .offset(2 as ::core::ffi::c_int as isize);
                 *o.offset(1 as ::core::ffi::c_int as isize) = *c
@@ -1795,4 +1803,99 @@ pub unsafe extern "C" fn image_encode(
     }
     (*out).ok = true_0 != 0;
     return 0 as ::core::ffi::c_int;
+}
+
+#[cfg(test)]
+mod r14_tests {
+    use super::*;
+
+    fn make_bmp(hsize: u32, w: i32, h: i32, bpp: u16, off: u32, tail: &[u8]) -> Vec<u8> {
+        let total = (54 + tail.len()) as u32;
+        let mut buf = Vec::with_capacity(total as usize);
+        buf.extend_from_slice(b"BM");
+        buf.extend_from_slice(&total.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&off.to_le_bytes());
+        buf.extend_from_slice(&hsize.to_le_bytes());
+        buf.extend_from_slice(&w.to_le_bytes());
+        buf.extend_from_slice(&h.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&bpp.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&2835i32.to_le_bytes());
+        buf.extend_from_slice(&2835i32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(tail);
+        buf
+    }
+
+    #[test]
+    fn bmp_encode_rejects_out_of_bounds_palette_and_headers() {
+        unsafe {
+            let mut warn = pbuf {
+                data: ::core::ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            };
+            let mut img: pdf_image = ::core::mem::zeroed();
+            let name = b"bad.bmp\0".as_ptr().cast();
+
+            let pe12 = make_bmp(0x100_0000, 1, 1, 8, 54, &[0u8; 10]);
+            assert_eq!(pe12.len(), 64);
+            assert_eq!(
+                bmp_encode(pe12.as_ptr(), pe12.len(), &raw mut img, &raw mut warn, name),
+                -1
+            );
+            image_free(&raw mut img);
+
+            // 14 + 40 = 54, only 3 bytes remain after header (< 4-byte palette entry)
+            let short_pal = make_bmp(40, 1, 1, 8, 50, &[1, 2, 3]);
+            assert_eq!(
+                bmp_encode(
+                    short_pal.as_ptr(),
+                    short_pal.len(),
+                    &raw mut img,
+                    &raw mut warn,
+                    name
+                ),
+                -1
+            );
+            image_free(&raw mut img);
+
+            // 24-bit BMP with out-of-bounds header size
+            let bad24 = make_bmp(0x100_0000, 1, 1, 24, 54, &[0u8; 10]);
+            assert_eq!(
+                bmp_encode(bad24.as_ptr(), bad24.len(), &raw mut img, &raw mut warn, name),
+                -1
+            );
+            image_free(&raw mut img);
+
+            // i32::MIN height must not overflow on negation
+            let min_h = make_bmp(40, 1, i32::MIN, 24, 54, &[0u8; 10]);
+            assert_eq!(
+                bmp_encode(min_h.as_ptr(), min_h.len(), &raw mut img, &raw mut warn, name),
+                -1
+            );
+            image_free(&raw mut img);
+
+            // Valid entry 0 at [54..58), truncated entry 1 at [58..61), pixel at off=57 selects 1
+            let trunc_entry = make_bmp(40, 1, 1, 8, 57, &[10, 20, 30, 1, 0, 0, 0]);
+            assert_eq!(trunc_entry.len(), 61);
+            assert_eq!(
+                bmp_encode(
+                    trunc_entry.as_ptr(),
+                    trunc_entry.len(),
+                    &raw mut img,
+                    &raw mut warn,
+                    name
+                ),
+                0
+            );
+            image_free(&raw mut img);
+            pbuf_free(&raw mut warn);
+        }
+    }
 }

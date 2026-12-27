@@ -361,11 +361,16 @@ fn sized_index(d: &[u8], at: usize, count: usize) -> Option<Vec<usize>> {
     if !(1..=4).contains(&size) {
         return None;
     }
-    let base = at + 2 + (count + 1) * size;
+    let base = at
+        .checked_add(2)?
+        .checked_add(count.checked_add(1)?.checked_mul(size)?)?;
     let starts = (0..=count)
-        .map(|i| be(d, at + 3 + i * size, size).map(|v| base + v))
+        .map(|i| {
+            let v = be(d, at.checked_add(3)?.checked_add(i.checked_mul(size)?)?, size)?;
+            (v >= 1).then(|| base.checked_add(v)).flatten()
+        })
         .collect::<Option<Vec<_>>>()?;
-    (*starts.last()? <= d.len()).then_some(starts)
+    (starts.windows(2).all(|w| w[0] <= w[1]) && *starts.last()? <= d.len()).then_some(starts)
 }
 /// Integer operands of `operator` in a CFF DICT (reals read as 0).
 fn dict_operands(dict: &[u8], operator: u16) -> Option<Vec<i64>> {
@@ -585,6 +590,9 @@ pub fn subset_cff(cff: &[u8], used: &[bool]) -> Option<Vec<u8>> {
     let strings = cff_index(cff, *tops.last()?)?;
     let charstrings = dict_offset(top, 17)?;
     let starts = cff_index(cff, charstrings)?;
+    if starts.len() != used.len() + 1 {
+        return None;
+    }
     let keep = (0..used.len()).map(|g| g == 0 || used[g]).collect::<Vec<_>>();
     let mut global = Subrs::read(cff, Some(*strings.last()?))?;
     let (privates, select) = private_dicts(cff, top, used.len())?;
@@ -1350,5 +1358,44 @@ mod tests {
         assert_eq!(lengths, [12, 12, 0, 18]);
         assert_eq!(glyf_len, 42);
         assert_eq!(&subset[glyf_at + 12..glyf_at + 24], &glyphs[1][..]);
+    }
+
+    #[test]
+    fn subset_cff_rejects_mismatched_and_empty_charstrings_index() {
+        let make_cff = |glyphs: &[&[u8]]| {
+            let head = [1u8, 0, 4, 1];
+            let names = index(&[b"F"]);
+            let gsubrs = index(&[]);
+            let top_len = 2 + 1 + 2 * 2 + 9;
+            let charstrings_at = head.len() + names.len() + top_len + 2 + gsubrs.len();
+            let mut top = vec![29];
+            top.extend((charstrings_at as i32).to_be_bytes());
+            top.extend([17, 139, 139, 18]);
+            [&head[..], &names, &index(&[&top]), &index(&[]), &gsubrs, &index(glyphs)].concat()
+        };
+        // Empty CharStrings INDEX (count = 0 -> starts.len() == 1) must return None, not panic.
+        let empty_cs = make_cff(&[]);
+        assert!(subset_cff(&empty_cs, &[false, false, true]).is_none());
+        assert!(subset_sfnt(&sfnt(&[(b"CFF ", empty_cs), (b"head", vec![0; 54])]), &[false, false, true]).is_none());
+
+        // Fewer CharStrings than maxp.numGlyphs (2 < 4) must return None, not panic.
+        let short_cs = make_cff(&[&[139, 14], &[139, 14]]);
+        assert!(subset_cff(&short_cs, &[false, false, false, true]).is_none());
+        assert!(subset_sfnt(&sfnt(&[(b"CFF ", short_cs), (b"head", vec![0; 54])]), &[false, false, false, true]).is_none());
+
+        // More CharStrings than used.len() must also return None.
+        let long_cs = make_cff(&[&[139, 14], &[139, 14], &[139, 14]]);
+        assert!(subset_cff(&long_cs, &[false, true]).is_none());
+    }
+
+    #[test]
+    fn sized_index_rejects_non_monotonic_and_zero_offsets() {
+        // count=2, offSize=1, offsets=[1, 4, 2] -> starts[1] > starts[2]
+        let non_monotonic = [0, 2, 1, 1, 4, 2, 14, 14, 14, 14];
+        assert!(cff_index(&non_monotonic, 0).is_none());
+
+        // count=1, offSize=1, offsets=[0, 2] -> zero offset violates 1-based CFF INDEX spec
+        let zero_offset = [0, 1, 1, 0, 2, 14];
+        assert!(cff_index(&zero_offset, 0).is_none());
     }
 }

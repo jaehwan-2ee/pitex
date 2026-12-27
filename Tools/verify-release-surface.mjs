@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lstat, readFile, readdir, stat } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -26,8 +27,9 @@ async function walk(path, output = []) {
   }
   return output;
 }
-function scanForbidden(files) {
+function scanForbidden(files, report = fail) {
   const product = /^(Mac|Packages|Linux)\//; const client = /^(Mac|Packages|Linux)\//;
+  const secretScope = /^(Mac|Packages|Linux|Windows|PreviewEngine|Tools)\//;
   const productPatterns = [
     ['UPDATER_SURFACE', /\b(?:Sparkle|SUUpdater|SPU(?:Standard)?Updater|checkForUpdates)\b/],
     ['PUBLIC_DISTRIBUTION', /\b(?:notarytool|altool|Developer ID Application|releaseChannel|distributionURL)\b/i],
@@ -38,14 +40,14 @@ function scanForbidden(files) {
     ['PRIVATE_KEY', /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/], ['AWS_KEY', /\bAKIA[0-9A-Z]{16}\b/], ['TOKEN', /\bgh[opusr]_[A-Za-z0-9]{30,255}\b/], ['ASSIGNED_SECRET', /\b(?:password|passwd|client_secret|api_key|access_token)\s*[:=]\s*["'][^"'\s]{12,}["']/i]
   ];
   for (const file of files) {
-    if (binaryExtensions.has(extname(file.relative).toLowerCase())) fail('UNEXPECTED_BINARY', file.relative, 'compiled binary is not a release-source input');
+    if (binaryExtensions.has(extname(file.relative).toLowerCase())) report('UNEXPECTED_BINARY', file.relative, 'compiled binary is not a release-source input');
     if (!file.text) continue;
-    if (file.relative.endsWith('.json')) try { JSON.parse(file.text); } catch (error) { fail('MALFORMED_JSON', file.relative, error.message); }
+    if (file.relative.endsWith('.json')) try { JSON.parse(file.text); } catch (error) { report('MALFORMED_JSON', file.relative, error.message); }
     const testSource = /(?:^|\/)(?:[Tt]ests?)(?:\/|$)/.test(file.relative);
-    if (product.test(file.relative) && !testSource) for (const [code, pattern] of productPatterns) if (pattern.test(file.text)) fail(code, file.relative, 'forbidden release surface found in product source/configuration');
-    if (client.test(file.relative) && !testSource && /(?:TextField|SecureField)\s*\([\s\S]{0,240}\b(?:API[_ -]?key|apiKey|clientSecret)\b/i.test(file.text)) fail('API_KEY_CLIENT_SURFACE', file.relative, 'client API-key or client-secret input surface is forbidden');
-    if (product.test(file.relative) && !testSource && /ReferenceEvidence|reference[-_ ]?(?:capture|download|asset)|copied[-_ ]asset/i.test(file.text)) fail('REFERENCE_CONTAMINATION', file.relative, 'product source/configuration references quarantined reference evidence');
-    if (product.test(file.relative) && !testSource) for (const [code, pattern] of secrets) if (pattern.test(file.text)) fail(code, file.relative, 'possible committed secret');
+    if (product.test(file.relative) && !testSource) for (const [code, pattern] of productPatterns) if (pattern.test(file.text)) report(code, file.relative, 'forbidden release surface found in product source/configuration');
+    if (client.test(file.relative) && !testSource && /(?:TextField|SecureField)\s*\([\s\S]{0,240}\b(?:API[_ -]?key|apiKey|clientSecret)\b/i.test(file.text)) report('API_KEY_CLIENT_SURFACE', file.relative, 'client API-key or client-secret input surface is forbidden');
+    if (product.test(file.relative) && !testSource && /ReferenceEvidence|reference[-_ ]?(?:capture|download|asset)|copied[-_ ]asset/i.test(file.text)) report('REFERENCE_CONTAMINATION', file.relative, 'product source/configuration references quarantined reference evidence');
+    if (secretScope.test(file.relative) && !testSource) for (const [code, pattern] of secrets) if (pattern.test(file.text)) report(code, file.relative, 'possible committed secret');
   }
 }
 async function validateRequired(files, options) {
@@ -75,7 +77,22 @@ export async function verifyReleaseSurface(options = {}) {
   scanForbidden(files); await validateRequired(files, { sbom: options.sbom ?? join(ROOT, 'Evidence/sbom.cdx.json') }); await validateBundle(options.bundle ?? join(ROOT, 'Artifacts/source-bundle.tar.gz')); if (options.commits) await scanCommits(options.commits);
   violations.sort((a, b) => `${a.code}:${a.path}`.localeCompare(`${b.code}:${b.path}`)); return { tool: 'verify-release-surface', status: violations.length ? 'fail' : 'pass', checks: { scannedFiles: files.length, networkUsed: false }, violations: [...violations] };
 }
-async function main() { const args = process.argv.slice(2); const options = {}; for (let i = 0; i < args.length; i += 2) { if (!['--sbom', '--bundle', '--commits'].includes(args[i]) || !args[i + 1]) throw new Error('usage: verify-release-surface.mjs [--sbom PATH] [--bundle PATH] [--commits BASE..HEAD]'); options[args[i].slice(2)] = args[i] === '--commits' ? args[i + 1] : resolve(ROOT, args[i + 1]); } const report = await verifyReleaseSurface(options); process.stdout.write(`${JSON.stringify(report, null, 2)}\n`); if (report.status !== 'pass') process.exitCode = 1; }
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === '--self-test') {
+    await selfTest();
+    process.stdout.write('verify-release-surface self-test OK\n');
+    return;
+  }
+  const options = {};
+  for (let i = 0; i < args.length; i += 2) {
+    if (!['--sbom', '--bundle', '--commits'].includes(args[i]) || !args[i + 1]) throw new Error('usage: verify-release-surface.mjs [--self-test] [--sbom PATH] [--bundle PATH] [--commits BASE..HEAD]');
+    options[args[i].slice(2)] = args[i] === '--commits' ? args[i + 1] : resolve(ROOT, args[i + 1]);
+  }
+  const report = await verifyReleaseSurface(options);
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  if (report.status !== 'pass') process.exitCode = 1;
+}
 // --commits base..head: every path ADDED by a commit in the range is checked
 // against the release-surface forbidden classes (per-commit history gate; the
 // tip walk cannot see files removed before the tip). Wired into CI with
@@ -93,22 +110,99 @@ const forbiddenPathPatterns = [
 // An extra NUL before each hash distinguishes commit boundaries from paths,
 // including paths that look like hashes or contain newlines.
 function scanAddedPaths(log, report) {
+  const seen = new Set();
   for (const block of log.split('\0\0')) {
     if (!block) continue;
     const split = block.indexOf('\0\n');
     if (split < 0) throw new Error('Missing commit header in git log');
     const commit = block.slice(0, split).replace(/^\0/, '').slice(0, 12);
     for (const path of block.slice(split + 2).split('\0')) {
-      for (const [code, pattern, message] of forbiddenPathPatterns)
-        if (pattern.test(path)) report(code, path, message + ' added in ' + commit);
+      if (!path) continue;
+      for (const [code, pattern, message] of forbiddenPathPatterns) {
+        if (!pattern.test(path)) continue;
+        const key = `${code}\0${path}\0${commit}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        report(code, path, message + ' added in ' + commit);
+      }
     }
   }
 }
-async function scanCommits(range) {
-  const { stdout } = await execFileAsync('git', ['log', '--no-renames', '--diff-filter=A', '--format=%x00%H', '--name-only', '-z', range], { cwd: ROOT, maxBuffer: 64 * 1024 * 1024 });
-  scanAddedPaths(stdout, fail);
+async function scanCommits(range, { cwd = ROOT, report = fail } = {}) {
+  const { stdout } = await execFileAsync('git', ['log', '-m', '--no-renames', '--diff-filter=A', '--format=%x00%H', '--name-only', '-z', range], { cwd, maxBuffer: 64 * 1024 * 1024 });
+  scanAddedPaths(stdout, report);
 }
-const found = [];
-scanAddedPaths('\0' + 'a'.repeat(40) + '\0\n한글.log\0\0' + 'b'.repeat(40) + '\0\nok\0\n .log\0', (code, path) => found.push([code, path]));
-assert.deepEqual(found, [['LOG_FILE', '한글.log'], ['LOG_FILE', '\n .log']]);
+function runInMemorySelfTests() {
+  const found = [];
+  scanAddedPaths(
+    '\0' + 'a'.repeat(40) + '\0\n한글.log\0\0' + 'a'.repeat(40) + '\0\n한글.log\0\0' + 'b'.repeat(40) + '\0\nok\0\n .log\0',
+    (code, path) => found.push([code, path])
+  );
+  assert.deepEqual(found, [['LOG_FILE', '한글.log'], ['LOG_FILE', '\n .log']]);
+
+  const secretHits = [];
+  scanForbidden([
+    { relative: 'Windows/build.sh', text: '-----BEGIN ' + 'PRIVATE KEY-----\nabc' },
+    { relative: 'PreviewEngine/src/lib.rs', text: 'const K: &str = "AKIA' + '0123456789ABCDEF";' },
+    { relative: 'Tools/helper.mjs', text: 'const t = "ghp_' + 'a'.repeat(36) + '";' },
+    { relative: 'Tools/other.mjs', text: 'const api_' + 'key = "notarealvalue123";' },
+    { relative: 'Tools/clean.mjs', text: '// Sparkle notarytool allowed in Tools/\n' },
+    { relative: 'Windows/tests/fixture.txt', text: 'const K = "AKIA' + '0123456789ABCDEF";' }
+  ], (code, path) => secretHits.push([code, path]));
+  assert.deepEqual(secretHits, [
+    ['PRIVATE_KEY', 'Windows/build.sh'],
+    ['AWS_KEY', 'PreviewEngine/src/lib.rs'],
+    ['TOKEN', 'Tools/helper.mjs'],
+    ['ASSIGNED_SECRET', 'Tools/other.mjs']
+  ]);
+}
+async function selfTest() {
+  runInMemorySelfTests();
+  const dir = await mkdtemp(join(tmpdir(), 'pitex-vrs-selftest-'));
+  const env = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.com'
+  };
+  const git = (...gitArgs) => execFileAsync('git', ['-c', 'commit.gpgsign=false', ...gitArgs], { cwd: dir, env });
+  try {
+    await git('init', '-b', 'main');
+    await writeFile(join(dir, 'base.txt'), 'base\n');
+    await git('add', 'base.txt');
+    await git('commit', '-m', 'init');
+    const c0 = (await git('rev-parse', 'HEAD')).stdout.trim();
+
+    await git('checkout', '-b', 'side');
+    await writeFile(join(dir, 'side.txt'), 'side\n');
+    await git('add', 'side.txt');
+    await git('commit', '-m', 'side');
+
+    await git('checkout', 'main');
+    await writeFile(join(dir, 'base.txt'), 'updated\n');
+    await git('commit', '-am', 'main edit');
+
+    await git('merge', '--no-ff', '--no-commit', 'side');
+    await writeFile(join(dir, 'evil-merge.log'), 'evil\n');
+    await git('add', 'evil-merge.log');
+    await git('commit', '-m', 'evil merge');
+
+    const mergeHits = [];
+    await scanCommits(`${c0}..HEAD`, { cwd: dir, report: (code, path) => mergeHits.push([code, path]) });
+    assert.deepEqual(mergeHits, [['LOG_FILE', 'evil-merge.log']]);
+
+    await writeFile(join(dir, 'base.txt'), 'updated again\n');
+    await git('commit', '-am', 'modify only');
+    const modHits = [];
+    await scanCommits('HEAD~1..HEAD', { cwd: dir, report: (code, path) => modHits.push([code, path]) });
+    assert.deepEqual(modHits, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+runInMemorySelfTests();
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((error) => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; });

@@ -57,6 +57,8 @@ impl Value {
     }
 }
 
+const MAX_PS_DEPTH: usize = 256;
+
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -77,6 +79,12 @@ impl<'a> Reader<'a> {
         }
     }
     fn values(&mut self, end: Option<u8>) -> Result<Vec<Value>, String> {
+        self.values_depth(end, 0)
+    }
+    fn values_depth(&mut self, end: Option<u8>, depth: usize) -> Result<Vec<Value>, String> {
+        if depth > MAX_PS_DEPTH {
+            return Err("limitcheck: procedure nesting".into());
+        }
         let mut out = Vec::new();
         loop {
             self.space();
@@ -93,7 +101,7 @@ impl<'a> Reader<'a> {
             }
             self.pos += 1;
             let v = match b {
-                b'{' => Value::Proc(self.values(Some(b'}'))?.into()),
+                b'{' => Value::Proc(self.values_depth(Some(b'}'), depth + 1)?.into()),
                 b'[' => Value::Word("[".into()),
                 b']' => Value::Word("]".into()),
                 b'<' if self.bytes.get(self.pos) == Some(&b'<') => {
@@ -661,9 +669,20 @@ impl Interpreter {
         tokens: &[Value],
         load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<(), String> {
+        self.preload_fonts_depth(tokens, load, 0)
+    }
+    fn preload_fonts_depth(
+        &mut self,
+        tokens: &[Value],
+        load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > MAX_PS_DEPTH {
+            return Err("limitcheck: procedure nesting".into());
+        }
         for (index, value) in tokens.iter().enumerate() {
             if let Value::Proc(p) = value {
-                self.preload_fonts(&p.borrow(), load)?;
+                self.preload_fonts_depth(&p.borrow(), load, depth + 1)?;
             }
             if matches!(value,Value::Word(s) if s=="findfont") && index > 0 {
                 if let Ok(name) = tokens[index - 1].name() {
@@ -860,10 +879,23 @@ impl Interpreter {
             .rev()
             .find_map(|d| d.borrow().get(n).cloned())
     }
-    fn bind_procedure(&self, value: Value) -> Value {
-        match value {
+    fn bind_procedure(&self, value: Value) -> Result<Value, String> {
+        self.bind_procedure_depth(value, 0)
+    }
+    fn bind_procedure_depth(&self, value: Value, depth: usize) -> Result<Value, String> {
+        if depth > MAX_PS_DEPTH {
+            return Err("limitcheck: bind recursion".into());
+        }
+        Ok(match value {
             Value::Proc(values) => {
-                if values.write().is_ok(){let source=values.borrow().to_vec();let bound=source.into_iter().map(|v|self.bind_procedure(v)).collect::<Vec<_>>();values.borrow_mut().clone_from_slice(&bound);}
+                if values.write().is_ok() {
+                    let source = values.borrow().to_vec();
+                    let bound = source
+                        .into_iter()
+                        .map(|v| self.bind_procedure_depth(v, depth + 1))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    values.borrow_mut().clone_from_slice(&bound);
+                }
                 Value::Proc(values)
             }
             Value::Word(name) => match self.lookup(&name) {
@@ -871,7 +903,7 @@ impl Interpreter {
                 _ => Value::Word(name),
             },
             other => other,
-        }
+        })
     }
     fn pop(&mut self) -> Result<Value, String> {
         self.stack.pop().ok_or_else(|| "stackunderflow".into())
@@ -1500,7 +1532,7 @@ impl Interpreter {
                 if !matches!(procedure, Value::Proc(_)) {
                     return Err("typecheck: bind".into());
                 }
-                self.vm.execute(&procedure)?;let bound=self.bind_procedure(procedure);self.stack.push(bound);
+                self.vm.execute(&procedure)?;let bound=self.bind_procedure(procedure)?;self.stack.push(bound);
             }
             "readonly" | "executeonly" | "noaccess" => {
                 let mut value=self.pop()?;let access=match op {"readonly"=>Access::ReadOnly,"executeonly"=>Access::ExecuteOnly,_=>Access::None};
@@ -2228,5 +2260,18 @@ mod tests {
     fn bounded_execution() {
         let mut i = Interpreter::new();
         assert!(i.special("pst: {} loop", 0., 0., |_| None).is_err());
+    }
+    #[test]
+    fn deep_procedure_nesting_and_cyclic_bind_return_limitcheck() {
+        let mut i = Interpreter::new();
+        let deep = format!("pst: {}{}", "{".repeat(1000), "}".repeat(1000));
+        let err = i.special(&deep, 0., 0., |_| None).unwrap_err();
+        assert!(err.contains("limitcheck"), "{err}");
+
+        let mut i = Interpreter::new();
+        let err = i
+            .special("pst: [0] cvx dup 0 1 index put bind", 0., 0., |_| None)
+            .unwrap_err();
+        assert!(err.contains("limitcheck"), "{err}");
     }
 }

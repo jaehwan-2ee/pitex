@@ -77,7 +77,11 @@ fi
 if [ "$cmd" = "release view nightly --json assets -q .assets[].name" ]; then
   if [ "$mode" = "existing" ]; then
     echo "Pitex-Nightly-${VERSION}-macos-arm64.dmg"
+    echo "Pitex-Nightly-0.0.0-old-macos-arm64.dmg"
     echo "stale-old-asset.exe"
+    echo "nightly.json"
+    echo "SHA256SUMS"
+    echo "install-pitex-deb.sh"
   fi
   exit 0
 fi
@@ -138,6 +142,9 @@ if [[ "$cmd" == *"homebrew-tap/contents/Casks/pitex@nightly.rb"* && "$cmd" == *"
 fi
 
 if [[ "$cmd" == *"homebrew-tap/contents/Casks/pitex@nightly.rb"* && "$cmd" == *"-X PUT"* ]]; then
+  if [ "${FAIL_CASK:-}" = "yes" ]; then
+    exit 22
+  fi
   for arg in "$@"; do
     case "$arg" in
       content=*)
@@ -155,13 +162,26 @@ EOF
 chmod +x "$work/bin/gh"
 export PATH="$work/bin:$PATH"
 
-# Extract publish job run blocks from nightly.yml
+# Extract publish job run blocks from nightly.yml and verify cleanup step placement.
 ruby -ryaml -e '
   data = YAML.load_file(".github/workflows/nightly.yml")
-  data["jobs"]["publish"]["steps"].each_with_index do |step, idx|
+  steps = data["jobs"]["publish"]["steps"]
+  cask_idx = steps.index { |s| s["run"].to_s.include?("pitex@nightly.rb") }
+  delete_idx = steps.index { |s| s["run"].to_s.include?("release delete-asset") }
+  abort "FAIL: missing cask or delete-asset step in publish job" unless cask_idx && delete_idx
+  abort "FAIL: delete-asset step must run after Homebrew cask step" unless delete_idx > cask_idx
+  delete_if = steps[delete_idx]["if"]
+  unless delete_if.nil? || delete_if == "success()"
+    abort "FAIL: delete-asset step if must be unset or success(), got #{delete_if.inspect}"
+  end
+  steps.each_with_index do |step, idx|
     next unless step["run"]
+    body = step["run"]
+    if step["if"] == "env.HOMEBREW_TAP_TOKEN != \x27\x27"
+      body = "if [ -n \"${HOMEBREW_TAP_TOKEN:-}\" ]; then\n#{body}\nfi\n"
+    end
     path = File.join(ENV["PITEX_TEST_DIR"], sprintf("run-%02d.sh", idx))
-    File.write(path, "#!/usr/bin/env bash\nset -euo pipefail\n" + step["run"])
+    File.write(path, "#!/usr/bin/env bash\nset -euo pipefail\n" + body)
     File.chmod(0755, path)
   end
 '
@@ -171,6 +191,8 @@ run_mode() {
   local prev_sha="$2"
   export PITEX_NIGHTLY_TEST_MODE="$mode"
   export PREV_SHA="$prev_sha"
+  rm -f "$work/dist/install-pitex-deb.sh" "$work/dist/SHA256SUMS" "$work/dist/nightly.json" \
+        "$work/Casks/pitex@nightly.rb" "$work/tmp/nightly-notes.md"
   > "$PITEX_GH_LOG"
   for script in "$work"/run-*.sh; do
     (cd "$work" && bash "$script") || return $?
@@ -222,8 +244,7 @@ check_common() {
   no_forbidden_output
 
   # nightly-notes.md is not uploaded as part of dist/*
-  upload_line=$(grep "release upload" "$PITEX_GH_LOG" | head -1 || true)
-  if grep -qF "nightly-notes.md" <<<"$upload_line"; then
+  if grep "release upload" "$PITEX_GH_LOG" | grep -qF "nightly-notes.md"; then
     echo "FAIL: nightly-notes.md was uploaded with dist assets" >&2
     exit 1
   fi
@@ -240,20 +261,37 @@ check_common() {
     exit 1
   fi
 
-  # uploads happen before any delete-asset
-  local upload_line delete_line
-  upload_line=$(grep -n "release upload.*nightly.json" "$PITEX_GH_LOG" | head -1 | cut -d: -f1)
-  delete_line=$(grep -n "release delete-asset" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || echo 9999)
-  [ "$upload_line" -lt "$delete_line" ] || { echo "FAIL: upload not before delete" >&2; exit 1; }
+  # Upload order: versioned installers -> nightly.json -> install-pitex-deb.sh & SHA256SUMS.
+  local installers_line manifest_line sums_line installer_sh_line delete_line
+  installers_line=$(grep -n "release upload.*Pitex-Nightly-" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || true)
+  manifest_line=$(grep -n "release upload.*nightly.json" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || true)
+  sums_line=$(grep -n "release upload.*SHA256SUMS" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || true)
+  installer_sh_line=$(grep -n "release upload.*install-pitex-deb.sh" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || true)
+  delete_line=$(grep -n "release delete-asset" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || true)
+  delete_line=${delete_line:-9999}
+  [ -n "$installers_line" ] || { echo "FAIL: missing versioned installer upload" >&2; exit 1; }
+  [ -n "$manifest_line" ] || { echo "FAIL: missing nightly.json upload" >&2; exit 1; }
+  [ -n "$sums_line" ] || { echo "FAIL: missing SHA256SUMS upload" >&2; exit 1; }
+  [ -n "$installer_sh_line" ] || { echo "FAIL: missing install-pitex-deb.sh upload" >&2; exit 1; }
+  [ "$installers_line" -lt "$manifest_line" ] || { echo "FAIL: versioned installers not uploaded before nightly.json" >&2; exit 1; }
+  [ "$manifest_line" -lt "$sums_line" ] || { echo "FAIL: SHA256SUMS clobbered before nightly.json upload" >&2; exit 1; }
+  [ "$manifest_line" -lt "$installer_sh_line" ] || { echo "FAIL: install-pitex-deb.sh clobbered before nightly.json upload" >&2; exit 1; }
+  [ "$sums_line" -lt "$delete_line" ] || { echo "FAIL: delete-asset ran before SHA256SUMS upload" >&2; exit 1; }
 
-  # cask PUT happened and the generated cask is valid
-  assert_contains "$PITEX_GH_LOG" "homebrew-tap/contents/Casks/pitex@nightly.rb" "cask API call"
-  ruby -c "$work/Casks/pitex@nightly.rb" >/dev/null || { echo "FAIL: cask ruby syntax" >&2; exit 1; }
-  assert_contains "$work/Casks/pitex@nightly.rb" "version \"${VERSION}\"" "cask version"
-  assert_contains "$work/Casks/pitex@nightly.rb" "app \"Pitex Nightly.app\"" "cask app"
-  assert_contains "$work/Casks/pitex@nightly.rb" "Pitex-Nightly-#{version}-macos-arm64.dmg" "cask url template"
-  if grep -qE 'VERSION_PLACEHOLDER|SHA256_PLACEHOLDER' "$work/Casks/pitex@nightly.rb"; then
-    echo "FAIL: cask contains placeholders" >&2; exit 1
+  # When HOMEBREW_TAP_TOKEN is set, cask PUT happens before any delete-asset and writes a valid cask.
+  if [ -n "${HOMEBREW_TAP_TOKEN:-}" ]; then
+    local cask_put_line
+    cask_put_line=$(grep -n -- "-X PUT" "$PITEX_GH_LOG" | grep -F "pitex@nightly.rb" | head -1 | cut -d: -f1 || true)
+    [ -n "$cask_put_line" ] || { echo "FAIL: missing cask PUT" >&2; exit 1; }
+    [ "$cask_put_line" -lt "$delete_line" ] || { echo "FAIL: old assets deleted before Homebrew cask update" >&2; exit 1; }
+    assert_contains "$PITEX_GH_LOG" "homebrew-tap/contents/Casks/pitex@nightly.rb" "cask API call"
+    ruby -c "$work/Casks/pitex@nightly.rb" >/dev/null || { echo "FAIL: cask ruby syntax" >&2; exit 1; }
+    assert_contains "$work/Casks/pitex@nightly.rb" "version \"${VERSION}\"" "cask version"
+    assert_contains "$work/Casks/pitex@nightly.rb" "app \"Pitex Nightly.app\"" "cask app"
+    assert_contains "$work/Casks/pitex@nightly.rb" "Pitex-Nightly-#{version}-macos-arm64.dmg" "cask url template"
+    if grep -qE 'VERSION_PLACEHOLDER|SHA256_PLACEHOLDER' "$work/Casks/pitex@nightly.rb"; then
+      echo "FAIL: cask contains placeholders" >&2; exit 1
+    fi
   fi
 }
 
@@ -281,8 +319,9 @@ echo "=== existing release / existing cask ==="
 run_mode existing "1111111111111111111111111111111111111111"
 check_common
 assert_count "$PITEX_GH_LOG" "release edit nightly" 1 "release edit"
+assert_count "$PITEX_GH_LOG" "release delete-asset nightly Pitex-Nightly-0.0.0-old-macos-arm64.dmg" 1 "old DMG deleted after cask update"
 assert_count "$PITEX_GH_LOG" "release delete-asset nightly stale-old-asset.exe" 1 "stale asset deleted"
-assert_count "$PITEX_GH_LOG" "release delete-asset" 1 "only one delete"
+assert_count "$PITEX_GH_LOG" "release delete-asset" 2 "only the two superseded assets deleted"
 assert_contains "$work/tmp/nightly-notes.md" "https://github.com/${GITHUB_REPOSITORY}/compare/1111111111111111111111111111111111111111...${SHA}" "notes compare link"
 
 # Existing-cask PUT must include the current blob sha
@@ -297,7 +336,25 @@ status=0
 FAIL_MANIFEST=yes run_mode existing "$SHA" || status=$?
 [ "$status" -eq 22 ] || { echo "FAIL: manifest failure did not stop publication" >&2; exit 1; }
 assert_contains "$PITEX_GH_LOG" "release upload nightly dist/nightly.json" "manifest was attempted"
+assert_count "$PITEX_GH_LOG" "SHA256SUMS" 0 "failed manifest upload clobbered SHA256SUMS"
+assert_count "$PITEX_GH_LOG" "install-pitex-deb.sh" 0 "failed manifest upload clobbered install-pitex-deb.sh"
 assert_count "$PITEX_GH_LOG" "release delete-asset" 0 "failed publication removed a previous download"
 assert_count "$PITEX_GH_LOG" "git/refs" 0 "failed publication advanced the tag"
+assert_count "$PITEX_GH_LOG" "pitex@nightly.rb" 0 "failed publication updated the cask"
+
+echo "=== failed cask update ==="
+status=0
+FAIL_CASK=yes run_mode existing "$SHA" || status=$?
+[ "$status" -eq 22 ] || { echo "FAIL: cask failure did not fail publish job" >&2; exit 1; }
+assert_contains "$PITEX_GH_LOG" "pitex@nightly.rb" "cask PUT was attempted"
+assert_count "$PITEX_GH_LOG" "release delete-asset" 0 "failed cask update deleted previous DMG/assets"
+
+echo "=== existing release without HOMEBREW_TAP_TOKEN ==="
+HOMEBREW_TAP_TOKEN="" run_mode existing "1111111111111111111111111111111111111111"
+HOMEBREW_TAP_TOKEN="" check_common
+assert_count "$PITEX_GH_LOG" "pitex@nightly.rb" 0 "cask step should be skipped without token"
+assert_count "$PITEX_GH_LOG" "release delete-asset nightly Pitex-Nightly-0.0.0-old-macos-arm64.dmg" 1 "cleanup still removes old DMG when token is unset"
+assert_count "$PITEX_GH_LOG" "release delete-asset nightly stale-old-asset.exe" 1 "cleanup still removes stale asset when token is unset"
+assert_count "$PITEX_GH_LOG" "release delete-asset" 2 "only the two superseded assets deleted without token"
 
 echo "check-nightly-publish OK"

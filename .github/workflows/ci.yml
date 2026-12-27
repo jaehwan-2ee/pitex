@@ -79,17 +79,20 @@ jobs:
       - run: node Tools/check-linkage-audit.mjs
       - run: node Tools/generate-sbom.mjs
       - run: node Tools/verify-release-surface.mjs
+      - run: node Tools/verify-release-surface.mjs --self-test
       - run: bash Tools/check-audit-linkage-paths.sh
       - run: ruby Tools/verify-workflow-yaml.rb
       - run: bash Tools/check-nightly-publish.sh
       - run: bash Tools/check-nightly-gate.sh
       - name: History gate (forbid junk/local-path adds)
         # Per-commit scan of ADDED paths. PRs check base..head; pushes check
-        # before..sha (skipped when before is all zeros, e.g. a new branch).
+        # before..sha (skipped when before is empty or all zeros, e.g. a new branch).
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             RANGE="${{ github.event.pull_request.base.sha }}..${{ github.sha }}"
-          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+          elif [ "${{ github.event_name }}" = "push" ] \
+              && [ -n "${{ github.event.before }}" ] \
+              && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
             RANGE="${{ github.event.before }}..${{ github.sha }}"
           else
             RANGE=""
@@ -1107,8 +1110,8 @@ jobs:
         env:
           PITEX_BIN: ${{ runner.temp }}/pitex-preview-engine/bin
         run: python3 PreviewEngine/tools/regress-delayed-handshake.py "$PITEX_BIN"
-      - name: Semantic evidence gate unit test
-        run: cargo test --locked --quiet --manifest-path Tools/Native/Cargo.toml --bin preview-audit-pdftex-vocabulary
+      - name: Native tools unit tests
+        run: cargo test --locked --quiet --manifest-path Tools/Native/Cargo.toml
       # Every catalog evidence link must match a case that passed above for
       # these helpers, and the committed report may not claim other levels.
       - name: Native pdfTeX vocabulary availability and semantic evidence

@@ -108,6 +108,46 @@ case "$app" in
         ;;
     esac
     ;;
+  "Forbidden Rpath.app")
+    case "$base" in
+      pitex-preview|pitex-preview-xetex)
+        echo "    @rpath/libmupdf.dylib (compatibility version 1.0.0)"
+        echo "    /usr/lib/libSystem.dylib (compatibility version 1.0.0)"
+        ;;
+    esac
+    ;;
+  "Forbidden Relative.app")
+    case "$base" in
+      pitex-preview|pitex-preview-xetex)
+        echo "    libmupdf.dylib (compatibility version 1.0.0)"
+        echo "    /usr/lib/libSystem.dylib (compatibility version 1.0.0)"
+        ;;
+    esac
+    ;;
+  "Forbidden Space.app")
+    case "$base" in
+      pitex-preview|pitex-preview-xetex)
+        echo "    /Applications/Pitex Nightly.app/Contents/Helpers/libmupdf.dylib (compatibility version 1.0.0)"
+        echo "    /usr/lib/libSystem.dylib (compatibility version 1.0.0)"
+        ;;
+    esac
+    ;;
+  "Forbidden Space Transitive.app")
+    case "$base" in
+      pitex-preview)
+        echo "    /Applications/Forbidden Space Transitive.app/Contents/Helpers/libspacehelper.dylib (compatibility version 1.0.0)"
+        ;;
+      pitex-preview-xetex)
+        echo "    /usr/lib/libSystem.dylib (compatibility version 1.0.0)"
+        ;;
+      libspacehelper.dylib)
+        echo "    @loader_path/libmupdf.dylib (compatibility version 1.0.0)"
+        ;;
+      libmupdf.dylib)
+        echo "    /usr/lib/libSystem.dylib (compatibility version 1.0.0)"
+        ;;
+    esac
+    ;;
 esac
 EOF
 chmod +x "$bin_dir/otool"
@@ -157,6 +197,10 @@ cycle=$(helpers "Pitex Cycle.app")
 diamond=$(helpers "Pitex Diamond.app")
 selfref=$(helpers "Pitex Selfref.app")
 forbidden=$(helpers "Forbidden Test.app")
+forbidden_rpath=$(helpers "Forbidden Rpath.app")
+forbidden_relative=$(helpers "Forbidden Relative.app")
+forbidden_space=$(helpers "Forbidden Space.app")
+forbidden_space_transitive=$(helpers "Forbidden Space Transitive.app")
 
 run_audit() {
   local dir="$1"
@@ -204,11 +248,94 @@ printf '%s\n' "$out"
 [ "$(count_line "$out" "libSystem\\.dylib.*<- selfref\\.dylib")" -eq 1 ] || { echo "FAIL: selfref system-lib count" >&2; exit 1; }
 printf '%s\n' "$out" | grep -q "audit OK" || { echo "FAIL: selfref not OK" >&2; exit 1; }
 
-# Forbidden library must still fail.
-if out=$(run_audit "$forbidden"); then
-  echo "FAIL: forbidden library should have failed the audit" >&2
-  exit 1
+# Forbidden libraries (direct, @rpath, relative, spaced absolute, and transitive spaced) must fail.
+for bad_dir in "$forbidden" "$forbidden_rpath" "$forbidden_relative" "$forbidden_space" "$forbidden_space_transitive"; do
+  if out=$(run_audit "$bad_dir"); then
+    echo "FAIL: forbidden library should have failed the audit: $bad_dir" >&2
+    exit 1
+  fi
+  printf '%s\n' "$out" | grep -q "links a forbidden library" || {
+    echo "FAIL: expected forbidden-library failure for $bad_dir" >&2
+    printf '%s\n' "$out" >&2
+    exit 1
+  }
+done
+echo "Forbidden cases (@loader_path, @rpath, relative, spaced path, transitive spaced) failed as expected"
+
+# Real Linux ELF stripped binary check (when running on Linux with cc + strip).
+orig_path=${PATH#"$bin_dir:"}
+if [ "$(PATH="$orig_path" uname)" = Linux ] && PATH="$orig_path" command -v cc >/dev/null 2>&1 && PATH="$orig_path" command -v strip >/dev/null 2>&1; then
+  elf_dir="$root/linux-stripped"
+  cargo_only="$root/cargo-only"
+  mkdir -p "$elf_dir" "$cargo_only"
+  cp "$bin_dir/cargo" "$cargo_only/cargo"
+  printf '#!/bin/sh\nexit 1\n' > "$cargo_only/dpkg"
+  chmod +x "$cargo_only/dpkg"
+  cat > "$elf_dir/bad.c" <<'EOF'
+#include <stdio.h>
+void TECkit_ConvertBuffer(void) { puts("static teckit"); }
+void fz_render(void) { puts("mupdf"); }
+int main(void) { TECkit_ConvertBuffer(); fz_render(); return 0; }
+EOF
+  PATH="$orig_path" cc "$elf_dir/bad.c" -o "$elf_dir/pitex-preview"
+  PATH="$orig_path" cc "$elf_dir/bad.c" -o "$elf_dir/pitex-preview-xetex"
+  PATH="$orig_path" strip --strip-unneeded "$elf_dir/pitex-preview"
+  PATH="$orig_path" strip "$elf_dir/pitex-preview-xetex"
+  if out=$(PATH="$cargo_only:$orig_path" timeout 20s PreviewEngine/tools/audit-linkage.sh "$elf_dir" 2>&1); then
+    echo "FAIL: stripped Linux binary should have failed audit-linkage.sh" >&2
+    exit 1
+  fi
+  printf '%s\n' "$out" | grep -q "no readable symbol table" || {
+    echo "FAIL: expected missing-symbol-table failure for stripped Linux binary" >&2
+    printf '%s\n' "$out" >&2
+    exit 1
+  }
+  echo "Stripped Linux ELF check failed as expected"
 fi
-echo "Forbidden case failed as expected"
+
+# Regression check for Tools/bundle-preview-engine-macos.sh resolve_dep():
+# DEP_SEARCH_DIRS must take precedence over Homebrew ($BREW/lib and Cellar)
+# and preserve directory paths containing spaces.
+(
+  rpath_work="$root/bundle-rpath"
+  mkdir -p \
+    "$rpath_work/brew/lib" \
+    "$rpath_work/brew/Cellar/harfbuzz/1.0/lib" \
+    "$rpath_work/brew/Cellar/kegonly/2.0/lib" \
+    "$rpath_work/priv deps/lib" \
+    "$rpath_work/second dir/lib" \
+    "$rpath_work/payload"
+  printf 'BREW_LIB' > "$rpath_work/brew/lib/libharfbuzz.0.dylib"
+  printf 'BREW_CELLAR' > "$rpath_work/brew/Cellar/harfbuzz/1.0/lib/libharfbuzz.0.dylib"
+  printf 'PRIV_CLEAN' > "$rpath_work/priv deps/lib/libharfbuzz.0.dylib"
+  printf 'SECOND_LIB' > "$rpath_work/second dir/lib/libteckit.0.dylib"
+  printf 'BREW_FALLBACK' > "$rpath_work/brew/lib/libbrewonly.0.dylib"
+  printf 'CELLAR_FALLBACK' > "$rpath_work/brew/Cellar/kegonly/2.0/lib/libkegonly.0.dylib"
+
+  eval "$(sed -n '/^realpath_of()/,/^resolve_dep()/p' Tools/bundle-preview-engine-macos.sh | sed '$d')"
+  eval "$(sed -n '/^resolve_dep()/,/^}/p' Tools/bundle-preview-engine-macos.sh)"
+
+  BREW="$rpath_work/brew"
+  PAYLOAD="$rpath_work/payload"
+  DEP_SEARCH_DIRS=":$rpath_work/priv deps/lib:$rpath_work/second dir/lib:"
+
+  got=$(resolve_dep "@rpath/libharfbuzz.0.dylib" "$PAYLOAD/pitex-preview-xetex")
+  [ "$(cat "$got")" = "PRIV_CLEAN" ] || { echo "FAIL: DEP_SEARCH_DIRS did not beat Homebrew: $got" >&2; exit 1; }
+
+  got=$(resolve_dep "@rpath/libteckit.0.dylib" "$PAYLOAD/pitex-preview-xetex")
+  [ "$(cat "$got")" = "SECOND_LIB" ] || { echo "FAIL: spaced second DEP_SEARCH_DIRS entry failed: $got" >&2; exit 1; }
+
+  got=$(resolve_dep "@rpath/libbrewonly.0.dylib" "$PAYLOAD/pitex-preview-xetex")
+  [ "$(cat "$got")" = "BREW_FALLBACK" ] || { echo "FAIL: Homebrew lib fallback failed: $got" >&2; exit 1; }
+
+  got=$(resolve_dep "@rpath/libkegonly.0.dylib" "$PAYLOAD/pitex-preview-xetex")
+  [ "$(cat "$got")" = "CELLAR_FALLBACK" ] || { echo "FAIL: Homebrew Cellar fallback failed: $got" >&2; exit 1; }
+
+  if resolve_dep "@rpath/libmissing.0.dylib" "$PAYLOAD/pitex-preview-xetex" >/dev/null 2>&1; then
+    echo "FAIL: missing @rpath dylib should have failed resolve_dep" >&2
+    exit 1
+  fi
+)
+echo "bundle-preview-engine-macos resolve_dep precedence and spaced-path checks OK"
 
 echo "check-audit-linkage-paths OK"

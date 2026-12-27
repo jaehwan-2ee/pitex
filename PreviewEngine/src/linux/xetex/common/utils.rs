@@ -271,23 +271,47 @@ pub unsafe extern "C" fn cache_path_(
     if baselen < 0 as ::core::ffi::c_int {
         return ::core::ptr::null::<::core::ffi::c_char>();
     }
-    let mut len: ::core::ffi::c_int = baselen;
-    if !folder.is_null() && *folder as ::core::ffi::c_int != 0
-        && (len as usize)
-            < ::core::mem::size_of::<[::core::ffi::c_char; 4097]>() as usize
-    {
-        let fresh0 = len;
-        len = len + 1;
-        cache_path_buffer[fresh0 as usize] = '/' as i32 as ::core::ffi::c_char;
-        len
-            += snprintf(
-                (&raw mut cache_path_buffer as *mut ::core::ffi::c_char)
-                    .offset(len as isize),
-                (::core::mem::size_of::<[::core::ffi::c_char; 4097]>() as size_t)
-                    .wrapping_sub(len as size_t),
-                b"%s\0" as *const u8 as *const ::core::ffi::c_char,
-                folder,
+    let buf_len: usize = ::core::mem::size_of_val(&*(&raw const cache_path_buffer));
+    let mut len: usize = baselen as usize;
+    if len >= buf_len {
+        return ::core::ptr::null::<::core::ffi::c_char>();
+    }
+    cache_path_buffer[len] = 0 as ::core::ffi::c_char;
+    if !folder.is_null() && *folder as ::core::ffi::c_int != 0 {
+        if len + 1 >= ::core::mem::size_of::<[::core::ffi::c_char; 4097]>() as usize {
+            fprintf(
+                stderr,
+                b"Error: cache path is too long:\n%s\n\0" as *const u8
+                    as *const ::core::ffi::c_char,
+                &raw mut cache_path_buffer as *mut ::core::ffi::c_char,
             );
+            return ::core::ptr::null::<::core::ffi::c_char>();
+        }
+        cache_path_buffer[len] = '/' as i32 as ::core::ffi::c_char;
+        len += 1;
+        let rem: size_t = (::core::mem::size_of::<[::core::ffi::c_char; 4097]>() as size_t)
+            .wrapping_sub(len as size_t);
+        let n: ::core::ffi::c_int = snprintf(
+            (&raw mut cache_path_buffer as *mut ::core::ffi::c_char).offset(len as isize),
+            rem,
+            b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+            folder,
+        );
+        if n < 0 as ::core::ffi::c_int
+            || len.checked_add(n as usize).is_none_or(|end| end >= buf_len)
+        {
+            if n < 0 as ::core::ffi::c_int {
+                cache_path_buffer[len] = 0 as ::core::ffi::c_char;
+            }
+            fprintf(
+                stderr,
+                b"Error: cache path is too long:\n%s\n\0" as *const u8
+                    as *const ::core::ffi::c_char,
+                &raw mut cache_path_buffer as *mut ::core::ffi::c_char,
+            );
+            return ::core::ptr::null::<::core::ffi::c_char>();
+        }
+        len += n as usize;
         if !mkdir_path(
             &raw mut cache_path_buffer as *mut ::core::ffi::c_char,
             (&raw mut cache_path_buffer as *mut ::core::ffi::c_char)
@@ -303,42 +327,93 @@ pub unsafe extern "C" fn cache_path_(
             return ::core::ptr::null::<::core::ffi::c_char>();
         }
     }
-    if !name.is_null()
-        && (len as usize)
-            < ::core::mem::size_of::<[::core::ffi::c_char; 4097]>() as usize
-    {
+    if !name.is_null() {
         let mut delim: bool = 0 as ::core::ffi::c_int != 0;
         while !(*name).is_null() {
-            if !(*name).is_null() && !delim {
-                let fresh1 = len;
-                len = len + 1;
-                cache_path_buffer[fresh1 as usize] = '/' as i32 as ::core::ffi::c_char;
+            if !delim {
+                if len + 1 >= ::core::mem::size_of::<[::core::ffi::c_char; 4097]>() as usize {
+                    fprintf(
+                        stderr,
+                        b"Error: cache path is too long:\n%s\n\0" as *const u8
+                            as *const ::core::ffi::c_char,
+                        &raw mut cache_path_buffer as *mut ::core::ffi::c_char,
+                    );
+                    return ::core::ptr::null::<::core::ffi::c_char>();
+                }
+                cache_path_buffer[len] = '/' as i32 as ::core::ffi::c_char;
+                len += 1;
                 delim = 1 as ::core::ffi::c_int != 0;
             }
-            len
-                += snprintf(
-                    (&raw mut cache_path_buffer as *mut ::core::ffi::c_char)
-                        .offset(len as isize),
-                    (::core::mem::size_of::<[::core::ffi::c_char; 4097]>() as size_t)
-                        .wrapping_sub(len as size_t),
-                    b"%s\0" as *const u8 as *const ::core::ffi::c_char,
-                    *name,
+            let rem: size_t = (::core::mem::size_of::<[::core::ffi::c_char; 4097]>() as size_t)
+                .wrapping_sub(len as size_t);
+            let n: ::core::ffi::c_int = snprintf(
+                (&raw mut cache_path_buffer as *mut ::core::ffi::c_char).offset(len as isize),
+                rem,
+                b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+                *name,
+            );
+            if n < 0 as ::core::ffi::c_int
+                || len.checked_add(n as usize).is_none_or(|end| end >= buf_len)
+            {
+                if n < 0 as ::core::ffi::c_int {
+                    cache_path_buffer[len] = 0 as ::core::ffi::c_char;
+                }
+                fprintf(
+                    stderr,
+                    b"Error: cache path is too long:\n%s\n\0" as *const u8
+                        as *const ::core::ffi::c_char,
+                    &raw mut cache_path_buffer as *mut ::core::ffi::c_char,
                 );
+                return ::core::ptr::null::<::core::ffi::c_char>();
+            }
+            len += n as usize;
             name = name.offset(1);
         }
         fprintf(stderr, b"\n\0" as *const u8 as *const ::core::ffi::c_char);
     }
-    if len > PATH_MAX {
-        abort();
-    }
-    if len == PATH_MAX {
-        fprintf(
-            stderr,
-            b"Error: cache path is too long:\n%s\n\0" as *const u8
-                as *const ::core::ffi::c_char,
-            &raw mut cache_path_buffer as *mut ::core::ffi::c_char,
-        );
-        return ::core::ptr::null::<::core::ffi::c_char>();
-    }
     return &raw mut cache_path_buffer as *mut ::core::ffi::c_char;
+}
+
+#[cfg(test)]
+mod cache_path_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn cache_path_rejects_overflow_without_aborting() {
+        if std::env::var_os("PITEX_CACHE_PATH_SUBPROCESS").is_none() {
+            let dir = std::env::temp_dir().join(format!(
+                "pitex-cache-path-test-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("cache_path_rejects_overflow_without_aborting")
+                .env("PITEX_CACHE_PATH_SUBPROCESS", "1")
+                .env("PITEX_PREVIEW_CACHE", &dir)
+                .status()
+                .expect("spawn cache_path subprocess");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(status.success(), "cache_path subprocess failed: {status}");
+            return;
+        }
+        unsafe {
+            let cap = ::core::mem::size_of_val(&*(&raw const cache_path_buffer));
+            let long_seg = CString::new("a".repeat(cap + 32)).unwrap();
+            let second_seg = CString::new("tail").unwrap();
+            let mut parts: [*const ::core::ffi::c_char; 3] = [
+                long_seg.as_ptr(),
+                second_seg.as_ptr(),
+                ::core::ptr::null(),
+            ];
+            assert!(cache_path_(::core::ptr::null(), parts.as_mut_ptr()).is_null());
+            assert!(cache_path_(long_seg.as_ptr(), ::core::ptr::null_mut()).is_null());
+            let short = CString::new("ok.fmt").unwrap();
+            let mut ok_parts: [*const ::core::ffi::c_char; 2] = [short.as_ptr(), ::core::ptr::null()];
+            let p = cache_path_(::core::ptr::null(), ok_parts.as_mut_ptr());
+            assert!(!p.is_null());
+            let s = std::ffi::CStr::from_ptr(p).to_string_lossy();
+            assert!(s.ends_with("/ok.fmt"), "unexpected path: {s}");
+        }
+    }
 }

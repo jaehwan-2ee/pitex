@@ -182,6 +182,7 @@ fn config() -> Result<Config, String> {
 /// `% !TEX program = x` or `% !TEX TS-program = x` among the leading comment
 /// lines, as the Unix engine reads it.
 fn magic_program(source: &str) -> Option<String> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     for line in source.lines() {
         let line = line.trim().to_ascii_lowercase();
         if line.is_empty() {
@@ -588,19 +589,10 @@ impl Session {
     /// unsaved include is compiled.
     fn search_path(&self, command: &mut Command, name: &str, from_build: bool) {
         let separator = if cfg!(windows) { ";" } else { ":" };
-        // Windows BibTeX reads the variable in the ANSI code page, so the
-        // tools in the build directory get the ASCII path to its sibling.
-        let source_search = if from_build {
-            format!("../{}", self.work.file_name().unwrap().to_string_lossy())
-        } else {
-            self.work.to_string_lossy().replace('\\', "/")
-        };
+        let existing = std::env::var(name).unwrap_or_default();
         command.env(
             name,
-            format!(
-                "{source_search}//{separator}{}{separator}",
-                std::env::var(name).unwrap_or_default()
-            ),
+            format_search_path(&self.work, &self.cfg.main, from_build, &existing, separator),
         );
     }
 
@@ -882,6 +874,45 @@ impl Session {
     }
 }
 
+/// Relative ASCII path from `main_dir` (inside `work`) back to `work`.
+fn work_relative_from_main(main: &Path) -> String {
+    let depth = main
+        .parent()
+        .map(|parent| {
+            parent
+                .components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count()
+        })
+        .unwrap_or(0);
+    if depth == 0 {
+        ".".into()
+    } else {
+        vec![".."; depth].join("/")
+    }
+}
+
+/// Formats `TEXINPUTS` (from `main_dir`) or `BIBINPUTS`/`BSTINPUTS` (from
+/// `build`). TeX searches `.` before recursing from the snapshot root so
+/// sibling files next to a nested `main.tex` are not shadowed by other folders.
+fn format_search_path(
+    work: &Path,
+    main: &Path,
+    from_build: bool,
+    existing: &str,
+    separator: &str,
+) -> String {
+    if from_build {
+        // Windows BibTeX reads the variable in the ANSI code page, so the
+        // tools in the build directory get the ASCII path to its sibling.
+        let source_search = format!("../{}", work.file_name().unwrap().to_string_lossy());
+        format!("{source_search}//{separator}{existing}{separator}")
+    } else {
+        let source_search = work_relative_from_main(main);
+        format!(".{separator}{source_search}//{separator}{existing}{separator}")
+    }
+}
+
 /// `name` as an argument that names a file: TeX, BibTeX and Biber read one
 /// that starts with `-` as an option (R11L-113).
 fn file_argument(name: &OsStr) -> OsString {
@@ -1003,5 +1034,44 @@ mod tests {
         ] {
             assert!(swift.replace('_', "").contains(&line), "{line}");
         }
+    }
+
+    #[test]
+    fn utf8_bom_magic_program_detected() {
+        assert_eq!(
+            super::magic_program("\u{feff}% !TEX program = pdflatex\n\\documentclass{article}\n")
+                .as_deref(),
+            Some("pdflatex")
+        );
+        assert_eq!(
+            super::magic_program("\u{feff}\n  % !TEX TS-program = xelatex\r\n").as_deref(),
+            Some("xelatex")
+        );
+        assert_eq!(
+            super::magic_program("% !TEX program = pdflatex\n").as_deref(),
+            Some("pdflatex")
+        );
+    }
+
+    #[test]
+    fn texinputs_prepends_dot_before_relative_snapshot_root() {
+        use std::path::Path;
+        let work = Path::new("/tmp/미리보기/sources");
+        assert_eq!(
+            super::format_search_path(work, Path::new("main.tex"), false, "", ";"),
+            ".;.//;;"
+        );
+        assert_eq!(
+            super::format_search_path(work, Path::new("tex/main.tex"), false, "", ";"),
+            ".;..//;;"
+        );
+        assert_eq!(
+            super::format_search_path(work, Path::new("논문/2026/main.tex"), false, "/extra", ":"),
+            ".:../..//:/extra:"
+        );
+        assert_eq!(
+            super::format_search_path(work, Path::new("tex/main.tex"), true, "", ";"),
+            "../sources//;;"
+        );
     }
 }

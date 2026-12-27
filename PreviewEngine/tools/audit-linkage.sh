@@ -48,11 +48,24 @@ for exe in pitex-preview pitex-preview-xetex; do
         printf '  %-32s %-28s %s\n' "$name" "${pkg:-?}" "${file:-}"
       done
       if ldd "$path" | grep -Ei "$FORBIDDEN_LIB" >/dev/null; then fail "$exe links a forbidden library"; fi
-      defined=$(nm -C --defined-only "$path" 2>/dev/null || true)
-      undefined=$(nm -D --undefined-only "$path" 2>/dev/null || true)
+      nm_symtab=""
+      nm_dyn=""
+      if ! nm_symtab=$(nm -C --defined-only "$path"); then
+        fail "$exe: failed to read symbol table (nm -C --defined-only)"
+      elif [ -z "$nm_symtab" ]; then
+        fail "$exe has no readable symbol table (stripped or missing .symtab)"
+      fi
+      if ! nm_dyn=$(nm -D --defined-only "$path"); then
+        fail "$exe: failed to read dynamic symbol table (nm -D --defined-only)"
+      fi
+      defined="${nm_symtab}${nm_dyn:+$'\n'$nm_dyn}"
+      if ! undefined=$(nm -D --undefined-only "$path"); then
+        fail "$exe: failed to read dynamic undefined symbols (nm -D --undefined-only)"
+      fi
       ;;
     Darwin)
       seen=""
+      all_libs=""
       queue="$path"
       nl=$'\n'
       while [ -n "$queue" ]; do
@@ -62,22 +75,27 @@ for exe in pitex-preview pitex-preview-xetex; do
         [ -n "$cur" ] || continue
         if printf '%s\n' "$seen" | grep -Fxq -- "$cur"; then continue; fi
         seen="${seen}${seen:+$nl}${cur}"
-        otool -L "$cur" | tail -n +2 | awk '{print $1}' | while read -r lib; do
-          printf '  %-60s <- %s\n' "$lib" "$(basename "$cur")"
-        done
+        libs=$(otool -L "$cur" | sed -e '1d' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*(compatibility version .*$//' -e 's/[[:space:]]*$//')
         while IFS= read -r lib; do
           [ -n "$lib" ] || continue
+          printf '  %-60s <- %s\n' "$lib" "$(basename "$cur")"
+          all_libs="${all_libs}${all_libs:+$nl}${lib}"
           case "$lib" in
             /usr/lib/*|/System/*) ;;
             @loader_path/*) queue="$queue${queue:+$nl}$(dirname "$cur")/${lib#@loader_path/}" ;;
             @executable_path/*) queue="$queue${queue:+$nl}$BIN/${lib#@executable_path/}" ;;
             /*) queue="$queue${queue:+$nl}$lib" ;;
+            *) ;; # @rpath/* and relative paths are still checked via all_libs
           esac
-        done < <(otool -L "$cur" | tail -n +2 | awk '{print $1}')
+        done <<< "$libs"
       done
-      if grep -Eiq "$FORBIDDEN_LIB" <<< "$seen"; then fail "$exe links a forbidden library"; fi
-      defined=$(nm -gU "$path" 2>/dev/null || true)
-      undefined=$(nm -gu "$path" 2>/dev/null || true)
+      if grep -Eiq "$FORBIDDEN_LIB" <<< "$all_libs"; then fail "$exe links a forbidden library"; fi
+      if ! defined=$(nm -gU "$path"); then
+        fail "$exe: failed to read defined symbols (nm -gU)"
+      fi
+      if ! undefined=$(nm -gu "$path"); then
+        fail "$exe: failed to read undefined symbols (nm -gu)"
+      fi
       ;;
     *) fail "unsupported platform $(uname)" ;;
   esac

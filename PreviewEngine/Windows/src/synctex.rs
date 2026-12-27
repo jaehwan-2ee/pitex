@@ -97,17 +97,30 @@ fn ansi_utf8_path(path: &Path) -> Option<String> {
     }
 }
 
-fn utf8_ansi_path(path: &Path) -> Option<String> {
+fn utf8_ansi_paths(path: &Path) -> Vec<String> {
     #[cfg(windows)]
     {
         // A different ANSI Input can make the entire file require ACP
         // decoding, including records which were originally UTF-8.
-        ansi_text(path.to_string_lossy().as_bytes())
+        let raw = path.to_string_lossy();
+        let slash = raw.replace('\\', "/");
+        let mut aliases = Vec::new();
+        if let Some(text) = ansi_text(slash.as_bytes()) {
+            aliases.push(text);
+        }
+        if raw != slash {
+            if let Some(text) = ansi_text(raw.as_bytes()) {
+                if aliases.first().map(String::as_str) != Some(text.as_str()) {
+                    aliases.push(text);
+                }
+            }
+        }
+        aliases
     }
     #[cfg(not(windows))]
     {
         let _ = path;
-        None
+        Vec::new()
     }
 }
 
@@ -173,6 +186,30 @@ fn normalized(path: &str) -> Option<String> {
     (!had_parent).then_some(normalized)
 }
 
+/// Slash/case-normalized pre-normalization form that keeps `..` components so
+/// parent-traversal checks see whether an absolute path started inside `work`.
+fn lexical_clean(path: &str) -> String {
+    let slash = path.trim_matches('"').replace('\\', "/");
+    let prefix = if slash.starts_with("//") {
+        "//"
+    } else if slash.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let joined = slash
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect::<Vec<_>>()
+        .join("/");
+    let cleaned = format!("{prefix}{joined}");
+    if cfg!(windows) {
+        cleaned.to_lowercase()
+    } else {
+        cleaned
+    }
+}
+
 fn insert_alias(aliases: &mut HashMap<String, Option<PathBuf>>, key: String, relative: &Path) {
     let entry = aliases
         .entry(key)
@@ -201,8 +238,23 @@ pub fn rewrite_from<'a>(
     files: impl IntoIterator<Item = &'a Path>,
     legacy: impl Fn(&Path) -> Option<String>,
 ) -> Option<String> {
+    let mut bases = vec![work];
+    if cwd != work {
+        let mut dir = cwd;
+        while dir != work && dir.starts_with(work) {
+            bases.push(dir);
+            let Some(parent) = dir.parent() else { break };
+            dir = parent;
+        }
+        if bases.len() == 1 {
+            bases.push(cwd);
+        }
+    }
+    let legacy_bases: Vec<(&Path, Option<String>)> = bases
+        .into_iter()
+        .map(|base| (base, legacy(base)))
+        .collect();
     let mut aliases = HashMap::new();
-    let legacy_work = legacy(work);
     for relative in files {
         let source = work.join(relative);
         insert_alias(
@@ -219,42 +271,66 @@ pub fn rewrite_from<'a>(
         if let Some(path) = ansi_utf8_path(&source) {
             insert_alias(&mut aliases, normalized(&path)?, relative);
         }
-        if let Some(path) = utf8_ansi_path(&source) {
+        for path in utf8_ansi_paths(&source) {
             insert_alias(&mut aliases, normalized(&path)?, relative);
         }
-        if let Some(prefix) = legacy_work.as_ref() {
-            // ANSI cwd plus a still-valid UTF-8 relative source name.
-            let hybrid = Path::new(prefix).join(relative);
-            insert_alias(
-                &mut aliases,
-                normalized(&hybrid.to_string_lossy())?,
-                relative,
-            );
-        }
-        for path in mixed_paths(work, relative) {
-            insert_alias(&mut aliases, normalized(&path)?, relative);
+        for (base, legacy_base) in &legacy_bases {
+            let Ok(rel_base) = source.strip_prefix(base) else {
+                continue;
+            };
+            if let Some(prefix) = legacy_base.as_ref() {
+                // ANSI cwd plus a still-valid UTF-8 relative source name.
+                let hybrid = Path::new(prefix).join(rel_base);
+                insert_alias(
+                    &mut aliases,
+                    normalized(&hybrid.to_string_lossy())?,
+                    relative,
+                );
+            }
+            for mangled in utf8_ansi_paths(rel_base) {
+                // ACP-decoded relative Input joined onto UTF-8 cwd/work.
+                let hybrid = base.join(mangled);
+                insert_alias(
+                    &mut aliases,
+                    normalized(&hybrid.to_string_lossy())?,
+                    relative,
+                );
+            }
+            for path in mixed_paths(base, rel_base) {
+                insert_alias(&mut aliases, normalized(&path)?, relative);
+            }
         }
     }
     let mut prefixes = vec![normalized(&work.to_string_lossy())?];
-    if let Some(path) = legacy_work {
-        prefixes.push(normalized(&path)?);
+    if let Some(path) = legacy_bases[0].1.as_ref() {
+        prefixes.push(normalized(path)?);
     }
     if let Some(path) = ansi_utf8_path(work) {
         prefixes.push(normalized(&path)?);
     }
-    if let Some(path) = utf8_ansi_path(work) {
+    for path in utf8_ansi_paths(work) {
         prefixes.push(normalized(&path)?);
     }
+    let in_snapshot = |candidate: &str| {
+        prefixes.iter().any(|prefix| {
+            candidate
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
     let mut rewritten = String::with_capacity(text.len());
     for line in text.lines() {
         if let Some((tag, path)) = line.strip_prefix("Input:").and_then(|s| s.split_once(':')) {
             let supplied = PathBuf::from(path.trim_matches('"'));
+            let is_relative = !supplied.is_absolute() && !supplied.has_root();
             let absolute = if supplied.is_absolute() {
                 supplied
             } else {
-                cwd.join(supplied)
+                cwd.join(&supplied)
             };
-            let (key, had_parent) = normalized_with_parent(&absolute.to_string_lossy())?;
+            let absolute_str = absolute.to_string_lossy();
+            let (key, had_parent) = normalized_with_parent(&absolute_str)?;
+            let pre_normalized = lexical_clean(&absolute_str);
             match aliases.get(&key) {
                 Some(Some(relative)) => rewritten.push_str(&format!(
                     "Input:{tag}:{}",
@@ -263,10 +339,8 @@ pub fn rewrite_from<'a>(
                 // An ANSI alias can identify several source names. Returning
                 // no SyncTeX is safer than attaching coordinates to one of them.
                 Some(None) => return None,
-                None if had_parent
-                    || prefixes
-                        .iter()
-                        .any(|prefix| key.starts_with(&format!("{prefix}/"))) =>
+                None if (had_parent && (is_relative || in_snapshot(&pre_normalized)))
+                    || in_snapshot(&key) =>
                 {
                     return None
                 }
@@ -463,5 +537,82 @@ mod tests {
             lossy
         )
         .is_none());
+    }
+
+    #[test]
+    fn nested_non_ascii_cwd_synctex_rewrites() {
+        let work = Path::new("/private/미리보기/sources");
+        let cwd = work.join("논문");
+        let root = Path::new("/project");
+        let files = [Path::new("논문/가.tex"), Path::new("공통.tex")];
+        let text = "SyncTeX Version:1\nInput:1:/private/????/sources/??/./가.tex\nInput:2:/private/????/sources/??/./../공통.tex\nContent:\n";
+        let got = rewrite_from(text, work, &cwd, root, files, lossy).unwrap();
+        assert!(got.contains("Input:1:/project/논문/가.tex\n"), "{got}");
+        assert!(got.contains("Input:2:/project/공통.tex\n"), "{got}");
+
+        let deep_cwd = work.join("논문/장1");
+        let deep_files = [Path::new("논문/장1/본문.tex"), Path::new("논문/가.tex")];
+        let deep_text = "SyncTeX Version:1\nInput:1:/private/????/sources/??/?1/./본문.tex\nInput:2:/private/????/sources/??/?1/./../가.tex\nContent:\n";
+        let deep_got = rewrite_from(deep_text, work, &deep_cwd, root, deep_files, lossy).unwrap();
+        assert!(deep_got.contains("Input:1:/project/논문/장1/본문.tex\n"), "{deep_got}");
+        assert!(deep_got.contains("Input:2:/project/논문/가.tex\n"), "{deep_got}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nested_non_ascii_cwd_acp_mixed_and_relative_inputs_rewrite() {
+        use windows_sys::Win32::Globalization::GetACP;
+        if unsafe { GetACP() } != 1252 {
+            return;
+        }
+        let work = Path::new("C:/café/sources");
+        let cwd = work.join("논문");
+        let root = Path::new("C:/프로젝트");
+        let files = [Path::new("논문/가.tex"), Path::new("나.tex")];
+        // Mixed ANSI cwd + UTF-8 leaf alongside ACP-decoded relative UTF-8 inputs
+        // and an external Windows distribution path containing `..`.
+        let mut raw = b"Input:1:".to_vec();
+        raw.extend_from_slice(&ansi_bytes(&cwd.to_string_lossy()).unwrap());
+        raw.extend_from_slice(b"/./");
+        raw.extend_from_slice("가.tex".as_bytes());
+        raw.extend_from_slice(b"\nInput:2:");
+        raw.extend_from_slice("가.tex".as_bytes());
+        raw.extend_from_slice(b"\nInput:3:../");
+        raw.extend_from_slice("나.tex".as_bytes());
+        raw.extend_from_slice(b"\nInput:4:C:/external/pkg/../caf\xe9.cls\n");
+        let text = decode(raw).unwrap();
+        let got = rewrite_from(&text, work, &cwd, root, files, legacy_path).unwrap();
+        assert!(got.contains("Input:1:C:/프로젝트/논문/가.tex\n"), "{got}");
+        assert!(got.contains("Input:2:C:/프로젝트/논문/가.tex\n"), "{got}");
+        assert!(got.contains("Input:3:C:/프로젝트/나.tex\n"), "{got}");
+        assert!(got.contains("Input:4:C:/external/pkg/../café.cls\n"), "{got}");
+    }
+
+    #[test]
+    fn external_dotdot_input_does_not_disable_synctex() {
+        let work = Path::new("/private/미리보기/sources");
+        let cwd = work.join("tex");
+        let root = Path::new("/project");
+        let files = [Path::new("tex/main.tex")];
+        let text = "SyncTeX Version:1\nInput:1:/private/미리보기/sources/tex/main.tex\nInput:2:/texlive/texmf-dist/tex/latex/pkg/../common.sty\nContent:\n";
+        let got = rewrite_from(text, work, &cwd, root, files, lossy).unwrap();
+        assert!(got.contains("Input:1:/project/tex/main.tex\n"), "{got}");
+        assert!(
+            got.contains("Input:2:/texlive/texmf-dist/tex/latex/pkg/../common.sty\n"),
+            "{got}"
+        );
+        // Relative parent escapes and snapshot-rooted parent escapes still fail closed.
+        for escape in [
+            "Input:1:../../outside.tex\n",
+            "Input:1:/private/미리보기/sources/../outside.tex\n",
+            "Input:1:/private/미리보기/sources/./../outside.tex\n",
+            "Input:1:/private/????/sources/../outside.tex\n",
+            "Input:1:/other/../private/미리보기/sources/missing.tex\n",
+        ] {
+            assert!(
+                rewrite_from(escape, work, &cwd, root, files, lossy).is_none(),
+                "expected None for {escape:?}"
+            );
+        }
     }
 }

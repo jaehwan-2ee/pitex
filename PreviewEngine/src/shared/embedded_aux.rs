@@ -916,6 +916,9 @@ fn prepare_from_controls_uncached(
     }
     let mut assembled = String::new();
     for section in &control.sections {
+        if section.keys.is_empty() {
+            continue;
+        }
         let lists = if section.lists.is_empty() {
             vec![bibliography_control::List {
                 name: "nty/global//global/global".into(),
@@ -1413,25 +1416,74 @@ struct Name {
     given: String,
     prefix: String,
     suffix: String,
+    family_i: Option<String>,
+    given_i: Option<String>,
+    prefix_i: Option<String>,
+    suffix_i: Option<String>,
+    useprefix: Option<bool>,
 }
 fn extended_name(parts: &[String]) -> Option<Name> {
     let mut name = Name::default();
     let mut found = false;
     for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
         let (key, value) = part.split_once('=')?;
-        let field = match key.trim() {
-            "family" => &mut name.family,
-            "given" => &mut name.given,
-            "prefix" => &mut name.prefix,
-            "suffix" => &mut name.suffix,
-            _ => continue,
-        };
         let value = value.trim();
-        *field = match group(value, 0, b'{', b'}') {
+        let unbraced = || match group(value, 0, b'{', b'}') {
             Some((inner, end)) if end == value.len() => inner,
             _ => value.into(),
         };
-        found = true;
+        match key.trim() {
+            "family" => {
+                name.family = unbraced();
+                found = true;
+            }
+            "given" => {
+                name.given = unbraced();
+                found = true;
+            }
+            "prefix" => {
+                name.prefix = unbraced();
+                found = true;
+            }
+            "suffix" => {
+                name.suffix = unbraced();
+                found = true;
+            }
+            "family-i" => {
+                if !value.is_empty() {
+                    name.family_i = Some(value.into());
+                }
+                found = true;
+            }
+            "given-i" => {
+                if !value.is_empty() {
+                    name.given_i = Some(value.into());
+                }
+                found = true;
+            }
+            "prefix-i" => {
+                if !value.is_empty() {
+                    name.prefix_i = Some(value.into());
+                }
+                found = true;
+            }
+            "suffix-i" => {
+                if !value.is_empty() {
+                    name.suffix_i = Some(value.into());
+                }
+                found = true;
+            }
+            "useprefix" => match value.to_ascii_lowercase().as_str() {
+                "true" | "1" => name.useprefix = Some(true),
+                "false" | "0" => name.useprefix = Some(false),
+                _ => {}
+            },
+            _ => continue,
+        }
     }
     found.then_some(name)
 }
@@ -1641,12 +1693,18 @@ fn bibliography(
     }
     if biblatex {
         for entry in all.values_mut() {
-            // Biber takes an empty field, also one a map emptied, as absent.
+            // Biber takes an empty field, also one a map emptied, as absent,
+            // and drops malformed date fields before crossref inheritance.
             entry.fields.retain(|_, value| !value.is_empty());
-            split_dates(entry);
+            drop_invalid_dates(entry);
         }
     }
     inherit_parent_fields(&mut all, biblatex);
+    if biblatex {
+        for entry in all.values_mut() {
+            split_dates(entry);
+        }
+    }
     let mut cited = Vec::new();
     let mut seen = BTreeSet::new();
     let mut all_cited = false;
@@ -1943,7 +2001,14 @@ fn inherit_parent_fields(all: &mut BTreeMap<String, Entry>, biblatex: bool) {
                             vec![k.clone()]
                         };
                         for target in targets {
-                            if !e.fields.contains_key(&target) {
+                            let shadowed_by_year = biblatex
+                                && ["date", "urldate", "eventdate", "origdate"]
+                                    .contains(&target.as_str())
+                                && e.fields.contains_key(&format!(
+                                    "{}year",
+                                    target.trim_end_matches("date")
+                                ));
+                            if !e.fields.contains_key(&target) && !shadowed_by_year {
                                 e.fields.insert(target, v.clone());
                                 inherited = true;
                             }
@@ -2163,14 +2228,61 @@ fn initial_letters(part: &str) -> Vec<Vec<String>> {
     }
     words
 }
+/// Explicit `*-i` override in extended name format: `{JL}` is one unit,
+/// `{J-L}` is a hyphenated unit, and unbraced `JL` splits by character.
+fn explicit_initial_letters(raw: &str) -> Vec<Vec<String>> {
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw.as_bytes()[i] == b'{' {
+            if let Some((inner, end)) = group(raw, i, b'{', b'}') {
+                words.push(inner.split('-').map(String::from).collect());
+                i = end;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch == '-' {
+            words.push(vec![String::new(), String::new()]);
+        } else {
+            words.push(vec![ch.to_string()]);
+        }
+    }
+    words
+}
+fn name_initial_letters(name: &Name, part_name: &str) -> Vec<Vec<String>> {
+    let explicit = match part_name {
+        "family" => name.family_i.as_deref(),
+        "given" => name.given_i.as_deref(),
+        "prefix" => name.prefix_i.as_deref(),
+        "suffix" => name.suffix_i.as_deref(),
+        _ => None,
+    };
+    let text = match part_name {
+        "family" => &name.family,
+        "given" => &name.given,
+        "prefix" => &name.prefix,
+        "suffix" => &name.suffix,
+        _ => "",
+    };
+    match explicit {
+        Some(raw) => explicit_initial_letters(raw),
+        None => initial_letters(text),
+    }
+}
 // Biber joins the initials of a hyphenated name with \bibinithyphendelim,
 // which prints "M.-W.".
-fn initials(s: &str) -> String {
-    initial_letters(s)
+fn format_initials(words: &[Vec<String>]) -> String {
+    words
         .iter()
         .map(|letters| format!("{}\\bibinitperiod", letters.join("\\bibinithyphendelim ")))
         .collect::<Vec<_>>()
         .join("\\bibinitdelim ")
+}
+#[cfg(test)]
+fn initials(s: &str) -> String {
+    format_initials(&initial_letters(s))
 }
 /// A name part with biblatex's delimiters between its words: \bibnamedelimi
 /// after a period, \bibnamedelima before the last word and after a first word
@@ -2193,9 +2305,27 @@ fn name_part(part: &str) -> String {
     }
     text
 }
-/// Biber keeps a date as the integers of its parts, with an empty year for the
-/// open side of a range, and prefers it to the year and month fields.
-fn split_dates(e: &mut Entry) {
+const DATE_FIELDS: [&str; 4] = ["date", "urldate", "eventdate", "origdate"];
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+fn parse_two_digits(s: &str) -> Option<u32> {
+    (s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+fn parse_edtf_side(raw: &str) -> Option<Vec<(&'static str, String)>> {
     // ISO 8601-2 year divisions 21 through 41, in biblatex's spelling.
     const DIVISIONS: [&str; 21] = [
         "spring", "summer", "autumn", "winter",
@@ -2203,52 +2333,173 @@ fn split_dates(e: &mut Entry) {
         "springS", "summerS", "autumnS", "winterS",
         "Q1", "Q2", "Q3", "Q4", "QD1", "QD2", "QD3", "S1", "S2",
     ];
-    for name in ["date", "urldate", "eventdate", "origdate"] {
+    let (body, uncertain, circa) = if let Some(rest) = raw.strip_suffix('?') {
+        (rest, true, false)
+    } else if let Some(rest) = raw.strip_suffix('~') {
+        (rest, false, true)
+    } else if let Some(rest) = raw.strip_suffix('%') {
+        (rest, true, true)
+    } else {
+        (raw, false, false)
+    };
+    let (date, time) = body
+        .split_once('T')
+        .map_or((body, None), |(date, time)| (date, Some(time)));
+    let mut out = Vec::new();
+    if let Some(rest) = date.strip_prefix('Y') {
+        if time.is_some() {
+            return None;
+        }
+        let (bce, digits) = match rest.strip_prefix('-') {
+            Some(digits) => (true, digits),
+            None => (false, rest),
+        };
+        if digits.len() < 5 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let year = digits.trim_start_matches('0');
+        out.push(("year", if year.is_empty() { "0" } else { year }.into()));
+        out.push(("dateera", if bce || year.is_empty() { "bce" } else { "ce" }.into()));
+    } else {
+        let (bce, rest) = match date.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, date),
+        };
+        let parts = rest.split('-').collect::<Vec<_>>();
+        if parts.is_empty() || parts.len() > 3 {
+            return None;
+        }
+        let year_str = parts[0];
+        if year_str.len() != 4 || !year_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let year_abs = year_str.parse::<i64>().ok()?;
+        let signed_year = if bce { -year_abs } else { year_abs };
+        let year = year_str.trim_start_matches('0');
+        out.push(("year", if year.is_empty() { "0" } else { year }.into()));
+        out.push(("dateera", if bce || year.is_empty() { "bce" } else { "ce" }.into()));
+        let mut has_day = false;
+        if let Some(&month_str) = parts.get(1) {
+            let code = parse_two_digits(month_str)?;
+            if (21..=41).contains(&code) {
+                if parts.len() > 2 || time.is_some() {
+                    return None;
+                }
+                out.push(("yeardivision", DIVISIONS[(code - 21) as usize].into()));
+            } else if (1..=12).contains(&code) {
+                out.push(("month", code.to_string()));
+                if let Some(&day_str) = parts.get(2) {
+                    let day = parse_two_digits(day_str)?;
+                    if day == 0 || day > days_in_month(signed_year, code) {
+                        return None;
+                    }
+                    out.push(("day", day.to_string()));
+                    has_day = true;
+                }
+            } else {
+                return None;
+            }
+        }
+        if let Some(time) = time {
+            if !has_day {
+                return None;
+            }
+            let (clock, zone) = time.split_at(time.find(['Z', '+', '-']).unwrap_or(time.len()));
+            let clock_parts = clock.split(':').collect::<Vec<_>>();
+            if clock_parts.len() != 3 {
+                return None;
+            }
+            let hour = parse_two_digits(clock_parts[0])?;
+            let minute = parse_two_digits(clock_parts[1])?;
+            let second = parse_two_digits(clock_parts[2])?;
+            if hour > 23 || minute > 59 || second > 59 {
+                return None;
+            }
+            out.push(("hour", hour.to_string()));
+            out.push(("minute", minute.to_string()));
+            out.push(("second", second.to_string()));
+            match zone {
+                "" => {}
+                "Z" | "+00:00" | "-00:00" => out.push(("timezone", "Z".into())),
+                _ => {
+                    let sign = zone.as_bytes().first().copied()?;
+                    if sign != b'+' && sign != b'-' {
+                        return None;
+                    }
+                    let (zh, zm) = zone[1..].split_once(':')?;
+                    if parse_two_digits(zh)? > 23 || parse_two_digits(zm)? > 59 {
+                        return None;
+                    }
+                    out.push(("timezone", zone.replace(':', "\\bibtzminsep ")));
+                }
+            }
+        }
+    }
+    if uncertain {
+        out.push(("dateuncertain", "true".into()));
+    }
+    if circa {
+        out.push(("datecirca", "true".into()));
+    }
+    Some(out)
+}
+fn parse_date_field(prefix: &str, value: &str) -> Option<Vec<(String, String)>> {
+    let mut fields = Vec::new();
+    let push_side = |fields: &mut Vec<(String, String)>, side: &str, parts: Vec<(&str, String)>| {
+        for (part, val) in parts {
+            fields.push((format!("{prefix}{side}{part}"), val));
+        }
+    };
+    let Some((start, end)) = value.split_once('/') else {
+        push_side(&mut fields, "", parse_edtf_side(value)?);
+        return Some(fields);
+    };
+    if start.is_empty() && end.is_empty() {
+        return None;
+    }
+    let start_empty_or_open = start.is_empty() || start == "..";
+    if start.is_empty() {
+        fields.push((format!("{prefix}year"), String::new()));
+        fields.push((format!("{prefix}dateunknown"), "true".into()));
+    } else if start == ".." {
+        fields.push((format!("{prefix}year"), String::new()));
+    } else {
+        push_side(&mut fields, "", parse_edtf_side(start)?);
+    }
+    if end.is_empty() {
+        fields.push((format!("{prefix}endyear"), String::new()));
+        fields.push((format!("{prefix}enddateunknown"), "true".into()));
+    } else if end == ".." {
+        fields.push((format!("{prefix}endyear"), String::new()));
+    } else if let Some(end_parts) = parse_edtf_side(end) {
+        push_side(&mut fields, "end", end_parts);
+    } else if start_empty_or_open {
+        return None;
+    }
+    Some(fields)
+}
+fn drop_invalid_dates(e: &mut Entry) {
+    for name in DATE_FIELDS {
+        let prefix = name.trim_end_matches("date");
+        if e.fields
+            .get(name)
+            .is_some_and(|value| parse_date_field(prefix, value).is_none())
+        {
+            e.fields.remove(name);
+        }
+    }
+}
+/// Biber keeps a date as the integers of its parts, with an empty year for the
+/// open/unknown side of a range, and prefers it to the year and month fields.
+fn split_dates(e: &mut Entry) {
+    for name in DATE_FIELDS {
         let Some(value) = e.fields.remove(name).filter(|value| !value.is_empty()) else {
             continue;
         };
         let prefix = name.trim_end_matches("date");
-        let (start, end) = match value.split_once('/') {
-            Some((start, end)) => (start, Some(end)),
-            None => (value.as_str(), None),
-        };
-        for (side, date) in [("", Some(start)), ("end", end)] {
-            let Some(date) = date else { continue };
-            let mut put = |part: &str, value: &str| {
-                e.fields.insert(format!("{prefix}{side}{part}"), value.into());
-            };
-            if date.is_empty() || date == ".." {
-                put("year", "");
-                continue;
-            }
-            let (date, time) = date.split_once('T').map_or((date, None), |(date, time)| (date, Some(time)));
-            let bce = date.starts_with('-');
-            let mut parts = date.trim_start_matches(['+', '-']).split('-');
-            let year = parts.next().unwrap_or_default().trim_start_matches('0');
-            put("year", if year.is_empty() { "0" } else { year });
-            put("dateera", if bce || year.is_empty() { "bce" } else { "ce" });
-            if let Some(month) = parts.next() {
-                let division = month.parse::<usize>().ok().and_then(|code| code.checked_sub(21));
-                if let Some(name) = division.and_then(|index| DIVISIONS.get(index)) {
-                    put("yeardivision", name);
-                } else {
-                    put("month", month.trim_start_matches('0'));
-                }
-            }
-            if let Some(day) = parts.next() {
-                put("day", day.trim_start_matches('0'));
-            }
-            if let Some(time) = time {
-                let (clock, zone) = time.split_at(time.find(['Z', '+', '-']).unwrap_or(time.len()));
-                for (part, number) in ["hour", "minute", "second"].iter().zip(clock.split(':')) {
-                    let number = number.trim_start_matches('0');
-                    put(part, if number.is_empty() { "0" } else { number });
-                }
-                match zone {
-                    "" => {}
-                    "Z" | "+00:00" | "-00:00" => put("timezone", "Z"),
-                    _ => put("timezone", &zone.replace(':', "\\bibtzminsep ")),
-                }
+        if let Some(parts) = parse_date_field(prefix, &value) {
+            for (key, val) in parts {
+                e.fields.insert(key, val);
             }
         }
     }
@@ -2302,22 +2553,46 @@ fn page_ranges(value: &str) -> String {
 }
 fn alpha_label(e: &Entry) -> String {
     let ns = name_list(author_or_editor(e)).names;
+    let prefix_initials = |n: &Name| {
+        if n.useprefix == Some(true) {
+            n.prefix
+                .split([' ', '-'])
+                .filter_map(|w| w.chars().find(|c| c.is_alphabetic()))
+                .collect::<String>()
+        } else {
+            String::new()
+        }
+    };
     // Past three names biblatex keeps only the first (maxalphanames=3,
     // minalphanames=1) and marks the cut with "+".
     let family = if ns.len() == 1 || ns.len() > 3 {
-        let mut family = ns[0]
-            .family
-            .chars()
-            .filter(|c| c.is_alphabetic())
-            .take(3)
-            .collect::<String>();
+        let mut family = format!(
+            "{}{}",
+            prefix_initials(&ns[0]),
+            ns[0]
+                .family
+                .chars()
+                .filter(|c| c.is_alphabetic())
+                .take(3)
+                .collect::<String>()
+        );
         if ns.len() > 3 {
             family.push('+');
         }
         family
     } else if !ns.is_empty() {
         ns.iter()
-            .filter_map(|n| n.family.chars().find(|c| c.is_alphabetic()))
+            .map(|n| {
+                format!(
+                    "{}{}",
+                    prefix_initials(n),
+                    n.family
+                        .chars()
+                        .find(|c| c.is_alphabetic())
+                        .map(String::from)
+                        .unwrap_or_default()
+                )
+            })
             .collect::<String>()
     } else {
         field(e, "title")
@@ -2400,10 +2675,22 @@ fn biblatex_bbl(
                 let parts = [("family", &n.family), ("given", &n.given), ("prefix", &n.prefix), ("suffix", &n.suffix)]
                     .iter()
                     .filter(|(_, text)| !text.is_empty())
-                    .map(|(part, text)| format!("{part}={{{}}},\n{part}i={{{}}}{}", name_part(text), initials(text), options(part)))
+                    .map(|(part, text)| {
+                        format!(
+                            "{part}={{{}}},\n{part}i={{{}}}{}",
+                            name_part(text),
+                            format_initials(&name_initial_letters(n, part)),
+                            options(part)
+                        )
+                    })
                     .collect::<Vec<_>>();
+                let useprefix = match n.useprefix {
+                    Some(true) => "useprefix=true,",
+                    Some(false) => "useprefix=false,",
+                    None => "",
+                };
                 s.push_str(&format!(
-                    "{{{{{}hash={}}}{{%\n{}}}}}%\n",
+                    "{{{{{}{useprefix}hash={}}}{{%\n{}}}}}%\n",
                     if keyed { label.name_options(index) } else { String::new() },
                     bibliography_control::name_hash(n),
                     parts.join(",\n")
@@ -2494,6 +2781,13 @@ fn biblatex_bbl(
                     "\\verb{{{target}}}\n\\verb {}\n\\endverb\n",
                     value
                 ));
+            } else if target.ends_with("dateuncertain")
+                || target.ends_with("datecirca")
+                || target.ends_with("dateunknown")
+            {
+                if value == "true" {
+                    s.push_str(&format!("\\true{{{target}}}\n"));
+                }
             } else {
                 let numeric_month = if target == "month" {
                     [
@@ -4279,5 +4573,228 @@ mod tests {
         assert!(bbl.contains(r"\field{title}{Deep Things}"), "{bbl}");
         assert!(!bbl.contains(r"\field{note}"), "{bbl}");
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn extended_names_preserve_initials_useprefix_and_trailing_commas() {
+        let bib = r"
+            @article{init, author={family=Smith, given=Jean-Luc, given-i={JL}, family-i={Sm}}, title={Init}, date={2020}}
+            @article{init_unbraced, author={family=Smith, given=Jean-Luc, given-i=JL, prefix=van der, prefix-i={vd}, suffix=Jr., suffix-i={J}}, title={Unbraced}, date={2020}}
+            @article{init_hyph, author={family=Smith, given=Jean-Luc, given-i={J-L}}, title={Hyph}, date={2020}}
+            @article{pref_true, author={family=Beethoven, given=Ludwig, prefix=van, useprefix=true}, title={True}, date={2020}}
+            @article{pref_false, author={family=Beethoven, given=Ludwig, prefix=van, useprefix=false}, title={False}, date={2020}}
+            @article{pref_override, author={family=Beethoven, given=Ludwig, prefix=van, useprefix=false}, title={Override}, date={2020}, options={useprefix=true}}
+            @article{mixed, author={family=Beethoven, given=Ludwig, prefix=van, useprefix=true and family=Gogh, given=Vincent, prefix=van, useprefix=false}, title={Mixed}, date={2020}}
+            @article{trailing, author={family=Smith, given=Jane,}, title={Trailing}, date={2020}}
+            @article{beeth_carl, author={family=Beethoven, given=Carl}, title={Carl}, date={2020}}
+        ";
+        let (bbl, warnings) = biber(&[("labelalpha", "1"), ("sorting", "nyt"), ("useprefix", "0")], "", bib);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_balanced(&bbl);
+
+        let init = entry_text(&bbl, "init");
+        assert!(init.contains(r"familyi={Sm\bibinitperiod}"), "{init}");
+        assert!(init.contains(r"giveni={JL\bibinitperiod}"), "{init}");
+
+        let unbraced = entry_text(&bbl, "init_unbraced");
+        assert!(unbraced.contains(r"giveni={J\bibinitperiod\bibinitdelim L\bibinitperiod}"), "{unbraced}");
+        assert!(unbraced.contains(r"prefixi={vd\bibinitperiod}"), "{unbraced}");
+        assert!(unbraced.contains(r"suffixi={J\bibinitperiod}"), "{unbraced}");
+
+        let hyph = entry_text(&bbl, "init_hyph");
+        assert!(hyph.contains(r"giveni={J\bibinithyphendelim L\bibinitperiod}"), "{hyph}");
+
+        let trailing = entry_text(&bbl, "trailing");
+        assert!(trailing.contains("family={Smith},"), "{trailing}");
+        assert!(trailing.contains("given={Jane},"), "{trailing}");
+        assert!(trailing.contains(r"\field{labelalpha}{Smi20}"), "{trailing}");
+        assert!(!trailing.contains("suffix="), "{trailing}");
+
+        let pt = entry_text(&bbl, "pref_true");
+        assert!(pt.contains("un=0,uniquepart=base,useprefix=true,hash="), "{pt}");
+        assert!(pt.contains(r"\field{labelalpha}{vBee20}"), "{pt}");
+        assert!(pt.contains(r"\field{sortinit}{v}"), "{pt}");
+        assert!(!pt.contains("prefixun="), "{pt}");
+
+        let pf = entry_text(&bbl, "pref_false");
+        assert!(pf.contains("un=1,uniquepart=given,useprefix=false,hash="), "{pf}");
+        assert!(pf.contains(r"\field{labelalpha}{Bee20}"), "{pf}");
+        assert!(pf.contains(r"\field{sortinit}{B}"), "{pf}");
+        assert!(pf.contains("prefixun=0"), "{pf}");
+
+        let po = entry_text(&bbl, "pref_override");
+        assert!(po.contains("useprefix=false,hash="), "{po}");
+        assert!(po.contains(r"\field{labelalpha}{Bee20}"), "{po}");
+        assert!(po.contains(r"\field{sortinit}{B}"), "{po}");
+
+        let mixed = entry_text(&bbl, "mixed");
+        assert!(mixed.contains(r"\field{labelalpha}{vBG20}"), "{mixed}");
+
+        // Hash ignores per-name useprefix, matching Biber 2.19.
+        let hash_of = |key: &str| {
+            entry_text(&bbl, key)
+                .lines()
+                .find(|l| l.starts_with(r"\strng{fullhash}"))
+                .unwrap()
+        };
+        assert_eq!(hash_of("pref_true"), hash_of("pref_false"));
+        assert_eq!(hash_of("pref_true"), hash_of("pref_override"));
+
+        // Per-name useprefix=true sorts under 'v' after Smith, while useprefix=false sorts under 'B'.
+        let keys = entry_keys(&bbl);
+        let pos = |k: &str| keys.iter().position(|&x| x == k).unwrap();
+        assert!(pos("pref_false") < pos("trailing"));
+        assert!(pos("pref_override") < pos("trailing"));
+        assert!(pos("trailing") < pos("pref_true"));
+
+        // Explicit given-i drives uniquename disambiguation and inits=1 sorting.
+        let (inits_bbl, _) = biber(
+            &[("uniquename", "full"), ("sortgiveninits", "1")],
+            "",
+            "@article{a, author={family=Smith, given=Jean-Luc, given-i={X}}, title={A}, year=2020}
+             @article{b, author={family=Smith, given=Xavier}, title={B}, year=2020}
+             @article{c, author={family=Smith, given=Zoe, given-i={AA}}, title={C}, year=2020}",
+        );
+        assert_eq!(entry_keys(&inits_bbl), ["c", "a", "b"]);
+        assert!(entry_text(&inits_bbl, "a").contains("un=2,uniquepart=given,"), "{inits_bbl}");
+        assert!(entry_text(&inits_bbl, "b").contains("un=2,uniquepart=given,"), "{inits_bbl}");
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn edtf_qualifiers_y_years_unknown_endpoints_non_iso_and_crossref() {
+        let ynt = r#"<bcf:sortingtemplate name="ynt"><bcf:sort order="1"><bcf:sortitem order="1">year</bcf:sortitem><bcf:sortitem order="2" literal="1">9999</bcf:sortitem></bcf:sort><bcf:sort order="2"><bcf:sortitem order="1">author</bcf:sortitem></bcf:sort><bcf:sort order="3"><bcf:sortitem order="1">title</bcf:sortitem></bcf:sort></bcf:sortingtemplate>"#;
+        let bib = r"
+            @article{pct, author={A, A}, title={Pct}, date={2020%}}
+            @article{unc, author={A, A}, title={Unc}, date={2020?}}
+            @article{cir, author={A, A}, title={Cir}, date={2020~}}
+            @article{sea, author={A, A}, title={Sea}, date={2020-21?}}
+            @article{bce_unc, author={A, A}, title={BceUnc}, date={-0044?}}
+            @article{y_neg, author={A, A}, title={YNeg}, date={Y-17000000000}}
+            @article{y_pos, author={A, A}, title={YPos}, date={Y12000}}
+            @article{y_bad, author={A, A}, title={YBad}, date={Y1000}}
+            @article{unk_end, author={A, A}, title={UnkEnd}, date={2020/}}
+            @article{unk_start, author={A, A}, title={UnkStart}, date={/2020}}
+            @article{open_end, author={A, A}, title={OpenEnd}, date={2020/..}}
+            @article{open_start, author={A, A}, title={OpenStart}, date={../2020}}
+            @article{noniso, author={A, A}, title={NonIso}, date={forthcoming}}
+            @article{range_qual, author={A, A}, title={RangeQual}, date={2018-21?/2020-24~}, origdate={2010%/2011?}}
+            @proceedings{pproc, editor={Ed, Ed}, title={Proc}, date={2019-06-15/2019-06-20}, eventdate={2019-06-10/2019-06-12}}
+            @inproceedings{cproc_date, author={Child, Ivan}, title={CDate}, crossref={pproc}, date={2020}}
+            @inproceedings{cproc_year, author={Child, Jane}, title={CYear}, crossref={pproc}, year={2020}}
+            @inproceedings{cproc_bad, author={Child, Karl}, title={CBad}, crossref={pproc}, date={forthcoming}}
+        ";
+        let (bbl, warnings) = biber(&[("labelalpha", "1"), ("sorting", "ynt")], ynt, bib);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Never emit raw EDTF qualifiers into TeX \field values.
+        assert!(!bbl.contains("2020%"), "{bbl}");
+        assert!(!bbl.contains("2020?"), "{bbl}");
+        assert!(!bbl.contains("2020~"), "{bbl}");
+        assert!(!bbl.contains("44?"), "{bbl}");
+        assert!(!bbl.contains("21?"), "{bbl}");
+
+        let pct = entry_text(&bbl, "pct");
+        assert!(pct.contains("\\field{year}{2020}\n"), "{pct}");
+        assert!(pct.contains("\\true{dateuncertain}\n"), "{pct}");
+        assert!(pct.contains("\\true{datecirca}\n"), "{pct}");
+        assert!(pct.contains("\\field{dateera}{ce}\n"), "{pct}");
+
+        let sea = entry_text(&bbl, "sea");
+        assert!(sea.contains("\\field{yeardivision}{spring}\n"), "{sea}");
+        assert!(sea.contains("\\true{dateuncertain}\n"), "{sea}");
+        assert!(!sea.contains("\\field{month}"), "{sea}");
+
+        let bce = entry_text(&bbl, "bce_unc");
+        assert!(bce.contains("\\field{year}{44}\n"), "{bce}");
+        assert!(bce.contains("\\field{dateera}{bce}\n"), "{bce}");
+        assert!(bce.contains("\\true{dateuncertain}\n"), "{bce}");
+
+        let y_neg = entry_text(&bbl, "y_neg");
+        assert!(y_neg.contains("\\field{year}{17000000000}\n"), "{y_neg}");
+        assert!(y_neg.contains("\\field{dateera}{bce}\n"), "{y_neg}");
+        assert!(!y_neg.contains("\\field{month}"), "{y_neg}");
+
+        let y_pos = entry_text(&bbl, "y_pos");
+        assert!(y_pos.contains("\\field{year}{12000}\n"), "{y_pos}");
+        assert!(y_pos.contains("\\field{dateera}{ce}\n"), "{y_pos}");
+
+        let unk_end = entry_text(&bbl, "unk_end");
+        assert!(unk_end.contains("\\field{endyear}{}\n"), "{unk_end}");
+        assert!(unk_end.contains("\\true{enddateunknown}\n"), "{unk_end}");
+        let open_end = entry_text(&bbl, "open_end");
+        assert!(open_end.contains("\\field{endyear}{}\n"), "{open_end}");
+        assert!(!open_end.contains("enddateunknown"), "{open_end}");
+
+        let unk_start = entry_text(&bbl, "unk_start");
+        assert!(unk_start.contains("\\field{year}{}\n"), "{unk_start}");
+        assert!(unk_start.contains("\\field{endyear}{2020}\n"), "{unk_start}");
+        assert!(unk_start.contains("\\true{dateunknown}\n"), "{unk_start}");
+        let open_start = entry_text(&bbl, "open_start");
+        assert!(open_start.contains("\\field{year}{}\n"), "{open_start}");
+        assert!(!open_start.contains("dateunknown"), "{open_start}");
+
+        for invalid in ["noniso", "y_bad"] {
+            let entry = entry_text(&bbl, invalid);
+            assert!(!entry.contains("\\field{year}"), "{entry}");
+            assert!(!entry.contains("\\field{dateera}"), "{entry}");
+            assert!(entry.contains("\\field{labeldatesource}{nodate}\n"), "{entry}");
+        }
+
+        let rq = entry_text(&bbl, "range_qual");
+        assert!(rq.contains("\\true{dateuncertain}\n"), "{rq}");
+        assert!(rq.contains("\\true{enddatecirca}\n"), "{rq}");
+        assert!(rq.contains("\\true{origdateuncertain}\n"), "{rq}");
+        assert!(rq.contains("\\true{origdatecirca}\n"), "{rq}");
+        assert!(rq.contains("\\true{origenddateuncertain}\n"), "{rq}");
+
+        // Crossref inheritance does not create hybrid child/parent date ranges.
+        let cd = entry_text(&bbl, "cproc_date");
+        assert!(cd.contains("\\field{year}{2020}\n"), "{cd}");
+        assert!(cd.contains("\\field{dateera}{ce}\n"), "{cd}");
+        assert!(!cd.contains("\\field{month}"), "{cd}");
+        assert!(!cd.contains("\\field{day}"), "{cd}");
+        assert!(!cd.contains("\\field{endyear}"), "{cd}");
+        assert!(cd.contains("\\field{eventyear}{2019}\n"), "{cd}");
+        assert!(cd.contains("\\field{eventendday}{12}\n"), "{cd}");
+
+        let cy = entry_text(&bbl, "cproc_year");
+        assert!(cy.contains("\\field{year}{2020}\n"), "{cy}");
+        assert!(!cy.contains("\\field{endyear}"), "{cy}");
+
+        let cb = entry_text(&bbl, "cproc_bad");
+        assert!(cb.contains("\\field{year}{2019}\n"), "{cb}");
+        assert!(cb.contains("\\field{endday}{20}\n"), "{cb}");
+
+        // BCE uncertain and Y-years sort numerically before CE dates and 9999 fallback.
+        let keys = entry_keys(&bbl);
+        let pos = |k: &str| keys.iter().position(|&x| x == k).unwrap();
+        assert!(pos("y_neg") < pos("bce_unc"));
+        assert!(pos("bce_unc") < pos("pct"));
+        assert!(pos("pct") < pos("noniso"));
+        assert!(pos("noniso") < pos("y_pos"));
+    }
+
+    #[test]
+    fn executed_bcf_skips_empty_refsections() {
+        let bcf = concat!(
+            r#"<bcf:controlfile>"#,
+            r#"<bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata>"#,
+            r#"<bcf:section number="0"></bcf:section>"#,
+            r#"<bcf:bibdata section="1"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata>"#,
+            r#"<bcf:section number="1"><bcf:citekey order="1">a</bcf:citekey></bcf:section>"#,
+            r#"<bcf:datalist section="1" type="entry" name="none/global//global/global" sortingtemplatename="none"/>"#,
+            r#"</bcf:controlfile>"#,
+        );
+        let bib = r"@article{a,author={Jane Doe},title={Section One},year=2025}";
+        let prepared = prepare_from_controls("main.tex", |path| match path {
+            "main.bcf" => Some(bcf.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let bbl = &prepared.files["main.bbl"];
+        assert!(!bbl.contains("\\refsection{0}"), "{bbl}");
+        assert!(bbl.contains("\\refsection{1}"), "{bbl}");
     }
 }

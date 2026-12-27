@@ -134,10 +134,13 @@ realpath_file() {
 # referrer's directory — e.g. ICU dylibs sit beside each other in a keg's
 # lib/). Prints nothing for system libraries; returns 1 when a non-system
 # dep cannot be found. Search order: absolute path, referrer dir for
-# @loader_path/@executable_path, $BREW/lib, every Cellar keg's lib dir
-# (keg-only formulae never land in $BREW/lib), then DEP_SEARCH_DIRS.
+# @loader_path/@executable_path, DEP_SEARCH_DIRS (caller/private prefix
+# keeps precedence over Homebrew, matching PKG_CONFIG_PATH above), then
+# $BREW/lib and every Cellar keg's lib dir (keg-only formulae never land
+# in $BREW/lib).
 resolve_dep() {
     local dep=$1 referrer=$2 name cand keg d
+    local -a search_dirs=()
     case $dep in
         /usr/lib/*|/System/*) return 0 ;;
         /*) realpath_file "$dep" || return 1; return 0 ;;
@@ -152,7 +155,18 @@ resolve_dep() {
             return 1 ;;
         @rpath/*)
             name=${dep#@rpath/}
-            if [ -n "$BREW" ]; then
+            if [ -n "${DEP_SEARCH_DIRS:-}" ]; then
+                IFS=: read -r -a search_dirs <<< "$DEP_SEARCH_DIRS"
+                if [ "${#search_dirs[@]}" -gt 0 ]; then
+                    for d in "${search_dirs[@]}"; do
+                        [ -n "$d" ] || continue
+                        for cand in "$d/$name" "$d/$(basename "$name")"; do
+                            [ -f "$cand" ] && { realpath_file "$cand" || continue; return 0; }
+                        done
+                    done
+                fi
+            fi
+            if [ -n "${BREW:-}" ]; then
                 for cand in "$BREW/lib/$name" "$BREW/lib/$(basename "$name")"; do
                     [ -f "$cand" ] && { realpath_file "$cand" || continue; return 0; }
                 done
@@ -160,9 +174,6 @@ resolve_dep() {
                     [ -f "$keg/lib/$name" ] && { realpath_file "$keg/lib/$name" || continue; return 0; }
                 done
             fi
-            for d in $(echo "${DEP_SEARCH_DIRS:-}" | tr ':' ' '); do
-                [ -f "$d/$name" ] && { realpath_file "$d/$name" || continue; return 0; }
-            done
             return 1 ;;
     esac
     return 0

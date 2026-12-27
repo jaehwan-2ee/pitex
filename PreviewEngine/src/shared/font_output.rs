@@ -214,21 +214,22 @@ pub unsafe fn fake_space(c: *mut conv_ctx, x: f64, y: f64) {
     let fallback = (*(*c).font_output).fallback.clone();
     let mut resource = "PitexSpace".to_string();
     if !fallback.is_empty() {
-        let mut slot = table_find((*(*c).font_output).table, -1_000_000);
-        if slot.is_null() {
-            slot = new_slot(-1_000_000);
-            (*slot).is_virtual = true;
-            let name = std::ffi::CString::new(fallback).unwrap();
-            (*slot).name = strdup(name.as_ptr());
-            (*slot).size = 65536.;
-            setup_tfm_slot(c, slot);
-            table_add((*(*c).font_output).table, slot);
-        }
-        if matches!((*slot).kind, FS_TYPE1 | FS_BITMAP) && (*(*slot).tfm).exists[32] {
-            let index = pdf_font_for(c, slot);
-            let font = (*c).pfonts.offset(index as isize);
-            *(*font).used.offset(32) = 1;
-            resource = self::resource(c, index);
+        if let Ok(name) = std::ffi::CString::new(fallback) {
+            let mut slot = table_find((*(*c).font_output).table, -1_000_000);
+            if slot.is_null() {
+                slot = new_slot(-1_000_000);
+                (*slot).is_virtual = true;
+                (*slot).name = strdup(name.as_ptr());
+                (*slot).size = 65536.;
+                setup_tfm_slot(c, slot);
+                table_add((*(*c).font_output).table, slot);
+            }
+            if matches!((*slot).kind, FS_TYPE1 | FS_BITMAP) && (*(*slot).tfm).exists[32] {
+                let index = pdf_font_for(c, slot);
+                let font = (*c).pfonts.offset(index as isize);
+                *(*font).used.offset(32) = 1;
+                resource = self::resource(c, index);
+            }
         }
     }
     if resource == "PitexSpace" {
@@ -245,5 +246,43 @@ pub unsafe fn write_extra_resources(c: *mut conv_ctx, out: *mut pbuf) {
     let object = (*(*c).font_output).space_object;
     if object > 0 {
         append(out, &format!("/PitexSpace {object} 0 R"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_space_with_nul_fallback_font_does_not_panic() {
+        unsafe {
+            let mut pdf_out = pbuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            };
+            let pw = pdfw_new(&raw mut pdf_out);
+            let mut ctx: conv_ctx = std::mem::zeroed();
+            ctx.pw = pw;
+            ctx.render = true;
+            ctx.ntargets = 1;
+            ctx.font_output = Box::into_raw(Box::new(State::default()));
+
+            assert!(special(&raw mut ctx, "pitex:space-font foo\0bar", 0., 0.));
+            fake_space(&raw mut ctx, 12., 34.);
+
+            let content = std::slice::from_raw_parts(
+                ctx.targets[0].content.data,
+                ctx.targets[0].content.len,
+            );
+            let text = std::str::from_utf8(content).unwrap();
+            assert!(text.contains("/PitexSpace 1 Tf"), "{text}");
+            assert!((*ctx.font_output).space_object > 0);
+
+            pbuf_free(&raw mut ctx.targets[0].content);
+            drop(Box::from_raw(ctx.font_output));
+            pdfw_free(pw);
+            pbuf_free(&raw mut pdf_out);
+        }
     }
 }

@@ -304,15 +304,36 @@ pub unsafe extern "C" fn pdfw_trailer(w: *mut pdfw, body: *const ::core::ffi::c_
     pbuf_putc(&raw mut (*w).trailer,b' ' as i32);
     pbuf_append(&raw mut (*w).trailer,body.cast(),length);
 }
+const MAX_DEFLATED_OUTPUT: usize = 128 * 1024 * 1024;
 unsafe fn pitex_decode_deflated(data: *const u8, length: usize) -> Option<Vec<u8>> {
-    let mut size = length.saturating_mul(3).saturating_add(1024);
+    if data.is_null() && length > 0 {
+        return None;
+    }
+    let mut size = length
+        .saturating_mul(3)
+        .saturating_add(1024)
+        .min(MAX_DEFLATED_OUTPUT);
     loop {
-        let mut bytes = vec![0u8;size];
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).ok()?;
+        bytes.resize(size, 0);
         let mut actual = size as ::core::ffi::c_ulong;
-        let result = uncompress(bytes.as_mut_ptr(),&mut actual,data,length as ::core::ffi::c_ulong);
-        if result==0 { bytes.truncate(actual as usize); return Some(bytes); }
-        if result != -5 { return None; }
-        size = size.checked_mul(2)?;
+        let result = uncompress(
+            bytes.as_mut_ptr(),
+            &mut actual,
+            data,
+            length as ::core::ffi::c_ulong,
+        );
+        if result == 0 {
+            bytes.truncate(actual as usize);
+            return Some(bytes);
+        }
+        if result != -5 || size >= MAX_DEFLATED_OUTPUT {
+            return None;
+        }
+        size = size
+            .checked_mul(2)
+            .map_or(MAX_DEFLATED_OUTPUT, |next| next.min(MAX_DEFLATED_OUTPUT));
     }
 }
 #[no_mangle]
@@ -816,4 +837,55 @@ pub unsafe extern "C" fn pdfw_import_end(mut imp: *mut pdfw_import) {
     free((*imp).map as *mut ::core::ffi::c_void);
     free((*imp).queue as *mut ::core::ffi::c_void);
     free(imp as *mut ::core::ffi::c_void);
+}
+
+#[cfg(test)]
+mod r14_tests {
+    use super::*;
+
+    #[test]
+    fn pitex_decode_deflated_decodes_valid_and_caps_oversized_streams() {
+        unsafe {
+            let input = b"hello deflated stream";
+            let mut z = pbuf {
+                data: ::core::ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            };
+            assert_eq!(pbuf_deflate(&raw mut z, input.as_ptr(), input.len(), 6), 0);
+            let decoded = pitex_decode_deflated(z.data, z.len).unwrap();
+            assert_eq!(decoded, input);
+            pbuf_free(&raw mut z);
+
+            let huge = vec![0u8; MAX_DEFLATED_OUTPUT + 4096];
+            let mut z_huge = pbuf {
+                data: ::core::ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            };
+            assert_eq!(
+                pbuf_deflate(&raw mut z_huge, huge.as_ptr(), huge.len(), 1),
+                0
+            );
+            drop(huge);
+            assert!(pitex_decode_deflated(z_huge.data, z_huge.len).is_none());
+
+            let mut out = pbuf {
+                data: ::core::ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            };
+            let w = pdfw_new(&raw mut out);
+            (*w).compression = 0;
+            let obj = pdfw_alloc(w);
+            pdfw_stream_deflated(w, obj, ::core::ptr::null(), z_huge.data.cast(), z_huge.len);
+            let written = std::slice::from_raw_parts(out.data, out.len);
+            assert!(written
+                .windows(b"/Filter/FlateDecode".len())
+                .any(|part| part == b"/Filter/FlateDecode"));
+            pdfw_free(w);
+            pbuf_free(&raw mut out);
+            pbuf_free(&raw mut z_huge);
+        }
+    }
 }

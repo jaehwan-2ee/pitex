@@ -614,17 +614,21 @@ fn label_names(entry: &Entry, field: &str, root: &Xml, list: Option<&List>, uniq
             })
             .collect();
     }
-    let use_prefix = flag(root, "useprefix", entry, false);
-    template.retain(|(_, _, conditional)| use_prefix || !conditional);
+    let entry_use_prefix = flag(root, "useprefix", entry, false);
     super::name_list(super::field(entry, field))
         .names
         .iter()
         .map(|name| {
+            let use_prefix = name.useprefix.unwrap_or(entry_use_prefix);
             let words = |text: &str| text.replace(['~', '{', '}'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
             let present = |base: bool| {
                 template
                     .iter()
-                    .filter(move |(part_name, is_base, _)| *is_base == base && !part(name, part_name).is_empty())
+                    .filter(move |(part_name, is_base, conditional)| {
+                        (use_prefix || !*conditional)
+                            && *is_base == base
+                            && !part(name, part_name).is_empty()
+                    })
                     .map(|(part_name, ..)| *part_name)
             };
             let text = |base: bool| present(base).map(|part_name| words(part(name, part_name))).collect::<String>();
@@ -635,10 +639,7 @@ fn label_names(entry: &Entry, field: &str, root: &Xml, list: Option<&List>, uniq
             }];
             for part_name in present(false) {
                 let before = forms[forms.len() - 1].text.clone();
-                let initials = super::initial_letters(part(name, part_name))
-                    .iter()
-                    .map(|letters| letters.join("-"))
-                    .collect::<String>();
+                let initials = joined_initials(name, part_name);
                 forms.push(Form {
                     text: format!("{before}\u{0}{initials}"),
                     part: part_name,
@@ -1083,8 +1084,11 @@ fn without_nosort(text: &str, field: &str, root: &Xml) -> String {
     text
 }
 /// The initials of a name part in one string.
-fn joined_initials(text: &str) -> String {
-    super::initial_letters(text).iter().map(|letters| letters.join("-")).collect()
+fn joined_initials(name: &super::Name, part_name: &str) -> String {
+    super::name_initial_letters(name, part_name)
+        .iter()
+        .map(|letters| letters.join("-"))
+        .collect()
 }
 /// Decomposed text, whose length Biber counts.
 fn decompose(text: String) -> String {
@@ -1100,7 +1104,7 @@ fn part_widths(entries: &[Entry]) -> PartWidths {
             for name in super::name_list(super::field(entry, field)).names {
                 for part_name in NAME_PARTS {
                     let text = part(&name, part_name);
-                    for (initials, text) in [(false, text.to_string()), (true, joined_initials(text))] {
+                    for (initials, text) in [(false, text.to_string()), (true, joined_initials(&name, part_name))] {
                         let width = widths.entry((part_name, initials)).or_default();
                         // shortcut: text of 1000 letters is no name; longer ones sort unpadded.
                         *width = decompose(text).chars().count().min(1000).max(*width);
@@ -1113,7 +1117,7 @@ fn part_widths(entries: &[Entry]) -> PartWidths {
 }
 fn sort_names(entry: &Entry, field: &str, root: &Xml, list: &List, label: &Label, widths: &PartWidths) -> String {
     let names = super::name_list(super::field(entry, field)).names;
-    let prefix = flag(root, "useprefix", entry, false);
+    let entry_prefix = flag(root, "useprefix", entry, false);
     let given_initials = flag(root, "sortgiveninits", entry, false);
     let template_name = entry_options(entry, root)
         .remove("sortingnamekeytemplatename")
@@ -1131,13 +1135,17 @@ fn sort_names(entry: &Entry, field: &str, root: &Xml, list: &List, label: &Label
     let unique_list = label.unique_list.filter(|_| label.name.as_deref() == Some(field));
     let shown = visible(names.len(), kind, unique_list, entry, root);
     let sort_part = |name: &super::Name, part_name: &str, initials: bool| {
-        let text = part(name, part_name);
-        let text = if initials { joined_initials(text) } else { text.to_string() };
+        let text = if initials {
+            joined_initials(name, part_name)
+        } else {
+            part(name, part_name).to_string()
+        };
         decompose(sort_text(&without_nosort(&text, field, root)))
     };
     let mut result = names[..shown]
         .iter()
         .map(|name| {
+            let prefix = name.useprefix.unwrap_or(entry_prefix);
             if let Some(template) = template {
                 let mut keys = template.children("keypart").collect::<Vec<_>>();
                 keys.sort_by_key(|n| n.attr("order").parse::<usize>().unwrap_or(0));
@@ -1705,10 +1713,11 @@ pub(super) fn alpha_label(entry: &Entry, root: &Xml, others: &str, warnings: &mu
             {
                 field.into()
             } else if field == "labelname" {
-                let useprefix = flag(root, "useprefix", entry, false);
+                let entry_useprefix = flag(root, "useprefix", entry, false);
                 authors
                     .iter()
                     .map(|name| {
+                        let useprefix = name.useprefix.unwrap_or(entry_useprefix);
                         let prefix = label_text(&name.prefix)
                             .split([' ', '-'])
                             .filter(|_| useprefix)
@@ -1718,8 +1727,15 @@ pub(super) fn alpha_label(entry: &Entry, root: &Xml, others: &str, warnings: &mu
                     })
                     .collect::<String>()
                     + &others
-            } else if field == "labelyear" {
-                substring(super::field(entry, "year"), part)
+            } else if field == "labelyear" || field == "year" {
+                let year = super::field(entry, "year");
+                if year.is_empty() || year == "0" {
+                    String::new()
+                } else if super::field(entry, "dateera") == "bce" {
+                    substring(&format!("-{year}"), part)
+                } else {
+                    substring(year, part)
+                }
             } else if ["shorthand", "label", "sortkey"].contains(&field) {
                 substring(super::field(entry, field), part)
             } else {

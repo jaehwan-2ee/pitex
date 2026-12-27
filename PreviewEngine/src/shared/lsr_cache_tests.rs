@@ -132,16 +132,29 @@ fn find_terminates_on_full_table_and_matches_mapped_cache_parity() {
 fn indexed_files_must_belong_to_their_formats_search_path() {
     use pitex_preview_engine::lsr_cache::UserTrees;
     use std::path::Path;
-    let trees = UserTrees::read(b"!!/dist/tex/latex//:!!/dist/flat\n!!/dist/fonts/tfm//");
-    assert!(trees.accepts_indexed(Path::new("/dist/tex/latex/base/article.cls")));
-    assert!(trees.accepts_indexed(Path::new("/dist/flat/custom.sty")));
-    assert!(!trees.accepts_indexed(Path::new("/dist/flat/sub/custom.sty")));
-    assert!(!trees.accepts_indexed(Path::new("/dist/fonts/map/dvips/base14flags.tex")));
-    assert!(trees.accepts_indexed(Path::new("/dist/fonts/tfm/public/cmr10.tfm")));
-    assert!(!trees.accepts_indexed(Path::new("/dist/tex/latex/cmr10.tfm")));
-    assert!(trees.accepts_indexed(Path::new("/dist/web2c/texmf.cnf")));
+    let trees = UserTrees::read(
+        b"!!/dist/tex/latex//:!!/dist/flat\n!!/dist/fonts/tfm//\n!!/dist/bibtex/bib//\n\n\n!!/dist/fonts/map//\n\n\n\n\n!!/dist/fonts/enc//\n\n\n\n!!/dist/fonts/cmap//",
+    );
+    assert!(trees.accepts_indexed(Path::new("/dist/tex/latex/base/article.cls"), None));
+    assert!(trees.accepts_indexed(Path::new("/dist/flat/custom.sty"), None));
+    assert!(!trees.accepts_indexed(Path::new("/dist/flat/sub/custom.sty"), None));
+    assert!(!trees.accepts_indexed(Path::new("/dist/fonts/map/dvips/base14flags.tex"), None));
+    assert!(trees.accepts_indexed(Path::new("/dist/fonts/tfm/public/cmr10.tfm"), None));
+    assert!(!trees.accepts_indexed(Path::new("/dist/tex/latex/cmr10.tfm"), None));
+    assert!(trees.accepts_indexed(Path::new("/dist/web2c/texmf.cnf"), None));
+    // R14L-27: TeX-format opens of .cmap/.enc/.bib/.map under tex/ must use TEXINPUTS.
+    assert!(!trees.accepts_indexed(Path::new("/dist/tex/latex/cmap/t1.cmap"), None));
+    assert!(trees.accepts_indexed(Path::new("/dist/tex/latex/cmap/t1.cmap"), Some("tex")));
+    assert!(!trees.accepts_indexed(Path::new("/dist/tex/latex/cjk/CJK.enc"), None));
+    assert!(trees.accepts_indexed(Path::new("/dist/tex/latex/cjk/CJK.enc"), Some("tex")));
+    assert!(trees.accepts_indexed(Path::new("/dist/tex/latex/pkg/data.bib"), Some("tex")));
+    assert!(trees.accepts_indexed(Path::new("/dist/tex/latex/pkg/data.map"), Some("tex")));
+    assert!(!trees.accepts_indexed(Path::new("/dist/fonts/enc/dvips/8r.enc"), Some("tex")));
+    assert!(trees.accepts_indexed(Path::new("/dist/fonts/enc/dvips/8r.enc"), Some("enc")));
     let restricted = UserTrees::read(b"/empty");
-    assert!(!restricted.accepts_indexed(Path::new("/dist/tex/latex/base/article.cls")));
+    assert!(!restricted.accepts_indexed(Path::new("/dist/tex/latex/base/article.cls"), None));
+    assert!(!restricted.accepts_indexed(Path::new("/dist/tex/latex/cmap/t1.cmap"), Some("tex")));
+    assert!(!restricted.accepts_indexed(Path::new("/dist/tex/latex/graphics/graphics.cfg"), Some("tex")));
 }
 
 #[test]
@@ -221,5 +234,47 @@ fn user_trees_follow_kpathsea_order_and_notice_new_files() {
     let trees = UserTrees::read(search.as_bytes());
     assert_eq!(trees.find(b"a.sty", None, missing), at("home/tex/latex/pkg/a.sty"));
     assert_eq!(trees.find(b"c.sty", None, missing), None);
+    assert_eq!(trees.find_before_cwd(b"a.sty", None, missing), None, "nothing precedes .");
+
+    // R14L-29: a stale ls-R entry in a non-!! tree must fall back to disk search.
+    assert_eq!(
+        trees.find(b"a.sty", None, system_has("home/tex/latex/stale/a.sty")),
+        at("home/tex/latex/pkg/a.sty"),
+        "stale ls-R entry on non-!! tree falls back to disk"
+    );
+    // An existing ls-R entry in a non-!! tree still short-circuits.
+    assert_eq!(
+        trees.find(b"a.sty", None, system_has("home/tex/latex/pkg/a.sty")),
+        None,
+        "valid ls-R entry on non-!! tree short-circuits"
+    );
+
+    // R14L-38: TEXINPUTS segments ahead of . precede CWD; segments after . do not.
+    let search_override = format!("{r}/first//:.:{r}/flat");
+    let trees_override = UserTrees::read(search_override.as_bytes());
+    assert_eq!(
+        trees_override.find_before_cwd(b"again.sty", None, missing),
+        at("first/deep/again.sty"),
+        "TEXINPUTS segment ahead of . is returned by find_before_cwd"
+    );
+    assert_eq!(
+        trees_override.find_before_cwd(b"c.sty", None, missing),
+        None,
+        "segment after . is not returned by find_before_cwd"
+    );
+
+    // R14L-38: find_ignoring_case strips self.root so components above root never match.
+    let search_root_name = format!("{r}/flat//");
+    let trees_root_name = UserTrees::read(search_root_name.as_bytes());
+    assert_eq!(
+        trees_root_name.find(b"flat/C.STY", None, missing),
+        None,
+        "parent component above tree root must not match case-insensitively"
+    );
+    assert_eq!(
+        trees_root_name.find(b"sub/D.STY", None, missing),
+        at("flat/sub/d.sty"),
+        "relative subfolder inside tree root still matches case-insensitively"
+    );
     std::fs::remove_dir_all(&root).unwrap();
 }

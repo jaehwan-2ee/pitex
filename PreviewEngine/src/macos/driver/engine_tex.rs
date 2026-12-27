@@ -780,11 +780,11 @@ unsafe extern "C" fn prepare_process(mut self_0: *mut tex_engine) {
         if !channel_handshake((*self_0).c, (*p).fd) {
             fprintf(
                 __stderrp,
-                b"Aborting from driver/engine_tex.c:251\n\0" as *const u8
+                b"[process] handshake failed\n\0" as *const u8
                     as *const ::core::ffi::c_char,
             );
-            print_backtrace();
-            abort();
+            pop_process(self_0);
+            return;
         }
         // The handshake waits out format generation; the watchdog's idle
         // interval starts once the engine is ready to query.
@@ -1201,6 +1201,23 @@ unsafe fn canonical_c_path(raw: *const ::core::ffi::c_char) -> Option<std::ffi::
     let canon = crate::embedded_aux::canonical_vfs_key_for_engine(raw_str.as_ref());
     std::ffi::CString::new(canon).ok()
 }
+/// A file in TEXINPUTS / format path segments ahead of `.` (CWD).
+unsafe fn user_tree_file_before_cwd(
+    path: *const ::core::ffi::c_char,
+    kind: txp_file_kind,
+) -> Option<std::ffi::CString> {
+    use crate::xetex_common_texlive_provider::texlive_user_file_before_cwd;
+    let name = std::ffi::CStr::from_ptr(path);
+    let extension = crate::embedded_aux::default_extension_for_kind(kind as u32);
+    texlive_user_file_before_cwd(name, extension).or_else(|| {
+        let extension = extension?;
+        if name.to_bytes().ends_with(extension.as_bytes()) {
+            return None;
+        }
+        let name = [name.to_bytes(), extension.as_bytes()].concat();
+        texlive_user_file_before_cwd(&std::ffi::CString::new(name).ok()?, Some(extension))
+    })
+}
 /// A file the project does not have but TEXINPUTS or the user's TEXMF trees do.
 unsafe fn user_tree_file(
     path: *const ::core::ffi::c_char,
@@ -1282,7 +1299,26 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                     }
                 }
                 e = filesystem_lookup((*self_0).fs, open_path);
-                if e.is_null() || entry_data(e).is_null() {
+                let mut found_before_cwd = false;
+                if !external_font
+                    && strcmp(open_path, (*self_0).name) != 0 as ::core::ffi::c_int
+                    && (e.is_null()
+                        || ((*e).saved.data.is_null() && !(*e).edit_data_from_convergence))
+                {
+                    if let Some(found) = user_tree_file_before_cwd(
+                        (*q).c2rust_unnamed.open.path,
+                        (*q).c2rust_unnamed.open.kind,
+                    ) {
+                        open_path_owned = canonical_c_path(found.as_ptr()).or(Some(found));
+                        open_path = open_path_owned.as_ref().unwrap().as_ptr();
+                        e = filesystem_lookup((*self_0).fs, open_path);
+                        fs_path = open_path;
+                        found_before_cwd = true;
+                    }
+                }
+                if found_before_cwd {
+                    current_block_280 = 8831408221741692167;
+                } else if e.is_null() || entry_data(e).is_null() {
                     fs_path = if external_font {
                         ::core::ptr::null::<::core::ffi::c_char>()
                     } else {
@@ -2997,6 +3033,26 @@ mod external_font_tests {
             let cwd = std::env::current_dir().unwrap();
             let local = CString::new(cwd.join("fonts/local.otf").to_str().unwrap()).unwrap();
             assert!(!is_external_font_path(local.as_ptr(), TXP_KIND_OPEN_TYPE));
+        }
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn prepare_process_propagates_handshake_failure_cleanly() {
+        unsafe {
+            let engine_bin = CString::new("/usr/bin/false").unwrap();
+            let empty = CString::new("").unwrap();
+            let tex_name = CString::new("main.tex").unwrap();
+            let eng = txp_engine_new(engine_bin.as_ptr(), empty.as_ptr(), tex_name.as_ptr());
+            assert!(!txp_engine_step(eng, true));
+            assert_eq!(txp_engine_get_status(eng), DOC_TERMINATED);
+            assert_ne!(txp_engine_last_status(eng), 0);
+            txp_engine_free(eng);
         }
     }
 }

@@ -184,6 +184,7 @@ impl Space {
         })
     }
 }
+const MAX_COLOR_DEPTH: usize = 64;
 impl Interpreter {
     fn color_call(
         &mut self,
@@ -207,6 +208,12 @@ impl Interpreter {
         result
     }
     pub(super) fn color_space(&mut self, value: &Value) -> Result<Space, String> {
+        self.color_space_depth(value, 0)
+    }
+    fn color_space_depth(&mut self, value: &Value, depth: usize) -> Result<Space, String> {
+        if depth > MAX_COLOR_DEPTH {
+            return Err("limitcheck: color space recursion".into());
+        }
         self.vm.read(value)?;
         let values = match value {
             Value::Array(a) => a.borrow().to_vec(),
@@ -222,7 +229,7 @@ impl Interpreter {
                 if values.len() != 4 {
                     return Err("rangecheck: Indexed".into());
                 }
-                let base = self.color_space(&values[1])?;
+                let base = self.color_space_depth(&values[1], depth + 1)?;
                 let high = values[2].number()? as usize;
                 if high > 4095 {
                     return Err("rangecheck: Indexed high value".into());
@@ -282,7 +289,7 @@ impl Interpreter {
                 }
                 Space::Tint {
                     names,
-                    base: Box::new(self.color_space(&values[2])?),
+                    base: Box::new(self.color_space_depth(&values[2], depth + 1)?),
                     procedure: values[3].clone(),
                 }
             }
@@ -376,7 +383,10 @@ impl Interpreter {
             if sizes.iter().any(|v| *v < 2) {
                 return Err("rangecheck: CIE table size".into());
             }
-            fn flatten(value: &Value, out: &mut Vec<u8>) -> Result<(), String> {
+            fn flatten(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
+                if depth > MAX_COLOR_DEPTH {
+                    return Err("limitcheck: CIE table recursion".into());
+                }
                 match value {
                     Value::String(s) => {
                         s.read()?;
@@ -386,7 +396,7 @@ impl Interpreter {
                     Value::Array(a) => {
                         a.read()?;
                         for item in a.borrow().iter() {
-                            flatten(item, out)?;
+                            flatten(item, out, depth + 1)?;
                         }
                         Ok(())
                     }
@@ -394,7 +404,7 @@ impl Interpreter {
                 }
             }
             let mut bytes = Vec::new();
-            flatten(&table[n], &mut bytes)?;
+            flatten(&table[n], &mut bytes, 0)?;
             let size = sizes
                 .iter()
                 .try_fold(3usize, |a, b| a.checked_mul(*b))
@@ -828,12 +838,18 @@ enum FunctionKind {
 }
 impl Interpreter {
     fn color_function(&mut self, value: &Value) -> Result<Function, String> {
+        self.color_function_depth(value, 0)
+    }
+    fn color_function_depth(&mut self, value: &Value, depth: usize) -> Result<Function, String> {
+        if depth > MAX_COLOR_DEPTH {
+            return Err("limitcheck: color function recursion".into());
+        }
         self.vm.read(value)?;
         if let Value::Array(array) = value {
             array.read()?;
             let mut children = Vec::new();
             for child in array.borrow().iter() {
-                children.push(self.color_function(child)?);
+                children.push(self.color_function_depth(child, depth + 1)?);
             }
             let domain = children
                 .first()
@@ -895,7 +911,7 @@ impl Interpreter {
                 functions.read()?;
                 let mut children = Vec::new();
                 for child in functions.borrow().iter() {
-                    children.push(self.color_function(child)?);
+                    children.push(self.color_function_depth(child, depth + 1)?);
                 }
                 let bounds = color::numbers(get("Bounds")?)?;
                 let encode = color::numbers(get("Encode")?)?;
@@ -1109,13 +1125,21 @@ impl Interpreter {
             return Ok(None);
         }
         if let Value::Dict(dict)=value {
-            self.vm.read(value)?;let dict=dict.borrow();
-            if dict.get("FunctionType").map(Value::number).transpose()?==Some(0.) {
-                let mut transformed=dict.clone();let get=|key:&str|dict.get(key).ok_or_else(||format!("undefined: Function {key}"));
-                let original_range=numbers(get("Range")?)?;let original_decode=dict.get("Decode").map(numbers).transpose()?.unwrap_or_else(||original_range.clone());let cie_ranges=space.ranges();
-                let normalize=|values:&[f64]|->Result<Vec<f64>,String>{if values.len()!=cie_ranges.len(){return Err("rangecheck: sampled shading color outputs".into());}Ok(values.iter().enumerate().map(|(i,v)|(v-cie_ranges[(i/2)*2])/(cie_ranges[(i/2)*2+1]-cie_ranges[(i/2)*2])).collect())};
-                transformed.insert("Range".into(),Value::Array(normalize(&original_range)?.into_iter().map(Value::Number).collect::<Vec<_>>().into()));
-                transformed.insert("Decode".into(),Value::Array(normalize(&original_decode)?.into_iter().map(Value::Number).collect::<Vec<_>>().into()));
+            self.vm.read(value)?;
+            let transformed = {
+                let dict=dict.borrow();
+                if dict.get("FunctionType").map(Value::number).transpose()?==Some(0.) {
+                    let mut transformed=dict.clone();let get=|key:&str|dict.get(key).ok_or_else(||format!("undefined: Function {key}"));
+                    let original_range=numbers(get("Range")?)?;let original_decode=dict.get("Decode").map(numbers).transpose()?.unwrap_or_else(||original_range.clone());let cie_ranges=space.ranges();
+                    let normalize=|values:&[f64]|->Result<Vec<f64>,String>{if values.len()!=cie_ranges.len(){return Err("rangecheck: sampled shading color outputs".into());}Ok(values.iter().enumerate().map(|(i,v)|(v-cie_ranges[(i/2)*2])/(cie_ranges[(i/2)*2+1]-cie_ranges[(i/2)*2])).collect())};
+                    transformed.insert("Range".into(),Value::Array(normalize(&original_range)?.into_iter().map(Value::Number).collect::<Vec<_>>().into()));
+                    transformed.insert("Decode".into(),Value::Array(normalize(&original_decode)?.into_iter().map(Value::Number).collect::<Vec<_>>().into()));
+                    Some(transformed)
+                } else {
+                    None
+                }
+            };
+            if let Some(transformed) = transformed {
                 // Affine output conversion commutes with sample interpolation and
                 // clipping. Preserve the original bytes, bit depth and Order,
                 // including cubic interpolation, for the native PDF consumer.
@@ -1172,6 +1196,45 @@ mod tests {
     #[test]
     fn cubic_nonunit_cie_normalization_preserves_native_samples(){
         let mut i=Interpreter::new();i.budget=100000;i.execute_bytes(b"<< /FunctionType 0 /Domain [0 1] /Range [20 80] /Size [4] /BitsPerSample 8 /Order 3 /Encode [0 3] /Decode [-20 120] /DataSource <0055AAFF> >>").unwrap();let value=i.pop().unwrap();let space=Space::Cie{kind:"CIEBasedA".into(),parameters:BTreeMap::new(),count:1,ranges:vec![0.,100.]};let mut objects=Vec::new();i.normalized_color_function(&value,&space,&mut objects).unwrap();let object=objects.last().unwrap();assert_eq!(object.data.as_deref(),Some(&[0,0x55,0xaa,0xff][..]));assert!(object.dictionary.contains("/Order 3"));assert!(object.dictionary.contains("/BitsPerSample 8"));assert!(object.dictionary.contains("/Range [0.2 0.8]"),"{}",object.dictionary);assert!(object.dictionary.contains("/Decode [-0.2 1.2]"),"{}",object.dictionary);
+    }
+    #[test]
+    fn cyclic_colorspace_and_color_function_return_limitcheck() {
+        let mut i = Interpreter::new();
+        let err = i
+            .special("pst: /c [/Separation /Ink null {}] def c 2 c put c setcolorspace", 0., 0., |_| None)
+            .unwrap_err();
+        assert!(err.contains("limitcheck"), "{err}");
+
+        let mut i = Interpreter::new();
+        let err = i
+            .special("pst: /c [/Indexed null 0 <00>] def c 1 c put c setcolorspace", 0., 0., |_| None)
+            .unwrap_err();
+        assert!(err.contains("limitcheck"), "{err}");
+
+        let mut i = Interpreter::new();
+        i.budget = 100_000;
+        i.execute_bytes(b"/f << /FunctionType 3 /Domain [0 1] /Bounds [] /Encode [0 1] >> def f /Functions [f] put f").unwrap();
+        let func_val = i.pop().unwrap();
+        let space = Space::Cie {
+            kind: "CIEBasedA".into(),
+            parameters: BTreeMap::new(),
+            count: 1,
+            ranges: vec![0., 100.],
+        };
+        let mut objects = Vec::new();
+        let err = i.normalized_color_function(&func_val, &space, &mut objects).unwrap_err();
+        assert!(err.contains("limitcheck"), "{err}");
+
+        let mut i = Interpreter::new();
+        let err = i
+            .special(
+                "pst: /t 1 array def t 0 t put [/CIEBasedDEF << /WhitePoint [.9505 1 1.089] /Table [2 2 2 t] >>] setcolorspace 0 0 0 setcolor currentrgbcolor",
+                0.,
+                0.,
+                |_| None,
+            )
+            .unwrap_err();
+        assert!(err.contains("limitcheck"), "{err}");
     }
 
 }
