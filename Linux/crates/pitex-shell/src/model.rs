@@ -8243,6 +8243,16 @@ impl WorkspaceModel {
         // span wins over the bare token, `{filename}` over `{file}`.
         const KEYS: [(&str, usize); 3] = [("{filename}", 1), ("{outdir}", 2), ("{file}", 0)];
         let raws = [relative, stem.as_str(), directory.as_str()];
+        let (quotes, escape): (&[char], _) = match crate::compat::windows_shell(Some(shell)) {
+            crate::compat::WindowsShell::Cmd => (&['"'], None),
+            crate::compat::WindowsShell::PowerShell => (&['"', '\''], Some('`')),
+            _ => (&['"', '\''], Some('\\')),
+        };
+        // The template's own quote around this place, as in `"{outdir}/main.pdf"`.
+        let mut open: Option<char> = None;
+        // Each command substitution or command string around it: what closes
+        // it, and the quote around it.
+        let mut substitutions: Vec<(char, Option<char>)> = Vec::new();
         let mut result = String::with_capacity(template.len());
         let mut i = 0;
         while i < template.len() {
@@ -8251,7 +8261,7 @@ impl WorkspaceModel {
             for quote in ['"', '\''] {
                 for (key, slot) in KEYS {
                     let span = format!("{quote}{key}{quote}");
-                    if rest.starts_with(&span) {
+                    if open.is_none() && rest.starts_with(&span) {
                         result.push_str(&Self::shell_quote(shell, raws[slot]));
                         i += span.len();
                         matched = true;
@@ -8271,7 +8281,10 @@ impl WorkspaceModel {
                     // commands — quoting them changed existing templates.
                     // `{outdir}` is new, so it gets quoting in every mode.
                     if quoted || key == "{outdir}" {
-                        result.push_str(&Self::shell_quote(shell, raws[slot]));
+                        result.push_str(&match open {
+                            Some(quote) => Self::shell_quote_inside(shell, quote, raws[slot]),
+                            None => Self::shell_quote(shell, raws[slot]),
+                        });
                     } else {
                         result.push_str(raws[slot]);
                     }
@@ -8284,9 +8297,83 @@ impl WorkspaceModel {
                 let ch = rest.chars().next().unwrap();
                 result.push(ch);
                 i += ch.len_utf8();
+                let next = template[i..].chars().next();
+                if open == Some('\'') && ch != '\'' {
+                    // Nothing else counts between single quotes.
+                } else if Some(ch) == escape && next.is_some_and(|next| next == ch || "$`".contains(next) || quotes.contains(&next)) {
+                    // `\"` is a character, not a quote.
+                    result.extend(next);
+                    i += 1;
+                } else if escape.is_some() && ch == '$' && next == Some('(') {
+                    // `"$(cat {file})"`: a substitution has quotes of its own.
+                    result.push('(');
+                    i += 1;
+                    substitutions.push((')', open.take()));
+                } else if ch == '(' && open.is_none() && !substitutions.is_empty() {
+                    substitutions.push((')', None));
+                } else if open.is_none() && substitutions.last().is_some_and(|(close, _)| *close == ch) {
+                    open = substitutions.pop().and_then(|(_, around)| around);
+                } else if escape == Some('\\') && ch == '`' {
+                    substitutions.push(('`', open.take()));
+                } else if ch == '"' && open.is_none() && Self::opens_command_string(&template[..i - 1]) {
+                    // `bash -c "latexmk {file}"`: the inner shell needs the quotes.
+                    substitutions.push(('"', None));
+                } else if open == Some(ch) {
+                    open = None;
+                } else if open.is_none() && quotes.contains(&ch) {
+                    open = Some(ch);
+                }
             }
         }
         result
+    }
+
+    /// Whether a quote after `before` holds a command line for another shell:
+    /// `bash -lc "…"`, `cmd /c "…"`, `eval "…"` or latexmk's `-pdflatex="…"`.
+    fn opens_command_string(before: &str) -> bool {
+        let lower = before.to_ascii_lowercase();
+        let mut words = lower.split_whitespace().rev();
+        let Some(last) = words.next() else { return false };
+        if before.ends_with("latex=") {
+            return last.starts_with('-');
+        }
+        if !before.ends_with([' ', '\t']) {
+            return false;
+        }
+        let flag = matches!(last, "/c" | "/k" | "-command")
+            || last.strip_prefix('-').is_some_and(|f| f.len() <= 4 && f.ends_with('c') && f.bytes().all(|b| b.is_ascii_lowercase()));
+        matches!(last, "eval" | "iex")
+            || flag
+                && words.any(|word| {
+                    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+                    matches!(name.strip_suffix(".exe").unwrap_or(name), "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "cmd" | "pwsh" | "powershell")
+                })
+    }
+
+    /// `value` for a place inside the template's own `quote`, which stays open around it.
+    fn shell_quote_inside(shell: &str, quote: char, value: &str) -> String {
+        match crate::compat::windows_shell(Some(shell)) {
+            crate::compat::WindowsShell::Cmd => {
+                let quoted = Self::shell_quote(shell, value);
+                quoted.strip_prefix('"').and_then(|q| q.strip_suffix('"')).unwrap_or(&quoted).to_string()
+            }
+            crate::compat::WindowsShell::PowerShell if quote == '"' => {
+                let mut out = String::with_capacity(value.len());
+                for c in value.chars() {
+                    if matches!(c, '"' | '“' | '”' | '„' | '$' | '`') {
+                        out.push('`');
+                    }
+                    out.push(c);
+                }
+                out
+            }
+            crate::compat::WindowsShell::PowerShell => {
+                let quoted = remote_core::quote_powershell(value);
+                quoted[1..quoted.len() - 1].to_string()
+            }
+            // Closes the quote, adds the quoted value and opens it again: one word.
+            _ => format!("{quote}{}{quote}", Self::shell_quote(shell, value)),
+        }
     }
 
     /// Shell-appropriate quoting: POSIX single-quote for POSIX/WSL shells,
@@ -12130,6 +12217,49 @@ mod wave2a_fixes {
             false,
         );
         assert_eq!(cmd, "pdflatex A.tex A");
+    }
+
+    /// R17W-10: a placeholder inside the template's own quotes stays one argument with the rest.
+    #[test]
+    fn r17w10_placeholders_fit_inside_the_templates_own_quotes() {
+        let line = |shell: &str, source: &str, template: &str| {
+            WorkspaceModel::substitute_placeholders_for_source(source, template, "", shell, true)
+        };
+        assert_eq!(line("cmd.exe", "my draft/main.tex", "x \"{outdir}/main.pdf\""), "x \"my draft/main.pdf\"");
+        assert_eq!(line("cmd.exe", "my draft/main.tex", "x \"%A%/{outdir}\" \"{file}\""), "x \"%A%/my draft\" \"my draft/main.tex\"");
+        assert_eq!(line("cmd.exe", "my draft/main.tex", "cmd /c \"latexmk \"{file}\"\""), "cmd /c \"latexmk \"my draft/main.tex\"\"");
+        assert_eq!(
+            line("cmd.exe", "my draft/main.tex", "cmd /c \"latexmk -outdir={outdir} -x=\"{outdir}\" {file}\" \"{outdir}/a\""),
+            "cmd /c \"latexmk -outdir=\"my draft\" -x=\"my draft\" \"my draft/main.tex\"\" \"my draft/a\""
+        );
+        assert_eq!(line("pwsh.exe", "my draft/main.tex", "pwsh -c \"P {file}\""), "pwsh -c \"P 'my draft/main.tex'\"");
+        assert_eq!(line("/bin/sh", "my draft/main.tex", "latexmk -pdflatex=\"pdflatex %O {file}\" -c \"{outdir}/a\""), "latexmk -pdflatex=\"pdflatex %O 'my draft/main.tex'\" -c \"\"'my draft'\"/a\"");
+        assert_eq!(line("pwsh.exe", "my draft/main.tex", "x \"$(Split-Path {file})/{outdir}\""), "x \"$(Split-Path 'my draft/main.tex')/my draft\"");
+        assert_eq!(line("/bin/sh", "my draft/main.tex", "\"`cat {file}`/{outdir}\""), "\"`cat 'my draft/main.tex'`/\"'my draft'\"\"");
+        assert_eq!(line("pwsh.exe", "a $b/main.tex", "x \"$env:A/{outdir}\" '{outdir}/y'"), "x \"$env:A/a `$b\" 'a $b/y'");
+        // A command string for a second shell keeps the value's own quotes.
+        #[cfg(unix)]
+        for template in ["/bin/sh -c \"printf '%s|' {file} {outdir}\"", "eval \"printf '%s|' {file}\" \"{outdir}\"", "sh -ec \"printf '%s|' '{outdir}/main.tex'\" ; printf '%s|' \"{outdir}\""] {
+            let command = line("/bin/sh", "my draft/main.tex", template);
+            let output = std::process::Command::new("/bin/sh").args(["-c", &command]).output().unwrap();
+            let output = String::from_utf8(output.stdout).unwrap();
+            assert!(output.starts_with("my draft/main.tex|"), "{command}: {output}");
+        }
+        #[cfg(unix)]
+        for (source, folder) in [("plain/main.tex", "plain"), ("it's $A `b`/main.tex", "it's $A `b`")] {
+            for (template, expected) in [
+                ("\"{outdir}/main.pdf\"", format!("{folder}/main.pdf|")),
+                ("'{outdir}/main.pdf' \"{filename}.pdf\"", format!("{folder}/main.pdf|{folder}/main.pdf|")),
+                ("\"$A/{outdir}\" {outdir} \"a \\\" {file}\"", format!("set/{folder}|{folder}|a \" {folder}/main.tex|")),
+                ("\"$(echo \"{outdir}\")/a\" \"{outdir}\"", format!("{folder}/a|{folder}|")),
+                ("\"$(echo {file})/{outdir}\"", format!("{folder}/main.tex/{folder}|")),
+                ("\"$( (echo {outdir}) )/{outdir}\" \"\\$({outdir})\"", format!("{folder}/{folder}|$({folder})|")),
+            ] {
+                let command = line("/bin/sh", source, &format!("printf '%s|' {template}"));
+                let output = std::process::Command::new("/bin/sh").args(["-c", &command]).env("A", "set").output().unwrap();
+                assert_eq!(String::from_utf8(output.stdout).unwrap(), expected, "{command}");
+            }
+        }
     }
 
     #[test]
