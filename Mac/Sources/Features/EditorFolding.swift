@@ -125,15 +125,16 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         recomputeTask = nil
         if let textView {
             // Disk and agent changes reach a background tab unseen: its offsets mean nothing then.
-            let folded = regions.filter(\.folded).map { region in
-                var region = region
-                region.headerStart = nil
-                return region
-            }
-            if folded.isEmpty {
-                Self.parkedFolds.removeObject(forKey: textView)
+            // Keep all regions (not just folded ones) so carryFoldState sees the true command counts.
+            if regions.contains(where: \.folded) {
+                let parked = regions.map { region in
+                    var region = region
+                    region.headerStart = nil
+                    return region
+                }
+                Self.parkedFolds.setObject(ParkedFolds(parked), forKey: textView)
             } else {
-                Self.parkedFolds.setObject(ParkedFolds(folded), forKey: textView)
+                Self.parkedFolds.removeObject(forKey: textView)
             }
         }
         if let observer { NotificationCenter.default.removeObserver(observer) }
