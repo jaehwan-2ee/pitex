@@ -19,6 +19,9 @@ import Glibc
 /// directly, so a long transfer survives and a stalled command dies.
 enum ProcessPipe {
     static let drainLimit: DispatchTimeInterval = .seconds(2)
+    /// Bound on login-profile output before `stdoutMarker` so a runaway banner
+    /// cannot exhaust memory.
+    static let defaultMaxPreMarkerBytes = 1_048_576
 
     /// Writing to a pipe whose reader exited raises SIGPIPE, which would
     /// kill the app; ignore it so the write fails with EPIPE instead.
@@ -32,6 +35,7 @@ enum ProcessPipe {
         var cancelled = false
         var timedOut = false
         var cut = false
+        var preMarkerOverflow = false
         var finished = false
         var lastActivity = DispatchTime.now()
         var filePositions: [Int64] = []
@@ -72,7 +76,9 @@ enum ProcessPipe {
         currentDirectory: URL? = nil,
         environment: [String: String] = [:],
         timeout: TimeInterval? = nil,
-        maxStdoutBytes: Int? = nil
+        maxStdoutBytes: Int? = nil,
+        stdoutMarker: Data? = nil,
+        maxPreMarkerBytes: Int = defaultMaxPreMarkerBytes
     ) async throws -> SSHCommandResult {
         _ = ignoreSigpipe
         let box = Box()
@@ -84,10 +90,11 @@ enum ProcessPipe {
                     if !environment.isEmpty {
                         process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
                     }
-                    let stdout = Pipe(), stderr = Pipe()
+                    let stderr = Pipe()
+                    var stdout: Pipe?
                     var outputHandle: FileHandle?
                     if let outputFile {
-                        FileManager.default.createFile(atPath: outputFile.path, contents: nil)
+                        _ = FileManager.default.createFile(atPath: outputFile.path, contents: nil)
                         guard let handle = try? FileHandle(forWritingTo: outputFile) else {
                             continuation.resume(throwing: SSHError.remote(status: -1, message: "Cannot write \(outputFile.path)."))
                             return
@@ -95,7 +102,9 @@ enum ProcessPipe {
                         outputHandle = handle
                         process.standardOutput = handle
                     } else {
-                        process.standardOutput = stdout
+                        let pipe = Pipe()
+                        stdout = pipe
+                        process.standardOutput = pipe
                     }
                     process.standardError = stderr
                     var inputHandle: FileHandle?
@@ -161,10 +170,11 @@ enum ProcessPipe {
                             try? stdin.fileHandleForWriting.close()
                         }
                     }
-                    if outputHandle == nil {
+                    if let stdout {
                         group.enter()
                         DispatchQueue.global().async {
-                            let data = readAll(stdout, box, limit: maxStdoutBytes)
+                            let data = readAll(stdout, box, limit: maxStdoutBytes,
+                                               after: stdoutMarker, maxPreMarkerBytes: maxPreMarkerBytes)
                             box.withLock { $0.output = data }
                             group.leave()
                         }
@@ -176,19 +186,28 @@ enum ProcessPipe {
                         group.leave()
                     }
                     group.wait()
+                    process.terminationHandler = nil
                     box.withLock { box in
                         box.finished = true
+                        box.process = nil
                         box.watchdog?.cancel()
+                        box.watchdog = nil
                     }
+                    try? stdout?.fileHandleForReading.close()
+                    try? stderr.fileHandleForReading.close()
                     try? outputHandle?.close()
                     try? inputHandle?.close()
-                    let (output, error, cancelled, timedOut, cut) = box.withLock {
-                        ($0.output, $0.error, $0.cancelled, $0.timedOut, $0.cut)
+                    let (output, error, cancelled, timedOut, cut, preMarkerOverflow) = box.withLock {
+                        ($0.output, $0.error, $0.cancelled, $0.timedOut, $0.cut, $0.preMarkerOverflow)
                     }
                     if cancelled {
                         continuation.resume(throwing: SSHError.cancelled)
                     } else if timedOut {
                         continuation.resume(throwing: SSHError.timedOut)
+                    } else if preMarkerOverflow {
+                        continuation.resume(throwing: SSHError.remote(
+                            status: -1,
+                            message: "The remote login shell printed too much output before starting the command."))
                     } else {
                         continuation.resume(returning: SSHCommandResult(
                             status: process.terminationStatus, standardOutput: output, standardError: error,
@@ -244,6 +263,12 @@ enum ProcessPipe {
             sink.finish()
         }
         return try await withTaskCancellationHandler {
+            defer {
+                process.terminationHandler = nil
+                box.withLock { $0.process = nil }
+                try? stdout.fileHandleForReading.close()
+                try? stderr.fileHandleForReading.close()
+            }
             for await (data, isError) in chunks {
                 await output(data, isError)
             }
@@ -268,21 +293,91 @@ enum ProcessPipe {
         DispatchQueue.global().asyncAfter(deadline: .now() + drainLimit) { readers.stop() }
     }
 
-    /// Reads to the end of `pipe`. With `limit`, stops once that many bytes
-    /// are in, keeps exactly `limit` and terminates the child.
-    private static func readAll(_ pipe: Pipe, _ box: Box, limit: Int? = nil) -> Data {
+    /// Reads to the end of `pipe`. When `marker` is given, bytes up through
+    /// `marker` are dropped (bounded by `maxPreMarkerBytes`) and `limit`
+    /// counts only bytes after `marker`. With `limit`, stops once that many
+    /// bytes are in, keeps exactly `limit` and terminates the child.
+    private static func readAll(
+        _ pipe: Pipe,
+        _ box: Box,
+        limit: Int? = nil,
+        after marker: Data? = nil,
+        maxPreMarkerBytes: Int = defaultMaxPreMarkerBytes
+    ) -> Data {
+        guard let marker, !marker.isEmpty else {
+            var data = Data()
+            while let chunk = box.readers.read(pipe.fileHandleForReading.fileDescriptor) {
+                box.touch()
+                data.append(chunk)
+                if let limit, data.count >= limit {
+                    data.removeLast(data.count - limit)
+                    box.withLock { box in
+                        box.cut = true
+                        terminate(box)
+                    }
+                    box.readers.stop()
+                    break
+                }
+            }
+            return data
+        }
+        var pending = Data()
+        var discarded = 0
+        var foundMarker = false
         var data = Data()
+        let keep = marker.count - 1
         while let chunk = box.readers.read(pipe.fileHandleForReading.fileDescriptor) {
             box.touch()
-            data.append(chunk)
-            if let limit, data.count >= limit {
-                data.removeLast(data.count - limit)
-                box.withLock { box in
-                    box.cut = true
-                    terminate(box)
+            if !foundMarker {
+                pending.append(chunk)
+                if let range = pending.range(of: marker) {
+                    let bannerBytes = discarded + (range.lowerBound - pending.startIndex)
+                    if bannerBytes > maxPreMarkerBytes {
+                        box.withLock { box in
+                            box.preMarkerOverflow = true
+                            terminate(box)
+                        }
+                        box.readers.stop()
+                        return Data()
+                    }
+                    foundMarker = true
+                    data = Data(pending[range.upperBound...])
+                    pending.removeAll(keepingCapacity: false)
+                    if let limit, data.count >= limit {
+                        data.removeLast(data.count - limit)
+                        box.withLock { box in
+                            box.cut = true
+                            terminate(box)
+                        }
+                        box.readers.stop()
+                        break
+                    }
+                } else {
+                    if pending.count > keep {
+                        let drop = pending.count - keep
+                        discarded += drop
+                        pending = Data(pending.suffix(keep))
+                    }
+                    if discarded > maxPreMarkerBytes {
+                        box.withLock { box in
+                            box.preMarkerOverflow = true
+                            terminate(box)
+                        }
+                        box.readers.stop()
+                        return Data()
+                    }
                 }
-                box.readers.stop()
-                break
+            } else {
+                data.append(chunk)
+                if let limit, data.count >= limit {
+                    data.removeLast(data.count - limit)
+                    box.withLock { box in
+                        box.cut = true
+                        terminate(box)
+                    }
+                    box.readers.stop()
+                    break
+                }
             }
         }
         return data

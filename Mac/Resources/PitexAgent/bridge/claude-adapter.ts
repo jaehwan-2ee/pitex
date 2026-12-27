@@ -102,6 +102,8 @@ export const CLAUDE_MISSING =
   "Claude Code was not found. Install the official Claude Code CLI, then run `claude auth login`.";
 export const CLAUDE_SIGNED_OUT =
   "Claude Code is not logged in. Run `claude auth login` in a terminal, then try again.";
+const CLAUDE_START_FAILED =
+  "Claude Code exited while starting. Send the message again to try again.";
 
 const SDK_URL = new URL("./vendor/claude-agent-sdk/sdk.mjs", import.meta.url);
 /** The PitexAgent folder (bridge/ and skills/): a Claude Code plugin whose skills are pitex's bundled ones. */
@@ -564,6 +566,9 @@ export class ClaudeAdapter implements CliAdapter {
   private pump: PromptPump | null = null;
   private abortController: AbortController | null = null;
   private generation = 0;
+  /** Incremented whenever the active conversation changes so a prompt awaiting openQuery cannot land in another chat. */
+  private sessionEpoch = 0;
+  private queryOpening: Promise<void> | null = null;
   private stream: ClaudeStreamState = createClaudeStreamState();
   private sessionPath: string | null = null;
   private sessionId: string | null = null;
@@ -598,6 +603,7 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   async start(options: AdapterStartOptions): Promise<void> {
+    this.sessionEpoch += 1;
     this.startOptions = options;
     this.catalogProbe = options.env.PITEX_CATALOG_PROBE === "1";
     this.cwd = options.cwd;
@@ -730,6 +736,7 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   async stop(): Promise<void> {
+    this.sessionEpoch += 1;
     this.closeActiveQuery();
     this.running = false;
   }
@@ -743,6 +750,7 @@ export class ClaudeAdapter implements CliAdapter {
     const pump = new PromptPump();
     this.pump = pump;
     const queryFn = this.deps.query ?? (await defaultQuery());
+    if (generation !== this.generation) return;
     const query = queryFn({
       prompt: pump.messages(),
       options: this.buildOptions(this.binary, resumeId, controller),
@@ -759,6 +767,7 @@ export class ClaudeAdapter implements CliAdapter {
 
   private closeActiveQuery(): void {
     this.generation += 1;
+    this.queryOpening = null;
     this.denyOutstanding();
     const query = this.query;
     const pump = this.pump;
@@ -894,10 +903,26 @@ export class ClaudeAdapter implements CliAdapter {
       return;
     }
     const images = promptImages(command);
-    const opening = this.sessionGate.opening();
-    if (opening) await opening;
-    if (!this.query || !this.pump) await this.openQuery(this.sessionId);
-    if (!this.pump) throw new Error(CLAUDE_MISSING);
+    let opening = this.sessionGate.opening();
+    while (opening) {
+      await opening;
+      opening = this.sessionGate.opening();
+    }
+    const epoch = this.sessionEpoch;
+    if (this.queryOpening || !this.query || !this.pump) {
+      if (!this.queryOpening) {
+        const pending = this.openQuery(this.sessionId).finally(() => {
+          if (this.queryOpening === pending) this.queryOpening = null;
+        });
+        this.queryOpening = pending;
+      }
+      await this.queryOpening;
+    }
+    if (epoch !== this.sessionEpoch) {
+      host.respond(command.type, false, undefined, "The conversation changed before the message was sent.", command.id);
+      return;
+    }
+    if (!this.pump) throw new Error(CLAUDE_START_FAILED);
     this.noteUserMessage(message, images);
     this.running = true;
     this.pump.push(message, images);
@@ -945,6 +970,7 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   private async startFresh(): Promise<void> {
+    this.sessionEpoch += 1;
     this.endOpenTurnAsCanceled();
     this.sessionPath = null;
     this.sessionId = null;
@@ -982,6 +1008,7 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   private async openSession(sessionPath: string, threadId: string): Promise<void> {
+    this.sessionEpoch += 1;
     this.endOpenTurnAsCanceled();
     // A late message of the old CLI must not put its session id on this file.
     this.closeActiveQuery();
@@ -1067,6 +1094,7 @@ export class ClaudeAdapter implements CliAdapter {
       if (keep === 0 || !cut.keepUuid) {
         await this.startFresh();
       } else {
+        this.sessionEpoch += 1;
         this.resumeAt = cut.keepUuid;
         const kept = keepTurnsOf(this.stream.transcript, keep);
         const todos = this.stream.todos;
@@ -1296,7 +1324,7 @@ export class ClaudeAdapter implements CliAdapter {
     const safeInput = input && typeof input === "object" && !Array.isArray(input) ? input : {};
     const key = allowKey(toolName, safeInput);
     const asks = toolName === "AskUserQuestion" || toolName === "ExitPlanMode";
-    if (!asks && this.allowKeys.has(key)) {
+    if (!asks && key && this.allowKeys.has(key)) {
       return Promise.resolve({
         behavior: "allow",
         updatedInput: safeInput,
@@ -1479,7 +1507,8 @@ function joinSession(sessionDir: string, name: string): string {
   return sessionDir.endsWith("/") ? sessionDir + name : `${sessionDir}/${name}`;
 }
 
-function publicClaudeError(text: string): string {
+export function publicClaudeError(text: string): string {
+  if (text === CLAUDE_MISSING) return CLAUDE_MISSING;
   if (/not logged in|unauthori[sz]ed|auth login/i.test(text)) return CLAUDE_SIGNED_OUT;
   return bounded(text, 500);
 }

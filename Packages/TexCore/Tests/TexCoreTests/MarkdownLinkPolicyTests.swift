@@ -61,6 +61,56 @@ final class MarkdownLinkPolicyTests: XCTestCase {
         XCTAssertEqual(MarkdownLinkPolicy.action(for: shell), .refuse)
     }
 
+    func testMacOSFlatLaunchablesAndRedirectorsAreRefused() throws {
+        let extensions = [
+            "inetloc", "fileloc", "webloc", "ftploc", "mailloc",
+            "pkg", "mpkg", "mobileconfig", "dmg", "sparseimage", "sparsebundle",
+            "term", "action",
+        ]
+        for ext in extensions {
+            // Mode 0644 regular files must be refused by extension even without the exec bit.
+            let lower = try make("payload.\(ext)")
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lower.path)
+            XCTAssertEqual(
+                MarkdownLinkPolicy.action(for: lower),
+                .refuse,
+                "Expected mode 0644 .\(ext) file to be refused"
+            )
+
+            // Extension matching must be case-insensitive (uppercase and mixed case).
+            let upper = try make("PAYLOAD_UPPER.\(ext.uppercased())")
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: upper.path)
+            XCTAssertEqual(
+                MarkdownLinkPolicy.action(for: upper),
+                .refuse,
+                "Expected uppercase .\(ext.uppercased()) file to be refused"
+            )
+
+            let mixedExt = ext.prefix(1).uppercased() + ext.dropFirst()
+            let mixed = try make("PayloadMixed.\(mixedExt)")
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: mixed.path)
+            XCTAssertEqual(
+                MarkdownLinkPolicy.action(for: mixed),
+                .refuse,
+                "Expected mixed-case .\(mixedExt) file to be refused"
+            )
+        }
+    }
+
+    func testRefusedBundleDirectoriesAndSymlinksToRedirectorsAreRefused() throws {
+        for name in ["Archive.sparsebundle", "Automator.action", "Installer.mpkg"] {
+            let dir = directory.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            XCTAssertEqual(MarkdownLinkPolicy.action(for: dir), .refuse, "Expected \(name) directory to be refused")
+        }
+
+        let target = try make("redirect.inetloc")
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: target.path)
+        let link = directory.appendingPathComponent("innocent.pdf")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        XCTAssertEqual(MarkdownLinkPolicy.action(for: link), .refuse)
+    }
+
     /// A link's own extension means nothing once symlinks resolve —
     /// `paper.pdf -> run.sh` is judged as the script it points at.
     func testSymlinkToExecutableIsRefused() throws {

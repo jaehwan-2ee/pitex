@@ -25,6 +25,10 @@ int pitex_synctex_error(const char *reason, ...);
 #define _synctex_error pitex_synctex_error
 
 #include <zlib.h>
+/* Bound decompressed bytes read during a parse so a small crafted .synctex.gz
+ * bomb (e.g. megabytes of trailing newlines) fails fast instead of spinning. */
+int pitex_synctex_gzread(gzFile file, void *buf, unsigned len);
+#define gzread pitex_synctex_gzread
 #if defined(_WIN32)
 /* gzopen takes ANSI paths on Windows; pitex passes UTF-8. */
 gzFile pitex_synctex_gzopen_utf8(const char *path, const char *mode);

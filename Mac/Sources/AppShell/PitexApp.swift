@@ -15,6 +15,7 @@ import MacPlatform
 import ProjectCore
 import ProjectFeature
 import QuickLookThumbnailing
+import RemoteCore
 import SettingsFeature
 import SyncTeXCore
 import SwiftUI
@@ -1306,9 +1307,24 @@ final class WorkspaceModel: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         await editor?.flushPendingChanges()
         guard origin.matches(generation: projectGeneration, snapshot: documentSnapshot), !isClosing,
-              let snapshot = documentSnapshot else { return }
+              var snapshot = documentSnapshot else { return }
         let current = remote
-        let path = projectURL.flatMap { try? Self.relativePath(for: url, root: $0) }
+        var path = projectURL.flatMap { Self.saveAsRelativePath(for: url, root: $0) }
+        // On a case-insensitive local volume (APFS), saving `main.tex` as `Main.tex`
+        // targets the active file itself and must go through `persistDirtySessions`.
+        // On SSH, keep the chosen spelling so `validateSaveAs` rejects case clashes.
+        if current == nil, let root = projectURL, let candidate = path,
+           candidate != snapshot.path,
+           Self.saveAsTargetsPath(candidate.rawValue, matching: snapshot.path.rawValue, root: root) {
+            path = snapshot.path
+        }
+        let targetURL = (projectURL != nil && path != nil)
+            ? projectURL!.appendingPathComponent(path!.rawValue).standardizedFileURL
+            : url
+        if path != nil, capabilityLease?.access != .readWrite {
+            showSaveFailure(Self.readOnlyProblem(targetURL.path))
+            return
+        }
         if let current {
             guard let path else {
                 showRemoteSaveFailure("Choose a destination inside the SSH project.")
@@ -1320,14 +1336,41 @@ final class WorkspaceModel: ObservableObject {
                 if projectGeneration == context { showRemoteSaveFailure(error.localizedDescription) }
                 return
             }
-            guard projectGeneration == context, !isClosing else { return }
+            await editor?.flushPendingChanges()
+            guard origin.matches(generation: projectGeneration, snapshot: documentSnapshot), !isClosing,
+                  let refreshed = documentSnapshot else { return }
+            if refreshed.text.utf8.count >= RemoteSyncRules.maximumFileSize {
+                showRemoteSaveFailure("Cannot save \(path.rawValue) to \(current.deviceName). Choose a regular file smaller than 50 MB outside excluded folders.")
+                return
+            }
+            snapshot = refreshed
+        }
+        if let path {
             if path == snapshot.path {
                 if let problem = await persistDirtySessions(onlyPaths: [snapshot.path.rawValue]) {
                     showSaveFailure(problem)
-                } else {
+                } else if let current {
+                    guard projectGeneration == context, !isClosing else { return }
+                    if let savedText = try? Self.readExactUTF8(targetURL) {
+                        snapshot = Self.snapshotWithText(savedText, from: snapshot)
+                    }
                     await uploadSavedAs(path.rawValue, text: snapshot.text, in: current)
+                } else if projectGeneration == context {
+                    refreshGit()
+                    equationPreview?.refreshExternalFiles()
                 }
                 return
+            }
+            if let root = projectURL {
+                guard await confirmAndCloseSaveAsTarget(path, excluding: snapshot.path, root: root, context: context) else { return }
+                await editor?.flushPendingChanges()
+                guard origin.matches(generation: projectGeneration, snapshot: documentSnapshot), !isClosing,
+                      let refreshed = documentSnapshot else { return }
+                if let current, refreshed.text.utf8.count >= RemoteSyncRules.maximumFileSize {
+                    showRemoteSaveFailure("Cannot save \(path.rawValue) to \(current.deviceName). Choose a regular file smaller than 50 MB outside excluded folders.")
+                    return
+                }
+                snapshot = refreshed
             }
         }
         do {
@@ -1336,22 +1379,201 @@ final class WorkspaceModel: ObservableObject {
                 MirrorWrites.shared.leave()
                 return
             }
-            let written = Result { try snapshot.text.write(to: url, atomically: true, encoding: .utf8) }
+            let written: Result<Void, Error>
+            var existingInfo = stat()
+            if path == nil && lstat(targetURL.path, &existingInfo) != 0 && errno == ENOENT {
+                written = Result { try snapshot.text.write(to: targetURL, atomically: true, encoding: .utf8) }
+            } else {
+                written = Result { try Self.saveAsDocument(text: snapshot.text, to: targetURL) }
+            }
+            let persistedText: String? = (try? written.get()) != nil && path != nil && current != nil
+                ? (try? Self.readExactUTF8(targetURL))
+                : nil
             MirrorWrites.shared.leave()
             try written.get()
+            if let persistedText {
+                snapshot = Self.snapshotWithText(persistedText, from: snapshot)
+            }
             if let path {
-                if !projectFiles.contains(url) {
+                if matchingProjectFile(for: targetURL) == nil {
                     folderScanGeneration &+= 1
-                    projectFiles.append(url)
+                    projectFiles.append(targetURL)
                     projectFiles.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
                 }
-                await activateDocument(url)
-                if let current { await uploadSavedAs(path.rawValue, text: snapshot.text, in: current) }
+                await activateDocument(targetURL)
+                if let current {
+                    await uploadSavedAs(path.rawValue, text: snapshot.text, in: current)
+                } else if projectGeneration == context {
+                    refreshGit()
+                }
             }
         } catch {
             guard projectGeneration == context else { return }
-            showDocumentFailure(String(format: String(localized: "document.save_as_failed"), url.lastPathComponent), error)
+            showDocumentFailure(String(format: String(localized: "document.save_as_failed"), targetURL.lastPathComponent), error)
         }
+    }
+
+    /// Resolves symlinks on the project root and destination parent directory
+    /// without resolving a symlinked leaf file itself, so Save As inside a
+    /// symlinked project path succeeds while preserving symlink-file targets.
+    private nonisolated static func saveAsRelativePath(for url: URL, root: URL) -> NormalizedRelativePath? {
+        if let direct = try? relativePath(for: url, root: root) { return direct }
+        let standardized = url.standardizedFileURL
+        let parent = standardized.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let candidate = parent.appendingPathComponent(standardized.lastPathComponent).standardizedFileURL
+        return try? relativePath(for: candidate, root: root.resolvingSymlinksInPath().standardizedFileURL)
+    }
+
+    /// True when two project-relative file paths refer to the same file on the
+    /// project volume (Unicode normalization and volume case-folding aware).
+    private nonisolated static func saveAsTargetsPath(_ candidate: String, matching target: String, root: URL) -> Bool {
+        let volumeCaseSensitive = (try? root.resolvingSymlinksInPath()
+            .resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+            .volumeSupportsCaseSensitiveNames
+        let caseInsensitive = volumeCaseSensitive == false
+        if WorkspacePathRules.isPath(candidate, coveredBy: [target], caseInsensitive: caseInsensitive),
+           WorkspacePathRules.isPath(target, coveredBy: [candidate], caseInsensitive: caseInsensitive) {
+            return true
+        }
+        let candidateComponents = WorkspacePathRules.normalizedComponents(candidate)
+        let targetComponents = WorkspacePathRules.normalizedComponents(target)
+        guard !candidateComponents.isEmpty, candidateComponents.count == targetComponents.count else { return false }
+        let candidateURL = candidateComponents.reduce(root) { $0.appendingPathComponent($1) }
+        let targetURL = targetComponents.reduce(root) { $0.appendingPathComponent($1) }
+        guard let candidateStamp = try? FileStamp.of(candidateURL, followingLinks: false),
+              let targetStamp = try? FileStamp.of(targetURL, followingLinks: false),
+              candidateStamp.identity == targetStamp.identity,
+              let candidateParent = try? FileStamp.of(candidateURL.deletingLastPathComponent(), followingLinks: false),
+              let targetParent = try? FileStamp.of(targetURL.deletingLastPathComponent(), followingLinks: false),
+              candidateParent.identity == targetParent.identity else { return false }
+        let candidateName = candidateURL.lastPathComponent.precomposedStringWithCanonicalMapping
+        let targetName = targetURL.lastPathComponent.precomposedStringWithCanonicalMapping
+        return volumeCaseSensitive == true
+            ? candidateName == targetName
+            : candidateName.compare(targetName, options: .caseInsensitive) == .orderedSame
+    }
+
+    /// Prompts and closes any other open document at the Save As destination
+    /// before overwriting it on disk. Never closes `sourcePath` or the active tab.
+    private func confirmAndCloseSaveAsTarget(
+        _ path: NormalizedRelativePath,
+        excluding sourcePath: NormalizedRelativePath,
+        root: URL,
+        context: UUID
+    ) async -> Bool {
+        var affected: [URL] = []
+        var seen: Set<URL> = []
+        for url in openDocuments {
+            guard url.standardizedFileURL != activeDocumentURL?.standardizedFileURL,
+                  let rel = Self.saveAsRelativePath(for: url, root: root),
+                  rel != sourcePath,
+                  !Self.saveAsTargetsPath(rel.rawValue, matching: sourcePath.rawValue, root: root),
+                  Self.saveAsTargetsPath(rel.rawValue, matching: path.rawValue, root: root) else { continue }
+            let standardized = url.standardizedFileURL
+            if seen.insert(standardized).inserted { affected.append(url) }
+        }
+        for session in registeredSessions {
+            let rel = session.path
+            guard rel != sourcePath,
+                  !Self.saveAsTargetsPath(rel.rawValue, matching: sourcePath.rawValue, root: root),
+                  Self.saveAsTargetsPath(rel.rawValue, matching: path.rawValue, root: root) else { continue }
+            let url = root.appendingPathComponent(rel.rawValue).standardizedFileURL
+            guard url != activeDocumentURL?.standardizedFileURL else { continue }
+            if seen.insert(url).inserted { affected.append(url) }
+        }
+        guard !affected.isEmpty else { return true }
+        await flushEditors()
+        guard projectGeneration == context, projectURL == root, !isClosing else { return false }
+        if remote != nil {
+            for session in registeredSessions {
+                let s = await session.snapshot()
+                guard s.path != sourcePath,
+                      !Self.saveAsTargetsPath(s.path.rawValue, matching: sourcePath.rawValue, root: root),
+                      Self.saveAsTargetsPath(s.path.rawValue, matching: path.rawValue, root: root) else { continue }
+                if s.saveState != .clean {
+                    showRemoteSaveFailure("The file \(s.path.rawValue) has unsaved changes. Save or close it before replacing it.")
+                    return false
+                }
+            }
+        } else {
+            for url in affected {
+                guard await resolveConflictsBeforeClose(matching: url),
+                      await confirmLocalClose(matching: url) else {
+                    resumeAutosaves()
+                    return false
+                }
+            }
+        }
+        guard projectGeneration == context, projectURL == root, !isClosing else {
+            resumeAutosaves()
+            return false
+        }
+        for url in affected {
+            guard url.standardizedFileURL != activeDocumentURL?.standardizedFileURL else { continue }
+            retireSession(for: url)
+            await closePanes(showing: url)
+            stopWatcher(for: url)
+            await waitForPendingWrite(for: url)
+            lastOwnWrite[url.standardizedFileURL] = nil
+            let rel = Self.saveAsRelativePath(for: url, root: root)
+            if let index = registeredSessions.firstIndex(where: { session in
+                guard let rel else { return false }
+                return session.path == rel
+            }) {
+                let session = registeredSessions.remove(at: index)
+                autosaveTasks.removeValue(forKey: session.instanceID)?.cancel()
+                session.retire()
+                _ = try? await registry.close(projectRoot: root, session: session)
+                BufferRecovery.record()
+            }
+            openDocuments.removeAll { $0.standardizedFileURL == url.standardizedFileURL }
+            if let rel { forgetSaveState(ofPath: rel.rawValue) }
+            requestEmbeddedPreviewFlush()
+            editorViewStates.removeValue(forKey: url.standardizedFileURL)
+            paneLayout.remove(url)
+        }
+        resumeAutosaves()
+        return true
+    }
+
+    private nonisolated static func saveAsDocument(text: String, to url: URL) throws {
+        let store = FoundationAtomicDocumentStore()
+        let isLink = (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
+        let target = isLink ? url.resolvingSymlinksInPath() : url
+        let expectedBaseline = (try? RegularFile.read(target)).map { DiskContentHash.hashing($0) }
+        switch store.save(text: text, to: url, expectedBaselineHash: expectedBaseline) {
+        case .saved:
+            return
+        case let .permissionFailure(path):
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: path])
+        case .staleBaseline:
+            throw NSError(
+                domain: NSCocoaErrorDomain,
+                code: CocoaError.fileWriteUnknown.rawValue,
+                userInfo: [
+                    NSFilePathErrorKey: url.path,
+                    NSLocalizedDescriptionKey: "The file \(url.lastPathComponent) changed on disk while saving.",
+                ]
+            )
+        case let .interruptedWrite(path):
+            throw WorkspaceOpenError.saveInterrupted(path)
+        }
+    }
+
+    private nonisolated static func snapshotWithText(
+        _ text: String,
+        from snapshot: DocumentSessionCore.DocumentSnapshot
+    ) -> DocumentSessionCore.DocumentSnapshot {
+        DocumentSessionCore.DocumentSnapshot(
+            documentID: snapshot.documentID,
+            path: snapshot.path,
+            revision: snapshot.revision,
+            text: text,
+            diskBaselineHash: snapshot.diskBaselineHash,
+            contentHash: .hashing(text),
+            saveState: snapshot.saveState,
+            conflict: snapshot.conflict
+        )
     }
 
     /// The editor an edit command changes; none while a commit diff covers it, so no hidden document is edited.
@@ -3104,14 +3326,19 @@ final class WorkspaceModel: ObservableObject {
         let context = projectGeneration
         let epoch = syncTeXEpoch
         do {
+            let embeddedContext = embeddedPreviewSyncTeXBindingContext(for: pdfURL)
             let binding = try await syncTeXRunner.refreshBinding(
                 projectRoot: root,
                 pdfURL: pdfURL,
                 // A restored/existing PDF has no build identifier; the
                 // .synctex fingerprint still keeps stale results failing closed.
-                buildID: activeBuildID?.rawValue ?? "existing-pdf",
+                buildID: embeddedContext.isEmbeddedPreview
+                    ? "embedded-preview"
+                    : (activeBuildID?.rawValue ?? "existing-pdf"),
                 mainRelativePath: sourceRelativePath,
-                displayedPDF: retainedPDF?.data
+                displayedPDF: retainedPDF?.data,
+                bufferValidatedSources: embeddedContext.bufferValidatedSources,
+                isEmbeddedPreview: embeddedContext.isEmbeddedPreview
             )
             // The await may have raced a build start, workspace switch or
             // target change — this binding belongs to the older context.
@@ -6200,7 +6427,13 @@ final class WorkspaceModel: ObservableObject {
         guard let root = projectURL, let relative = buildSourceRelativePath(), ensureWritableProject() else { return }
         let stem = (relative as NSString).deletingPathExtension
         let sources = projectFiles.compactMap { try? Self.relativePath(for: $0, root: root).rawValue }
-        let targets = BuildOutputCleaner.targets(stem: stem, extensions: Self.generatedOutputExtensions, sources: sources)
+        let targets = BuildOutputCleaner.targets(
+            stem: stem,
+            extensions: Self.generatedOutputExtensions,
+            sources: sources,
+            in: root,
+            remote: remote != nil
+        )
         let failed = BuildOutputCleaner.clean(targets, in: root)
         if let sync = remote?.sync {
             Task {

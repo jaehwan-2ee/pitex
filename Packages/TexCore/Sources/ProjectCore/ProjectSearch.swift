@@ -394,44 +394,284 @@ public enum ProjectSearch {
         }
     }
 
-    /// Capture individual letters and character escapes in group 1, quoted
-    /// literals in group 2. Skip sets, group names, flags and other escapes.
-    /// shortcut: sets nest two deep; the letters of a deeper one are read as text.
-    private static let patternToken = Result {
-        try NSRegularExpression(
-            pattern: #"(\p{Changes_When_Casemapped}|\\[xN]\{[^}]*\}|\\x[0-9A-Fa-f]{1,2}|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})"#
-                + #"|\\Q(.*?)(?:\\E|\z)|\\[pP]\{[^}]*\}|\\k<[^>]*>|\\c?."#
-                + #"|\[\^?\]?(?:\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|[^\]\[\\])*\]"#
-                + #"|\(\?#[^)]*\)|\(\?<[A-Za-z][^>]*>|\(\?[A-Za-z-]+"#,
-            options: .dotMatchesLineSeparators
-        )
-    }
-
-    /// `pattern` with each letter written as a set, which ICU compares one
-    /// character at a time, as the Rust port does. ICU folds a run of
-    /// letters as a whole, where `ß` equals `ss` and `ﬁ` equals `fi`:
+    /// `pattern` with each letter and character escape written as a set, which
+    /// ICU compares one character at a time, as the Rust port does. ICU folds a
+    /// run of letters as a whole, where `ß` equals `ss` and `ﬁ` equals `fi`:
     /// replacing every `ß` would also cut `\documentclass` apart.
-    private static func foldingByCharacter(_ pattern: String) throws -> String {
-        let ns = pattern as NSString
-        var out = "", last = 0
-        let tokenizer = try patternToken.get()
-        for token in tokenizer.matches(in: pattern, range: NSRange(location: 0, length: ns.length)) {
-            let letter = token.range(at: 1), quoted = token.range(at: 2)
-            guard letter.location != NSNotFound || quoted.location != NSNotFound else { continue }
-            out += ns.substring(with: NSRange(location: last, length: token.range.location - last))
+    ///
+    /// Tracks ICU `(?x)` / `(?-x)` / `(?x:…)` free-spacing `#…\n` comments,
+    /// arbitrarily nested `[…]` character classes (including POSIX `[:…:]` and
+    /// `\Q…\E` inside `[…]`), and `\0` octal / hex / named / `\Q…\E` literals.
+    private static func foldingByCharacter(_ pattern: String) -> String {
+        let s = Array(pattern.unicodeScalars)
+        var out = ""
+        out.reserveCapacity(pattern.utf8.count)
+        var i = 0
+        var freeSpacing = false
+        var groupFreeSpacing: [Bool] = []
+
+        func isLineBreak(_ c: Unicode.Scalar) -> Bool {
+            c == "\n" || c == "\r" || c == "\u{0085}" || c == "\u{2028}" || c == "\u{2029}"
+        }
+        func isHex(_ c: Unicode.Scalar) -> Bool {
+            (0x30...0x39).contains(c.value) || (0x41...0x46).contains(c.value) || (0x61...0x66).contains(c.value)
+        }
+        func isOctal(_ c: Unicode.Scalar) -> Bool {
+            (0x30...0x37).contains(c.value)
+        }
+        func isASCIILetter(_ c: Unicode.Scalar) -> Bool {
+            (0x41...0x5A).contains(c.value) || (0x61...0x7A).contains(c.value)
+        }
+        func appendSlice(_ range: Range<Int>) {
+            out.unicodeScalars.append(contentsOf: s[range])
+        }
+        func wrapSingle(_ range: Range<Int>) {
             // No text holds the lone surrogate: with it ICU keeps the set of
             // a letter without other case ('ﬁ') a set.
-            if quoted.location == NSNotFound {
-                out += "[" + ns.substring(with: letter) + "\\x{D800}]"
-            } else {
-                // Hex escapes keep regex punctuation and spaces literal even under (?x).
-                for scalar in ns.substring(with: quoted).unicodeScalars {
-                    out += "[\\x{\(String(scalar.value, radix: 16))}\\x{D800}]"
-                }
-            }
-            last = NSMaxRange(token.range)
+            out.append("[")
+            out.unicodeScalars.append(contentsOf: s[range])
+            out.append("\\x{D800}]")
         }
-        return out + ns.substring(from: last)
+        func applyFlags(_ range: Range<Int>) {
+            var negate = false
+            for c in s[range] {
+                if c == "-" { negate = true }
+                else if c == "x" { freeSpacing = !negate }
+            }
+        }
+        func scanTo(_ target: Unicode.Scalar, from start: Int) -> Int {
+            var j = start
+            while j < s.count, s[j] != target { j += 1 }
+            return j < s.count ? j + 1 : s.count
+        }
+        func scanQuoteEnd(from start: Int) -> Int {
+            var j = start
+            while j < s.count {
+                if s[j] == "\\", j + 1 < s.count, s[j + 1] == "E" { return j }
+                j += 1
+            }
+            return s.count
+        }
+
+        while i < s.count {
+            let c = s[i]
+            if freeSpacing, c == "#" {
+                let start = i
+                while i < s.count, !isLineBreak(s[i]) { i += 1 }
+                if i < s.count { i += 1 }
+                appendSlice(start..<i)
+                continue
+            }
+            if c == "[" {
+                let classStart = i
+                var depth = 1
+                i += 1
+                if i < s.count, s[i] == "^" { i += 1 }
+                if i < s.count, s[i] == "]" { i += 1 }
+                while i < s.count, depth > 0 {
+                    if freeSpacing, s[i] == "#" {
+                        while i < s.count, !isLineBreak(s[i]) { i += 1 }
+                        if i < s.count { i += 1 }
+                        continue
+                    }
+                    if s[i] == "\\" {
+                        if i + 1 < s.count, s[i + 1] == "Q" {
+                            let end = scanQuoteEnd(from: i + 2)
+                            i = end < s.count ? end + 2 : s.count
+                        } else if i + 1 < s.count, s[i + 1] == "c" {
+                            i = min(i + 3, s.count)
+                        } else if i + 1 < s.count, s[i + 1] == "p" || s[i + 1] == "P" {
+                            if i + 2 < s.count, s[i + 2] == "{" {
+                                i = scanTo("}", from: i + 3)
+                            } else {
+                                i = min(i + 3, s.count)
+                            }
+                        } else if i + 1 < s.count, s[i + 1] == "N" || s[i + 1] == "x",
+                                  i + 2 < s.count, s[i + 2] == "{" {
+                            i = scanTo("}", from: i + 3)
+                        } else {
+                            i = min(i + 2, s.count)
+                        }
+                        continue
+                    }
+                    if s[i] == "[" {
+                        if i + 1 < s.count, s[i + 1] == ":" {
+                            var j = i + 2
+                            while j + 1 < s.count, !(s[j] == ":" && s[j + 1] == "]") { j += 1 }
+                            i = j + 1 < s.count ? j + 2 : s.count
+                            continue
+                        }
+                        depth += 1
+                        i += 1
+                        if i < s.count, s[i] == "^" { i += 1 }
+                        if i < s.count, s[i] == "]" { i += 1 }
+                        continue
+                    }
+                    if s[i] == "]" {
+                        depth -= 1
+                    }
+                    i += 1
+                }
+                appendSlice(classStart..<i)
+                continue
+            }
+            if c == "\\" {
+                guard i + 1 < s.count else {
+                    out.append("\\")
+                    i += 1
+                    continue
+                }
+                let next = s[i + 1]
+                switch next {
+                case "Q":
+                    let bodyStart = i + 2
+                    let bodyEnd = scanQuoteEnd(from: bodyStart)
+                    let after = bodyEnd < s.count ? bodyEnd + 2 : s.count
+                    if bodyStart == bodyEnd {
+                        appendSlice(i..<after)
+                    } else {
+                        // Hex escapes keep regex punctuation and spaces literal even under (?x).
+                        for scalar in s[bodyStart..<bodyEnd] {
+                            out += "[\\x{\(String(scalar.value, radix: 16))}\\x{D800}]"
+                        }
+                    }
+                    i = after
+                case "0":
+                    if i + 2 < s.count, isOctal(s[i + 2]) {
+                        // ICU octal escapes cap at 0377: 1..3 digits when starting with 0-3, 1..2 with 4-7.
+                        let maxDigits = s[i + 2].value <= 0x33 ? 3 : 2
+                        var end = i + 3
+                        while end < s.count, end - (i + 2) < maxDigits, isOctal(s[end]) { end += 1 }
+                        wrapSingle(i..<end)
+                        i = end
+                    } else {
+                        appendSlice(i..<(i + 2))
+                        i += 2
+                    }
+                case "x":
+                    if i + 2 < s.count, s[i + 2] == "{" {
+                        let end = scanTo("}", from: i + 3)
+                        wrapSingle(i..<end)
+                        i = end
+                    } else if i + 2 < s.count, isHex(s[i + 2]) {
+                        var end = i + 3
+                        if end < s.count, isHex(s[end]) { end += 1 }
+                        wrapSingle(i..<end)
+                        i = end
+                    } else {
+                        appendSlice(i..<(i + 2))
+                        i += 2
+                    }
+                case "N":
+                    if i + 2 < s.count, s[i + 2] == "{" {
+                        let end = scanTo("}", from: i + 3)
+                        wrapSingle(i..<end)
+                        i = end
+                    } else {
+                        appendSlice(i..<(i + 2))
+                        i += 2
+                    }
+                case "u":
+                    if i + 6 <= s.count, s[(i + 2)..<(i + 6)].allSatisfy(isHex) {
+                        wrapSingle(i..<(i + 6))
+                        i += 6
+                    } else {
+                        appendSlice(i..<(i + 2))
+                        i += 2
+                    }
+                case "U":
+                    if i + 10 <= s.count, s[(i + 2)..<(i + 10)].allSatisfy(isHex) {
+                        wrapSingle(i..<(i + 10))
+                        i += 10
+                    } else {
+                        appendSlice(i..<(i + 2))
+                        i += 2
+                    }
+                case "p", "P":
+                    if i + 2 < s.count, s[i + 2] == "{" {
+                        let end = scanTo("}", from: i + 3)
+                        appendSlice(i..<end)
+                        i = end
+                    } else {
+                        let end = min(i + 3, s.count)
+                        appendSlice(i..<end)
+                        i = end
+                    }
+                case "k":
+                    if i + 2 < s.count, s[i + 2] == "<" {
+                        let end = scanTo(">", from: i + 3)
+                        appendSlice(i..<end)
+                        i = end
+                    } else {
+                        appendSlice(i..<(i + 2))
+                        i += 2
+                    }
+                case "c":
+                    let end = min(i + 3, s.count)
+                    appendSlice(i..<end)
+                    i = end
+                default:
+                    appendSlice(i..<(i + 2))
+                    i += 2
+                }
+                continue
+            }
+            if c == "(" {
+                if i + 1 < s.count, s[i + 1] == "?" {
+                    if i + 2 < s.count, s[i + 2] == "#" {
+                        let end = scanTo(")", from: i + 3)
+                        appendSlice(i..<end)
+                        i = end
+                        continue
+                    }
+                    if i + 3 < s.count, s[i + 2] == "<", s[i + 3] != "=", s[i + 3] != "!" {
+                        groupFreeSpacing.append(freeSpacing)
+                        let end = scanTo(">", from: i + 3)
+                        appendSlice(i..<end)
+                        i = end
+                        continue
+                    }
+                    if i + 2 < s.count, isASCIILetter(s[i + 2]) || s[i + 2] == "-" {
+                        var j = i + 2
+                        while j < s.count, isASCIILetter(s[j]) || s[j] == "-" { j += 1 }
+                        if j < s.count, s[j] == ")" {
+                            applyFlags((i + 2)..<j)
+                            appendSlice(i..<(j + 1))
+                            i = j + 1
+                            continue
+                        }
+                        if j < s.count, s[j] == ":" {
+                            groupFreeSpacing.append(freeSpacing)
+                            applyFlags((i + 2)..<j)
+                            appendSlice(i..<(j + 1))
+                            i = j + 1
+                            continue
+                        }
+                    }
+                    groupFreeSpacing.append(freeSpacing)
+                    appendSlice(i..<(i + 2))
+                    i += 2
+                    continue
+                }
+                groupFreeSpacing.append(freeSpacing)
+                out.append("(")
+                i += 1
+                continue
+            }
+            if c == ")" {
+                if let saved = groupFreeSpacing.popLast() { freeSpacing = saved }
+                out.append(")")
+                i += 1
+                continue
+            }
+            if c.properties.changesWhenCaseMapped || c.properties.changesWhenCaseFolded {
+                wrapSingle(i..<(i + 1))
+            } else {
+                out.unicodeScalars.append(c)
+            }
+            i += 1
+        }
+        return out
     }
 
     private static func searchRegex(_ text: String, query: CompiledQuery, limit: Int, replacement: String?) -> SearchHits {
@@ -808,7 +1048,15 @@ public enum ProjectSearch {
     }
 
     private static func isWord(_ scalar: Unicode.Scalar) -> Bool {
-        scalar == "_" || scalar.properties.isAlphabetic || scalar.properties.numericType != nil
+        if scalar == "_" || scalar.properties.isAlphabetic || scalar.properties.numericType != nil {
+            return true
+        }
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark:
+            return true
+        default:
+            return false
+        }
     }
 
     private static func scalar(before location: Int, _ ns: NSString) -> Unicode.Scalar? {

@@ -390,14 +390,20 @@ private final class EmbeddedPreviewEventSink: @unchecked Sendable {
     }
 }
 
-/// What a flush sends, minus what cannot change the helper's result: the project and main file, the edit revision, and the content hash of every
-/// open source TeX reads from the editor (`BuildInputs`). Dirtiness is not part of it (a save leaves the hash alone); the revision is (an edit
-/// followed by its undo restores the hash but is two edits). An update with the same key as the last SENT one tells the helper nothing new.
+/// What a flush sends, minus what cannot change the helper's result: the project and main file, the edit revision, the content hash of every
+/// open source TeX reads from the editor (`BuildInputs`), and which of those buffers are dirty (saving a dirty buffer leaves the hash and
+/// revision unchanged, but must still send `closed` so the helper releases its in-memory override). An update with the same key as the last
+/// SENT one tells the helper nothing new.
 struct EmbeddedFlushKey: Equatable {
     let root: String
     let main: String
     let revision: UInt64
     let sources: [String: UInt64]
+    let dirty: Set<String>
+
+    func hasSameContent(as other: Self) -> Bool {
+        root == other.root && main == other.main && revision == other.revision && sources == other.sources
+    }
 }
 
 /// Workspace-owned controller state (extensions cannot hold storage).
@@ -667,7 +673,8 @@ extension WorkspaceModel {
         guard let session = state.session else { return }
         let key = EmbeddedFlushKey(
             root: root.path, main: main, revision: captured.revision,
-            sources: Dictionary(captured.sources.map { ($0.path, $0.hash) }, uniquingKeysWith: { first, _ in first })
+            sources: Dictionary(captured.sources.map { ($0.path, $0.hash) }, uniquingKeysWith: { first, _ in first }),
+            dirty: Set(captured.sources.filter(\.dirty).map(\.path))
         )
         if !force, state.lastFlushKey == key {
             // The helper already has exactly this: no generation, no update, no `.updating` (it would answer `idle` and reset the status — a flash
@@ -675,6 +682,10 @@ extension WorkspaceModel {
             if syncTeXBinding == nil { bindEmbeddedPreviewSyncTeX() }
             return
         }
+        // When only dirtiness changed (e.g. Cmd+S / autosave on an already-
+        // previewed buffer), send the update so the outbox emits `closed` and
+        // releases the helper's override, without flashing `.updating`.
+        let releaseOnly = !force && (state.lastFlushKey?.hasSameContent(as: key) ?? false)
         let generation = state.ledger.recordUpdate(sources: key.sources, revision: captured.revision)
         // The full dirty set: the writer sends only what the helper does
         // not hold yet and closes what it no longer should.
@@ -683,7 +694,7 @@ extension WorkspaceModel {
             uniquingKeysWith: { first, _ in first }
         ))
         state.lastFlushKey = key
-        setEmbeddedPreviewStatus(.updating)
+        if !releaseOnly { setEmbeddedPreviewStatus(.updating) }
     }
 
     private func startEmbeddedPreviewSession(root: URL, main: String, program: String?) throws {
@@ -865,6 +876,20 @@ extension WorkspaceModel {
               let root = projectURL,
               let current = await collectEmbeddedSources(root: root) else { return false }
         return Dictionary(current.sources.map { ($0.path, $0.hash) }, uniquingKeysWith: { first, _ in first }) == expected
+    }
+
+    /// Whether `pdfURL` is the currently displayed embedded preview publication
+    /// and, if so, the open-buffer URLs whose freshness is validated by content
+    /// hash (`embeddedPreviewSourcesMatch()`) rather than disk `stat()` stamps.
+    func embeddedPreviewSyncTeXBindingContext(for pdfURL: URL) -> (isEmbeddedPreview: Bool, bufferValidatedSources: Set<URL>) {
+        guard let displayed = embeddedPreview.displayed,
+              displayed.pdf.resolvingSymlinksInPath().standardizedFileURL
+                  == pdfURL.resolvingSymlinksInPath().standardizedFileURL else {
+            return (false, [])
+        }
+        let sources = embeddedPreview.ledger.displayed
+            .flatMap { embeddedPreview.ledger.update($0.generation)?.sources } ?? [:]
+        return (true, Set(sources.keys.map { URL(fileURLWithPath: $0) }))
     }
 
     /// Checked before every forward/inverse query on an editing preview:

@@ -5,6 +5,8 @@
 // The Claude task folding follows Paseo
 // (packages/server/src/server/agent/providers/claude/task-state.ts).
 
+import { bounded } from "./tool-detail.ts";
+
 export type Json = Record<string, unknown>;
 
 export type TodoStatus = "pending" | "in_progress" | "completed";
@@ -28,7 +30,9 @@ function asObject(value: unknown): Json | null {
 
 function text(value: unknown): string | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return String(value);
-  return typeof value === "string" && value.trim() ? value.trim().slice(0, TEXT_CAP) : undefined;
+  if (typeof value !== "string") return undefined;
+  const clean = value.trim();
+  return clean ? bounded(clean.toWellFormed(), TEXT_CAP) : undefined;
 }
 
 function status(value: unknown): TodoStatus | "deleted" {

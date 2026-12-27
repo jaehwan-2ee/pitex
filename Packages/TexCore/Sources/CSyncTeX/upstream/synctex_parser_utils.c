@@ -52,7 +52,9 @@
 #include <sys/stat.h>
 
 #if defined(_WIN32) || defined(__WIN32__) || defined(__TOS_WIN__) || defined(__WINDOWS__)
+#ifndef SYNCTEX_WINDOWS
 #define SYNCTEX_WINDOWS 1
+#endif
 #endif
 
 #if defined(__OS2__)
@@ -63,8 +65,7 @@
 #define SYNCTEX_RECENT_WINDOWS 1
 #endif
 
-#ifdef SYNCTEX_WINDOWS
-#include <shlwapi.h> /* Use shlwapi.lib */
+#ifdef SYNCTEX_RECENT_WINDOWS
 #include <windows.h>
 #endif
 
@@ -167,47 +168,33 @@ int _synctex_debug(SYNCTEX_ANNOTATION_FORMAT_PRINTF const char *reason, ...)
 void _synctex_strip_last_path_extension(char *string)
 {
     if (NULL != string) {
-        char *last_component = NULL;
+        /* pitex patch: scan UTF-8 bytes directly instead of ANSI PathFind*A,
+         * which mis-pairs trailing UTF-8 bytes (0x80..0xBF) with '.' or '\\'
+         * under CJK Windows code pages (CP949/936/950/932). */
+        char *last_component = string;
         char *last_extension = NULL;
-#if defined(SYNCTEX_WINDOWS)
-        last_component = PathFindFileName(string);
-        last_extension = PathFindExtension(string);
-        if (last_extension == NULL)
-            return;
-        if (last_component == NULL)
-            last_component = string;
-        if (last_extension > last_component) { /* filter out paths like "my/dir/.hidden" */
+        char *p = string;
+#if defined(SYNCTEX_WINDOWS) || defined(SYNCTEX_OS2)
+        if (string[0] != '\0' && string[1] == ':') {
+            last_component = string + 2;
+            p = last_component;
+        }
+#endif
+        for (; *p != '\0'; ++p) {
+#if defined(SYNCTEX_WINDOWS) || defined(SYNCTEX_OS2)
+            if (*p == '/' || *p == '\\') {
+#else
+            if (*p == '/') {
+#endif
+                last_component = p + 1;
+                last_extension = NULL;
+            } else if (*p == '.') {
+                last_extension = p;
+            }
+        }
+        if (last_extension != NULL && last_extension > last_component) { /* filter out paths like "my/dir/.hidden" */
             last_extension[0] = '\0';
         }
-#else
-        char *next = NULL;
-        /*  first we find the last path component */
-        if (NULL == (last_component = strstr(string, "/"))) {
-            last_component = string;
-        } else {
-            ++last_component;
-            while ((next = strstr(last_component, "/"))) {
-                last_component = next + 1;
-            }
-        }
-#if defined(SYNCTEX_OS2)
-        /*  On OS2, the '\' is also a path separator. */
-        while ((next = strstr(last_component, "\\"))) {
-            last_component = next + 1;
-        }
-#endif /* SYNCTEX_OS2 */
-        /*  then we find the last path extension */
-        if ((last_extension = strstr(last_component, "."))) {
-            ++last_extension;
-            while ((next = strstr(last_extension, "."))) {
-                last_extension = next + 1;
-            }
-            --last_extension; /*  back to the "." */
-            if (last_extension > last_component) { /*  filter out paths like ....my/dir/.hidden"*/
-                last_extension[0] = '\0';
-            }
-        }
-#endif /* SYNCTEX_WINDOWS */
     }
 }
 

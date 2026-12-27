@@ -66,7 +66,7 @@ typedef int synctex_bool_t;
 extern "C" {
 #endif
 
-#if defined(_WIN32) || defined(__OS2__)
+#if defined(_WIN32) || defined(__OS2__) || defined(SYNCTEX_WINDOWS)
 #define SYNCTEX_CASE_SENSITIVE_PATH 0
 #define SYNCTEX_IS_PATH_SEPARATOR(c) ('/' == c || '\\' == c)
 #else
@@ -79,7 +79,20 @@ extern "C" {
 #if SYNCTEX_CASE_SENSITIVE_PATH
 #define SYNCTEX_ARE_PATH_CHARACTERS_EQUAL(left, right) (left != right)
 #else
-#define SYNCTEX_ARE_PATH_CHARACTERS_EQUAL(left, right) (toupper(left) != toupper(right))
+/* pitex patch: ASCII-only case folding on unsigned char avoids UB from
+ * passing signed char UTF-8 bytes >= 0x80 to toupper() and locale variance. */
+static
+#if defined(_MSC_VER)
+__inline
+#else
+inline
+#endif
+unsigned char _synctex_ascii_toupper(char c)
+{
+    unsigned char uc = (unsigned char)c;
+    return (uc >= 'a' && uc <= 'z') ? (unsigned char)(uc - ('a' - 'A')) : uc;
+}
+#define SYNCTEX_ARE_PATH_CHARACTERS_EQUAL(left, right) (_synctex_ascii_toupper(left) != _synctex_ascii_toupper(right))
 #endif
 
 #if defined(_MSC_VER)

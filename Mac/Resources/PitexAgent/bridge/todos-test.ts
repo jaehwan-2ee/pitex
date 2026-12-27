@@ -2,11 +2,15 @@
 // Run through test.ts: node --test Mac/Resources/PitexAgent/bridge/test.ts
 
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { closeTurn, createHistory, createStreamState, historyMessages, mapSessionUpdate, recordSessionUpdate } from "./acp-map.ts";
 import { createClaudeStreamState, mapClaudeMessage, messagesFromState, type Json } from "./claude-map.ts";
-import { foldClaudeTodo, withoutTodoTools } from "./todos.ts";
+import { rememberSession, sessionTodosFor } from "./session-index.ts";
+import { foldClaudeTodo, todosFromAcpPlan, withoutTodoTools } from "./todos.ts";
 
 function tool(id: string, name: string, input: Json): Json {
   return { type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } };
@@ -156,4 +160,33 @@ test("an ACP plan becomes todo_update, not a plan tool card, live and in history
   assert.deepEqual(history.todos, items);
   assert.equal(JSON.stringify(historyMessages(history)).includes("acp-plan"), false);
   assert.deepEqual(historyMessages(history).map((message) => message.role), ["user", "assistant"]);
+});
+
+test("R14M-03: todo truncation never splits UTF-16 surrogate pairs or persists lone surrogates", () => {
+  const loneEscape = /\\ud[89ab][0-9a-f]{2}(?!\\ud[c-f][0-9a-f]{2})|(?<!\\ud[89ab][0-9a-f]{2})\\ud[c-f][0-9a-f]{2}/i;
+  for (const n of [498, 499, 500]) {
+    const content = "가".repeat(n) + "\u{1F4DD}" + " rest of a long task description";
+    const claude = foldClaudeTodo(null, "TodoWrite", { todos: [{ content, status: "in_progress", activeForm: content }] }, null)!;
+    const acp = todosFromAcpPlan({ entries: [{ content, status: "pending" }] });
+    for (const field of [claude[0].text, claude[0].activeForm!, acp[0].text]) {
+      assert.equal(field.isWellFormed(), true, `n=${n} must stay well-formed`);
+      assert.equal(field.includes("\u{1F4DD}"), n === 498, `n=${n} keeps emoji only when both halves fit`);
+    }
+  }
+  const dir = mkdtempSync(join(tmpdir(), "pitex-todo-r14m03-"));
+  try {
+    const content = "가".repeat(499) + "\u{1F4DD}" + " trailing";
+    const dirty = "broken \ud83d surrogate";
+    const todos = foldClaudeTodo(null, "TodoWrite", { todos: [{ content, status: "in_progress" }, { content: dirty, status: "pending" }] }, null)!;
+    assert.equal(todos.every((item) => item.text.isWellFormed()), true);
+    const sessionPath = join(dir, "claude-abc.jsonl");
+    rememberSession(dir, sessionPath, "sess-1", undefined, undefined, todos);
+    const raw = readFileSync(join(dir, "codex-session-index.json"), "utf8");
+    assert.equal(loneEscape.test(raw), false, "session index must never contain lone surrogate escapes");
+    const restored = sessionTodosFor(dir, sessionPath)!;
+    assert.equal(loneEscape.test(JSON.stringify(restored)), false);
+    assert.equal(restored.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

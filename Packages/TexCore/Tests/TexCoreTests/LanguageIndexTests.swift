@@ -551,5 +551,190 @@ final class LanguageIndexTests: XCTestCase {
         let renamed = ProjectLanguageIndex.renameLabel(in: source, from: "q", to: "z")
         XCTAssertEqual(renamed.count, 5)
         XCTAssertEqual(renamed.text, source.replacingOccurrences(of: "{q}", with: "{z}"))
+
+        let trueElse = #"\iftrue\label{q}\else\ref{q}\fi\if0\n\eqref{q}\fi"#
+        let renamedTrueElse = ProjectLanguageIndex.renameLabel(in: trueElse, from: "q", to: "z")
+        XCTAssertEqual(renamedTrueElse.count, 3)
+        XCTAssertEqual(renamedTrueElse.text, trueElse.replacingOccurrences(of: "{q}", with: "{z}"))
+    }
+
+    /// R14M-20: `\iftrue...\else...\fi` and `\if0...\fi` record their skipped
+    /// branches in `inactiveBranches`, suppress diagnostics/declarations inside
+    /// them (preserving R13M-17), and handle nested conditionals cleanly.
+    func testIfTrueElseAndIfZeroRecordInactiveBranchesWithoutBreakingR13M17() throws {
+        func strippingInactive(_ snapshot: LanguageFileSnapshot) -> String {
+            var bytes = Array(snapshot.source.utf8)
+            for range in snapshot.inactiveBranches.reversed() {
+                bytes.removeSubrange(range)
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+
+        // P5a: \iftrue ... \else ... \fi must record the \else branch as inactive.
+        let ifTrueSource = """
+        \\documentclass{article}
+        \\begin{document}
+        \\iftrue
+        \\input{live}
+        \\label{live:1}
+        \\else
+        \\input{draft}
+        \\includegraphics{draft}
+        \\bibliography{draft}
+        \\section{Draft}
+        \\label{dead:1}
+        \\ref{missing:dead}
+        \\externaldocument{other}
+        \\lstnewenvironment{fakeverb}{}{}
+        \\newlist{mybox}{enumerate}{1}
+        \\fi
+        \\begin{fakeverb}
+        \\label{real:1}
+        \\end{fakeverb}
+        \\begin{mybox}[label=box:1]
+        \\end{mybox}
+        \\ref{live:1}\\ref{real:1}\\ref{box:1}\\ref{dead:1}
+        \\end{document}
+        """
+        let snapTrue = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: ifTrueSource)
+        XCTAssertEqual(snapTrue.inactiveBranches.count, 1)
+        let activeTrue = strippingInactive(snapTrue)
+        XCTAssertTrue(activeTrue.contains("\\input{live}"))
+        XCTAssertFalse(activeTrue.contains("draft"))
+        XCTAssertEqual(snapTrue.outline, [])
+        XCTAssertEqual(snapTrue.bibliographyResources, [])
+        XCTAssertFalse(snapTrue.definesHiddenLabels)
+        XCTAssertEqual(snapTrue.references.filter { $0.kind == .label }.map(\.key), ["live:1", "real:1", "box:1"])
+        let idxTrue = try ProjectLanguageIndex(snapshots: [snapTrue])
+        XCTAssertEqual(idxTrue.diagnostics.compactMap { if case let .missingLabel(k, _) = $0 { return k }; return nil }, ["dead:1"])
+
+        // \if0 (with newline, space, and \if01) mirrors \iffalse; \if00 and \if0\flag stay active.
+        let ifZeroSource = """
+        \\if0
+        \\input{draft0}
+        \\label{dead0}
+        \\externaldocument{fake0}
+        \\lstnewenvironment{fakev0}{}{}
+        \\else
+        \\input{live0}
+        \\label{live0}
+        \\fi
+        \\if01
+        \\input{draft01}
+        \\label{dead01}
+        \\fi
+        \\if00
+        \\label{active00}
+        \\fi
+        \\if0\\flag
+        \\label{activeFlag}
+        \\fi
+        \\begin{fakev0}\\label{after0}\\end{fakev0}
+        \\ref{dead0}\\ref{dead01}
+        """
+        let snapZero = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: ifZeroSource)
+        XCTAssertEqual(snapZero.inactiveBranches.count, 2)
+        let activeZero = strippingInactive(snapZero)
+        XCTAssertTrue(activeZero.contains("\\input{live0}"))
+        XCTAssertFalse(activeZero.contains("draft0"))
+        XCTAssertFalse(activeZero.contains("draft01"))
+        XCTAssertFalse(snapZero.definesHiddenLabels)
+        XCTAssertEqual(snapZero.references.filter { $0.kind == .label }.map(\.key), ["live0", "active00", "activeFlag", "after0"])
+        let idxZero = try ProjectLanguageIndex(snapshots: [snapZero])
+        XCTAssertEqual(idxZero.diagnostics.compactMap { if case let .missingLabel(k, _) = $0 { return k }; return nil }, ["dead0", "dead01"])
+
+        // Nested conditionals produce non-overlapping, ascending inactiveBranches.
+        let nested = """
+        \\iftrue
+          \\iftrue
+            \\label{a}
+          \\else
+            \\label{b}
+          \\fi
+        \\else
+          \\iffalse
+            \\label{c}
+          \\else
+            \\label{d}
+          \\fi
+          \\label{e}
+        \\fi
+        \\iffalse
+          \\iftrue
+            \\label{f}
+          \\else
+            \\label{g}
+          \\fi
+        \\else
+          \\iftrue
+            \\label{h}
+          \\else
+            \\label{i}
+          \\fi
+        \\fi
+        """
+        let snapNested = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: nested)
+        XCTAssertEqual(snapNested.references.filter { $0.kind == .label }.map(\.key), ["a", "h"])
+        XCTAssertEqual(snapNested.inactiveBranches.count, 4)
+        for pair in zip(snapNested.inactiveBranches, snapNested.inactiveBranches.dropFirst()) {
+            XCTAssertLessThanOrEqual(pair.0.upperBound, pair.1.lowerBound)
+        }
+        let activeNested = strippingInactive(snapNested)
+        XCTAssertTrue(activeNested.contains("\\label{a}"))
+        XCTAssertTrue(activeNested.contains("\\label{h}"))
+        for dead in ["\\label{b}", "\\label{c}", "\\label{d}", "\\label{e}", "\\label{f}", "\\label{g}", "\\label{i}"] {
+            XCTAssertFalse(activeNested.contains(dead), dead)
+        }
+
+        // Unclosed \iftrue ... \else without \fi hides nothing.
+        let unclosed = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: #"\iftrue\label{a}\else\label{b}"#)
+        XCTAssertTrue(unclosed.inactiveBranches.isEmpty)
+        XCTAssertEqual(unclosed.references.filter { $0.kind == .label }.map(\.key), ["a", "b"])
+    }
+
+    /// R14M-56: unclosed verbatim environments skip to EOF instead of emitting
+    /// bogus labels, references, outlines, or diagnostics from their body.
+    func testUnclosedVerbatimEnvironmentSkipsBodyToEOF() throws {
+        let plain = """
+        \\begin{verbatim}
+        \\section{Fake}
+        \\label{fake}
+        \\ref{missing}
+        \\cite{nope}
+        """
+        let snapPlain = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: plain)
+        XCTAssertTrue(snapPlain.outline.isEmpty)
+        XCTAssertTrue(snapPlain.references.isEmpty)
+        XCTAssertTrue(try ProjectLanguageIndex(snapshots: [snapPlain]).diagnostics.isEmpty)
+
+        // Opening-line options are still collected, while body lines are skipped.
+        let withOption = """
+        \\begin{lstlisting}[label=lst:open]
+        \\label{fake}
+        \\ref{missing}
+        """
+        let snapOption = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: withOption)
+        XCTAssertEqual(snapOption.references.map { "\($0.kind.rawValue):\($0.key)" }, ["label:lst:open"])
+        XCTAssertTrue(try ProjectLanguageIndex(snapshots: [snapOption]).diagnostics.isEmpty)
+
+        // A bracketed line inside an unclosed verbatim body is not an option.
+        let bodyBracket = """
+        \\begin{verbatim}
+        [label=fake_body]
+        \\label{fake}
+        """
+        let snapBodyBracket = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: bodyBracket)
+        XCTAssertTrue(snapBodyBracket.references.isEmpty)
+
+        // Custom declared verbatim environments also skip to EOF when unclosed.
+        let custom = """
+        \\lstnewenvironment{mycode}{}{}
+        \\begin{mycode}
+        \\label{fake}
+        \\ref{missing}
+        """
+        let snapCustom = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: custom)
+        XCTAssertTrue(snapCustom.references.isEmpty)
+        XCTAssertTrue(try ProjectLanguageIndex(snapshots: [snapCustom]).diagnostics.isEmpty)
     }
 }

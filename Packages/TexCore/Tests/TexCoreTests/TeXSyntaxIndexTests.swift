@@ -423,4 +423,64 @@ final class TeXSyntaxIndexTests: XCTestCase {
         let plainPos = ns.range(of: "inner").location
         XCTAssertNil(index.matchingEnvironmentPair(in: text, at: plainPos))
     }
+
+    /// R14M-38: custom verbatim environments declared by `\lstnewenvironment`,
+    /// `\newminted`, `\DefineVerbatimEnvironment`, and `\newtcblisting` are
+    /// excluded from `TeXSyntaxIndex.proseRanges` and `isProse`, including
+    /// same-line declarations and incremental edits.
+    func testCustomDeclaredVerbatimEnvironmentsAreExcludedFromProseRanges() {
+        let text = """
+        \\documentclass{article}
+        \\lstnewenvironment{mycode}{}{}
+        \\newminted{python}
+        \\DefineVerbatimEnvironment{myverb}{Verbatim}{}
+        \\newtcblisting{mybox}{}
+        \\begin{document}
+        Hello world.
+        \\begin{mycode}
+        int foo_bar_baz = 42;
+        \\end{mycode}
+        \\begin{pythoncode}
+        def calc_eigenvals(mat_x): return mat_x
+        \\end{pythoncode}
+        \\begin{myverb}
+        raw_verbatim_identifier_xyz
+        \\end{myverb}
+        \\begin{mybox}
+        tcb_listing_code
+        \\end{mybox}
+        \\end{document}
+        """
+        let units = Array(text.utf16)
+        let index = lexed(units, .latex)
+        XCTAssertEqual(index.proseRanges, stringProse(text))
+        XCTAssertEqual(index.proseRanges.map { String(decoding: units[$0], as: UTF16.self) }, ["Hello", "world."])
+        let ns = text as NSString
+        for ident in ["foo_bar_baz", "calc_eigenvals", "raw_verbatim_identifier_xyz", "tcb_listing_code"] {
+            let range = Range(ns.range(of: ident))!
+            XCTAssertFalse(index.isProse(range) { Array(units[$0]) }, ident)
+        }
+
+        // Same-line declaration before `\begin{inlinecode}` must take effect immediately.
+        let sameLine = "\\lstnewenvironment{inlinecode}{}{}\\begin{document}One \\begin{inlinecode}skip_ident\\end{inlinecode} two\\end{document}"
+        let sameUnits = Array(sameLine.utf16)
+        let sameIndex = lexed(sameUnits, .latex)
+        XCTAssertEqual(sameIndex.proseRanges, stringProse(sameLine))
+        XCTAssertEqual(sameIndex.proseRanges.map { String(decoding: sameUnits[$0], as: UTF16.self) }, ["One", "two"])
+
+        // Incremental addition and removal of a verbatim declaration updates proseRanges identically to a full lex.
+        let base = "\n\\begin{document}\nHello\n\\begin{mycode}\ncode_word\n\\end{mycode}\n\\end{document}\n"
+        var buf = Array(base.utf16)
+        var inc = lexed(buf, .latex)
+        let decl = Array("\\lstnewenvironment{mycode}{}{}".utf16)
+        buf.insert(contentsOf: decl, at: 0)
+        _ = inc.update(editStart: 0, unchangedTail: base.utf16.count, newLength: buf.count) { Array(buf[$0]) }
+        XCTAssertEqual(inc, lexed(buf, .latex))
+        XCTAssertEqual(inc.proseRanges.map { String(decoding: buf[$0], as: UTF16.self) }, ["Hello"])
+
+        buf.removeSubrange(0..<decl.count)
+        _ = inc.update(editStart: 0, unchangedTail: base.utf16.count, newLength: buf.count) { Array(buf[$0]) }
+        XCTAssertEqual(inc, lexed(buf, .latex))
+        XCTAssertEqual(inc.proseRanges.map { String(decoding: buf[$0], as: UTF16.self) }, ["Hello", "code_word"])
+    }
 }

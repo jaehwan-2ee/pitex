@@ -210,4 +210,94 @@ final class SyncTeXIndexTests: XCTestCase {
             XCTAssertEqual(error as? SyncTeXGzip.Failure, .openFailed)
         }
     }
+
+    /// R14L-11: Crafted gzip ISIZE trailers (a tiny gzip of 16 MiB trailing
+    /// newlines, or a spoofed 4 GiB trailer) must not blow past the runaway
+    /// allocation budget.
+    func testCraftedGzipIsizeTrailerStaysWithinRunawayBudget() throws {
+        var repository = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { repository.deleteLastPathComponent() }
+        let cyclic = try Data(contentsOf: repository.appendingPathComponent("Fixtures/synctex/corrupt/cyclic-form-ref/main.synctex"))
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("synctex-isize-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func gzipBytes(_ input: Data) throws -> Data {
+            let cli = Process()
+            cli.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            cli.arguments = ["gzip", "-c"]
+            let stdinPipe = Pipe()
+            let stdoutPipe = Pipe()
+            cli.standardInput = stdinPipe
+            cli.standardOutput = stdoutPipe
+            try cli.run()
+            DispatchQueue.global().async {
+                stdinPipe.fileHandleForWriting.write(input)
+                try? stdinPipe.fileHandleForWriting.close()
+            }
+            let output = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            cli.waitUntilExit()
+            XCTAssertEqual(cli.terminationStatus, 0)
+            return output
+        }
+
+        // Case 1: Valid RFC 1952 gzip with 16 MiB of trailing newlines (~16.5 KiB on disk, 16 MiB ISIZE).
+        var padded = cyclic
+        padded.append(Data(repeating: 0x0A, count: 16 * 1024 * 1024))
+        let paddedGz = try gzipBytes(padded)
+        XCTAssertLessThan(paddedGz.count, 64 * 1024)
+        let paddedPDF = tempDir.appendingPathComponent("padded.pdf")
+        try Data("%PDF-1.4\n".utf8).write(to: paddedPDF)
+        try paddedGz.write(to: tempDir.appendingPathComponent("padded.synctex.gz"))
+
+        let startedPadded = Date()
+        XCTAssertNil(SyncTeXIndex(outputURL: paddedPDF))
+        XCTAssertLessThan(Date().timeIntervalSince(startedPadded), 5)
+
+        // Case 2: Spoofed 4 GiB ISIZE trailer (0xFFFFFFFF).
+        var spoofedGz = try gzipBytes(cyclic)
+        XCTAssertGreaterThanOrEqual(spoofedGz.count, 18)
+        for offset in 1...4 {
+            spoofedGz[spoofedGz.count - offset] = 0xFF
+        }
+        let spoofedPDF = tempDir.appendingPathComponent("spoofed.pdf")
+        try Data("%PDF-1.4\n".utf8).write(to: spoofedPDF)
+        try spoofedGz.write(to: tempDir.appendingPathComponent("spoofed.synctex.gz"))
+
+        let startedSpoofed = Date()
+        XCTAssertNil(SyncTeXIndex(outputURL: spoofedPDF))
+        XCTAssertLessThan(Date().timeIntervalSince(startedSpoofed), 5)
+
+        #if os(Linux)
+        let status = try String(contentsOfFile: "/proc/self/status", encoding: .utf8)
+        if let line = status.split(separator: "\n").first(where: { $0.hasPrefix("VmHWM:") }),
+           let peakKiB = Int(line.dropFirst("VmHWM:".count).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " kB", with: "")) {
+            XCTAssertLessThan(peakKiB, 256 * 1024, "peak RSS \(peakKiB) KiB exceeded 256 MiB ceiling")
+        }
+        #endif
+    }
+
+    /// R14W-17: Multi-byte UTF-8 CJK/Hangul output stems (odd number of 3-byte
+    /// characters ending in 0x80..0xBF before `.pdf`) must strip `.pdf` cleanly
+    /// and open `<stem>.synctex.gz`.
+    func testUTF8CJKOutputFilenamesStripExtensionAndQueryCleanly() throws {
+        var repository = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { repository.deleteLastPathComponent() }
+        let gz = repository.appendingPathComponent("Fixtures/synctex/corpus/xelatex-unicode/main.synctex.gz")
+        let gzData = try Data(contentsOf: gz)
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("synctex-utf8-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        for stem in ["한", "논문서", "論文集"] {
+            let pdf = tempDir.appendingPathComponent("\(stem).pdf")
+            try Data("%PDF-1.4\n".utf8).write(to: pdf)
+            try gzData.write(to: tempDir.appendingPathComponent("\(stem).synctex.gz"))
+            let index = try XCTUnwrap(SyncTeXIndex(outputURL: pdf), stem)
+            XCTAssertTrue(index.inputLines.contains("Input:"), stem)
+            XCTAssertNotNil(index.edit(page: 1, x: 150, y: 150, outputLabel: "\(stem).pdf"), stem)
+        }
+    }
 }

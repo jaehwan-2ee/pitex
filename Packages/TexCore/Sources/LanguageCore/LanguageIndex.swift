@@ -547,7 +547,7 @@ enum LanguageParser {
         var verbatimNames = TeXSourceScan.verbatimEnvironments
         var printedLabels = printedLabelEnvironments
         // The open conditionals: their finished branches and where the current one starts.
-        var conditionals: [(branches: [SourceRange], start: Int)] = []
+        var conditionals: [(branches: [SourceRange], start: Int, isTrue: Bool)] = []
         // Parse a skipped branch separately so its declarations cannot affect live diagnostics.
         var inactive: (end: Int, before: Parsed, verbatim: Set<String>, printed: Set<String>)?
         // Macro definitions: their bodies are not document content.
@@ -572,6 +572,7 @@ enum LanguageParser {
                 index = skipped.end
                 inactive = nil
             }
+            guard index < bytes.count else { break }
             if bytes[index] == 37 {
                 index = TeXSourceScan.contentEnd(bytes, from: index)
                 continue
@@ -620,17 +621,28 @@ enum LanguageParser {
                     || ["include", "input", "subfile", "label", "bibitem", "begin", "bibliography", "addbibresource"]
                         .contains(command) else {
                 if inactive == nil, opensConditional(bytes, name: nameStart..<index) {
-                    if command == "iffalse", !readsInactive, let end = inactiveEnd(bytes, from: index) {
-                        result.inactiveBranches.append(index..<end)
-                        inactive = (end, result, verbatimNames, printedLabels)
-                        result = Parsed()
+                    if let bodyStart = alwaysFalseBodyStart(bytes, command: command, after: index),
+                       !readsInactive, let end = inactiveEnd(bytes, from: bodyStart) {
+                        if end > bodyStart {
+                            result.inactiveBranches.append(bodyStart..<end)
+                            inactive = (end, result, verbatimNames, printedLabels)
+                            result = Parsed()
+                        }
+                        index = bodyStart
                     }
-                    conditionals.append(([], index))
+                    conditionals.append(([], index, isTrue: command == "iftrue"))
                 } else if inactive == nil, ["else", "or", "fi"].contains(command), let last = conditionals.indices.last {
                     let start = conditionals[last].start
                     conditionals[last].branches.append(try SourceRange(utf8Offset: start, utf8Length: commandStart - start))
                     conditionals[last].start = index
-                    if command == "fi", let branches = conditionals.popLast()?.branches, branches.count > 1 {
+                    if command == "else", conditionals[last].isTrue, !readsInactive,
+                       let end = inactiveEnd(bytes, from: index, stopAtElse: false) {
+                        if end > index {
+                            result.inactiveBranches.append(index..<end)
+                            inactive = (end, result, verbatimNames, printedLabels)
+                            result = Parsed()
+                        }
+                    } else if command == "fi", let branches = conditionals.popLast()?.branches, branches.count > 1 {
                         result.conditionalBranches.append(branches)
                     }
                 } else if command == "newlist", let name = group(after: index, bytes: bytes) {
@@ -721,13 +733,17 @@ enum LanguageParser {
             case "bibliography", "addbibresource":
                 result.bibliographyResources += keys
             case "begin":
-                let marker = Array(("\\end{" + value + "}").utf8)
-                let end = verbatimNames.contains(value) ? find(marker, in: bytes, from: index) : nil
+                let isVerbatim = verbatimNames.contains(value)
+                let marker = isVerbatim ? Array(("\\end{" + value + "}").utf8) : []
+                let end = isVerbatim ? find(marker, in: bytes, from: index) : nil
                 // The options are scanned on: they may hold a `\ref`, and an equation may start with a lone `[`.
                 if !printedLabels.contains(value) {
-                    try collectOptionLabels(bytes, from: index, to: end ?? bytes.count, into: &result)
+                    let optionLimit = isVerbatim ? (end ?? TeXSourceScan.contentEnd(bytes, from: index)) : bytes.count
+                    try collectOptionLabels(bytes, from: index, to: optionLimit, into: &result)
                 }
-                if let end { index = end + marker.count }
+                if isVerbatim {
+                    index = end.map { $0 + marker.count } ?? bytes.count
+                }
             default: break
             }
         }
@@ -916,10 +932,28 @@ enum LanguageParser {
         if word == "iff" || word == "ifundef" || word.hasPrefix("ifdef") && word != "ifdefined" { return false }
         var next = name.upperBound
         while next < bytes.count, isWhitespace(bytes[next]) { next += 1 }
-        if word != "iffalse", next < bytes.count, bytes[next] == 123 {
+        if !["iffalse", "iftrue", "if"].contains(word), next < bytes.count, bytes[next] == 123 {
             guard let first = group(after: next, bytes: bytes), group(after: first.end, bytes: bytes) == nil else { return false }
         }
         return !isOperand(bytes, at: name.lowerBound - 1)
+    }
+
+    /// Start of the skipped body for `\iffalse` and always-false `\if0` forms
+    /// (such as `\if0 `, `\if0\n`, `\if01`, `\if0{`); nil for `\if00`,
+    /// `\if0\macro`, or any other conditional.
+    private static func alwaysFalseBodyStart(_ bytes: [UInt8], command: String, after index: Int) -> Int? {
+        if command == "iffalse" { return index }
+        guard command == "if" else { return nil }
+        var cursor = index
+        while cursor < bytes.count, bytes[cursor] == 32 || bytes[cursor] == 9 { cursor += 1 }
+        guard cursor < bytes.count, bytes[cursor] == 48 else { return nil }
+        let afterZero = cursor + 1
+        guard afterZero < bytes.count else { return nil }
+        let next = bytes[afterZero]
+        if isWhitespace(next) || (49...57).contains(next) || isLetter(next) || next == 123 {
+            return afterZero
+        }
+        return nil
     }
 
     /// Whether the control word at `start` is only named there, not run:
@@ -940,10 +974,11 @@ enum LanguageParser {
         return false
     }
 
-    /// Where the branch of an `\iffalse` whose name ends at `start` ends: at
-    /// its `\else` or `\fi`. Nil without a `\fi`: a stray `\iffalse` hides
-    /// nothing. TeX looks at control words alone here, in verbatim text too.
-    private static func inactiveEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+    /// Where a skipped branch starting at `start` ends: at its `\else` (when
+    /// `stopAtElse` is true) or `\fi`. Nil without a matching `\fi`: a stray
+    /// conditional hides nothing. TeX looks at control words alone here, in
+    /// verbatim text too.
+    private static func inactiveEnd(_ bytes: [UInt8], from start: Int, stopAtElse: Bool = true) -> Int? {
         var depth = 0
         var alternative: Int?
         var index = start
@@ -959,7 +994,7 @@ enum LanguageParser {
             } else if TeXSourceScan.matches(bytes, name, "fi") {
                 if depth == 0 { return alternative ?? nameStart - 1 }
                 depth -= 1
-            } else if depth == 0, alternative == nil, TeXSourceScan.matches(bytes, name, "else") {
+            } else if stopAtElse, depth == 0, alternative == nil, TeXSourceScan.matches(bytes, name, "else") {
                 alternative = nameStart - 1
             } else if opensConditional(bytes, name: name) {
                 depth += 1

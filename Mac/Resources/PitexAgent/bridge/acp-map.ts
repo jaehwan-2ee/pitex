@@ -16,7 +16,7 @@
 
 import type { AcpProfile } from "./acp-profiles.ts";
 import { markOutcome, type ApprovalAction, type ErrorCode, type ModeState } from "./adapter.ts";
-import { argumentLines, bounded, capped, cleanDetail, newTurnId, readableCard, stampTurn, unifiedDiff, type ToolDetail, type ToolKind } from "./tool-detail.ts";
+import { argumentLines, bounded, capDiff, capped, cleanDetail, newTurnId, readableCard, stampTurn, unifiedDiff, type ToolDetail, type ToolKind } from "./tool-detail.ts";
 import { userMessage } from "./session-index.ts";
 import { todosFromAcpPlan, type TodoItem } from "./todos.ts";
 
@@ -309,7 +309,34 @@ const ACP_KINDS: Record<string, ToolKind> = {
   think: "think",
 };
 
-function firstString(raw: Json | null, keys: string[]): string | undefined {
+const ACP_PATH_KEYS = ["Path", "AbsolutePath", "TargetFile", "File", "path", "file_path", "filePath"] as const;
+const ACP_EDIT_TOOLS = new Set(["edit_file", "replace_file_content", "multi_replace_file_content"]);
+const ACP_WRITE_TOOLS = new Set(["write_file", "create_file", "write_to_file"]);
+/** Arguments of a shell tool that do not change what its command does (mirrors Claude's SHELL_NOTES). */
+const ACP_SHELL_NOTES = new Set([
+  "WaitMsBeforeAsync",
+  "NotificationTimeoutSeconds",
+  "toolSummary",
+  "description",
+  "Description",
+  "timeout",
+  "timeout_ms",
+]);
+const CHUNK_RENDERED_KEYS = new Set([
+  "TargetContent",
+  "ReplacementContent",
+  "AllowMultiple",
+  "ReplaceAll",
+  "replace_all",
+  "replaceAll",
+  "allowMultiple",
+  "StartLine",
+  "EndLine",
+  "startLine",
+  "endLine",
+]);
+
+function firstString(raw: Json | null, keys: readonly string[]): string | undefined {
   for (const key of keys) {
     const value = asString(raw?.[key]);
     if (value) return value;
@@ -317,7 +344,7 @@ function firstString(raw: Json | null, keys: string[]): string | undefined {
   return undefined;
 }
 
-function firstNumber(raw: Json | null, keys: string[]): number | undefined {
+function firstNumber(raw: Json | null, keys: readonly string[]): number | undefined {
   for (const key of keys) {
     const value = raw?.[key];
     if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -325,25 +352,95 @@ function firstNumber(raw: Json | null, keys: string[]): number | undefined {
   return undefined;
 }
 
+function diffBlocksOf(update: Json): Json[] {
+  return Array.isArray(update.content)
+    ? update.content
+        .map((block) => asObject(block))
+        .filter((block): block is Json => block?.type === "diff" && typeof block.newText === "string")
+    : [];
+}
+
+/** Every distinct file path named across rawInput/args, locations, and content diff blocks, in order. */
+function touchedPaths(update: Json, diffBlocks: Json[]): string[] {
+  const raw = asObject(update.rawInput) ?? asObject(update.args);
+  const paths: string[] = [];
+  const add = (value: unknown) => {
+    const path = asString(value);
+    if (path && !paths.includes(path)) paths.push(path);
+  };
+  if (raw) {
+    for (const key of ACP_PATH_KEYS) add(raw[key]);
+  }
+  if (Array.isArray(update.locations)) {
+    for (const location of update.locations) add(asObject(location)?.path);
+  }
+  for (const block of diffBlocks) add(block.path);
+  return paths;
+}
+
+function isReplaceAll(raw: Json | null): boolean {
+  return (
+    raw?.ReplaceAll === true ||
+    raw?.AllowMultiple === true ||
+    raw?.replace_all === true ||
+    raw?.replaceAll === true ||
+    raw?.allowMultiple === true
+  );
+}
+
+function hasReplaceAll(raw: Json | null): boolean {
+  if (!raw) return false;
+  if (isReplaceAll(raw)) return true;
+  if (Array.isArray(raw.ReplacementChunks)) {
+    return raw.ReplacementChunks.some((chunk) => isReplaceAll(asObject(chunk)));
+  }
+  return false;
+}
+
+function lineRange(raw: Json | null): string {
+  const start = firstNumber(raw, ["StartLine", "startLine", "line"]);
+  const end = firstNumber(raw, ["EndLine", "endLine"]);
+  if (start === undefined && end === undefined) return "";
+  if (start !== undefined && end !== undefined) return ` (lines ${start}-${end})`;
+  if (start !== undefined) return ` (from line ${start})`;
+  return ` (to line ${end})`;
+}
+
+/** Renders `multi_replace_file_content`'s `ReplacementChunks` with per-chunk scope lines (mirrors Claude MultiEdit). */
+function chunkedDiff(chunks: unknown): { diff: string; complete: boolean } | null {
+  if (!Array.isArray(chunks) || chunks.length === 0) return null;
+  const rows = chunks.map(asObject);
+  if (rows.some((row) => !row || typeof row.TargetContent !== "string" || typeof row.ReplacementContent !== "string")) {
+    return null;
+  }
+  const valid = rows as Json[];
+  const all = valid.flatMap((row, index) => (isReplaceAll(row) ? [index + 1] : []));
+  const summary = all.length ? `Replace all in edits ${all.join(", ")}` : "All edits replace once";
+  const lines = [`\\ ${valid.length} edits. ${summary}.`];
+  let complete = true;
+  for (const [index, row] of valid.entries()) {
+    if (Object.keys(row).some((key) => !CHUNK_RENDERED_KEYS.has(key))) complete = false;
+    const scope = isReplaceAll(row) ? "Replace all occurrences" : "Replace once";
+    const diff = unifiedDiff(row.TargetContent as string, row.ReplacementContent as string);
+    if (!diff) complete = false;
+    lines.push(`\\ Edit ${index + 1}: ${scope}${lineRange(row)}`);
+    if (diff) lines.push(diff);
+  }
+  return { diff: lines.join("\n"), complete };
+}
+
 /** Typed detail for one ACP tool_call / tool_call_update (Paseo's ACP kind mapping plus agy names). */
 export function acpToolDetail(update: Json): ToolDetail {
   const raw = asObject(update.rawInput) ?? asObject(update.args);
   const name = asString(update.name) ?? "";
   let kind: ToolKind = AGY_TOOL_KINDS[name] ?? ACP_KINDS[asString(update.kind) ?? ""] ?? "other";
-  const diffBlocks = Array.isArray(update.content)
-    ? update.content
-        .map((block) => asObject(block))
-        .filter((block): block is Json => block?.type === "diff" && typeof block.newText === "string")
-    : [];
+  const diffBlocks = diffBlocksOf(update);
   const firstDiff = diffBlocks[0] ?? null;
-  const location = asObject(Array.isArray(update.locations) ? update.locations[0] : null);
+  const paths = touchedPaths(update, diffBlocks);
   const detail: ToolDetail = {
     kind,
-    path:
-      firstString(raw, ["Path", "AbsolutePath", "TargetFile", "File", "path", "file_path", "filePath"]) ??
-      asString(location?.path) ??
-      asString(firstDiff?.path) ??
-      undefined,
+    // A multi-file edit names every file inside its diff headers instead of showing only the first path.
+    path: paths.length === 1 ? paths[0] : undefined,
     cwd: firstString(raw, ["Cwd", "cwd"]),
     query: firstString(raw, ["Query", "query", "Pattern", "pattern", "SearchPattern"]),
     url: firstString(raw, ["Url", "url"]),
@@ -360,24 +457,72 @@ export function acpToolDetail(update: Json): ToolDetail {
   }
   if (diffBlocks.length > 0) {
     // agy 1.5.22+ sends one diff block per hunk for multi-hunk edit_file prompts.
-    const isNewFile = diffBlocks.length === 1 && typeof firstDiff?.oldText !== "string";
+    const isNewFile = diffBlocks.length === 1 && paths.length <= 1 && typeof firstDiff?.oldText !== "string";
     kind = isNewFile ? "write" : "edit";
     detail.kind = kind;
-    if (diffBlocks.length === 1 && firstDiff) {
+    if (diffBlocks.length === 1 && paths.length <= 1 && firstDiff) {
       detail.newText = firstDiff.newText as string;
       if (typeof firstDiff.oldText === "string") detail.oldText = firstDiff.oldText;
     }
-    const diffs = diffBlocks
-      .map((block) => unifiedDiff(typeof block.oldText === "string" ? block.oldText : "", block.newText as string))
-      .filter(Boolean);
-    if (diffs.length > 0) detail.diff = diffs.join("\n");
-  } else if (kind === "edit" && typeof raw?.Target === "string" && typeof raw?.Replacement === "string") {
-    detail.oldText = raw.Target;
-    detail.newText = raw.Replacement;
-    detail.diff = unifiedDiff(raw.Target, raw.Replacement);
-  } else if (kind === "write" && typeof raw?.Content === "string") {
-    detail.newText = raw.Content;
-    detail.diff = unifiedDiff("", raw.Content);
+    if (paths.length > 1) {
+      const lines = [`\\ ${paths.length} files: ${paths.join(", ")}`];
+      const seenPaths = new Set<string>();
+      for (const block of diffBlocks) {
+        const blockPath = asString(block.path);
+        if (blockPath) {
+          seenPaths.add(blockPath);
+          lines.push(`\\ File: ${blockPath}`);
+        }
+        const diff = unifiedDiff(typeof block.oldText === "string" ? block.oldText : "", block.newText as string);
+        if (diff) lines.push(diff);
+      }
+      for (const path of paths) {
+        if (!seenPaths.has(path)) lines.push(`\\ File: ${path} (no diff provided)`);
+      }
+      detail.diff = lines.join("\n");
+    } else {
+      const diffs = diffBlocks
+        .map((block) => unifiedDiff(typeof block.oldText === "string" ? block.oldText : "", block.newText as string))
+        .filter(Boolean);
+      if (diffs.length > 0) detail.diff = diffs.join("\n");
+    }
+  } else if (kind === "edit" || ACP_EDIT_TOOLS.has(name)) {
+    const chunked = chunkedDiff(raw?.ReplacementChunks);
+    if (chunked?.diff) {
+      detail.kind = "edit";
+      detail.diff = chunked.diff;
+    } else {
+      const oldText =
+        typeof raw?.Target === "string"
+          ? raw.Target
+          : typeof raw?.TargetContent === "string"
+            ? raw.TargetContent
+            : undefined;
+      const newText =
+        typeof raw?.Replacement === "string"
+          ? raw.Replacement
+          : typeof raw?.ReplacementContent === "string"
+            ? raw.ReplacementContent
+            : undefined;
+      if (oldText !== undefined && newText !== undefined) {
+        detail.kind = "edit";
+        detail.oldText = oldText;
+        detail.newText = newText;
+        detail.diff = unifiedDiff(oldText, newText);
+      }
+    }
+  } else if (kind === "write" || ACP_WRITE_TOOLS.has(name)) {
+    const content =
+      typeof raw?.Content === "string"
+        ? raw.Content
+        : typeof raw?.CodeContent === "string"
+          ? raw.CodeContent
+          : undefined;
+    if (content !== undefined) {
+      detail.kind = "write";
+      detail.newText = content;
+      detail.diff = unifiedDiff("", content);
+    }
   }
   return cleanDetail(detail);
 }
@@ -389,10 +534,97 @@ function foreignInput(tool: Json): Json | null {
   return asObject(tool.rawInput) ?? asObject(tool.args);
 }
 
+function isBuiltinShell(tool: Json): boolean {
+  const name = asString(tool.name);
+  return name === "run_command" || (!name && asString(tool.kind) === "execute");
+}
+
+function isBuiltinFileEdit(tool: Json): boolean {
+  const name = asString(tool.name);
+  const rawKind = asString(tool.kind);
+  if (rawKind === "delete" || rawKind === "move") return false;
+  return (name !== null && (ACP_EDIT_TOOLS.has(name) || ACP_WRITE_TOOLS.has(name))) || (!name && rawKind === "edit");
+}
+
+/** Extra arguments on a shell call not shown by the shell card (`Env`, `IsDaemon`, etc.). */
+function extraShellInput(tool: Json): Json {
+  const raw = asObject(tool.rawInput) ?? asObject(tool.args);
+  if (!raw) return {};
+  const rendered = new Set<string>();
+  if (typeof raw.CommandLine === "string") rendered.add("CommandLine");
+  else if (Array.isArray(raw.command)) rendered.add("command");
+  else if (typeof raw.command === "string") {
+    rendered.add("command");
+    if (Array.isArray(raw.args) && raw.args.every((part) => typeof part === "string" && part.length > 0)) {
+      rendered.add("args");
+    }
+  }
+  if (typeof raw.Cwd === "string") rendered.add("Cwd");
+  else if (typeof raw.cwd === "string") rendered.add("cwd");
+  const out: Json = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (rendered.has(key) || ACP_SHELL_NOTES.has(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/** Extra arguments on an edit/write call not shown by its diff card. */
+function extraFileInput(tool: Json, detail: ToolDetail): Json {
+  const raw = asObject(tool.rawInput) ?? asObject(tool.args);
+  if (!raw) return {};
+  const rendered = new Set<string>();
+  for (const key of ACP_PATH_KEYS) {
+    if (asString(raw[key])) rendered.add(key);
+  }
+  if (detail.kind === "write") {
+    if (typeof raw.Content === "string") rendered.add("Content");
+    else if (typeof raw.CodeContent === "string") rendered.add("CodeContent");
+    if (typeof raw.Overwrite === "boolean") rendered.add("Overwrite");
+  } else {
+    if (Array.isArray(raw.ReplacementChunks) && chunkedDiff(raw.ReplacementChunks)?.complete) {
+      rendered.add("ReplacementChunks");
+    } else {
+      if (typeof raw.Target === "string") rendered.add("Target");
+      else if (typeof raw.TargetContent === "string") rendered.add("TargetContent");
+      if (typeof raw.Replacement === "string") rendered.add("Replacement");
+      else if (typeof raw.ReplacementContent === "string") rendered.add("ReplacementContent");
+    }
+    for (const key of ["ReplaceAll", "AllowMultiple", "replace_all", "replaceAll", "allowMultiple"]) {
+      if (typeof raw[key] === "boolean") rendered.add(key);
+    }
+    for (const key of ["StartLine", "EndLine", "startLine", "endLine", "line"]) {
+      if (typeof raw[key] === "number" && Number.isFinite(raw[key])) rendered.add(key);
+    }
+  }
+  const out: Json = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (rendered.has(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/** Recursively sorts object keys so equivalent JSON inputs serialize identically. */
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object") {
+    const out: Json = {};
+    for (const key of Object.keys(value as Json).sort()) {
+      const entry = (value as Json)[key];
+      if (entry !== undefined) out[key] = canonical(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
 function approvalShape(tool: Json): { kind: ApprovalView["kind"]; title: string } {
   const kind = asString(tool.kind);
   if (kind === "execute" || commandText(tool)) return { kind: "command", title: "Run command" };
-  if (kind === "edit" || kind === "delete" || kind === "move") return { kind: "file", title: "Edit files" };
+  if (kind === "delete") return { kind: "file", title: "Delete files" };
+  if (kind === "move") return { kind: "file", title: "Move files" };
+  if (kind === "edit") return { kind: "file", title: "Edit files" };
   return { kind: "permissions", title: asString(tool.title) || "Allow action" };
 }
 
@@ -558,24 +790,70 @@ export function approvalFromPermission(id: string | number, params: Json, agentN
   const tool = asObject(params.toolCall) ?? {};
   const shape = approvalShape(tool);
   const title = asString(tool.title);
+  const name = asString(tool.name);
+  const raw = asObject(tool.rawInput) ?? asObject(tool.args);
   const command = commandText(tool);
   const toolDetail = acpToolDetail(tool);
   const foreign = foreignInput(tool);
-  // The command and file cards of agy's own tools already say what the call does.
-  const input = shape.kind === "permissions" ? (asObject(tool.rawInput) ?? asObject(tool.args)) : null;
-  const given = foreign ? [`tool: ${tool.name}`, ...argumentLines(foreign)] : argumentLines(input ?? {});
+  const builtinShell = isBuiltinShell(tool);
+  const builtinFile = isBuiltinFileEdit(tool);
+
+  // Enrich edit/write approval diffs with explicit scope or overwrite headers (mirroring Claude R13M-15).
+  if (builtinFile && toolDetail.diff) {
+    const headers: string[] = [];
+    const hasChunkHeaders = Boolean(raw && Array.isArray(raw.ReplacementChunks) && chunkedDiff(raw.ReplacementChunks));
+    if (toolDetail.kind === "edit" && !hasChunkHeaders) {
+      const scope = isReplaceAll(raw) ? "Replace all occurrences" : "Replace once";
+      headers.push(`\\ ${scope}${lineRange(raw)}`);
+    } else if (toolDetail.kind === "write" && typeof raw?.Overwrite === "boolean") {
+      headers.push(raw.Overwrite ? "\\ Overwrite existing file" : "\\ Create new file");
+    }
+    if (headers.length > 0) {
+      const lines = toolDetail.diff.split("\n");
+      if (lines[0]?.startsWith("\\ ") && /^\d+ files?: /.test(lines[0].slice(2))) {
+        toolDetail.diff = capDiff([lines[0], ...headers, ...lines.slice(1)].join("\n"));
+      } else {
+        toolDetail.diff = capDiff([...headers, toolDetail.diff].join("\n"));
+      }
+    }
+  }
+
+  const extraShell = builtinShell ? extraShellInput(tool) : null;
+  const extraFile = builtinFile ? extraFileInput(tool, toolDetail) : null;
+  const hasExtraShell = extraShell !== null && Object.keys(extraShell).length > 0;
+  const hasExtraFile = extraFile !== null && Object.keys(extraFile).length > 0;
+  const fileNeedsFallback = shape.kind === "file" && (!builtinFile || !toolDetail.diff || hasExtraFile);
+
+  let given: string[];
+  if (foreign) {
+    given = [`tool: ${name}`, ...argumentLines(foreign)];
+  } else if (builtinShell) {
+    given = hasExtraShell ? argumentLines(extraShell) : [];
+  } else if (fileNeedsFallback) {
+    given = raw ? argumentLines(raw) : [];
+  } else if (shape.kind === "permissions") {
+    given = raw ? argumentLines(raw) : [];
+  } else {
+    given = [];
+  }
+
+  const paths = touchedPaths(tool, diffBlocksOf(tool));
+  const pathText = locationText(tool) || (shape.kind === "file" ? paths.join("\n") : "");
   const detail = [
     command,
     command ? toolDetail.cwd : "",
-    locationText(tool),
+    pathText,
     title && title !== shape.title && title !== command ? title : "",
     ...given,
     capped(wholeOutputText(tool)),
   ]
     .filter(Boolean)
     .join("\n");
-  // A shell card shows only its command, so a call that says more keeps to `detail`.
-  const partial = toolDetail.kind === "shell" && given.length > 0;
+  // Hosts render shell cards with command+cwd only and file cards with path+diff only;
+  // drop toolDetail whenever unrendered fields exist so the host shows `detail` in full.
+  const partial =
+    (toolDetail.kind === "shell" && given.length > 0) ||
+    ((toolDetail.kind === "edit" || toolDetail.kind === "write") && (!builtinFile || hasExtraFile));
   return readableCard({
     id: String(id),
     kind: shape.kind,
@@ -620,18 +898,41 @@ export function permissionResultForAction(actionId: string | undefined, decision
 }
 
 /**
- * Same tool and same command (in the same folder) or path, and for a tool agy does not run itself
- * the same arguments. Keys the session-only "Always allow" fallback. Empty when the request names
+ * Same tool, ACP kind, command (in the same folder) or paths, plus canonicalized
+ * arguments for unnamed/foreign/non-edit tools and any unrendered extra fields.
+ * Keys the session-only "Always allow" fallback. Empty when the request names
  * none of these, so one grant can never cover every call of a tool.
  */
 export function approvalKey(params: Json): string {
   const tool = asObject(params.toolCall) ?? {};
+  const name = asString(tool.name) ?? "";
+  const kind = asString(tool.kind) ?? "";
   const command = commandText(tool);
-  const { path: named, cwd } = acpToolDetail(tool);
-  const path = locationText(tool) || named || asString(toolArgs(tool).path) || "";
-  const foreign = foreignInput(tool);
-  if (!command && !path && !foreign) return "";
-  return JSON.stringify([toolName(tool), command, path, cwd ?? "", ...(foreign ? [tool.name, foreign] : [])]);
+  const toolDetail = acpToolDetail(tool);
+  const paths = touchedPaths(tool, diffBlocksOf(tool));
+  const raw = tool.rawInput ?? tool.args;
+  const hasRaw =
+    raw !== undefined &&
+    raw !== null &&
+    (typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw as Json).length > 0);
+  if (!command && paths.length === 0 && !hasRaw) return "";
+
+  const path = paths.join("\n");
+  const cwd = toolDetail.cwd ?? "";
+  const rawObj = asObject(raw);
+
+  if (isBuiltinShell(tool)) {
+    const extra = extraShellInput(tool);
+    const extraPart = Object.keys(extra).length > 0 ? [canonical(extra)] : hasRaw && !rawObj && !command ? [canonical(raw)] : [];
+    return JSON.stringify([toolName(tool), name, kind, command, path, cwd, ...extraPart]);
+  }
+  if (isBuiltinFileEdit(tool)) {
+    const extra = extraFileInput(tool, toolDetail);
+    const scope = hasReplaceAll(rawObj) ? "all" : "";
+    const extraPart = Object.keys(extra).length > 0 ? [canonical(extra)] : hasRaw && !rawObj ? [canonical(raw)] : [];
+    return JSON.stringify([toolName(tool), name, kind, command, path, cwd, scope, ...extraPart]);
+  }
+  return JSON.stringify([toolName(tool), name, kind, command, path, cwd, hasRaw ? canonical(raw) : null]);
 }
 
 export function permissionOptions(params: Json): PermissionOption[] {

@@ -44,4 +44,44 @@ final class TeXCodeTests: XCTestCase {
                            terminator.debugDescription)
         }
     }
+
+    /// R14M-55: built-in and declared verbatim environments skip to `\end{env}`
+    /// (or EOF if unclosed) so literal `\begin`/`\end` inside them cannot break
+    /// surrounding list continuation.
+    func testInnermostEnvironmentSkipsVerbatimAndDeclaredVerbatimBodies() {
+        for env in ["verbatim", "verbatim*", "Verbatim", "lstlisting", "minted", "comment", "alltt", "tcblisting", "luacode"] {
+            let source = "\\begin{itemize}\n\\begin{\(env)}\n\\end{itemize}\n\\end{\(env)}\n\\item foo"
+            XCTAssertEqual(TeXCode.innermostEnvironment(source), "itemize", env)
+        }
+
+        // Declared custom verbatim environments skip their bodies too.
+        let declarations: [(String, String)] = [
+            ("\\lstnewenvironment{mycode}{}{}", "mycode"),
+            ("\\newminted{python}", "pythoncode"),
+            ("\\newminted[py]{python}{}", "py*"),
+            ("\\DefineVerbatimEnvironment{myverb}{Verbatim}{}", "myverb"),
+            ("\\newtcblisting{mybox}{}", "mybox"),
+        ]
+        for (decl, env) in declarations {
+            let closed = "\(decl)\n\\begin{itemize}\n\\begin{\(env)}\n\\end{itemize}\n\\end{\(env)}\n\\item foo"
+            XCTAssertEqual(TeXCode.innermostEnvironment(closed), "itemize", env)
+            let unclosed = "\(decl)\n\\begin{itemize}\n\\begin{\(env)}\n\\begin{enumerate}\n\\item foo"
+            XCTAssertEqual(TeXCode.innermostEnvironment(unclosed), env, env)
+        }
+
+        // Caret inside an unclosed verbatim sees the verbatim environment, not an inner or outer list.
+        XCTAssertEqual(
+            TeXCode.innermostEnvironment("\\begin{itemize}\n\\begin{verbatim}\n\\begin{enumerate}\n\\item foo"),
+            "verbatim"
+        )
+        XCTAssertEqual(
+            TeXCode.innermostEnvironment("\\begin{itemize}\n\\begin{verbatim}\n\\end{itemize}\n"),
+            "verbatim"
+        )
+
+        // Commented declarations do not register verbatim environments.
+        XCTAssertNil(
+            TeXCode.innermostEnvironment("% \\lstnewenvironment{fake}{}{}\n\\begin{itemize}\n\\begin{fake}\n\\end{itemize}\n\\end{fake}")
+        )
+    }
 }

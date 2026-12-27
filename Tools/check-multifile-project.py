@@ -326,15 +326,14 @@ import SyncTeXCore
             // A save that fails after a tab switch is still reported, naming its file.
             await owners.activateDocument(ownersA)
             try await type("% main edit\n")
-            let folderA = ownersA.deletingLastPathComponent()
-            try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folderA.path)
+            try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: ownersA.path)
             await MirrorWrites.shared.beginSyncCommit()
             let saving = Task { @MainActor in await owners.save() }
             try await Task.sleep(for: .milliseconds(200))
             await owners.activateDocument(thirdA)
             await MirrorWrites.shared.endSyncCommit()
             await saving.value
-            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folderA.path)
+            try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: ownersA.path)
             require(failures.count == 2 && failures[1] == String(format: String(localized: "save.read_only_detail"), "main.tex"),
                     "A failed save after a tab switch must be reported: \(failures)")
             require(owners.activeDocumentURL == thirdA && owners.documentSnapshot?.path.rawValue == "third.tex",

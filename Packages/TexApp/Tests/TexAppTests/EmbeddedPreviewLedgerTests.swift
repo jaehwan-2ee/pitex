@@ -134,4 +134,58 @@ final class EmbeddedPreviewLedgerTests: XCTestCase {
         XCTAssertEqual(ledger.accept(seq: 2, generation: counted, complete: true), .display(releasing: nil))
         XCTAssertEqual(ledger.editRevision, (ledger.finalFloor ?? 0) + 1)
     }
+
+    /// R14M-52: sustained typing beyond `historyLimit` (32 flushes) evicts the
+    /// full source-map snapshot for an in-flight generation, but must keep its
+    /// edit revision so it is neither rejected as `.belowFinalFloor` nor
+    /// overwritten by an older manual build.
+    func testSustainedTypingPastHistoryLimitPreservesInFlightRevision() {
+        // Case 1: floor already published before sustained typing.
+        var ledger = EmbeddedPreviewLedger()
+        ledger.noteEdit() // rev 1
+        ledger.noteFinalBuildStarted()
+        _ = ledger.noteFinalBuildPublished() // finalFloor = 1
+        ledger.noteEdit() // rev 2 (> finalFloor)
+        let slowGen = send(&ledger, dirty: 2)
+        for i in 3...UInt64(EmbeddedPreviewLedger.historyLimit + 10) {
+            ledger.noteEdit()
+            _ = send(&ledger, dirty: i)
+        }
+        XCTAssertNil(ledger.update(slowGen))
+        XCTAssertEqual(ledger.accept(seq: 1, generation: slowGen, complete: true), .display(releasing: nil))
+        XCTAssertEqual(ledger.displayed?.revision, 2)
+
+        // Case 2: manual build running while sustained typing happens; slowGen
+        // publishes before manual build finishes -> older manual build must not
+        // overwrite the newer preview.
+        var duringBuild = EmbeddedPreviewLedger()
+        duringBuild.noteEdit() // rev 1
+        duringBuild.noteFinalBuildStarted() // pendingFloor = 1
+        duringBuild.noteEdit() // rev 2
+        let inFlight = send(&duringBuild, dirty: 2)
+        for i in 3...UInt64(EmbeddedPreviewLedger.historyLimit + 10) {
+            duringBuild.noteEdit()
+            _ = send(&duringBuild, dirty: i)
+        }
+        XCTAssertNil(duringBuild.update(inFlight))
+        XCTAssertEqual(duringBuild.accept(seq: 1, generation: inFlight, complete: true), .display(releasing: nil))
+        XCTAssertEqual(duringBuild.displayed?.revision, 2)
+        XCTAssertEqual(duringBuild.noteFinalBuildPublished(), .keepPreview)
+
+        // Case 3: manual build publishes before slowGen arrives -> slowGen still
+        // carries rev 2 > finalFloor 1 and must display.
+        var afterBuild = EmbeddedPreviewLedger()
+        afterBuild.noteEdit() // rev 1
+        afterBuild.noteFinalBuildStarted()
+        afterBuild.noteEdit() // rev 2
+        let latePostEdit = send(&afterBuild, dirty: 2)
+        for i in 3...UInt64(EmbeddedPreviewLedger.historyLimit + 10) {
+            afterBuild.noteEdit()
+            _ = send(&afterBuild, dirty: i)
+        }
+        XCTAssertEqual(afterBuild.noteFinalBuildPublished(), .showFinal(releasing: nil))
+        XCTAssertNil(afterBuild.update(latePostEdit))
+        XCTAssertEqual(afterBuild.accept(seq: 1, generation: latePostEdit, complete: true), .display(releasing: nil))
+        XCTAssertEqual(afterBuild.displayed?.revision, 2)
+    }
 }

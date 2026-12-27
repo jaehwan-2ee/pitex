@@ -137,4 +137,43 @@ final class WorkspaceTransferRegressionTests: XCTestCase {
         ) { _ in .replace }
         XCTAssertEqual(dupPlan.items.map(\.sourcePath), ["a/x.tex"])
     }
+
+    /// R14M-06: case-differing Replace on APFS (moving `a/Foo.tex` over open `b/foo.tex`,
+    /// or replacing a folder with different letter case) must match the open document's path.
+    func testPathCoverageMatchesCaseAndUnicodeEquivalenceAndDirectoryPrefixes() {
+        let transferPlan = plan(
+            [WorkspaceTransferSource(sourcePath: "a/Foo.tex", name: "Foo.tex", isDirectory: false)],
+            into: "b",
+            existing: ["foo.tex"],
+            caseInsensitive: true,
+            choice: .replace
+        )
+        XCTAssertEqual(transferPlan.items.count, 1)
+        let replaceDest = transferPlan.items[0].destinationPath
+        XCTAssertEqual(replaceDest, "b/Foo.tex")
+        XCTAssertTrue(transferPlan.items[0].replacesExisting)
+
+        XCTAssertTrue(WorkspacePathRules.isPath("b/foo.tex", coveredBy: [replaceDest], caseInsensitive: true))
+        XCTAssertFalse(WorkspacePathRules.isPath("b/foo.tex", coveredBy: [replaceDest], caseInsensitive: false))
+        XCTAssertTrue(WorkspacePathRules.isPath("b/Foo.tex", coveredBy: [replaceDest], caseInsensitive: false))
+
+        // Directory prefix containment across case differences and trailing slashes.
+        XCTAssertTrue(WorkspacePathRules.isPath("b/sub/nested/ch1.tex", coveredBy: ["b/Sub"], caseInsensitive: true))
+        XCTAssertTrue(WorkspacePathRules.isPath("b/Sub/ch1.tex", coveredBy: ["B/sub/"], caseInsensitive: true))
+        XCTAssertFalse(WorkspacePathRules.isPath("b/sub/nested/ch1.tex", coveredBy: ["b/Sub"], caseInsensitive: false))
+        XCTAssertFalse(WorkspacePathRules.isPath("b/sub2/ch1.tex", coveredBy: ["b/Sub"], caseInsensitive: true))
+        XCTAssertFalse(WorkspacePathRules.isPath("a/Foo.tex", coveredBy: [replaceDest], caseInsensitive: true))
+
+        // Unicode canonical equivalence (NFC vs NFD) and clean component normalization.
+        let nfc = "b/caf\u{E9}.tex"
+        let nfd = "b/cafe\u{301}.tex"
+        XCTAssertTrue(WorkspacePathRules.isPath(nfc, coveredBy: [nfd], caseInsensitive: true))
+        XCTAssertTrue(WorkspacePathRules.isPath(nfc, coveredBy: [nfd], caseInsensitive: false))
+        XCTAssertTrue(WorkspacePathRules.isPath("caf\u{E9}/ch1.tex", coveredBy: ["cafe\u{301}"], caseInsensitive: false))
+        XCTAssertTrue(WorkspacePathRules.isPath("b/./foo.tex", coveredBy: ["b/Foo.tex"], caseInsensitive: true))
+
+        // Empty paths never match.
+        XCTAssertFalse(WorkspacePathRules.isPath("", coveredBy: ["b"], caseInsensitive: true))
+        XCTAssertFalse(WorkspacePathRules.isPath("b/foo.tex", coveredBy: [""], caseInsensitive: true))
+    }
 }

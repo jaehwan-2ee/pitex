@@ -15,8 +15,17 @@
 /// update its pre-save causes — never puts a preview over the final PDF;
 /// only an edit made after the build started (also while it runs) does.
 public struct EmbeddedPreviewLedger: Equatable, Sendable {
-    /// Sent updates remembered for floors and SyncTeX validation.
+    /// Sent updates remembered for SyncTeX validation.
     public static let historyLimit = 32
+    /// Compact revision spans retained separately from full source-map
+    /// snapshots so sustained typing never evicts an in-flight generation's
+    /// edit revision (R14M-52).
+    private static let revisionHistoryLimit = 4096
+
+    private struct RevisionSpan: Equatable, Sendable {
+        let startGeneration: UInt64
+        let revision: UInt64
+    }
 
     /// Source identity: absolute path → content hash.
     public typealias Sources = [String: UInt64]
@@ -67,6 +76,8 @@ public struct EmbeddedPreviewLedger: Equatable, Sendable {
     public private(set) var finalFloor: UInt64?
     private var pendingFloor: UInt64?
     private var history: [SentUpdate] = []
+    private var revisionSpans: [RevisionSpan] = []
+    private var firstGenerationAboveFinalFloor: UInt64?
 
     public init() {}
 
@@ -81,13 +92,39 @@ public struct EmbeddedPreviewLedger: Equatable, Sendable {
     /// business: a queued update may be replaced before it is written.)
     public mutating func recordUpdate(sources: Sources, revision: UInt64) -> UInt64 {
         generation += 1
-        history.append(SentUpdate(generation: generation, revision: min(revision, editRevision), sources: sources))
+        let clamped = min(revision, editRevision)
+        history.append(SentUpdate(generation: generation, revision: clamped, sources: sources))
         if history.count > Self.historyLimit { history.removeFirst(history.count - Self.historyLimit) }
+        if revisionSpans.last?.revision != clamped {
+            revisionSpans.append(RevisionSpan(startGeneration: generation, revision: clamped))
+            if revisionSpans.count > Self.revisionHistoryLimit {
+                revisionSpans.removeFirst(revisionSpans.count - Self.revisionHistoryLimit)
+            }
+        }
+        if let floor = finalFloor, clamped > floor, firstGenerationAboveFinalFloor == nil {
+            firstGenerationAboveFinalFloor = generation
+        }
         return generation
     }
 
     public func update(_ generation: UInt64) -> SentUpdate? {
         history.last { $0.generation == generation }
+    }
+
+    private func recordedRevision(for generation: UInt64) -> UInt64? {
+        if let exact = update(generation) { return exact.revision }
+        guard let first = revisionSpans.first, generation >= first.startGeneration else { return nil }
+        var low = 0
+        var high = revisionSpans.count
+        while low + 1 < high {
+            let mid = low + (high - low) / 2
+            if revisionSpans[mid].startGeneration <= generation {
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        return revisionSpans[low].revision
     }
 
     /// Display rule: newer seq, not an older generation than the display,
@@ -98,10 +135,17 @@ public struct EmbeddedPreviewLedger: Equatable, Sendable {
         if let current = displayed, seq <= current.seq || generation < current.generation {
             return .stale
         }
-        let revision = update(generation)?.revision
-        if let floor = finalFloor, (revision ?? 0) <= floor { return .belowFinalFloor }
+        let revision: UInt64
+        if let known = recordedRevision(for: generation) {
+            revision = known
+        } else if let floor = finalFloor, let firstAbove = firstGenerationAboveFinalFloor, generation >= firstAbove {
+            revision = floor + 1
+        } else {
+            revision = 0
+        }
+        if let floor = finalFloor, revision <= floor { return .belowFinalFloor }
         let previous = displayed?.seq
-        displayed = Displayed(seq: seq, generation: generation, revision: revision ?? 0, complete: complete)
+        displayed = Displayed(seq: seq, generation: generation, revision: revision, complete: complete)
         return .display(releasing: previous)
     }
 
@@ -125,7 +169,12 @@ public struct EmbeddedPreviewLedger: Equatable, Sendable {
     public mutating func noteFinalBuildPublished() -> FinalOutcome {
         let floor = pendingFloor ?? editRevision
         pendingFloor = nil
-        finalFloor = max(finalFloor ?? floor, floor)
+        let previousFloor = finalFloor
+        let newFloor = max(finalFloor ?? floor, floor)
+        finalFloor = newFloor
+        if previousFloor != newFloor {
+            firstGenerationAboveFinalFloor = revisionSpans.first { $0.revision > newFloor }?.startGeneration
+        }
         guard let current = displayed else { return .showFinal(releasing: nil) }
         if current.revision > floor { return .keepPreview }
         displayed = nil
@@ -137,6 +186,8 @@ public struct EmbeddedPreviewLedger: Equatable, Sendable {
     /// wins over previews without newer edits).
     public mutating func resetSession() {
         history = []
+        revisionSpans = []
+        firstGenerationAboveFinalFloor = nil
         displayed = nil
     }
 

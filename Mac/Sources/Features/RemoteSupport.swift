@@ -221,6 +221,14 @@ extension WorkspaceModel {
         do {
             let report = try await pushRemoteReport(only: [path]).get()
             try await current.sync.verifySavedAs(path, text: text, report: report)
+        } catch let error as SSHError {
+            guard remote?.instanceID == current.instanceID else { return }
+            if case .remote(status: 2, _) = error {
+                remote?.status = .synced
+            } else {
+                remote?.status = .offline(error.localizedDescription)
+            }
+            showRemoteSaveFailure(error.localizedDescription)
         } catch {
             guard remote?.instanceID == current.instanceID else { return }
             remote?.status = .offline(error.localizedDescription)

@@ -1,15 +1,22 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// A Git subprocess result, shared by `GitSupport`, the portable reader, and native shells.
 public struct GitCommandResult: Sendable {
     public var code: Int32
     public var stdout: String
     public var stderr: String
+    public var truncated: Bool
 
-    public init(code: Int32, stdout: String, stderr: String = "") {
+    public init(code: Int32, stdout: String, stderr: String = "", truncated: Bool = false) {
         self.code = code
         self.stdout = stdout
         self.stderr = stderr
+        self.truncated = truncated
     }
 
     public var errorText: String {
@@ -39,7 +46,7 @@ public enum GitChangeKind: String, Codable, Sendable {
 }
 
 /// A changed path, staged or unstaged (`originalPath` only for renames/copies).
-public struct GitChange: Sendable, Equatable {
+public struct GitChange: Sendable, Equatable, Identifiable {
     public let path: String
     public let originalPath: String?
     public let kind: GitChangeKind
@@ -50,6 +57,20 @@ public struct GitChange: Sendable, Equatable {
         self.originalPath = originalPath
         self.kind = kind
         self.staged = staged
+    }
+
+    /// Byte-exact row identity for UI lists (Swift String hashing folds
+    /// canonical equivalents such as NFC and NFD).
+    public var id: Data {
+        var bytes = Data()
+        bytes.reserveCapacity(path.utf8.count + (originalPath?.utf8.count ?? 0) + 2)
+        bytes.append(staged ? 1 : 0)
+        bytes.append(contentsOf: path.utf8)
+        if let originalPath {
+            bytes.append(0)
+            bytes.append(contentsOf: originalPath.utf8)
+        }
+        return bytes
     }
 
     // Git stores path bytes. Swift String equality folds canonical equivalents.
@@ -90,13 +111,20 @@ public struct GitCommit: Sendable, Equatable {
 }
 
 /// A changed path inside one commit (`git show --name-status`).
-public struct GitCommitFile: Sendable, Equatable {
+public struct GitCommitFile: Sendable, Equatable, Identifiable {
     public let path: String
     public let kind: GitChangeKind
 
     public init(path: String, kind: GitChangeKind) {
         self.path = path
         self.kind = kind
+    }
+
+    /// Byte-exact path identity for UI lists.
+    public var id: Data { Data(path.utf8) }
+
+    public static func == (lhs: GitCommitFile, rhs: GitCommitFile) -> Bool {
+        lhs.kind == rhs.kind && lhs.path.utf8.elementsEqual(rhs.path.utf8)
     }
 }
 
@@ -186,31 +214,59 @@ public struct GitStatus: Sendable, Equatable {
     public let repoName: String
     /// Current branch, or the short hash when HEAD is detached.
     public let branch: String
+    /// Current HEAD object ID, or `nil` when HEAD is unborn.
+    public var headOid: String?
     public let upstream: String?
     public let ahead: Int
     public let behind: Int
     public let staged: [GitChange]
     public let unstaged: [GitChange]
+    /// Raw UTF-8 path bytes -> staged mode/OID/status digest for committable
+    /// staged entries (excluding non-conflicted `.pitex-live` paths).
+    public var stagedHashes: [Data: String]
 
     public init(
         root: String,
         repoName: String,
         branch: String,
+        headOid: String? = nil,
         upstream: String?,
         ahead: Int,
         behind: Int,
         staged: [GitChange],
-        unstaged: [GitChange]
+        unstaged: [GitChange],
+        stagedHashes: [Data: String] = [:]
     ) {
         self.root = root
         self.repoName = repoName
         self.branch = branch
+        self.headOid = headOid
         self.upstream = upstream
         self.ahead = ahead
         self.behind = behind
         self.staged = staged
         self.unstaged = unstaged
+        self.stagedHashes = stagedHashes
     }
+
+    public static func == (lhs: GitStatus, rhs: GitStatus) -> Bool {
+        lhs.root.utf8.elementsEqual(rhs.root.utf8)
+            && lhs.repoName.utf8.elementsEqual(rhs.repoName.utf8)
+            && lhs.branch.utf8.elementsEqual(rhs.branch.utf8)
+            && lhs.headOid == rhs.headOid
+            && lhs.upstream.map { Array($0.utf8) } == rhs.upstream.map { Array($0.utf8) }
+            && lhs.ahead == rhs.ahead
+            && lhs.behind == rhs.behind
+            && lhs.staged == rhs.staged
+            && lhs.unstaged == rhs.unstaged
+            && lhs.stagedHashes == rhs.stagedHashes
+    }
+}
+
+/// Outcome of capturing a Changes row snapshot before Discard confirmation.
+public enum GitRowSnapshotOutcome: Sendable, Equatable {
+    case ok(String)
+    case failed(String)
 }
 
 private func isLiveOutputPath(_ path: String) -> Bool {
@@ -292,6 +348,50 @@ public enum GitSupport {
             return ref.hasPrefix("refs/heads/") ? String(ref.dropFirst(11)) : nil
         }
         return (branches, refs.joined(separator: "\n"))
+    }
+
+    /// Extracts the `HEAD` object ID from `referencesArgs` (`git show-ref --head`),
+    /// or `nil` when HEAD is unborn (initial repository or orphan branch).
+    public static func parseHeadOid(fromReferences raw: String) -> String? {
+        for line in splitLF(raw) {
+            guard let separator = line.firstIndex(of: " ") else { continue }
+            if line[line.index(after: separator)...] == "HEAD" {
+                let oid = String(line[..<separator])
+                return oid.isEmpty ? nil : oid
+            }
+        }
+        return nil
+    }
+
+    /// Raw NUL-delimited staged diff with full blob OIDs and modes, used to
+    /// detect same-path staged content/mode replacements between review and Commit.
+    public static let stagedHashesArgs = [
+        "--no-optional-locks", "diff", "--cached", "--raw", "-z",
+        "--no-color", "--no-renames", "--no-abbrev", "--no-ext-diff",
+    ]
+
+    /// Parses `stagedHashesArgs` into raw UTF-8 path bytes -> staged mode/OID/status,
+    /// ignoring non-conflicted `.pitex-live` paths (untracked before commit).
+    public static func parseStagedHashes(_ raw: String) -> [Data: String] {
+        var hashes: [Data: String] = [:]
+        var fields = raw.utf8.split(separator: 0).makeIterator()
+        while let metaBytes = fields.next() {
+            guard metaBytes.first == 0x3A else { continue }
+            guard let firstPathBytes = fields.next(), !firstPathBytes.isEmpty else { break }
+            let meta = String(decoding: metaBytes.dropFirst(), as: UTF8.self)
+            let parts = meta.split(separator: " ")
+            guard parts.count >= 5 else { continue }
+            let status = parts[4]
+            var pathBytes = firstPathBytes
+            if status.first == "R" || status.first == "C" {
+                guard let destination = fields.next(), !destination.isEmpty else { break }
+                pathBytes = destination
+            }
+            let path = String(decoding: pathBytes, as: UTF8.self)
+            if status != "U", isLiveOutputPath(path) { continue }
+            hashes[Data(pathBytes)] = "\(parts[1]) \(parts[3]) \(status)"
+        }
+        return hashes
     }
     /// For every `log` and `show` whose output Pitex reads: `log.showSignature`
     /// puts the check of a signed commit in front of it (R12M-38).
@@ -428,7 +528,16 @@ public enum GitSupport {
                 }
             }
         }
-        return shown.hasCommittableStagedChanges != now.hasCommittableStagedChanges || scope(shown) != scope(now)
+        guard shown.branch.utf8.elementsEqual(now.branch.utf8),
+              shown.headOid == now.headOid,
+              shown.hasCommittableStagedChanges == now.hasCommittableStagedChanges,
+              scope(shown) == scope(now) else {
+            return true
+        }
+        if shown.hasCommittableStagedChanges {
+            return shown.stagedHashes != now.stagedHashes
+        }
+        return false
     }
     public static let commitScopeChangedMessage =
         "Cannot commit: the pending changes changed after the list was shown. Review the list and try again."
@@ -484,10 +593,14 @@ public enum GitSupport {
     /// `-f` refuses to overwrite a file or directory created at that name since.
     /// shortcut: that refusal also hits a case-only rename on a
     /// case-insensitive disk; compare the names if users report it.
-    /// True when Discard removes a never-committed file from disk (untracked
-    /// or intent-to-add ` A` / ` R`), so confirmation prompts use the delete wording.
+    /// True when Discard removes a never-committed file from disk (untracked,
+    /// intent-to-add ` A` / ` R`, or staged `A ` / `C ` unlinked via `git rm -f`),
+    /// so confirmation prompts use the delete wording.
     public static func discardDeletesFile(_ change: GitChange) -> Bool {
-        change.kind == .untracked || (!change.staged && (change.kind == .added || change.kind == .renamed))
+        change.kind == .untracked
+            || change.kind == .added
+            || (change.staged && change.kind == .copied)
+            || (!change.staged && change.kind == .renamed)
     }
 
     public static func discardSteps(_ change: GitChange) -> [[String]] {
@@ -540,15 +653,17 @@ public enum GitSupport {
         ["ls-files", "--stage", "-z", "--"]
             + [change.originalPath, change.path].compactMap { $0 }.map(literalPathspec)
     }
-    /// Worktree files listed by `snapshotStatusArgs` whose contents should be
-    /// hashed with `hashObjectArgs`. Excludes deleted files, nested repo dirs,
-    /// and gitlink/submodule entries (mode 160000 in `indexOutput`).
+    /// Worktree entries listed by `snapshotStatusArgs` to fingerprint for a Discard
+    /// confirmation snapshot (`rowSnapshot` inspects each entry with `lstat` /
+    /// `readlink` before calling `hashObjectArgs` on regular files). Excludes
+    /// deleted files, nested repo dirs, and gitlink/submodule entries (mode
+    /// 160000 in `indexOutput`).
     public static func snapshotFiles(_ statusOutput: String, indexOutput: String = "") -> [String] {
-        var gitlinks: Set<String> = []
+        var gitlinks: Set<Data> = []
         for field in indexOutput.utf8.split(separator: 0) {
             let line = String(decoding: field, as: UTF8.self)
             if line.hasPrefix("160000 "), let tab = line.firstIndex(of: "\t") {
-                gitlinks.insert(String(line[line.index(after: tab)...]))
+                gitlinks.insert(Data(line[line.index(after: tab)...].utf8))
             }
         }
         var files: [String] = []
@@ -560,12 +675,13 @@ public enum GitSupport {
                   xByte < 128, yByte < 128 else { continue }
             let x = Character(UnicodeScalar(xByte))
             let y = Character(UnicodeScalar(yByte))
-            let path = String(decoding: field.dropFirst(3), as: UTF8.self)
+            let pathBytes = field.dropFirst(3)
+            let path = String(decoding: pathBytes, as: UTF8.self)
             if x == "R" || x == "C" || y == "R" || y == "C" {
                 _ = fields.next()
             }
             let absent = (y == "D" && x != "U") || (x == "D" && y == " ")
-            if !absent, !path.isEmpty, !path.hasSuffix("/"), !gitlinks.contains(path) {
+            if !absent, !path.isEmpty, !path.hasSuffix("/"), !gitlinks.contains(Data(pathBytes)) {
                 files.append(path)
             }
         }
@@ -573,6 +689,115 @@ public enum GitSupport {
     }
     public static func hashObjectArgs(_ files: [String]) -> [String] {
         ["hash-object", "--no-filters", "--"] + files
+    }
+    /// Snapshots remote worktree entries via a one-shot git alias that checks
+    /// `[ -L ]` + `readlink` before `git hash-object` so broken symlinks,
+    /// directory symlinks, and FIFOs never fail or block.
+    public static func remoteSnapshotArgs(_ files: [String]) -> [String] {
+        let alias =
+            #"alias.pitex-snapshot=!f() { shift; for p in "$@"; do q=$p; case $p in -*) q="./$p" ;; esac; "#
+            + #"if [ -L "$q" ]; then t=$(readlink "$q" 2>/dev/null && printf x) || exit 4; printf 'L:%s\0' "${t%x}"; "#
+            + #"elif [ -f "$q" ]; then h=$(git hash-object --no-filters -- "$p") || exit 5; printf 'F:%s\0' "$h"; "#
+            + #"elif [ -d "$q" ]; then printf 'D\0'; "#
+            + #"elif [ -e "$q" ]; then printf 'S\0'; "#
+            + #"else exit 6; fi; done; }; f"#
+        // `--` first: git treats an alias's first argument `--help` as a help request.
+        return ["-c", alias, "pitex-snapshot", "--"] + files
+    }
+    /// Captures status, index entries, and worktree blob/symlink fingerprints for
+    /// a Changes row so Discard refuses if anything under the row changed since
+    /// the confirmation opened. Inspects entries without following symlinks and
+    /// never invokes `git hash-object` on symlinks, directories, or FIFOs.
+    public static func rowSnapshot(
+        _ change: GitChange,
+        in root: URL,
+        isRemote: Bool,
+        run: (_ arguments: [String]) async -> GitCommandResult
+    ) async -> GitRowSnapshotOutcome {
+        let status = await run(snapshotStatusArgs(change))
+        guard status.code == 0 else { return .failed(status.errorText) }
+        let index = await run(snapshotIndexArgs(change))
+        guard index.code == 0 else { return .failed(index.errorText) }
+        var snapshot = index.stdout + "\0\0" + status.stdout
+        let files = snapshotFiles(status.stdout, indexOutput: index.stdout)
+        if isRemote {
+            var offset = 0
+            while offset < files.count {
+                guard !Task.isCancelled else { return .failed("Git request cancelled") }
+                let end = min(offset + 200, files.count)
+                let chunk = Array(files[offset ..< end])
+                let hashed = await run(remoteSnapshotArgs(chunk))
+                guard hashed.code == 0 else {
+                    let detail = hashed.errorText
+                    return .failed(detail.isEmpty ? "Remote snapshot failed with status \(hashed.code)" : detail)
+                }
+                snapshot += "\0\0" + hashed.stdout
+                offset = end
+            }
+            return .ok(snapshot)
+        }
+        var regularFiles: [String] = []
+        var nonRegularEntries: [String] = []
+        let rootPath = root.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        for file in files {
+            guard !Task.isCancelled else { return .failed("Git request cancelled") }
+            let fullPath = prefix + file
+            var info = stat()
+            guard lstat(fullPath, &info) == 0 else {
+                return .failed("\(file): \(String(cString: strerror(errno)))")
+            }
+            switch info.st_mode & S_IFMT {
+            case S_IFLNK:
+                guard let target = readlinkBytes(atPath: fullPath) else {
+                    return .failed("\(file): \(String(cString: strerror(errno)))")
+                }
+                nonRegularEntries.append("L:\(file)\0\(hexString(target))")
+            case S_IFREG:
+                regularFiles.append(file)
+            case S_IFDIR:
+                nonRegularEntries.append("D:\(file)")
+            default:
+                nonRegularEntries.append("S:\(file)\0\(info.st_mode & S_IFMT):\(info.st_dev):\(info.st_ino)")
+            }
+        }
+        if !nonRegularEntries.isEmpty {
+            snapshot += "\0\0" + nonRegularEntries.joined(separator: "\0")
+        }
+        var offset = 0
+        while offset < regularFiles.count {
+            guard !Task.isCancelled else { return .failed("Git request cancelled") }
+            let end = min(offset + 200, regularFiles.count)
+            let chunk = Array(regularFiles[offset ..< end])
+            let hashed = await run(hashObjectArgs(chunk))
+            guard hashed.code == 0 else { return .failed(hashed.errorText) }
+            snapshot += "\0\0F\0" + chunk.joined(separator: "\0") + "\0\0" + hashed.stdout
+            offset = end
+        }
+        return .ok(snapshot)
+    }
+    private static func readlinkBytes(atPath path: String) -> [UInt8]? {
+        var capacity = 1024
+        while capacity <= 65_536 {
+            var buffer = [CChar](repeating: 0, count: capacity)
+            let count = readlink(path, &buffer, capacity)
+            if count < 0 { return nil }
+            if count < capacity {
+                return buffer[0 ..< count].map { UInt8(bitPattern: $0) }
+            }
+            capacity *= 2
+        }
+        return nil
+    }
+    private static func hexString(_ bytes: [UInt8]) -> String {
+        let digits: [UInt8] = Array("0123456789abcdef".utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count * 2)
+        for byte in bytes {
+            out.append(digits[Int(byte >> 4)])
+            out.append(digits[Int(byte & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
     }
     public static func rowChangedSincePromptMessage(_ path: String) -> String {
         "Cannot discard '\(path)': it changed after the confirmation opened. Check the list again; nothing was changed."
@@ -672,8 +897,12 @@ public enum GitSupport {
 
     /// Decodes at most `maxBytes` of UTF-8 diff data, trimming back to the last
     /// complete line boundary when truncated.
-    public static func truncateUTF8ToLineBoundary(_ data: Data, maxBytes: Int) -> (text: String, truncated: Bool) {
-        guard data.count > maxBytes else {
+    public static func truncateUTF8ToLineBoundary(
+        _ data: Data,
+        maxBytes: Int,
+        alreadyTruncated: Bool = false
+    ) -> (text: String, truncated: Bool) {
+        guard data.count > maxBytes || alreadyTruncated else {
             return (String(decoding: data, as: UTF8.self), false)
         }
         let prefix = data.prefix(maxBytes)
@@ -681,6 +910,31 @@ public enum GitSupport {
             return (String(decoding: prefix[...lastNL], as: UTF8.self), true)
         }
         return (String(decoding: prefix, as: UTF8.self), true)
+    }
+
+    /// Finalizes a bounded-stdout Git command result (`runBounded` on SSH).
+    /// A truncated transport read is trimmed to the last complete line and
+    /// treated as exit 0 even when a login banner reduced `stdout` below
+    /// `maxBytes`.
+    public static func boundedCommandResult(
+        _ result: GitCommandResult,
+        maxBytes: Int
+    ) -> (result: GitCommandResult, truncated: Bool) {
+        let (text, lineTruncated) = truncateUTF8ToLineBoundary(
+            Data(result.stdout.utf8),
+            maxBytes: maxBytes,
+            alreadyTruncated: result.truncated
+        )
+        let truncated = result.truncated || lineTruncated
+        return (
+            GitCommandResult(
+                code: truncated ? 0 : result.code,
+                stdout: text,
+                stderr: result.stderr,
+                truncated: truncated
+            ),
+            truncated
+        )
     }
 
     /// Lists untracked files inside an untracked folder row (`dir/`).
@@ -1203,7 +1457,12 @@ public enum GitSupport {
     /// `git status --porcelain=v1 -z --branch` output → status fields.
     /// In `-z` format each record is `XY path\0`; renames/copies append the
     /// source path as the following bare field.
-    public static func parseStatus(_ raw: String, root: String) -> GitStatus {
+    public static func parseStatus(
+        _ raw: String,
+        root: String,
+        headOid: String? = nil,
+        stagedHashes: [Data: String] = [:]
+    ) -> GitStatus {
         var branch = ""
         var upstream: String?
         var ahead = 0
@@ -1252,11 +1511,13 @@ public enum GitSupport {
             root: root,
             repoName: repoName,
             branch: branch,
+            headOid: headOid,
             upstream: upstream,
             ahead: ahead,
             behind: behind,
             staged: staged,
-            unstaged: unstaged
+            unstaged: unstaged,
+            stagedHashes: stagedHashes
         )
     }
 

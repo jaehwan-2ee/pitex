@@ -65,15 +65,59 @@ public struct BuildIssueRecord: Hashable, Codable, Sendable {
 }
 
 public struct BuildLogParser: Sendable {
+    /// Splits UTF-8 text on LF (`0x0A`), trimming a single trailing CR (`0x0D`)
+    /// from each line so CRLF logs filter like LF logs even when a chunk ends
+    /// between `\r` and `\n`.
+    private static func utf8Lines(in text: Substring) -> (complete: [Substring], partial: Substring, partialUTF8Count: Int) {
+        let utf8 = text.utf8
+        var complete: [Substring] = []
+        var start = utf8.startIndex
+        var cursor = start
+        while cursor < utf8.endIndex {
+            if utf8[cursor] == 0x0A {
+                let lineEnd = cursor > start && utf8[utf8.index(before: cursor)] == 0x0D
+                    ? utf8.index(before: cursor)
+                    : cursor
+                complete.append(Substring(utf8[start..<lineEnd]))
+                cursor = utf8.index(after: cursor)
+                start = cursor
+            } else {
+                cursor = utf8.index(after: cursor)
+            }
+        }
+        let rawPartial = utf8[start..<utf8.endIndex]
+        let partialEnd = utf8.endIndex > start && utf8[utf8.index(before: utf8.endIndex)] == 0x0D
+            ? utf8.index(before: utf8.endIndex)
+            : utf8.endIndex
+        return (complete, Substring(utf8[start..<partialEnd]), rawPartial.count)
+    }
+
+    /// Byte-level prefix check so a streaming CRLF log whose previous chunk
+    /// ended with `\r` still matches when the next chunk appends `\n`.
+    private static func hasUTF8Prefix(_ prefix: String, in text: String) -> Bool {
+        let matched = text.utf8.withContiguousStorageIfAvailable { full in
+            prefix.utf8.withContiguousStorageIfAvailable { head in
+                full.count >= head.count && (head.isEmpty || memcmp(full.baseAddress!, head.baseAddress!, head.count) == 0)
+            }
+        } ?? nil
+        return matched ?? (text.utf8.count >= prefix.utf8.count && text.utf8.starts(with: prefix.utf8))
+    }
+
     /// The Build Log's filter field: the lines of `log` holding `query`,
     /// ignoring case, or the whole log for an empty query. Ported to
     /// `filter_build_log` in pitex-shell.
     public static func lines(of log: String, matching query: String) -> String {
         guard !query.isEmpty else { return log }
         let needle = query.lowercased()
-        return log.split(separator: "\n", omittingEmptySubsequences: false)
-            .filter { $0.lowercased().contains(needle) }
-            .joined(separator: "\n")
+        let split = utf8Lines(in: log[...])
+        var matches: [Substring] = []
+        for line in split.complete where line.lowercased().contains(needle) {
+            matches.append(line)
+        }
+        if split.partial.lowercased().contains(needle) {
+            matches.append(split.partial)
+        }
+        return matches.joined(separator: "\n")
     }
 
     /// `lines(of:matching:)` for a log that keeps growing: when the next log
@@ -91,8 +135,10 @@ public struct BuildLogParser: Sendable {
 
         public mutating func lines(of next: String, matching nextQuery: String) -> String {
             guard !nextQuery.isEmpty else { return next }
-            if nextQuery == query, next == log { return result }
-            if nextQuery != query || !next.hasPrefix(log) {
+            if nextQuery == query, next.utf8.count == log.utf8.count, BuildLogParser.hasUTF8Prefix(log, in: next) {
+                return result
+            }
+            if nextQuery != query || !BuildLogParser.hasUTF8Prefix(log, in: next) {
                 settled = ""
                 settledEnd = 0
             }
@@ -101,14 +147,13 @@ public struct BuildLogParser: Sendable {
             let needle = nextQuery.lowercased()
             let utf8 = next.utf8
             let pending = Substring(utf8[utf8.index(utf8.startIndex, offsetBy: settledEnd)...])
-            var lines = pending.split(separator: "\n", omittingEmptySubsequences: false)
-            let partial = lines.removeLast()
-            for line in lines where line.lowercased().contains(needle) {
+            let split = BuildLogParser.utf8Lines(in: pending)
+            for line in split.complete where line.lowercased().contains(needle) {
                 settled += settled.isEmpty ? String(line) : "\n" + line
             }
-            settledEnd = utf8.count - partial.utf8.count
-            if partial.lowercased().contains(needle) {
-                result = settled.isEmpty ? String(partial) : settled + "\n" + partial
+            settledEnd = utf8.count - split.partialUTF8Count
+            if split.partial.lowercased().contains(needle) {
+                result = settled.isEmpty ? String(split.partial) : settled + "\n" + split.partial
             } else {
                 result = settled
             }
@@ -769,9 +814,14 @@ struct LogDirectory: Sendable {
     private(set) var current: URL
 
     private let fixed: Bool
+    /// Set only when `Latexmk: Changing directory to` reported an absolute path
+    /// inside `projectRoot`; a relative directory change never reveals where an
+    /// unscoped shell command started (R14M-04).
+    private var absoluteChange = false
     /// A direct command has a known working directory. A shell can change
-    /// folders silently unless the tool itself reports the change.
-    var isKnown: Bool { fixed || current != launch }
+    /// folders silently unless the tool itself reports an absolute path inside
+    /// the project.
+    var isKnown: Bool { fixed || absoluteChange }
 
     init(projectRoot: URL, current: URL, launch: URL? = nil, fixed: Bool = true) {
         self.fixed = fixed
@@ -789,13 +839,36 @@ struct LogDirectory: Sendable {
         guard line.hasPrefix("Latexmk: ") else { return }
         let change = "Latexmk: Changing directory to "
         if line.hasPrefix(change) {
-            let path = String(line.dropFirst(change.count).dropFirst().dropLast())
+            let quoted = line.dropFirst(change.count)
+            guard quoted.count >= 2 else { return }
+            let path = String(quoted.dropFirst().dropLast())
             current = launch
+            absoluteChange = false
             let folder = url(for: path)
+            if !path.hasPrefix("/") {
+                current = folder
+                return
+            }
             // A full path outside the project is one on an SSH device.
-            if !path.hasPrefix("/") || (folder.path + "/").hasPrefix(projectRoot.path + "/") { current = folder }
+            let rootPrefix = projectRoot.path == "/" ? "/" : projectRoot.path + "/"
+            if folder.path == projectRoot.path || folder.path.hasPrefix(rootPrefix) {
+                current = folder
+                absoluteChange = true
+            } else {
+                let resolvedFolder = folder.resolvingSymlinksInPath().standardizedFileURL
+                let resolvedRoot = projectRoot.resolvingSymlinksInPath().standardizedFileURL
+                let resolvedPrefix = resolvedRoot.path == "/" ? "/" : resolvedRoot.path + "/"
+                if resolvedFolder.path == resolvedRoot.path || resolvedFolder.path.hasPrefix(resolvedPrefix) {
+                    current = resolvedFolder
+                    absoluteChange = true
+                }
+            }
         } else if line.hasPrefix("Latexmk: Undoing directory change") {
             current = launch
+            absoluteChange = false
+        } else if line.hasPrefix("Latexmk: This is Latexmk") {
+            absoluteChange = false
+            if !fixed { current = launch }
         }
     }
 }
