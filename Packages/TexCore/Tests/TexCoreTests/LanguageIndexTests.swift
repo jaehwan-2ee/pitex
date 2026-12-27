@@ -737,4 +737,22 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertTrue(snapCustom.references.isEmpty)
         XCTAssertTrue(try ProjectLanguageIndex(snapshots: [snapCustom]).diagnostics.isEmpty)
     }
+
+    /// R16M-04: `\unless` turns the test around, and a macro after the second number can add
+    /// digits to it: neither has a static result, so both branches stay.
+    func testUnlessAndAMacroAfterTheNumberKeepBothBranches() throws {
+        func hidden(_ test: String) throws -> [String] {
+            let source = test + "\n\\input{yes}\\else\\input{no}\\fi\n"
+            let bytes = Array(source.utf8)
+            return try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source)
+                .inactiveBranches.map { String(decoding: bytes[$0], as: UTF8.self) }
+        }
+        for test in [#"\unless\ifnum1=1"#, #"\unless \iffalse"#, #"\ifnum10=1\zero\relax"#] {
+            XCTAssertEqual(try hidden(test), [], test)
+        }
+        for test in [#"\ifnum1=1"#, #"\ifnum1=1\relax"#] {
+            XCTAssertEqual(try hidden(test), [#"\input{no}"#], test)
+        }
+        XCTAssertEqual(try hidden(#"\ifnum0=1"#), ["\n\\input{yes}"])
+    }
 }

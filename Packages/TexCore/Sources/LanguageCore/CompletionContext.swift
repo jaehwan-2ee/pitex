@@ -190,14 +190,17 @@ public enum CompletionContextDetector {
         func unit(_ index: Int) -> unichar? { index >= 0 && index < units.length ? units.character(at: index) : nil }
         // The nearest `{` or `[` before the caret that nothing closes.
         var open = caret
+        var closed = 0
         search: while true {
             open -= 1
             guard let current = unit(open) else { return nil }
             let escaped = unit(open - 1) == 92
             switch current {
             // A `where` clause guards only the pattern it follows.
-            case 123 where !escaped, 91 where !escaped: break search
-            case 125 where !escaped, 93 where !escaped: return nil
+            case 125 where !escaped: closed += 1
+            case 123 where !escaped && closed > 0: closed -= 1
+            case 123 where !escaped, 91 where !escaped && closed == 0: break search
+            case 93 where !escaped && closed == 0: return nil
             case 10 where unit(open - 1) == 10 || (unit(open - 1) == 13 && unit(open - 2) == 10): return nil
             default: break
             }
@@ -207,6 +210,11 @@ public enum CompletionContextDetector {
         if unit(open) == 91 {
             // Past this and any further optional argument, to the `}` of the key group.
             // LaTeX closes `[…]` at the first `]` outside `{…}` groups (nested `[` does not nest).
+            func commentEnd(_ start: Int) -> Int {
+                var i = start
+                while let u = unit(i), u != 10, u != 13 { i += 1 }
+                return i
+            }
             func nextClosingBracket(from start: Int) -> Int? {
                 var i = start
                 var braceDepth = 0
@@ -214,6 +222,10 @@ public enum CompletionContextDetector {
                     let u = units.character(at: i)
                     if u == 92 {
                         i += 2
+                        continue
+                    }
+                    if u == 37 {
+                        i = commentEnd(i)
                         continue
                     }
                     if u == 123 { braceDepth += 1 }
@@ -229,7 +241,7 @@ public enum CompletionContextDetector {
             while true {
                 guard let bracket = nextClosingBracket(from: target) else { return nil }
                 target = bracket + 1
-                while let u = unit(target), isWhitespace(u) { target += 1 }
+                while let u = unit(target), isWhitespace(u) || u == 37 { target = u == 37 ? commentEnd(target) : target + 1 }
                 if unit(target) == 91 {
                     target += 1
                     continue

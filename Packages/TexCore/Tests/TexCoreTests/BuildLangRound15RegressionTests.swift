@@ -76,6 +76,29 @@ final class BuildLangRound15RegressionTests: XCTestCase {
         XCTAssertEqual(rec.inputs, [expectedMain, expectedMacros])
     }
 
+    /// R16M-03: a `paper/paper` folder does not make the main file's own folder look nested; the
+    /// main source, which TeX opens first, tells where the run started.
+    func testTeXRecorderWithASameNamedFolderInsideTheMainFolder() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("r16m03-\(UUID().uuidString)")
+        let paper = root.appendingPathComponent("paper", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: paper.appendingPathComponent("paper"), withIntermediateDirectories: true)
+        let base = root.resolvingSymlinksInPath().standardizedFileURL.path
+        for (first, other, expected) in [
+            // `latexmk -cd paper/main.tex`: the run starts in the main's folder.
+            ("main.tex", "paper/chapter.tex", ["paper/main.tex", "paper/paper/chapter.tex"]),
+            ("./main.tex", "./paper/chapter.tex", ["paper/main.tex", "paper/paper/chapter.tex"]),
+            ("/srv/proj/paper/main.tex", "paper/chapter.tex", ["paper/main.tex", "paper/paper/chapter.tex"]),
+            // A project named `paper`, with its preamble format read before the main source.
+            ("fast.fmt\nINPUT paper/main.tex", "paper/chapter.tex", ["fast.fmt", "paper/chapter.tex", "paper/main.tex"]),
+        ] {
+            let fls = "PWD /srv/proj/paper\nINPUT /usr/share/texmf/article.cls\nINPUT \(first)\nINPUT \(other)\n"
+            let recorder = TeXRecorder(fls, workingDirectory: paper, projectRoot: root, onDevice: true)
+            let inside = recorder.inputs.filter { $0.hasPrefix(base + "/") }
+            XCTAssertEqual(inside.sorted(), expected.map { base + "/" + $0 }, first)
+        }
+    }
+
     // MARK: - R15M-65
 
     func testProjectSearchFreeSpacingClassesAndExpandingFoldScalars() throws {
@@ -244,6 +267,49 @@ final class BuildLangRound15RegressionTests: XCTestCase {
     }
 
     // MARK: - R15M-50
+
+    /// R16M-07: latexmk names the TeX rule that wrote `main.aux` or `main.bcf`, never "".
+    func testBibliographyProvenanceAcceptsTheTeXRuleAsProducer() throws {
+        for (ext, rule, producer) in [("aux", "bibtex", "pdflatex"), ("aux", "bibtex", "xelatex"), ("bcf", "biber", "lualatex")] {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("r16m07-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: root) }
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            func put(_ name: String, _ text: String) throws -> (URL, String) {
+                let url = root.appendingPathComponent(name)
+                try Data(text.utf8).write(to: url)
+                return (url, "\(text.utf8.count) \(BibliographyProvenance.md5Hex(Data(text.utf8)))")
+            }
+            let (main, mainSum) = try put("main.tex", "\\documentclass{article}\\begin{document}\\cite{k}\\end{document}\n")
+            let (bib, bibSum) = try put("refs.bib", "@article{k, title={T}}\n")
+            let (control, controlSum) = try put("main.\(ext)", "\\citation{k}\n")
+            let (bbl, bblSum) = try put("main.bbl", "\\begin{thebibliography}{1}\\bibitem{k}T\\end{thebibliography}\n")
+            _ = try put("main.fdb_latexmk", """
+            # Fdb version 4
+            ["\(rule) main"] 100 "main.\(ext)" "main.bbl" "main" 100 0
+              "main.\(ext)" 100 \(controlSum) "\(producer)"
+              "refs.bib" 100 \(bibSum) ""
+              (generated)
+              "main.bbl"
+              "main.blg"
+            ["\(producer)"] 200 "main.tex" "main.pdf" "main" 200 0
+              "main.\(ext)" 200 \(controlSum) "\(producer)"
+              "main.bbl" 100 \(bblSum) "\(rule) main"
+              "main.tex" 200 \(mainSum) ""
+              (generated)
+              "main.\(ext)"
+              "main.pdf"
+
+            """)
+            func isCurrent() -> Bool {
+                BibliographyProvenance.isBibliographyCurrent(bbl: bbl, main: main, root: root, sources: [main], bibInputs: [bib])
+            }
+            XCTAssertTrue(isCurrent(), "\(rule) under \(producer)")
+            // Other citations since then: the checksum still decides.
+            try Data("\\citation{other}\n".utf8).write(to: control)
+            XCTAssertFalse(isCurrent(), "\(rule) under \(producer)")
+        }
+    }
 
     func testBibliographyProvenanceCurrentInFdbLatexmk() throws {
         let fm = FileManager.default

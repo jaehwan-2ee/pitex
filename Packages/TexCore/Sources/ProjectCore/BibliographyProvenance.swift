@@ -175,11 +175,14 @@ public enum BibliographyProvenance {
         guard let bibRule = bibRules.first(where: { rule in
             var sawControlInput = false
             var matchedBibPaths = Set<String>()
-            for entry in rule.entries where entry.producer.isEmpty && !entry.md5.isEmpty {
+            for entry in rule.entries where !entry.md5.isEmpty {
                 let lower = entry.path.lowercased()
+                // latexmk names the TeX rule that wrote these, never "".
+                let control = lower.hasSuffix(".aux") || lower.hasSuffix(".bcf")
+                guard control || entry.producer.isEmpty else { continue }
                 if let local = resolveRecordedPath(entry.path) {
                     guard diskMD5(at: local) == entry.md5 else { return false }
-                    if lower.hasSuffix(".aux") || lower.hasSuffix(".bcf") { sawControlInput = true }
+                    if control { sawControlInput = true }
                     matchedBibPaths.insert(local.path)
                 } else if !entry.path.hasPrefix("/") {
                     // Relative input missing locally: cannot verify.
