@@ -7,7 +7,7 @@ mod synctex;
 use flate2::read::GzDecoder;
 use process_tree::ProcessTree;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
@@ -205,16 +205,7 @@ fn magic_program(source: &str) -> Option<String> {
     None
 }
 
-/// Existing files resolve through symlinks; new buffers use a lexical path
-/// inside the canonical project. Never let an override escape the snapshot.
-fn relative(root: &Path, supplied: &str) -> Result<PathBuf, String> {
-    let path = PathBuf::from(supplied);
-    let path = if path.is_absolute() {
-        path
-    } else {
-        root.join(path)
-    };
-    let path = canonical(&path).unwrap_or_else(|_| tex_path(path));
+fn relative_inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
     let rel = path
         .strip_prefix(root)
         .map_err(|_| "Override is outside the project".to_string())?;
@@ -226,6 +217,42 @@ fn relative(root: &Path, supplied: &str) -> Result<PathBuf, String> {
         return Err("Override must name a project file without parent traversal".into());
     }
     Ok(rel.to_path_buf())
+}
+
+/// Existing files resolve through symlinks; new buffers use a lexical path
+/// inside the canonical project. Never let an override escape the snapshot.
+/// Returns the canonical relative path and, when different, the validated
+/// lexical relative path so case-only renames retire the previous spelling.
+fn relative_aliases(root: &Path, supplied: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let path = PathBuf::from(supplied);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    };
+    let lexical = tex_path(path.clone());
+    let resolved = canonical(&path).unwrap_or_else(|_| lexical.clone());
+    let canonical_rel = relative_inside(root, &resolved)?;
+    let lexical_rel = relative_inside(root, &lexical)
+        .ok()
+        .filter(|rel| rel != &canonical_rel);
+    Ok((canonical_rel, lexical_rel))
+}
+
+fn fold_path(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+fn is_folded_alias(path: &Path, files: &HashSet<String>, dirs: &HashSet<String>) -> bool {
+    if !files.is_empty() && files.contains(&fold_path(path)) {
+        return true;
+    }
+    if !dirs.is_empty() {
+        return path
+            .ancestors()
+            .any(|ancestor| !ancestor.as_os_str().is_empty() && dirs.contains(&fold_path(ancestor)));
+    }
+    false
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -331,10 +358,11 @@ impl Session {
                     for file in files {
                         let path = file["path"].as_str().ok_or("file.path must be a string")?;
                         let text = file["text"].as_str().ok_or("file.text must be a string")?;
-                        replacements.push((relative(&self.cfg.root, path)?, text.to_owned()));
+                        let (canonical_rel, lexical_rel) = relative_aliases(&self.cfg.root, path)?;
+                        replacements.push((canonical_rel, lexical_rel, text.to_owned()));
                     }
                     for path in closed {
-                        removals.push(relative(
+                        removals.push(relative_aliases(
                             &self.cfg.root,
                             path.as_str().ok_or("closed path must be a string")?,
                         )?);
@@ -348,10 +376,13 @@ impl Session {
                         return true;
                     }
                 };
-                for path in removals {
-                    self.overrides.remove(&path);
+                for (path, lexical) in removals {
+                    self.retire_override(&path, lexical.as_deref());
                 }
-                self.overrides.extend(replacements);
+                for (path, lexical, text) in replacements {
+                    self.retire_override(&path, lexical.as_deref());
+                    self.overrides.insert(path, text);
+                }
                 self.generation = generation;
                 self.pending = true;
                 self.cancel_if_superseded();
@@ -359,6 +390,33 @@ impl Session {
             _ => error("protocol", "Unknown request operation"),
         }
         true
+    }
+
+    /// Retires the canonical key, its previously validated lexical spelling,
+    /// and any existing override whose path canonicalizes to the same file,
+    /// while preserving genuinely distinct paths.
+    fn retire_override(&mut self, canonical_rel: &Path, lexical_rel: Option<&Path>) {
+        self.overrides.remove(canonical_rel);
+        if let Some(lexical) = lexical_rel {
+            self.overrides.remove(lexical);
+        }
+        if self.overrides.is_empty() {
+            return;
+        }
+        let target = self.cfg.root.join(canonical_rel);
+        let aliases: Vec<PathBuf> = self
+            .overrides
+            .keys()
+            .filter(|key| {
+                canonical(&self.cfg.root.join(key))
+                    .ok()
+                    .is_some_and(|resolved| resolved == target)
+            })
+            .cloned()
+            .collect();
+        for alias in aliases {
+            self.overrides.remove(&alias);
+        }
     }
 
     /// Dropping the tree kills the compiler and every child before its
@@ -475,11 +533,19 @@ impl Session {
             })
             .map(|(path, _)| path.clone())
             .collect();
+        let mut stale_files = HashSet::new();
+        let mut stale_dirs = HashSet::new();
         for path in stale {
             let target = self.work.join(&path);
             let removed = match self.materialized[&path] {
-                Entry::Directory => fs::remove_dir_all(target),
-                Entry::File(_) => remove_file_if_present(&target),
+                Entry::Directory => {
+                    stale_dirs.insert(fold_path(&path));
+                    fs::remove_dir_all(target)
+                }
+                Entry::File(_) => {
+                    stale_files.insert(fold_path(&path));
+                    remove_file_if_present(&target)
+                }
             };
             match removed {
                 Ok(()) => {}
@@ -487,6 +553,25 @@ impl Session {
                 Err(error) => return Err(error),
             }
             self.materialized.remove(&path);
+        }
+        if !stale_files.is_empty() || !stale_dirs.is_empty() {
+            self.materialized
+                .retain(|path, _| !is_folded_alias(path, &stale_files, &stale_dirs));
+        }
+        if !self.materialized.is_empty() {
+            let mut changed_files = HashSet::new();
+            for (path, entry) in &tree {
+                if matches!(entry, Entry::File(_)) && self.materialized.get(path) != Some(entry) {
+                    changed_files.insert(fold_path(path));
+                }
+            }
+            if !changed_files.is_empty() {
+                self.materialized.retain(|path, entry| {
+                    !matches!(entry, Entry::File(_))
+                        || tree.get(path) != Some(entry)
+                        || !changed_files.contains(&fold_path(path))
+                });
+            }
         }
         // A directory sorts before the names inside it.
         for (path, entry) in tree {
@@ -892,6 +977,34 @@ fn work_relative_from_main(main: &Path) -> String {
     }
 }
 
+/// Relative ASCII path from `work` to `main`'s parent when `main` is nested
+/// and every component can be placed safely in `BIBINPUTS`/`BSTINPUTS`.
+fn nested_main_search_dir(main: &Path, separator: &str) -> Option<String> {
+    let parent = main.parent()?;
+    let mut parts = Vec::new();
+    for component in parent.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let text = part.to_str()?;
+                if text.is_empty()
+                    || !text.is_ascii()
+                    || (!separator.is_empty() && text.contains(separator))
+                    || text.bytes().any(|b| {
+                        b.is_ascii_control()
+                            || matches!(b, b';' | b':' | b'$' | b'{' | b'}' | b'!' | b'/' | b'\\')
+                    })
+                {
+                    return None;
+                }
+                parts.push(text);
+            }
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 /// Formats `TEXINPUTS` (from `main_dir`) or `BIBINPUTS`/`BSTINPUTS` (from
 /// `build`). TeX searches `.` before recursing from the snapshot root so
 /// sibling files next to a nested `main.tex` are not shadowed by other folders.
@@ -906,7 +1019,13 @@ fn format_search_path(
         // Windows BibTeX reads the variable in the ANSI code page, so the
         // tools in the build directory get the ASCII path to its sibling.
         let source_search = format!("../{}", work.file_name().unwrap().to_string_lossy());
-        format!("{source_search}//{separator}{existing}{separator}")
+        if let Some(main_dir) = nested_main_search_dir(main, separator) {
+            format!(
+                "{source_search}/{main_dir}{separator}{source_search}//{separator}{existing}{separator}"
+            )
+        } else {
+            format!("{source_search}//{separator}{existing}{separator}")
+        }
     } else {
         let source_search = work_relative_from_main(main);
         format!(".{separator}{source_search}//{separator}{existing}{separator}")
@@ -1070,8 +1189,196 @@ mod tests {
             ".:../..//:/extra:"
         );
         assert_eq!(
-            super::format_search_path(work, Path::new("tex/main.tex"), true, "", ";"),
+            super::format_search_path(work, Path::new("main.tex"), true, "", ";"),
             "../sources//;;"
         );
+        assert_eq!(
+            super::format_search_path(work, Path::new("tex/main.tex"), true, "", ";"),
+            "../sources/tex;../sources//;;"
+        );
+        assert_eq!(
+            super::format_search_path(work, Path::new("tex/sub/main.tex"), true, "/extra", ":"),
+            "../sources/tex/sub:../sources//:/extra:"
+        );
+        assert_eq!(
+            super::format_search_path(work, Path::new("논문/2026/main.tex"), true, "", ";"),
+            "../sources//;;"
+        );
+        assert_eq!(
+            super::format_search_path(work, Path::new("a;b/main.tex"), true, "", ";"),
+            "../sources//;;"
+        );
+    }
+
+    fn test_session(name: &str) -> (std::path::PathBuf, std::path::PathBuf, super::Session) {
+        let base = std::env::temp_dir().join(format!(
+            "pitex-pew-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("proj");
+        let out = base.join("out");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(root.join("main.tex"), "\\input{chapter}\n").unwrap();
+        let root_c = super::canonical(&root).unwrap();
+        let cfg = super::Config {
+            root: root_c.clone(),
+            main: std::path::PathBuf::from("main.tex"),
+            out,
+            engine: None,
+            program: None,
+        };
+        (base, root_c, super::Session::new(cfg))
+    }
+
+    fn simulate_case_rename(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::rename(from, to).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, from).unwrap();
+    }
+
+    #[test]
+    fn case_rename_retires_old_override_in_both_directions_and_on_changed_draft() {
+        use std::path::Path;
+        for (label, old_name, new_name) in [
+            ("lower-to-upper", "chapter.tex", "Chapter.tex"),
+            ("upper-to-lower", "Chapter.tex", "chapter.tex"),
+        ] {
+            let (base, root, mut session) = test_session(&format!("r15w09-close-{label}"));
+            let old_path = root.join(old_name);
+            let new_path = root.join(new_name);
+            std::fs::write(&old_path, "disk v1\n").unwrap();
+
+            assert!(session.request(serde_json::json!({
+                "op": "update",
+                "generation": 1,
+                "files": [{"path": &old_path, "text": "stale draft\n"}],
+                "closed": []
+            })));
+            assert!(session.overrides.contains_key(Path::new(old_name)));
+            session.snapshot().unwrap();
+
+            simulate_case_rename(&old_path, &new_path);
+
+            // Direct close of the old lexical spelling after rename retires the stale draft.
+            assert!(session.request(serde_json::json!({
+                "op": "update",
+                "generation": 2,
+                "files": [],
+                "closed": [&old_path]
+            })));
+            assert!(session.overrides.is_empty(), "{:?}", session.overrides);
+            session.snapshot().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(session.work.join(new_name)).unwrap(),
+                "disk v1\n"
+            );
+
+            // Re-seed an override under the old spelling, then replace with a changed draft.
+            session
+                .overrides
+                .insert(std::path::PathBuf::from(old_name), "stale draft\n".into());
+            assert!(session.request(serde_json::json!({
+                "op": "update",
+                "generation": 3,
+                "files": [{"path": &old_path, "text": "changed draft\n"}],
+                "closed": []
+            })));
+            assert!(!session.overrides.contains_key(Path::new(old_name)));
+            assert_eq!(
+                session.overrides.get(Path::new(new_name)).map(String::as_str),
+                Some("changed draft\n")
+            );
+            session.snapshot().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(session.work.join(new_name)).unwrap(),
+                "changed draft\n"
+            );
+
+            // Closing via the canonical path also retires the override cleanly.
+            assert!(session.request(serde_json::json!({
+                "op": "update",
+                "generation": 4,
+                "files": [],
+                "closed": [&new_path]
+            })));
+            assert!(session.overrides.is_empty(), "{:?}", session.overrides);
+            session.snapshot().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(session.work.join(new_name)).unwrap(),
+                "disk v1\n"
+            );
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn distinct_case_siblings_remain_independent_overrides() {
+        use std::path::Path;
+        let (base, root, mut session) = test_session("r15w09-distinct");
+        let lower = root.join("chapter.tex");
+        let upper = root.join("Chapter.tex");
+        std::fs::write(&lower, "lower disk\n").unwrap();
+        std::fs::write(&upper, "upper disk\n").unwrap();
+
+        assert!(session.request(serde_json::json!({
+            "op": "update",
+            "generation": 1,
+            "files": [
+                {"path": &lower, "text": "lower draft\n"},
+                {"path": &upper, "text": "upper draft\n"}
+            ],
+            "closed": []
+        })));
+        assert_eq!(session.overrides.len(), 2);
+
+        assert!(session.request(serde_json::json!({
+            "op": "update",
+            "generation": 2,
+            "files": [],
+            "closed": [&lower]
+        })));
+        assert!(!session.overrides.contains_key(Path::new("chapter.tex")));
+        assert_eq!(
+            session.overrides.get(Path::new("Chapter.tex")).map(String::as_str),
+            Some("upper draft\n")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn snapshot_invalidates_materialized_case_alias_before_reusing_equal_stamp() {
+        use std::path::PathBuf;
+        let (base, root, mut session) = test_session("r15w09-materialized-alias");
+        let upper = root.join("Chapter.tex");
+        std::fs::write(&upper, "disk content\n").unwrap();
+
+        session.snapshot().unwrap();
+        let disk_entry = session
+            .materialized
+            .get(&PathBuf::from("Chapter.tex"))
+            .cloned()
+            .expect("Chapter.tex materialized");
+
+        // Simulate a stale alias ("chapter.tex") in materialized while the real
+        // snapshot file for "Chapter.tex" was deleted by removing the alias on a
+        // case-insensitive filesystem.
+        session
+            .materialized
+            .insert(PathBuf::from("chapter.tex"), super::Entry::File(super::Stamp::Buffer("stale\n".into())));
+        std::fs::remove_file(session.work.join("Chapter.tex")).unwrap();
+
+        session.snapshot().unwrap();
+        assert!(session.materialized.get(&PathBuf::from("Chapter.tex")) == Some(&disk_entry));
+        assert_eq!(
+            std::fs::read_to_string(session.work.join("Chapter.tex")).unwrap(),
+            "disk content\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

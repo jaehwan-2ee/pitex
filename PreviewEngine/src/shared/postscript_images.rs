@@ -304,13 +304,17 @@ fn undo_predictor(
         }
         return Ok(bytes);
     }
-    if !(10..=15).contains(&predictor) || bytes.len() % (row + 1) != 0 {
+    let stride = row.checked_add(1).ok_or("limitcheck: filter predictor")?;
+    if !(10..=15).contains(&predictor) || bytes.len() % stride != 0 {
         return Err("rangecheck: PNG predictor".into());
+    }
+    if bytes.is_empty() {
+        return Ok(bytes);
     }
     let bpp = (colors * bits).div_ceil(8);
     let mut previous = vec![0u8; row];
     let mut out = Vec::new();
-    for line in bytes.chunks(row + 1) {
+    for line in bytes.chunks(stride) {
         let filter = line[0];
         let mut decoded = line[1..].to_vec();
         for i in 0..row {
@@ -1128,5 +1132,16 @@ mod regression_tests {
     #[test]
     fn mask_objects_and_color_key_ranges_are_not_presence_stubs(){
         let mut i=Interpreter::new();i.special("pst: /DeviceRGB setcolorspace << /ImageType 3 /InterleaveType 1 /DataDict << /ImageType 1 /Width 1 /Height 1 /BitsPerComponent 8 /ImageMatrix [1 0 0 1 0 0] /Decode [0 1 0 1 0 1] /DataSource <FF123456> >> /MaskDict << /ImageType 1 /Width 1 /Height 1 /BitsPerComponent 8 /ImageMatrix [1 0 0 1 0 0] /Decode [0 1] >> >> image",0.,0.,|_|None).unwrap();let image=i.shadings.last().unwrap();assert!(image.objects[image.root].dictionary.contains("/Mask @@"));assert_eq!(image.objects[image.root].data.as_deref(),Some(&[0x12,0x34,0x56][..]));let mask=image.objects.iter().find(|obj|obj.dictionary.contains("/ImageMask true")).unwrap();assert_eq!(mask.data.as_deref(),Some(&[0x80][..]));
+    }
+    #[test]
+    fn empty_png_predictor_input_returns_without_allocating_columns() {
+        let mut i = Interpreter::new();
+        i.special(
+            "pst: () << /Predictor 12 /Columns 1e15 >> /ASCIIHexDecode filter pop",
+            0.,
+            0.,
+            |_| None,
+        )
+        .unwrap();
     }
 }

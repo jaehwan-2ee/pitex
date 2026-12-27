@@ -158,7 +158,12 @@ args=("$@")
 path=${args[${#args[@]} - 1]}
 base=$(basename "$path")
 case "${args[*]}" in
-  *-gU*) exit 0 ;;
+  *-gU*)
+    if [ "${FAKE_EMPTY_NM_GU:-0}" != 1 ]; then
+      echo "_main"
+    fi
+    exit 0
+    ;;
   *-gu*)
     if [ "$base" = "pitex-preview-xetex" ]; then
       echo "TECkit_ConvertBuffer"
@@ -262,6 +267,18 @@ for bad_dir in "$forbidden" "$forbidden_rpath" "$forbidden_relative" "$forbidden
 done
 echo "Forbidden cases (@loader_path, @rpath, relative, spaced path, transitive spaced) failed as expected"
 
+# Empty nm -gU output on Darwin must fail closed.
+if out=$(FAKE_EMPTY_NM_GU=1 run_audit "$straight"); then
+  echo "FAIL: empty nm -gU should have failed the audit" >&2
+  exit 1
+fi
+printf '%s\n' "$out" | grep -q "no readable defined symbols" || {
+  echo "FAIL: expected empty defined-symbols failure" >&2
+  printf '%s\n' "$out" >&2
+  exit 1
+}
+echo "Empty Darwin nm -gU check failed as expected"
+
 # Real Linux ELF stripped binary check (when running on Linux with cc + strip).
 orig_path=${PATH#"$bin_dir:"}
 if [ "$(PATH="$orig_path" uname)" = Linux ] && PATH="$orig_path" command -v cc >/dev/null 2>&1 && PATH="$orig_path" command -v strip >/dev/null 2>&1; then
@@ -335,6 +352,38 @@ fi
     echo "FAIL: missing @rpath dylib should have failed resolve_dep" >&2
     exit 1
   fi
+
+  if resolve_dep "librel.dylib" "$PAYLOAD/pitex-preview-xetex" >/dev/null 2>&1; then
+    echo "FAIL: bare relative dylib should have failed resolve_dep" >&2
+    exit 1
+  fi
+
+  got=$(resolve_dep "/usr/lib/libSystem.B.dylib" "$PAYLOAD/pitex-preview-xetex")
+  [ -z "$got" ] || { echo "FAIL: system library should print nothing: $got" >&2; exit 1; }
+
+  # enqueue_deps must preserve spaced paths from otool -L.
+  eval "$(sed -n '/^enqueue_deps()/,/^}/p' Tools/bundle-preview-engine-macos.sh)"
+  WORK="$rpath_work/work"
+  QUEUE="$WORK/queue"
+  mkdir -p "$WORK"
+  : > "$WORK/copied.tsv"
+  : > "$QUEUE"
+  spaced_bin="$rpath_work/priv deps/lib/libharfbuzz.0.dylib"
+  spaced_otool_dir="$rpath_work/spaced-bin"
+  mkdir -p "$spaced_otool_dir"
+  cat > "$spaced_otool_dir/otool" <<OTOOLEOF
+#!/bin/sh
+echo "$spaced_bin:"
+echo "    $spaced_bin (compatibility version 1.0.0, current version 1.0.0)"
+echo "    $rpath_work/second dir/lib/libteckit.0.dylib (compatibility version 1.0.0, current version 1.0.0)"
+echo "    /usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)"
+OTOOLEOF
+  chmod +x "$spaced_otool_dir/otool"
+  PATH="$spaced_otool_dir:$PATH" enqueue_deps "$spaced_bin" "libharfbuzz.0.dylib"
+  grep -qF "$rpath_work/second dir/lib/libteckit.0.dylib" "$WORK/copied.tsv" || {
+    echo "FAIL: enqueue_deps did not preserve spaced otool -L path" >&2
+    exit 1
+  }
 )
 echo "bundle-preview-engine-macos resolve_dep precedence and spaced-path checks OK"
 

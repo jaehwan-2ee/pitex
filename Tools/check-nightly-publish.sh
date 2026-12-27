@@ -86,8 +86,44 @@ if [ "$cmd" = "release view nightly --json assets -q .assets[].name" ]; then
   exit 0
 fi
 
+if [[ "$cmd" == "release download nightly "*SHA256SUMS* ]]; then
+  out=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --output|-O) out="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  [ -n "$out" ] || { echo "ERROR: missing --output" >&2; exit 1; }
+  if [ "${CONFLICT_PREV_SUMS:-}" = "yes" ]; then
+    printf '%s  %s\n' \
+      "0000000000000000000000000000000000000000000000000000000000000000" "Pitex-Nightly-${VERSION}-macos-arm64.dmg" \
+      > "$out"
+  else
+    printf '%s  %s\n' \
+      "1111111111111111111111111111111111111111111111111111111111111111" "Pitex-Nightly-0.0.0-old-macos-arm64.dmg" \
+      "2222222222222222222222222222222222222222222222222222222222222222" "Pitex-Nightly-0.0.0-old-ubuntu24.04-amd64.deb" \
+      "3333333333333333333333333333333333333333333333333333333333333333" "install-pitex-deb.sh" \
+      > "$out"
+  fi
+  exit 0
+fi
+
+if [[ "$cmd" == "release upload nightly "*SHA256SUMS* && "${FAIL_SUMS:-}" = "yes" ]]; then
+  exit 22
+fi
+
 if [[ "$cmd" == "release upload nightly "*nightly.json* && "${FAIL_MANIFEST:-}" = "yes" ]]; then
   exit 22
+fi
+
+if [[ "$cmd" == "release upload nightly "*SHA256SUMS* ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == *SHA256SUMS && -f "$arg" ]]; then
+      cp -f "$arg" "$PITEX_TEST_DIR/live-SHA256SUMS"
+    fi
+  done
+  exit 0
 fi
 
 if [[ "$cmd" == "release create nightly"* || "$cmd" == "release edit nightly"* || "$cmd" == "release upload nightly"* || "$cmd" == "release delete-asset nightly"* ]]; then
@@ -192,7 +228,8 @@ run_mode() {
   export PITEX_NIGHTLY_TEST_MODE="$mode"
   export PREV_SHA="$prev_sha"
   rm -f "$work/dist/install-pitex-deb.sh" "$work/dist/SHA256SUMS" "$work/dist/nightly.json" \
-        "$work/Casks/pitex@nightly.rb" "$work/tmp/nightly-notes.md"
+        "$work/Casks/pitex@nightly.rb" "$work/tmp/nightly-notes.md" \
+        "$work/tmp/prev-SHA256SUMS" "$work/tmp/SHA256SUMS" "$work/live-SHA256SUMS"
   > "$PITEX_GH_LOG"
   for script in "$work"/run-*.sh; do
     (cd "$work" && bash "$script") || return $?
@@ -261,22 +298,28 @@ check_common() {
     exit 1
   fi
 
-  # Upload order: versioned installers -> nightly.json -> install-pitex-deb.sh & SHA256SUMS.
-  local installers_line manifest_line sums_line installer_sh_line delete_line
+  # Upload order: versioned installers -> transitional SHA256SUMS -> nightly.json -> install-pitex-deb.sh -> cleanup -> final SHA256SUMS.
+  local installers_line first_sums_line last_sums_line manifest_line installer_sh_line delete_line
   installers_line=$(grep -n "release upload.*Pitex-Nightly-" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || true)
+  first_sums_line=$(grep -n "release upload.*SHA256SUMS" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || true)
+  last_sums_line=$(grep -n "release upload.*SHA256SUMS" "$PITEX_GH_LOG" | tail -1 | cut -d: -f1 || true)
   manifest_line=$(grep -n "release upload.*nightly.json" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || true)
-  sums_line=$(grep -n "release upload.*SHA256SUMS" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || true)
   installer_sh_line=$(grep -n "release upload.*install-pitex-deb.sh" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || true)
   delete_line=$(grep -n "release delete-asset" "$PITEX_GH_LOG" | head -1 | cut -d: -f1 || true)
   delete_line=${delete_line:-9999}
   [ -n "$installers_line" ] || { echo "FAIL: missing versioned installer upload" >&2; exit 1; }
+  [ -n "$first_sums_line" ] || { echo "FAIL: missing SHA256SUMS upload" >&2; exit 1; }
   [ -n "$manifest_line" ] || { echo "FAIL: missing nightly.json upload" >&2; exit 1; }
-  [ -n "$sums_line" ] || { echo "FAIL: missing SHA256SUMS upload" >&2; exit 1; }
   [ -n "$installer_sh_line" ] || { echo "FAIL: missing install-pitex-deb.sh upload" >&2; exit 1; }
-  [ "$installers_line" -lt "$manifest_line" ] || { echo "FAIL: versioned installers not uploaded before nightly.json" >&2; exit 1; }
-  [ "$manifest_line" -lt "$sums_line" ] || { echo "FAIL: SHA256SUMS clobbered before nightly.json upload" >&2; exit 1; }
+  [ "$installers_line" -lt "$first_sums_line" ] || { echo "FAIL: versioned installers not uploaded before SHA256SUMS" >&2; exit 1; }
+  [ "$first_sums_line" -lt "$manifest_line" ] || { echo "FAIL: SHA256SUMS not uploaded before nightly.json" >&2; exit 1; }
   [ "$manifest_line" -lt "$installer_sh_line" ] || { echo "FAIL: install-pitex-deb.sh clobbered before nightly.json upload" >&2; exit 1; }
-  [ "$sums_line" -lt "$delete_line" ] || { echo "FAIL: delete-asset ran before SHA256SUMS upload" >&2; exit 1; }
+  if [ "$delete_line" -lt 9999 ]; then
+    [ "$installer_sh_line" -lt "$delete_line" ] || { echo "FAIL: delete-asset ran before install-pitex-deb.sh upload" >&2; exit 1; }
+    [ "$delete_line" -lt "$last_sums_line" ] || { echo "FAIL: final SHA256SUMS not uploaded after delete-asset" >&2; exit 1; }
+  fi
+  # Final live SHA256SUMS matches dist/SHA256SUMS (only current release assets).
+  cmp -s "$work/live-SHA256SUMS" "$work/dist/SHA256SUMS" || { echo "FAIL: final live SHA256SUMS does not match dist/SHA256SUMS" >&2; exit 1; }
 
   # When HOMEBREW_TAP_TOKEN is set, cask PUT happens before any delete-asset and writes a valid cask.
   if [ -n "${HOMEBREW_TAP_TOKEN:-}" ]; then
@@ -336,11 +379,31 @@ status=0
 FAIL_MANIFEST=yes run_mode existing "$SHA" || status=$?
 [ "$status" -eq 22 ] || { echo "FAIL: manifest failure did not stop publication" >&2; exit 1; }
 assert_contains "$PITEX_GH_LOG" "release upload nightly dist/nightly.json" "manifest was attempted"
-assert_count "$PITEX_GH_LOG" "SHA256SUMS" 0 "failed manifest upload clobbered SHA256SUMS"
+# Transitional SHA256SUMS was uploaded before nightly.json and still verifies the previous release.
+assert_contains "$work/live-SHA256SUMS" "1111111111111111111111111111111111111111111111111111111111111111  Pitex-Nightly-0.0.0-old-macos-arm64.dmg" "old DMG digest missing after failed manifest upload"
+assert_contains "$work/live-SHA256SUMS" "2222222222222222222222222222222222222222222222222222222222222222  Pitex-Nightly-0.0.0-old-ubuntu24.04-amd64.deb" "old deb digest missing after failed manifest upload"
+assert_contains "$work/live-SHA256SUMS" "Pitex-Nightly-${VERSION}-macos-arm64.dmg" "new DMG digest missing from transitional SHA256SUMS"
+assert_count "$work/live-SHA256SUMS" "install-pitex-deb.sh" 1 "transitional SHA256SUMS must list install-pitex-deb.sh exactly once"
+assert_contains "$work/live-SHA256SUMS" "3333333333333333333333333333333333333333333333333333333333333333  install-pitex-deb.sh" "transitional SHA256SUMS must keep live install-pitex-deb.sh digest"
 assert_count "$PITEX_GH_LOG" "install-pitex-deb.sh" 0 "failed manifest upload clobbered install-pitex-deb.sh"
 assert_count "$PITEX_GH_LOG" "release delete-asset" 0 "failed publication removed a previous download"
 assert_count "$PITEX_GH_LOG" "git/refs" 0 "failed publication advanced the tag"
 assert_count "$PITEX_GH_LOG" "pitex@nightly.rb" 0 "failed publication updated the cask"
+
+echo "=== failed transitional SHA256SUMS upload ==="
+status=0
+FAIL_SUMS=yes run_mode existing "$SHA" || status=$?
+[ "$status" -eq 22 ] || { echo "FAIL: SHA256SUMS failure did not stop publication" >&2; exit 1; }
+assert_count "$PITEX_GH_LOG" "nightly.json" 0 "failed SHA256SUMS upload still advanced nightly.json"
+assert_count "$PITEX_GH_LOG" "install-pitex-deb.sh" 0 "failed SHA256SUMS upload clobbered install-pitex-deb.sh"
+assert_count "$PITEX_GH_LOG" "release delete-asset" 0 "failed SHA256SUMS upload deleted old assets"
+
+echo "=== conflicting SHA256SUMS entry rejected ==="
+status=0
+CONFLICT_PREV_SUMS=yes run_mode existing "$SHA" || status=$?
+[ "$status" -ne 0 ] || { echo "FAIL: conflicting SHA256SUMS entry was accepted" >&2; exit 1; }
+assert_count "$PITEX_GH_LOG" "release upload nightly --clobber ${work}/tmp/SHA256SUMS" 0 "conflicting SHA256SUMS was uploaded"
+assert_count "$PITEX_GH_LOG" "nightly.json" 0 "conflicting SHA256SUMS still advanced nightly.json"
 
 echo "=== failed cask update ==="
 status=0

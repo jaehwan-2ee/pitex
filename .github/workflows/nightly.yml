@@ -147,7 +147,10 @@ jobs:
           set -euo pipefail
           NOTES_FILE="${RUNNER_TEMP}/nightly-notes.md"
           # Publishing a release creates its tag, so a new one stays a draft until its files are up.
-          if ! gh release view nightly >/dev/null 2>&1; then
+          EXISTING_RELEASE=0
+          if gh release view nightly >/dev/null 2>&1; then
+            EXISTING_RELEASE=1
+          else
             gh release create nightly \
               --draft \
               --prerelease \
@@ -161,10 +164,57 @@ jobs:
           installers=(dist/Pitex-Nightly-*)
           [ "${#installers[@]}" -gt 0 ] || { echo "No versioned installers in dist/" >&2; exit 1; }
           gh release upload nightly --clobber "${installers[@]}"
-          # Advance the manifest before constant-name files so a failed
-          # manifest upload never clobbers the previous release's SHA256SUMS.
+          # Upload a transitional SHA256SUMS holding both the previous and new
+          # versioned installer digests BEFORE advancing nightly.json, so both
+          # old and new clients verify cleanly across the publish window and on
+          # any failed manifest upload. Handle install-pitex-deb.sh once and
+          # reject conflicting digests for the same versioned asset name.
+          SUMS_TO_UPLOAD="dist/SHA256SUMS"
+          if [ "$EXISTING_RELEASE" -eq 1 ] && gh release view nightly --json assets -q '.assets[].name' | grep -qxF "SHA256SUMS"; then
+            PREV_SUMS="${RUNNER_TEMP}/prev-SHA256SUMS"
+            TRANSITIONAL_SUMS="${RUNNER_TEMP}/SHA256SUMS"
+            gh release download nightly --pattern SHA256SUMS --output "$PREV_SUMS" --clobber
+            python3 - "$PREV_SUMS" "dist/SHA256SUMS" "$TRANSITIONAL_SUMS" <<'PY'
+          import sys
+          prev_path, new_path, out_path = sys.argv[1:4]
+          def parse(path):
+              entries = {}
+              with open(path, "r", encoding="utf-8") as fh:
+                  for raw in fh:
+                      line = raw.strip()
+                      if not line:
+                          continue
+                      parts = line.split(None, 1)
+                      if len(parts) != 2:
+                          sys.exit(f"malformed SHA256SUMS line in {path}: {raw!r}")
+                      digest, name = parts[0].lower(), parts[1].lstrip("*")
+                      if name in entries and entries[name] != digest:
+                          sys.exit(f"conflicting SHA256SUMS entry for {name} in {path}")
+                      entries[name] = digest
+              return entries
+          prev = parse(prev_path)
+          curr = parse(new_path)
+          merged = {}
+          for name, digest in prev.items():
+              if name == "install-pitex-deb.sh":
+                  merged[name] = digest
+                  continue
+              if name in curr and curr[name] != digest:
+                  sys.exit(f"conflicting SHA256SUMS digest for {name}: {digest} != {curr[name]}")
+              merged[name] = digest
+          for name, digest in curr.items():
+              if name == "install-pitex-deb.sh" and name in merged:
+                  continue
+              merged[name] = digest
+          with open(out_path, "w", encoding="utf-8") as fh:
+              for name, digest in merged.items():
+                  fh.write(f"{digest}  {name}\n")
+          PY
+            SUMS_TO_UPLOAD="$TRANSITIONAL_SUMS"
+          fi
+          gh release upload nightly --clobber "$SUMS_TO_UPLOAD"
           gh release upload nightly dist/nightly.json --clobber
-          gh release upload nightly --clobber dist/install-pitex-deb.sh dist/SHA256SUMS
+          gh release upload nightly --clobber dist/install-pitex-deb.sh
           gh release edit nightly \
             --draft=false \
             --prerelease \
@@ -245,3 +295,5 @@ jobs:
               gh release delete-asset nightly "$asset" -y
             fi
           done <<<"$assets"
+          # Rewrite SHA256SUMS to only the surviving new assets after cleanup.
+          gh release upload nightly --clobber dist/SHA256SUMS

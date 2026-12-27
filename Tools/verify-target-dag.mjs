@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -54,18 +55,59 @@ function balancedCalls(source, callPattern) {
   return calls;
 }
 
+function extractBracketBlock(source, openIndex) {
+  let depth = 0;
+  let quote = null;
+  let escaped = false;
+  for (let index = openIndex; index < source.length; index += 1) {
+    const ch = source[index];
+    const next = source[index + 1];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      const nl = source.indexOf('\n', index);
+      index = nl < 0 ? source.length : nl;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      let cdepth = 1;
+      index += 2;
+      while (index < source.length && cdepth > 0) {
+        if (source[index] === '/' && source[index + 1] === '*') { cdepth += 1; index += 2; }
+        else if (source[index] === '*' && source[index + 1] === '/') { cdepth -= 1; index += 2; }
+        else index += 1;
+      }
+      index -= 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '[') depth += 1;
+    else if (ch === ']' && --depth === 0) return source.slice(openIndex + 1, index);
+  }
+  throw new Error(`unterminated bracket block at byte ${openIndex}`);
+}
+
 function parseManifest(source) {
   const targets = new Map();
   const calls = balancedCalls(source, /\.(?:target|executableTarget)\s*\(/g);
   for (const call of calls) {
     const name = call.match(/\bname\s*:\s*"([A-Za-z][A-Za-z0-9_]*)"/s)?.[1];
     if (!name) throw new Error('target declaration has no literal name');
-    const dependencyRegion = call.match(/\bdependencies\s*:\s*\[([\s\S]*?)\]/)?.[1] ?? '';
+    const depMatch = /\bdependencies\s*:\s*\[/.exec(call);
+    const dependencyRegion = depMatch ? extractBracketBlock(call, depMatch.index + depMatch[0].length - 1) : '';
     const dependencies = [...dependencyRegion.matchAll(/"([A-Za-z][A-Za-z0-9_]*)"/g)].map((match) => match[1]);
     if (targets.has(name)) throw new Error(`duplicate target declaration: ${name}`);
     targets.set(name, [...new Set(dependencies)].sort());
   }
   return targets;
+}
+
+function extractImports(source) {
+  return [...source.matchAll(/^\s*(?:@\w+(?:\([^\n]*\))?\s+)*(?:(?:public|package|internal|fileprivate|private)\s+)?import\s+(?:class\s+|struct\s+|enum\s+|protocol\s+|func\s+|var\s+|let\s+|typealias\s+)?([A-Za-z][A-Za-z0-9_]*)/gm)].map((match) => match[1]);
 }
 
 function cycles(graph) {
@@ -149,7 +191,7 @@ export async function verifyTargetDag({ root = DEFAULT_ROOT } = {}) {
       const target = afterSources[0];
       if (!configured.has(target)) { add(violations, 'UNDECLARED_SOURCE_TARGET', rel, `source directory ${target} is not in the approved DAG`); continue; }
       const source = await readFile(file, 'utf8');
-      const imports = [...source.matchAll(/^\s*(?:@\w+(?:\([^\n]*\))?\s+)?import\s+(?:class\s+|struct\s+|enum\s+|protocol\s+|func\s+|var\s+|let\s+|typealias\s+)?([A-Za-z][A-Za-z0-9_]*)/gm)].map((match) => match[1]);
+      const imports = extractImports(source);
       for (const imported of imports) {
         if (appleModules.has(imported) && !appleTargets.has(target)) add(violations, 'APPLE_IMPORT', rel, `${target} may not import ${imported}`);
         if (configured.has(imported) && imported !== target && !configured.get(target).includes(imported)) add(violations, 'UNDECLARED_IMPORT_EDGE', rel, `${target} imports ${imported} without a declared edge`);
@@ -180,9 +222,37 @@ function report(violations, evidence) {
   };
 }
 
+function runSelfTests() {
+  const parsed = parseManifest(`
+    .target(
+      name: "TexDomain",
+      dependencies: [
+        .product(name: "Foo", package: "Bar", condition: .when(platforms: [.macOS])),
+        "AppShell"
+      ]
+    )
+  `);
+  assert.deepEqual(parsed.get('TexDomain'), ['AppShell', 'Bar', 'Foo']);
+  assert.deepEqual(
+    extractImports(`
+      internal import AppKit
+      package import AppShell
+      @_exported public import SwiftUI
+      private import struct Foundation.URL
+      fileprivate import PDFKit
+    `),
+    ['AppKit', 'AppShell', 'SwiftUI', 'Foundation', 'PDFKit']
+  );
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  const root = process.argv[2] ? resolve(process.argv[2]) : DEFAULT_ROOT;
   try {
+    runSelfTests();
+    if (process.argv.includes('--self-test')) {
+      process.stdout.write('verify-target-dag: self-tests passed\n');
+      process.exit(0);
+    }
+    const root = process.argv[2] ? resolve(process.argv[2]) : DEFAULT_ROOT;
     const result = await verifyTargetDag({ root });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     if (result.status !== 'pass') process.exitCode = 1;

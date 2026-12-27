@@ -384,10 +384,11 @@ impl Vm {
                 };
                 let mut out = String::new();
                 if count > 0 {
-                    for i in start..end {
-                        if i >= 0 && (i as usize) < chars.len() {
-                            out.push(chars[i as usize]);
-                        }
+                    let len = chars.len() as i64;
+                    let lo = start.clamp(0, len) as usize;
+                    let hi = end.clamp(0, len) as usize;
+                    if lo < hi {
+                        out.extend(&chars[lo..hi]);
                     }
                 }
                 self.pushs(out);
@@ -1093,5 +1094,23 @@ mod tests {
         let err = render(&deep, &[]).unwrap_err();
         assert!(err.contains("nesting limit"), "{err}");
         assert!(macros(&deep).is_empty());
+    }
+    #[test]
+    fn substring_clamps_huge_counts_without_hanging() {
+        let program = r#"
+            ENTRY {} {} {}
+            FUNCTION {out} {
+                "abc" #1 #100000000000 substring$ write$
+                "|" write$
+                "abc" #-1 #100000000000 substring$ write$
+                "|" write$
+                "abc" #10 #100000000000 substring$ write$
+                "|" write$
+                "abc" #-10 #100000000000 substring$ write$
+            }
+            READ
+            EXECUTE {out}
+        "#;
+        assert_eq!(render(program, &[]).unwrap(), ("abc|abc||".into(), Vec::new()));
     }
 }

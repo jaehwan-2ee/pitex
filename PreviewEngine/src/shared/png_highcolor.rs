@@ -56,13 +56,6 @@ pub unsafe fn decode(data: &[u8]) -> Option<Decoded> {
         std::slice::from_raw_parts(raw.data, raw.len)
     };
     let result = (|| {
-        let pixels = (width as usize).checked_mul(height as usize)?;
-        let mut color = vec![0u8; pixels.checked_mul(output_channels * 2)?];
-        let mut alpha = if kind == 4 || kind == 6 || transparent.is_some() {
-            vec![255u8; pixels.checked_mul(2)?]
-        } else {
-            vec![]
-        };
         let passes: &[(usize, usize, usize, usize)] = if data[28] == 0 {
             &[(0, 0, 1, 1)]
         } else if data[28] == 1 {
@@ -79,6 +72,26 @@ pub unsafe fn decode(data: &[u8]) -> Option<Decoded> {
             return None;
         };
         let bpp = input_channels * 2;
+        let mut expected = 0usize;
+        for &(x0, y0, dx, dy) in passes {
+            if x0 >= width as usize || y0 >= height as usize {
+                continue;
+            }
+            let pw = (width as usize - x0 + dx - 1) / dx;
+            let ph = (height as usize - y0 + dy - 1) / dy;
+            let rowlen = pw.checked_mul(bpp)?;
+            expected = expected.checked_add(ph.checked_mul(rowlen.checked_add(1)?)?)?;
+        }
+        if bytes.len() < expected {
+            return None;
+        }
+        let pixels = (width as usize).checked_mul(height as usize)?;
+        let mut color = vec![0u8; pixels.checked_mul(output_channels * 2)?];
+        let mut alpha = if kind == 4 || kind == 6 || transparent.is_some() {
+            vec![255u8; pixels.checked_mul(2)?]
+        } else {
+            vec![]
+        };
         let mut cursor = 0;
         for &(x0, y0, dx, dy) in passes {
             if x0 >= width as usize || y0 >= height as usize {
@@ -167,5 +180,31 @@ mod tests {
         assert_eq!((image.width, image.height, image.channels), (5, 1, 1));
         assert_eq!(image.color, vec![0, 0, 39, 16, 128, 0, 195, 80, 255, 255]);
         assert!(image.alpha.is_empty());
+    }
+
+    #[test]
+    fn rejects_truncated_giant_sixteen_bit_png_before_allocating() {
+        // 30000x30000 16-bit RGBA PNG with a 1-byte inflated IDAT payload (0x00).
+        let mut data = Vec::new();
+        data.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let ihdr: [u8; 13] = [
+            0, 0, 0x75, 0x30, // width = 30000
+            0, 0, 0x75, 0x30, // height = 30000
+            16, 6, 0, 0, 0, // 16-bit RGBA, non-interlaced
+        ];
+        data.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&ihdr);
+        data.extend_from_slice(&[0; 4]);
+        // zlib stream for single byte [0x00]
+        let idat: [u8; 9] = [0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01];
+        data.extend_from_slice(&(idat.len() as u32).to_be_bytes());
+        data.extend_from_slice(b"IDAT");
+        data.extend_from_slice(&idat);
+        data.extend_from_slice(&[0; 4]);
+        data.extend_from_slice(&0u32.to_be_bytes());
+        data.extend_from_slice(b"IEND");
+        data.extend_from_slice(&[0; 4]);
+        assert!(unsafe { decode(&data) }.is_none());
     }
 }

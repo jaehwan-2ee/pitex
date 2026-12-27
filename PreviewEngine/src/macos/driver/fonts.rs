@@ -563,10 +563,19 @@ unsafe extern "C" fn extract_face(
         if off as size_t > flen || l as size_t > flen.wrapping_sub(off as size_t) {
             return ::core::ptr::null_mut::<::core::ffi::c_uchar>();
         }
-        total = total.wrapping_add(
-            (l as size_t).wrapping_add(3 as size_t) & !(3 as ::core::ffi::c_int as size_t),
-        );
+        let padded = match (l as size_t).checked_add(3 as size_t) {
+            Some(v) => v & !(3 as ::core::ffi::c_int as size_t),
+            None => return ::core::ptr::null_mut::<::core::ffi::c_uchar>(),
+        };
+        total = match total.checked_add(padded) {
+            Some(v) => v,
+            None => return ::core::ptr::null_mut::<::core::ffi::c_uchar>(),
+        };
         i = i.wrapping_add(1);
+    }
+    let max_total = flen.saturating_add((n as size_t).saturating_mul(3 as size_t));
+    if total > max_total || total > u32::MAX as size_t {
+        return ::core::ptr::null_mut::<::core::ffi::c_uchar>();
     }
     let mut o: *mut ::core::ffi::c_uchar = xcalloc(total, 1 as size_t) as *mut ::core::ffi::c_uchar;
     memcpy(
@@ -1047,15 +1056,25 @@ unsafe fn parse_math_unicode(f: *mut native_face) {
 /// (base glyph, size variant glyph) pairs of MathVariants, vertical then horizontal.
 fn math_size_variants(math: &[u8]) -> Vec<(u16, u16)> {
     let u16_at = |data: &[u8], at: usize| Some(u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?]));
-    let coverage = |table: &[u8]| -> Option<Vec<u16>> {
+    let coverage = |table: &[u8], limit: usize| -> Option<Vec<u16>> {
         let mut glyphs = Vec::new();
         let count = u16_at(table, 2)? as usize;
         match u16_at(table, 0)? {
-            1 => (0..count).try_for_each(|i| Some(glyphs.push(u16_at(table, 4 + 2 * i)?)))?,
-            2 => (0..count).try_for_each(|i| {
-                let (start, end) = (u16_at(table, 4 + 6 * i)?, u16_at(table, 6 + 6 * i)?);
-                Some(glyphs.extend(start..=end))
-            })?,
+            1 => {
+                for i in 0..count.min(limit) {
+                    glyphs.push(u16_at(table, 4 + 2 * i)?);
+                }
+            }
+            2 => {
+                for i in 0..count {
+                    if glyphs.len() >= limit {
+                        break;
+                    }
+                    let (start, end) = (u16_at(table, 4 + 6 * i)?, u16_at(table, 6 + 6 * i)?);
+                    let need = limit - glyphs.len();
+                    glyphs.extend((start..=end).take(need));
+                }
+            }
             _ => return None,
         }
         Some(glyphs)
@@ -1069,7 +1088,10 @@ fn math_size_variants(math: &[u8]) -> Vec<(u16, u16)> {
         let (Some(coverage_offset), Some(count)) = (u16_at(variants, coverage_at), u16_at(variants, count_at)) else {
             return pairs;
         };
-        let bases = variants.get(coverage_offset as usize..).and_then(coverage).unwrap_or_default();
+        let bases = variants
+            .get(coverage_offset as usize..)
+            .and_then(|t| coverage(t, count as usize))
+            .unwrap_or_default();
         for i in 0..count as usize {
             let construction = u16_at(variants, construction_offsets + 2 * i)
                 .and_then(|at| variants.get(at as usize..));
@@ -1957,14 +1979,20 @@ unsafe extern "C" fn parse_type1_header(mut t: *mut type1_font) {
         {
             p = p.offset(1);
         }
+        let rem = end.offset_from(p) as usize;
+        let mut buf = Vec::with_capacity(rem + 1);
+        buf.extend_from_slice(std::slice::from_raw_parts(p as *const u8, rem));
+        buf.push(0);
+        let mut bp = buf.as_ptr() as *const ::core::ffi::c_char;
+        let bend = bp.offset(rem as isize);
         let mut i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-        while i < 4 as ::core::ffi::c_int && p < end {
+        while i < 4 as ::core::ffi::c_int && bp < bend {
             let mut q: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-            (*t).bbox[i as usize] = strtod(p, &raw mut q);
-            if q == p as *mut ::core::ffi::c_char {
+            (*t).bbox[i as usize] = strtod(bp, &raw mut q);
+            if q == bp as *mut ::core::ffi::c_char {
                 break;
             }
-            p = q;
+            bp = q;
             i += 1;
         }
     }
@@ -2209,6 +2237,7 @@ pub unsafe extern "C" fn font_type1(
             (*t).len3,
         );
     }
+    *(*t).data.offset(((*t).len1.wrapping_add((*t).len2).wrapping_add((*t).len3)) as isize) = 0;
     pbuf_free(&raw mut clear);
     pbuf_free(&raw mut bin);
     pbuf_free(&raw mut trail);
@@ -2494,4 +2523,69 @@ pub unsafe extern "C" fn font_map_ps_lookup(fc:*mut font_cache,psname:*const ::c
     }
     for index in 0..(*fc).nmap {let entry=(*fc).map.add(index as usize);if !(*entry).psname.is_null()&&strcmp((*entry).psname,psname)==0{return entry;}}
     std::ptr::null()
+}
+
+#[cfg(test)]
+mod r15_tests {
+    use super::*;
+
+    #[test]
+    fn parse_type1_header_stops_at_len1() {
+        unsafe {
+            let mut bytes = b"/FontBBox [1239876".to_vec();
+            let mut t: type1_font = ::core::mem::zeroed();
+            t.data = bytes.as_mut_ptr();
+            t.len1 = b"/FontBBox [123".len();
+            t.len2 = 4;
+            parse_type1_header(&raw mut t);
+            assert_eq!(t.bbox[0], 123.0);
+        }
+    }
+
+    #[test]
+    fn math_size_variants_caps_format2_coverage_to_count() {
+        // MATH header with MathVariants at offset 10.
+        let mut math = vec![0u8; 10];
+        math[8..10].copy_from_slice(&10u16.to_be_bytes());
+        // MathVariants: minConnectorOverlap=0, vertCovOffset=16, horizCovOffset=16, vertCount=1, horizCount=0
+        // vertConstruction[0]=12 -> empty MathGlyphConstruction at mv[12..16]
+        let mut mv = vec![0u8; 16];
+        mv[2..4].copy_from_slice(&16u16.to_be_bytes());
+        mv[4..6].copy_from_slice(&16u16.to_be_bytes());
+        mv[6..8].copy_from_slice(&1u16.to_be_bytes());
+        mv[8..10].copy_from_slice(&0u16.to_be_bytes());
+        mv[10..12].copy_from_slice(&12u16.to_be_bytes());
+        // Format 2 coverage with 100 ranges of 0..=65535 (would expand to 6.5M entries without cap)
+        let mut cov = Vec::new();
+        cov.extend_from_slice(&2u16.to_be_bytes());
+        cov.extend_from_slice(&100u16.to_be_bytes());
+        for _ in 0..100 {
+            cov.extend_from_slice(&0u16.to_be_bytes());
+            cov.extend_from_slice(&65535u16.to_be_bytes());
+            cov.extend_from_slice(&0u16.to_be_bytes());
+        }
+        math.extend_from_slice(&mv);
+        math.extend_from_slice(&cov);
+        assert!(math_size_variants(&math).is_empty());
+    }
+
+    #[test]
+    fn extract_face_rejects_inflated_duplicate_table_total() {
+        unsafe {
+            let n_tables: u16 = 32;
+            let payload_off: u32 = 12 + (n_tables as u32) * 16;
+            let payload_len: u32 = 4096;
+            let mut file = vec![0u8; (payload_off + payload_len) as usize];
+            file[4..6].copy_from_slice(&n_tables.to_be_bytes());
+            for i in 0..n_tables as usize {
+                let rec = 12 + i * 16;
+                file[rec..rec + 4].copy_from_slice(b"xxxx");
+                file[rec + 8..rec + 12].copy_from_slice(&payload_off.to_be_bytes());
+                file[rec + 12..rec + 16].copy_from_slice(&payload_len.to_be_bytes());
+            }
+            let mut out_len: size_t = 0;
+            let res = extract_face(file.as_ptr(), file.len(), 0, &raw mut out_len);
+            assert!(res.is_null());
+        }
+    }
 }

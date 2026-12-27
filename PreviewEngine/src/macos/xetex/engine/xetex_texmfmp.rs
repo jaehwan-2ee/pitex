@@ -177,11 +177,16 @@ unsafe extern "C" fn makepdftime(
     let mut off: ::core::ffi::c_int = 0;
     let mut off_hours: ::core::ffi::c_int = 0;
     let mut off_mins: ::core::ffi::c_int = 0;
-    if utc {
-        lt = *gmtime(&raw mut t);
+    let lt_ptr: *mut tm = if utc {
+        gmtime(&raw mut t)
     } else {
-        lt = *localtime(&raw mut t);
+        localtime(&raw mut t)
+    };
+    if lt_ptr.is_null() {
+        *time_str.offset(0 as ::core::ffi::c_int as isize) = '\0' as i32 as ::core::ffi::c_char;
+        return;
     }
+    lt = *lt_ptr;
     size = strftime(
         time_str,
         TIME_STR_SIZE as size_t,
@@ -197,7 +202,12 @@ unsafe extern "C" fn makepdftime(
         *time_str.offset(15 as ::core::ffi::c_int as isize) = '9' as i32 as ::core::ffi::c_char;
         *time_str.offset(16 as ::core::ffi::c_int as isize) = '\0' as i32 as ::core::ffi::c_char;
     }
-    gmt = *gmtime(&raw mut t);
+    let gmt_ptr: *mut tm = gmtime(&raw mut t);
+    if gmt_ptr.is_null() {
+        *time_str.offset(0 as ::core::ffi::c_int as isize) = '\0' as i32 as ::core::ffi::c_char;
+        return;
+    }
+    gmt = *gmt_ptr;
     off = 60 as ::core::ffi::c_int * (lt.tm_hour - gmt.tm_hour) + lt.tm_min - gmt.tm_min;
     if lt.tm_year != gmt.tm_year {
         off += if lt.tm_year > gmt.tm_year {
@@ -212,7 +222,12 @@ unsafe extern "C" fn makepdftime(
             -(1440 as ::core::ffi::c_int)
         };
     }
+    let rem: size_t = (TIME_STR_SIZE as size_t).saturating_sub(size);
     if off == 0 as ::core::ffi::c_int {
+        if rem < 2 as size_t {
+            *time_str.offset(0 as ::core::ffi::c_int as isize) = '\0' as i32 as ::core::ffi::c_char;
+            return;
+        }
         let fresh12 = size;
         size = size.wrapping_add(1);
         *time_str.offset(fresh12 as isize) = 'Z' as i32 as ::core::ffi::c_char;
@@ -222,12 +237,12 @@ unsafe extern "C" fn makepdftime(
         off_mins = abs(off - off_hours * 60 as ::core::ffi::c_int);
         i = snprintf(
             time_str.offset(size as isize) as *mut ::core::ffi::c_char,
-            9 as size_t,
+            rem,
             b"%+03d'%02d'\0" as *const u8 as *const ::core::ffi::c_char,
             off_hours,
             off_mins,
         );
-        if i as ::core::ffi::c_uint >= 9 as ::core::ffi::c_int as ::core::ffi::c_uint {
+        if i < 0 as ::core::ffi::c_int || (i as size_t) >= rem {
             _tt_abort(
                 b"snprintf failed: file %s, line %d\0" as *const u8 as *const ::core::ffi::c_char,
                 b"xetex/engine/xetex-texmfmp.c\0" as *const u8 as *const ::core::ffi::c_char,
@@ -273,6 +288,13 @@ pub unsafe extern "C" fn get_date_and_time(
     mut year: *mut int32_t,
 ) {
     let mut tmptr: *mut tm = localtime(&raw mut source_date_epoch);
+    if tmptr.is_null() {
+        *minutes = 0;
+        *day = 1;
+        *month = 1;
+        *year = 1970;
+        return;
+    }
     *minutes = ((*tmptr).tm_hour * 60 as ::core::ffi::c_int + (*tmptr).tm_min) as int32_t;
     *day = (*tmptr).tm_mday as int32_t;
     *month = ((*tmptr).tm_mon + 1 as ::core::ffi::c_int) as int32_t;
@@ -386,14 +408,14 @@ pub unsafe extern "C" fn getfiledump(
     let mut k: ::core::ffi::c_int = 0;
     let mut actual: ssize_t = 0;
     let mut strbuf: [::core::ffi::c_char; 3] = [0; 3];
-    if length == 0 as ::core::ffi::c_int {
+    if length <= 0 as ::core::ffi::c_int {
         return;
     }
-    if pool_ptr + 2 as pool_pointer * length as pool_pointer + 1 as pool_pointer >= pool_size {
+    if (pool_ptr as i64) + 2i64 * (length as i64) + 1 >= pool_size as i64 {
         pool_ptr = pool_size as pool_pointer;
         return;
     }
-    buffer = malloc((length + 1 as ::core::ffi::c_int) as size_t) as *mut ::core::ffi::c_uchar;
+    buffer = malloc((length as size_t) + 1) as *mut ::core::ffi::c_uchar;
     if buffer.is_null() {
         pool_ptr = pool_size as pool_pointer;
         return;
@@ -585,19 +607,23 @@ pub unsafe extern "C" fn gettexstring(mut s: str_number) -> *mut ::core::ffi::c_
                 as isize,
         ) as uint32_t;
         if c >= 0xd800 as uint32_t && c <= 0xdbff as uint32_t {
-            i += 1;
-            let mut lo: uint32_t = *str_pool.offset(
-                (i + *str_start
-                    .offset((s as ::core::ffi::c_long - 65536 as ::core::ffi::c_long) as isize))
-                    as isize,
-            ) as uint32_t;
-            if lo >= 0xdc00 as uint32_t && lo <= 0xdfff as uint32_t {
-                c = c
-                    .wrapping_sub(0xd800 as uint32_t)
-                    .wrapping_mul(0x400 as uint32_t)
-                    .wrapping_add(lo)
-                    .wrapping_sub(0xdc00 as uint32_t)
-                    .wrapping_add(0x10000 as uint32_t);
+            if i + 1 < len {
+                i += 1;
+                let mut lo: uint32_t = *str_pool.offset(
+                    (i + *str_start
+                        .offset((s as ::core::ffi::c_long - 65536 as ::core::ffi::c_long) as isize))
+                        as isize,
+                ) as uint32_t;
+                if lo >= 0xdc00 as uint32_t && lo <= 0xdfff as uint32_t {
+                    c = c
+                        .wrapping_sub(0xd800 as uint32_t)
+                        .wrapping_mul(0x400 as uint32_t)
+                        .wrapping_add(lo)
+                        .wrapping_sub(0xdc00 as uint32_t)
+                        .wrapping_add(0x10000 as uint32_t);
+                } else {
+                    c = 0xfffd as uint32_t;
+                }
             } else {
                 c = 0xfffd as uint32_t;
             }

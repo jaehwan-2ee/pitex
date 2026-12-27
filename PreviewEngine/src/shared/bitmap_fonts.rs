@@ -131,7 +131,9 @@ pub unsafe fn setup(c: *mut conv_ctx, slot: *mut font_slot) -> bool {
         // file search. Installed basename hits must belong to that mode.
         let candidate_path = std::path::Path::new(&candidate);
         if !mode.is_empty() && !mode_matches(candidate_path, &mode) && !candidate_path.is_file() {
-            let requested = std::ffi::CString::new(candidate.as_str()).unwrap();
+            let Ok(requested) = std::ffi::CString::new(candidate.as_str()) else {
+                continue;
+            };
             let resolved = crate::xetex_common_texlive_provider::texlive_file_path(
                 requested.as_ptr(),
                 std::ptr::null_mut(),

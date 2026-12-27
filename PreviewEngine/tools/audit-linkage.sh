@@ -92,6 +92,8 @@ for exe in pitex-preview pitex-preview-xetex; do
       if grep -Eiq "$FORBIDDEN_LIB" <<< "$all_libs"; then fail "$exe links a forbidden library"; fi
       if ! defined=$(nm -gU "$path"); then
         fail "$exe: failed to read defined symbols (nm -gU)"
+      elif [ -z "$defined" ]; then
+        fail "$exe has no readable defined symbols (nm -gU)"
       fi
       if ! undefined=$(nm -gu "$path"); then
         fail "$exe: failed to read undefined symbols (nm -gu)"

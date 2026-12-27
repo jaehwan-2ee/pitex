@@ -29,6 +29,9 @@ case "$3" in
   nourl)     echo '{"formulae":[{"versions":{"stable":"2.0"},"revision":0,"installed":[{"version":"2.0"}],"urls":{"stable":{}}}]}' ;;
   emptyurl)  echo '{"formulae":[{"versions":{"stable":"3.0"},"revision":0,"installed":[{"version":"3.0"}],"urls":{"stable":{"url":"","checksum":"beef"}}}]}' ;;
   nosha)     echo '{"formulae":[{"versions":{"stable":"4.0"},"revision":0,"installed":[{"version":"4.0"}],"urls":{"stable":{"url":"https://example/s.tar.xz"}}}]}' ;;
+  nullsha)   echo '{"formulae":[{"versions":{"stable":"5.0"},"revision":0,"installed":[{"version":"5.0"}],"urls":{"stable":{"url":"https://example/git.git","checksum":null}}}]}' ;;
+  nullurl)   echo '{"formulae":[{"versions":{"stable":"6.0"},"revision":0,"installed":[{"version":"6.0"}],"urls":{"stable":{"url":null,"checksum":null}}}]}' ;;
+  nullstable) echo '{"formulae":[{"versions":{"stable":"7.0"},"revision":0,"installed":[{"version":"7.0"}],"urls":{"stable":null}}]}' ;;
   nobrew)    exit 1 ;;
   *)         echo '{}' ;;
 esac
@@ -62,6 +65,9 @@ check() { # check <desc> <want-present-regex> <want-absent-regex-or->
     cellar nourl 2.0 libn.dylib                        # urls.stable absent
     cellar emptyurl 3.0 libe.dylib                     # url empty
     cellar nosha 4.0 libs.dylib                        # checksum missing
+    cellar nullsha 5.0 libg.dylib                      # checksum JSON null
+    cellar nullurl 6.0 libnu.dylib                     # url and checksum JSON null
+    cellar nullstable 7.0 libns.dylib                  # urls.stable JSON null
     cellar nobrew 1.0 libn2.dylib                      # brew info fails
     echo "/opt/priv/lib/libTECkit.0.dylib	libTECkit.0.dylib"   # source-built
 } > "$WORK/in.tsv"
@@ -74,6 +80,9 @@ check "installed<stable mismatches"    "^MISMATCH harfbuzz keg=14.5.0 formula-st
 check "urls.stable absent mismatches"  "^MISMATCH nourl keg=2.0 formula-stable=2.0 url=none"
 check "empty url mismatches"           "^MISMATCH emptyurl keg=3.0.*url=none"
 check "missing checksum mismatches"    "^MISMATCH nosha keg=4.0.*sha=none"
+check "null checksum mismatches"       "^MISMATCH nullsha keg=5.0.*sha=none" "None"
+check "null url+sha mismatches"        "^MISMATCH nullurl keg=6.0.*url=none sha=none" "None"
+check "null urls.stable mismatches"    "^MISMATCH nullstable keg=7.0.*url=none sha=none" "None"
 check "brew info failure mismatches"   "^MISMATCH nobrew keg=1.0 formula-stable=none"
 check "source-built records dylib ver" "libTECkit.0.dylib = source-built (dylib current_version 9.9.9"
 # every recorded non-source-built line must carry a url+sha pair

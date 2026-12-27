@@ -189,21 +189,17 @@ impl Vm {
         Self::key(value).is_some_and(|key| self.objects.contains_key(&key))
     }
     pub fn track(&mut self, value: &Value) {
-        self.track_inner(value, &mut BTreeSet::new());
-    }
-    fn track_inner(&mut self, value: &Value, visited: &mut BTreeSet<Key>) {
-        let Some(key) = Self::key(value) else {
-            return;
-        };
-        if !visited.insert(key) {
-            return;
-        }
-        if self.objects.contains_key(&key) {
-            return;
-        }
-        if !self.objects.contains_key(&key) {
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![value.clone()];
+        while let Some(current) = stack.pop() {
+            let Some(key) = Self::key(&current) else {
+                continue;
+            };
+            if !visited.insert(key) || self.objects.contains_key(&key) {
+                continue;
+            }
             self.epoch += 1;
-            let storage = match value {
+            let storage = match &current {
                 Value::Array(a) | Value::Proc(a) => Storage::Array(Rc::downgrade(&a.data)),
                 Value::Dict(d) => Storage::Dict(Rc::downgrade(d)),
                 Value::String(s) => Storage::String(Rc::downgrade(&s.data)),
@@ -216,55 +212,44 @@ impl Vm {
                     storage,
                     birth: self.epoch,
                     global: self.global,
-                    access: if matches!(value, Value::File(_)) {
+                    access: if matches!(&current, Value::File(_)) {
                         Access::ReadOnly
                     } else {
                         Access::Unlimited
                     },
                 },
             );
-        }
-        match value {
-            Value::Array(a) | Value::Proc(a) => {
-                let values = a.borrow().to_vec();
-                for child in values {
-                    self.track_inner(&child, visited);
+            match &current {
+                Value::Array(a) | Value::Proc(a) => {
+                    stack.extend(a.borrow().iter().cloned());
                 }
-            }
-            Value::Dict(d) => {
-                let values = d.borrow().values().cloned().collect::<Vec<_>>();
-                for child in values {
-                    self.track_inner(&child, visited);
+                Value::Dict(d) => {
+                    stack.extend(d.borrow().values().cloned());
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
     pub fn scan(&mut self, value: &Value) {
-        self.scan_inner(value, &mut BTreeSet::new());
-    }
-    fn scan_inner(&mut self, value: &Value, visited: &mut BTreeSet<Key>) {
-        let Some(key) = Self::key(value) else {
-            return;
-        };
-        if !visited.insert(key) {
-            return;
-        }
-        self.track(value);
-        match value {
-            Value::Array(a) | Value::Proc(a) => {
-                let children = a.borrow().to_vec();
-                for child in children {
-                    self.scan_inner(&child, visited);
-                }
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![value.clone()];
+        while let Some(current) = stack.pop() {
+            let Some(key) = Self::key(&current) else {
+                continue;
+            };
+            if !visited.insert(key) {
+                continue;
             }
-            Value::Dict(d) => {
-                let children = d.borrow().values().cloned().collect::<Vec<_>>();
-                for child in children {
-                    self.scan_inner(&child, visited);
+            self.track(&current);
+            match &current {
+                Value::Array(a) | Value::Proc(a) => {
+                    stack.extend(a.borrow().iter().cloned());
                 }
+                Value::Dict(d) => {
+                    stack.extend(d.borrow().values().cloned());
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     pub fn set_space(&mut self, value: &Value, global: bool) {
@@ -335,7 +320,71 @@ impl Vm {
             _ => Err("typecheck: access attribute".into()),
         }
     }
+    fn container_depth(
+        value: &Value,
+        limit: usize,
+        active: &mut BTreeSet<Key>,
+        memo: &mut BTreeMap<Key, usize>,
+    ) -> Result<usize, ()> {
+        if !matches!(value, Value::Array(_) | Value::Proc(_) | Value::Dict(_)) {
+            return Ok(0);
+        }
+        let Some(key) = Self::key(value) else {
+            return Ok(0);
+        };
+        if let Some(&depth) = memo.get(&key) {
+            return Ok(depth);
+        }
+        if !active.insert(key) {
+            return Ok(0);
+        }
+        let mut max_child = 0usize;
+        match value {
+            Value::Array(a) | Value::Proc(a) => {
+                for child in a.borrow().iter() {
+                    let d = Self::container_depth(child, limit, active, memo)?;
+                    if d > max_child {
+                        max_child = d;
+                    }
+                    if max_child + 1 > limit {
+                        active.remove(&key);
+                        return Err(());
+                    }
+                }
+            }
+            Value::Dict(d) => {
+                for child in d.borrow().values() {
+                    let d = Self::container_depth(child, limit, active, memo)?;
+                    if d > max_child {
+                        max_child = d;
+                    }
+                    if max_child + 1 > limit {
+                        active.remove(&key);
+                        return Err(());
+                    }
+                }
+            }
+            _ => {}
+        }
+        active.remove(&key);
+        let depth = max_child + 1;
+        if depth > limit {
+            return Err(());
+        }
+        memo.insert(key, depth);
+        Ok(depth)
+    }
     pub fn store(&mut self, dest: &Value, value: &Value) -> Result<(), String> {
+        if matches!(value, Value::Array(_) | Value::Proc(_) | Value::Dict(_)) {
+            const MAX_CONTAINER_DEPTH: usize = 256;
+            let mut active = BTreeSet::new();
+            let mut memo = BTreeMap::new();
+            if Self::container_depth(value, MAX_CONTAINER_DEPTH - 1, &mut active, &mut memo)
+                .is_err()
+            {
+                return Err("limitcheck: container nesting".into());
+            }
+        }
         self.track(dest);
         self.track(value);
         self.write(dest)?;
@@ -541,5 +590,18 @@ mod tests {
         compare(
             r"/a [1] def 0 setgray /s save def .5 setgray a 0 2 put s restore gsave a 0 3 put .8 setgray grestore [currentgray 0 eq a 0 get 3 eq /s save def .5 setgray grestore currentgray 0 eq s restore]",
         );
+    }
+    #[test]
+    fn runtime_container_nesting_is_bounded() {
+        let mut i = Interpreter::new();
+        let err = i
+            .special(
+                "pst: /a [0] def 5000 { [ a ] /a exch def } repeat save",
+                0.,
+                0.,
+                |_| None,
+            )
+            .unwrap_err();
+        assert!(err.contains("limitcheck"), "{err}");
     }
 }
