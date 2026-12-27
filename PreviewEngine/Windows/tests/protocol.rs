@@ -49,14 +49,21 @@ fn main() {
         std::process::exit(1);
     }
     if tool == "bibtex" || tool == "biber" {
-        // Run in the output directory; the database comes from BIBINPUTS.
-        let stem = &args[0];
+        // `./refs` is relative to the working directory; a bare name comes from
+        // BIBINPUTS. Biber tries --input-directory, then the working directory first.
+        let stem = args.last().unwrap();
         let request = fs::read_to_string(format!("{stem}.{}", if tool == "bibtex" { "aux" } else { "bcf" })).unwrap();
         let name = request.split("\\bibdata{").nth(1).or_else(|| request.split("BIB=").nth(1)).unwrap();
         let name = &name[..name.find(|c| c == '}' || c == '\n').unwrap_or(name.len())];
         let inputs = env::var("BIBINPUTS").unwrap();
         let separator = if cfg!(windows) { ';' } else { ':' };
-        let bib = inputs.split(separator).find_map(|dir| fs::read_to_string(PathBuf::from(dir.trim_end_matches('/')).join(format!("{name}.bib"))).ok()).unwrap();
+        let local = args[0].strip_prefix("--input-directory=")
+            .and_then(|dir| fs::read_to_string(format!("{dir}/{name}.bib")).ok())
+            .or_else(|| fs::read_to_string(format!("{name}.bib")).ok())
+            .filter(|_| tool == "biber" || name.starts_with("./"));
+        let bib = if let Some(bib) = local { bib } else {
+            inputs.split(separator).find_map(|dir| fs::read_to_string(PathBuf::from(dir.trim_end_matches('/')).join(format!("{name}.bib"))).ok()).unwrap()
+        };
         fs::write(format!("{stem}.bbl"), format!("{tool}:{}", bib.trim())).unwrap();
         return;
     }
@@ -109,11 +116,13 @@ fn main() {
     });
     let mut next = format!("% {tool}\n");
     if text.contains("PKG") { next += "PKG\n"; }
-    if text.contains("CITE") { next += "\\citation{key}\n\\bibdata{refs}\n"; }
+    if text.contains("WRITESBIB") { fs::write(out.join("refs.bib"), "written entry").unwrap(); }
+    let refs = if text.contains("DOTREFS") { "./refs" } else { "refs" };
+    if text.contains("CITE") { next += &format!("\\citation{{key}}\n\\bibdata{{{refs}}}\n"); }
     if text.contains("LABELS") { next += "\\newlabel{draft}{{1}{1}}\n"; }
     fs::write(&aux, next).unwrap();
     if text.contains("BIBLATEX") {
-        fs::write(out.join(stem).with_extension("bcf"), "BIB=refs\n").unwrap();
+        fs::write(out.join(stem).with_extension("bcf"), format!("BIB={refs}\n")).unwrap();
     }
     let bbl = fs::read_to_string(out.join(stem).with_extension("bbl")).unwrap_or_default();
     let body = format!("engine={tool} {} {} {} {bbl}", text, chapter.unwrap_or_default(), parent_preamble);
@@ -480,6 +489,42 @@ fn citations_run_bibtex_or_biber_against_the_unsaved_snapshot() {
     assert!(body(&biber).contains("biber:saved entry"), "{}", body(&biber));
     peer.quit();
     assert_eq!(fs::read_to_string(root.join("refs.bib")).unwrap(), "saved entry");
+}
+
+/// R16W-08, R16W-09: BibTeX and Biber run in the paper's own folder, whatever
+/// its name, so the database beside the paper wins over the project root's.
+#[test]
+fn citations_use_the_database_beside_a_nested_paper() {
+    for folder in ["paper", "논문", "draft;2026"] {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let bin = tex_tools(&temp);
+        fs::create_dir(root.join(folder)).unwrap();
+        let main = root.join(folder).join("main.tex");
+        fs::write(&main, "CITE").unwrap();
+        fs::write(root.join("refs.bib"), "root entry").unwrap();
+        fs::write(root.join(folder).join("refs.bib"), "sibling entry").unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pitex-preview"));
+        command.env("PATH", path_with(&bin)).env_remove("PITEX_PREVIEW_TEX_ENGINE").env_remove("PITEX_PREVIEW_PROGRAM");
+        let mut peer = Peer::spawn_main(&root, &format!("{folder}/main.tex"), &temp.0.join("preview"), command);
+        // A database TeX writes itself comes first, but only while it writes it.
+        for (generation, (text, tool, entry)) in (1..).zip([
+            ("CITE", "bibtex", "sibling"),
+            ("CITE DOTREFS", "bibtex", "sibling"),
+            ("CITE WRITESBIB", "bibtex", "written"),
+            ("CITE", "bibtex", "sibling"),
+            ("BIBLATEX", "biber", "sibling"),
+            ("BIBLATEX DOTREFS", "biber", "sibling"),
+            ("BIBLATEX WRITESBIB", "biber", "written"),
+            ("BIBLATEX", "biber", "sibling"),
+        ]) {
+            peer.update(generation, json!([{ "path":main, "text":text }]), json!([]));
+            let published = peer.published(generation);
+            assert!(body(&published).contains(&format!("{tool}:{entry} entry")), "{folder} {text}: {}", body(&published));
+            peer.release(&published);
+        }
+        peer.quit();
+    }
 }
 
 /// R11L-113: TeX, BibTeX and Biber get a main file named like an option as a path.
@@ -1059,6 +1104,105 @@ fn real_tex_pdflatex_bibliography() {
         assert!(!root.join("refs.bib").exists());
         peer.quit();
     }
+}
+
+/// The `.bbl` BibTeX made for each update of `main`, whose citations must resolve.
+fn real_bibliographies(root: &Path, out: &Path, main: &str, updates: &[&str]) -> Vec<String> {
+    let mut peer = Peer::spawn_main(root, main, out, Command::new(env!("CARGO_BIN_EXE_pitex-preview")));
+    let mut made = Vec::new();
+    for (generation, text) in (1..).zip(updates) {
+        peer.update(generation, json!([{ "path":root.join(main), "text":text }]), json!([]));
+        let published = peer.published(generation);
+        let build = peer.out.join("build");
+        let log = fs::read_to_string(published["log"].as_str().unwrap()).unwrap();
+        let tool = fs::read_to_string(build.join("bibliography-output.log")).unwrap_or_default();
+        assert!(!log.contains("undefined"), "{main}: {log}\n--- bibtex\n{tool}");
+        assert_eq!(published["errors"], 0, "{published}");
+        made.push(fs::read_to_string(build.join(Path::new(main).with_extension("bbl").file_name().unwrap())).unwrap());
+        peer.release(&published);
+    }
+    peer.quit();
+    made
+}
+
+fn cited(title: &str) -> String {
+    format!("@book{{knuth, author={{Donald Knuth}}, title={{{title}}}, publisher={{AW}}, year={{1984}}}}\n")
+}
+
+/// R16W-08, R16W-09: each database path means what it means in the paper's folder.
+#[test]
+#[ignore = "requires an installed pdfLaTeX and BibTeX"]
+fn real_tex_bibliography_paths_resolve_from_the_papers_folder() {
+    for (folder, database, title) in [
+        ("paper", "refs", "Sibling"),
+        ("paper", "./refs", "Sibling"),
+        ("paper", "../refs", "Root"),
+        ("논문", "refs", "Sibling"),
+        ("draft;2026", "refs", "Sibling"),
+    ] {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        fs::create_dir(root.join(folder)).unwrap();
+        fs::write(root.join("refs.bib"), cited("Root")).unwrap();
+        fs::write(root.join(folder).join("refs.bib"), cited("Sibling")).unwrap();
+        let main = format!("{folder}/main.tex");
+        let text = format!("% !TEX program = pdflatex\n\\documentclass{{article}}\n\\begin{{document}}\nSee \\cite{{knuth}}.\n\\bibliographystyle{{plain}}\n\\bibliography{{{database}}}\n\\end{{document}}\n");
+        fs::write(root.join(&main), &text).unwrap();
+        for bbl in real_bibliographies(&root, &temp.0.join("preview"), &main, &[&text, &text]) {
+            assert!(bbl.contains(title), "{folder} {database}: {bbl}");
+        }
+    }
+}
+
+/// R16W-10: `\bibdata` is in the chapter's `.aux` when the chapter has the bibliography.
+#[test]
+#[ignore = "requires an installed pdfLaTeX and BibTeX"]
+fn real_tex_bibliography_inside_an_included_chapter() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    fs::create_dir(root.join("chapters")).unwrap();
+    fs::write(root.join("refs.bib"), cited("Included")).unwrap();
+    fs::write(root.join("chapters/intro.tex"), "See \\cite{knuth}.\n").unwrap();
+    fs::write(root.join("chapters/references.tex"), "\\bibliographystyle{plain}\n\\bibliography{refs}\n").unwrap();
+    let text = "% !TEX program = pdflatex\n\\documentclass{article}\n\\begin{document}\n\\include{chapters/intro}\n\\include{chapters/references}\n\\end{document}\n";
+    // One session each: a bibliography left from the other spelling would hide a failure.
+    for (out, text) in [("plain", text), ("dotted", &text.replace("{chapters", "{./chapters"))] {
+        for bbl in real_bibliographies(&root, &temp.0.join(out), "main.tex", &[text, text]) {
+            assert!(bbl.contains("Included"), "{out}: {bbl}");
+        }
+    }
+}
+
+/// REVTeX writes its footnotes to `\jobname Notes.bib` on every pass. The one an
+/// ordinary build left beside the paper is older.
+#[test]
+#[ignore = "requires an installed pdfLaTeX and BibTeX"]
+fn real_tex_bibliography_the_paper_writes_wins_over_an_old_copy() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    fs::write(root.join("mainNotes.bib"), cited("Stale")).unwrap();
+    let text = |title: &str| {
+        format!("% !TEX program = pdflatex\n\\documentclass{{article}}\n\\newwrite\\notes\n\\immediate\\openout\\notes=\\jobname Notes.bib\n\\immediate\\write\\notes{{{}}}\n\\immediate\\closeout\\notes\n\\begin{{document}}\nSee \\cite{{knuth}}.\n\\bibliographystyle{{plain}}\n\\bibliography{{\\jobname Notes}}\n\\end{{document}}\n", cited(title).trim())
+    };
+    let made = real_bibliographies(&root, &temp.0.join("preview"), "main.tex", &[&text("First"), &text("Second")]);
+    assert!(made[0].contains("First") && made[1].contains("Second"), "{made:?}");
+    assert_eq!(fs::read_to_string(root.join("mainNotes.bib")).unwrap(), cited("Stale"));
+}
+
+/// A database only an earlier generation wrote no longer hides the project's.
+#[test]
+#[ignore = "requires an installed pdfLaTeX and BibTeX"]
+fn real_tex_bibliography_moved_out_of_the_paper_comes_from_the_project() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    // The project's copy is under another folder, so LaTeX still writes its own.
+    fs::create_dir(root.join("data")).unwrap();
+    let paper = "\\documentclass{article}\n\\begin{document}\nSee \\cite{knuth}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n";
+    let embedded = |title: &str| format!("% !TEX program = pdflatex\n\\begin{{filecontents*}}[overwrite]{{refs.bib}}\n{}\\end{{filecontents*}}\n{paper}", cited(title));
+    fs::write(root.join("data/refs.bib"), cited("Project")).unwrap();
+    let made = real_bibliographies(&root, &temp.0.join("preview"), "main.tex",
+        &[&embedded("First"), &embedded("Second"), &format!("% !TEX program = pdflatex\n{paper}")]);
+    assert!(made[0].contains("First") && made[1].contains("Second") && made[2].contains("Project"), "{made:?}");
 }
 
 /// Query the published bytes through the installed native CLI. Metadata

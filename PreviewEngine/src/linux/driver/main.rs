@@ -2159,12 +2159,18 @@ static mut AUX_ORIGINAL_BUFFERS: std::collections::BTreeMap<String, String> = st
 static mut AUX_GENERATED_FILES: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 static mut AUX_WARNINGS: Vec<String> = Vec::new();
 static mut AUX_SOURCE_WARNINGS: Vec<String> = Vec::new();
+/// The editor's text for the file `path` names, in any spelling.
+unsafe fn aux_editor_buffer(path: &str) -> Option<String> {
+    AUX_ORIGINAL_BUFFERS.get(&crate::embedded_aux::canonical_vfs_key_for_engine(path)).cloned()
+}
 unsafe fn aux_load_original(path: &str) -> Option<String> {
     if crate::embedded_aux::searched_in_tex_tree(path) {
         if let Ok(name) = std::ffi::CString::new(path) {
             if let Some(found) = crate::xetex_common_texlive_provider::texlive_user_file_before_cwd(&name, None) {
+                let found = found.to_string_lossy();
+                if let Some(text) = aux_editor_buffer(&found) { return Some(text); }
                 if let Some(text) = crate::embedded_aux::read_regular_file_bounded(
-                    std::path::Path::new(found.to_string_lossy().as_ref()),
+                    std::path::Path::new(found.as_ref()),
                     libc::O_NONBLOCK,
                     crate::embedded_aux::MAX_AUX_READ_BYTES,
                 ) {
@@ -2174,6 +2180,7 @@ unsafe fn aux_load_original(path: &str) -> Option<String> {
         }
     }
     if let Some(text) = AUX_ORIGINAL_BUFFERS.get(path) { return Some(text.clone()); }
+    if let Some(text) = aux_editor_buffer(path) { return Some(text); }
     let main_dir = std::ffi::CStr::from_ptr(cfg.main_dir.as_ptr()).to_string_lossy();
     if let Some(text) = crate::embedded_aux::read_regular_file_bounded(
         &std::path::Path::new(main_dir.as_ref()).join(path),
@@ -2187,8 +2194,10 @@ unsafe fn aux_load_original(path: &str) -> Option<String> {
     if crate::embedded_aux::searched_in_tex_tree(path) {
         if let Ok(name) = std::ffi::CString::new(path) {
             if let Some(found) = crate::xetex_common_texlive_provider::texlive_search(&name) {
+                let found = found.to_string_lossy();
+                if let Some(text) = aux_editor_buffer(&found) { return Some(text); }
                 return crate::embedded_aux::read_regular_file_bounded(
-                    std::path::Path::new(found.to_string_lossy().as_ref()),
+                    std::path::Path::new(found.as_ref()),
                     libc::O_NONBLOCK,
                     crate::embedded_aux::MAX_AUX_READ_BYTES,
                 );

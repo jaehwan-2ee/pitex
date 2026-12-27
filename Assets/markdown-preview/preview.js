@@ -19,11 +19,23 @@ pitexMd.use(texmath, {
 // delimiters and no digit right after, so "$5 and $10" stays text.
 const PITEX_WRAPPED_MATH = [['\\[', '\\]', true], ['\\(', '\\)', false], ['$', '$', false]];
 
+// The first `close` from `from` on that no backslash escapes (`\$`), or -1.
+function pitexMathEnd(src, close, from) {
+    let end = src.indexOf(close, from);
+    while (end >= 0) {
+        let slashes = end;
+        while (src[slashes - 1] === '\\') slashes--;
+        if ((end - slashes) % 2 === 0) break;
+        end = src.indexOf(close, end + 1);
+    }
+    return end;
+}
+
 pitexMd.inline.ruler.before('escape', 'pitex_wrapped_math', (state, silent) => {
     for (const [open, close, display] of PITEX_WRAPPED_MATH) {
         if (!state.src.startsWith(open, state.pos)) continue;
         const start = state.pos + open.length;
-        const end = state.src.indexOf(close, start);
+        const end = pitexMathEnd(state.src, close, start);
         if (end <= start) continue;
         const content = state.src.slice(start, end);
         if (open === '$' && (state.src[start] === '$' || /^\s|\s$/.test(content) ||
