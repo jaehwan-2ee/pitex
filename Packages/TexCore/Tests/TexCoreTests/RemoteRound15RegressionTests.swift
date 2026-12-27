@@ -402,4 +402,90 @@ final class RemoteRound15RegressionTests: XCTestCase {
         XCTAssertEqual(retry.removedDirectories, ["old_empty"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.mirror.root.appendingPathComponent("old_empty").path))
     }
+
+    // MARK: - R16M-02: a local file that cannot be read is no free place for a download
+
+    func testPullKeepsAnUnreadableLocalFileAsAConflict() async throws {
+        try XCTSkipIf(getuid() == 0, "root ignores file permissions")
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        try put("doc\n", "main.tex", in: fixture.remote)
+        _ = try await fixture.sync.pull()
+
+        try put("unpublished draft\n", "draft.tex", in: fixture.mirror.root)
+        let draft = fixture.mirror.root.appendingPathComponent("draft.tex")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: draft.path)
+        try put("from device\n", "draft.tex", in: fixture.remote)
+
+        let report = try await fixture.sync.pull()
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: draft.path)
+        XCTAssertEqual(report.downloaded, [])
+        XCTAssertEqual(report.conflicts, ["draft.tex"])
+        XCTAssertEqual(readText("draft.tex", in: fixture.mirror.root), "unpublished draft\n")
+    }
+
+    // MARK: - R16M-08: a source map the build no longer writes leaves the mirror with the new PDF
+
+    func testFetchDropsASourceMapTheDeviceNoLongerHas() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        for name in ["main.pdf", "main.synctex.gz", "main.log"] { try put("old\n", name, in: fixture.remote) }
+        _ = try await fixture.sync.pull()
+
+        try put("new\n", "main.pdf", in: fixture.remote)
+        for name in ["main.synctex.gz", "main.log"] {
+            try FileManager.default.removeItem(at: fixture.remote.appendingPathComponent(name))
+        }
+        let fetched = try await fixture.sync.fetch(["main.pdf", "main.synctex.gz", "main.synctex", "main.log"])
+        XCTAssertEqual(Array(fetched.keys), ["main.pdf"])
+        XCTAssertEqual(readText("main.pdf", in: fixture.mirror.root), "new\n")
+        XCTAssertNil(readText("main.synctex.gz", in: fixture.mirror.root))
+        XCTAssertEqual(readText("main.log", in: fixture.mirror.root), "old\n", "only source maps are dropped")
+
+        // A failed build's rollback puts the old map back here: it must not travel to the device.
+        try put("old\n", "main.synctex.gz", in: fixture.mirror.root)
+        let pushed = try await fixture.sync.push()
+        XCTAssertEqual(pushed.uploaded, [])
+        XCTAssertEqual(pushed.conflicts, [])
+        XCTAssertNil(readText("main.synctex.gz", in: fixture.remote))
+    }
+
+    // MARK: - R16M-09: a synced folder replaced by a file
+
+    func testPullReplacesAnUntouchedFolderWithADeviceFileAndProtectsLocalWork() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        try put("a\n", "nested/sub/a.tex", in: fixture.remote)
+        try put("b\n", "nested/b.tex", in: fixture.remote)
+        try FileManager.default.createDirectory(at: fixture.remote.appendingPathComponent("empty"), withIntermediateDirectories: true)
+        _ = try await fixture.sync.pull()
+
+        for name in ["nested", "empty"] {
+            try FileManager.default.removeItem(at: fixture.remote.appendingPathComponent(name))
+            try put("file now\n", name, in: fixture.remote)
+        }
+        let report = try await fixture.sync.pull()
+        XCTAssertEqual(report.downloaded.sorted(), ["empty", "nested"])
+        XCTAssertEqual(report.conflicts, [])
+        for name in ["nested", "empty"] { XCTAssertEqual(readText(name, in: fixture.mirror.root), "file now\n") }
+        let again = try await fixture.sync.pull()
+        XCTAssertEqual(again.downloaded, [])
+
+        // An edited file, or one that only this Mac has, keeps its folder.
+        for (folder, mine) in [("edited", "edited/c.tex"), ("mixed", "mixed/mine.tex")] {
+            try put("c\n", folder + "/c.tex", in: fixture.remote)
+            _ = try await fixture.sync.pull()
+            try put("local work\n", mine, in: fixture.mirror.root)
+            try FileManager.default.removeItem(at: fixture.remote.appendingPathComponent(folder))
+            try put("file now\n", folder, in: fixture.remote)
+            do {
+                _ = try await fixture.sync.pull()
+                XCTFail("\(folder) holds local work, so the pull must report it")
+            } catch SSHError.remote {}
+            XCTAssertEqual(readText(mine, in: fixture.mirror.root), "local work\n")
+            try FileManager.default.removeItem(at: fixture.remote.appendingPathComponent(folder))
+            try FileManager.default.removeItem(at: fixture.mirror.root.appendingPathComponent(folder))
+            _ = try? await fixture.sync.pull()
+        }
+    }
 }

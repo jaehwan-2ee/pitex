@@ -1119,7 +1119,7 @@ extension WorkspaceModel {
     }
 
     static let generatedOutputExtensions = [
-        "pdf", "aux", "log", "out", "synctex.gz", "fdb_latexmk", "fls",
+        "pdf", "aux", "log", "out", "synctex.gz", "synctex", "fdb_latexmk", "fls",
         "toc", "bbl", "blg", "bcf", "run.xml", "idx", "ind", "ilg", "nav",
         "snm", "vrb", "xdv", "lof", "lot",
     ]
