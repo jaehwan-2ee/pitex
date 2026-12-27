@@ -777,7 +777,10 @@ public actor RemoteSync {
     private var replacedOutputs: [String: ReplacedOutput] = [:]
 
     private static func isRestorableOutput(_ path: String) -> Bool {
-        [".pdf", ".synctex", ".synctex.gz"].contains(where: path.hasSuffix)
+        path.hasSuffix(".pdf") || isSourceMap(path)
+    }
+    private static func isSourceMap(_ path: String) -> Bool {
+        path.hasSuffix(".synctex") || path.hasSuffix(".synctex.gz")
     }
     /// R11M-34: files deleted here that Keep Mine kept deleted, with the
     /// device copy taken as the baseline then; pull leaves them deleted
@@ -1053,6 +1056,13 @@ public actor RemoteSync {
             local[path] == nil && remote[path] == plannedManifest[path]
                 && (keptDeletions[path] != nil || !isMissingLocally(path))
         }
+        // A source map is generated, and `fetch` removes one that a build no longer writes but keeps
+        // its baseline: a map the device makes later is taken, not a conflict with a deletion here.
+        let newMaps = plan.conflicts.filter { path in
+            local[path] == nil && remote[path] != nil && Self.isSourceMap(path) && isMissingLocally(path)
+        }
+        plan.conflicts.removeAll(where: newMaps.contains)
+        plan.download += newMaps
         // R11M-11: neither of two device paths that share one local name is
         // written here or deleted.
         let clashes = caseClashes
@@ -1186,8 +1196,8 @@ public actor RemoteSync {
                 // Remove it only when the manifest proves it is untouched here.
                 removeUntouchedBlockingAncestors(of: path, report: &report)
                 if local[path] == nil, let url = containedURL(path, create: false) {
-                    // No hash here can also be a file this Mac may not read: keep it.
-                    if isRegularFile(url) {
+                    // No hash here can also be a file this Mac may not read, or a link made here: keep it.
+                    if let type = Self.entryType(url), type != S_IFDIR {
                         conflicts[path] = .file(file.hash)
                         continue
                     }
@@ -1448,7 +1458,7 @@ public actor RemoteSync {
                     // TeX deletes a companion it no longer writes. A copy left here would map
                     // the new PDF with the old one's lines. The manifest keeps it for the next
                     // pull, so one that a failed build's rollback puts back is not uploaded.
-                    if path.hasSuffix(".synctex") || path.hasSuffix(".synctex.gz"),
+                    if Self.isSourceMap(path),
                        let url = containedURL(path, create: false), isRegularFile(url) {
                         unlink(url.path)
                         localCache[path] = nil
