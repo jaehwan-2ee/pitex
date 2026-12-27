@@ -762,13 +762,25 @@ pub fn is_detached_head_status(raw: impl AsRef<[u8]>) -> bool {
         })
 }
 
-/// Reads symbolic `HEAD`, `HEAD` OID, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, and
-/// `REVERT_HEAD` in one read-only git process.
+/// Reads symbolic `HEAD`, `HEAD` OID, `MERGE_HEAD` (every parent line for
+/// octopus merges), `CHERRY_PICK_HEAD`, and `REVERT_HEAD` in one read-only git
+/// process, without falling back to a literal `refs/heads/HEAD` branch on an
+/// unborn orphan branch (R15L-22).
 pub fn commit_state_args() -> Vec<String> {
     let alias = concat!(
         "alias.pitex-commit-state=!f() { ",
         "sym=$(git symbolic-ref -q HEAD 2>/dev/null || true); printf 'SYM=%s\\n' \"$sym\"; ",
-        "for r in HEAD MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do ",
+        "h=$(git rev-parse -q --verify \"${sym:-HEAD}^{commit}\" 2>/dev/null || true); ",
+        "printf 'HEAD=%s\\n' \"$h\"; ",
+        "mhp=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || true); ",
+        "if [ -n \"$mhp\" ] && [ -f \"$mhp\" ]; then ",
+        "mh=''; while IFS= read -r l || [ -n \"$l\" ]; do ",
+        "l=$(printf '%s' \"$l\" | tr -d ' \\t\\r' | tr '[:upper:]' '[:lower:]'); ",
+        "[ -n \"$l\" ] && mh=\"${mh:+$mh,}$l\"; ",
+        "done <\"$mhp\"; ",
+        "else mh=$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null || true); fi; ",
+        "printf 'MERGE_HEAD=%s\\n' \"$mh\"; ",
+        "for r in CHERRY_PICK_HEAD REVERT_HEAD; do ",
         "o=$(git rev-parse -q --verify \"$r\" 2>/dev/null || true); ",
         "printf '%s=%s\\n' \"$r\" \"$o\"; ",
         "done; }; f"
@@ -978,11 +990,13 @@ pub fn discard_steps(change: &GitChange) -> Vec<Vec<String>> {
         _ => vec![discard_staged_args(path).to_vec()],
     }
 }
-/// True when Discard deletes a never-committed file from disk (untracked or
-/// intent-to-add), so the confirmation uses the delete wording.
+/// True when Discard deletes a never-committed file from disk (untracked,
+/// added, staged copy, or unstaged intent-to-add rename), so the confirmation
+/// uses the delete wording (R15L-24).
 pub fn discard_deletes_file(change: &GitChange) -> bool {
-    change.kind == GitChangeKind::Untracked
-        || (!change.staged && matches!(change.kind, GitChangeKind::Added | GitChangeKind::Renamed))
+    matches!(change.kind, GitChangeKind::Untracked | GitChangeKind::Added)
+        || (change.staged && change.kind == GitChangeKind::Copied)
+        || (!change.staged && change.kind == GitChangeKind::Renamed)
 }
 fn checkout_index_args(path: &str) -> Vec<String> {
     vec!["checkout-index".into(), "-u".into(), "--".into(), path.into()]
@@ -3638,5 +3652,71 @@ mod tests {
             latexdiff_direct_args("/tmp/my dir/old/my paper.tex", "my paper.tex"),
             ["--flatten", "--", "/tmp/my dir/old/my paper.tex", "my paper.tex"]
         );
+    }
+
+    #[test]
+    fn r15l24_discard_deletes_file_covers_added_and_staged_copied() {
+        let mk = |kind, staged| GitChange {
+            path: "a.tex".into(),
+            original_path: (kind == GitChangeKind::Copied || kind == GitChangeKind::Renamed)
+                .then(|| "orig.tex".into()),
+            kind,
+            staged,
+        };
+        assert!(discard_deletes_file(&mk(GitChangeKind::Untracked, false)));
+        assert!(discard_deletes_file(&mk(GitChangeKind::Added, false)));
+        assert!(discard_deletes_file(&mk(GitChangeKind::Added, true)));
+        assert!(discard_deletes_file(&mk(GitChangeKind::Copied, true)));
+        assert!(!discard_deletes_file(&mk(GitChangeKind::Copied, false)));
+        assert!(discard_deletes_file(&mk(GitChangeKind::Renamed, false)));
+        assert!(!discard_deletes_file(&mk(GitChangeKind::Renamed, true)));
+        assert!(!discard_deletes_file(&mk(GitChangeKind::Modified, true)));
+        assert!(!discard_deletes_file(&mk(GitChangeKind::Deleted, true)));
+    }
+
+    #[test]
+    fn r15l22_commit_state_handles_octopus_merge_and_orphan_beside_head_branch() {
+        let repo = TempRepo::new("r15l22");
+        repo.write("a.tex", "base\n");
+        repo.git(&[], &["add", "a.tex"]);
+        repo.git(&[], &["commit", "-qm", "base"]);
+        let base_oid = repo.git(&[], &["rev-parse", "HEAD"]).trim().to_string();
+
+        // Create two divergent branches for octopus MERGE_HEAD.
+        repo.git(&[], &["checkout", "-qb", "b1"]);
+        repo.write("b1.tex", "1\n");
+        repo.git(&[], &["add", "b1.tex"]);
+        repo.git(&[], &["commit", "-qm", "b1"]);
+        let b1_oid = repo.git(&[], &["rev-parse", "HEAD"]).trim().to_string();
+
+        repo.git(&[], &["checkout", "-q", "main"]);
+        repo.git(&[], &["checkout", "-qb", "b2"]);
+        repo.write("b2.tex", "2\n");
+        repo.git(&[], &["add", "b2.tex"]);
+        repo.git(&[], &["commit", "-qm", "b2"]);
+        let b2_oid = repo.git(&[], &["rev-parse", "HEAD"]).trim().to_string();
+
+        repo.git(&[], &["checkout", "-q", "main"]);
+        let git_dir = repo.0.join(".git");
+        std::fs::write(git_dir.join("MERGE_HEAD"), format!("{b1_oid}\n")).unwrap();
+        let (_, single) = parse_commit_state(&repo.git(&[], &commit_state_args()));
+        assert_eq!(single.merge_head.as_deref(), Some(b1_oid.as_str()));
+
+        std::fs::write(git_dir.join("MERGE_HEAD"), format!("{b1_oid}\n{b2_oid}\n")).unwrap();
+        let (_, octopus) = parse_commit_state(&repo.git(&[], &commit_state_args()));
+        assert_eq!(
+            octopus.merge_head.as_deref(),
+            Some(format!("{b1_oid},{b2_oid}").as_str())
+        );
+        assert_ne!(single.merge_head, octopus.merge_head);
+        let _ = std::fs::remove_file(git_dir.join("MERGE_HEAD"));
+
+        // Orphan branch alongside literal `refs/heads/HEAD` must NOT resolve HEAD to `refs/heads/HEAD`.
+        repo.git(&[], &["update-ref", "refs/heads/HEAD", &base_oid]);
+        repo.git(&[], &["checkout", "--orphan", "orphan"]);
+        let (orphan_head, orphan_state) = parse_commit_state(&repo.git(&[], &commit_state_args()));
+        assert_eq!(orphan_head, None);
+        assert_eq!(orphan_state.symbolic_head.as_deref(), Some("refs/heads/orphan"));
+        assert!(!orphan_state.detached_head);
     }
 }

@@ -46,7 +46,8 @@ impl Engine {
         // Strict navigation: only the initial `load_html` is allowed. Every
         // later navigation (link clicks, meta refresh, location=…) is
         // cancelled — clicked links go through `preview_link_action`.
-        let policy = RefCell::new(NavigationPolicy::new());
+        let policy = Rc::new(RefCell::new(NavigationPolicy::new()));
+        let policy_nav = policy.clone();
         let open_link = hooks.open_link.clone();
         view.connect_decide_policy(move |_, decision, kind| {
             use webkit6::{NavigationType, PolicyDecisionType};
@@ -73,9 +74,9 @@ impl Engine {
                 }
             };
             let verdict = if kind == PolicyDecisionType::NewWindowAction {
-                policy.borrow_mut().new_window(uri.as_deref())
+                policy_nav.borrow_mut().new_window(uri.as_deref())
             } else {
-                policy.borrow_mut().navigate(uri.as_deref(), is_link)
+                policy_nav.borrow_mut().navigate(uri.as_deref(), is_link)
             };
             match verdict {
                 NavVerdict::Allow => decision.use_(),
@@ -87,12 +88,28 @@ impl Engine {
             }
             true
         });
+        let crash_retries = Rc::new(Cell::new(0u8));
         let loaded = hooks.loaded.clone();
+        let retries_ok = crash_retries.clone();
         view.connect_load_changed(move |_, event| {
             if event != webkit6::LoadEvent::Finished {
                 return;
             }
+            retries_ok.set(0);
             loaded();
+        });
+        let reset = hooks.reset.clone();
+        let policy_reset = policy.clone();
+        let retries_crash = crash_retries;
+        view.connect_web_process_terminated(move |view, _reason| {
+            reset();
+            let count = retries_crash.get();
+            if count >= 3 {
+                return;
+            }
+            retries_crash.set(count + 1);
+            *policy_reset.borrow_mut() = NavigationPolicy::new();
+            view.load_html(PREVIEW_HTML, Some("file:///"));
         });
         // file:/// origin so relative file:// images resolve.
         view.load_html(PREVIEW_HTML, Some("file:///"));
@@ -155,6 +172,9 @@ impl Engine {
 
     /// A GTK widget follows its toplevel by itself.
     pub(super) fn follow_parent(&self) {}
+
+    /// WebKitGTK reloads itself on `web-process-terminated`.
+    pub(super) fn retry_if_mapped(&self) {}
 }
 
 /// The printed PDF at `printed` replaces `path`, the name the user chose.

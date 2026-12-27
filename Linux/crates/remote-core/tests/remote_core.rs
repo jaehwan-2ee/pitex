@@ -4240,3 +4240,163 @@ fn r14w_04_hard_linked_sibling_is_not_treated_as_case_rename() {
     assert!(!mirror.root().join("a.tex").exists());
     assert_eq!(read(&mirror.root().join("b.tex")).as_deref(), Some("shared"));
 }
+
+/// R15L-07: SSH Clean allows `.pitex-live/<stem>/` (exact one-level folder)
+/// while keeping `.git/`, bare `.pitex-live/`, deeper subpaths, and symlink
+/// ancestry blocked.
+#[cfg(unix)]
+#[test]
+fn r15l_07_remote_clean_removes_live_stem_dir_and_blocks_protected_paths() {
+    let directory = TempDir::new("r15l-07-clean-live");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    write(&remote.join(".pitex-live/main/main.aux"), "aux");
+    write(&remote.join(".pitex-live/other/other.aux"), "keep");
+    write(&remote.join(".git/HEAD"), "ref: refs/heads/main\n");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror, client, None);
+
+    sync.remove_build_outputs(&[
+        ".pitex-live/main/".to_string(),
+        ".pitex-live/".to_string(),
+        ".pitex-live/other/sub/".to_string(),
+        ".git/".to_string(),
+    ])
+    .unwrap();
+
+    assert!(!remote.join(".pitex-live/main").exists(), ".pitex-live/<stem>/ must be cleaned");
+    assert!(remote.join(".pitex-live/other/other.aux").exists(), "sibling live dir must stay");
+    assert!(remote.join(".git/HEAD").exists(), ".git must stay blocked");
+}
+
+/// R15L-19: fetch() rejects unreadable existing outputs (`tar` exit 2) while
+/// still skipping genuinely absent optional outputs (`absent.aux`).
+#[cfg(unix)]
+#[test]
+fn r15l_19_fetch_rejects_unreadable_output_but_skips_absent_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new("r15l-19-fetch-tar");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    write(&remote.join("main.pdf"), "%PDF-1.7");
+    write(&remote.join("main.synctex.gz"), "synctex");
+    let synctex = remote.join("main.synctex.gz");
+    std::fs::set_permissions(&synctex, std::fs::Permissions::from_mode(0o000)).unwrap();
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+    let _restore = Restore(synctex.clone());
+    if std::fs::File::open(&synctex).is_ok() {
+        return; // Running as root; chmod 000 is still readable.
+    }
+
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror, client, None);
+
+    // Unreadable existing output must fail fetch() rather than silently dropping it.
+    let err = sync
+        .fetch(&["main.pdf".to_string(), "main.synctex.gz".to_string()])
+        .unwrap_err();
+    assert!(!err.to_string().is_empty(), "{err}");
+
+    // Genuinely absent optional output is still skipped cleanly.
+    let (fetched, _) = sync
+        .fetch(&["main.pdf".to_string(), "absent.aux".to_string()])
+        .unwrap();
+    assert_eq!(fetched, ["main.pdf"]);
+}
+
+/// R15L-25: an unmanifested unreadable remote file is reported in
+/// `report.failed` without failing the whole pull.
+#[cfg(unix)]
+#[test]
+fn r15l_25_unmanifested_unreadable_remote_file_reported_in_failed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new("r15l-25-unreadable-new");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    write(&remote.join("chapters/secret.tex"), "secret");
+    let secret = remote.join("chapters/secret.tex");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+    let _restore = Restore(secret.clone());
+    if std::fs::File::open(&secret).is_ok() {
+        return;
+    }
+
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror, client, None);
+
+    let report = sync.pull().unwrap();
+    assert!(report.downloaded.contains(&"main.tex".to_string()), "{report:?}");
+    assert!(
+        report.failed.contains(&"chapters/secret.tex".to_string()),
+        "new unreadable remote file must be reported as failed, not silently Synced: {report:?}"
+    );
+    assert!(report.is_partial());
+}
+
+/// R15L-26: moving a file out of a read-only (0555) remote directory must fail
+/// and clean up the hard-linked destination instead of turning Move into Copy.
+#[cfg(unix)]
+#[test]
+fn r15l_26_move_out_of_readonly_remote_dir_fails_and_cleans_up_link() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new("r15l-26-ro-move");
+    let remote = directory.join("remote");
+    write(&remote.join("ro/a.tex"), "content");
+    let ro_dir = remote.join("ro");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = Restore(ro_dir.clone());
+    // Root can unlink from 0555 dirs.
+    if std::fs::write(ro_dir.join(".probe"), "x").is_ok() {
+        let _ = std::fs::remove_file(ro_dir.join(".probe"));
+        return;
+    }
+
+    let err = sync.move_entry("ro/a.tex", "dest.tex", None).unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert!(remote.join("ro/a.tex").exists(), "source must remain on remote");
+    assert!(!remote.join("dest.tex").exists(), "hard-linked destination must be cleaned up");
+}

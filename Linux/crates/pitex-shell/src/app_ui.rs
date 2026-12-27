@@ -677,6 +677,9 @@ pub struct AppState {
     /// Scroll offset applied once the column's adjustment knows its new upper.
     pdf_scroll_anchor: Cell<Option<f64>>,
     pdf_scroll_anchor_retries: Cell<u8>,
+    /// Explicit page jump target preserved when the scroll offset clamps to
+    /// the bottom (or top) of the viewport, cleared as soon as the user scrolls.
+    pdf_clamped_target: Cell<Option<(usize, f64)>>,
     /// Where the reader was when a rebuilt PDF replaced the one on screen.
     pdf_reload_position: Option<crate::pdf::PdfPosition>,
     pub pdf_page: usize,
@@ -917,6 +920,7 @@ impl AppState {
             pdf_built_layout: Cell::new(None),
             pdf_scroll_anchor: Cell::new(None),
             pdf_scroll_anchor_retries: Cell::new(0),
+            pdf_clamped_target: Cell::new(None),
             pdf_reload_position: None,
             pdf_page: 0,
             pdf_scale: 1.5,
@@ -1294,6 +1298,7 @@ impl AppState {
         next.build.custom_shell_acknowledged = acknowledged;
         self.store.update_settings(next);
         self.refresh_shell_warning();
+        self.sync_equation_preview();
     }
 
     /// `customCommandBinding` — an empty field disables the login-shell
@@ -1309,6 +1314,7 @@ impl AppState {
         }
         self.store.update_settings(next);
         self.refresh_shell_warning();
+        self.sync_equation_preview();
     }
 
     // ── appearance ─────────────────────────────────────────────────────────
@@ -1830,11 +1836,15 @@ impl AppState {
                     with_app_state_mut(|st| st.save_action());
                     true
                 }
-                "q" | "q!" | "quit" => {
+                "q" | "quit" => {
                     with_app_state_mut(|st| st.close_tab_action());
                     true
                 }
-                "wq" | "x" => {
+                "q!" | "quit!" => {
+                    with_app_state_mut(|st| st.force_close_tab_action());
+                    true
+                }
+                "wq" | "wq!" | "x" | "x!" => {
                     with_app_state_mut(|st| st.save_and_close_tab_action());
                     true
                 }
@@ -1853,12 +1863,8 @@ impl AppState {
     /// Unsaved text of an open document — the equation preview reads
     /// included definitions from buffers before disk.
     pub fn open_document_text(&self, path: &std::path::Path) -> Option<DocumentText> {
-        let root = self.model.project_url.as_ref()?;
-        let relative = WorkspaceModel::relative_path(path, root).ok()?;
         self.model
-            .registered_sessions
-            .iter()
-            .find(|session| session.path() == &relative)
+            .session_for_url(path)
             .map(|session| session.snapshot().text)
     }
 
@@ -3455,9 +3461,6 @@ impl AppState {
     }
 
     fn local_unsaved(&self, only: Option<&Path>) -> Vec<PathBuf> {
-        let Some(root) = self.model.project_url.clone() else {
-            return Vec::new();
-        };
         self.model
             .registered_sessions
             .iter()
@@ -3466,8 +3469,8 @@ impl AppState {
                 if snapshot.save_state == DocumentSaveState::Clean {
                     return None;
                 }
-                let url = root.join(snapshot.path.raw_value());
-                if only.is_some_and(|only| only != url) {
+                let url = self.model.canonical_session_url(session)?;
+                if only.is_some_and(|only| !WorkspaceModel::same_document_url(only, &url)) {
                     return None;
                 }
                 Some(url)
@@ -3490,15 +3493,24 @@ impl AppState {
     }
 
     fn finish_local_close(&mut self, target: LocalCloseTarget, save: bool) {
+        self.finish_local_close_with_discard(target, save, false);
+    }
+
+    fn finish_local_close_with_discard(
+        &mut self,
+        target: LocalCloseTarget,
+        save: bool,
+        discarded: bool,
+    ) {
         if save {
             let only = match &target {
                 LocalCloseTarget::Document(url) => Some(url.clone()),
                 _ => None,
             };
-            if let Some(error) = self
-                .model
-                .persist_dirty_sessions_matching(|url| only.as_ref().is_none_or(|only| only == url))
-            {
+            if let Some(error) = self.model.persist_dirty_sessions_matching(|url| {
+                only.as_ref()
+                    .is_none_or(|only| WorkspaceModel::same_document_url(only, url))
+            }) {
                 if matches!(target, LocalCloseTarget::Exit) {
                     crate::update::cancel_armed_update();
                 }
@@ -3508,7 +3520,7 @@ impl AppState {
             }
         }
         // Every buffer in scope is now saved or discarded.
-        if matches!(target, LocalCloseTarget::Window | LocalCloseTarget::Exit) {
+        if matches!(target, LocalCloseTarget::Window) {
             self.close_recovery();
         }
         match target {
@@ -3525,7 +3537,7 @@ impl AppState {
             LocalCloseTarget::Project => self.close_after_save(),
             LocalCloseTarget::Document(url) => self.close_document_after_save(url),
             LocalCloseTarget::Open(path) => self.open_selected_after_save(path),
-            LocalCloseTarget::Exit => self.try_exit_for_update(),
+            LocalCloseTarget::Exit => self.try_exit_for_update_with_discard(discarded),
         }
         self.record_recovery();
     }
@@ -3580,8 +3592,8 @@ impl AppState {
             with_app_state_mut(move |st| {
                 st.autosave_suspended = false;
                 match step {
-                    CloseStep::SaveThenClose => st.finish_local_close(target, true),
-                    CloseStep::Close => st.finish_local_close(target, false),
+                    CloseStep::SaveThenClose => st.finish_local_close_with_discard(target, true, false),
+                    CloseStep::Close => st.finish_local_close_with_discard(target, false, true),
                     CloseStep::Stay | CloseStep::Ask => {
                         if matches!(target, LocalCloseTarget::Exit) {
                             crate::update::cancel_armed_update();
@@ -3620,21 +3632,21 @@ impl AppState {
     }
 
     fn try_exit_for_update(&mut self) {
-        if let Err(error) = crate::update::try_exit_for_update(|| {
-            crate::window_ipc::stop();
-            drain_deferred();
-            self.shut_down_resources();
-            end_terminal();
-        }) {
-            self.toast(&error);
-        }
+        self.try_exit_for_update_with_discard(false);
+    }
+
+    fn try_exit_for_update_with_discard(&mut self, discarded: bool) {
+        // Schedule the final drain + installer launch outside the STATE
+        // mutable borrow so queued deferred callbacks can execute (R15W-15).
+        glib::idle_add_local_once(move || {
+            run_deferred_exit_for_update(discarded);
+        });
     }
 
     fn leave_for_update(&mut self) {
         if self.model.remote.is_some() {
             self.stop_and_join_disk_rewrites();
             if !self.model.has_pending_remote_uploads() {
-                self.finish_recovery();
                 self.try_exit_for_update();
                 return;
             }
@@ -5182,6 +5194,24 @@ impl AppState {
         }
     }
 
+    /// Vim `:q!` / `:quit!` — force-close the active tab without prompting to
+    /// save locally or uploading on SSH (R15L-82).
+    pub fn force_close_tab_action(&mut self) {
+        let Some(url) = self.model.active_document_url.clone() else {
+            self.close_after_save();
+            self.record_recovery();
+            return;
+        };
+        if let Some(root) = self.model.project_url.clone() {
+            let target_url = crate::model::standardize(url.clone());
+            cancel_autosaves(|armed| {
+                crate::model::standardize(root.join(armed.path().raw_value())) == target_url
+            });
+        }
+        self.close_document_after_save(url);
+        self.record_recovery();
+    }
+
     /// Vim `:wq` and `:x` — save the active document synchronously (local) or
     /// upload-and-close without queueing a remote build (SSH), then close the
     /// tab directly without racing an async save against a close prompt (R14L-55).
@@ -5499,15 +5529,17 @@ impl AppState {
     }
 
     /// The page the viewport shows: in single-page layout, scrolling stays on
-    /// the current page.
+    /// the current page. When an explicit jump clamped at the scroll bounds,
+    /// keep that target page until the scroll position changes (R15W-20).
     fn pdf_page_at(&self, spans: &[crate::pdf::PdfPageSpan], y: f64, viewport: f64) -> usize {
-        if self.pdf_single_page() {
-            return self.pdf_page.min(spans.len().saturating_sub(1));
-        }
-        let first = crate::pdf::pdf_page_at_viewport(spans, y, viewport);
-        // In two-up rows a jump to the right-hand page keeps it current.
-        let same_row = spans.get(self.pdf_page).zip(spans.get(first)).is_some_and(|(a, b)| a.y == b.y);
-        if same_row { self.pdf_page } else { first }
+        pdf_page_for_viewport(
+            self.pdf_single_page(),
+            self.pdf_page,
+            &self.pdf_clamped_target,
+            spans,
+            y,
+            viewport,
+        )
     }
 
     /// Scale that fits the widest page inside the preview scroller, and for
@@ -5695,7 +5727,13 @@ impl AppState {
             }
             let adj = scroll.vadjustment();
             let max = (adj.upper() - adj.page_size()).max(adj.lower());
-            adj.set_value(y.clamp(adj.lower(), max));
+            let clamped = y.clamp(adj.lower(), max);
+            if (clamped - y).abs() > 0.5 {
+                self.pdf_clamped_target.set(Some((self.pdf_page, clamped)));
+            } else {
+                self.pdf_clamped_target.set(None);
+            }
+            adj.set_value(clamped);
             true
         });
         if applied {
@@ -5780,6 +5818,7 @@ impl AppState {
         let Some(count) = self.pdf.as_ref().map(|d| d.page_count()) else { return };
         if count == 0 { return; }
         let page = position.page.min(count - 1);
+        self.pdf_clamped_target.set(None);
         self.pdf_page = page;
         self.pdf_wheel_overscroll = 0.0;
         self.render_pdf_page();
@@ -6360,8 +6399,12 @@ impl AppState {
         let bottom = top + (h * scale).max(2.0);
         let (view, viewport) = self.pdf_viewport_origin();
         if viewport > 16.0 && top >= view + 8.0 && bottom <= view + viewport - 8.0 {
+            if crate::pdf::pdf_page_at_viewport(&spans, view, viewport) != page {
+                self.pdf_clamped_target.set(Some((page, view)));
+            }
             return;
         }
+        self.pdf_clamped_target.set(None);
         self.set_pdf_scroll_anchor(Some((top - 32.0).max(span.y)));
         self.apply_pdf_scroll_anchor();
     }
@@ -6370,6 +6413,7 @@ impl AppState {
         let Some(count) = self.pdf.as_ref().map(|d| d.page_count()) else { return };
         if count == 0 { return; }
         let target = ((page.max(1) - 1) as usize).min(count - 1);
+        self.pdf_clamped_target.set(None);
         self.pdf_page = target;
         self.render_pdf_page();
         self.scroll_pdf_highlight_into_view(target, y, h);
@@ -6385,13 +6429,17 @@ impl AppState {
         let generation = self.highlight_generation.get();
         UI.with(|ui| {
             let (Some(picture), Some(hl), Some(doc)) = (
-                ui.pdf_picture.borrow().as_ref().cloned(),
+                ui.pdf_page_pictures
+                    .borrow()
+                    .get(target)
+                    .cloned()
+                    .or_else(|| ui.pdf_picture.borrow().as_ref().cloned()),
                 ui.pdf_highlight.borrow().as_ref().cloned(),
                 self.pdf.as_ref(),
             ) else {
                 return;
             };
-            let Some((w_pt, h_pt)) = doc.page_size(self.pdf_page) else {
+            let Some((w_pt, h_pt)) = doc.page_size(target) else {
                 return;
             };
             let alloc_w = picture.width() as f64;
@@ -6979,8 +7027,14 @@ impl AppState {
                 .to_string_lossy().replace('\\', "/");
             let labels = project_feature::project_file_labels(&self.model.project_files.iter().map(relative).collect::<Vec<_>>());
             for url in &self.model.open_documents {
-                let active = self.model.active_document_url.as_ref() == Some(url);
-                let is_dirty = unsaved.contains(url);
+                let active = self
+                    .model
+                    .active_document_url
+                    .as_ref()
+                    .is_some_and(|active| WorkspaceModel::same_document_url(active, url));
+                let is_dirty = unsaved
+                    .iter()
+                    .any(|dirty| WorkspaceModel::same_document_url(dirty, url));
                 let label_text = labels.get(&relative(url)).map(String::as_str);
                 let chip = gtk4::Box::builder()
                     .orientation(gtk4::Orientation::Horizontal)
@@ -7437,13 +7491,15 @@ impl AppState {
         if action.closes_workspace() {
             self.stop_and_join_disk_rewrites();
             UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.set_sensitive(false)));
-            if let Some(agent) = self.agent.as_mut() {
-                agent.shutdown_and_wait();
+            if !matches!(action, RemoteSaveAction::CloseDocument(_)) {
+                if let Some(agent) = self.agent.as_mut() {
+                    agent.shutdown_and_wait();
+                }
+                self.shutdown_agent();
+                self.model.invalidate_live();
+                self.model.cancel_build();
+                self.model.stop_embedded();
             }
-            self.shutdown_agent();
-            self.model.invalidate_live();
-            self.model.cancel_build();
-            self.model.stop_embedded();
         }
         if already_saving {
             return;
@@ -7469,6 +7525,10 @@ impl AppState {
     }
 
     fn complete_remote_close_action(&mut self, action: RemoteSaveAction) {
+        self.complete_remote_close_action_with_discard(action, false);
+    }
+
+    fn complete_remote_close_action_with_discard(&mut self, action: RemoteSaveAction, discarded: bool) {
         match action {
             RemoteSaveAction::Build(_) | RemoteSaveAction::Save => {}
             RemoteSaveAction::CloseProject => self.close_after_save(),
@@ -7482,8 +7542,7 @@ impl AppState {
                 });
             }
             RemoteSaveAction::ExitForUpdate => {
-                self.finish_recovery();
-                self.try_exit_for_update();
+                self.try_exit_for_update_with_discard(discarded);
             }
         }
     }
@@ -7509,7 +7568,7 @@ impl AppState {
         dialog.connect_response(move |dialog, response| {
             if response == gtk4::ResponseType::Reject {
                 let action = action.clone();
-                with_app_state_mut(move |st| st.complete_remote_close_action(action));
+                with_app_state_mut(move |st| st.complete_remote_close_action_with_discard(action, true));
             } else if matches!(action, RemoteSaveAction::ExitForUpdate) {
                 crate::update::cancel_armed_update();
             }
@@ -9412,7 +9471,9 @@ impl AppState {
                 let renamed = result.as_ref().map(|report| report.renamed.clone()).unwrap_or_default();
                 // The watched project itself can hold the folder (R11W-07):
                 // such a pull runs once more without the watches, below.
-                let watched = !self.watchers.is_empty() && result.as_ref().is_ok_and(|report| !report.held.is_empty());
+                // Never retry rollback-recovery failures automatically (R15W-06).
+                let watched = !self.watchers.is_empty()
+                    && result.as_ref().is_ok_and(|report| report.has_retryable_held());
                 let surface_offline = matches_mirror
                     && !watched
                     && match &result {
@@ -9447,9 +9508,9 @@ impl AppState {
                 }
                 if let Some(remote) = self.model.remote.as_ref().filter(|remote| watched && remote.sync.mirror.directory == root) {
                     let sync = remote.sync.clone();
-                    // Refused while another file operation runs: the next
-                    // check pulls again.
-                    let _ = self.run_file_op(
+                    // Refused while another file operation runs: surface the
+                    // offline reason so recovery info is never hidden (R15W-06).
+                    if self.run_file_op(
                         true,
                         true,
                         move || sync.pull().map_err(|e| e.to_string()),
@@ -9457,7 +9518,11 @@ impl AppState {
                             st.dispatch(WorkspaceMessage::RemotePullFinished { root, result: Ok(report) });
                             Ok(())
                         },
-                    );
+                    ).is_err() {
+                        if let Some(reason) = self.model.remote_offline_reason().map(str::to_string) {
+                            self.toast(&reason);
+                        }
+                    }
                 }
             }
             WorkspaceMessage::RemoteResolveFinished {
@@ -9917,6 +9982,32 @@ pub(crate) fn drain_deferred() {
 /// waiting for that one then aborted each exit (R11W-03).
 pub(crate) fn end_terminal() {
     drop(UI.with(|ui| ui.terminal.take()));
+}
+
+/// Final step of an `ExitRequested` update, executed outside any `STATE`
+/// mutable borrow so queued deferred callbacks run before rechecking dirty
+/// state and starting the installer (R15W-15 / R15L-81).
+fn run_deferred_exit_for_update(discarded: bool) {
+    drain_deferred();
+    if !discarded {
+        let needs_save = STATE.with(|slot| {
+            let slot = slot.borrow();
+            let Some(state) = slot.as_ref() else { return false };
+            let Ok(st) = state.try_borrow() else { return true };
+            if st.model.remote.is_some() {
+                st.model.has_pending_remote_uploads() || !st.local_unsaved(None).is_empty()
+            } else {
+                !st.local_unsaved(None).is_empty()
+            }
+        });
+        if needs_save {
+            with_app_state_mut(|st| st.leave_for_update());
+            return;
+        }
+    }
+    if let Err(error) = crate::update::try_exit_for_update(shut_down) {
+        with_app_state_mut(move |st| st.toast(&error));
+    }
 }
 
 /// Updater exits pass through the same forced SSH Save as window close.
@@ -16238,6 +16329,7 @@ impl AppState {
             return self.finish_disk_rewrites(&origin, None, done, Vec::new(), report);
         };
         let registry = self.model.registry.clone();
+        let open_sessions = self.model.registered_sessions.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.project_search.replacing.push(stop.clone());
         let handle = std::thread::spawn(move || {
@@ -16247,10 +16339,11 @@ impl AppState {
                 if stop.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
-                let one = WorkspaceModel::rewrite_closed_file_cancellable(
+                let one = WorkspaceModel::rewrite_closed_file_checked(
                     &root,
                     url,
                     &registry,
+                    &open_sessions,
                     Some(&stop),
                     |disk| rewrite(url, disk),
                 );
@@ -16290,10 +16383,8 @@ impl AppState {
         self.project_search.replacing_handles.retain(|h| !h.is_finished());
         self.model.record_disk_writes(&written);
         // Only open files have a session to update: no disk access for the rest.
-        let root = self.model.project_url.clone().unwrap_or_default();
         for url in &written {
-            let Ok(relative) = WorkspaceModel::relative_path(url, &root) else { continue };
-            if self.model.registered_sessions.iter().any(|session| session.path() == &relative) {
+            if self.model.session_for_url(url).is_some() {
                 self.model.process_disk_change(url);
             }
         }
@@ -23880,7 +23971,7 @@ mod r14_app_ui_tests {
             "pwsh.exe"
         );
         let batch = crate::compat::windows_batch_command(r"C:\tmp\auth.bat", WindowsShell::Cmd);
-        assert!(batch.starts_with("cmd /s /c "), "{batch}");
+        assert!(batch.contains("cmd.exe") && batch.contains(" /s /c "), "{batch}");
         assert!(!batch.contains("wslpath") && !batch.contains("$env:"));
     }
 
@@ -24107,4 +24198,77 @@ mod r14_app_ui_tests {
         assert!(rows.contains(&(ToolDiffRowKind::Added, "+evil".into())), "{rows:?}");
         assert!(rows.contains(&(ToolDiffRowKind::Meta, "\\ Replace once".into())), "{rows:?}");
     }
+
+    #[test]
+    fn r15l64_close_document_keeps_closes_workspace_guard() {
+        assert!(RemoteSaveAction::CloseDocument(PathBuf::from("main.tex")).closes_workspace());
+        assert!(!RemoteSaveAction::Save.closes_workspace());
+        assert!(!RemoteSaveAction::Build(None).closes_workspace());
+    }
+
+    #[test]
+    fn r15w20_clamped_pdf_target_persists_until_user_scrolls() {
+        // 6 pages in 2-up layout (rows at y = 0, 312, 624; height 300 except last page 200).
+        let spans = vec![
+            crate::pdf::PdfPageSpan { index: 0, y: 0.0, width: 200.0, height: 300.0 },
+            crate::pdf::PdfPageSpan { index: 1, y: 0.0, width: 200.0, height: 300.0 },
+            crate::pdf::PdfPageSpan { index: 2, y: 312.0, width: 200.0, height: 300.0 },
+            crate::pdf::PdfPageSpan { index: 3, y: 312.0, width: 200.0, height: 300.0 },
+            crate::pdf::PdfPageSpan { index: 4, y: 624.0, width: 200.0, height: 200.0 },
+            crate::pdf::PdfPageSpan { index: 5, y: 624.0, width: 200.0, height: 200.0 },
+        ];
+        // Viewport 700px clamps jump to page 4 (y=624) to max_scroll = 224.
+        let clamped = Cell::new(Some((4usize, 224.0)));
+        assert_eq!(pdf_page_for_viewport(false, 4, &clamped, &spans, 224.0, 700.0), 4);
+        assert_eq!(clamped.get(), Some((4, 224.0)));
+        // User scrolls away to y=100 -> clamped target clears and top-row behavior resumes.
+        assert_eq!(pdf_page_for_viewport(false, 4, &clamped, &spans, 100.0, 700.0), 0);
+        assert_eq!(clamped.get(), None);
+    }
+
+    #[test]
+    fn r15w15_drain_deferred_executes_when_state_borrow_is_released() {
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let cell = Rc::new(RefCell::new(false));
+                {
+                    let _held = cell.borrow_mut();
+                    with_state_mut(&cell, |ran| *ran = true);
+                    // While borrowed, drain_deferred cannot run the callback.
+                    drain_deferred();
+                    assert!(!*_held);
+                }
+                // Once released (as in run_deferred_exit_for_update), drain_deferred runs it immediately.
+                drain_deferred();
+                assert!(*cell.borrow(), "queued callback must run when STATE borrow is released");
+            })
+            .unwrap();
+    }
+}
+
+fn pdf_page_for_viewport(
+    single_page: bool,
+    current_page: usize,
+    clamped_target: &Cell<Option<(usize, f64)>>,
+    spans: &[crate::pdf::PdfPageSpan],
+    y: f64,
+    viewport: f64,
+) -> usize {
+    if single_page {
+        return current_page.min(spans.len().saturating_sub(1));
+    }
+    if let Some((target, clamped_y)) = clamped_target.get() {
+        if (y - clamped_y).abs() <= 0.5 {
+            return target.min(spans.len().saturating_sub(1));
+        }
+        clamped_target.set(None);
+    }
+    let first = crate::pdf::pdf_page_at_viewport(spans, y, viewport);
+    // In two-up rows a jump to the right-hand page keeps it current.
+    let same_row = spans
+        .get(current_page)
+        .zip(spans.get(first))
+        .is_some_and(|(a, b)| a.y == b.y);
+    if same_row { current_page } else { first }
 }

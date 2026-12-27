@@ -930,6 +930,16 @@ pub fn plan_copy_in(
             ));
         };
         let dest = ensure_within_root(&target.join(name), project_root)?;
+        let Some(rel) = relative_posix_path(&dest, project_root) else {
+            if dest.to_str().is_none() {
+                return Err(WorkspaceOpError::InvalidName(format!(
+                    "{} is not a valid Unicode name. Rename it outside Pitex first.",
+                    dest.display()
+                )));
+            }
+            return Err(WorkspaceOpError::OutsideProject(dest));
+        };
+        ensure_project_key(&rel)?;
         if is_dir && is_same_or_descendant(&target, &source) {
             return Err(WorkspaceOpError::CannotMoveIntoSelf {
                 source,
@@ -2297,6 +2307,10 @@ pub fn plan_reference_updates(
         .iter()
         .map(|(_, text)| excluded_byte_ranges(text))
         .collect();
+    let blanked_per_file: Vec<String> = tex_files
+        .iter()
+        .map(|(_, text)| language_core::blank_inert(text))
+        .collect();
     let names_per_file: Vec<Vec<FileName>> = tex_files.iter().map(|(_, text)| file_names(text)).collect();
     let path_to_idx: std::collections::HashMap<PathBuf, usize> = norm_file_paths
         .iter()
@@ -2379,15 +2393,16 @@ pub fn plan_reference_updates(
     let inputs: Vec<Vec<(usize, String, Lookup)>> = tex_files
         .iter()
         .zip(&excluded_per_file)
+        .zip(&blanked_per_file)
         .zip(&names_per_file)
-        .map(|(((_, text), excluded), names)| {
+        .map(|((((_, text), excluded), blanked), names)| {
             let mut found: Vec<(usize, String, Lookup)> = names
                 .iter()
                 .filter(|name| name.chapter)
                 .map(|name| (name.at, text[name.range.clone()].to_string(), Lookup::MainThenOwn))
                 .collect();
             for (re, lookup) in [(&re_import, Lookup::Main), (&re_subimport, Lookup::Own)] {
-                for cap in re.captures_iter(text) {
+                for cap in re.captures_iter(blanked) {
                     let at = cap.get(0).unwrap().start();
                     if is_excluded(at, excluded) {
                         continue;
@@ -2449,10 +2464,10 @@ pub fn plan_reference_updates(
         }
     }
     // Pre-parse TeX group scopes and `\graphicspath` events for each file once.
-    let scope_events_per_file: Vec<Vec<(usize, GraphicsScopeEvent)>> = tex_files
+    let scope_events_per_file: Vec<Vec<(usize, GraphicsScopeEvent)>> = blanked_per_file
         .iter()
         .zip(&excluded_per_file)
-        .map(|((_, text), excluded)| extract_graphics_scope_events(text, excluded))
+        .map(|(blanked, excluded)| extract_graphics_scope_events(blanked, excluded))
         .collect();
 
     // Trace each top-level main independently so per-main `(root_dir, graphics_timeline)`
@@ -2641,9 +2656,10 @@ pub fn plan_reference_updates(
                 edits.push((name.range.start, name.range.end, written));
             }
 
+            let blanked = blanked_per_file[idx].as_str();
             let scan_import_pair =
                 |edits: &mut Vec<(usize, usize, Option<String>)>, re: &Regex, bases: &[PathBuf]| {
-                    for cap in re.captures_iter(text) {
+                    for cap in re.captures_iter(blanked) {
                         let full = cap.get(0).unwrap();
                         if is_excluded(full.start(), excluded) {
                             continue;
@@ -2694,7 +2710,7 @@ pub fn plan_reference_updates(
 
             // A `\graphicspath` entry naming a moved folder, or one inside
             // it, follows it; the figures found through it keep their names.
-            for cap in re_graphicspath.captures_iter(text) {
+            for cap in re_graphicspath.captures_iter(blanked) {
                 let (full, body) = (cap.get(0).unwrap(), cap.get(1).unwrap());
                 if is_excluded(full.start(), excluded) {
                     continue;
@@ -3355,7 +3371,7 @@ mod tests {
         for shell in ["wsl.exe", "wsl -d Ubuntu", r#""C:\Windows\System32\wsl.exe" -d Debian"#] {
             assert_eq!(
                 local_cd_command(dir, true, Some(shell)).unwrap(),
-                r#"p=$(wslpath -u 'C:\Users\O'\''Neil\My paper') && [ -n "$p" ] && cd -- "$p""#
+                r#"test -n "$(wslpath -u 'C:\Users\O'\''Neil\My paper')" && cd -- "$(wslpath -u 'C:\Users\O'\''Neil\My paper')""#
             );
         }
         assert!(local_cd_command(dir, true, Some("nu.exe")).is_err());
@@ -4709,5 +4725,55 @@ mod tests {
         let root = dir.0.canonicalize().unwrap();
         assert!(create_new_file(&root, "1:2.tex", &root).is_err());
         assert!(!root.join("1:2.tex").exists());
+    }
+
+    #[test]
+    fn r15l62_reference_updates_ignore_comments_in_graphicspath_and_import() {
+        let dir = TempDir::new("r15l62-comments");
+        let root = dir.0.canonicalize().unwrap();
+        write(&root.join("real/fig.png"), "real");
+        write(&root.join("fake/fig.png"), "fake");
+        write(&root.join("figs/plot.png"), "plot");
+        write(&root.join("chapters/ch1.tex"), "chapter");
+
+        // Commented `{fake/}` inside `\graphicspath` must not corrupt live `\includegraphics{fig}`.
+        let main_a = "\\documentclass{article}\n\\graphicspath{\n  {real/}\n  % {fake/}\n}\n\\begin{document}\n\\includegraphics{fig}\n\\end{document}\n";
+        let files_a = vec![(root.join("main.tex"), main_a.to_string())];
+        let plan_a = plan_reference_updates(
+            &[(root.join("fake/fig.png"), root.join("fake/fig2.png"))],
+            &root,
+            &files_a,
+        );
+        assert!(plan_a.updates.is_empty(), "unexpected updates: {:?}", plan_a.updates);
+
+        // Comment between `\graphicspath` and `{{figs/}}` and between `\import{chapters/}` and `{ch1}` still updates.
+        let main_b = "\\documentclass{article}\n\\graphicspath % comment\n{{figs/}}\n\\begin{document}\n\\import{chapters/}% comment\n{ch1}\n\\end{document}\n";
+        let files_b = vec![(root.join("main.tex"), main_b.to_string())];
+        let plan_gp = plan_reference_updates(
+            &[(root.join("figs"), root.join("images"))],
+            &root,
+            &files_b,
+        );
+        assert_eq!(plan_gp.updates.len(), 1);
+        assert!(plan_gp.updates[0].updated_text.contains("{{images/}}"));
+
+        let plan_imp = plan_reference_updates(
+            &[(root.join("chapters/ch1.tex"), root.join("parts/ch1.tex"))],
+            &root,
+            &files_b,
+        );
+        assert_eq!(plan_imp.updates.len(), 1);
+        assert!(plan_imp.updates[0].updated_text.contains("\\import{parts/}% comment\n{ch1}"));
+    }
+
+    #[test]
+    fn r15l79_plan_copy_in_rejects_invalid_project_key() {
+        let proj = TempDir::new("r15l79-proj");
+        let ext = TempDir::new("r15l79-ext");
+        let root = proj.0.canonicalize().unwrap();
+        let bad = ext.0.join("1:2.tex");
+        write(&bad, "hi");
+        let err = plan_copy_in(&[bad], &root, &root).expect_err("expected InvalidName");
+        assert!(matches!(err, WorkspaceOpError::InvalidName(_)), "{err:?}");
     }
 }

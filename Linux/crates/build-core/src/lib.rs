@@ -262,7 +262,6 @@ impl LoginShellCommandPlan {
 /// unquoted paths with spaces and flags after `.exe`/`.cmd`/`.bat`/`.com`/`.ps1`
 /// (`C:\msys64\msys2_shell.cmd -ucrt64`), bare shell names with flags
 /// (`pwsh -NoLogo`), and unquoted paths with spaces and no flags.
-#[cfg(any(windows, test))]
 fn parse_windows_shell(shell_executable: &str) -> Option<(String, Vec<String>)> {
     let setting = shell_executable.trim();
     if setting.is_empty() {
@@ -286,7 +285,6 @@ fn parse_windows_shell(shell_executable: &str) -> Option<(String, Vec<String>)> 
     Some((program.to_string(), extra))
 }
 
-#[cfg(any(windows, test))]
 fn split_unquoted_windows_shell(setting: &str) -> Option<(&str, &str)> {
     // Prefer an executable extension immediately followed by whitespace, so
     // unquoted paths under `C:\Program Files\...` keep their directory spaces
@@ -317,7 +315,6 @@ fn split_unquoted_windows_shell(setting: &str) -> Option<(&str, &str)> {
     None
 }
 
-#[cfg(any(windows, test))]
 fn split_windows_shell_args(rest: &str) -> Option<Vec<String>> {
     let mut args = Vec::new();
     let mut chars = rest.chars().peekable();
@@ -1457,7 +1454,9 @@ impl LogDirectory {
             // R14M-04: when `fixed == false`, a relative `Changing directory to 'sub/'`
             // may have been preceded by `cd other`, so it must not mark `is_known = true`.
             self.is_known = self.fixed || (!is_relative && is_here);
-        } else if line.starts_with("Latexmk: Undoing directory change") {
+        } else if line.starts_with("Latexmk: Undoing directory change")
+            || line.starts_with("Latexmk: This is Latexmk")
+        {
             self.current = self.launch.clone();
             self.is_known = self.fixed;
         }
@@ -1945,12 +1944,14 @@ impl ProcessControl {
         #[cfg(unix)]
         {
             terminate_group(self.pid);
-            let pid = self.pid;
-            let grace = self.grace_period;
-            std::thread::spawn(move || {
-                std::thread::sleep(grace);
-                if process_group_exists(pid) { kill_group(pid); }
-            });
+            if process_group_exists(self.pid) {
+                let pid = self.pid;
+                let grace = self.grace_period;
+                std::thread::spawn(move || {
+                    std::thread::sleep(grace);
+                    if process_group_exists(pid) { kill_group(pid); }
+                });
+            }
         }
         #[cfg(windows)]
         self.job.stop().map_err(|e| ProcessRunnerError::WaitFailed { code: e.raw_os_error().unwrap_or(1) })?;
@@ -2361,7 +2362,10 @@ fn spawn(
         .map(|s| CString::new(s.as_str()))
         .collect::<Result<_, _>>()
         .map_err(|_| ProcessRunnerError::SpawnFailed { code: libc::EINVAL })?;
-    let mut argv: Vec<*mut i8> = argv_c.iter().map(|s| s.as_ptr() as *mut i8).collect();
+    let mut argv: Vec<*mut libc::c_char> = argv_c
+        .iter()
+        .map(|s| s.as_ptr() as *mut libc::c_char)
+        .collect();
     argv.push(std::ptr::null_mut());
 
     let mut keys: Vec<&String> = environment.keys().collect();
@@ -2371,7 +2375,10 @@ fn spawn(
         .map(|k| CString::new(format!("{k}={}", environment[*k])))
         .collect::<Result<_, _>>()
         .map_err(|_| ProcessRunnerError::SpawnFailed { code: libc::EINVAL })?;
-    let mut envp: Vec<*mut i8> = env_c.iter().map(|s| s.as_ptr() as *mut i8).collect();
+    let mut envp: Vec<*mut libc::c_char> = env_c
+        .iter()
+        .map(|s| s.as_ptr() as *mut libc::c_char)
+        .collect();
     envp.push(std::ptr::null_mut());
 
     // ETXTBSY is transient here: another thread's posix_spawn child briefly
@@ -3558,7 +3565,11 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                             standardized_path(&target.project_root.join(path))
                         }
                     };
-                    let known = LatexmkRun::working_directory(&command.command, &custom_working_dir);
+                    let known = LatexmkRun::working_directory(
+                        &command.command,
+                        &command.shell_executable,
+                        &custom_working_dir,
+                    );
                     let directory = known.as_deref().unwrap_or(&custom_working_dir);
                     self.set_log_directory(
                         &id,
@@ -4945,17 +4956,25 @@ fn has_newer_source(
     }
     let local_root = resolving_symlinks_in_path(&target.project_root);
     let local_dir = resolving_symlinks_in_path(source.parent().unwrap_or(&local_root));
-    let recorder = read_recorder_bytes(output, &local_dir, &local_root, target, command);
-    if recorder.is_empty() {
+    let Some((recorder_path, recorder)) =
+        read_recorder_bytes(output, &local_dir, &local_root, target, command)
+    else {
         return false;
-    }
-    let (inputs, generated) = parse_recorder_paths(
+    };
+    let (inputs, mut generated) = parse_recorder_paths(
         &recorder,
         &local_dir,
         &local_root,
         &target.source_path,
         &target.output_pdf_path,
     );
+    // BibTeX, makeindex and makeglossaries run separately from TeX, so their
+    // outputs appear as `INPUT` without a matching `OUTPUT` in `.fls` (R15L-10).
+    for base in [output, recorder_path.as_path()] {
+        for ext in ["bbl", "ind", "gls", "acr", "nls"] {
+            generated.insert(resolving_symlinks_in_path(&base.with_extension(ext)));
+        }
+    }
     inputs.difference(&generated).any(|path| is_newer(path))
 }
 
@@ -4965,24 +4984,27 @@ fn read_recorder_bytes(
     local_root: &Path,
     target: &BuildTarget,
     command: Option<&str>,
-) -> Vec<u8> {
+) -> Option<(PathBuf, Vec<u8>)> {
     let default_fls = output.with_extension("fls");
     if let Some(aux) = auxiliary_directory(command, &[local_dir, local_root]) {
         if let Some(file_name) = default_fls.file_name() {
             for base in [local_dir, local_root] {
                 let candidate = standardized_path(&base.join(&aux)).join(file_name);
                 if let Ok(bytes) = std::fs::read(&candidate) {
-                    return bytes;
+                    if !bytes.is_empty() {
+                        return Some((candidate, bytes));
+                    }
                 }
             }
         }
         // With `-auxdir=` / `$aux_dir`, a `.fls` beside the PDF is a leftover
         // unless a live build directory (`-outdir`) may have placed it there.
         if target.build_directory_path.is_none() {
-            return Vec::new();
+            return None;
         }
     }
-    std::fs::read(default_fls).unwrap_or_default()
+    let bytes = std::fs::read(&default_fls).ok()?;
+    (!bytes.is_empty()).then_some((default_fls, bytes))
 }
 
 fn raw_bytes_to_path(raw: &[u8]) -> PathBuf {
@@ -5146,115 +5168,295 @@ struct LatexmkRun {
     shown_logs: HashSet<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ShellWordToken {
-    Word(String),
-    AndAnd,
+/// TeX toolchain executables that cannot change the parent shell's cwd
+/// (ported from `BuildOrchestrator.swift` for R15L-08).
+const FIXED_WORKING_DIRECTORY_TOOLS: &[&str] = &[
+    "latexmk",
+    "pdflatex", "xelatex", "lualatex", "latex",
+    "pdftex", "xetex", "luatex", "tex",
+    "platex", "uplatex", "ptex", "uptex", "dvilualatex", "tectonic",
+    "bibtex", "bibtex8", "bibtexu", "pbibtex", "upbibtex", "biber",
+    "makeindex", "mendex", "upmendex", "xindex",
+    "makeglossaries", "makeglossaries-lite",
+    "dvips", "dvipdfmx", "ps2pdf",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellCommandSyntax {
+    Posix,
+    WindowsCmd,
+    WindowsPowerShell,
 }
 
-/// Tokenize simple POSIX single- and double-quoted words for literal command
-/// analysis, rejecting shell metacharacters outside single quotes and `$`/
-/// backtick/backslash expansions inside double quotes (R14L-03, R14M-16).
-fn tokenize_simple_shell_command(command: &str) -> Option<Vec<ShellWordToken>> {
-    let mut tokens = Vec::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandSeparator {
+    And,
+    Semicolon,
+}
+
+fn shell_command_syntax(shell_executable: &str) -> ShellCommandSyntax {
+    let program = parse_windows_shell(shell_executable)
+        .map(|(program, _)| program)
+        .unwrap_or_else(|| shell_executable.trim().to_string());
+    let name = program
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let stem = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".cmd"))
+        .or_else(|| name.strip_suffix(".bat"))
+        .or_else(|| name.strip_suffix(".com"))
+        .unwrap_or(&name);
+    if stem == "cmd" {
+        ShellCommandSyntax::WindowsCmd
+    } else if stem == "powershell"
+        || stem == "pwsh"
+        || name.starts_with("powershell")
+        || name.starts_with("pwsh")
+    {
+        ShellCommandSyntax::WindowsPowerShell
+    } else {
+        ShellCommandSyntax::Posix
+    }
+}
+
+/// Tokenize a single-line simple command chain separated only by `&&` or `;`,
+/// rejecting shell metacharacters outside quotes and expansions inside double
+/// quotes. Admits literal `\` path separators only when the selected shell uses
+/// Windows syntax (R14L-03, R14M-16, R15L-08, R15W-24).
+fn tokenize_simple_chain(
+    command: &str,
+    syntax: ShellCommandSyntax,
+) -> Option<Vec<(Vec<String>, Option<CommandSeparator>)>> {
+    let windows_paths = matches!(
+        syntax,
+        ShellCommandSyntax::WindowsCmd | ShellCommandSyntax::WindowsPowerShell
+    );
+    let mut commands: Vec<(Vec<String>, Option<CommandSeparator>)> = Vec::new();
     let mut chars = command.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        match c {
-            ' ' | '\t' => {
-                chars.next();
-            }
-            '\n' | '\r' | '\0' => return None,
-            '&' => {
-                chars.next();
-                if chars.next() != Some('&') {
-                    return None;
+    loop {
+        while matches!(chars.peek(), Some(' ' | '\t')) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut words: Vec<String> = Vec::new();
+        let mut separator: Option<CommandSeparator> = None;
+        while let Some(&c) = chars.peek() {
+            match c {
+                ' ' | '\t' => {
+                    chars.next();
                 }
-                tokens.push(ShellWordToken::AndAnd);
-            }
-            _ => {
-                let mut word = String::new();
-                while let Some(&ch) = chars.peek() {
-                    match ch {
-                        ' ' | '\t' | '&' => break,
-                        '\n' | '\r' | '\0' => return None,
-                        '\'' => {
-                            chars.next();
-                            let mut closed = false;
-                            for q in chars.by_ref() {
-                                if q == '\'' {
-                                    closed = true;
-                                    break;
-                                }
-                                if matches!(q, '\n' | '\r' | '\0') {
+                '\n' | '\r' | '\0' => return None,
+                ';' => {
+                    if syntax == ShellCommandSyntax::WindowsCmd {
+                        return None;
+                    }
+                    chars.next();
+                    if chars.peek() == Some(&';') {
+                        return None;
+                    }
+                    separator = Some(CommandSeparator::Semicolon);
+                    break;
+                }
+                '&' => {
+                    chars.next();
+                    if chars.next() != Some('&') || chars.peek() == Some(&'&') {
+                        return None;
+                    }
+                    separator = Some(CommandSeparator::And);
+                    break;
+                }
+                _ => {
+                    let mut word = String::new();
+                    let mut had_piece = false;
+                    while let Some(&ch) = chars.peek() {
+                        match ch {
+                            ' ' | '\t' | '&' | ';' => break,
+                            '\n' | '\r' | '\0' => return None,
+                            '\'' => {
+                                if syntax == ShellCommandSyntax::WindowsCmd {
                                     return None;
                                 }
-                                word.push(q);
-                            }
-                            if !closed {
-                                return None;
-                            }
-                        }
-                        '"' => {
-                            chars.next();
-                            let mut closed = false;
-                            for q in chars.by_ref() {
-                                if q == '"' {
-                                    closed = true;
-                                    break;
+                                chars.next();
+                                let mut closed = false;
+                                for q in chars.by_ref() {
+                                    if q == '\'' {
+                                        closed = true;
+                                        break;
+                                    }
+                                    if matches!(q, '\n' | '\r' | '\0') {
+                                        return None;
+                                    }
+                                    word.push(q);
                                 }
-                                if matches!(q, '$' | '`' | '\\' | '!' | '\n' | '\r' | '\0') {
+                                if !closed {
                                     return None;
                                 }
-                                word.push(q);
+                                had_piece = true;
                             }
-                            if !closed {
-                                return None;
+                            '"' => {
+                                chars.next();
+                                let mut closed = false;
+                                while let Some(q) = chars.next() {
+                                    if q == '"' {
+                                        closed = true;
+                                        break;
+                                    }
+                                    if matches!(q, '$' | '`' | '!' | '\n' | '\r' | '\0') {
+                                        return None;
+                                    }
+                                    if syntax == ShellCommandSyntax::WindowsCmd && q == '%' {
+                                        return None;
+                                    }
+                                    if q == '\\' {
+                                        if !windows_paths
+                                            || matches!(chars.peek(), None | Some('"' | '\\'))
+                                        {
+                                            return None;
+                                        }
+                                    }
+                                    word.push(q);
+                                }
+                                if !closed {
+                                    return None;
+                                }
+                                had_piece = true;
                             }
-                        }
-                        ';' | '|' | '<' | '>' | '(' | ')' | '`' | '$' | '\\' | '*' | '?' | '['
-                        | ']' | '{' | '}' | '#' | '!' | '~' | '^' | '%' => return None,
-                        other if other.is_control() => return None,
-                        other => {
-                            chars.next();
-                            word.push(other);
+                            '\\' => {
+                                if !windows_paths {
+                                    return None;
+                                }
+                                chars.next();
+                                word.push('\\');
+                                had_piece = true;
+                            }
+                            '|' | '<' | '>' | '(' | ')' | '`' | '$' | '*' | '?' | '[' | ']'
+                            | '{' | '}' | '#' | '!' | '~' | '^' | '%' => return None,
+                            other if other.is_control() => return None,
+                            other => {
+                                chars.next();
+                                word.push(other);
+                                had_piece = true;
+                            }
                         }
                     }
+                    if !had_piece {
+                        return None;
+                    }
+                    words.push(word);
                 }
-                tokens.push(ShellWordToken::Word(word));
             }
         }
+        if words.is_empty() {
+            return None;
+        }
+        commands.push((words, separator));
+        if separator.is_none() {
+            break;
+        }
     }
-    Some(tokens)
+    if commands.is_empty() || commands.last().is_some_and(|(_, sep)| sep.is_some()) {
+        return None;
+    }
+    Some(commands)
+}
+
+fn is_forbidden_latexmk_arg(arg: &str) -> bool {
+    let Some(opt) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+        return false;
+    };
+    opt == "e"
+        || opt.starts_with("e=")
+        || opt == "usepretex"
+        || opt.starts_with("usepretex=")
+}
+
+fn is_windows_drive_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn known_fixed_tool(words: &[String], syntax: ShellCommandSyntax) -> Option<&'static str> {
+    let first = words.first()?;
+    if first.is_empty() || first.starts_with('-') || first.contains('=') {
+        return None;
+    }
+    let windows_paths = matches!(
+        syntax,
+        ShellCommandSyntax::WindowsCmd | ShellCommandSyntax::WindowsPowerShell
+    );
+    if windows_paths {
+        if (first.contains('/') || first.contains('\\')) && !is_windows_drive_absolute(first) {
+            return None;
+        }
+    } else if first.contains('\\') || (first.contains('/') && !first.starts_with('/')) {
+        return None;
+    }
+    let base = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    let lower = base.to_ascii_lowercase();
+    let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let tool = FIXED_WORKING_DIRECTORY_TOOLS
+        .iter()
+        .copied()
+        .find(|&candidate| {
+            if windows_paths {
+                stripped == candidate
+            } else {
+                base == candidate
+                    || base
+                        .len()
+                        .checked_sub(4)
+                        .is_some_and(|n| {
+                            base.is_char_boundary(n)
+                                && &base[..n] == candidate
+                                && base[n..].eq_ignore_ascii_case(".exe")
+                        })
+            }
+        })?;
+    if tool == "latexmk" && words[1..].iter().any(|arg| is_forbidden_latexmk_arg(arg)) {
+        return None;
+    }
+    Some(tool)
 }
 
 impl LatexmkRun {
-    /// A single literal `latexmk` invocation has a known working directory,
-    /// including `cd sub && latexmk -pdf -outdir='.pitex-live/main' 'main.tex'`.
-    /// Do not guess the cwd of arbitrary shell code (R14L-03, R14M-16).
-    fn working_directory(command: &str, launch: &Path) -> Option<PathBuf> {
-        let tokens = tokenize_simple_shell_command(command)?;
-        let is_latexmk = |w: &str| {
-            let base = w.rsplit(['/', '\\']).next().unwrap_or(w);
-            base == "latexmk" || base.eq_ignore_ascii_case("latexmk.exe")
-        };
-        match tokens.as_slice() {
-            [ShellWordToken::Word(cmd), rest @ ..]
-                if is_latexmk(cmd)
-                    && rest.iter().all(|t| matches!(t, ShellWordToken::Word(_))) =>
-            {
-                Some(standardized_path(launch))
+    /// A simple invocation or `&&`/`;` chain of TeX/BibTeX/Biber/makeindex/
+    /// latexmk commands (or a single `cd <dir> && latexmk ...`) has a known
+    /// working directory. Do not guess the cwd of arbitrary shell code
+    /// (R14L-03, R14M-16, R15L-08, R15W-24).
+    fn working_directory(command: &str, shell_executable: &str, launch: &Path) -> Option<PathBuf> {
+        let syntax = shell_command_syntax(shell_executable);
+        let commands = tokenize_simple_chain(command, syntax)?;
+        if commands.len() == 2
+            && commands[0].1 == Some(CommandSeparator::And)
+            && commands[0].0.len() == 2
+            && commands[0].0[0] == "cd"
+            && known_fixed_tool(&commands[1].0, syntax) == Some("latexmk")
+        {
+            let dir = &commands[0].0[1];
+            let invalid_win_flag = matches!(
+                syntax,
+                ShellCommandSyntax::WindowsCmd | ShellCommandSyntax::WindowsPowerShell
+            ) && dir.starts_with('/');
+            if dir.is_empty() || dir.starts_with('-') || invalid_win_flag {
+                return None;
             }
-            [ShellWordToken::Word(cd), ShellWordToken::Word(dir), ShellWordToken::AndAnd, ShellWordToken::Word(cmd), rest @ ..]
-                if cd == "cd"
-                    && !dir.is_empty()
-                    && !dir.starts_with('-')
-                    && is_latexmk(cmd)
-                    && rest.iter().all(|t| matches!(t, ShellWordToken::Word(_))) =>
-            {
-                Some(standardized_path(&launch.join(dir)))
-            }
-            _ => None,
+            return Some(standardized_path(&launch.join(dir)));
         }
+        if commands
+            .iter()
+            .all(|(words, _)| known_fixed_tool(words, syntax).is_some())
+        {
+            return Some(standardized_path(launch));
+        }
+        None
     }
     /// The logs of the tools latexmk did not run, as its database names them.
     /// None when the database is one of other sources: a leftover beside the
@@ -5306,8 +5508,15 @@ fn auxiliary_directory(command: Option<&str>, directories: &[&Path]) -> Option<P
     let settings = directories.iter().map(|dir| dir.to_path_buf()).chain(own).flat_map(|dir| [".latexmkrc", "latexmkrc"].map(|name| dir.join(name)));
     settings.filter_map(|file| std::fs::read(file).ok()).find_map(|content| {
         String::from_utf8_lossy(&content).lines().find_map(|line| {
-            let (_, value) = line.split('#').next()?.split_once("$aux_dir")?;
-            let value = value.split(';').next()?.trim_matches([' ', '\t', '=', '\'', '"']);
+            let (_, rest) = line.split('#').next()?.split_once("$aux_dir")?;
+            let after_eq = rest.trim_start_matches([' ', '\t']).strip_prefix('=')?;
+            if after_eq.starts_with(['=', '~', '>']) {
+                return None;
+            }
+            let value = after_eq
+                .split(';')
+                .next()?
+                .trim_matches([' ', '\t', '\'', '"']);
             (!value.is_empty()).then(|| PathBuf::from(value))
         })
     })

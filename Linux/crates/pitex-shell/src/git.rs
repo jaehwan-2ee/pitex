@@ -385,9 +385,9 @@ impl GitRunner {
                 "alias.pitex-read-repo=!f() { ",
                 "d=$(mktemp -d) || exit 127; trap 'rm -rf -- \"$d\"' 0; ",
                 "run() { \"$@\" >\"$d/o\" 2>\"$d/e\"; c=$?; printf '%s %s %s\\n' \"$c\" $(wc -c <\"$d/o\") $(wc -c <\"$d/e\"); cat -- \"$d/o\" \"$d/e\"; }; ",
-                "cs() { sym=$(git -C \"$1\" symbolic-ref -q HEAD 2>/dev/null || true); printf 'SYM=%s\\n' \"$sym\"; for ref in HEAD MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do o=$(git -C \"$1\" rev-parse -q --verify \"$ref\" 2>/dev/null || true); printf '%s=%s\\n' \"$ref\" \"$o\"; done; }; ",
+                "cs() { ( cd -- \"$1\" || exit 1; sym=$(git symbolic-ref -q HEAD 2>/dev/null || true); printf 'SYM=%s\\n' \"$sym\"; h=$(git rev-parse -q --verify \"${sym:-HEAD}^{commit}\" 2>/dev/null || true); printf 'HEAD=%s\\n' \"$h\"; mhp=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || true); if [ -n \"$mhp\" ] && [ -f \"$mhp\" ]; then mh=''; while IFS= read -r l || [ -n \"$l\" ]; do l=$(printf '%s' \"$l\" | tr -d ' \\t\\r' | tr '[:upper:]' '[:lower:]'); [ -n \"$l\" ] && mh=\"${mh:+$mh,}$l\"; done <\"$mhp\"; else mh=$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null || true); fi; printf 'MERGE_HEAD=%s\\n' \"$mh\"; for ref in CHERRY_PICK_HEAD REVERT_HEAD; do o=$(git rev-parse -q --verify \"$ref\" 2>/dev/null || true); printf '%s=%s\\n' \"$ref\" \"$o\"; done; ); }; ",
                 "st() { cd -- \"$1\" || return 3; git diff --cached --name-only -z >\"$2/st\" || return 4; if [ -s \"$2/st\" ]; then xargs -0 git --literal-pathspecs ls-files --stage -z -- <\"$2/st\"; fi; }; ",
-                "wt() { cd -- \"$1\" || return 3; git diff --no-renames --name-only --diff-filter=AMT -z >\"$2/wt\" || return 4; if [ -s \"$2/wt\" ]; then xargs -0 sh -c 'for p in \"$@\"; do if [ -L \"$p\" ]; then t=$(readlink -- \"$p\" 2>/dev/null) || exit 4; printf \"%s\\0L:%s\\0\" \"$p\" \"$t\"; elif [ -f \"$p\" ]; then h=$(git hash-object --no-filters -- \"$p\") || exit 5; printf \"%s\\0F:%s\\0\" \"$p\" \"$h\"; elif [ -d \"$p\" ]; then printf \"%s\\0D\\0\" \"$p\"; elif [ -e \"$p\" ]; then printf \"%s\\0S\\0\" \"$p\"; else exit 6; fi; done' _ <\"$2/wt\"; fi; }; ",
+                "wt() { cd -- \"$1\" || return 3; git diff --no-renames --name-only --diff-filter=AMT -z >\"$2/wt\" || return 4; if [ -s \"$2/wt\" ]; then xargs -0 sh -c 'for p in \"$@\"; do if [ -L \"$p\" ]; then t=$(readlink -- \"$p\" 2>/dev/null) || exit 4; printf \"%s\\0L:%s\\0\" \"$p\" \"$t\"; elif [ -f \"$p\" ]; then if [ -x \"$p\" ]; then m=755; else m=644; fi; h=$(git hash-object --no-filters -- \"$p\") || exit 5; printf \"%s\\0F:%s:%s\\0\" \"$p\" \"$m\" \"$h\"; elif [ -d \"$p\" ]; then if [ -e \"$p/.git\" ]; then g=$(git -C \"$p\" rev-parse -q --verify HEAD 2>/dev/null || true); if [ -n \"$g\" ]; then printf \"%s\\0D:%s\\0\" \"$p\" \"$g\"; else printf \"%s\\0D\\0\" \"$p\"; fi; else printf \"%s\\0D\\0\" \"$p\"; fi; elif [ -e \"$p\" ]; then printf \"%s\\0S\\0\" \"$p\"; else exit 6; fi; done' _ <\"$2/wt\"; fi; }; ",
                 "run env LC_ALL=C git rev-parse --show-toplevel; [ \"$c\" = 0 ] || exit 0; ",
                 "r=$(cat -- \"$d/o\"); ",
                 "run git -C \"$r\" --no-optional-locks status --porcelain=v1 -z --branch --untracked-files=normal; ",
@@ -921,12 +921,32 @@ fn snapshot_local_entry_path(full: &Path, label: &str) -> Result<String, String>
         if !open_meta.file_type().is_file() {
             return Ok("S:changed".to_string());
         }
+        #[cfg(unix)]
+        let exec = {
+            use std::os::unix::fs::MetadataExt;
+            if open_meta.mode() & 0o111 != 0 { "755" } else { "644" }
+        };
+        #[cfg(not(unix))]
+        let exec = "644";
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(|e| format!("{label}: {e}"))?;
         let hash = remote_core::sha256_hex(&bytes);
-        return Ok(format!("F:{hash}"));
+        return Ok(format!("F:{exec}:{hash}"));
     }
     if ft.is_dir() {
+        if full.join(".git").exists() {
+            if let Ok(out) = local_git_output(
+                full,
+                &["rev-parse".into(), "-q".into(), "--verify".into(), "HEAD".into()],
+            ) {
+                if out.code == 0 {
+                    let oid = out.text().trim().to_string();
+                    if !oid.is_empty() {
+                        return Ok(format!("D:{oid}"));
+                    }
+                }
+            }
+        }
         return Ok("D".to_string());
     }
     #[cfg(unix)]
@@ -948,8 +968,8 @@ fn snapshot_remote_entries_raw(runner: &GitRunner, root: &str, files: &[String])
         "alias.pitex-snapshot=!f() { shift; ",
         "for p in \"$@\"; do ",
         "if [ -L \"$p\" ]; then t=$(readlink -- \"$p\" 2>/dev/null) || exit 4; printf 'L:%s\\0' \"$t\"; ",
-        "elif [ -f \"$p\" ]; then h=$(git hash-object --no-filters -- \"$p\") || exit 5; printf 'F:%s\\0' \"$h\"; ",
-        "elif [ -d \"$p\" ]; then printf 'D\\0'; ",
+        "elif [ -f \"$p\" ]; then if [ -x \"$p\" ]; then m=755; else m=644; fi; h=$(git hash-object --no-filters -- \"$p\") || exit 5; printf 'F:%s:%s\\0' \"$m\" \"$h\"; ",
+        "elif [ -d \"$p\" ]; then if [ -e \"$p/.git\" ]; then g=$(git -C \"$p\" rev-parse -q --verify HEAD 2>/dev/null || true); if [ -n \"$g\" ]; then printf 'D:%s\\0' \"$g\"; else printf 'D\\0'; fi; else printf 'D\\0'; fi; ",
         "elif [ -e \"$p\" ]; then printf 'S\\0'; ",
         "else exit 6; fi; ",
         "done; }; f"
@@ -1092,14 +1112,17 @@ fn compute_commit_content_fingerprint(
     if !status.has_committable_changes() || status.hidden_in_commit() > 0 {
         return Ok(None);
     }
-    if let Some(stage_commands) = git_core::commit_index_stage_args(status) {
-        let mut outputs = Vec::with_capacity(stage_commands.len());
-        for command in &stage_commands {
-            let out = runner.output(root, command)?;
-            if out.code != 0 {
-                return Err(out.error_text());
+    if status.has_committable_staged_changes() {
+        let mut outputs = Vec::new();
+        if let Some(stage_commands) = git_core::commit_index_stage_args(status) {
+            outputs.reserve(stage_commands.len());
+            for command in &stage_commands {
+                let out = runner.output(root, command)?;
+                if out.code != 0 {
+                    return Err(out.error_text());
+                }
+                outputs.push(out.stdout);
             }
-            outputs.push(out.stdout);
         }
         let slices: Vec<&[u8]> = outputs.iter().map(Vec::as_slice).collect();
         return Ok(Some(fingerprint_staged_index_bytes(&slices, None)));
@@ -1168,23 +1191,39 @@ fn resolve_local_git_dir(root: &Path) -> Option<PathBuf> {
     } else {
         return None;
     };
-    if git_dir.join("reftable").exists() || !git_dir.join("HEAD").is_file() {
+    // Reject legacy symlinked `.git/HEAD` so callers fall back to `commit_state_args` (R15L-22).
+    let head_meta = std::fs::symlink_metadata(git_dir.join("HEAD")).ok()?;
+    if git_dir.join("reftable").exists() || !head_meta.file_type().is_file() {
         return None;
     }
     Some(git_dir)
 }
 
-fn read_local_special_head(git_dir: &Path, name: &str) -> Result<Option<String>, ()> {
+fn read_local_special_head(git_dir: &Path, name: &str, multi_line: bool) -> Result<Option<String>, ()> {
     let path = git_dir.join(name);
     match std::fs::read_to_string(&path) {
         Ok(raw) => {
-            let line = raw.lines().next().unwrap_or("").trim();
-            if (line.len() == 40 || line.len() == 64)
-                && line.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                Ok(Some(line.to_ascii_lowercase()))
-            } else {
+            let mut oids = Vec::new();
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if (trimmed.len() == 40 || trimmed.len() == 64)
+                    && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    oids.push(trimmed.to_ascii_lowercase());
+                    if !multi_line {
+                        break;
+                    }
+                } else {
+                    return Err(());
+                }
+            }
+            if oids.is_empty() {
                 Err(())
+            } else {
+                Ok(Some(oids.join(",")))
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1217,9 +1256,9 @@ fn read_local_commit_state(
     } else {
         return None;
     };
-    let merge_head = read_local_special_head(&git_dir, "MERGE_HEAD").ok()?;
-    let cherry_pick_head = read_local_special_head(&git_dir, "CHERRY_PICK_HEAD").ok()?;
-    let revert_head = read_local_special_head(&git_dir, "REVERT_HEAD").ok()?;
+    let merge_head = read_local_special_head(&git_dir, "MERGE_HEAD", true).ok()?;
+    let cherry_pick_head = read_local_special_head(&git_dir, "CHERRY_PICK_HEAD", false).ok()?;
+    let revert_head = read_local_special_head(&git_dir, "REVERT_HEAD", false).ok()?;
     let detached_head =
         git_core::is_detached_head_status(status_raw) || (symbolic_head.is_none() && head_oid.is_some());
     Some(git_core::CommitGuardState {
@@ -2844,7 +2883,10 @@ fn mark_up_without_shell_with_preflatten(
     let outdir_path = Path::new(outdir);
     let archive = outdir_path.join("old.tar");
     let old = outdir_path.join("old");
-    let archive_args = git_core::latexdiff_archive_args(&archive.to_string_lossy(), rev);
+    let mut archive_args = git_core::latexdiff_archive_args(&archive.to_string_lossy(), rev);
+    if let Some(scoped_paths) = narrow_latexdiff_archive_paths(Path::new(&repo_root), rev, &main_rel) {
+        archive_args.extend(scoped_paths.into_iter().map(|p| git_core::literal_pathspec(&p)));
+    }
     run_tex_tool(Path::new(&repo_root), "git", archive_args)?;
     let unpack_result = remote_core::unpack_archive(&archive, &old).map_err(failed);
     let _ = std::fs::remove_file(&archive);
@@ -2885,7 +2927,275 @@ fn mark_up_without_shell_with_preflatten(
     Ok(())
 }
 
+/// R15W-02: When `rev` contains tracked symlinks (or on Windows, unrepresentable
+/// or case-colliding paths), prove which regular files `main_rel` transitively
+/// includes in `rev` so `git archive` can omit unrelated entries while keeping
+/// `remote_core::unpack_archive` strict. Returns `None` (full archive, fail-closed)
+/// whenever no problematic entries exist or irrelevance cannot be proven.
+fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -> Option<Vec<String>> {
+    let raw = run_tex_tool(
+        repo_root,
+        "git",
+        vec!["ls-tree".into(), "-r".into(), "-z".into(), rev.into()],
+    )
+    .ok()?;
+    let mut regular_files: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut bad_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut has_problematic = false;
+    #[cfg(windows)]
+    let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for entry in raw.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            return None;
+        };
+        let header = std::str::from_utf8(&entry[..tab]).ok()?;
+        let mut parts = header.split(' ');
+        let mode = parts.next()?;
+        let _kind = parts.next()?;
+        let oid = parts.next()?;
+        let path_bytes = &entry[tab + 1..];
+        let Ok(path) = std::str::from_utf8(path_bytes) else {
+            has_problematic = true;
+            continue;
+        };
+        if mode == "120000" {
+            has_problematic = true;
+            bad_paths.insert(path.to_string());
+            continue;
+        }
+        if mode == "160000" {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            if is_windows_unrepresentable_archive_path(path) || !seen_lower.insert(path.to_ascii_lowercase()) {
+                has_problematic = true;
+                bad_paths.insert(path.to_string());
+                continue;
+            }
+        }
+        if mode == "100644" || mode == "100755" {
+            regular_files.insert(path.to_string(), oid.to_string());
+        }
+    }
+    if !has_problematic {
+        return None;
+    }
+
+    let touches_bad = |candidate: &str| -> bool {
+        if bad_paths.contains(candidate) {
+            return true;
+        }
+        let mut prefix = candidate;
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            if bad_paths.contains(parent) {
+                return true;
+            }
+            prefix = parent;
+        }
+        false
+    };
+
+    if touches_bad(main_rel) || !regular_files.contains_key(main_rel) {
+        return None;
+    }
+    let main_dir = main_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut needed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    needed.insert(main_rel.to_string());
+    queue.push_back(main_rel.to_string());
+
+    while let Some(current) = queue.pop_front() {
+        let oid = regular_files.get(&current)?;
+        let bytes = run_tex_tool(
+            repo_root,
+            "git",
+            vec!["cat-file".into(), "blob".into(), oid.clone()],
+        )
+        .ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let current_dir = current.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let includes = scan_tex_includes_for_compare(text, main_dir, current_dir)?;
+        for target in includes {
+            let has_ext = target.rsplit('/').next().is_some_and(|name| name.contains('.'));
+            let candidates: [String; 2] = if has_ext {
+                [target.clone(), format!("{target}.tex")]
+            } else {
+                [format!("{target}.tex"), target.clone()]
+            };
+            if candidates.iter().any(|c| touches_bad(c)) {
+                return None;
+            }
+            let resolved = candidates
+                .into_iter()
+                .find(|c| regular_files.contains_key(c))?;
+            if needed.insert(resolved.clone()) {
+                if needed.len() > 200 {
+                    return None;
+                }
+                queue.push_back(resolved);
+            }
+        }
+    }
+    Some(needed.into_iter().collect())
+}
+
+#[cfg(windows)]
+fn is_windows_unrepresentable_archive_path(path: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    path.split('/').any(|comp| {
+        if comp.is_empty()
+            || comp.ends_with([' ', '.'])
+            || comp.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*'))
+        {
+            return true;
+        }
+        let stem = comp.split('.').next().unwrap_or(comp);
+        RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
+    })
+}
+
+fn normalize_repo_rel(base_dir: &str, raw: &str, allow_root: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() && !allow_root {
+        return None;
+    }
+    if trimmed.starts_with('/')
+        || trimmed.contains(['\\', '#', '{', '}', '\0', '\n', '\r'])
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let mut stack: Vec<&str> = if base_dir.is_empty() {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for comp in trimmed.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() && !allow_root {
+        None
+    } else {
+        Some(stack.join("/"))
+    }
+}
+
+/// Scans TeX input commands (`\input`, `\include`, `\subfile`, `\import`,
+/// `\subimport`, `\inputfrom`, `\includefrom`, `\subinputfrom`, `\subincludefrom`)
+/// over comment/verbatim-blanked text. Returns `None` on dynamic/malformed args.
+fn scan_tex_includes_for_compare(text: &str, main_dir: &str, current_dir: &str) -> Option<Vec<String>> {
+    let blanked = language_core::blank_inert(text);
+    let bytes = blanked.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        if end == start {
+            i = (start + 1).min(bytes.len());
+            continue;
+        }
+        let cmd = &blanked[start..end];
+        i = end;
+        if i < bytes.len() && bytes[i] == b'*' {
+            i += 1;
+        }
+        let read_braced = |pos: &mut usize| -> Option<String> {
+            while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+            if *pos >= bytes.len() || bytes[*pos] != b'{' {
+                return None;
+            }
+            *pos += 1;
+            let arg_start = *pos;
+            while *pos < bytes.len() && bytes[*pos] != b'}' {
+                if matches!(bytes[*pos], b'{' | b'\\' | b'#') {
+                    return None;
+                }
+                *pos += 1;
+            }
+            if *pos >= bytes.len() {
+                return None;
+            }
+            let val = blanked[arg_start..*pos].to_string();
+            *pos += 1;
+            Some(val)
+        };
+        match cmd {
+            "input" => {
+                let mut pos = i;
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                let raw = if pos < bytes.len() && bytes[pos] == b'{' {
+                    read_braced(&mut i)?
+                } else {
+                    let arg_start = pos;
+                    while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+                        if matches!(bytes[pos], b'\\' | b'#' | b'{' | b'}') {
+                            return None;
+                        }
+                        pos += 1;
+                    }
+                    i = pos;
+                    blanked[arg_start..pos].to_string()
+                };
+                out.push(normalize_repo_rel(main_dir, &raw, false)?);
+            }
+            "include" | "subfile" => {
+                let raw = read_braced(&mut i)?;
+                out.push(normalize_repo_rel(main_dir, &raw, false)?);
+            }
+            "import" | "inputfrom" | "includefrom" => {
+                let dir = read_braced(&mut i)?;
+                let file = read_braced(&mut i)?;
+                let base = normalize_repo_rel(main_dir, &dir, true)?;
+                out.push(normalize_repo_rel(&base, &file, false)?);
+            }
+            "subimport" | "subinputfrom" | "subincludefrom" => {
+                let dir = read_braced(&mut i)?;
+                let file = read_braced(&mut i)?;
+                let base = normalize_repo_rel(current_dir, &dir, true)?;
+                out.push(normalize_repo_rel(&base, &file, false)?);
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
 fn create_private_latexdiff_dir_in(base: &Path, rev: &str) -> Result<PathBuf, LatexdiffError> {
+    let Some(base_str) = base.to_str() else {
+        return Err(LatexdiffError::Failed(
+            "The temporary folder path is not valid UTF-8.".into(),
+        ));
+    };
+    // R15L-20: latexmk passes `-outdir` through Perl double-quoted shell strings
+    // where backticks execute commands and `$` / `"` fail compilation.
+    if base_str.contains(['`', '$', '"']) {
+        return Err(LatexdiffError::Failed(
+            "Cannot run latexdiff: the temporary folder path cannot contain '`', '$', or '\"'.".into(),
+        ));
+    }
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let pid = std::process::id();
     for _ in 0..32 {
@@ -6173,6 +6483,187 @@ mod tests {
         assert!(
             refusal.as_deref().is_some_and(|e| e.contains("in its place")),
             "expected entry_inside refusal for non-UTF-8 child, got {refusal:?}"
+        );
+    }
+
+    /// R15L-20: refuse temporary folders containing backticks, `$`, or `"` before
+    /// creating a directory or invoking `latexmk`.
+    #[test]
+    fn r15l20_latexdiff_refuses_metacharacters_in_temp_dir() {
+        let scratch = TestProject::new();
+        for name in ["bad`touch x`dir", "bad$HOME", "bad\"quote"] {
+            let dir = scratch.0.join(name);
+            let err = create_private_latexdiff_dir_in(&dir, "abc12345")
+                .expect_err("unsafe temp folder must be refused");
+            assert!(
+                matches!(err, LatexdiffError::Failed(ref msg) if msg.contains("temporary folder path")),
+                "{name}: unexpected error {err:?}"
+            );
+            assert!(!dir.exists());
+        }
+    }
+
+    /// R15L-21: when only a tracked `.pitex-live/...` file is staged,
+    /// `compute_commit_content_fingerprint` must still emit the `"staged:"` prefix.
+    #[test]
+    fn r15l21_staged_only_pitex_live_uses_staged_fingerprint_prefix() {
+        let project = TestProject::new();
+        project.init();
+        let live = project.0.join(".pitex-live").join("main");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("main.pdf"), "%PDF-1\n").unwrap();
+        project.commit("track live pdf");
+        std::fs::write(live.join("main.pdf"), "%PDF-2\n").unwrap();
+        run_git(&project.0, &["add", ".pitex-live/main/main.pdf"]).unwrap();
+
+        let root = project.0.to_str().unwrap();
+        let status_out = local_git_output(&project.0, &git_core::status_args().map(String::from)).unwrap();
+        let status = git_core::parse_status(&status_out.stdout, root);
+        assert!(status.has_committable_staged_changes());
+        assert!(git_core::commit_index_stage_args(&status).is_none());
+
+        let fp = compute_commit_content_fingerprint(&GitRunner::Local, root, &status)
+            .unwrap()
+            .expect("fingerprint");
+        assert!(
+            fp.starts_with("staged:"),
+            "expected staged: prefix for staged-only .pitex-live, got {fp}"
+        );
+    }
+
+    /// R15L-22: reject symlinked `.git/HEAD` in `resolve_local_git_dir`, read all
+    /// `MERGE_HEAD` lines for octopus merges, and never fall back to `refs/heads/HEAD`
+    /// on an unborn orphan branch.
+    #[cfg(unix)]
+    #[test]
+    fn r15l22_commit_guard_handles_symlink_head_octopus_merge_and_orphan_head_branch() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
+        let base_oid = project.commit("base");
+
+        // 1. Legacy symlink `.git/HEAD -> refs/heads/main` must be rejected by
+        // `resolve_local_git_dir` so polling falls back to `commit_state_args`.
+        let git_dir = project.0.join(".git");
+        let head_path = git_dir.join("HEAD");
+        let orig_head = std::fs::read(&head_path).unwrap();
+        std::fs::remove_file(&head_path).unwrap();
+        std::os::unix::fs::symlink("refs/heads/main", &head_path).unwrap();
+        assert!(resolve_local_git_dir(&project.0).is_none());
+        std::fs::remove_file(&head_path).unwrap();
+        std::fs::write(&head_path, &orig_head).unwrap();
+        assert!(resolve_local_git_dir(&project.0).is_some());
+
+        // 2. Octopus `MERGE_HEAD` must differ from single-parent `MERGE_HEAD` in
+        // both `read_local_commit_state` and `read_commit_guard_state`.
+        run_git(&project.0, &["checkout", "-qb", "b1"]).unwrap();
+        std::fs::write(project.0.join("b1.tex"), "1\n").unwrap();
+        let b1 = project.commit("b1");
+        run_git(&project.0, &["checkout", "-q", "main"]).unwrap();
+        run_git(&project.0, &["checkout", "-qb", "b2"]).unwrap();
+        std::fs::write(project.0.join("b2.tex"), "2\n").unwrap();
+        let b2 = project.commit("b2");
+        run_git(&project.0, &["checkout", "-q", "main"]).unwrap();
+
+        std::fs::write(project.0.join("main.tex"), "edited\n").unwrap();
+        let root = project.0.to_str().unwrap();
+        let status_out = local_git_output(&project.0, &git_core::status_args().map(String::from)).unwrap();
+        let status = git_core::parse_status(&status_out.stdout, root);
+
+        std::fs::write(git_dir.join("MERGE_HEAD"), format!("{b1}\n")).unwrap();
+        let local_one = read_local_commit_state(&project.0, Some(&base_oid), &status_out.stdout).unwrap();
+        let (_, cmd_one) = read_commit_guard_state(&GitRunner::Local, root, &status, &status_out.stdout).unwrap();
+        assert_eq!(local_one.merge_head, cmd_one.merge_head);
+
+        std::fs::write(git_dir.join("MERGE_HEAD"), format!("{b1}\n{b2}\n")).unwrap();
+        let local_two = read_local_commit_state(&project.0, Some(&base_oid), &status_out.stdout).unwrap();
+        let (_, cmd_two) = read_commit_guard_state(&GitRunner::Local, root, &status, &status_out.stdout).unwrap();
+        assert_eq!(local_two.merge_head, cmd_two.merge_head);
+        assert_ne!(local_one.merge_head, local_two.merge_head);
+        let _ = std::fs::remove_file(git_dir.join("MERGE_HEAD"));
+    }
+
+    /// R15L-23: `commit -am` fingerprint must detect `chmod +x` mode changes
+    /// and submodule HEAD commit changes.
+    #[cfg(unix)]
+    #[test]
+    fn r15l23_worktree_fingerprint_tracks_exec_bit_and_submodule_head() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = TestProject::new();
+        project.init();
+        let script = project.0.join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        project.commit("add script");
+        std::fs::write(&script, "#!/bin/sh\necho bye\n").unwrap();
+
+        let tag_644 = snapshot_local_entry_path(&script, "run.sh").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tag_755 = snapshot_local_entry_path(&script, "run.sh").unwrap();
+        assert_ne!(tag_644, tag_755, "chmod +x must change local worktree tag");
+        assert!(tag_644.starts_with("F:644:"));
+        assert!(tag_755.starts_with("F:755:"));
+
+        // Nested git repo (submodule layout) tracks its HEAD OID.
+        let sub = project.0.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        run_git(&sub, &["init", "-q"]).unwrap();
+        run_git(&sub, &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(&sub, &["config", "user.name", "Test"]).unwrap();
+        std::fs::write(sub.join("f.tex"), "v1\n").unwrap();
+        run_git(&sub, &["add", "."]).unwrap();
+        run_git(&sub, &["commit", "-qm", "v1"]).unwrap();
+        let sub_tag_1 = snapshot_local_entry_path(&sub, "sub").unwrap();
+        std::fs::write(sub.join("f.tex"), "v2\n").unwrap();
+        run_git(&sub, &["add", "."]).unwrap();
+        run_git(&sub, &["commit", "-qm", "v2"]).unwrap();
+        let sub_tag_2 = snapshot_local_entry_path(&sub, "sub").unwrap();
+        assert_ne!(sub_tag_1, sub_tag_2, "submodule HEAD advance must change tag");
+        assert!(sub_tag_1.starts_with("D:") && sub_tag_2.starts_with("D:"));
+    }
+
+    /// R15W-02: Compare with `latexdiff` succeeds when an unrelated tracked
+    /// symlink exists elsewhere in the repository, while still failing closed on
+    /// a referenced symlink.
+    #[cfg(unix)]
+    #[test]
+    fn r15w02_latexdiff_excludes_unrelated_symlink_and_keeps_strict_extraction() {
+        let project = TestProject::new();
+        project.init();
+        let paper = project.0.join("paper");
+        let shared = project.0.join("shared");
+        let docs = project.0.join("docs");
+        std::fs::create_dir_all(&paper).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(project.0.join("README.md"), "repo readme\n").unwrap();
+        std::os::unix::fs::symlink("../README.md", docs.join("README.md")).unwrap();
+        std::fs::write(shared.join("macros.tex"), "OldMacro\n").unwrap();
+        std::fs::write(
+            paper.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\n\\input{../shared/macros}\n\\end{document}\n",
+        )
+        .unwrap();
+        let rev = project.commit("paper with unrelated symlink");
+        std::fs::write(shared.join("macros.tex"), "NewMacro\n").unwrap();
+
+        let outdir = project.0.join("diff-out");
+        std::fs::create_dir_all(&outdir).unwrap();
+        let diff = outdir.join("diff.tex");
+        match mark_up_without_shell(
+            &paper,
+            "main.tex",
+            &rev[..8],
+            outdir.to_str().unwrap(),
+            &diff,
+        ) {
+            Err(LatexdiffError::Missing(tool)) => return eprintln!("skipped: {tool} is not installed"),
+            other => other.unwrap(),
+        }
+        let marked = std::fs::read_to_string(&diff).unwrap();
+        assert!(
+            marked.contains("\\DIFdel{OldMacro") && marked.contains("\\DIFadd{NewMacro"),
+            "expected diff across ../shared/macros.tex despite unrelated docs/README.md symlink:\n{marked}"
         );
     }
 }

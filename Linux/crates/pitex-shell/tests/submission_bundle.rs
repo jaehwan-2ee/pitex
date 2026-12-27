@@ -2342,19 +2342,28 @@ fn export_never_ships_an_outdated_second_bibliography_or_drops_one_silently() {
         Err(ExportError::Failed(detail)) => assert!(detail.contains("c1.bbl") && detail.contains("Build the project"), "{detail}"),
         other => panic!("an outdated bibliography must not ship: {other:?}"),
     }
-    // BibTeX ran again, the build found nothing to do and renewed its
-    // recorder, or latexmk ran BibTeX for another list only.
+    // Renewing `c1.bbl` itself makes it current; renewing only `main.fls` or
+    // `main.fdb_latexmk` while `refs.bib` is still newer than `c1.bbl` must
+    // still refuse to ship the outdated secondary bibliography (R15L-04).
     std::fs::write(dir.0.join("main.fdb_latexmk"), "").unwrap();
-    for current in ["c1.bbl", "main.fls", "main.fdb_latexmk"] {
-        age("main.fdb_latexmk", 300);
-        age(current, 100);
-        export(&dir.0, &main, &zip).unwrap();
-        let Some(read) = read_zip(&zip) else { return };
-        assert!(read.contains_key("c1.bbl"), "{:?}", read.keys());
-        // Flattened, the paper would read `main.bbl`.
-        assert_eq!(String::from_utf8_lossy(&read["c1.tex"]), "One \\cite{a}. %\n\\bibliography{refs}\n");
-        age("c1.bbl", 400);
+    age("main.fdb_latexmk", 300);
+    age("c1.bbl", 100);
+    export(&dir.0, &main, &zip).unwrap();
+    let Some(read) = read_zip(&zip) else { return };
+    assert!(read.contains_key("c1.bbl"), "{:?}", read.keys());
+    // Flattened, the paper would read `main.bbl`.
+    assert_eq!(String::from_utf8_lossy(&read["c1.tex"]), "One \\cite{a}. %\n\\bibliography{refs}\n");
+    age("c1.bbl", 400);
+    for stale_only in ["main.fls", "main.fdb_latexmk"] {
         age("main.fls", 300);
+        age("main.fdb_latexmk", 300);
+        age(stale_only, 100);
+        match export(&dir.0, &main, &zip) {
+            Err(ExportError::Failed(detail)) => {
+                assert!(detail.contains("c1.bbl") && detail.contains("Build the project"), "{stale_only}: {detail}")
+            }
+            other => panic!("{stale_only}: outdated secondary bibliography must not ship: {other:?}"),
+        }
     }
     age("refs.bib", 600);
     std::fs::remove_file(dir.0.join("c1.bbl")).unwrap();

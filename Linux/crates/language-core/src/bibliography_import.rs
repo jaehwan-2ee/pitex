@@ -361,66 +361,143 @@ fn escape_specials(value: &str) -> String {
 
 const MONTH_MACROS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
-/// `(type, [(name, value)])` of the first `@type{key, name = value, …}` in
-/// `text`: names lowercased, values as written. Fields that are empty,
-/// whose name is not `[A-Za-z][A-Za-z0-9_:-]*` or whose value has
-/// unbalanced braces are dropped. None unless `@type{key,` starts it and a
-/// `}` closes it.
+/// `(type, [(name, value)])` of the first real `@type{key, name = value, …}`
+/// (or `@type(key, …)`) in `text`, skipping `%` line comments and `@string`,
+/// `@preamble`, and `@comment` blocks: names lowercased, values as written.
+/// Fields that are empty, whose name is not `[A-Za-z][A-Za-z0-9_:-]*` or whose
+/// value has unbalanced braces are dropped. None unless the entry closes cleanly.
 fn bibtex_fields(text: &str) -> Option<(String, Vec<(String, String)>)> {
-    let rest = &text[text.find('@')? + 1..];
-    let type_end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
-    let entry_type = rest[..type_end].to_ascii_lowercase();
-    let body = rest[type_end..].trim_start().strip_prefix('{')?;
-    let key_end = body.find([',', '}']).filter(|&i| body.as_bytes()[i] == b',')?;
-    if entry_type.is_empty() {
-        return None;
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'%' {
+            while cursor < bytes.len() && bytes[cursor] != b'\n' && bytes[cursor] != b'\r' {
+                cursor += 1;
+            }
+            continue;
+        }
+        if bytes[cursor] != b'@' {
+            cursor += 1;
+            continue;
+        }
+        let mut index = cursor + 1;
+        let type_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+            index += 1;
+        }
+        let entry_type = text[type_start..index].to_ascii_lowercase();
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if entry_type.is_empty() || index >= bytes.len() || !matches!(bytes[index], b'{' | b'(') {
+            cursor = index;
+            continue;
+        }
+        let opening = bytes[index];
+        let closing = if opening == b'{' { b'}' } else { b')' };
+        if matches!(entry_type.as_str(), "string" | "preamble" | "comment") {
+            cursor = balanced_block_end(bytes, index + 1, opening)?;
+            continue;
+        }
+        let body = &text[index + 1..];
+        let body_bytes = body.as_bytes();
+        let key_end = body_bytes
+            .iter()
+            .position(|&b| b == b',' || b == closing)
+            .filter(|&i| body_bytes[i] == b',')?;
+        let (mut brace_depth, mut paren_depth, mut quoted) = (0usize, 0usize, false);
+        let mut start = key_end + 1;
+        let mut segments = Vec::new();
+        let mut i = start;
+        while i < body_bytes.len() {
+            match body_bytes[i] {
+                b'\\' => i += 1,
+                b'"' if brace_depth == 0 => quoted = !quoted,
+                b'{' if !quoted => brace_depth += 1,
+                b'}' if !quoted => {
+                    if opening == b'{' && brace_depth == 0 {
+                        break;
+                    }
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+                b'(' if !quoted && opening == b'(' && brace_depth == 0 => paren_depth += 1,
+                b')' if !quoted && opening == b'(' && brace_depth == 0 => {
+                    if paren_depth == 0 {
+                        break;
+                    }
+                    paren_depth -= 1;
+                }
+                b',' if brace_depth == 0 && paren_depth == 0 && !quoted => {
+                    segments.push(&body[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if i >= body_bytes.len() {
+            return None;
+        }
+        segments.push(&body[start..i]);
+        let valid_name = |name: &str| {
+            name.starts_with(|c: char| c.is_ascii_alphabetic())
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:-".contains(&b))
+        };
+        let fields = segments
+            .into_iter()
+            .filter_map(|segment| {
+                let (name, value) = segment.split_once('=')?;
+                let (name, value) = (name.trim(), value.trim());
+                let inner = [('{', '}'), ('"', '"')]
+                    .iter()
+                    .find_map(|&(open, close)| value.strip_prefix(open)?.strip_suffix(close))
+                    .unwrap_or(value);
+                // A bare word is a macro to BibTeX, which drops the field when it
+                // is undefined (Crossref sends `month=July`).
+                let macro_or_number = all_digits(value) || MONTH_MACROS.contains(&value.to_ascii_lowercase().as_str());
+                let written = if inner.len() == value.len() && !macro_or_number { format!("{{{value}}}") } else { value.to_string() };
+                (valid_name(name) && balanced_braces(value) && !inner.trim().is_empty())
+                    .then(|| (name.to_ascii_lowercase(), written))
+            })
+            .collect();
+        return Some((entry_type, fields));
     }
-    let bytes = body.as_bytes();
-    let (mut depth, mut quoted) = (0usize, false);
-    let mut start = key_end + 1;
-    let mut segments = Vec::new();
-    let mut index = start;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' => index += 1,
-            b'"' if depth == 0 => quoted = !quoted,
-            b'{' if !quoted => depth += 1,
-            b'}' if !quoted && depth == 0 => break,
-            b'}' if !quoted => depth -= 1,
-            b',' if depth == 0 && !quoted => {
-                segments.push(&body[start..index]);
-                start = index + 1;
+    None
+}
+
+/// Byte index just past the matching `closing` delimiter (`}` or `)`) of a
+/// skipped `@string`/`@preamble`/`@comment` block starting at `start`
+/// (immediately after `opening`), respecting escapes, quoted strings, and
+/// nested `{…}` / `(…)` groups.
+fn balanced_block_end(bytes: &[u8], start: usize, opening: u8) -> Option<usize> {
+    let (mut brace_depth, mut paren_depth, mut quoted) = (0usize, 0usize, false);
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'"' if brace_depth == 0 => quoted = !quoted,
+            b'{' if !quoted => brace_depth += 1,
+            b'}' if !quoted => {
+                if opening == b'{' && brace_depth == 0 {
+                    return Some(i + 1);
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            b'(' if !quoted && opening == b'(' && brace_depth == 0 => paren_depth += 1,
+            b')' if !quoted && opening == b'(' && brace_depth == 0 => {
+                if paren_depth == 0 {
+                    return Some(i + 1);
+                }
+                paren_depth -= 1;
             }
             _ => {}
         }
-        index += 1;
+        i += 1;
     }
-    if index >= bytes.len() {
-        return None;
-    }
-    segments.push(&body[start..index]);
-    let valid_name = |name: &str| {
-        name.starts_with(|c: char| c.is_ascii_alphabetic())
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:-".contains(&b))
-    };
-    let fields = segments
-        .into_iter()
-        .filter_map(|segment| {
-            let (name, value) = segment.split_once('=')?;
-            let (name, value) = (name.trim(), value.trim());
-            let inner = [('{', '}'), ('"', '"')]
-                .iter()
-                .find_map(|&(open, close)| value.strip_prefix(open)?.strip_suffix(close))
-                .unwrap_or(value);
-            // A bare word is a macro to BibTeX, which drops the field when it
-            // is undefined (Crossref sends `month=July`).
-            let macro_or_number = all_digits(value) || MONTH_MACROS.contains(&value.to_ascii_lowercase().as_str());
-            let written = if inner.len() == value.len() && !macro_or_number { format!("{{{value}}}") } else { value.to_string() };
-            (valid_name(name) && balanced_braces(value) && !inner.trim().is_empty())
-                .then(|| (name.to_ascii_lowercase(), written))
-        })
-        .collect();
-    Some((entry_type, fields))
+    None
 }
 
 /// The Open Library `jscmd=data` record for `isbn` as `@book` fields.
@@ -623,5 +700,25 @@ mod tests {
         assert_eq!(apply_insertion("\\cite{smith}", 11, "jones"), "\\cite{smith,jones}");
         assert_eq!(apply_insertion("\\cite{smith,doe}", 11, "jones"), "\\cite{smith,jones,doe}");
         assert_eq!(apply_insertion("\\cite{smith,doe}", 12, "jones"), "\\cite{smith,jones,doe}");
+    }
+
+    #[test]
+    fn bibtex_fields_accepts_comments_meta_blocks_and_parentheses() {
+        let doi = ReferenceIdentifier::Doi("10.1000/xyz".into());
+        let resp = "\
+% exported by editor@example.org
+@string{J = {Journal}}
+@preamble{\"\\newcommand{\\noop}[1]{}\"}
+@comment{ignored @article{fake, title={No}}}
+@article(smith2020,
+  author = {Alice Smith},
+  title = {A (Good) Paper},
+  year = 2020,
+  doi = {10.1000/xyz}
+)";
+        let (key, entry) = BibliographyImport::imported_entry(resp, &doi, &BTreeSet::new()).unwrap();
+        assert_eq!(key, "smith2020good");
+        assert!(entry.contains("title = {A (Good) Paper}"));
+        assert_eq!(BibliographyImport::key_for_doi(resp, "10.1000/xyz").as_deref(), Some("smith2020"));
     }
 }

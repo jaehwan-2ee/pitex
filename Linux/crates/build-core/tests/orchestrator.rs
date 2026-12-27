@@ -2599,11 +2599,11 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
             Some("paper.pdf"),
         ),
         (
-            "a potentially generated bibliography was only read",
+            "a generated bibliography beside the main output is not a newer source (R15L-10)",
             "sub/",
             &[("sub/main.fls", 50), ("sub/main.bbl", 10), ("paper.pdf", 0)],
             written("paper.pdf"),
-            Some("paper.pdf"),
+            None,
         ),
         (
             "a rewritten recorder output is not a changed source",
@@ -3727,4 +3727,158 @@ fn utf8_bom_does_not_break_tex_magic_comments() {
         assert_eq!(magic.bib_program.as_deref(), Some("biber"));
         assert!(magic.shell_escape);
     }
+}
+
+/// R15L-08: reject `latexmk -e` / `-usepretex` in fixed working directory
+/// detection, and supersede resolved pass-1 warnings for standard non-latexmk
+/// TeX tool chains like `pdflatex && bibtex && pdflatex`.
+#[test]
+fn r15l08_rejects_latexmk_code_flags_and_supersedes_fixed_tool_chains() {
+    for cmd in [
+        "latexmk -e 'chdir(\"other\")' main.tex",
+        "latexmk --e=1 main.tex",
+        "latexmk -usepretex='\\def\\x{}' main.tex",
+        "latexmk --usepretex main.tex",
+    ] {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("main.tex"), b"edited", 10);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-stale", 50);
+        write_aged(&fixture.root.join("main.fls"), b"INPUT main.tex\n", 100);
+        let old_fls = std::fs::metadata(fixture.root.join("main.fls")).unwrap().modified().unwrap();
+        let log = "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n";
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![chunk(log, BuildLogChannel::StandardOutput)],
+            pdf: None,
+        }]);
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(
+            fixture.target.clone(),
+            BuildPipeline::Custom(approved_custom(cmd, WorkingDirectoryPolicy::ProjectRoot)),
+        )
+        .unwrap();
+        let err = orch.build(BuildID::new("r15l08-flag").unwrap(), EventRecorder::new().handler()).unwrap_err();
+        assert_eq!(
+            err,
+            BuildOrchestratorError::ProcessError("The build did not verify that main.pdf is up to date.".into()),
+            "{cmd}"
+        );
+        let new_fls = std::fs::metadata(fixture.root.join("main.fls")).unwrap().modified().unwrap();
+        assert_eq!(new_fls, old_fls, "{cmd} must not touch main.fls");
+    }
+
+    // Standard `pdflatex && bibtex && pdflatex` chain must supersede pass-1 warnings.
+    {
+        let fixture = Fixture::new(&[]);
+        let log = concat!(
+            "This is pdfTeX, Version 3.141592653 (TeX Live 2023)\n",
+            "(./main.tex\n",
+            "LaTeX Warning: Citation `ref1' on page 1 undefined on input line 3.\n",
+            "Output written on main.pdf (1 page, 100 bytes).\n",
+            "Transcript written on main.log.\n",
+            "This is BibTeX, Version 0.99d\n",
+            "This is pdfTeX, Version 3.141592653 (TeX Live 2023)\n",
+            "(./main.tex\n",
+            "Output written on main.pdf (1 page, 100 bytes).\n",
+            "Transcript written on main.log.\n",
+        );
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![chunk(log, BuildLogChannel::StandardOutput)],
+            pdf: Some(b"%PDF-1.7\n".to_vec()),
+        }]);
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(
+            fixture.target.clone(),
+            BuildPipeline::Custom(approved_custom(
+                "pdflatex main.tex && bibtex main && pdflatex main.tex",
+                WorkingDirectoryPolicy::ProjectRoot,
+            )),
+        )
+        .unwrap();
+        let outcome = orch.build(BuildID::new("r15l08-chain").unwrap(), EventRecorder::new().handler()).unwrap();
+        assert!(outcome.issues.is_empty(), "resolved pass-1 warning should be superseded: {:?}", outcome.issues);
+    }
+}
+
+/// R15L-10: non-assignment `$aux_dir` expressions in `.latexmkrc` must not
+/// break recorder lookup and hide edited inputs.
+#[test]
+fn r15l10_ignores_non_assignment_aux_dir_in_latexmkrc() {
+    for rc in [
+        "if ($aux_dir) { $pdf_mode = 1; }\n",
+        "if ($aux_dir == 1) { $pdf_mode = 1; }\n",
+        "if ($aux_dir =~ /aux/) { $pdf_mode = 1; }\n",
+    ] {
+        let fixture = Fixture::new(&[]);
+        std::fs::write(fixture.root.join(".latexmkrc"), rc).unwrap();
+        write_aged(&fixture.root.join("main.tex"), b"\\input{ch1}", 100);
+        write_aged(&fixture.root.join("ch1.tex"), b"edited", 10);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-stale", 50);
+        write_aged(&fixture.root.join("main.fls"), b"PWD .\nINPUT main.tex\nINPUT ch1.tex\nOUTPUT main.pdf\n", 100);
+        let log = "Output written on other.pdf (1 page, 100 bytes).\n";
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![chunk(log, BuildLogChannel::StandardOutput)],
+            pdf: None,
+        }]);
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(
+            fixture.target.clone(),
+            BuildPipeline::Custom(approved_custom("make", WorkingDirectoryPolicy::ProjectRoot)),
+        )
+        .unwrap();
+        assert!(
+            orch.build(BuildID::new("r15l10-rc").unwrap(), EventRecorder::new().handler()).is_err(),
+            "stale main.pdf must fail with .latexmkrc: {rc:?}"
+        );
+    }
+}
+
+/// R15L-17: a second `Latexmk: This is Latexmk` banner resets `LogDirectory`
+/// after an aborted `latexmk -cd`.
+#[test]
+fn r15l17_second_latexmk_banner_resets_aborted_cd_directory() {
+    let fixture = Fixture::new(&[]);
+    let mut parser = BuildLogParser::with_base_directory(&fixture.root, &fixture.root);
+    let log = concat!(
+        "Latexmk: This is Latexmk, John Collins, 7 Jan. 2023.\n",
+        "Latexmk: Changing directory to 'papers/'\n",
+        "Latexmk: This is Latexmk, John Collins, 7 Jan. 2023.\n",
+        "./main.tex:12: Undefined control sequence.\n",
+    );
+    let issues = parser.consume(log, BuildLogChannel::StandardOutput);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].file.as_deref(), Some("main.tex"));
+}
+
+/// R15W-24: admit literal backslash separators for known Windows shells
+/// (`cmd.exe`, `pwsh.exe`) while keeping POSIX shells conservative.
+#[test]
+fn r15w24_windows_shell_accepts_literal_backslash_paths() {
+    let run_case = |shell: &str, cmd: &str| {
+        let fixture = Fixture::new(&[]);
+        write_aged(&fixture.root.join("main.tex"), b"edited", 10);
+        write_aged(&fixture.root.join("main.pdf"), b"%PDF-ok", 50);
+        write_aged(&fixture.root.join("main.fls"), b"INPUT main.tex\nOUTPUT main.pdf\n", 100);
+        let log = "Latexmk: Nothing to do for 'main.tex'.\nLatexmk: All targets (main.pdf) are up-to-date\n";
+        let fake = FakeExecutor::new(vec![Behavior::Success {
+            chunks: vec![chunk(log, BuildLogChannel::StandardOutput)],
+            pdf: None,
+        }]);
+        let plan = LoginShellCommandPlan::new(
+            shell,
+            cmd,
+            WorkingDirectoryPolicy::ProjectRoot,
+            EnvironmentPolicy::Inherit { overrides: Default::default() },
+            ShellAuthority::new(ShellAuthoritySource::UserConfiguration, true, "Test").unwrap(),
+        )
+        .unwrap();
+        let orch = BuildOrchestrator::new(FakeExecutorRef(Arc::new(fake)));
+        orch.select(fixture.target.clone(), BuildPipeline::Custom(plan)).unwrap();
+        orch.build(BuildID::new("r15w24").unwrap(), EventRecorder::new().handler())
+    };
+
+    assert!(run_case("cmd.exe", r"latexmk -pdf .\main.tex").is_ok());
+    assert!(run_case("pwsh.exe", r#"latexmk -pdf ".\main.tex""#).is_ok());
+    assert!(run_case("/bin/sh", r"latexmk -pdf .\main.tex").is_err());
+    assert!(run_case("cmd.exe", r#"latexmk -pdf "main\"tex""#).is_err());
+    assert!(run_case("cmd.exe", r#"latexmk -pdf "%TEMP%\main.tex""#).is_err());
 }

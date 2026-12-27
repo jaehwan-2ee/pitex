@@ -18,7 +18,14 @@ case "$1" in
             && { command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null \
                  || [ -d /sys/kernel/security/apparmor ]; } \
             && grep -qs '^pitex ' /sys/kernel/security/apparmor/profiles 2>/dev/null; then
-            apparmor_parser -R /etc/apparmor.d/pitex 2>/dev/null || true
+            if [ -f /etc/apparmor.d/pitex ]; then
+                apparmor_parser -R /etc/apparmor.d/pitex 2>/dev/null || true
+            else
+                printf 'profile %s {}\n' "pitex" | apparmor_parser -R 2>/dev/null || true
+            fi
+        fi
+        if [ "$1" = "purge" ]; then
+            rm -f /var/cache/apparmor/*/pitex /var/cache/apparmor/pitex 2>/dev/null || true
         fi
         ;;
 esac

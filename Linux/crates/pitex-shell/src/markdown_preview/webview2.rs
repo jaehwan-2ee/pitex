@@ -240,6 +240,18 @@ impl Engine {
         }
     }
 
+    /// Retry creating an inactive, absent controller when a subsequent render
+    /// arrives while the placeholder is still mapped (e.g. after a crash or
+    /// navigation failure without an intervening unmap/remap).
+    pub(super) fn retry_if_mapped(&self) {
+        if self.inner.init.should_retry_on_render(
+            self.inner.placeholder.is_mapped(),
+            self.inner.live.borrow().is_some(),
+        ) {
+            self.inner.ensure_controller();
+        }
+    }
+
     /// WebView2's own print path — same paginated output the shared print
     /// CSS produces. It prints into a private folder; the finished PDF then
     /// replaces `path` through the store's checked replace, like every other
@@ -467,11 +479,12 @@ impl EngineInner {
                 return;
             }
         };
+        let generation = self.init.generation();
         self.page_loaded.set(false);
         *self.policy.borrow_mut() = NavigationPolicy::new();
         Self::lock_down(&webview);
         self.add_bridge_shim(&webview);
-        if let Err(error) = self.wire_events(&webview) {
+        if let Err(error) = self.wire_events(&webview, generation) {
             let _ = unsafe { controller.Close() };
             self.init.fail();
             self.toast(format!("Markdown preview could not start: {}", error.message()));
@@ -532,7 +545,11 @@ impl EngineInner {
         };
     }
 
-    fn wire_events(self: &Rc<Self>, webview: &ICoreWebView2) -> windows::core::Result<()> {
+    fn wire_events(
+        self: &Rc<Self>,
+        webview: &ICoreWebView2,
+        generation: u64,
+    ) -> windows::core::Result<()> {
         let mut token = 0i64;
         // Strict navigation: only the initial page load proceeds; anything
         // later is cancelled — user-initiated ones take the
@@ -594,7 +611,7 @@ impl EngineInner {
                 inner.init.succeed();
                 inner.loaded();
             } else if !inner.page_loaded.get() {
-                inner.schedule_failure("Markdown preview could not load.".to_string());
+                inner.schedule_failure(generation, "Markdown preview could not load.".to_string());
             }
             Ok(())
         }));
@@ -603,7 +620,10 @@ impl EngineInner {
         let weak = Rc::downgrade(self);
         let handler = ProcessFailedEventHandler::create(Box::new(move |_, _| {
             if let Some(inner) = weak.upgrade() {
-                inner.schedule_failure("Markdown preview stopped unexpectedly.".to_string());
+                inner.schedule_failure(
+                    generation,
+                    "Markdown preview stopped unexpectedly.".to_string(),
+                );
             }
             Ok(())
         }));
@@ -654,11 +674,13 @@ impl EngineInner {
         self.toast(message);
     }
 
-    fn schedule_failure(self: &Rc<Self>, message: String) {
+    fn schedule_failure(self: &Rc<Self>, generation: u64, message: String) {
         let weak = Rc::downgrade(self);
         gtk4::glib::idle_add_local_once(move || {
             if let Some(inner) = weak.upgrade() {
-                if inner.live.borrow().is_some() || inner.init.is_active() {
+                if inner.init.matches_generation(generation)
+                    && (inner.live.borrow().is_some() || inner.init.is_active())
+                {
                     inner.fail_and_reset(message);
                 }
             }

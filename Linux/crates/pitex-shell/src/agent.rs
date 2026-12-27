@@ -1508,15 +1508,28 @@ impl PiAgentProcess {
             while let Some(item) = next_agent_stdout_line(&mut reader, AGENT_STDOUT_LINE_CAP) {
                 match item {
                     AgentStdoutLine::Line(line) => {
-                        if let Ok(value) = serde_json::from_slice::<Value>(&line) {
-                            if let Some(object) = value.as_object() {
-                                if let Some(event) = PiRPCEvent::new(object.clone()) {
+                        match parse_json_repairing_surrogates::<Value>(&line) {
+                            Ok(value) => {
+                                if let Some(object) = value.as_object() {
+                                    if let Some(event) = PiRPCEvent::new(object.clone()) {
+                                        if event_tx.send(event).is_err() {
+                                            break;
+                                        }
+                                        crate::app_ui::wake_agent();
+                                    }
+                                }
+                            }
+                            Err(_) if line.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{') => {
+                                let mut object = Map::new();
+                                object.insert("type".into(), Value::String("decode_error".into()));
+                                if let Some(event) = PiRPCEvent::new(object) {
                                     if event_tx.send(event).is_err() {
                                         break;
                                     }
                                     crate::app_ui::wake_agent();
                                 }
                             }
+                            Err(_) => {}
                         }
                     }
                     AgentStdoutLine::TooLong => {
@@ -2394,8 +2407,104 @@ fn prepare_session_directory(root: &Path) -> PathBuf {
 /// The bridge's map from a chat file to its CLI conversation (Claude, agy).
 const SESSION_INDEX_NAME: &str = "codex-session-index.json";
 
+/// Repairs unpaired UTF-16 surrogate escapes (`\uD800`-`\uDFFF`) inside JSON
+/// string literals to `\uFFFD` so `serde_json` can parse agent stdout frames
+/// and saved session JSONL lines emitted by adapters without wedging turns or
+/// hiding saved sessions from History.
+fn repair_lone_json_surrogates(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    fn parse_hex4(slice: &[u8]) -> Option<u16> {
+        if slice.len() < 4 || !slice[..4].iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let s = std::str::from_utf8(&slice[..4]).ok()?;
+        u16::from_str_radix(s, 16).ok()
+    }
+    if !bytes.windows(2).any(|w| w == b"\\u") {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut out: Option<Vec<u8>> = None;
+    let mut in_string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_string {
+            if b == b'"' {
+                in_string = true;
+            }
+            if let Some(buf) = out.as_mut() {
+                buf.push(b);
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = false;
+            if let Some(buf) = out.as_mut() {
+                buf.push(b);
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'u' {
+                if let Some(code) = bytes.get(i + 2..i + 6).and_then(parse_hex4) {
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        let paired = bytes.get(i + 6..i + 8) == Some(b"\\u")
+                            && bytes
+                                .get(i + 8..i + 12)
+                                .and_then(parse_hex4)
+                                .is_some_and(|low| (0xDC00..=0xDFFF).contains(&low));
+                        if paired {
+                            if let Some(buf) = out.as_mut() {
+                                buf.extend_from_slice(&bytes[i..i + 12]);
+                            }
+                            i += 12;
+                            continue;
+                        }
+                        let buf = out.get_or_insert_with(|| bytes[..i].to_vec());
+                        buf.extend_from_slice(b"\\uFFFD");
+                        i += 6;
+                        continue;
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        let buf = out.get_or_insert_with(|| bytes[..i].to_vec());
+                        buf.extend_from_slice(b"\\uFFFD");
+                        i += 6;
+                        continue;
+                    }
+                }
+            }
+            if let Some(buf) = out.as_mut() {
+                buf.extend_from_slice(&bytes[i..i + 2]);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(buf) = out.as_mut() {
+            buf.push(b);
+        }
+        i += 1;
+    }
+    match out {
+        Some(buf) => std::borrow::Cow::Owned(buf),
+        None => std::borrow::Cow::Borrowed(bytes),
+    }
+}
+
+fn parse_json_repairing_surrogates<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, serde_json::Error> {
+    match serde_json::from_slice(bytes) {
+        Ok(value) => Ok(value),
+        Err(err) => match repair_lone_json_surrogates(bytes) {
+            std::borrow::Cow::Owned(repaired) => serde_json::from_slice(&repaired),
+            std::borrow::Cow::Borrowed(_) => Err(err),
+        },
+    }
+}
+
 fn load_session_index(path: &Path) -> Option<Map<String, Value>> {
-    let index: Map<String, Value> = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let index: Map<String, Value> =
+        parse_json_repairing_surrogates(&std::fs::read(path).ok()?).ok()?;
     (index.get("version") == Some(&Value::from(1)) && index.get("sessions").is_some_and(Value::is_object)).then_some(index)
 }
 
@@ -2520,7 +2629,7 @@ fn session_summary(path: &Path) -> Option<AgentSessionSummary> {
         let AgentStdoutLine::Line(bytes) = item else {
             continue;
         };
-        let Ok(entry) = serde_json::from_slice::<Value>(&bytes) else {
+        let Ok(entry) = parse_json_repairing_surrogates::<Value>(&bytes) else {
             continue;
         };
         let Some(message) = entry.get("message").and_then(|m| m.as_object()) else {
@@ -4351,7 +4460,7 @@ impl AgentCoordinator {
             return;
         }
         self.clear_transcript();
-        self.cut_off_turn = running;
+        self.cut_off_turn = running || sent;
         self.drain_after_reload = true;
         if let Some(process) = &self.process {
             if running || sent {
@@ -4538,12 +4647,16 @@ impl AgentCoordinator {
         });
     }
 
+    fn has_prompt_in_flight(&self) -> bool {
+        self.has_pending_prompts() || self.prompt_in_flight.is_some()
+    }
+
     /// Delivers the background history scan when ready.
     pub fn poll_history(&mut self) {
         let Some(rx) = &self.history_rx else { return };
         let Ok(sessions) = rx.try_recv() else { return };
         self.history_rx = None;
-        if self.is_running {
+        if self.is_running || self.has_prompt_in_flight() {
             return;
         }
         self.past_sessions = sessions;
@@ -4554,7 +4667,7 @@ impl AgentCoordinator {
     /// Opens the history list. A bridge backend first mirrors sessions the
     /// CLI started elsewhere (`refresh_sessions`); the list opens on its reply.
     pub fn open_history(&mut self) {
-        if self.is_running {
+        if self.is_running || self.has_prompt_in_flight() {
             return;
         }
         let process = self.process.as_ref().filter(|p| p.is_running());
@@ -4590,7 +4703,7 @@ impl AgentCoordinator {
         store: &mut crate::settings::SettingsStore,
         lang: &str,
     ) {
-        if self.is_branching() {
+        if self.is_branching() || self.has_prompt_in_flight() {
             return;
         }
         if session.source == self.agent_provider {
@@ -4618,7 +4731,7 @@ impl AgentCoordinator {
     /// Loads a saved session into pi, then redraws the transcript from its
     /// messages (`switch_session` → `get_messages`).
     pub fn resume(&mut self, path: &Path) {
-        if self.is_running || self.is_branching() {
+        if self.is_running || self.is_branching() || self.has_prompt_in_flight() {
             return;
         }
         if self.process.as_ref().is_some_and(|process| !process.is_running()) {
@@ -4901,6 +5014,21 @@ impl AgentCoordinator {
                 self.cut_off_turn = false;
                 self.status_message = Some(message.clone());
                 if self.is_running || !self.transcript.is_empty() {
+                    self.push_turn_error(crate::turn_state::ErrorCode::Crashed, message);
+                }
+                self.end_turn();
+                if messages_lost && self.drain_after_reload {
+                    self.messages_never_came();
+                }
+            }
+            "decode_error" => {
+                let message =
+                    "The agent sent a malformed response that could not be read.".to_string();
+                let messages_lost = self.messages_request_id.take().is_some();
+                let had_in_flight = self.prompt_in_flight.take().is_some();
+                self.cut_off_turn = false;
+                self.status_message = Some(message.clone());
+                if self.is_running || had_in_flight || !self.transcript.is_empty() {
                     self.push_turn_error(crate::turn_state::ErrorCode::Crashed, message);
                 }
                 self.end_turn();
@@ -5860,7 +5988,7 @@ impl AgentCoordinator {
     /// "Fork from here": the bridge copies the first turns into a new chat when it can;
     /// otherwise a new chat starts with those turns quoted into the draft.
     pub fn fork_from(&mut self, index: usize, lang: &str) {
-        if self.is_running || self.is_branching() {
+        if self.is_running || self.is_branching() || self.has_prompt_in_flight() {
             return;
         }
         let Some((keep, draft)) = self.turn_cut(index) else { return };
@@ -5887,7 +6015,11 @@ impl AgentCoordinator {
     /// "Rewind to here": opens the confirmation, after a dry run lists the files a file
     /// rewind would restore.
     pub fn request_rewind(&mut self, index: usize, lang: &str) {
-        if self.is_running || self.is_branching() || !self.capabilities.rewind_conversation {
+        if self.is_running
+            || self.is_branching()
+            || self.has_prompt_in_flight()
+            || !self.capabilities.rewind_conversation
+        {
             return;
         }
         let Some((keep, draft)) = self.turn_cut(index) else { return };
@@ -5912,7 +6044,7 @@ impl AgentCoordinator {
 
     /// The confirmation's button: the conversation, and the files when `files`.
     pub fn confirm_rewind(&mut self, files: bool) {
-        if self.is_running {
+        if self.is_running || self.has_prompt_in_flight() {
             return;
         }
         // One request at a time: a reply to the dry run must not be read as the rewind's.
@@ -9026,6 +9158,8 @@ mod session_history_tests {
     fn a_history_chat_that_does_not_open_keeps_the_chat_before_on_screen() {
         let mut agent = queue_agent(false);
         agent.submit("first question in A", Vec::new(), false);
+        let sent = agent.prompt_in_flight.clone().unwrap();
+        agent.handle(&response(json!({"type": "response", "id": sent, "command": "prompt", "success": true})));
         agent.handle(&event(json!({"type": "agent_start"})));
         agent.handle(&event(json!({"type": "agent_end"})));
         agent.resume(Path::new("/s/b.jsonl"));
@@ -9036,16 +9170,23 @@ mod session_history_tests {
         assert!(agent.queue.paused && agent.queue.items[0].text == "for B");
     }
 
-    /// The bridge drops a message whose turn has not started when it opens another chat, and sends
-    /// no turn events for it: the chat that opens takes messages all the same.
+    /// R15L-73: switching to a history chat is blocked while a prompt is in flight,
+    /// and succeeds cleanly once the in-flight prompt is acknowledged.
     #[test]
     fn a_history_chat_opened_before_a_sent_message_starts_takes_messages() {
         let mut agent = queue_agent(false);
         agent.submit("first", Vec::new(), false);
         let sent = agent.prompt_in_flight.clone().unwrap();
         agent.resume(Path::new("/s/b.jsonl"));
-        answer_switch(&mut agent, true, json!([]));
+        assert!(
+            agent.switch_request_id.is_none(),
+            "R15L-73: resume must be blocked while a prompt is in flight"
+        );
         agent.handle(&response(json!({"type": "response", "id": sent, "command": "prompt", "success": true})));
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.handle(&event(json!({"type": "agent_end"})));
+        agent.resume(Path::new("/s/b.jsonl"));
+        answer_switch(&mut agent, true, json!([]));
         agent.submit("second", Vec::new(), false);
         assert_eq!(prompts(&agent).len(), 2, "{:?}", agent.queue.items.iter().map(|i| &i.text).collect::<Vec<_>>());
     }
@@ -12426,5 +12567,85 @@ os._exit(0)
         let tool = req.tool.expect("toolDetail preserved");
         assert_eq!(tool.command.as_deref().map(str::len), Some(long_cmd.len()), "approval command must not be truncated");
         assert_eq!(tool.diff_counts(), (1, 1));
+    }
+
+    #[test]
+    fn r15l65_repairs_lone_surrogates_and_handles_decode_error() {
+        // Lone high and low surrogates are repaired to U+FFFD; valid pairs and escaped \\uD800 stay intact.
+        let lone_high = br#"{"type":"message","text":"bad \uD800 tail"}"#;
+        let parsed: Value = parse_json_repairing_surrogates(lone_high).expect("repaired lone high");
+        assert_eq!(parsed["text"], "bad \u{FFFD} tail");
+
+        let lone_low = br#"{"type":"message","text":"bad \uDC00 tail"}"#;
+        let parsed: Value = parse_json_repairing_surrogates(lone_low).expect("repaired lone low");
+        assert_eq!(parsed["text"], "bad \u{FFFD} tail");
+
+        let valid_pair = br#"{"type":"message","text":"ok \uD83D\uDE00"}"#;
+        let parsed: Value = parse_json_repairing_surrogates(valid_pair).expect("valid pair");
+        assert_eq!(parsed["text"], "ok 😀");
+
+        let escaped_backslash = br#"{"type":"message","text":"literal \\uD800"}"#;
+        let parsed: Value = parse_json_repairing_surrogates(escaped_backslash).expect("escaped");
+        assert_eq!(parsed["text"], r"literal \uD800");
+
+        // session_summary reads saved JSONL lines containing lone surrogates.
+        let dir = std::env::temp_dir().join(format!("pitex-r15l65-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("chat.jsonl");
+        std::fs::write(
+            &file,
+            b"{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hello \\uD800 world\"}}\n",
+        )
+        .unwrap();
+        let summary = session_summary(&file).expect("session_summary must not hide lone-surrogate chat");
+        assert_eq!(summary.title, "hello \u{FFFD} world");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // decode_error event ends a running turn and records an error entry.
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        agent.is_running = true;
+        agent.prompt_in_flight = Some("req-1".into());
+        agent.handle(&PiRPCEvent::new(
+            json!({"type": "decode_error"}).as_object().unwrap().clone(),
+        ).unwrap());
+        assert!(!agent.is_running);
+        assert!(agent.prompt_in_flight.is_none());
+        assert!(agent.transcript.iter().any(|e| e.status == TranscriptStatus::Failed));
+    }
+
+    #[test]
+    fn r15l73_new_session_cuts_off_in_flight_turn_and_blocks_transitions() {
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        agent.prompt_in_flight = Some("p-1".into());
+        agent.capabilities.rewind_conversation = true;
+        agent.transcript.push(AgentTranscriptEntry {
+            role: TranscriptRole::User,
+            title: "You".into(),
+            text: "turn 1".into(),
+            detail: String::new(),
+            status: TranscriptStatus::Done,
+            tool: None,
+            images: Vec::new(),
+            meta: EntryMeta::None,
+        });
+        agent.transcript.push(AgentTranscriptEntry {
+            role: TranscriptRole::User,
+            title: "You".into(),
+            text: "turn 2".into(),
+            detail: String::new(),
+            status: TranscriptStatus::Done,
+            tool: None,
+            images: Vec::new(),
+            meta: EntryMeta::None,
+        });
+
+        // While a prompt is in flight, history/resume/rewind/fork must not trigger.
+        agent.open_history();
+        assert!(!agent.history_requested, "open_history blocked while prompt in flight");
+        agent.request_rewind(0, "en");
+        assert!(agent.rewind_offer.is_none(), "request_rewind blocked while prompt in flight");
+        agent.resume(Path::new("/tmp/other.jsonl"));
+        assert!(agent.pending_resume.is_none(), "resume blocked while prompt in flight");
+        assert_eq!(agent.transcript.len(), 2, "resume did not clear transcript while prompt in flight");
     }
 }

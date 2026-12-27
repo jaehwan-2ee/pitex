@@ -44,42 +44,67 @@ pub(crate) fn canonical_for_ownership(path: &Path) -> PathBuf {
             return canonical.join(name);
         }
     }
-    // Collapse lexical `.` / `..` before walking up missing directories so an
-    // escaping path like `project/missing/../../outside.tex` never appears to
-    // start with `project`.
-    let mut normalized = PathBuf::new();
+    // Walk left-to-right, canonicalizing each existing prefix before applying
+    // `..` so symlinks are resolved in OS order instead of lexically collapsed
+    // (R15L-83), while still collapsing `..` across non-existent components.
+    let mut resolved = PathBuf::new();
+    let mut exists = true;
     for component in path.components() {
         match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if matches!(
-                    normalized.components().next_back(),
-                    Some(std::path::Component::Normal(_))
-                ) {
-                    normalized.pop();
-                } else {
-                    normalized.push(component.as_os_str());
+            std::path::Component::Prefix(_) => {
+                resolved.push(component.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                resolved.push(component.as_os_str());
+                if exists {
+                    if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+                        resolved = canonical;
+                    }
                 }
             }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    if let Ok(canonical) = std::fs::canonicalize(&normalized) {
-        return canonical;
-    }
-    let mut tail = Vec::new();
-    let mut cursor = normalized.as_path();
-    while let (Some(parent), Some(name)) = (cursor.parent(), cursor.file_name()) {
-        tail.push(name);
-        if let Ok(mut canonical) = std::fs::canonicalize(parent) {
-            for name in tail.into_iter().rev() {
-                canonical.push(name);
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                resolved.push(part);
+                if exists {
+                    match std::fs::canonicalize(&resolved) {
+                        Ok(canonical) => resolved = canonical,
+                        Err(_) => exists = false,
+                    }
+                }
             }
-            return canonical;
+            std::path::Component::ParentDir => {
+                if exists {
+                    let candidate = resolved.join(component.as_os_str());
+                    match std::fs::canonicalize(&candidate) {
+                        Ok(canonical) => resolved = canonical,
+                        Err(_) => {
+                            exists = false;
+                            if matches!(
+                                resolved.components().next_back(),
+                                Some(std::path::Component::Normal(_))
+                            ) {
+                                resolved.pop();
+                            } else {
+                                resolved.push(component.as_os_str());
+                            }
+                        }
+                    }
+                } else if matches!(
+                    resolved.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    resolved.pop();
+                    if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+                        resolved = canonical;
+                        exists = true;
+                    }
+                } else {
+                    resolved.push(component.as_os_str());
+                }
+            }
         }
-        cursor = parent;
     }
-    normalized
+    resolved
 }
 
 /// True when `file` lies inside `project` — the same test `show_if_owned`
@@ -992,5 +1017,33 @@ mod tests {
         assert_eq!(path, PathBuf::from("C:\\My Docs\\a b.tex"));
         assert!(parse_request("NOPE x").is_none());
         assert!(parse_request("OPEN onlytoken\n").is_none());
+    }
+
+    /// R15L-83: a missing path traversing a symlink and `..` resolves the
+    /// symlink before applying `..` instead of lexically collapsing inside the
+    /// project.
+    #[cfg(unix)]
+    #[test]
+    fn canonical_for_ownership_resolves_symlink_before_parent_dir() {
+        let dir = test_dir("symlink-parent");
+        let project = dir.join("project");
+        let outside_sub = dir.join("outside").join("sub");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside_sub).unwrap();
+        std::os::unix::fs::symlink(&outside_sub, project.join("link")).unwrap();
+
+        let escaping = project.join("link").join("..").join("newdir").join("secret.tex");
+        assert!(
+            !owns(Some(&project), &escaping),
+            "path escaping via symlink + .. must not be owned by project: {:?}",
+            canonical_for_ownership(&escaping)
+        );
+        let expected = std::fs::canonicalize(dir.join("outside"))
+            .unwrap()
+            .join("newdir")
+            .join("secret.tex");
+        assert_eq!(canonical_for_ownership(&escaping), expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

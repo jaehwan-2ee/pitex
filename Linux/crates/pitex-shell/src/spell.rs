@@ -98,23 +98,97 @@ pub fn available_languages() -> Option<Vec<String>> {
 }
 
 /// The dictionary tag for an empty (automatic) setting: the locale from
-/// `LC_ALL`/`LC_MESSAGES`/`LANG`.
+/// `LC_ALL`/`LC_MESSAGES`/`LANG`, or on Windows when those are absent, the
+/// first available Windows language preference (R15W-30) falling back to English.
 fn resolve_language(setting: &str) -> String {
     if !setting.is_empty() {
         return setting.to_string();
     }
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+    if let Some(locale) = posix_locale_env() {
+        return locale_tag(&locale);
+    }
+    #[cfg(windows)]
+    {
+        let names = gtk4::glib::language_names();
+        let candidates = automatic_language_candidates(None, names.iter().map(|s| s.as_str()));
+        if let Some(available) = available_languages() {
+            if let Some(found) = first_available_candidate(&candidates, &available) {
+                return found;
+            }
+        }
+    }
+    "en_US".into()
+}
+
+fn posix_locale_env() -> Option<String> {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
         .filter_map(|k| std::env::var(k).ok())
         .find(|v| !v.is_empty())
-        .unwrap_or_default();
-    locale_tag(&locale)
 }
 
 /// `ko_KR.UTF-8` → `ko_KR`; C/POSIX/unset → `en_US`.
 fn locale_tag(locale: &str) -> String {
     let tag = locale.split(['.', '@']).next().unwrap_or("");
     if tag.is_empty() || tag == "C" || tag == "POSIX" { "en_US".into() } else { tag.into() }
+}
+
+/// Normalizes a BCP-47 / POSIX language preference (e.g. `fr-FR`, `ko_KR.UTF-8`,
+/// `sr-RS@latin`) to an Enchant dictionary tag, skipping empty / `C` / `POSIX`.
+#[cfg(any(windows, test))]
+fn normalize_system_language_tag(raw: &str) -> Option<String> {
+    let base = raw.split(['.', '@']).next().unwrap_or("");
+    if base.is_empty() || base == "C" || base == "POSIX" {
+        return None;
+    }
+    Some(base.replace('-', "_"))
+}
+
+/// Ordered dictionary candidates for Automatic (`setting == ""`).
+/// When a POSIX locale variable is set, preserves exact `locale_tag` behavior;
+/// otherwise collects normalized system language preferences with `"en_US"` as
+/// the final fallback.
+#[cfg(any(windows, test))]
+fn automatic_language_candidates<'a>(
+    posix_locale: Option<&str>,
+    system_names: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    if let Some(locale) = posix_locale.filter(|v| !v.is_empty()) {
+        return vec![locale_tag(locale)];
+    }
+    let mut out = Vec::new();
+    for raw in system_names {
+        if let Some(tag) = normalize_system_language_tag(raw) {
+            if !out.contains(&tag) {
+                out.push(tag);
+            }
+        }
+    }
+    if !out.iter().any(|t| t == "en_US") {
+        out.push("en_US".into());
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn first_available_candidate(candidates: &[String], available: &[String]) -> Option<String> {
+    for tag in candidates {
+        if available.iter().any(|a| a == tag) {
+            return Some(tag.clone());
+        }
+        if let Some((lang, _)) = tag.split_once('_') {
+            if available.iter().any(|a| a == lang) {
+                return Some(lang.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn request_tag(tag: &str) -> Option<enchant::Dict> {
+    enchant::Dict::request(tag).or_else(|| {
+        tag.split_once('_').and_then(|(language, _)| enchant::Dict::request(language))
+    })
 }
 
 struct Speller {
@@ -138,10 +212,26 @@ thread_local! {
 impl Spellers {
     fn speller(&mut self, setting: &str) -> Option<&mut Speller> {
         if !self.by_setting.contains_key(setting) {
-            let tag = resolve_language(setting);
-            let dict = enchant::Dict::request(&tag).or_else(|| {
-                tag.split_once('_').and_then(|(language, _)| enchant::Dict::request(language))
-            });
+            let dict = if setting.is_empty() {
+                #[cfg(windows)]
+                {
+                    if let Some(locale) = posix_locale_env() {
+                        request_tag(&locale_tag(&locale))
+                    } else {
+                        let names = gtk4::glib::language_names();
+                        automatic_language_candidates(None, names.iter().map(|s| s.as_str()))
+                            .iter()
+                            .find_map(|tag| request_tag(tag))
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let tag = resolve_language(setting);
+                    request_tag(&tag)
+                }
+            } else {
+                request_tag(setting)
+            };
             self.by_setting.insert(setting.to_string(), dict.map(|dict| Speller { dict, cache: HashMap::new() }));
         }
         self.by_setting.get_mut(setting)?.as_mut()
@@ -723,6 +813,35 @@ mod tests {
         assert_eq!(locale_tag("sr_RS@latin"), "sr_RS");
         assert_eq!(locale_tag("C.UTF-8"), "en_US");
         assert_eq!(locale_tag(""), "en_US");
+
+        // R15W-30: when POSIX locale vars are absent, system language
+        // preferences are normalized and tried before falling back to en_US.
+        let candidates = automatic_language_candidates(
+            None,
+            ["fr-FR", "ko_KR.UTF-8", "sr-RS@latin", "C", "POSIX", "fr_FR"],
+        );
+        assert_eq!(candidates, ["fr_FR", "ko_KR", "sr_RS", "en_US"]);
+        assert_eq!(
+            first_available_candidate(&candidates, &["en_US".into(), "ko_KR".into()]),
+            Some("ko_KR".into())
+        );
+        assert_eq!(
+            first_available_candidate(&candidates, &["en_US".into(), "fr".into()]),
+            Some("fr".into())
+        );
+        assert_eq!(
+            first_available_candidate(&candidates, &["en_US".into()]),
+            Some("en_US".into())
+        );
+        // POSIX locale env still wins when present, preserving C/POSIX behavior.
+        assert_eq!(
+            automatic_language_candidates(Some("C.UTF-8"), ["ko-KR"]),
+            ["en_US"]
+        );
+        assert_eq!(
+            automatic_language_candidates(Some("de_DE.UTF-8"), ["ko-KR"]),
+            ["de_DE"]
+        );
     }
 
     #[test]

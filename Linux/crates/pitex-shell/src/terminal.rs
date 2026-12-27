@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -160,6 +160,10 @@ struct Inner {
     wheel_remainder: Cell<(WheelTarget, f64, f64)>,
     /// Scrollbar writes re-enter via value-changed — guard the feedback.
     syncing_scroll: Cell<bool>,
+    /// R15W-13: normalized working directory of a freshly spawned local shell
+    /// before any command or interactive input has run, so the first `send` in
+    /// that exact directory can omit a redundant `cd`.
+    initial_dir: RefCell<Option<PathBuf>>,
     exited: RefCell<Vec<Box<dyn Fn(&EmbeddedTerminal) + Send>>>,
 }
 
@@ -214,6 +218,7 @@ impl EmbeddedTerminal {
             last_mouse_cell: Cell::new(None),
             wheel_remainder: Cell::new((WheelTarget::Scrollback, 0.0, 0.0)),
             syncing_scroll: Cell::new(false),
+            initial_dir: RefCell::new(None),
             exited: RefCell::new(Vec::new()),
         });
         *inner.me.borrow_mut() = Rc::downgrade(&inner);
@@ -260,7 +265,8 @@ impl EmbeddedTerminal {
             }
             return;
         }
-        match self.try_command_in_dir(command, dir) {
+        let effective_dir = take_effective_send_dir(&self.inner.initial_dir, dir);
+        match self.try_command_in_dir(command, effective_dir) {
             Ok(line) => {
                 self.inner.session.borrow().write(format!("{line}\r").into_bytes());
                 self.inner.scroll_to_bottom();
@@ -286,6 +292,28 @@ impl EmbeddedTerminal {
             crate::compat::try_windows_command_in_dir(command, dir, self.inner.dialect.get())
         }
     }
+}
+
+/// R15W-13: consumes the freshly-spawned shell's starting directory and omits
+/// the redundant `cd` only when `dir` matches it. Any subsequent `send` (or a
+/// different/UNC directory) keeps `dir` so reused shells still change folder
+/// or refuse unsafe paths.
+fn take_effective_send_dir<'a>(
+    initial_dir: &RefCell<Option<PathBuf>>,
+    dir: Option<&'a Path>,
+) -> Option<&'a Path> {
+    let fresh = initial_dir.borrow_mut().take();
+    match (dir, fresh.as_deref()) {
+        (Some(d), Some(initial))
+            if crate::workspace_ops::strip_verbatim_prefix(d) == initial =>
+        {
+            None
+        }
+        _ => dir,
+    }
+}
+
+impl EmbeddedTerminal {
 
     /// Spawn the shell on the PTY. Setup doesn't block, so `on_result`
     /// fires synchronously — same outcome as the VTE path's callback.
@@ -320,6 +348,16 @@ impl EmbeddedTerminal {
         match result {
             Ok(()) => {
                 self.inner.alive.set(true);
+                #[cfg(windows)]
+                let track_initial = unc.is_none()
+                    && self.inner.dialect.get() != crate::compat::WindowsShell::Wsl;
+                #[cfg(unix)]
+                let track_initial = unc.is_none();
+                *self.inner.initial_dir.borrow_mut() = if track_initial {
+                    dir.map(crate::workspace_ops::strip_verbatim_prefix)
+                } else {
+                    None
+                };
                 #[cfg(windows)]
                 if let Some(unc) = unc {
                     match crate::compat::try_cmd_change_directory(&unc) {
@@ -413,6 +451,7 @@ impl EmbeddedTerminal {
             let weak = Rc::downgrade(inner);
             move |_, text| {
                 let Some(inner) = weak.upgrade() else { return };
+                *inner.initial_dir.borrow_mut() = None;
                 inner.session.borrow().write(text.as_bytes().to_vec());
                 inner.scroll_to_bottom();
                 inner.area.queue_draw();
@@ -676,6 +715,7 @@ impl Inner {
                 SessionEvent::Bell => self.area.error_bell(),
                 SessionEvent::Exited(_) => {
                     self.alive.set(false);
+                    *self.initial_dir.borrow_mut() = None;
                     let terminal = self.upgrade();
                     for handler in self.exited.borrow().iter() {
                         handler(&terminal);
@@ -832,6 +872,7 @@ impl Inner {
             }
         }
         if let Some(bytes) = encode_terminal_key(keyval, state, gdk::ModifierType::empty(), self.key_modes()) {
+            *self.initial_dir.borrow_mut() = None;
             self.session.borrow().write(bytes);
             self.scroll_to_bottom();
             return glib::Propagation::Stop;
@@ -922,6 +963,7 @@ impl Inner {
             gtk4::gio::Cancellable::NONE,
             move |result| {
                 if let (Ok(Some(text)), Some(inner)) = (result, me.upgrade()) {
+                    *inner.initial_dir.borrow_mut() = None;
                     inner.session.borrow().write(encode_paste(&text, modes));
                     inner.scroll_to_bottom();
                 }
@@ -938,6 +980,7 @@ impl Inner {
             gtk4::gio::Cancellable::NONE,
             move |result| {
                 if let (Ok(Some(text)), Some(inner)) = (result, me.upgrade()) {
+                    *inner.initial_dir.borrow_mut() = None;
                     inner.session.borrow().write(encode_paste(&text, modes));
                 }
             },
@@ -2012,5 +2055,23 @@ mod shell_program_tests {
             encode_terminal_key(gdk::Key::c, gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::empty(), modes),
             Some(b"\x03".to_vec())
         );
+    }
+
+    #[test]
+    fn r15w_13_fresh_shell_omits_redundant_dir_once_and_reused_shell_keeps_dir() {
+        let initial = std::cell::RefCell::new(Some(std::path::PathBuf::from(r"C:\Papers\100% final")));
+        // First send matching the freshly spawned directory (even with verbatim prefix) omits redundant cd.
+        assert_eq!(
+            super::take_effective_send_dir(&initial, Some(std::path::Path::new(r"\\?\C:\Papers\100% final"))),
+            None
+        );
+        // Second send on the now-reused shell keeps dir so safe cd or refusal runs.
+        let target = std::path::Path::new(r"C:\Papers\100% final");
+        assert_eq!(super::take_effective_send_dir(&initial, Some(target)), Some(target));
+
+        // Mismatched directory on a fresh shell still keeps dir.
+        let initial2 = std::cell::RefCell::new(Some(std::path::PathBuf::from(r"C:\Papers\a")));
+        let other = std::path::Path::new(r"C:\Papers\b");
+        assert_eq!(super::take_effective_send_dir(&initial2, Some(other)), Some(other));
     }
 }
