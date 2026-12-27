@@ -114,6 +114,20 @@ const wrapped = render([
 check('\\[…\\] inside a paragraph renders as display math', count(wrapped, /class="katex-display"/g) === 1);
 check('\\(…\\) and $…$ across a line break render', count(wrapped, /class="katex"/g) === 3);
 check('prices across lines stay text', count(render('costs $5 and\nthen $10 total'), /class="katex"/g) === 0);
+// An escaped delimiter inside wrapped math does not close it.
+const whole = (text, tex) => {
+  const out = render(text);
+  return count(out, /class="katex"/g) === 1 && !out.includes('katex-error') &&
+    out.includes(`<annotation encoding="application/x-tex">${tex}</annotation>`);
+};
+check('wrapped $…$ runs past an escaped dollar',
+  whole('$a +\n\\text{\\$5}$ end', 'a +\n\\text{\\$5}'));
+check('wrapped \\[…\\] runs past a \\\\ before a bracket',
+  whole('so \\[\\begin{matrix}[a\n\\\\]\\end{matrix}\\] end', '\\begin{matrix}[a\n\\\\]\\end{matrix}'));
+check('an even number of backslashes leaves the dollar closing',
+  whole('$a\nb\\\\$ end', 'a\nb\\\\'));
+check('wrapped price with an escaped dollar stays text',
+  count(render('costs $5 and\n\\$6 then $10 total $ x'), /class="katex"/g) === 0);
 
 const page = await readFile(OUT, 'utf8');
 const csp = page.match(/<meta http-equiv="Content-Security-Policy"\s+content="([^"]+)"/);
