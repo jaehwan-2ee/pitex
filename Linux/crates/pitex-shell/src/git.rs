@@ -2973,7 +2973,7 @@ fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -
         #[cfg(windows)]
         {
             has_problematic |= respells_folder(&mut seen_folders, path);
-            if is_windows_unrepresentable_archive_path(path) || !seen_lower.insert(path.to_ascii_lowercase()) {
+            if is_windows_unrepresentable_archive_path(path) || !seen_lower.insert(path.to_lowercase()) {
                 has_problematic = true;
                 bad_paths.insert(path.to_string());
                 continue;
@@ -2982,6 +2982,11 @@ fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -
         if mode == "100644" || mode == "100755" {
             regular_files.insert(path.to_string(), oid.to_string());
         }
+    }
+    // A file named like a folder (`notes` beside `Notes/`) stops it too.
+    #[cfg(windows)]
+    {
+        has_problematic |= seen_lower.iter().any(|file| seen_folders.contains_key(file));
     }
     if !has_problematic {
         return None;
@@ -6610,6 +6615,28 @@ mod tests {
         assert_eq!(respelled(&["Figures/a.pdf", "figures/b.pdf"]), 1);
         assert_eq!(respelled(&["a/Sub/x", "a/sub/y", "a/z"]), 1);
         assert_eq!(respelled(&["Figures", "figures"]), 0, "files are compared on their own");
+    }
+
+    /// R17W-09: Windows cannot unpack the file `notes` beside the folder `Notes/`,
+    /// so Compare leaves out whichever the paper does not read.
+    #[cfg(windows)]
+    #[test]
+    fn r17w09_compare_leaves_out_an_unused_file_named_like_a_folder() {
+        let project = TestProject::new();
+        project.init();
+        let paper = "\\documentclass{article}\n\\begin{document}\n\\input{Notes/ch}\n\\end{document}\n";
+        std::fs::write(project.0.join("main.tex"), paper).unwrap();
+        run_git(&project.0, ["add", "main.tex"]).unwrap();
+        let blob = run_git(&project.0, ["hash-object", "-w", "main.tex"]).unwrap();
+        // Straight into the index: this disk cannot hold both names either.
+        let scoped_with = |name: &str| {
+            let entry = format!("100644,{},{name}", blob.trim());
+            run_git(&project.0, ["update-index", "--add", "--cacheinfo", &entry]).unwrap();
+            let tree = run_git(&project.0, ["write-tree"]).unwrap();
+            narrow_latexdiff_archive_paths(&project.0, tree.trim(), "main.tex")
+        };
+        assert_eq!(scoped_with("Notes/ch.tex"), None, "nothing clashes yet");
+        assert_eq!(scoped_with("notes"), Some(vec!["Notes/ch.tex".to_string(), "main.tex".to_string()]));
     }
 
     /// R15L-23: `commit -am` fingerprint must detect `chmod +x` mode changes
