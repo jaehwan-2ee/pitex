@@ -1303,6 +1303,72 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertEqual(plan(cased, "z.tex", "y.tex", caseInsensitive: true).updates, [:])
     }
 
+    /// R17M-06, R17M-07, R17M-08: the order in which pdfTeX looks for a name inside an `\import`.
+    func testReferenceUpdaterFollowsTheLookupOrderInsideImports() {
+        func updates(_ files: [String: String], _ from: String, _ to: String) -> [String: String] {
+            let plan = TeXReferencePlan(files: files, moves: [(from, to, false)], existingPaths: Set(files.keys),
+                                        buildRootDirectory: "", buildSourcePath: "main.tex")
+            XCTAssertNil(plan.unwritableNotice, "\(from) to \(to)")
+            return Dictionary(uniqueKeysWithValues: plan.updates.map { ($0.fileRelativePath, $0.updatedText) })
+        }
+        let main = "\\documentclass{article}\n\\begin{document}\n\\import{shared/}{ch}\n\\end{document}\n"
+        // Plain TeX's `\input name` never looks in the import folder.
+        let plain = ["main.tex": main, "shared/ch.tex": "\\input detail\n", "detail.tex": "", "shared/detail.tex": ""]
+        XCTAssertEqual(updates(plain, "shared/detail.tex", "shared/new.tex"), [:])
+        XCTAssertEqual(updates(plain, "detail.tex", "new.tex"), ["shared/ch.tex": "\\input new\n"])
+        // A PDF beside the main source comes before a PNG in the import folder.
+        let figure = ["main.tex": main, "shared/ch.tex": "\\includegraphics{plot}\n", "plot.pdf": "", "shared/plot.png": ""]
+        XCTAssertEqual(updates(figure, "shared/plot.png", "shared/new.png"), [:])
+        XCTAssertEqual(updates(figure, "plot.pdf", "new.pdf"), ["shared/ch.tex": "\\includegraphics{new}\n"])
+        // A nested import looks in the outer folder before the main source's.
+        let nested = ["main.tex": main, "shared/ch.tex": "\\subimport{inner/}{deep}\n", "shared/inner/deep.tex": "\\input{detail}\n",
+                      "detail.tex": "", "shared/detail.tex": ""]
+        XCTAssertEqual(updates(nested, "detail.tex", "new.tex"), [:])
+        XCTAssertEqual(updates(nested, "shared/detail.tex", "shared/new.tex"), ["shared/inner/deep.tex": "\\input{new}\n"])
+        // Two chapters that import each other end the walk.
+        let circle = ["main.tex": main, "shared/ch.tex": "\\import{other/}{ch}\n", "other/ch.tex": "\\import{shared/}{ch}\\input{detail}\n", "other/detail.tex": ""]
+        XCTAssertEqual(updates(circle, "other/detail.tex", "other/new.tex"), ["other/ch.tex": "\\import{shared/}{ch}\\input{new}\n"])
+    }
+
+    /// R17M-08: a moved outer import folder is not taken for the folder of a name read beside the main source.
+    func testReferenceUpdaterFollowsAMovedOuterImportFolder() {
+        let main = "\\documentclass{article}\n\\begin{document}\n\\import{chapters/}{ch}\n\\end{document}\n"
+        let files = ["main.tex": main, "chapters/ch.tex": "\\subimport{../diagrams/}{flow}\n",
+                     "diagrams/flow.tex": "\\input{chapters/labels}\n", "chapters/labels.tex": ""]
+        let plan = TeXReferencePlan(files: files, moves: [("chapters", "sections", true)], existingPaths: Set(files.keys),
+                                    buildRootDirectory: "", buildSourcePath: "main.tex")
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: plan.updates.map { ($0.fileRelativePath, $0.updatedText) }),
+                       ["main.tex": main.replacingOccurrences(of: "chapters/", with: "sections/"),
+                        "diagrams/flow.tex": "\\input{sections/labels}\n"])
+    }
+
+    /// R17M-08: notes that import their prerequisites reach the first ones along 3^14 paths; the walk still ends.
+    func testReferenceUpdaterPlansNotesThatImportSharedNotes() {
+        var files = ["main.tex": "\\documentclass{article}\n\\begin{document}\n\\import{n15a/}{note}\n\\end{document}\n"]
+        for layer in 1...15 {
+            for name in ["a", "b", "c"] {
+                files["n\(layer)\(name)/note.tex"] = layer == 1 ? "\\includegraphics{fig\(name)}\n"
+                    : ["a", "b", "c"].map { "\\subimport{../n\(layer - 1)\($0)/}{note}\n" }.joined()
+            }
+        }
+        let plan = TeXReferencePlan(files: files, moves: [("n1a/figa.pdf", "n1a/plot.pdf", false)],
+                                    existingPaths: Set(files.keys).union(["n1a/figa.pdf"]),
+                                    buildRootDirectory: "", buildSourcePath: "main.tex")
+        XCTAssertEqual(plan.updates.map(\.updatedText), ["\\includegraphics{plot}\n"])
+        XCTAssertNil(plan.unwritableNotice)
+    }
+
+    /// R17M-09: LaTeX's own verbatim prints `\end {verbatim}` and what follows it.
+    func testReferenceUpdaterLeavesAPrintedSpacedEndAlone() {
+        func source(_ last: String) -> String {
+            "\\documentclass{article}\n\\begin{document}\n\\begin{verbatim}\n\\end {verbatim}\n\\input{body}\n\\end{verbatim}\n\(last)\n\\end{document}\n"
+        }
+        let files = ["main.tex": source("\\input{body}"), "body.tex": ""]
+        let plan = TeXReferencePlan(files: files, moves: [("body.tex", "new.tex", false)], existingPaths: Set(files.keys),
+                                    buildRootDirectory: "", buildSourcePath: "main.tex")
+        XCTAssertEqual(plan.updates.map(\.updatedText), [source("\\input{new}")])
+    }
+
     /// R16M-12: `\end {verbatim}` ends the environment for the include walk and for the edits, while
     /// listings prints it.
     func testReferenceUpdaterEndsVerbatimAtASpacedEnd() {

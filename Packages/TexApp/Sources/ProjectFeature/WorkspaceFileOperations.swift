@@ -290,6 +290,8 @@ public struct TeXReferenceFileUpdate: Equatable, Sendable {
 public enum TeXReferenceUpdater {
     private enum CommandKind: Equatable {
         case texInclude
+        /// Plain TeX's `\input name`, read beside the main source even in an `\import`ed file.
+        case plainInput
         case texIncludeList
         case graphics
         case graphicsPath
@@ -398,10 +400,11 @@ public enum TeXReferenceUpdater {
         let root: String?
         /// The list when this paper reads the file. Nil when another input may have changed it.
         let inherited: [String]?
-        var imported: Imported?
+        /// The `\import`s in effect, the innermost first: LaTeX looks in each folder before the main's.
+        var imports: [Imported] = []
     }
 
-    /// The `\import` in effect: the folder a file's own names are read from before the main's,
+    /// An `\import` in effect: the folder a file's own names are read from before the main's,
     /// and the file it names there.
     private struct Imported: Hashable {
         let folder: String
@@ -415,8 +418,9 @@ public enum TeXReferenceUpdater {
         let root: String?
         let inherited: [String]?
         let mainDirs: [String]
-        let importFolders: [String]?
-        let figures: Bool
+        let importFolders: [[String]]
+        /// Those of them that `\includegraphics` looks in.
+        let figureFolders: [[String]]
     }
 
     private struct FigurePaths {
@@ -653,19 +657,21 @@ public enum TeXReferenceUpdater {
                 return folder.isEmpty || folded(file).hasPrefix(folded(folder + "/")) ? folder : WorkspacePathRules.parentDirectory(of: file)
             }
         }
-        func lookup(_ target: String, _ kind: CommandKind, before step: Int, baseDir: String, exact: Bool, graphicsPaths: [[String]]) -> [String] {
+        func lookup(_ target: String, _ kind: CommandKind, before step: Int, baseDir: String, exact: Bool, graphicsPaths: [[String]], folders: [String] = []) -> [String] {
             let onDisk = { file(at: $0, before: step, exact: exact) }
             func first(_ names: [String]) -> [String] {
                 names.lazy.compactMap { resolve($0, relativeTo: baseDir) }.compactMap(onDisk).first.map { [$0] } ?? []
             }
             switch kind {
-            case .texInclude, .texIncludeList:
+            case .texInclude, .plainInput, .texIncludeList:
                 return TeXLookupOrder.inputCandidates(target, mainDirectory: baseDir).lazy.compactMap(onDisk).first.map { [$0] } ?? []
             case .bibliographyList, .bibResource:
                 return first(kind == .bibResource || target.hasSuffix(".bib") ? [target] : [target + ".bib", target])
             case .graphics:
                 return SubmissionBundle.graphicFiles(
-                    target, mainDirectory: baseDir, graphicsPaths: graphicsPaths, exists: { onDisk($0) != nil }
+                    target, mainDirectory: baseDir, graphicsPaths: graphicsPaths,
+                    searchPrefixes: folders.map { WorkspacePathRules.relativePath(fromDirectory: baseDir, to: $0) + "/" },
+                    exists: { onDisk($0) != nil }
                 ).compactMap(onDisk)
             case .directFile, .tableFile, .unspacedFile, .csvTable, .mintedFile:
                 return first([target])
@@ -875,7 +881,8 @@ public enum TeXReferenceUpdater {
                 let reader = Reader(
                     root: paper.root, inherited: paper.inherited,
                     mainDirs: baseDirsThroughMoves(rootFile: paper.root, rootDir: buildRootDirectory),
-                    importFolders: paper.imported.map(importFolders), figures: paper.imported?.figures ?? true
+                    importFolders: paper.imports.map(importFolders),
+                    figureFolders: paper.imports.filter(\.figures).map(importFolders)
                 )
                 if known.insert(reader).inserted { readers.append(reader) }
             }
@@ -888,34 +895,42 @@ public enum TeXReferenceUpdater {
                 rewrite: { target, kind, start in
                     func proposal(for reader: Reader) -> String? {
                         var paths: [[String]] = [[]]
-                        var followsImport = kind.followsImport
+                        var folders = kind.followsImport ? reader.importFolders : []
                         if kind == .graphics {
+                            folders = reader.figureFolders
                             switch graphics[filePath]?.state(at: utf16Offset(in: text, utf8Offset: start)) ?? .inherited {
                             case let .declared(list):
                                 paths = [list]
-                                followsImport = false
-                            case .inherited:
-                                paths = reader.inherited.map { [$0] } ?? lists[reader.root] ?? [[]]
-                                followsImport = reader.figures
-                            case .unknown:
-                                paths = lists[reader.root] ?? [[]]
-                                followsImport = reader.figures
+                                folders = []
+                            case .inherited: paths = reader.inherited.map { [$0] } ?? lists[reader.root] ?? [[]]
+                            case .unknown: paths = lists[reader.root] ?? [[]]
                             }
                         }
-                        guard followsImport, let folders = reader.importFolders else {
-                            return rewrite(target, kind, baseDirs: reader.mainDirs, paths: paths)
+                        guard !folders.isEmpty else { return rewrite(target, kind, baseDirs: reader.mainDirs, paths: paths) }
+                        /// What LaTeX reads `name` as after `step` moves: a figure in any folder with one
+                        /// extension before the next one, anything else in the first folder that has it.
+                        func found(_ name: String, _ step: Int) -> [String] {
+                            if kind == .graphics {
+                                let files = lookup(name, kind, before: step, baseDir: reader.mainDirs[step], exact: false,
+                                                   graphicsPaths: paths, folders: folders.map { $0[step] })
+                                if !files.isEmpty { return files }
+                            }
+                            // A file that is here goes before one that `reads` only supposes in a moved folder.
+                            let onDisk = (folders + [reader.mainDirs]).lazy
+                                .map { lookup(name, kind, before: step, baseDir: $0[step], exact: false, graphicsPaths: $0 == reader.mainDirs ? paths : [[]]) }
+                                .first { !$0.isEmpty }
+                            if let onDisk { return onDisk }
+                            return (folders + [reader.mainDirs]).lazy
+                                .map { reads(name, kind, before: step, baseDir: $0[step], paths: $0 == reader.mainDirs ? paths : [[]]) }
+                                .first { !$0.isEmpty } ?? []
                         }
-                        // `\graphicspath` folders start at the main source, so none apply in the import folder.
-                        if !reads(target, kind, before: 0, baseDir: folders[0], paths: [[]]).isEmpty {
-                            return rewrite(target, kind, baseDirs: folders)
-                        }
-                        let next = rewrite(target, kind, baseDirs: reader.mainDirs, paths: paths)
-                        // Read beside the main source: another file must not take the name in the import folder.
-                        let expected = reads(target, kind, before: 0, baseDir: reader.mainDirs[0], paths: paths).map { file in
-                            folded(moves.reduce(file) { moved($0, by: $1, folding: caseInsensitive) ?? $0 })
-                        }
-                        let taken = reads(next ?? target, kind, before: moves.count, baseDir: folders[moves.count], paths: [[]])
-                        if !expected.isEmpty, taken.contains(where: { !expected.contains(folded($0)) }) {
+                        let read = found(target, 0)
+                        // `\graphicspath` folders start at the main source, so none apply in an import folder.
+                        let folder = folders.first { !read.isEmpty && reads(target, kind, before: 0, baseDir: $0[0], paths: [[]]) == read }
+                        let next = rewrite(target, kind, baseDirs: folder ?? reader.mainDirs, paths: folder == nil ? paths : [[]])
+                        // Another file must not take the name in a folder that LaTeX looks in first.
+                        let expected = read.map { file in folded(moves.reduce(file) { moved($0, by: $1, folding: caseInsensitive) ?? $0 }) }
+                        if !expected.isEmpty, found(next ?? target, moves.count).contains(where: { !expected.contains(folded($0)) }) {
                             foundUnwritable = true
                             return nil
                         }
@@ -940,7 +955,7 @@ public enum TeXReferenceUpdater {
                     // `\subimport` starts at the import folder in effect, not at this file's own.
                     func proposal(for reader: Reader) -> (dir: String?, file: String?) {
                         rewriteImport(dirEntry: dirEntry, fileEntry: fileEntry,
-                                      baseDirs: isRelative ? reader.importFolders ?? reader.mainDirs : reader.mainDirs)
+                                      baseDirs: isRelative ? reader.importFolders.first ?? reader.mainDirs : reader.mainDirs)
                     }
                     let firstProposal = proposal(for: first)
                     for reader in readers.dropFirst() {
@@ -1059,27 +1074,27 @@ public enum TeXReferenceUpdater {
         )
         for root in rootsToTrace {
             let rootDir = WorkspacePathRules.parentDirectory(of: root)
-            var queue: [(String, [String]?, Imported?)] = [(root, [], nil)]
-            var visited: [String: [Imported?: Set<[String]?>]] = [root: [nil: [[]]]]
-            while let (current, inherited, imported) = queue.popLast() {
-                reachableFrom[current, default: []].append(Paper(root: root, inherited: inherited, imported: imported))
+            var queue: [(String, [String]?, [Imported])] = [(root, [], [])]
+            var visited: [String: [[Imported]: Set<[String]?>]] = [root: [[]: [[]]]]
+            while let (current, inherited, imports) = queue.popLast() {
+                reachableFrom[current, default: []].append(Paper(root: root, inherited: inherited, imports: imports))
                 guard let stripped = strippedByFile[current] else { continue }
                 let ns = stripped as NSString
                 for match in includeRegex?.matches(in: stripped, range: NSRange(location: 0, length: ns.length)) ?? [] {
                     let target: String
-                    // `import` looks in its folder first and beside the main source next.
-                    var searchDirs = [imported?.folder, rootDir].compactMap { $0 }
+                    // `import` looks in its folder first, then in the outer ones and beside the main source.
+                    var searchDirs = imports.map(\.folder) + [rootDir]
                     var folder: String?
-                    var next = imported
+                    var next = imports
                     if match.range(at: 2).location != NSNotFound {
                         let cmd = ns.substring(with: match.range(at: 2))
                         let dir = ns.substring(with: match.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
                         let file = ns.substring(with: match.range(at: 4)).trimmingCharacters(in: .whitespacesAndNewlines)
                         let prefix = dir.isEmpty || dir.hasSuffix("/") ? dir : dir + "/"
                         target = prefix + file
-                        searchDirs = [cmd.hasPrefix("sub") ? imported?.folder ?? rootDir : rootDir]
+                        searchDirs = [cmd.hasPrefix("sub") ? imports.first?.folder ?? rootDir : rootDir]
                         // With no folder named, the one in effect stays: the outer import's or the main source's.
-                        if !cmd.hasPrefix("sub") { next = nil }
+                        if dir.isEmpty, !cmd.hasPrefix("sub") { next = [] }
                         if !dir.isEmpty { folder = resolve(dir, relativeTo: searchDirs[0]) }
                     } else {
                         if match.range(at: 5).location != NSNotFound {
@@ -1102,10 +1117,14 @@ public enum TeXReferenceUpdater {
                         case .inherited: paths = inherited
                         case let .declared(list):
                             paths = list
-                            next?.figures = false
+                            for index in next.indices { next[index].figures = false }
                         case .unknown: paths = nil
                         }
-                        if let folder { next = Imported(folder: folder, file: candidate) }
+                        // A folder searched already adds nothing further out; this also ends a circle of imports.
+                        if let folder { next = [Imported(folder: folder, file: candidate)] + next.filter { $0.folder != folder } }
+                        // shortcut: chapters that import each other's shared files reach one file through very many
+                        // lists; after 64 only the innermost folder counts. Raise it if a paper needs the outer ones.
+                        if visited[candidate, default: [:]].count >= 64 { next = Array(next.prefix(1)) }
                         if visited[candidate, default: [:]][next, default: []].insert(paths).inserted {
                             queue.append((candidate, paths, next))
                         }
@@ -1349,7 +1368,7 @@ public enum TeXReferenceUpdater {
                 }
                 let written = String(decoding: bytes[start..<end], as: UTF8.self)
                 let target = written.replacingOccurrences(of: "\"", with: "")
-                if var replacement = rewrite(target, kind, nameStart - 1), replacement != target {
+                if var replacement = rewrite(target, .plainInput, nameStart - 1), replacement != target {
                     // A space ends the name here, and pdfTeX reads no new accent or Hangul: braces keep both.
                     let ascii = { (name: String) in name.utf8.allSatisfy { $0 < 128 } }
                     if replacement.contains(" ") || (ascii(target) && !ascii(replacement)) {
@@ -1435,7 +1454,7 @@ public enum TeXReferenceUpdater {
                     }
                 }
 
-            case .texInclude, .graphics, .bibResource, .directFile, .tableFile, .unspacedFile, .csvTable, .pdfInclude, .mintedFile, .svg,
+            case .texInclude, .plainInput, .graphics, .bibResource, .directFile, .tableFile, .unspacedFile, .csvTable, .pdfInclude, .mintedFile, .svg,
                  .documentClass, .bibliographyStyle:
                 guard var (trimStart, trimEnd) = trimTeXArgument(from: contentStart, to: contentEnd, bytes: bytes) else { continue }
                 // `\input{"my file"}`: TeX reads the name between the quotes.
