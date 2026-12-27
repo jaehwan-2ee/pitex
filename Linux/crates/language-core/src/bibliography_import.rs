@@ -115,6 +115,14 @@ impl BibliographyImport {
             .map(|entry| entry.key)
     }
 
+    /// The DOI of the entry `key` in `bib`, without a `https://doi.org/`.
+    pub fn doi_for_key(bib: &str, key: &str) -> Option<String> {
+        let entries = LanguageIndex::bibliography_entries(bib);
+        let entry = entries.iter().find(|entry| entry.key == key)?;
+        let (_, fields) = bibtex_fields(entry_text(bib, entry))?;
+        fields.iter().find(|(name, _)| name == "doi").and_then(|(_, value)| parse_doi(plain(value).trim()))
+    }
+
     /// A Better BibTeX pick: every picked key in order, and the source text
     /// of the entries whose key is not in `existing_keys`.
     pub fn zotero_entries(bibtex: &str, existing_keys: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {

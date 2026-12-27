@@ -1501,7 +1501,7 @@ impl TeXProjectResolver {
             }
         }
         for env in Self::captures(
-            concat!(r"\\(?:newtcblisting|DeclareTCBListing)", plot_options!(), r"\s*\{([^}]+)\}"),
+            concat!(r"\\(?:(?:re)?newtcblisting|(?:New|Renew|Provide|Declare)TCBListing)", plot_options!(), r"\s*\{([^}]+)\}"),
             stripped,
         ) {
             if !env.is_empty() && !env.contains(['{', '}', '\n', '\r']) && !envs.contains(&env) {
@@ -1921,8 +1921,17 @@ impl TeXProjectResolver {
             // Navigation keeps all links; export scans only the active text
             // so existing private files inside `\iffalse ... \fi` never enter
             // the bundle or `latexpand` staging directory (R14L-04).
-            let active_source = Self::blank_inactive(&parsed.source, &parsed.inactive_branches);
-            let active_scan = if parsed.inactive_branches.is_empty() && seeded_verbatim.is_empty() {
+            let mut inactive = parsed.inactive_branches.clone();
+            inactive.extend(Self::unread_ranges(
+                &Self::blank_inert_with_custom_verbatim(
+                    &Self::blank_inactive(&parsed.source, &inactive),
+                    seeded_verbatim,
+                ),
+                &dirs,
+                file == main,
+            ));
+            let active_source = Self::blank_inactive(&parsed.source, &inactive);
+            let active_scan = if inactive.is_empty() && seeded_verbatim.is_empty() {
                 scan
             } else {
                 std::sync::Arc::new(Self::build_snapshot_scan_with(&active_source, seeded_verbatim))
@@ -1961,7 +1970,7 @@ impl TeXProjectResolver {
             let unsure = Self::conditional_ranges(&stripped, &lookup);
             let runs = |at: usize| !unsure.iter().any(|r| r.contains(&at));
             let in_inactive = |at: usize| {
-                parsed.inactive_branches.iter().any(|r| {
+                inactive.iter().any(|r| {
                     let s = r.utf8_offset.max(0) as usize;
                     let e = r.end_utf8_offset().max(0) as usize;
                     at >= s && at < e
@@ -2039,9 +2048,9 @@ impl TeXProjectResolver {
             // name without a TeX suffix is tried with `.tex` first; minted
             // hands the name to Pygments as written.
             for (pattern, ext) in [
-                (r"\\lstinputlisting\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "tex"),
-                (r"\\(?:verbatiminput|[BL]?VerbatimInput)\*?\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "tex"),
-                (r"\\inputminted\s*(?:\[[^\]]*\])?\s*\{[^}]*\}\s*\{([^}]+)\}", ""),
+                (concat!(r"\\lstinputlisting", plot_options!(), r"\s*\{([^}]+)\}"), "tex"),
+                (concat!(r"\\(?:verbatiminput|[BL]?VerbatimInput)\*?", plot_options!(), r"\s*\{([^}]+)\}"), "tex"),
+                (concat!(r"\\inputminted", plot_options!(), r"\s*\{[^}]*\}\s*\{([^}]+)\}"), ""),
             ] {
                 for (at, name) in Self::captures_at(pattern, &stripped) {
                     let ext = if ext.is_empty() {
@@ -2375,6 +2384,60 @@ impl TeXProjectResolver {
     fn include_name(name: &str) -> String {
         let name = Self::tex_file_name(name.trim());
         name.strip_suffix(".tex").unwrap_or(&name).to_string()
+    }
+
+    /// The ranges of the blanked `source` the build of this project never
+    /// reads: the `no` branch of `\IfFileExists{f}{yes}{no}` when TeX finds
+    /// `f` in `dirs`, the folders it searches (never the including file's own
+    /// one), and in the main file all after the `\end{document}` that ends it.
+    fn unread_ranges(source: &str, dirs: &[PathBuf], is_main: bool) -> Vec<language_core::SourceRange> {
+        let mut ranges = Vec::new();
+        for (at, name) in Self::captures_at(r"\\(?:Input)?IfFileExists\s*\{([^}]*)\}", source) {
+            if Self::find_named(dirs, &name, "tex").is_none() {
+                continue;
+            }
+            let after = source[at..].find('}').map_or(source.len(), |n| at + n + 1);
+            let Some((_, after)) = Self::group_at(source, after) else { continue };
+            ranges.extend(Self::group_at(source, after).map(|(no, _)| no));
+        }
+        if is_main {
+            ranges.extend(Self::document_end(source).map(|end| end..source.len()));
+        }
+        ranges
+            .into_iter()
+            .filter_map(|r| language_core::SourceRange::new(r.start as i64, r.len() as i64).ok())
+            .filter(|r| r.utf8_length > 0)
+            .collect()
+    }
+
+    /// The offset after the last `\end{document}` of the blanked `source`
+    /// outside braces and after a `\begin{document}`. The last one, so that
+    /// an early end inside a conditional hides nothing.
+    fn document_end(source: &str) -> Option<usize> {
+        let mark = regex::Regex::new(r"^\\(begin|end)\s*\{document\}").unwrap();
+        let bytes = source.as_bytes();
+        let (mut depth, mut begun, mut end, mut at) = (0usize, false, None, 0);
+        while at < bytes.len() {
+            match bytes[at] {
+                b'\\' => {
+                    if let Some(found) = mark.captures(&source[at..]).filter(|_| depth == 0) {
+                        at += found[0].len();
+                        if &found[1] == "begin" {
+                            begun = true;
+                        } else if begun {
+                            end = Some(at);
+                        }
+                        continue;
+                    }
+                    at += 1; // an escaped `\{`, or the second `\` of a line break
+                }
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            at += 1;
+        }
+        end
     }
 
     /// The ranges of the blanked `source` whose commands may not run: an
@@ -3470,7 +3533,12 @@ impl WorkspaceModel {
         if !is_directory {
             return Ok(standardize(selected.to_path_buf()));
         }
-        match resolver.initial_document(&scan.files) {
+        // A folder inside an SSH mirror opens the whole mirror (R16W-01), so
+        // the document comes from the folder that was picked.
+        let folder = standardize(selected.to_path_buf());
+        let inside: Vec<PathBuf> =
+            scan.files.iter().filter(|file| file.starts_with(&folder)).cloned().collect();
+        match resolver.initial_document(&inside).or_else(|| resolver.initial_document(&scan.files)) {
             Some(url) => Ok(url),
             None if scan.limited => Err(WorkspaceOpenError::FolderTooLarge),
             None => Err(WorkspaceOpenError::NoTexSources),
@@ -3524,10 +3592,12 @@ impl WorkspaceModel {
         // A chapter opened directly still opens its owning project — the
         // resolver walks up for a proven include edge or a root directive.
         let mut resolver = TeXProjectResolver::new();
-        let root = standardize(if is_directory {
-            selected.to_path_buf()
-        } else {
-            resolver.project_root(selected)
+        // Device operations name files from the mirror's root, so whatever is
+        // opened inside a mirror opens the project the mirror holds.
+        let root = standardize(match &remote {
+            Some(workspace) => workspace.sync.mirror.root(),
+            None if is_directory => selected.to_path_buf(),
+            None => resolver.project_root(selected),
         });
         let scan = Self::discover_tex_files(&root, selected, is_directory)?;
         let initial_url = match Self::initial_opened_document(is_directory, &scan, selected, &mut resolver) {
@@ -4177,6 +4247,7 @@ impl WorkspaceModel {
             }
             let report = sync.push().map_err(|e| e.to_string())?;
             if report.conflicts.is_empty() {
+                refuse_left_out_uploads(&report)?;
                 expected.retain(|path, _| written.contains(path) || report.uploaded.contains(path));
                 sync.verify_uploaded(&expected).map_err(|e| e.to_string())?;
             }
@@ -4835,7 +4906,8 @@ impl WorkspaceModel {
                 }
             }
         }
-        Self::relative_path(url, root)
+        // A new file reached through a link to a folder of the project.
+        Self::relative_path(&crate::window_ipc::canonical_for_ownership(url), root)
             .ok()
             .map(|rel| rel.raw_value().to_string())
     }
@@ -10503,14 +10575,30 @@ fn generated_bibliography(project_root: &Path, bbl: &Path) -> bool {
     false
 }
 
-/// Whether `<stem>.ind` has a companion `<stem>.idx` or `<stem>.ilg` regular
-/// file so Build → Clean can safely remove it without deleting standalone
-/// hand-edited index files (R15L-02).
+/// A push that ends without a conflict still leaves out a name Windows
+/// cannot tell from another one on the device. That edit is not saved: a
+/// build would compile the old text and closing would drop it (R16W-03).
+fn refuse_left_out_uploads(report: &remote_core::SyncReport) -> Result<(), String> {
+    if report.failed.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} was not uploaded: the device has another file whose name differs only in letter case.",
+        report.failed.join(", ")
+    ))
+}
+
+/// Whether makeindex wrote `<stem>.ind` as it is now, so Build → Clean can
+/// remove it: it writes its log `<stem>.ilg` last. An index written or
+/// corrected by hand has no log or an older one (R15L-02, R16L-01).
 fn has_regenerable_index(project_root: &Path, stem: &str) -> bool {
-    ["idx", "ilg"].iter().any(|ext| {
-        let companion = remote_core::join_relative(project_root, &format!("{stem}.{ext}"));
-        std::fs::symlink_metadata(&companion).is_ok_and(|meta| meta.file_type().is_file())
-    })
+    let time = |ext: &str| {
+        std::fs::symlink_metadata(remote_core::join_relative(project_root, &format!("{stem}.{ext}")))
+            .ok()
+            .filter(|meta| meta.file_type().is_file())
+            .and_then(|meta| meta.modified().ok())
+    };
+    time("ilg").is_some_and(|log| time("ind").is_none_or(|ind| log >= ind))
 }
 
 /// What Build → Clean removes, relative to the project root: the main
@@ -12405,15 +12493,146 @@ mod wave2a_fixes {
         let targets_without = clean_targets("main", &["main.tex".into()], false, false);
         assert!(!targets_without.iter().any(|t| t == "main.ind"));
 
+        // R16L-01: `\makeindex` writes an `.idx` even when no makeindex ran.
         std::fs::write(base.join("main.idx"), "\\indexentry{a}{1}").unwrap();
-        assert!(has_regenerable_index(&base, "main"));
+        assert!(!has_regenerable_index(&base, "main"));
         let targets_with = clean_targets("main", &["main.tex".into()], false, true);
         assert!(targets_with.iter().any(|t| t == "main.ind"));
 
         std::fs::remove_file(base.join("main.idx")).unwrap();
         std::fs::write(base.join("main.ilg"), "makeindex log").unwrap();
-        assert!(has_regenerable_index(&base, "main"));
+        let set_time = |name: &str, time: std::time::SystemTime| {
+            std::fs::File::options().write(true).open(base.join(name)).unwrap().set_modified(time).unwrap();
+        };
+        let built = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        set_time("main.ind", built);
+        set_time("main.ilg", built);
+        assert!(has_regenerable_index(&base, "main"), "equal times are makeindex's own");
+        // R16L-01: corrected by hand after makeindex ran.
+        set_time("main.ind", built + std::time::Duration::from_secs(5));
+        assert!(!has_regenerable_index(&base, "main"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r16w03_an_edit_left_out_of_a_push_is_not_saved() {
+        let mut report = remote_core::SyncReport::default();
+        assert_eq!(refuse_left_out_uploads(&report), Ok(()));
+        report.failed = vec!["chapter.tex".into()];
+        assert!(refuse_left_out_uploads(&report).unwrap_err().contains("chapter.tex was not uploaded"));
+    }
+
+    /// R16W-01: a folder or file opened inside an SSH mirror opens the
+    /// mirror's project, so device operations reach the file on screen and
+    /// not its namesake at the device's root.
+    #[cfg(unix)]
+    #[test]
+    fn r16w01_opening_inside_a_mirror_keeps_device_paths_at_the_mirror_root() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        struct DataHome(Option<std::ffi::OsString>, PathBuf);
+        impl Drop for DataHome {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("XDG_DATA_HOME", value),
+                    None => std::env::remove_var("XDG_DATA_HOME"),
+                }
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let base = temp_dir("r16w01-nested");
+        let _data_home = DataHome(std::env::var_os("XDG_DATA_HOME"), base.clone());
+        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+        let device = base.join("device");
+        std::fs::create_dir_all(device.join("paper")).unwrap();
+        let text = "\\documentclass{article}\n\\begin{document}Hi\\end{document}\n";
+        for (name, text) in [("main.tex", text), ("paper/main.tex", text), ("ch.tex", "unrelated"), ("paper/ch.tex", "wanted")] {
+            std::fs::write(device.join(name), text).unwrap();
+        }
+        let ssh = base.join("fake-ssh");
+        crate::write_test_executable(
+            &ssh,
+            "#!/bin/sh\nfor argument do command=$argument; done\nexec /bin/sh -c \"exec $command\"\n",
+            0o700,
+        );
+        let connection = remote_core::SshConnection::new("fixture", "local.invalid", None, None, None);
+        let store = remote_core::RemoteMirror::default_store();
+        assert!(store.starts_with(&base), "the real store must stay untouched: {}", store.display());
+        let mirror = remote_core::RemoteMirror::prepare(
+            remote_core::RemoteProject::new(connection.clone(), device.to_str().unwrap()),
+            &store,
+        )
+        .unwrap();
+        let mut client = remote_core::SshClient::new(connection);
+        client.ssh_executable = ssh;
+        client.control_directory = None;
+        let sync = remote_core::RemoteSync::install(mirror.clone(), client, None);
+        sync.pull().unwrap();
+
+        let root = standardize(mirror.root());
+        for selected in [root.join("paper"), root.join("paper/main.tex")] {
+            let opened = WorkspaceModel::open_worker(std::sync::Arc::new(DocumentSessionRegistry::new()), &selected)
+                .unwrap_or_else(|_| panic!("{} did not open", selected.display()));
+            assert_eq!(opened.root, root, "{}", selected.display());
+            assert_eq!(opened.initial_url, root.join("paper/main.tex"), "{}", selected.display());
+            assert_eq!(opened.session.snapshot().path.raw_value(), "paper/main.tex");
+        }
+
+        // Save reaches the device's `paper/main.tex` and only that one.
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        let mut workspace = crate::remote::RemoteWorkspace::new(mirror);
+        workspace.note_pull(&remote_core::SyncReport::default());
+        model.remote = Some(workspace);
+        let edited = format!("{text}% edited\n");
+        std::fs::write(root.join("paper/main.tex"), &edited).unwrap();
+        open_session(&mut model, &root, "paper/main.tex", &edited);
+        assert_eq!(model.save_remote_sources(None), Ok(()));
+        assert_eq!(std::fs::read_to_string(device.join("paper/main.tex")).unwrap(), edited);
+        assert_eq!(std::fs::read_to_string(device.join("main.tex")).unwrap(), text);
+
+        // Rename, as the sidebar names the file.
+        let shown = WorkspaceModel::relative_path(&root.join("paper/ch.tex"), &root).unwrap();
+        sync.move_entry(shown.raw_value(), "paper/renamed.tex", None).unwrap();
+        assert_eq!(std::fs::read_to_string(device.join("paper/renamed.tex")).unwrap(), "wanted");
+        assert_eq!(std::fs::read_to_string(device.join("ch.tex")).unwrap(), "unrelated");
+    }
+
+    /// R16L-08: Save As through a link to the project's folder is a save
+    /// into the project, for a new name as for an existing one.
+    #[cfg(unix)]
+    #[test]
+    fn r16l08_save_as_through_a_folder_link_respects_a_read_only_project() {
+        let base = temp_dir("r16l08-alias");
+        let (root, alias) = (base.join("paper"), base.join("shortcut"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(base.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        std::fs::write(root.join("main.tex"), "text\n").unwrap();
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        let session = open_session(&mut model, &root, "main.tex", "text\n");
+        model.document_snapshot = Some(session.snapshot());
+        model.read_write = false;
+        let (tx, _rx) = mpsc::channel();
+        for name in ["main.tex", "new.tex"] {
+            assert_eq!(model.save_as(alias.join(name), tx.clone()).as_deref(), Some(READ_ONLY_PROJECT), "{name}");
+        }
+        assert!(!root.join("new.tex").exists());
+        assert_eq!(model.save_as(base.join("elsewhere/copy.tex"), tx), None, "a copy outside is allowed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r16l03_document_end_is_the_last_one_outside_braces() {
+        fn end(source: &str) -> Option<&str> {
+            TeXProjectResolver::document_end(source).map(|at| &source[at..])
+        }
+        assert_eq!(end("\\begin{document}a\\end{document}\nafter"), Some("\nafter"));
+        assert_eq!(end("\\begin{document}\\ifx\\a\\b\\end{document}\\fi b\\end {document}after"), Some("after"));
+        assert_eq!(end("\\begin{document}\\{\\end{document}after"), Some("after"));
+        assert_eq!(end("\\newcommand\\stop{\\end{document}}\\begin{document}a"), None);
+        assert_eq!(end("\\end{document}\\begin{document}a"), None);
+        assert_eq!(end("\\begin{document}\\\\end{document}a"), None, "a line break, then text");
     }
 
     #[cfg(unix)]

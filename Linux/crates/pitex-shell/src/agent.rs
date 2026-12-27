@@ -2995,6 +2995,9 @@ pub struct AgentCoordinator {
     /// New chat cut off a running turn: its events are dropped and what is
     /// typed waits until its agent_end.
     cut_off_turn: bool,
+    /// The prompt New chat cut off before its turn began. Refused or
+    /// `handled`, it never has an agent_end.
+    cut_off_prompt: Option<String>,
     /// The `switch_session` of the History row picked last, while it is out;
     /// the reply to an earlier pick says nothing about the chat being opened.
     switch_request_id: Option<String>,
@@ -3162,6 +3165,7 @@ impl AgentCoordinator {
             launch_idle: false,
             drain_after_reload: false,
             cut_off_turn: false,
+            cut_off_prompt: None,
             switch_request_id: None,
             switch_failed: false,
             chat_before_switch: None,
@@ -4445,7 +4449,8 @@ impl AgentCoordinator {
         }
         self.deny_queued_approvals();
         let running = self.is_running;
-        let sent = self.prompt_in_flight.take().is_some();
+        self.cut_off_prompt = self.prompt_in_flight.take();
+        let sent = self.cut_off_prompt.is_some();
         self.is_running = false;
         self.turn_started = None;
         self.finalize_entries();
@@ -5316,6 +5321,7 @@ impl AgentCoordinator {
                 if refused_in_flight && !self.is_running && std::mem::take(&mut self.pending_restart) {
                     self.restart();
                 }
+                self.end_cut_off_prompt(event);
             }
             return;
         }
@@ -5443,6 +5449,9 @@ impl AgentCoordinator {
                     if !self.is_running {
                         self.end_turn();
                     }
+                }
+                if disposition == Some("handled") {
+                    self.end_cut_off_prompt(event);
                 }
             }
             Some("switch_session") => {
@@ -5864,6 +5873,16 @@ impl AgentCoordinator {
     /// `agent_end`, and what ends a turn without one (an unreadable line, a prompt pi handled
     /// itself): the workspace adopts the agent's edits, then a deferred restart runs or the queue
     /// moves on.
+    /// `event` answers the prompt New chat cut off, and no agent_end follows:
+    /// what waits for that turn's end goes on (R16L-07).
+    fn end_cut_off_prompt(&mut self, event: &PiRPCEvent) {
+        if self.cut_off_turn && self.cut_off_prompt.is_some() && self.cut_off_prompt == event.string("id") {
+            self.cut_off_prompt = None;
+            self.cut_off_turn = false;
+            self.end_turn();
+        }
+    }
+
     fn end_turn(&mut self) {
         self.note_turn_duration();
         self.is_running = false;
@@ -11722,6 +11741,48 @@ mod new_chat_tests {
         assert_eq!(agent.queue.items.len(), 1);
         assert!(agent.queue.paused && !agent.is_busy(), "the user decides where it goes");
         agent.shutdown();
+    }
+
+    /// R16L-07: the prompt New chat cut off may be refused, or run by pi
+    /// itself; neither has an agent_end, and the next message must go out.
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_cut_off_before_its_turn_does_not_hold_the_new_chat_back() {
+        let refused = json!({"success": false, "error": "The conversation changed before the message was sent."});
+        let handled = json!({"success": true, "data": {"disposition": "handled"}});
+        for answer in [refused, handled] {
+            for new_session_first in [true, false] {
+                for typed_first in [true, false] {
+                    let case = format!("{answer} new_session_first={new_session_first} typed_first={typed_first}");
+                    let mut agent = agent();
+                    agent.connection = Connection::Ready;
+                    agent.process = Some(PiAgentProcess::start(Path::new("/bin/sh"), &std::env::temp_dir(), &["-c".into(), "cat >/dev/null".into()], &utf8_env_vars()).unwrap());
+                    agent.submit("old question", Vec::new(), false);
+                    let mut reply = json!({"type": "response", "command": "prompt", "id": agent.prompt_in_flight.clone().unwrap()});
+                    reply.as_object_mut().unwrap().extend(answer.as_object().unwrap().clone());
+                    agent.new_session();
+                    if typed_first {
+                        agent.submit("new question", Vec::new(), false);
+                    }
+                    if new_session_first {
+                        new_session_reply(&mut agent);
+                        assert!(agent.drain_request.is_none(), "{case}: the cut-off prompt is unanswered");
+                        feed(&mut agent, reply);
+                    } else {
+                        feed(&mut agent, reply);
+                        assert!(agent.drain_request.is_none(), "{case}: the backend has not answered New chat");
+                        new_session_reply(&mut agent);
+                    }
+                    if !typed_first {
+                        agent.submit("new question", Vec::new(), false);
+                    }
+                    assert!(!agent.cut_off_turn, "{case}");
+                    assert_eq!(agent.drain_request.is_some(), typed_first, "{case}: a waiting message goes out");
+                    assert!(agent.prompt_in_flight.is_some() && !agent.is_running, "{case}: the new question went out");
+                    agent.shutdown();
+                }
+            }
+        }
     }
 
     /// A claude chat that crashed after its first prompt named its file.
