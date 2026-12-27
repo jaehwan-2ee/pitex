@@ -249,7 +249,7 @@ function isMethodNotFound(error: unknown): boolean {
 function authFailure(profile: AcpProfile, error: unknown): string | null {
   const message = error instanceof Error ? error.message : "";
   if (profile.keyringLocked && /keyring/i.test(message)) return profile.keyringLocked;
-  return /auth|not logged in|log back in/i.test(message) ? profile.signedOut : null;
+  return /\bauth\b|oauth|authenticat|authori[sz]|not logged in|log back in/i.test(message) ? profile.signedOut : null;
 }
 
 /** A foreground command that agy may still be running after it sends end_turn. Daemons never finish. */
@@ -901,7 +901,13 @@ export class AcpAdapter implements CliAdapter {
       host.respond("prompt", true, { queued: true }, undefined, command.id);
       return;
     }
-    const started = await this.startTurn(message, images);
+    let started: boolean;
+    try {
+      started = await this.startTurn(message, images);
+    } catch (error) {
+      this.drainQueue();
+      throw error;
+    }
     if (!started) {
       host.respond("prompt", false, undefined, "The prompt was cancelled before it was sent.", command.id);
       return;
@@ -1453,6 +1459,11 @@ export class AcpAdapter implements CliAdapter {
     for (const event of closeTurn(this.stream, stopReason, message, code)) {
       this.host?.emit(event);
     }
+    this.drainQueue();
+  }
+
+  private drainQueue(): void {
+    if (this.stopped || this.running || this.starting) return;
     const next = this.queue.shift();
     if (next === undefined) return;
     void this.startTurn(next.message, next.images).catch((error: unknown) => {

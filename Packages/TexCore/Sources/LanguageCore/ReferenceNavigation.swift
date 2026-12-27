@@ -41,6 +41,7 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
     public static func at(source: String, utf8Offset offset: Int) -> ReferenceToken? {
         let bytes = Array(source.utf8)
         guard offset >= 0, offset <= bytes.count else { return nil }
+        if isInsideVerbatim(bytes, offset: offset) { return nil }
         let window = scanWindow(bytes, around: offset)
         var lineStart = offset
         while lineStart > window.lowerBound, !isNewline(bytes[lineStart - 1]) { lineStart -= 1 }
@@ -76,6 +77,54 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
         }
         guard let command = Command(bytes, at: commandRange.utf8Offset, limit: commandRange.endUTF8Offset) else { return [] }
         return command.spans.map { ($0.key, SourceRange.lexerRange(offset: $0.start, length: $0.end - $0.start)) }
+    }
+
+    private static func isInsideVerbatim(_ bytes: [UInt8], offset: Int) -> Bool {
+        var verbatimNames = TeXSourceScan.verbatimEnvironments
+        var i = 0
+        while i < offset {
+            if bytes[i] == 37 {
+                i = TeXSourceScan.contentEnd(bytes, from: i)
+                continue
+            }
+            guard bytes[i] == 92 else { i += 1; continue }
+            var end = i + 1
+            while end < bytes.count, TeXSourceScan.isLetter(bytes[end]) { end += 1 }
+            if end == i + 1 {
+                i = min(end + 1, bytes.count)
+                continue
+            }
+            let nameRange = (i + 1)..<end
+            let declared = TeXSourceScan.verbatimDeclaration(bytes, name: nameRange)
+            if !declared.isEmpty { verbatimNames.formUnion(declared) }
+            if let literal = TeXSourceScan.literalEnd(bytes, name: nameRange) {
+                i = literal
+                continue
+            }
+            if TeXSourceScan.matches(bytes, nameRange, "begin") {
+                var open = end
+                while open < bytes.count, bytes[open] == 32 || bytes[open] == 9 { open += 1 }
+                if open < bytes.count, bytes[open] == 123 {
+                    var close = open + 1
+                    while close < bytes.count, bytes[close] != 125, TeXSourceScan.lineBreakLength(bytes, at: close) == 0 {
+                        close += 1
+                    }
+                    if close < bytes.count, bytes[close] == 125 {
+                        let envName = String(decoding: bytes[(open + 1)..<close], as: UTF8.self)
+                        if verbatimNames.contains(envName) {
+                            let bodyStart = close + 1
+                            let endRange = TeXSourceScan.verbatimEnd(bytes, name: envName, from: bodyStart)
+                            let bodyEnd = endRange?.lowerBound ?? bytes.count
+                            if offset >= bodyStart && offset < bodyEnd { return true }
+                            i = endRange?.upperBound ?? bytes.count
+                            continue
+                        }
+                    }
+                }
+            }
+            i = end
+        }
+        return false
     }
 
     /// At most 1024 bytes each way, never across a blank line.

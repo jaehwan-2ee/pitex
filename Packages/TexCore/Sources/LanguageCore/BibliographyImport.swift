@@ -25,7 +25,7 @@ public enum ReferenceIdentifier: Hashable, Sendable {
             of: #"^(?:https?://)?(?:www\.)?arxiv\.org/(abs|pdf)/"#, options: [.regularExpression, .caseInsensitive]
         ) {
             arxiv.removeSubrange(prefix)
-            if arxiv.hasSuffix(".pdf") { arxiv.removeLast(4) }
+            if arxiv.lowercased().hasSuffix(".pdf") { arxiv.removeLast(4) }
         } else if let prefix = arxiv.range(of: "arXiv:", options: [.anchored, .caseInsensitive]) {
             arxiv.removeSubrange(prefix)
         }
@@ -33,7 +33,7 @@ public enum ReferenceIdentifier: Hashable, Sendable {
             return .arxiv(id)
         }
         var isbn = text
-        if let prefix = isbn.range(of: #"^ISBN(-1[03])?:?"#, options: .regularExpression) { isbn.removeSubrange(prefix) }
+        if let prefix = isbn.range(of: #"^ISBN(-1[03])?:?"#, options: [.regularExpression, .caseInsensitive]) { isbn.removeSubrange(prefix) }
         isbn = isbn.filter { $0 != " " && $0 != "-" }.uppercased()
         return isValidISBN(isbn) ? .isbn(isbn) : nil
     }
@@ -110,9 +110,10 @@ public enum BibliographyImport {
         if case .isbn(let isbn) = id {
             entry = openLibraryBook(response, isbn: isbn)
         } else {
-            entry = bibTeXEntry(decodingEntities(response)).map { entry in
+            entry = bibTeXEntry(response).map { entry in
                 (entry.type, entry.fields.map { field in
-                    (field.name, verbatimFields.contains(field.name) ? field.value : escapingSpecials(field.value))
+                    let decoded = decodeFieldValue(field.value)
+                    return (field.name, verbatimFields.contains(field.name) ? decoded : escapingSpecials(decoded))
                 })
             }
         }
@@ -266,14 +267,81 @@ public enum BibliographyImport {
         return decoded
     }
 
-    /// Every bare `&`, `%` and `#` with TeX's backslash before it.
+    /// Decode HTML entities inside a parsed BibTeX field value, switching
+    /// `"…"` segments to `{…}` when decoding introduces an unescaped `"`.
+    private static func decodeFieldValue(_ value: String) -> String {
+        guard value.contains("&") else { return value }
+        let scalars = Array(value.unicodeScalars)
+        var result = ""
+        var i = 0
+        var braceDepth = 0
+        while i < scalars.count {
+            if scalars[i] == "\\", i + 1 < scalars.count, scalars[i + 1] == "\\" || scalars[i + 1] == "\"" {
+                result.unicodeScalars.append(scalars[i])
+                result.unicodeScalars.append(scalars[i + 1])
+                i += 2
+                continue
+            }
+            if scalars[i] == "\"", braceDepth == 0 {
+                var j = i + 1
+                var innerDepth = 0
+                while j < scalars.count {
+                    if scalars[j] == "\\", j + 1 < scalars.count { j += 2; continue }
+                    if scalars[j] == "{" { innerDepth += 1 }
+                    else if scalars[j] == "}", innerDepth > 0 { innerDepth -= 1 }
+                    else if scalars[j] == "\"", innerDepth == 0 { break }
+                    j += 1
+                }
+                if j < scalars.count {
+                    let inner = decodingEntities(string(scalars[(i + 1)..<j]))
+                    if inner.contains("\"") {
+                        result.append("{")
+                        result.append(inner)
+                        result.append("}")
+                    } else {
+                        result.append("\"")
+                        result.append(inner)
+                        result.append("\"")
+                    }
+                    i = j + 1
+                    continue
+                }
+            }
+            if scalars[i] == "{" { braceDepth += 1 }
+            else if scalars[i] == "}", braceDepth > 0 { braceDepth -= 1 }
+            let start = i
+            i += 1
+            while i < scalars.count, scalars[i] != "\\", scalars[i] != "{", scalars[i] != "}",
+                  !(scalars[i] == "\"" && braceDepth == 0) {
+                i += 1
+            }
+            result.append(decodingEntities(string(scalars[start..<i])))
+        }
+        return result
+    }
+
+    /// Every bare `&`, `%` and (inside `{…}` or `"…"`) `#` with TeX's backslash
+    /// before it, counting consecutive preceding backslashes by parity.
     private static func escapingSpecials(_ value: String) -> String {
         var result = ""
-        var previous: Character?
+        var braceDepth = 0
+        var quoted = false
+        var backslashes = 0
         for character in value {
-            if "&%#".contains(character), previous != "\\" { result.append("\\") }
+            let escaped = backslashes % 2 == 1
+            if !escaped {
+                if character == "\"", braceDepth == 0 {
+                    quoted.toggle()
+                } else if character == "{" {
+                    braceDepth += 1
+                } else if character == "}", braceDepth > 0 {
+                    braceDepth -= 1
+                } else if character == "&" || character == "%" || (character == "#" && (quoted || braceDepth > 0)) {
+                    result.append("\\")
+                }
+            }
             result.append(character)
-            previous = character
+            backslashes = character == "\\" ? backslashes + 1 : 0
         }
         return result
     }
@@ -307,7 +375,9 @@ public enum BibliographyImport {
             let opening = scalars[index]
             let closing: Unicode.Scalar = opening == "{" ? "}" : ")"
             if ["string", "preamble", "comment"].contains(type) {
-                guard let after = balancedBlockEnd(scalars, from: index + 1, opening: opening, closing: closing) else {
+                guard let after = balancedBlockEnd(
+                    scalars, from: index + 1, opening: opening, closing: closing, allowQuotes: type != "comment"
+                ) else {
                     return nil
                 }
                 cursor = after
@@ -328,10 +398,10 @@ public enum BibliographyImport {
                     index += 1
                 case "\"" where braceDepth == 0:
                     quoted.toggle()
-                case "{" where !quoted:
+                case "{":
                     braceDepth += 1
-                case "}" where !quoted:
-                    if opening == "{", braceDepth == 0 { break scan }
+                case "}":
+                    if !quoted, opening == "{", braceDepth == 0 { break scan }
                     if braceDepth > 0 { braceDepth -= 1 }
                 case "(" where !quoted && opening == "(" && braceDepth == 0:
                     parenDepth += 1
@@ -371,7 +441,11 @@ public enum BibliographyImport {
     /// (immediately after `opening`), respecting escapes, quoted strings, and
     /// nested `{…}` / `(…)` groups.
     private static func balancedBlockEnd(
-        _ scalars: [Unicode.Scalar], from start: Int, opening: Unicode.Scalar, closing: Unicode.Scalar
+        _ scalars: [Unicode.Scalar],
+        from start: Int,
+        opening: Unicode.Scalar,
+        closing: Unicode.Scalar,
+        allowQuotes: Bool = true
     ) -> Int? {
         var braceDepth = 0
         var parenDepth = 0
@@ -382,12 +456,12 @@ public enum BibliographyImport {
             case "\\":
                 index = min(index + 2, scalars.count)
                 continue
-            case "\"" where braceDepth == 0:
+            case "\"" where allowQuotes && braceDepth == 0:
                 quoted.toggle()
-            case "{" where !quoted:
+            case "{":
                 braceDepth += 1
-            case "}" where !quoted:
-                if opening == "{", braceDepth == 0 { return index + 1 }
+            case "}":
+                if !quoted, opening == "{", braceDepth == 0 { return index + 1 }
                 if braceDepth > 0 { braceDepth -= 1 }
             case "(" where !quoted && opening == "(" && braceDepth == 0:
                 parenDepth += 1

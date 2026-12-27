@@ -1,7 +1,7 @@
 // Subagent nesting, fork_session and rewind for Claude Code (M9).
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -427,4 +427,83 @@ test("an Antigravity invoke_subagent call is a subagent card (ACP sends no paren
   const start = events.find((event) => event.type === "tool_execution_start");
   assert.deepEqual(start?.detail, { kind: "sub_agent", label: "File Lookup Researcher", description: "File Lookup Researcher", subAgentType: "research" });
   assert.equal(start?.parentToolCallId, undefined);
+});
+
+test("R15M-36: insideProject rejects dangling and nested-missing symlinks outside project and accepts ..notes.tex", () => {
+  const outer = mkdtempSync(join(tmpdir(), "pitex-r15m36-"));
+  const project = join(outer, "project");
+  const outside = join(outer, "outside");
+  mkdirSync(project, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  try {
+    if (process.platform !== "win32") {
+      symlinkSync(join(outside, "missing.tex"), join(project, "dangling.tex"));
+      symlinkSync(outside, join(project, "linkdir"));
+      assert.equal(insideProject(project, "dangling.tex"), false, "dangling symlink outside project must be rejected");
+      assert.equal(
+        insideProject(project, join("linkdir", "deleted-subdir", "evil.tex")),
+        false,
+        "missing nested path under symlinked dir outside project must be rejected"
+      );
+      symlinkSync(join(project, "a"), join(project, "b"));
+      symlinkSync(join(project, "b"), join(project, "a"));
+      assert.equal(insideProject(project, "a"), false, "symlink loop must fail closed");
+    }
+    assert.equal(insideProject(project, "..notes.tex"), true, "legitimate ..notes.tex inside project must be accepted");
+    assert.equal(insideProject(project, ".."), false, "parent directory must be rejected");
+    assert.equal(insideProject(project, "../outside/a.tex"), false, "parent traversal must be rejected");
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
+  }
+});
+
+test("R15M-34: real rewind serializes with prompt via sessionGate while dryRun rewind does not", async () => {
+  const { dir, adapter, opened, collected, reply } = await twoTurns(() => [join(dir, "main.tex")]);
+  try {
+    // Slow down rewindFiles on the real run so a concurrent prompt overlaps it.
+    let releaseRewind!: () => void;
+    const origRewind = opened.at(-1)!.rewindFiles.bind(opened.at(-1)!);
+    opened.at(-1)!.rewindFiles = async (uuid: string, opts?: { dryRun?: boolean }) => {
+      if (opts?.dryRun !== true) {
+        await new Promise<void>((resolve) => {
+          releaseRewind = resolve;
+        });
+      }
+      return origRewind(uuid, opts);
+    };
+    const rw = adapter.handleCommand({ type: "rewind", id: "rw1", keepTurns: 1, files: true, conversation: true }, collected.host);
+    await until(() => typeof releaseRewind === "function");
+    const pRace = adapter.handleCommand({ type: "prompt", id: "p-race", message: "typed during rewind" }, collected.host);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    // Prompt must still be waiting on sessionGate, not pushed into the old query.
+    assert.equal(collected.responses.some((r) => r.id === "p-race"), false);
+    releaseRewind();
+    await Promise.all([rw, pRace]);
+    await until(() => collected.events.filter((event) => event.type === "agent_end").length === 3);
+    assert.equal(reply("rewind").success, true);
+    assert.equal(collected.responses.find((r) => r.id === "p-race")?.success, true);
+
+    // Dry run must NOT block a concurrent prompt via sessionGate.
+    let releaseDry!: () => void;
+    const active = opened.at(-1)!;
+    const origDry = active.rewindFiles.bind(active);
+    active.rewindFiles = async (uuid: string, opts?: { dryRun?: boolean }) => {
+      if (opts?.dryRun === true) {
+        await new Promise<void>((resolve) => {
+          releaseDry = resolve;
+        });
+      }
+      return origDry(uuid, opts);
+    };
+    const dry = adapter.handleCommand({ type: "rewind", id: "dry1", keepTurns: 1, files: true, dryRun: true }, collected.host);
+    await until(() => typeof releaseDry === "function");
+    const pDry = adapter.handleCommand({ type: "prompt", id: "p-dry", message: "allowed during dry run" }, collected.host);
+    await until(() => collected.responses.some((r) => r.id === "p-dry"));
+    assert.equal(collected.responses.find((r) => r.id === "p-dry")?.success, true);
+    releaseDry();
+    await Promise.all([dry, pDry]);
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

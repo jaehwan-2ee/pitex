@@ -448,4 +448,10 @@ final class VimEngineTests: XCTestCase {
         XCTAssertEqual(vim("한|x\nabc", "jx"), "한x\na|b")
         XCTAssertEqual(vim("\t|x\n0123456789", "j"), "\tx\n01234567|89")
     }
+
+    func testHugeMultipliedCountsCapAndBreakAtBoundary() {
+        XCTAssertEqual(vim("a|b", "99999d99999h"), "|b")
+        XCTAssertEqual(vim("|ab", "99999d99999l"), "|")
+        XCTAssertEqual(vim("a\n|b", "99999d99999k"), "|")
+    }
 }

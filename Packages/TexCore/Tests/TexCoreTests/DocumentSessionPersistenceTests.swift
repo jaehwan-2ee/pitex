@@ -1104,6 +1104,49 @@ final class DocumentSessionPersistenceTests: XCTestCase {
         )
     }
 
+    /// R15M-23: When an external-change conflict observed the exact hash our own
+    /// in-flight save just wrote, `commitSave` clears that conflict and advances baseline.
+    func testCommitSaveClearsConflictMatchingWrittenDiskHash() async throws {
+        let session = try makeSession(initialText: "v0\n")
+        let rev1 = try await session.apply(.replaceText("v1\n"), expectedRevision: 0)
+        _ = try await session.apply(.replaceText("v2\n"), expectedRevision: rev1.revision)
+        let conflicted = try await session.applyTextNeutral(
+            .recordExternalChange(observedDiskHash: .hashing("v1\n"))
+        )
+        XCTAssertEqual(conflicted.saveState, .conflicted)
+
+        let committed = try await session.commitSave(
+            writtenDiskHash: .hashing("v1\n"),
+            writtenRevision: rev1.revision
+        )
+        XCTAssertEqual(committed.saveState, .dirty)
+        XCTAssertNil(committed.conflict)
+        XCTAssertEqual(committed.diskBaselineHash, .hashing("v1\n"))
+        XCTAssertEqual(committed.text, "v2\n")
+    }
+
+    /// R15M-63: A dangling symlink is not reported as a read-only permission failure.
+    func testSaveOverDanglingSymlinkDoesNotReportPermissionFailure() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let linkURL = root.appendingPathComponent("dangling.tex")
+        try FileManager.default.createSymbolicLink(
+            atPath: linkURL.path,
+            withDestinationPath: root.appendingPathComponent("missing.tex").path
+        )
+        let store = FoundationAtomicDocumentStore()
+        let outcome = store.save(text: "hello\n", to: linkURL, expectedBaselineHash: nil)
+        XCTAssertEqual(outcome, .interruptedWrite(path: linkURL.path))
+
+        // Direct contained save over a dangling symlink inside root returns nil (rejected as link).
+        let danglingInside = root.appendingPathComponent("dangling2.tex")
+        try FileManager.default.createSymbolicLink(
+            atPath: danglingInside.path,
+            withDestinationPath: "/nonexistent/outside.tex"
+        )
+        XCTAssertNil(store.save(text: "hello\n", to: danglingInside, expectedBaselineHash: nil, inside: root))
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("texspark-tests-\(UUID().uuidString)", isDirectory: true)

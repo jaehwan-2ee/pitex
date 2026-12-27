@@ -303,29 +303,31 @@ final class GitPanelRuntime {
         let items: [[GitDiffItem]]
         let cost: Int
     }
-    private var diffs: [String: CachedDiff] = [:]
-    private var order: [String] = []
+    private var diffs: [Data: CachedDiff] = [:]
+    private var order: [Data] = []
     private var totalCost = 0
     private let budget = 32 * 1_024 * 1_024
 
     func cachedDiff(_ key: String) -> CachedDiff? {
-        guard let cached = diffs[key] else { return nil }
-        order.removeAll { $0 == key }
-        order.append(key)
+        let dataKey = Data(key.utf8)
+        guard let cached = diffs[dataKey] else { return nil }
+        order.removeAll { $0 == dataKey }
+        order.append(dataKey)
         return cached
     }
 
     func cacheDiff(_ key: String, sections: [GitDiffFileSection], items: [[GitDiffItem]], bytes: Int) {
+        let dataKey = Data(key.utf8)
         let cost = bytes + sections.reduce(0) { $0 + $1.rows.count * 200 }
         guard cost <= budget else { return }
-        if let old = diffs.removeValue(forKey: key) { totalCost -= old.cost }
-        order.removeAll { $0 == key }
+        if let old = diffs.removeValue(forKey: dataKey) { totalCost -= old.cost }
+        order.removeAll { $0 == dataKey }
         while totalCost + cost > budget, let oldest = order.first {
             order.removeFirst()
             if let old = diffs.removeValue(forKey: oldest) { totalCost -= old.cost }
         }
-        diffs[key] = CachedDiff(sections: sections, items: items, cost: cost)
-        order.append(key)
+        diffs[dataKey] = CachedDiff(sections: sections, items: items, cost: cost)
+        order.append(dataKey)
         totalCost += cost
     }
 
@@ -439,9 +441,28 @@ extension WorkspaceModel {
                     || gitCommits.first(where: \.isHead)?.fullHash != snapshot.commits.first(where: \.isHead)?.fullHash {
                     closeGitDiff()
                 }
+                var snapshotStatus = snapshot.status
+                if remoteSync != nil, snapshotStatus.hasCommittableChanges {
+                    let repoRoot = URL(fileURLWithPath: snapshotStatus.root)
+                    if case let .ok(heads) = await GitSupport.readInProgressHeads(
+                        in: snapshotStatus.root, isRemote: true,
+                        run: { await GitRunner.run($0, in: repoRoot, remote: remoteSync, timeout: .seconds(30)) }
+                    ) {
+                        snapshotStatus.inProgressHeads = heads
+                    }
+                    guard !Task.isCancelled, projectGeneration == generation, gitRuntime.refreshID == request else { return }
+                    if !snapshotStatus.hasCommittableStagedChanges,
+                       case let .ok(fp) = await GitSupport.commitWorktreeFingerprint(
+                           for: snapshotStatus, in: repoRoot, isRemote: true,
+                           run: { await GitRunner.run($0, in: repoRoot, remote: remoteSync, timeout: .seconds(30)) }
+                       ) {
+                        snapshotStatus.worktreeFingerprint = fp
+                    }
+                    guard !Task.isCancelled, projectGeneration == generation, gitRuntime.refreshID == request else { return }
+                }
                 gitError = GitSupport.errorAfterStatusRead(shown: gitError, lastReadError: gitRuntime.statusError, readError: nil)
                 gitRuntime.statusError = nil
-                if gitStatus != snapshot.status { gitStatus = snapshot.status }
+                if gitStatus != snapshotStatus { gitStatus = snapshotStatus }
                 if gitBranches.count != snapshot.branches.count
                     || !zip(gitBranches, snapshot.branches).allSatisfy({ $0.utf8.elementsEqual($1.utf8) }) {
                     gitBranches = snapshot.branches
@@ -750,10 +771,25 @@ extension WorkspaceModel {
                 return head.errorText
             }
             var freshStatus = GitSupport.parseStatus(fresh.stdout, root: root.path, headOid: headOid)
+            switch await GitSupport.readInProgressHeads(
+                in: root.path, isRemote: remoteSync != nil,
+                run: { await GitRunner.run($0, in: root, remote: remoteSync, timeout: .seconds(30)) }
+            ) {
+            case let .ok(heads): freshStatus.inProgressHeads = heads
+            case let .failed(message): return message
+            }
             if freshStatus.hasCommittableStagedChanges {
                 let staged = await GitRunner.run(GitSupport.stagedHashesArgs, in: root, remote: remoteSync, timeout: .seconds(30))
                 guard staged.code == 0 else { return staged.errorText }
                 freshStatus.stagedHashes = GitSupport.parseStagedHashes(staged.stdout)
+            } else if freshStatus.hasCommittableChanges {
+                switch await GitSupport.commitWorktreeFingerprint(
+                    for: freshStatus, in: root, isRemote: remoteSync != nil,
+                    run: { await GitRunner.run($0, in: root, remote: remoteSync, timeout: .seconds(30)) }
+                ) {
+                case let .ok(fp): freshStatus.worktreeFingerprint = fp
+                case let .failed(message): return message
+                }
             }
             guard let steps = GitSupport.commitSteps(status: freshStatus, message: committed) else {
                 if freshStatus.unstaged.contains(where: { $0.kind == .conflicted }) {
@@ -1845,7 +1881,7 @@ struct GitIntegrationView: View {
                             Text(verbatim: commit.subject)
                                 .font(gitFont())
                                 .lineLimit(1)
-                            ForEach(commit.refs, id: \.self) { ref in
+                            ForEach(Array(commit.refs.enumerated()), id: \.offset) { _, ref in
                                 Text(verbatim: ref.replacingOccurrences(of: "tag: ", with: ""))
                                     .font(gitFont(-2))
                                     .padding(.horizontal, 5)
@@ -1966,9 +2002,9 @@ struct CommitDiffView: View {
     let session: GitDiffSession
     @ObservedObject private var appearance = AppearanceSettings.shared
     /// Expanded fold bars, keyed "path#foldID".
-    @State private var expandedFolds: Set<String> = []
-    /// Collapsed file sections in multi-file mode.
-    @State private var collapsedFiles: Set<String> = []
+    @State private var expandedFolds: Set<Data> = []
+    /// Collapsed file sections in multi-file mode, keyed by raw UTF-8 path bytes.
+    @State private var collapsedFiles: Set<Data> = []
 
     private var mono: Font { Font(appearance.editorFont) }
     private var monoSmall: Font { .system(size: max(appearance.fontSize - 1, 8), design: .monospaced) }
@@ -2085,7 +2121,7 @@ struct CommitDiffView: View {
                         if session.file == nil {
                             fileHeader(section)
                         }
-                        if session.file != nil || !collapsedFiles.contains(section.file.path) {
+                        if session.file != nil || !collapsedFiles.contains(Data(section.file.path.utf8)) {
                             fileRows(section, items: session.displayItems?[index] ?? [],
                                      columnWidth: columnWidth)
                         }
@@ -2103,14 +2139,15 @@ struct CommitDiffView: View {
     /// editor header): badge, path, and the +/− counts.
     private func fileHeader(_ section: GitDiffFileSection) -> some View {
         Button {
-            if collapsedFiles.contains(section.file.path) {
-                collapsedFiles.remove(section.file.path)
+            let pathKey = Data(section.file.path.utf8)
+            if collapsedFiles.contains(pathKey) {
+                collapsedFiles.remove(pathKey)
             } else {
-                collapsedFiles.insert(section.file.path)
+                collapsedFiles.insert(pathKey)
             }
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: collapsedFiles.contains(section.file.path)
+                Image(systemName: collapsedFiles.contains(Data(section.file.path.utf8))
                       ? "chevron.right" : "chevron.down")
                     .font(monoSmall)
                     .foregroundStyle(.secondary)
@@ -2157,7 +2194,7 @@ struct CommitDiffView: View {
         case let .pair(left, right):
             pairRow(left: left, right: right, columnWidth: columnWidth)
         case let .fold(id, pairs):
-            let key = "\(path)#\(id)"
+            let key = Data("\(path)#\(id)".utf8)
             if expandedFolds.contains(key) {
                 ForEach(Array(pairs.enumerated()), id: \.offset) { _, p in
                     pairRow(left: p.left, right: p.right, columnWidth: columnWidth)

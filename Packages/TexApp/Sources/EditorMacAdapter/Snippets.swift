@@ -204,7 +204,23 @@ public struct SnippetText: Equatable, Sendable {
         var start = caret
         while start > 0, let scalar = Unicode.Scalar(nsText.character(at: start - 1)), scalar.isASCII,
               CharacterSet.alphanumerics.contains(scalar) { start -= 1 }
-        guard start < caret, start == 0 || nsText.character(at: start - 1) != 0x5C else { return nil }
+        guard start < caret else { return nil }
+        if start > 0 {
+            let prev = nsText.character(at: start - 1)
+            if prev == 0x5C { return nil }
+            let scalar: Unicode.Scalar?
+            if UTF16.isTrailSurrogate(prev), start >= 2 {
+                let lead = nsText.character(at: start - 2)
+                scalar = UTF16.isLeadSurrogate(lead)
+                    ? UTF16.decode(UTF16.EncodedScalar([lead, prev]))
+                    : nil
+            } else {
+                scalar = Unicode.Scalar(prev)
+            }
+            if let scalar, isLatinLetterOrCombiningMark(scalar) {
+                return nil
+            }
+        }
         let word = nsText.substring(with: NSRange(location: start, length: caret - start))
         guard let snippet = snippets.first(where: { $0.trigger == word }) else { return nil }
         let lineStart = nsText.lineRange(for: NSRange(location: start, length: 0)).location
@@ -213,6 +229,25 @@ public struct SnippetText: Equatable, Sendable {
         let parsed = parse(snippet.body, indent: String(indent), lineBreak: TeXSourceScan.lineBreak(in: text))
         return (NSRange(location: start, length: caret - start), parsed.text,
                 parsed.stops.map { NSRange(location: $0.location + start, length: $0.length) })
+    }
+
+    private static func isLatinLetterOrCombiningMark(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark:
+            return true
+        default:
+            break
+        }
+        guard scalar.properties.isAlphabetic else { return false }
+        let v = scalar.value
+        return (0x00C0...0x02AF).contains(v)
+            || (0x1D00...0x1DBF).contains(v)
+            || (0x1E00...0x1EFF).contains(v)
+            || (0x2C60...0x2C7F).contains(v)
+            || (0xA720...0xA7FF).contains(v)
+            || (0xAB30...0xAB6F).contains(v)
+            || (0x10780...0x107BF).contains(v)
+            || (0x1DF00...0x1DFFF).contains(v)
     }
 }
 

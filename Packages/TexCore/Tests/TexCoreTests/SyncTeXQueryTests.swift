@@ -301,6 +301,47 @@ final class SyncTeXQueryTests: XCTestCase {
         XCTAssertEqual(inverse.source.line, 6)
     }
 
+    /// R15M-43: Boxes with negative W or H (e.g. \hbox to -10pt or \raisebox
+    /// with negative height/depth) normalize into valid non-negative rectangles
+    /// while non-finite values remain rejected.
+    func testNegativeBoxDimensionsNormalizeAndNonFiniteRemainsRejected() throws {
+        let revision = try makeRevision()
+        let binding = try makeBinding(revision: revision)
+        let negativeDims = """
+            SyncTeX Version:1
+            SyncTeX Fingerprint:7829367
+            SyncTeX result begin
+            Input:/workspace/multifile/main.tex
+            Line:5
+            Column:0
+            Output:/workspace/multifile/build/main.pdf
+            Page:1
+            x:100.0
+            y:200.0
+            h:150.0
+            v:210.0
+            W:-49.5
+            H:-3.25
+            SyncTeX result end
+            """
+        let doc = try SyncTeXQueryParser.parse(negativeDims, projectRoot: root, binding: binding)
+        XCTAssertEqual(doc.candidates.count, 1)
+        let candidate = doc.candidates[0]
+        XCTAssertEqual(candidate.h, 100.5, accuracy: 1e-9)
+        XCTAssertEqual(candidate.width, 49.5, accuracy: 1e-9)
+        XCTAssertEqual(candidate.v, 213.25, accuracy: 1e-9)
+        XCTAssertEqual(candidate.height, 3.25, accuracy: 1e-9)
+
+        for bad in ["W:inf", "W:-inf", "H:nan", "H:-inf"] {
+            let malformed = negativeDims.replacingOccurrences(of: "W:-49.5", with: bad)
+            XCTAssertThrowsError(try SyncTeXQueryParser.parse(malformed, projectRoot: root, binding: binding)) {
+                guard let error = $0 as? SyncTeXQueryError, case .malformed = error else {
+                    return XCTFail("Expected malformed for \(bad), got \($0)")
+                }
+            }
+        }
+    }
+
     private func makeRevision() throws -> SyncTeXRevision {
         try SyncTeXRevision(buildID: "build-42", fingerprint: 7_829_367)
     }

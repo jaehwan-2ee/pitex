@@ -278,7 +278,7 @@ public enum AgentSessionHistory {
                 .compactMap { $0["text"] as? String }
                 .joined(separator: "\n")
         guard raw.hasPrefix("<editor-context>"),
-              let end = raw.range(of: "\n</editor-context>\n") else {
+              let end = raw.range(of: "\n</editor-context>\n", options: .backwards) else {
             return raw.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return raw[end.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)

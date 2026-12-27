@@ -1881,4 +1881,60 @@ final class GitSupportTests: XCTestCase {
             try repo.write("sym_to_reg", "now-regular-1\n")
         }
     }
+
+    /// R15M-24 & R15M-25: `commitScopeChanged` catches in-progress head ref changes
+    /// (`MERGE_HEAD`, etc.) and unstaged worktree content edits before `commit -am`.
+    func testCommitScopeChangedDetectsInProgressHeadsAndWorktreeEdits() async throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        try repo.write("main.tex", "v1\n")
+        try repo.commit()
+
+        try repo.git(["checkout", "-q", "-b", "feature"])
+        try repo.write("feature.tex", "feat\n")
+        try repo.commit()
+        try repo.git(["checkout", "-q", "main"])
+
+        // R15M-25: unstaged worktree edit after list was shown.
+        try repo.write("main.tex", "reviewed\n")
+        func readLocal() throws -> GitStatus {
+            let raw = try repo.git(GitSupport.statusArgs)
+            let head = try repo.git(GitSupport.verifyRefArgs("HEAD")).trimmingCharacters(in: .whitespacesAndNewlines)
+            var status = GitSupport.parseStatus(raw, root: repo.root.path, headOid: head)
+            status.inProgressHeads = GitSupport.readLocalInProgressHeads(in: repo.root.path) ?? [:]
+            status.worktreeFingerprint = GitSupport.localWorktreeFingerprint(for: status, in: repo.root.path)
+            return status
+        }
+        let shown = try readLocal()
+        XCTAssertNotNil(shown.worktreeFingerprint)
+        XCTAssertFalse(GitSupport.commitScopeChanged(shown: shown, now: try readLocal()))
+
+        try repo.write("main.tex", "unreviewed-secret\n")
+        let edited = try readLocal()
+        XCTAssertEqual(shown.unstaged, edited.unstaged)
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: shown, now: edited))
+
+        // Restore reviewed content -> matches again.
+        try repo.write("main.tex", "reviewed\n")
+        XCTAssertFalse(GitSupport.commitScopeChanged(shown: shown, now: try readLocal()))
+
+        // R15M-24: MERGE_HEAD appearing with identical status/branch/HEAD.
+        try repo.git(["checkout", "--", "main.tex"])
+        let cleanShown = try readLocal()
+        XCTAssertTrue(cleanShown.inProgressHeads.isEmpty)
+
+        try repo.git(["merge", "--no-commit", "--no-ff", "-s", "ours", "feature"])
+        let duringMerge = try readLocal()
+        XCTAssertNotNil(duringMerge.inProgressHeads["MERGE_HEAD"])
+        XCTAssertTrue(GitSupport.commitScopeChanged(shown: cleanShown, now: duringMerge))
+    }
+
+    /// R15M-86: Untracked file literally named `-` passes `./-` to `git diff --no-index`.
+    func testWorkingFileDiffArgsEscapesDashFilename() {
+        let dash = GitChange(path: "-", originalPath: nil, kind: .untracked, staged: false)
+        let args = GitSupport.workingFileDiffArgs(dash)
+        XCTAssertEqual(args.last, "./-")
+        let normal = GitChange(path: "notes.tex", originalPath: nil, kind: .untracked, staged: false)
+        XCTAssertEqual(GitSupport.workingFileDiffArgs(normal).last, "notes.tex")
+    }
 }

@@ -161,7 +161,6 @@ public enum MathSourceScanner {
 
 private enum Keyword {
     case begin, end, par
-    case inlineVerbatim, rawGroup, path, mintinline
     case newcommand, renewcommand, providecommand, declareMathOperator, newenvironment, renewenvironment
     case input, importFile, subimport, usepackage
     case textArgument
@@ -170,8 +169,6 @@ private enum Keyword {
 private let keywordTable: [[(bytes: [UInt8], keyword: Keyword)]] = {
     let entries: [(String, Keyword)] = [
         ("begin", .begin), ("end", .end), ("par", .par),
-        ("verb", .inlineVerbatim), ("Verb", .inlineVerbatim), ("lstinline", .inlineVerbatim),
-        ("url", .rawGroup), ("path", .path), ("href", .rawGroup), ("mintinline", .mintinline),
         ("newcommand", .newcommand), ("renewcommand", .renewcommand), ("providecommand", .providecommand),
         ("DeclareMathOperator", .declareMathOperator),
         ("newenvironment", .newenvironment), ("renewenvironment", .renewenvironment),
@@ -208,6 +205,7 @@ private struct Scanner {
     var regions: [MathRegion] = []
     var definitions: [MathDefinition] = []
     var includes: [MathInclude] = []
+    var customVerbatim: Set<String> = []
     var documentBegin: Int?
     /// `\text{$…\text{$…` recursion guard — deeper nesting is read as plain math.
     var nesting = 0
@@ -298,6 +296,15 @@ private struct Scanner {
             return
         }
         let (nameStart, nameEnd) = readLetters()
+        let declared = TeXSourceScan.verbatimDeclaration(b, name: nameStart..<nameEnd)
+        if !declared.isEmpty {
+            customVerbatim.formUnion(declared)
+            return
+        }
+        if let end = TeXSourceScan.literalEnd(b, name: nameStart..<nameEnd) {
+            i = end
+            return
+        }
         guard let keyword = keyword(nameStart, nameEnd) else { return }
         switch keyword {
         case .begin:
@@ -306,7 +313,7 @@ private struct Scanner {
             if name == "document" {
                 if documentBegin == nil { documentBegin = start }
                 i = after
-            } else if MathSourceScanner.verbatimEnvironments.contains(name) {
+            } else if MathSourceScanner.verbatimEnvironments.contains(name) || customVerbatim.contains(name) {
                 skipVerbatimEnvironment(name, from: after)
             } else if let display = MathSourceScanner.outerEnvironments[name] {
                 openRegion(start: start, contentStart: after, delimiter: .environment, environment: name, display: display)
@@ -320,10 +327,6 @@ private struct Scanner {
             i = after
             // TeX stops reading at \end{document}.
             if string(envStart, envEnd) == "document" { i = count }
-        case .inlineVerbatim: skipInlineVerbatim(mint: false)
-        case .mintinline: skipInlineVerbatim(mint: true)
-        case .rawGroup: skipRawGroupOrDelimited()
-        case .path: skipUrlPath(nameStart, nameEnd)
         case .newcommand: parseCommandDefinition(start: start, kind: .newCommand)
         case .renewcommand: parseCommandDefinition(start: start, kind: .renewCommand)
         case .providecommand: parseCommandDefinition(start: start, kind: .provideCommand)
@@ -476,6 +479,10 @@ private struct Scanner {
                     continue
                 }
                 let (nameStart, nameEnd) = readLetters()
+                if let end = TeXSourceScan.literalEnd(b, name: nameStart..<nameEnd) {
+                    i = end
+                    continue
+                }
                 switch keyword(nameStart, nameEnd) {
                 case .par:
                     return .incomplete(end: commandStart, resume: nameEnd)
@@ -499,12 +506,6 @@ private struct Scanner {
                     i = after
                 case .textArgument:
                     if let stop = skipTextArgument() { return stop }
-                case .inlineVerbatim:
-                    skipInlineVerbatim(mint: false)
-                case .rawGroup:
-                    skipRawGroupOrDelimited()
-                case .path:
-                    skipUrlPath(nameStart, nameEnd)
                 default:
                     break
                 }
@@ -570,55 +571,7 @@ private struct Scanner {
     // MARK: Verbatim
 
     mutating func skipVerbatimEnvironment(_ name: String, from start: Int) {
-        let marker = Array(("\\end{" + name + "}").utf8)
-        var j = start
-        while j + marker.count <= count {
-            if b[j] == backslash {
-                var matched = true
-                for k in 1..<marker.count where b[j + k] != marker[k] { matched = false; break }
-                if matched { i = j + marker.count; return }
-            }
-            j += 1
-        }
-        i = count
-    }
-
-    /// `\verb|…|`, `\lstinline[…]{…}`, `\mintinline{lang}|…|`.
-    mutating func skipInlineVerbatim(mint: Bool) {
-        if i < count, b[i] == star { i += 1 }
-        while i < count, b[i] == lbracket { guard skipBracketGroup() else { return } }
-        if mint {
-            guard let (_, _, end) = balancedGroup() else { return }
-            i = end
-        }
-        skipRawGroupOrDelimited()
-    }
-
-    /// url's `\path` reads its argument raw; TikZ's `\path[draw] …` is an
-    /// ordinary command. `TeXSourceScan.literalEnd` tells the two apart.
-    mutating func skipUrlPath(_ nameStart: Int, _ nameEnd: Int) {
-        guard TeXSourceScan.literalEnd(b, name: nameStart..<nameEnd) != nil else { return }
-        skipRawGroupOrDelimited()
-    }
-
-    /// A raw `{…}` (braces nest, nothing else is special) or `<c>…<c>`.
-    mutating func skipRawGroupOrDelimited() {
-        guard i < count else { return }
-        let opener = b[i]
-        if opener == lbrace {
-            var depth = 0
-            while i < count {
-                if b[i] == lbrace { depth += 1 }
-                if b[i] == rbrace { depth -= 1; if depth == 0 { i += 1; return } }
-                if b[i] == newline, blankLineEnd(at: i) != nil { return }
-                i += 1
-            }
-            return
-        }
-        guard opener != space, opener != newline, opener != carriageReturn, !Self.isLetter(opener) else { return }
-        i += 1
-        while i < count, b[i] != opener, b[i] != newline, b[i] != carriageReturn { i += 1 }
-        if i < count, b[i] == opener { i += 1 }
+        i = TeXSourceScan.verbatimEnd(b, name: name, from: start)?.upperBound ?? count
     }
 
     // MARK: Groups

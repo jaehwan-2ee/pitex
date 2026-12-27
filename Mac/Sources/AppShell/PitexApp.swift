@@ -517,6 +517,7 @@ final class WorkspaceModel: ObservableObject {
     /// `embeddedPreviewStatus`, never `buildState`.
     let embeddedPreview = EmbeddedPreviewState()
     var synctexRecoveryArmed = false
+    var synctexRecoveryAttempted = false
     @Published var embeddedPreviewStatus: EmbeddedPreviewStatus = .off
     /// Settings/import → scheduler sync (enable flag and delay changes).
     private var liveSettingsObserver: AnyCancellable?
@@ -1351,7 +1352,7 @@ final class WorkspaceModel: ObservableObject {
                     showSaveFailure(problem)
                 } else if let current {
                     guard projectGeneration == context, !isClosing else { return }
-                    if let savedText = try? Self.readExactUTF8(targetURL) {
+                    if let savedText = try? Self.readExactUTF8BytesPreservingBOM(targetURL) {
                         snapshot = Self.snapshotWithText(savedText, from: snapshot)
                     }
                     await uploadSavedAs(path.rawValue, text: snapshot.text, in: current)
@@ -1387,7 +1388,7 @@ final class WorkspaceModel: ObservableObject {
                 written = Result { try Self.saveAsDocument(text: snapshot.text, to: targetURL) }
             }
             let persistedText: String? = (try? written.get()) != nil && path != nil && current != nil
-                ? (try? Self.readExactUTF8(targetURL))
+                ? (try? Self.readExactUTF8BytesPreservingBOM(targetURL))
                 : nil
             MirrorWrites.shared.leave()
             try written.get()
@@ -1437,9 +1438,16 @@ final class WorkspaceModel: ObservableObject {
         }
         let candidateComponents = WorkspacePathRules.normalizedComponents(candidate)
         let targetComponents = WorkspacePathRules.normalizedComponents(target)
-        guard !candidateComponents.isEmpty, candidateComponents.count == targetComponents.count else { return false }
+        guard !candidateComponents.isEmpty, !targetComponents.isEmpty else { return false }
         let candidateURL = candidateComponents.reduce(root) { $0.appendingPathComponent($1) }
         let targetURL = targetComponents.reduce(root) { $0.appendingPathComponent($1) }
+        // In-project leaf symlinks resolve to the same target file identity.
+        if let resolvedCandidate = try? FileStamp.of(candidateURL, followingLinks: true),
+           let resolvedTarget = try? FileStamp.of(targetURL, followingLinks: true),
+           resolvedCandidate.identity == resolvedTarget.identity {
+            return true
+        }
+        guard candidateComponents.count == targetComponents.count else { return false }
         guard let candidateStamp = try? FileStamp.of(candidateURL, followingLinks: false),
               let targetStamp = try? FileStamp.of(targetURL, followingLinks: false),
               candidateStamp.identity == targetStamp.identity,
@@ -1484,24 +1492,21 @@ final class WorkspaceModel: ObservableObject {
         guard !affected.isEmpty else { return true }
         await flushEditors()
         guard projectGeneration == context, projectURL == root, !isClosing else { return false }
-        if remote != nil {
-            for session in registeredSessions {
-                let s = await session.snapshot()
-                guard s.path != sourcePath,
-                      !Self.saveAsTargetsPath(s.path.rawValue, matching: sourcePath.rawValue, root: root),
-                      Self.saveAsTargetsPath(s.path.rawValue, matching: path.rawValue, root: root) else { continue }
-                if s.saveState != .clean {
-                    showRemoteSaveFailure("The file \(s.path.rawValue) has unsaved changes. Save or close it before replacing it.")
-                    return false
+        // Refuse Save As over another open tab with unsaved changes or a conflict:
+        // offering Save/Keep Mine here would immediately overwrite the just-saved file.
+        for session in registeredSessions {
+            let s = await session.snapshot()
+            guard s.path != sourcePath,
+                  !Self.saveAsTargetsPath(s.path.rawValue, matching: sourcePath.rawValue, root: root),
+                  Self.saveAsTargetsPath(s.path.rawValue, matching: path.rawValue, root: root) else { continue }
+            if s.saveState != .clean {
+                let message = "The file \(s.path.rawValue) has unsaved changes. Save or close it before replacing it."
+                if remote != nil {
+                    showRemoteSaveFailure(message)
+                } else {
+                    showSaveFailure(message)
                 }
-            }
-        } else {
-            for url in affected {
-                guard await resolveConflictsBeforeClose(matching: url),
-                      await confirmLocalClose(matching: url) else {
-                    resumeAutosaves()
-                    return false
-                }
+                return false
             }
         }
         guard projectGeneration == context, projectURL == root, !isClosing else {
@@ -2795,12 +2800,16 @@ final class WorkspaceModel: ObservableObject {
 
     /// Save, Don't Save, or Cancel for unsaved local text.
     /// Remote projects keep their own forced save. Returns true when the close may continue.
-    func confirmLocalClose(matching url: URL?, insideFileOperation: Bool = false) async -> Bool {
+    func confirmLocalClose(
+        matching url: URL?,
+        insideFileOperation: Bool = false,
+        resetDiscarded: Bool = true
+    ) async -> Bool {
         // Before the unsaved paths are collected: a move would change them under the prompt.
         if !insideFileOperation { await waitForFileOperations() }
         guard remote == nil, let root = projectURL else { return true }
         let generation = documentLoadGeneration
-        discardedSessions = []
+        if resetDiscarded { discardedSessions = [] }
         await flushEditors()
         guard projectURL == root, documentLoadGeneration == generation else { return false }
         var unsaved: [(path: String, name: String, state: DocumentSaveState)] = []
@@ -3048,6 +3057,7 @@ final class WorkspaceModel: ObservableObject {
         liveCompileTask = nil
         performLiveRequests(liveScheduler.invalidate())
         synctexRecoveryArmed = false
+        synctexRecoveryAttempted = false
         stopEmbeddedPreview(resetContext: true)
         // The popped-out preview renders this workspace's retained PDF —
         // it must not outlive the project it belongs to.
@@ -3471,7 +3481,8 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func armSynctexRecovery() {
-        guard !synctexRecoveryArmed else { return }
+        guard !synctexRecoveryArmed, !synctexRecoveryAttempted else { return }
+        synctexRecoveryAttempted = true
         synctexRecoveryArmed = true
         requestEmbeddedPreviewFlush()
     }
@@ -3891,7 +3902,9 @@ final class WorkspaceModel: ObservableObject {
         // the disk moved past that write: drop the record so a later file
         // matching it byte-for-byte registers as external again.
         guard observedHash != lastOwnWrite[url.standardizedFileURL] else { return }
-        lastOwnWrite[url.standardizedFileURL] = nil
+        if pendingWrites[url.standardizedFileURL] == nil && observedHash != snapshot.diskBaselineHash {
+            lastOwnWrite[url.standardizedFileURL] = nil
+        }
         guard observedHash != snapshot.diskBaselineHash, snapshot.conflict == nil else { return }
         // "Confirm before overwriting external changes" off → adopt the disk
         // version even over unsaved in-memory edits; on → flag a conflict.
@@ -3969,10 +3982,19 @@ final class WorkspaceModel: ObservableObject {
         guard let root = projectURL else { return nil }
         let generation = documentLoadGeneration
         let project = projectGeneration
+        var savedAny = false
+        func publishActiveAndFlush() async {
+            if let snapshot = documentSnapshot, documentLoadGeneration == generation,
+               let session = registeredSessions.first(where: { $0.path == snapshot.path }) {
+                publishSessionSnapshot(await session.snapshot(), from: project)
+            }
+            if savedAny { requestEmbeddedPreviewFlush() }
+        }
         for session in registeredSessions {
             let sessionSnapshot = await session.snapshot()
             if let onlyPaths, !onlyPaths.contains(sessionSnapshot.path.rawValue) { continue }
             if sessionSnapshot.saveState == .conflicted {
+                await publishActiveAndFlush()
                 return "The file \(sessionSnapshot.path.rawValue) has an unresolved external-change conflict. Resolve it before saving."
             }
             guard sessionSnapshot.saveState == .dirty else { continue }
@@ -3983,25 +4005,27 @@ final class WorkspaceModel: ObservableObject {
                 shouldWrite: { $0.saveState == .dirty },
                 baseline: { $0.diskBaselineHash }
             ).value
+            if result.kind == .saved { savedAny = true }
             switch result.kind {
             case .saved, .skipped:
                 // A conflict recorded while the write was queued blocks
                 // the run the same way the pre-check above does.
                 if result.snapshot.saveState == .conflicted {
+                    await publishActiveAndFlush()
                     return "The file \(result.snapshot.path.rawValue) has an unresolved external-change conflict. Resolve it before saving."
                 }
             case .saveConflict:
+                await publishActiveAndFlush()
                 return "The file \(result.snapshot.path.rawValue) changed on disk while saving. Resolve the conflict first."
             case let .permissionFailure(path):
+                await publishActiveAndFlush()
                 return Self.readOnlyProblem(path)
             case .interruptedWrite:
+                await publishActiveAndFlush()
                 return "The file \(result.snapshot.path.rawValue) could not be saved to disk."
             }
         }
-        if let snapshot = documentSnapshot, documentLoadGeneration == generation,
-           let session = registeredSessions.first(where: { $0.path == snapshot.path }) {
-            publishSessionSnapshot(await session.snapshot(), from: project)
-        }
+        await publishActiveAndFlush()
         return nil
     }
 
@@ -6665,6 +6689,22 @@ final class WorkspaceModel: ObservableObject {
         }
         guard let text = String(data: data, encoding: .utf8) else {
             throw WorkspaceOpenError.invalidUTF8
+        }
+        return text
+    }
+
+    /// Reads UTF-8 text from `url` while preserving any leading UTF-8 BOM
+    /// (macOS 26 `String(data:encoding:.utf8)` strips U+FEFF, whereas
+    /// `RemoteSync.push` hashes the raw on-disk bytes).
+    private nonisolated static func readExactUTF8BytesPreservingBOM(_ url: URL) throws -> String {
+        guard let data = try? RegularFile.read(url, maxBytes: Self.maxTextBytes) else {
+            throw WorkspaceOpenError.unreadableProject
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw WorkspaceOpenError.invalidUTF8
+        }
+        if data.starts(with: [0xEF, 0xBB, 0xBF]), !text.utf8.starts(with: [0xEF, 0xBB, 0xBF]) {
+            return "\u{FEFF}" + text
         }
         return text
     }

@@ -25,7 +25,7 @@ public enum TeXSourceScan {
 
     /// Command names whose inline argument(s) `literalEnd` scans as literal text.
     public static let literalCommands: Set<String> = [
-        "verb", "Verb", "lstinline", "mintinline", "url", "href", "path", "nolinkurl", "doi",
+        "verb", "Verb", "lstinline", "mintinline", "mint", "SaveVerb", "url", "href", "path", "nolinkurl", "doi",
     ]
 
     /// True when the ASCII environment name at `range` is in `verbatimEnvironments`.
@@ -51,38 +51,61 @@ public enum TeXSourceScan {
     /// The verbatim environments the declaration whose control word letters
     /// are `name` defines: `\lstnewenvironment{env}`,
     /// `\DefineVerbatimEnvironment{env}`, `\RecustomVerbatimEnvironment{env}`,
-    /// `\newtcblisting[…]{env}`, `\DeclareTCBListing{env}`, and
+    /// `\newtcblisting[…]{env}`, `\renewtcblisting[…]{env}`,
+    /// `\NewTCBListing[…]{env}`, `\RenewTCBListing[…]{env}`,
+    /// `\ProvideTCBListing[…]{env}`, `\DeclareTCBListing[…]{env}`, and
     /// `\newminted[env]{lang}` (`env` and `env*`, or `langcode` and
     /// `langcode*` without the option). Empty for any other word.
-    /// shortcut: the arguments must be on the declaration's line.
     public static func verbatimDeclaration<C: RandomAccessCollection>(_ b: C, name: Range<Int>) -> [String]
     where C.Index == Int, C.Element: UnsignedInteger {
         let optional: Bool
         switch name.count {
         case 9 where matches(b, name, "newminted"): optional = true
-        case 13 where matches(b, name, "newtcblisting"): optional = true
-        case 17 where matches(b, name, "DeclareTCBListing"): optional = true
+        case 13 where matches(b, name, "newtcblisting") || matches(b, name, "NewTCBListing"): optional = true
+        case 15 where matches(b, name, "renewtcblisting") || matches(b, name, "RenewTCBListing"): optional = true
+        case 17 where matches(b, name, "DeclareTCBListing") || matches(b, name, "ProvideTCBListing"): optional = true
         case 17 where matches(b, name, "lstnewenvironment"): optional = false
         case 25 where matches(b, name, "DefineVerbatimEnvironment"): optional = false
         case 27 where matches(b, name, "RecustomVerbatimEnvironment"): optional = false
         default: return []
         }
-        let end = contentEnd(b, from: name.upperBound)
+        let end = min(b.endIndex, name.upperBound + 4096)
         var i = name.upperBound
-        func skipBlanks() { while i < end, b[i] == 32 || b[i] == 9 { i += 1 } }
+        func skipBlanks() {
+            var sawNewline = false
+            while i < end {
+                let c = b[i]
+                if c == 32 || c == 9 {
+                    i += 1
+                } else if c == 37 {
+                    i = min(end, contentEnd(b, from: i))
+                } else if lineBreakLength(b, at: i) > 0 {
+                    if sawNewline { break }
+                    sawNewline = true
+                    i += lineBreakLength(b, at: i)
+                } else {
+                    break
+                }
+            }
+        }
         /// The trimmed text of the group `open … close` at `i`, moving past it.
         func group(_ open: UInt8, _ close: UInt8) -> String? {
             guard i < end, b[i] == open else { return nil }
             var depth = 0
             var j = i + 1
             while j < end, depth > 0 || b[j] != close {
-                if open == 91, b[j] == 123 { depth += 1 } else if open == 91, b[j] == 125, depth > 0 { depth -= 1 }
+                if b[j] == 92, j + 1 < end { j += 2; continue }
+                if b[j] == 37 { j = min(end, contentEnd(b, from: j)); continue }
+                if open == 91, b[j] == 123 { depth += 1 }
+                else if open == 91, b[j] == 125, depth > 0 { depth -= 1 }
+                else if open == 123, b[j] == 123 { depth += 1 }
+                else if open == 123, b[j] == 125, depth > 0 { depth -= 1 }
                 j += 1
             }
             guard j < end else { return nil }
             var lower = i + 1, upper = j
-            while lower < upper, b[lower] == 32 || b[lower] == 9 { lower += 1 }
-            while upper > lower, b[upper - 1] == 32 || b[upper - 1] == 9 { upper -= 1 }
+            while lower < upper, b[lower] == 32 || b[lower] == 9 || b[lower] == 10 || b[lower] == 13 { lower += 1 }
+            while upper > lower, b[upper - 1] == 32 || b[upper - 1] == 9 || b[upper - 1] == 10 || b[upper - 1] == 13 { upper -= 1 }
             i = j + 1
             return MemoryLayout<C.Element>.size == 1
                 ? String(decoding: b[lower..<upper].map { UInt8(truncatingIfNeeded: $0) }, as: UTF8.self)
@@ -100,6 +123,38 @@ public enum TeXSourceScan {
         }
         guard let env = group(123, 125), !env.isEmpty else { return [] }
         return [env]
+    }
+
+    /// Returns the range `(start..<end)` of the first `\end{name}` (or `\end {name}`
+    /// when `allowSpaceBeforeBrace` is true) at or after `start` in `b`.
+    public static func verbatimEnd<C: RandomAccessCollection>(
+        _ b: C,
+        name: String,
+        from start: Int,
+        allowSpaceBeforeBrace: Bool = true
+    ) -> Range<Int>?
+    where C.Index == Int, C.Element: UnsignedInteger {
+        let nameBytes = Array(name.utf8)
+        let n = nameBytes.count
+        var j = start
+        while j + 6 + n <= b.endIndex {
+            if b[j] == 92, b[j + 1] == 101, b[j + 2] == 110, b[j + 3] == 100 {
+                var k = j + 4
+                if allowSpaceBeforeBrace {
+                    while k < b.endIndex, b[k] == 32 || b[k] == 9 { k += 1 }
+                }
+                if k + 2 + n <= b.endIndex, b[k] == 123, b[k + 1 + n] == 125 {
+                    var matched = true
+                    for m in 0..<n where b[k + 1 + m] != C.Element(nameBytes[m]) {
+                        matched = false
+                        break
+                    }
+                    if matched { return j..<(k + 2 + n) }
+                }
+            }
+            j += 1
+        }
+        return nil
     }
 
     /// The document's first line break (`"\r\n"`, `"\r"`, or `"\n"`),
@@ -198,10 +253,14 @@ public enum TeXSourceScan {
             i += 1
             return true
         }
-        func scanBracedGroup() -> Int {
+        func scanBracedGroup(escapeBraces: Bool = false) -> Int {
             var depth = 1
             i += 1
             while i < b.endIndex, depth > 0, lineBreakLength(b, at: i) == 0 {
+                if escapeBraces, b[i] == 92, i + 1 < b.endIndex, lineBreakLength(b, at: i + 1) == 0 {
+                    i += 2
+                    continue
+                }
                 if b[i] == 123 { depth += 1 } else if b[i] == 125 { depth -= 1 }
                 i += 1
             }
@@ -233,7 +292,7 @@ public enum TeXSourceScan {
                 let spaced = i > name.upperBound && i + 1 < b.endIndex && (b[i + 1] == 32 || b[i + 1] == 9)
                 return !spaced
             }
-            return ![91, 40, 45, 43, 60, 92, 59].contains(delimiter) && !(48...57).contains(delimiter)
+            return ![91, 40, 45, 43, 60, 92, 59, 125].contains(delimiter) && !(48...57).contains(delimiter)
         }
         func scanBracedOrDelimited(allowLetterDelimiter: Bool) -> Int? {
             guard i < b.endIndex, lineBreakLength(b, at: i) == 0 else { return nil }
@@ -253,12 +312,20 @@ public enum TeXSourceScan {
             guard skipBracketGroup() else { return nil }
             skipBlanks()
             return scanBracedOrDelimited(allowLetterDelimiter: true)
+        } else if matches(b, name, "SaveVerb") {
+            skipBlanks()
+            guard skipBracketGroup() else { return nil }
+            skipBlanks()
+            guard i < b.endIndex, b[i] == 123 else { return nil }
+            i = scanBracedGroup()
+            skipBlanks()
+            return scanBracedOrDelimited(allowLetterDelimiter: true)
         } else if matches(b, name, "lstinline") {
             skipBlanks()
             guard skipBracketGroup() else { return nil }
             skipBlanks()
             return scanBracedOrDelimited(allowLetterDelimiter: true)
-        } else if matches(b, name, "mintinline") {
+        } else if matches(b, name, "mintinline") || matches(b, name, "mint") {
             skipBlanks()
             if i < b.endIndex, b[i] == 42 { i += 1; skipBlanks() }
             guard skipBracketGroup() else { return nil }
@@ -270,7 +337,7 @@ public enum TeXSourceScan {
         } else if matches(b, name, "url") || matches(b, name, "path")
                     || matches(b, name, "nolinkurl") || matches(b, name, "doi") {
             skipBlanks()
-            if matches(b, name, "path"), i < b.endIndex, lineBreakLength(b, at: i) == 0, !isUrlPathDelimiter() {
+            if i < b.endIndex, lineBreakLength(b, at: i) == 0, !isUrlPathDelimiter() {
                 return nil
             }
             return scanBracedOrDelimited(allowLetterDelimiter: false)
@@ -279,7 +346,7 @@ public enum TeXSourceScan {
             guard skipBracketGroup() else { return nil }
             skipBlanks()
             guard i < b.endIndex, b[i] == 123 else { return nil }
-            return scanBracedGroup()
+            return scanBracedGroup(escapeBraces: true)
         } else {
             return nil
         }

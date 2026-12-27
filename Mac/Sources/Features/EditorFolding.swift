@@ -194,6 +194,14 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     ) {
         let foldedCommands = Set(previous.filter(\.folded).map(\.command))
         guard !foldedCommands.isEmpty else { return }
+        var oldCountByCommand: [String: Int] = [:]
+        for region in previous where foldedCommands.contains(region.command) {
+            oldCountByCommand[region.command, default: 0] += 1
+        }
+        var newCountByCommand: [String: Int] = [:]
+        for region in next where foldedCommands.contains(region.command) {
+            newCountByCommand[region.command, default: 0] += 1
+        }
         var oldBySig: [String: [FoldRegion]] = [:]
         for region in previous where foldedCommands.contains(region.command) && !region.signature.isEmpty {
             oldBySig[region.signature, default: []].append(region)
@@ -211,6 +219,8 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
                 let match: Int?
                 if oldRegion.headerStart != nil {
                     match = newIndices.first { next[$0].headerLine == oldRegion.headerLine }
+                } else if oldCountByCommand[oldRegion.command] != newCountByCommand[oldRegion.command] {
+                    match = nil
                 } else if oldList.count == newIndices.count {
                     match = newIndices[occurrence]
                 } else {

@@ -206,13 +206,34 @@ public enum CompletionContextDetector {
         var target = caret
         if unit(open) == 91 {
             // Past this and any further optional argument, to the `}` of the key group.
+            // LaTeX closes `[…]` at the first `]` outside `{…}` groups (nested `[` does not nest).
+            func nextClosingBracket(from start: Int) -> Int? {
+                var i = start
+                var braceDepth = 0
+                while i < units.length {
+                    let u = units.character(at: i)
+                    if u == 92 {
+                        i += 2
+                        continue
+                    }
+                    if u == 123 { braceDepth += 1 }
+                    else if u == 125, braceDepth > 0 { braceDepth -= 1 }
+                    else if u == 93, braceDepth == 0 { return i }
+                    i += 1
+                }
+                return nil
+            }
             func next(_ wanted: unichar, from start: Int) -> Int? {
                 (start..<units.length).first { units.character(at: $0) == wanted }
             }
             while true {
-                guard let bracket = next(93, from: target) else { return nil }
+                guard let bracket = nextClosingBracket(from: target) else { return nil }
                 target = bracket + 1
-                if unit(target) == 91 { continue }
+                while let u = unit(target), isWhitespace(u) { target += 1 }
+                if unit(target) == 91 {
+                    target += 1
+                    continue
+                }
                 guard unit(target) == 123 else { return nil }
                 break
             }

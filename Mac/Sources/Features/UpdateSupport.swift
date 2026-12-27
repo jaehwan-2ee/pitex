@@ -74,7 +74,7 @@ final class UpdateChecker: ObservableObject {
                 phase = .upToDate
                 detail = String(localized: "settings.updates.up_to_date")
             }
-        } catch is CancellationError {
+        } catch where Task.isCancelled || UpdateBundle.isCancellation(error) {
             phase = .idle
             detail = ""
         } catch {
@@ -93,7 +93,7 @@ final class UpdateChecker: ObservableObject {
         let task = Task { @MainActor in
             do {
                 try await self.install(tag: tag, asset: asset)
-            } catch is CancellationError {
+            } catch where Task.isCancelled || UpdateBundle.isCancellation(error) {
                 self.phase = self.availableTag != nil ? .available : .idle
                 self.detail = "Update cancelled."
             } catch {
@@ -255,7 +255,9 @@ final class UpdateChecker: ObservableObject {
         }
         for asset in assets {
             if let name = asset["name"] as? String, AppIdentity.current.matchesReleaseAsset(name, version: tag),
-               let raw = asset["browser_download_url"] as? String, let url = URL(string: raw) {
+               !name.contains("/"), !name.contains(".."),
+               let raw = asset["browser_download_url"] as? String,
+               let url = URL(string: raw), url.scheme?.lowercased() == "https" {
                 return (tag, ReleaseAsset(name: name, url: url))
             }
         }
@@ -268,15 +270,16 @@ final class UpdateChecker: ObservableObject {
             ($0["name"] as? String) == "nightly.json"
         }),
         let raw = manifestAsset["browser_download_url"] as? String,
-        let url = URL(string: raw) else {
+        let url = URL(string: raw), url.scheme?.lowercased() == "https" else {
             throw NSError(domain: "PitexUpdate", code: 3,
                           userInfo: [NSLocalizedDescriptionKey: "No nightly manifest in the release"])
         }
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("pitex-update", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.data(for: request, delegate: Self.httpsRedirectDelegate)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
+              response.url?.scheme?.lowercased() == "https",
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let version = json["version"] as? String else {
             throw NSError(domain: "PitexUpdate", code: 2,
@@ -284,6 +287,20 @@ final class UpdateChecker: ObservableObject {
         }
         return version
     }
+
+    private final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            completionHandler(request.url?.scheme?.lowercased() == "https" ? request : nil)
+        }
+    }
+
+    private static let httpsRedirectDelegate = HTTPSOnlyRedirectDelegate()
 
     // MARK: - download / install
 
@@ -312,14 +329,21 @@ final class UpdateChecker: ObservableObject {
     }
 
     private func download(_ asset: ReleaseAsset) async throws -> URL {
-        let (tmp, response) = try await URLSession.shared.download(from: asset.url)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+        guard asset.url.scheme?.lowercased() == "https" else {
+            throw NSError(domain: "PitexUpdate", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "Update download requires HTTPS"])
+        }
+        let (tmp, response) = try await URLSession.shared.download(from: asset.url, delegate: Self.httpsRedirectDelegate)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              response.url?.scheme?.lowercased() == "https" else {
+            try? FileManager.default.removeItem(at: tmp)
             throw NSError(domain: "PitexUpdate", code: 4,
                           userInfo: [NSLocalizedDescriptionKey: "Download failed"])
         }
         let dir = Self.updatesDirectory
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dest = dir.appendingPathComponent("\(UUID().uuidString)-\(asset.name)")
+        let safeName = URL(fileURLWithPath: asset.name).lastPathComponent
+        let dest = dir.appendingPathComponent("\(UUID().uuidString)-\(safeName)")
         try? FileManager.default.removeItem(at: dest)
         try FileManager.default.moveItem(at: tmp, to: dest)
         return dest
@@ -395,19 +419,22 @@ final class UpdateChecker: ObservableObject {
         var keepDMGForManual = false
 
         func detachMount() async {
+            let removeDMG = !keepDMGForManual
+            await Task.detached(priority: .utility) {
+                let status = (try? await Self.run(
+                    "/usr/bin/hdiutil", ["detach", "-quiet", mount.path], timeout: .seconds(15)
+                )) ?? -1
+                if status != 0 {
+                    _ = try? await Self.run(
+                        "/usr/bin/hdiutil", ["detach", "-force", "-quiet", mount.path], timeout: .seconds(10)
+                    )
+                }
+                try? FileManager.default.removeItem(at: mount)
+                if removeDMG {
+                    try? FileManager.default.removeItem(at: dmg)
+                }
+            }.value
             if activeMountPoint == mount { activeMountPoint = nil }
-            let status = (try? await Self.run(
-                "/usr/bin/hdiutil", ["detach", "-quiet", mount.path], timeout: .seconds(15)
-            )) ?? -1
-            if status != 0 {
-                _ = try? await Self.run(
-                    "/usr/bin/hdiutil", ["detach", "-force", "-quiet", mount.path], timeout: .seconds(10)
-                )
-            }
-            try? FileManager.default.removeItem(at: mount)
-            if !keepDMGForManual {
-                try? FileManager.default.removeItem(at: dmg)
-            }
         }
 
         do {
@@ -469,6 +496,8 @@ final class UpdateChecker: ObservableObject {
         do {
             try await Task.detached(priority: .userInitiated) {
                 try FileManager.default.copyItem(at: source, to: staged)
+                // Touch mtime so DMG mtime preservation does not trip isAbandoned(before: launchedAt).
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: staged.path)
             }.value
             try Task.checkCancellation()
             try await verifyInstalledBundle(staged, tag: tag)
@@ -723,6 +752,13 @@ enum UpdateBundle {
             if n != o { return n > o }
         }
         return false
+    }
+
+    /// Returns true when `error` represents task or URLSession cancellation.
+    static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
     }
 
     /// Returns true only when `entry`'s on-disk modification date is readable and

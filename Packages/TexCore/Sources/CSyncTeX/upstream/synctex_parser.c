@@ -5922,11 +5922,17 @@ content_loop:
 #endif
             ns = _synctex_parse_new_vbox(scanner);
             if (ns.status == SYNCTEX_STATUS_OK) {
-                x_handle = _synctex_new_handle_with_child(x_handle);
                 if (child) {
                     _synctex_node_set_sibling(child, ns.node);
                 } else {
                     _synctex_node_set_child(parent, ns.node);
+                }
+                {
+                    synctex_node_p next_handle = _synctex_new_handle_with_child(x_handle); /* pitex patch: preserve x_handle on refused allocation */
+                    if (!next_handle) {
+                        SYNCTEX_RETURN(SYNCTEX_STATUS_ERROR);
+                    }
+                    x_handle = next_handle;
                 }
                 parent = ns.node;
                 child = _synctex_tree_last(parent);
@@ -5974,11 +5980,17 @@ content_loop:
 #endif
             ns = _synctex_parse_new_hbox(scanner);
             if (ns.status == SYNCTEX_STATUS_OK) {
-                x_handle = _synctex_new_handle_with_child(x_handle);
                 if (child) {
                     _synctex_node_set_sibling(child, ns.node);
                 } else {
                     _synctex_node_set_child(parent, ns.node);
+                }
+                {
+                    synctex_node_p next_handle = _synctex_new_handle_with_child(x_handle); /* pitex patch: preserve x_handle on refused allocation */
+                    if (!next_handle) {
+                        SYNCTEX_RETURN(SYNCTEX_STATUS_ERROR);
+                    }
+                    x_handle = next_handle;
                 }
                 parent = ns.node;
                 /*  add a box boundary node at the start */
@@ -6289,12 +6301,14 @@ _synctex_make_hbox_contain_box(parent,_synctex_data_box(child));
                     _synctex_node_set_child(parent, ns.node);
                 }
                 if (synctex_node_type(child) == synctex_node_type_box_bdry || _synctex_tree_target(x_handle)) {
+                    synctex_node_p next_handle;
                     child = _synctex_tree_reset_child(x_handle);
-                    if (!(child = _synctex_new_handle_with_child(child))) { /* pitex patch: allocations can be refused */
+                    if (!(next_handle = _synctex_new_handle_with_child(child))) { /* pitex patch: allocations can be refused */
+                        _synctex_node_free(child);
                         SYNCTEX_RETURN(SYNCTEX_STATUS_ERROR);
                     }
-                    __synctex_tree_set_sibling(child, x_handle);
-                    x_handle = child;
+                    __synctex_tree_set_sibling(next_handle, x_handle);
+                    x_handle = next_handle;
                     _synctex_tree_set_target(x_handle, ns.node);
                 } else if (!form) {
                     __synctex_node_make_friend_tlc(ns.node);
@@ -8039,6 +8053,9 @@ static SYNCTEX_INLINE synctex_iterator_p _synctex_iterator_new(synctex_node_p re
     if ((iterator = _synctex_malloc(sizeof(synctex_iterator_s)))) {
         iterator->seed = iterator->top = iterator->next = result;
         iterator->count0 = iterator->count = count;
+    } else {
+        /* pitex patch: release handle chain when iterator allocation is refused */
+        _synctex_node_free(result);
     }
     return iterator;
 }
@@ -9127,21 +9144,20 @@ static SYNCTEX_INLINE _synctex_nd_lr_s __synctex_eq_get_closest_children_in_vbox
 static _synctex_nd_s __synctex_closest_deep_child_v2(synctex_point_p hitP, synctex_node_p node)
 {
     _synctex_nd_s best = SYNCTEX_ND_0;
-    synctex_node_p child = NULL;
-    if ((child = synctex_node_child(node))) {
-#if defined(SYNCTEX_DEBUG)
-        printf("Closest deep child on box at line %i\n", SYNCTEX_LINEINDEX(node));
-#endif
-        do {
+    synctex_node_p cur = synctex_node_child(node);
+    /* pitex patch: iterative traversal to avoid stack overflow on deeply nested boxes */
+    while (cur) {
 #if SYNCTEX_DEBUG > 500
-            synctex_node_display(child);
+        synctex_node_display(cur);
 #endif
-            _synctex_nd_s nd = SYNCTEX_ND_0;
-            if (_synctex_node_is_box(child)) {
-                nd = __synctex_closest_deep_child_v2(hitP, child);
-            } else {
-                nd = (_synctex_nd_s){child, _synctex_point_node_distance_v2(hitP, child)};
+        if (_synctex_node_is_box(cur)) {
+            synctex_node_p nested = synctex_node_child(cur);
+            if (nested) {
+                cur = nested;
+                continue;
             }
+        } else {
+            _synctex_nd_s nd = {cur, _synctex_point_node_distance_v2(hitP, cur)};
             if (nd.distance < best.distance || (nd.distance == best.distance && synctex_node_type(nd.node) != synctex_node_type_kern)) {
 #if defined(SYNCTEX_DEBUG)
                 if (nd.node) {
@@ -9150,13 +9166,25 @@ static _synctex_nd_s __synctex_closest_deep_child_v2(synctex_point_p hitP, synct
 #endif
                 best = nd;
             }
-        } while ((child = synctex_node_sibling(child)));
-#if defined(SYNCTEX_DEBUG)
-        if (best.node) {
-            printf("Found new best %i line %i\n", best.distance, SYNCTEX_LINEINDEX(best.node));
         }
-#endif
+        while (cur) {
+            synctex_node_p sibling = synctex_node_sibling(cur);
+            if (sibling) {
+                cur = sibling;
+                break;
+            }
+            cur = synctex_node_parent(cur);
+            if (cur == node) {
+                cur = NULL;
+                break;
+            }
+        }
     }
+#if defined(SYNCTEX_DEBUG)
+    if (best.node) {
+        printf("Found new best %i line %i\n", best.distance, SYNCTEX_LINEINDEX(best.node));
+    }
+#endif
     return best;
 }
 

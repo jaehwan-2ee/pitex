@@ -69,7 +69,10 @@ final class SnippetTests: XCTestCase {
         XCTAssertNil(SnippetText.expansion(text: "x \\eq", caret: 5, snippets: snippets))
         XCTAssertNil(SnippetText.expansion(text: "seq", caret: 3, snippets: snippets))
         XCTAssertNil(SnippetText.expansion(text: "eq ", caret: 3, snippets: snippets))
+        XCTAssertNil(SnippetText.expansion(text: "éeq", caret: 3, snippets: snippets))
+        XCTAssertNil(SnippetText.expansion(text: "e\u{0301}eq", caret: 4, snippets: snippets))
         XCTAssertNotNil(SnippetText.expansion(text: "한글eq", caret: 4, snippets: snippets))
+        XCTAssertNotNil(SnippetText.expansion(text: "公式eq", caret: 4, snippets: snippets))
         XCTAssertEqual(SnippetText.expansion(text: "a\r\n  eq", caret: 7, snippets: snippets)?.text,
                        "\\begin{equation}\r\n  \t\r\n  \\end{equation}")
     }

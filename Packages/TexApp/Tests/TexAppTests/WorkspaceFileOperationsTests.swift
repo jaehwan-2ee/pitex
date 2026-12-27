@@ -1035,6 +1035,148 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertEqual(bibPlan.updates.first?.updatedText, source.replacingOccurrences(of: "refs/extra", with: "refs/more"))
     }
 
+    /// R15M-18 & R15M-61: Comment-joined list tokens stay untouched, escaped `\%` does not
+    /// swallow later entries, and leading/trailing `%` comments inside `{...}` still rewrite.
+    func testReferenceUpdaterCommentJoinedTokensEscapedPercentAndInnerComments() {
+        let source = """
+        \\documentclass{article}
+        \\graphicspath{{% lead\nfigs/ % trail\n}}
+        \\begin{document}
+        \\bibliography{refs% split\n2}
+        \\bibliography{a\\%b, refs}
+        \\includegraphics{% lead\nfigs/plot % trail\n}
+        \\input{% lead\nch1 % trail\n}
+        \\end{document}
+        """
+        let existing: Set<String> = ["main.tex", "refs.bib", "refs2.bib", "figs/plot.pdf", "ch1.tex"]
+
+        let bibPlan = TeXReferencePlan(
+            files: ["main.tex": source],
+            moves: [("refs.bib", "sources.bib", false)],
+            existingPaths: existing,
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(bibPlan.updates.count, 1)
+        let bibUpdated = bibPlan.updates[0].updatedText
+        XCTAssertTrue(bibUpdated.contains("\\bibliography{refs% split\n2}"), "comment-joined token must stay untouched")
+        XCTAssertTrue(bibUpdated.contains("\\bibliography{a\\%b, sources}"), "entry after \\% must still update")
+
+        let plotPlan = TeXReferencePlan(
+            files: ["main.tex": source],
+            moves: [("figs/plot.pdf", "figs/chart.pdf", false)],
+            existingPaths: existing,
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(plotPlan.updates.count, 1)
+        XCTAssertTrue(plotPlan.updates[0].updatedText.contains("{% lead\nfigs/chart % trail\n}"))
+
+        let chPlan = TeXReferencePlan(
+            files: ["main.tex": source],
+            moves: [("ch1.tex", "intro.tex", false)],
+            existingPaths: existing,
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(chPlan.updates.count, 1)
+        XCTAssertTrue(chPlan.updates[0].updatedText.contains("\\input{% lead\nintro % trail\n}"))
+
+        let dirPlan = TeXReferencePlan(
+            files: ["main.tex": source],
+            moves: [("figs", "images", true)],
+            existingPaths: existing,
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(dirPlan.updates.count, 1)
+        XCTAssertTrue(dirPlan.updates[0].updatedText.contains("\\graphicspath{{% lead\nimages/ % trail\n}}"))
+    }
+
+    /// R15M-22: `isDisplaced` folds case on case-insensitive volumes and catches file-replacing-directory.
+    func testReferenceUpdaterDisplacedCaseInsensitiveAndFileReplacingDirectory() {
+        let files = [
+            "main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{b/foo}\n\\end{document}\n",
+            "a/Foo.tex": "new\n",
+            "b/foo.tex": "\\input{a/Foo}\n",
+        ]
+        let plan = TeXReferencePlan(
+            files: files,
+            moves: [("a/Foo.tex", "b/Foo.tex", false)],
+            existingPaths: Set(files.keys),
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex",
+            caseInsensitive: true
+        )
+        XCTAssertFalse(plan.updates.map(\.fileRelativePath).contains("b/foo.tex"))
+
+        let dirFiles = [
+            "main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{b/sub/old}\n\\end{document}\n",
+            "a/sub": "file\n",
+            "b/sub/old.tex": "\\input{a/sub}\n",
+        ]
+        let dirPlan = TeXReferencePlan(
+            files: dirFiles,
+            moves: [("a/sub", "b/sub", false)],
+            existingPaths: Set(dirFiles.keys),
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex",
+            caseInsensitive: false
+        )
+        XCTAssertFalse(dirPlan.updates.map(\.fileRelativePath).contains("b/sub/old.tex"))
+    }
+
+    /// R15M-60: `\import` family, multi-comment bare `\input`, and nested-bracket `\documentclass`
+    /// are traced in `computeOwningRoots`.
+    func testReferenceUpdaterOwningRootsTracesImportAndNestedDocumentClass() {
+        let files = [
+            "paper1/main.tex": "\\documentclass[a4paper, extra={a [b]}]{article}\n\\begin{document}\n\\input{../shared/ch}\n\\end{document}\n",
+            "paper2/main.tex": "\\documentclass{article}\n\\begin{document}\n\\import{../shared/}{ch}\n\\end{document}\n",
+            "shared/ch.tex": "\\includegraphics{figs/plot}\n",
+            "paper1/figs/plot.pdf": "",
+        ]
+        let plan = TeXReferencePlan(
+            files: files,
+            moves: [("paper1/figs/plot.pdf", "paper1/figs/chart.pdf", false)],
+            existingPaths: Set(files.keys),
+            buildRootDirectory: "paper1",
+            buildSourcePath: "paper1/main.tex"
+        )
+        XCTAssertTrue(plan.updates.isEmpty, "shared chapter owned by two papers must not be silently rewritten")
+        XCTAssertNotNil(plan.unwritableNotice)
+    }
+
+    /// R15M-87: `\graphicspath` rewrites handle `./` prefix and project-root `\graphicspath{{../}}`.
+    func testReferenceUpdaterGraphicsPathDotSlashAndProjectRoot() {
+        let dotSlashFiles = [
+            "main.tex": "\\documentclass{article}\n\\graphicspath{{figs/}}\n\\begin{document}\n\\includegraphics{./plot}\n\\end{document}\n",
+            "figs/plot.pdf": "",
+        ]
+        let dotSlashPlan = TeXReferencePlan(
+            files: dotSlashFiles,
+            moves: [("figs/plot.pdf", "figs/chart.pdf", false)],
+            existingPaths: Set(dotSlashFiles.keys),
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(dotSlashPlan.updates.count, 1)
+        XCTAssertTrue(dotSlashPlan.updates[0].updatedText.contains("\\includegraphics{./chart}"))
+
+        let rootFiles = [
+            "paper/main.tex": "\\documentclass{article}\n\\graphicspath{{../}}\n\\begin{document}\n\\includegraphics{plot}\n\\end{document}\n",
+            "plot.pdf": "",
+        ]
+        let rootPlan = TeXReferencePlan(
+            files: rootFiles,
+            moves: [("plot.pdf", "chart.pdf", false)],
+            existingPaths: Set(rootFiles.keys),
+            buildRootDirectory: "paper",
+            buildSourcePath: "paper/main.tex"
+        )
+        XCTAssertEqual(rootPlan.updates.count, 1)
+        XCTAssertTrue(rootPlan.updates[0].updatedText.contains("\\includegraphics{chart}"))
+    }
+
     private var repositoryRoot: URL {
         var url = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { url.deleteLastPathComponent() }

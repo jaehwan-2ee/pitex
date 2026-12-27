@@ -1,3 +1,7 @@
+import ProjectCore
+
+public typealias BibliographyProvenance = ProjectCore.BibliographyProvenance
+
 public enum BuildCoreError: Error, Equatable, Sendable {
     case emptyExecutable
     case invalidExecutable

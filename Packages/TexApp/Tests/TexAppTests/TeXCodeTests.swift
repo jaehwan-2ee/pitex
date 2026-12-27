@@ -19,7 +19,16 @@ final class TeXCodeTests: XCTestCase {
         XCTAssertEqual(TeXCode.innermostEnvironment("\\begin{enumerate}\\begin{itemize}"), "itemize")
         XCTAssertEqual(TeXCode.innermostEnvironment("\\begin{a}\\begin{b}\\end{a}"), nil)
         XCTAssertEqual(TeXCode.innermostEnvironment("\\begin{a}\\end{b}"), "a")
-        XCTAssertEqual(TeXCode.innermostEnvironment("\\beginx{a}\\begin {a}"), nil)
+        XCTAssertEqual(TeXCode.innermostEnvironment("\\beginx{a}"), nil)
+        XCTAssertEqual(TeXCode.innermostEnvironment("\\begin {a}"), "a")
+        XCTAssertEqual(
+            TeXCode.innermostEnvironment("\\begin{itemize}\n\\begin {verbatim}\n\\end{itemize}\n\\end {verbatim}\n"),
+            "itemize"
+        )
+        XCTAssertEqual(
+            TeXCode.innermostEnvironment("\\NewTCBListing{mybox}{}{}\n\\begin{itemize}\n\\begin{mybox}\n\\end{itemize}\n\\end{mybox}\n"),
+            "itemize"
+        )
     }
 
     func testCommentsEndAtEveryLineEnd() {

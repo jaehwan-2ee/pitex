@@ -121,6 +121,7 @@ public enum TodoComments {
             return nil
         }
 
+        var verbatimNames = TeXSourceScan.verbatimEnvironments
         while i < count {
             switch b[i] {
             case 10, 13:
@@ -140,6 +141,8 @@ public enum TodoComments {
                 }
                 let nameStart = i
                 while i < count, isLetter(b[i]) { i += 1 }
+                let declared = TeXSourceScan.verbatimDeclaration(b, name: nameStart..<i)
+                if !declared.isEmpty { verbatimNames.formUnion(declared) }
                 if let end = TeXSourceScan.literalEnd(b, name: nameStart..<i) {
                     i = end
                 } else if equals(nameStart, i, "begin") {
@@ -148,20 +151,15 @@ public enum TodoComments {
                     guard open < count, b[open] == 123 else { continue }
                     var close = open + 1
                     while close < count, b[close] != 125, TeXSourceScan.lineBreakLength(b, at: close) == 0 { close += 1 }
-                    guard close < count, b[close] == 125,
-                          TeXSourceScan.verbatimEnvironments.contains(string(open + 1, close)) else { continue }
-                    let marker = Array(("\\end{" + string(open + 1, close) + "}").utf8)
+                    let envName = string(open + 1, close)
+                    guard close < count, b[close] == 125, verbatimNames.contains(envName) else { continue }
+                    let stop = TeXSourceScan.verbatimEnd(b, name: envName, from: close + 1)?.upperBound ?? count
                     var j = close + 1
-                    while j < count {
+                    while j < stop {
                         if b[j] == 13 || (b[j] == 10 && b[j - 1] != 13) { line += 1 }
-                        if b[j] == 92, j + marker.count <= count,
-                           (1..<marker.count).allSatisfy({ b[j + $0] == marker[$0] }) {
-                            j += marker.count
-                            break
-                        }
                         j += 1
                     }
-                    i = min(j, count)
+                    i = stop
                 }
             default:
                 i += 1

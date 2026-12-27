@@ -15,9 +15,19 @@ extern "C" {
 
 typedef struct pitex_synctex pitex_synctex;
 
+enum {
+    PITEX_SYNCTEX_OPEN_OK = 0,
+    PITEX_SYNCTEX_OPEN_FAILED = 1,
+    PITEX_SYNCTEX_OPEN_BUDGET_EXCEEDED = 2,
+};
+
 /* Parses `<output minus extension>.synctex(.gz)` completely; NULL if the
- * file is missing or unreadable. */
+ * file is missing, unreadable, or refused by the parser budget. */
 pitex_synctex *pitex_synctex_open(const char *output);
+/* Same as `pitex_synctex_open`, also writing a `PITEX_SYNCTEX_OPEN_*` status
+ * to `*out_status` when non-NULL so callers can distinguish a budget refusal
+ * from a missing or unreadable file. */
+pitex_synctex *pitex_synctex_open_status(const char *output, int *out_status);
 void pitex_synctex_close(pitex_synctex *handle);
 
 /* `synctex view -i line:column:input -o output_label`. NULL only when out of memory. */

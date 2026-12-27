@@ -19,10 +19,12 @@ public enum MarkdownLinkPolicy {
     /// covers bundles (directories), so it is checked before the exec bit.
     static let refusedExtensions: Set<String> = [
         "app", "command", "tool", "terminal", "term", "workflow", "action", "desktop",
-        "appimage", "jar", "scpt", "applescript",
+        "appimage", "jar", "scpt", "scptd", "applescript",
         "sh", "bash", "zsh", "fish", "csh", "ksh",
-        "inetloc", "fileloc", "webloc", "ftploc", "mailloc",
+        "inetloc", "fileloc", "webloc", "ftploc", "mailloc", "afploc", "vncloc", "url", "shortcut",
         "pkg", "mpkg", "mobileconfig", "dmg", "sparseimage", "sparsebundle",
+        "iso", "cdr", "img", "udif", "smi",
+        "prefpane", "saver", "qlgenerator", "plugin", "xpc", "osax", "bundle", "appex", "kext", "service",
     ]
 
     public static func action(for url: URL) -> PreviewLinkAction {
@@ -30,10 +32,15 @@ public enum MarkdownLinkPolicy {
         case "http", "https", "mailto":
             return .openExternal(url)
         case "file":
+            if let host = url.host(percentEncoded: false), !host.isEmpty,
+               host.lowercased() != "localhost" {
+                return .ignore
+            }
             // Percent-decoded path only — query and fragment drop away.
             // Symlinks resolve first: `paper.pdf -> Evil.app` must be judged
             // by its target, not the link's own extension.
             let path = url.path(percentEncoded: false)
+            guard !path.isEmpty else { return .ignore }
             let fileURL = URL(fileURLWithPath: path).resolvingSymlinksInPath()
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDirectory)

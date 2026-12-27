@@ -33,12 +33,13 @@ struct pitex_synctex {
 /* Hard ceiling on the per-call node allocation budget and estimated .synctex
  * text size so neither an oversized plain file nor a crafted gzip ISIZE
  * trailer (e.g. 4 GiB or a small gzip of trailing newlines) can defeat the
- * runaway memory bound. Real .synctex.gz files compress ~4x, so capping ISIZE
- * at 16x the compressed file size preserves legitimate large files while
- * collapsing padded bombs near BUDGET_BASE. */
+ * runaway memory bound. Repetitive TeX tables can compress ~80x+, so capping
+ * ISIZE at 128x the compressed file size (matching READ_BUDGET_GZIP_RATIO)
+ * preserves legitimate repetitive documents while BUDGET_MAX keeps the hard
+ * memory ceiling intact. */
 #define BUDGET_MAX ((size_t)128 << 20)
 #define SYNCTEX_TEXT_SIZE_MAX ((BUDGET_MAX - BUDGET_BASE) / BUDGET_PER_BYTE)
-#define SYNCTEX_GZIP_MAX_RATIO 16
+#define SYNCTEX_GZIP_MAX_RATIO 128
 #define READ_BUDGET_BASE ((size_t)1 << 20)
 #define READ_BUDGET_MAX ((size_t)64 << 20)
 #define READ_BUDGET_GZIP_RATIO 128
@@ -105,28 +106,47 @@ static void start_budget(size_t bytes, size_t read_bytes)
  * parsing and %f while printing match it without touching other threads. */
 #if defined(_WIN32)
 typedef struct {
+    int active;
     int previous_mode;
     char *previous_locale;
 } c_locale_scope;
 
 static c_locale_scope enter_c_locale(void)
 {
-    c_locale_scope scope;
+    c_locale_scope scope = {0, -1, NULL};
+    int previous_mode = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
     const char *current;
-    scope.previous_mode = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
+    char *saved;
+    if (previous_mode == -1) {
+        return scope;
+    }
     current = setlocale(LC_ALL, NULL);
-    scope.previous_locale = current ? _strdup(current) : NULL;
+    saved = current ? _strdup(current) : NULL;
+    if (!saved) {
+        if (previous_mode != _ENABLE_PER_THREAD_LOCALE) {
+            _configthreadlocale(previous_mode);
+        }
+        return scope;
+    }
+    scope.active = 1;
+    scope.previous_mode = previous_mode;
+    scope.previous_locale = saved;
     setlocale(LC_ALL, "C");
     return scope;
 }
 
 static void leave_c_locale(c_locale_scope scope)
 {
+    if (!scope.active) {
+        return;
+    }
     if (scope.previous_locale) {
         setlocale(LC_ALL, scope.previous_locale);
         free(scope.previous_locale);
     }
-    _configthreadlocale(scope.previous_mode);
+    if (scope.previous_mode != _ENABLE_PER_THREAD_LOCALE) {
+        _configthreadlocale(scope.previous_mode);
+    }
 }
 
 static wchar_t *wide_path(const char *path)
@@ -298,10 +318,13 @@ static size_t synctex_text_size(const char *output, size_t *read_cap)
     return size;
 }
 
-pitex_synctex *pitex_synctex_open(const char *output)
+pitex_synctex *pitex_synctex_open_status(const char *output, int *out_status)
 {
     pitex_synctex *handle;
     c_locale_scope scope;
+    if (out_status) {
+        *out_status = PITEX_SYNCTEX_OPEN_FAILED;
+    }
     if (NULL == output || NULL == (handle = calloc(1, sizeof *handle))) {
         return NULL;
     }
@@ -315,15 +338,30 @@ pitex_synctex *pitex_synctex_open(const char *output)
     handle->scanner = synctex_scanner_new_with_output_file(output, NULL, 1);
     handle->parse_bytes = budget - budget_left;
     leave_c_locale(scope);
-    if (budget_spent && handle->scanner) {
-        synctex_scanner_free(handle->scanner);
-        handle->scanner = NULL;
+    if (budget_spent) {
+        if (handle->scanner) {
+            synctex_scanner_free(handle->scanner);
+            handle->scanner = NULL;
+        }
+        if (out_status) {
+            *out_status = PITEX_SYNCTEX_OPEN_BUDGET_EXCEEDED;
+        }
+        free(handle);
+        return NULL;
     }
     if (NULL == handle->scanner) {
         free(handle);
         return NULL;
     }
+    if (out_status) {
+        *out_status = PITEX_SYNCTEX_OPEN_OK;
+    }
     return handle;
+}
+
+pitex_synctex *pitex_synctex_open(const char *output)
+{
+    return pitex_synctex_open_status(output, NULL);
 }
 
 void pitex_synctex_close(pitex_synctex *handle)

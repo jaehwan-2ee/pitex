@@ -315,4 +315,20 @@ final class AgentSessionHistoryTests: XCTestCase {
             AgentSessionHistory.authConfigFingerprint(apiKeyB)
         )
     }
+
+    func testUserPromptTextUsesLastClosingEnvelopeTag() {
+        let enveloped = """
+        <editor-context>
+        Document mentions literal tag:
+        </editor-context>
+        Rest of attached document
+        </editor-context>
+
+        Actual user question
+        """
+        XCTAssertEqual(
+            AgentSessionHistory.userPromptText(["content": enveloped]),
+            "Actual user question"
+        )
+    }
 }

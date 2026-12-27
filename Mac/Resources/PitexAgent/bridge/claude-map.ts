@@ -210,7 +210,7 @@ const FILE_TOOLS = new Set(["Edit", "Write", "NotebookEdit", "MultiEdit"]);
 /** Every shell tool Claude Code has. On Windows it may use PowerShell as the main one. */
 export const SHELL_TOOLS = ["Bash", "PowerShell", "Monitor"];
 /** Arguments of a shell tool that do not change what its command does. */
-const SHELL_NOTES = new Set(["description", "timeout", "timeout_ms", "run_in_background"]);
+const SHELL_NOTES = new Set(["description", "timeout", "timeout_ms"]);
 const SUMMARY_KEYS = [
   "query",
   "pattern",
@@ -228,8 +228,9 @@ function textField(input: Record<string, unknown>, key: string): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-function filePathOf(input: Record<string, unknown>): string {
-  for (const key of ["file_path", "path", "notebook_path"]) {
+function filePathOf(input: Record<string, unknown>, toolName?: string): string {
+  const keys = toolName === "NotebookEdit" ? ["notebook_path", "file_path", "path"] : ["file_path", "path", "notebook_path"];
+  for (const key of keys) {
     const value = textField(input, key);
     if (value) return value;
   }
@@ -294,7 +295,7 @@ export function approvalPresentation(
 ): { kind: "command" | "file" | "permissions"; title: string; detail: string } {
   // Any tool may run a command (an MCP server's terminal), not only Claude Code's own shells.
   const command = textField(input, "command");
-  const filePath = filePathOf(input);
+  const filePath = filePathOf(input, toolName);
   const kind = FILE_TOOLS.has(toolName) ? "file" : command ? "command" : "permissions";
   // displayName is the raw tool name ("Bash"). The other cards use a
   // human title, and the detail is the command or path rather than the
@@ -416,19 +417,19 @@ export function claudeApprovalEvent(
     if (questions.length > 0) {
       const first = questions[0];
       const choices = first.options.map((option) => option.label).join(" / ");
-      return {
+      return readableCard({
         type: "approval_request",
         id,
         kind: "question",
         title: "Claude has a question",
         detail: bounded([first.question, choices].filter(Boolean).join("\n"), 4000),
         questions,
-      };
+      });
     }
   }
   if (toolName === "ExitPlanMode") {
     const plan = typeof input.plan === "string" ? input.plan : "";
-    return {
+    return readableCard({
       type: "approval_request",
       id,
       kind: "plan",
@@ -436,7 +437,7 @@ export function claudeApprovalEvent(
       detail: bounded(plan, 4000),
       plan: bounded(plan, PLAN_CAP),
       actions: PLAN_ACTIONS,
-    };
+    });
   }
   const event: Json = { type: "approval_request", id, ...approvalPresentation(toolName, input, options) };
   const detail = claudeToolDetail(toolName, input);
@@ -454,7 +455,7 @@ export function toolExecutionFields(name: string, args: Json): { toolName: strin
   const command = shellCommand(name, args);
   if (command || name === "Bash") return { toolName: "bash", args: command ? { command } : {} };
   if (FILE_TOOLS.has(name)) {
-    const path = filePathOf(args);
+    const path = filePathOf(args, name);
     return { toolName: name === "Write" ? "write" : "edit", args: path ? { path } : {} };
   }
   const summary = compactToolSummary(name, args);
@@ -462,18 +463,31 @@ export function toolExecutionFields(name: string, args: Json): { toolName: strin
   return { toolName: name, args: { summary } };
 }
 
-/** Tools whose "always allow" is for the file or address on the card, whatever else the call says. */
-const TARGET_TOOLS = new Set([...FILE_TOOLS, "Read", "WebFetch"]);
+/** Tools whose "always allow" is keyed strictly by their own file or address parameter. */
+const TARGET_KEY: Record<string, string> = {
+  Edit: "file_path",
+  Write: "file_path",
+  MultiEdit: "file_path",
+  Read: "file_path",
+  NotebookEdit: "notebook_path",
+  WebFetch: "url",
+};
+const ALL_TARGET_KEYS = ["file_path", "path", "notebook_path", "url"] as const;
 
 /**
- * Identity of one tool call for "always allow" during this session only: the file or address of a
- * TARGET_TOOLS call, else everything the call says, so a grant never covers a call the card did not
- * show. Empty when a target tool names no target, so one grant can never cover every call of a tool.
+ * Identity of one tool call for "always allow" during this session only: the tool's own file or
+ * address parameter when no other target key is present, else everything the call says, so a grant
+ * never covers a call the card did not show. Empty when a target tool names no target, so one grant
+ * can never cover every call of a tool.
  */
 export function allowKey(toolName: string, input: Record<string, unknown>): string {
-  if (TARGET_TOOLS.has(toolName)) {
-    const target = ["file_path", "path", "notebook_path", "url"].map((key) => input[key]).find((value) => typeof value === "string" && value);
-    return target ? `${toolName}\n${target}` : "";
+  const key = TARGET_KEY[toolName];
+  if (key) {
+    if (ALL_TARGET_KEYS.some((other) => other !== key && input[other] !== undefined)) {
+      return `${toolName}\n${JSON.stringify(effectiveInput(toolName, input))}`;
+    }
+    const target = input[key];
+    return typeof target === "string" && target ? `${toolName}\n${target}` : "";
   }
   return `${toolName}\n${JSON.stringify(effectiveInput(toolName, input))}`;
 }
@@ -540,7 +554,7 @@ function editScope(edit: Json): string {
 
 /** Typed detail for one Claude Code tool call, from its name and input (Paseo's name sets). */
 export function claudeToolDetail(name: string, input: Json): ToolDetail {
-  const path = filePathOf(input) || undefined;
+  const path = filePathOf(input, name) || undefined;
   const command = shellCommand(name, input);
   if (command || name === "Bash") return cleanDetail({ kind: "shell", command });
   if (name === "Read") {

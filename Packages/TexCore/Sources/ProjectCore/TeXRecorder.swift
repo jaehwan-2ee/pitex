@@ -45,15 +45,15 @@ public struct TeXRecorder: Sendable {
                     directory = local
                     mapping = pwd.path == "/" ? nil : (pwd.path, local)
                     if let root, let suffix = nestedSuffix {
-                        // A nested main can read siblings by absolute device paths.
-                        // Widen the mapping only by the same project-relative suffix.
-                        if pwd.path.hasSuffix(suffix.withSlash), pwd.path.count > suffix.withSlash.count {
-                            mapping = (String(pwd.path.dropLast(suffix.withSlash.count)), root)
-                        } else if Self.referencesNestedTarget(section.entries, pwd: pwd.path, suffixRelative: suffix.relative) {
+                        if Self.referencesNestedTarget(section.entries, pwd: pwd.path, suffixRelative: suffix.relative) {
                             // A remote build run from the project root records paths
                             // relative to the root rather than the nested target folder.
                             directory = root
                             mapping = pwd.path == "/" ? nil : (pwd.path, root)
+                        } else if pwd.path.hasSuffix(suffix.withSlash), pwd.path.count > suffix.withSlash.count {
+                            // A nested main can read siblings by absolute device paths.
+                            // Widen the mapping only by the same project-relative suffix.
+                            mapping = (String(pwd.path.dropLast(suffix.withSlash.count)), root)
                         }
                     }
                 }

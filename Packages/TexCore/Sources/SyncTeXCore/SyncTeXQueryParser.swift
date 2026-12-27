@@ -134,10 +134,21 @@ public enum SyncTeXQueryParser {
                   let page = strictPositiveInt(block.fields["Page"]!.0),
                   let x = strictDouble(block.fields["x"]!.0),
                   let y = strictDouble(block.fields["y"]!.0),
-                  let h = strictDouble(block.fields["h"]!.0),
-                  let v = strictDouble(block.fields["v"]!.0),
-                  let width = strictDouble(block.fields["W"]!.0), width >= 0,
-                  let height = strictDouble(block.fields["H"]!.0), height >= 0 else {
+                  let rawH = strictDouble(block.fields["h"]!.0),
+                  let rawV = strictDouble(block.fields["v"]!.0),
+                  let rawWidth = strictDouble(block.fields["W"]!.0),
+                  let rawHeight = strictDouble(block.fields["H"]!.0) else {
+                throw SyncTeXQueryError.malformed(line: block.start)
+            }
+            // TeX boxes with explicit negative dimensions (e.g. \hbox to -10pt,
+            // \raisebox with negative height/depth) emit negative W or H.
+            // SyncTeX's v is the box bottom edge measured downward from page
+            // top and H extends upward, so normalize negative spans in place.
+            let h = rawWidth < 0 ? rawH + rawWidth : rawH
+            let width = abs(rawWidth)
+            let v = rawHeight < 0 ? rawV - rawHeight : rawV
+            let height = abs(rawHeight)
+            guard h.isFinite, v.isFinite, width.isFinite, height.isFinite else {
                 throw SyncTeXQueryError.malformed(line: block.start)
             }
             do {

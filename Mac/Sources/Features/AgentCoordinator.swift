@@ -1125,8 +1125,10 @@ final class AgentCoordinator: ObservableObject {
     }
 
     func clearQueue() {
-        queue.clear()
-        drainRequest = nil
+        for item in queue.items where item.state == .queued {
+            _ = queue.remove(item.id)
+        }
+        queue.paused = false
     }
 
     /// A pasted, dropped or picked image: a chip, or a status line saying why not.
@@ -1204,6 +1206,7 @@ final class AgentCoordinator: ObservableObject {
             refuse(trimmed, images: images, id: id)
             return
         }
+        rewindOffer = nil
         if !steer {
             // A new message replaces a crash Retry still waiting for the relaunch.
             pendingRetry = false
@@ -1268,9 +1271,12 @@ final class AgentCoordinator: ObservableObject {
                 if steer {
                     try process.send(.steer(message: message, images: images), id: requestID)
                 } else {
-                    // A drained message may meet pi still settling (retry, compaction):
-                    // followUp waits for it there, and the bridges ignore it when idle.
-                    let behavior = isRunning || id != nil ? "followUp" : nil
+                    // pi may still be settling (retry, post-turn compaction) even after
+                    // agent_end: followUp queues there instead of failing, and the bridges
+                    // ignore it when idle.
+                    let behavior = isRunning || id != nil || sessionBackend == ShippedAgentProvider.pi.rawValue
+                        ? "followUp"
+                        : nil
                     try process.send(.prompt(message: message, images: images, streamingBehavior: behavior), id: requestID)
                 }
             } catch {
@@ -2191,6 +2197,7 @@ final class AgentCoordinator: ObservableObject {
         case "response":
             handleResponse(event)
         case "agent_start":
+            rewindOffer = nil
             if sessionBackend == ShippedAgentProvider.pi.rawValue {
                 pendingPrompts.started(append: appendPrompt)
             }
@@ -2210,10 +2217,10 @@ final class AgentCoordinator: ObservableObject {
             noteTurnEnd(event)
             settleTurnTail()
         case "agent_settled":
+            pendingPromptDispatches = 0
             guard isRunning else { return }
             noteTurnDuration()
             isRunning = false
-            pendingPromptDispatches = 0
             finishTurnRows()
             settleTurnTail()
         case "line_too_long":
@@ -2254,6 +2261,9 @@ final class AgentCoordinator: ObservableObject {
                 ))
             }
         case "compaction_start":
+            if let reason = event.string("reason"), reason != "manual" {
+                isRunning = true
+            }
             transcript.append(AgentTranscriptEntry(
                 role: .notice, title: "Assistant", text: "Compacting the conversation…"
             ))
@@ -2267,6 +2277,9 @@ final class AgentCoordinator: ObservableObject {
             } else {
                 // The summary may have dropped the document.
                 contextSent = [:]
+                if event.bool("willRetry") {
+                    clearRetryOffers()
+                }
             }
         case "thinking_level_changed":
             if !isUpdatingModelSettings { sendModelSettings(.getState) }
@@ -2300,6 +2313,9 @@ final class AgentCoordinator: ObservableObject {
     /// While the backend leaves the chat before the one on screen: true for an event of that chat's turn,
     /// which draws nothing. What the turn did to the project's files still counts.
     private func absorbLeftTurn(_ event: PiRPCEvent) -> Bool {
+        if event.type == "agent_end", AgentTurnError.willRetry(agentEnd: event.object) {
+            return true
+        }
         switch AgentLeftTurn.step(eventType: event.type, newChat: newChatRequest != nil) {
         case .handle:
             return false
@@ -2345,9 +2361,9 @@ final class AgentCoordinator: ObservableObject {
         let wasRunning = isRunning
         let wasReloading = drainAfterReload
         noteTurnDuration()
+        abandonDrain()
         isRunning = false
         pendingPromptDispatches = 0
-        abandonDrain()
         finishTurnRows()
         newChatRequest = nil
         reopening = false
@@ -2380,10 +2396,20 @@ final class AgentCoordinator: ObservableObject {
         let message = "The agent sent a response larger than \(limit / (1024 * 1024)) MiB, so it could not be read."
         let wasRunning = isRunning
         noteTurnDuration()
+        abandonDrain()
         isRunning = false
         pendingPromptDispatches = 0
         finishTurnRows()
+        newChatRequest = nil
+        reopening = false
         messagesRequestID = nil
+        forkRequest = nil
+        rewindOffer = nil
+        retryRewind = nil
+        if modelSettingsRequestID != nil {
+            modelSettingsRequestID = nil
+            isUpdatingModelSettings = false
+        }
         statusMessage = message
         if wasRunning || !transcript.isEmpty {
             appendTurnError(.crashed, text: message)

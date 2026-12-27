@@ -25,8 +25,13 @@ Local changes, each marked `pitex patch` in the source:
 - `upstream/synctex_parser.c`, `_synctex_post_process_proxy`: when such a ref
   is the last node of the last sheet, upstream walked past the root and read
   through NULL (the CLI segfaults too). The walk now stops at the root.
-- `upstream/synctex_parser.c`, `__synctex_parse_sfi`: check the handle
-  allocation, which the budget below can refuse.
+- `upstream/synctex_parser.c`, `__synctex_parse_sfi` and
+  `_synctex_iterator_new`: preserve `x_handle` on refused handle allocations,
+  free the detached child chain only on NULL return, and free `result` if
+  iterator allocation is refused.
+- `upstream/synctex_parser.c`, `__synctex_closest_deep_child_v2`: walk nested
+  boxes iteratively via parent/child/sibling pointers so deeply nested boxes do
+  not overflow the thread stack.
 - `upstream/synctex_parser.c`, `_synctex_smallest_container_v2`: compute box
   areas in `long long`. Upstream uses `long`, which is 32 bits on Windows, so
   line-box areas overflowed there and inverse search picked the wrong box.
@@ -40,7 +45,7 @@ pitex's own files:
 - Allocation budget: `synctex_parser_local.h` routes the parser's
   `_synctex_malloc` through `pitex_synctex_malloc`, which charges each node to a
   per-call budget (16 MiB + 16 bytes per byte of `.synctex` text capped at
-  128 MiB for a parse, with gzip ISIZE trailers bounded to 16x the compressed
+  128 MiB for a parse, with gzip ISIZE trailers bounded to 128x the compressed
   file size; 16 MiB + the parse's own use per query), and routes `gzread`
   through `pitex_synctex_gzread` to cap decompressed input bytes (max of 1 MiB
   and 128x the compressed size, up to 64 MiB). A corrupt file with cyclic form refs once grew the parser

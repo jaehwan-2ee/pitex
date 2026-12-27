@@ -87,6 +87,11 @@ final class AgentTurnStateTests: XCTestCase {
             }
             XCTAssertEqual(step("agent_start", newChat: newChat), .started)
             XCTAssertEqual(step("agent_end", newChat: newChat), .ended, "Stop goes away, and the files it wrote are read")
+            XCTAssertEqual(
+                AgentLeftTurn.step(eventType: "agent_end", newChat: newChat, willRetry: true),
+                .drop,
+                "a retrying agent_end does not end the left turn yet"
+            )
             XCTAssertEqual(step("agent_settled", newChat: newChat), .ended, "pi's settled event also closes a left turn")
             XCTAssertEqual(step("tool_execution_start", newChat: newChat), .tool)
             XCTAssertEqual(step("tool_execution_end", newChat: newChat), .tool)

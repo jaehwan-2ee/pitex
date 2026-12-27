@@ -1697,4 +1697,80 @@ final class SubmissionBundleTests: XCTestCase {
             XCTAssertEqual(offsets[cmdRange.location], .declared(["figs/"]), name)
         }
     }
+
+    /// R15M-14, R15M-15, R15M-48, R15M-76, R15M-85: `stripComments` backslash
+    /// pairs, `\SaveVerb`/`\mint`/`\href` escaped braces, bare `\url` comment
+    /// stripping, spaced `\end {verbatim}` vs `\end {lstlisting}`, and
+    /// `.tikz`/`.ltx`/`.dtx` recorder source extensions.
+    func testRound15StripCommentsAndRecorderExtensions() {
+        // R15M-14: `\\` pair before `\url`, `\verb`, `\begin{verbatim}`.
+        let lineBreakURL = #"Line 1\\\url{https://example.com/a%20b} % note"#
+        XCTAssertEqual(SubmissionBundle.stripComments(lineBreakURL), #"Line 1\\\url{https://example.com/a%20b} %"#)
+
+        let lineBreakVerb = #"Code:\\\verb|100%| % note"#
+        XCTAssertEqual(SubmissionBundle.stripComments(lineBreakVerb), #"Code:\\\verb|100%| %"#)
+
+        let lineBreakVerbatim = "Code:\\\\\\begin{verbatim}\n% keep\n100% ok\n\\end{verbatim}\n"
+        XCTAssertEqual(SubmissionBundle.stripComments(lineBreakVerbatim), lineBreakVerbatim)
+
+        // R15M-15: \SaveVerb, \mint, \href with escaped \}, \DeclareUrlCommand.
+        XCTAssertEqual(SubmissionBundle.stripComments(#"\SaveVerb{v1}|100%| % note"#), #"\SaveVerb{v1}|100%| %"#)
+        XCTAssertEqual(SubmissionBundle.stripComments(#"\mint{python}|x % 2| % note"#), #"\mint{python}|x % 2| %"#)
+        XCTAssertEqual(
+            SubmissionBundle.stripComments(#"\href{https://example.com/a\}b%20c}{ok} % note"#),
+            #"\href{https://example.com/a\}b%20c}{ok} %"#
+        )
+
+        // R15M-48: bare \url before % or } strips comment.
+        XCTAssertEqual(SubmissionBundle.stripComments(#"\let\oldurl\url % secret"#), #"\let\oldurl\url %"#)
+        XCTAssertEqual(SubmissionBundle.stripComments(#"\newcommand{\myurl}{\url} % secret"#), #"\newcommand{\myurl}{\url} %"#)
+
+        // R15M-76: spaced \end closes verbatim/comment, not lstlisting.
+        let spacedVerbatim = "\\begin{verbatim}\n% inside\n\\end {verbatim}\n% outside\n"
+        XCTAssertEqual(SubmissionBundle.stripComments(spacedVerbatim), "\\begin{verbatim}\n% inside\n\\end {verbatim}\n")
+        let spacedListing = "\\begin{lstlisting}\n\\end {lstlisting}\n% still inside\n\\end{lstlisting}\n% outside\n"
+        XCTAssertEqual(
+            SubmissionBundle.stripComments(spacedListing),
+            "\\begin{lstlisting}\n\\end {lstlisting}\n% still inside\n\\end{lstlisting}\n"
+        )
+
+        // R15M-85: tikz, ltx, dtx in recorderSourceExtensions.
+        XCTAssertTrue(SubmissionBundle.recorderSourceExtensions.contains("tikz"))
+        XCTAssertTrue(SubmissionBundle.recorderSourceExtensions.contains("ltx"))
+        XCTAssertTrue(SubmissionBundle.recorderSourceExtensions.contains("dtx"))
+    }
+
+    /// R15M-16: secondary `.bbl` resolves `\bibdata` on disk and does not fall
+    /// back to unrelated `main.bib`.
+    func testRound15MultibibSecondaryBBLResolvesOnDiskWithoutMainBibFallback() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("r15m16-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let mainBib = root.appendingPathComponent("main.bib")
+        let secBib = root.appendingPathComponent("sec.bib")
+        let secAux = root.appendingPathComponent("sec.aux")
+        let secBBL = root.appendingPathComponent("sec.bbl")
+        let recorder = root.appendingPathComponent("main.fls")
+        try "@article{m,title={M}}\n".write(to: mainBib, atomically: true, encoding: .utf8)
+        try "@article{s,title={S}}\n".write(to: secBib, atomically: true, encoding: .utf8)
+        try "\\bibdata{sec}\n\\citation{s}\n".write(to: secAux, atomically: true, encoding: .utf8)
+        try "\\bibitem{s} S\n".write(to: secBBL, atomically: true, encoding: .utf8)
+        try "PWD \(root.path)\n".write(to: recorder, atomically: true, encoding: .utf8)
+
+        // sec.bib is NOT in `files` (only main.bib is).
+        let files = [root.appendingPathComponent("main.tex"), mainBib]
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -300)], ofItemAtPath: secBib.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -200)], ofItemAtPath: secBBL.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: mainBib.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -50)], ofItemAtPath: recorder.path)
+
+        // Editing only main.bib must NOT mark sec.bbl outdated.
+        XCTAssertEqual(SubmissionBundle.unusableToolOutputs(([secBBL], []), recorder: recorder, files: files, root: root).outdated, [])
+
+        // Editing sec.bib MUST mark sec.bbl outdated even though sec.bib is not in `files`.
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: secBib.path)
+        XCTAssertEqual(SubmissionBundle.unusableToolOutputs(([secBBL], []), recorder: recorder, files: files, root: root).outdated, [secBBL])
+    }
 }

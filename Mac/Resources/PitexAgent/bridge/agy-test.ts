@@ -2522,3 +2522,93 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("R15M-37/R15M-81: ACP drains queued prompt on start failure and does not treat 'author' paths as signed_out", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-agy-r15m37-"));
+  const binary = join(dir, "agy");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const send = (v) => process.stdout.write(JSON.stringify(v) + "\\n");
+let mode = "default", sid = "", promptsSeen = 0, failedOnce = false;
+const cfg = () => [
+  { id: "model", category: "model", type: "select", currentValue: "m1", options: [{ value: "m1", name: "M1" }] },
+  { id: "mode", category: "mode", type: "select", currentValue: mode, options: [{ value: "default" }, { value: "accept-edits" }, { value: "plan" }] },
+];
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (!Object.prototype.hasOwnProperty.call(msg, "id")) return;
+  const reply = (r) => send({ jsonrpc: "2.0", id: msg.id, result: r });
+  const fail = (message) => send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message } });
+  if (msg.method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {} });
+  else if (msg.method === "session/new") { sid = "s1"; reply({ sessionId: sid, configOptions: cfg() }); }
+  else if (msg.method === "session/set_config_option") {
+    if (promptsSeen === 1 && !failedOnce) {
+      failedOnce = true;
+      setTimeout(() => fail("ENOENT: /Users/author/paper/main.tex not readable"), 250);
+    } else {
+      if (msg.params.configId === "mode") mode = msg.params.value;
+      reply({ configOptions: cfg() });
+    }
+  } else if (msg.method === "session/prompt") {
+    promptsSeen++;
+    const text = (msg.params.prompt || []).map((b) => b.text || "").join("");
+    if (text.includes("OAUTH_ERR")) {
+      fail("OAuth token expired");
+      return;
+    }
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ECHO:" + text } } } });
+    reply({ stopReason: "end_turn" });
+  } else reply({});
+});
+`,
+    { mode: 0o755 }
+  );
+  const adapter = new AcpAdapter(AGY);
+  const events: Record<string, unknown>[] = [];
+  const responses: Record<string, unknown>[] = [];
+  const host: AdapterHost = {
+    emit(event) {
+      events.push(event);
+    },
+    respond(command, success, data, error, id) {
+      responses.push({ command, success, data, error, id });
+    },
+  };
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { ...process.env, HOME: dir, USERPROFILE: dir, AGY_PATH: binary } });
+    // First prompt opens the session (modeCalls=1 succeeds).
+    await adapter.handleCommand({ type: "prompt", id: "p0", message: "ZERO" }, host);
+    await waitUntil("p0 ends", () => events.filter((e) => e.type === "agent_end").length === 1);
+
+    // Second prompt fails in forceMode with a path containing "author" while p2 queues behind it.
+    const p1 = adapter.handleCommand({ type: "prompt", id: "p1", message: "FIRST" }, host);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const p2 = adapter.handleCommand({ type: "prompt", id: "p2", message: "SECOND" }, host);
+    await Promise.all([p1, p2]);
+    assert.equal(response(responses, "p1").success, false);
+    assert.equal(adapter.unavailableReason, null, "R15M-81: 'author' path must not mark agy signed out");
+    assert.deepEqual(response(responses, "p2").data, { queued: true });
+
+    // R15M-37: p2 must drain on its own right after p1's startTurn failure, before a later p3.
+    await waitUntil("p2 drains after p1 start failure", () => events.filter((e) => e.type === "agent_end").length === 2);
+    await adapter.handleCommand({ type: "prompt", id: "p3", message: "THIRD" }, host);
+    await waitUntil("p3 ends", () => events.filter((e) => e.type === "agent_end").length === 3);
+
+    const texts = events
+      .filter((e) => e.type === "message_end")
+      .map((e) => (((e.message as Record<string, unknown>)?.content as { text?: string }[])?.[0]?.text ?? ""));
+    assert.deepEqual(texts.slice(1), ["ECHO:SECOND", "ECHO:THIRD"]);
+
+    // R15M-81: real OAuth error still maps to signed_out.
+    await adapter.handleCommand({ type: "prompt", id: "p4", message: "OAUTH_ERR" }, host);
+    await waitUntil("p4 ends", () => events.filter((e) => e.type === "agent_end").length === 4);
+    const lastEnd = events.filter((e) => e.type === "agent_end").at(-1);
+    assert.equal(lastEnd?.code, "signed_out");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

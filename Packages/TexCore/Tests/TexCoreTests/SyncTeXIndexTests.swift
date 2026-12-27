@@ -300,4 +300,172 @@ final class SyncTeXIndexTests: XCTestCase {
             XCTAssertNotNil(index.edit(page: 1, x: 150, y: 150, outputLabel: "\(stem).pdf"), stem)
         }
     }
+
+    /// R15L-01: Budget-exceeded refusals must be distinguishable from missing
+    /// or unreadable files so callers can refuse CLI fallback.
+    func testOpenStatusDistinguishesBudgetExceededFromFailed() throws {
+        var repository = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { repository.deleteLastPathComponent() }
+        let cyclicPDF = repository.appendingPathComponent("Fixtures/synctex/corrupt/cyclic-form-ref/main.pdf")
+        guard case .budgetExceeded = SyncTeXIndex.open(outputURL: cyclicPDF) else {
+            return XCTFail("Expected .budgetExceeded for cyclic-form-ref")
+        }
+
+        let missingPDF = FileManager.default.temporaryDirectory
+            .appendingPathComponent("missing-\(UUID().uuidString)/main.pdf")
+        guard case .failed = SyncTeXIndex.open(outputURL: missingPDF) else {
+            return XCTFail("Expected .failed for missing file")
+        }
+    }
+
+    /// R15M-44: Valid repetitive documents that compress beyond 16x (e.g. 60-90x)
+    /// must open in-process within BUDGET_MAX.
+    func testHighCompressionRepetitiveSyncTeXOpensInProcess() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("synctex-ratio-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var content = """
+            SyncTeX Version:1
+            Input:1:./main.tex
+            Output:pdf
+            Magnification:1000
+            Unit:1
+            X Offset:0
+            Y Offset:0
+            Content:
+            !100
+            {1
+            [1,1:4736286,4736286:26607616,39321600,0
+            """
+        content += "\n"
+        // Vary coordinates every 20 cells (like a repetitive table) so gzip ratio
+        // sits around 40-80x (above the old 16x cap, below the 128x read cap).
+        for rowIndex in 0..<30_000 {
+            let group = rowIndex / 20
+            let v = 4_736_286 + group * 100
+            let line = 10 + (group % 90)
+            content += "(1,\(line):4736286,\(v):26607616,655360,0\nx1,\(line):4736286,\(v)\n)\n"
+        }
+        content += "]\n}\n!10\nPostamble:\nCount:30000\n!10\nPost scriptum:\n"
+
+        let rawData = Data(content.utf8)
+        let cli = Process()
+        cli.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        cli.arguments = ["gzip", "-c"]
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        cli.standardInput = stdinPipe
+        cli.standardOutput = stdoutPipe
+        try cli.run()
+        DispatchQueue.global().async {
+            stdinPipe.fileHandleForWriting.write(rawData)
+            try? stdinPipe.fileHandleForWriting.close()
+        }
+        let gzData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        cli.waitUntilExit()
+        XCTAssertEqual(cli.terminationStatus, 0)
+        XCTAssertGreaterThan(rawData.count / max(1, gzData.count), 32, "fixture should compress >32x")
+
+        let pdf = tempDir.appendingPathComponent("table.pdf")
+        try Data("%PDF-1.4\n".utf8).write(to: pdf)
+        try gzData.write(to: tempDir.appendingPathComponent("table.synctex.gz"))
+
+        guard case .opened(let index) = SyncTeXIndex.open(outputURL: pdf) else {
+            return XCTFail("Expected repetitive high-ratio .synctex.gz to open in-process")
+        }
+        XCTAssertTrue(index.inputLines.contains("./main.tex"))
+    }
+
+    /// R15M-01: Deeply nested boxes must not overflow the stack during inverse queries.
+    func testDeeplyNestedBoxesDoNotOverflowStackOnInverseQuery() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("synctex-depth-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let depth = 25_000
+        var content = """
+            SyncTeX Version:1
+            Input:1:./main.tex
+            Output:pdf
+            Magnification:1000
+            Unit:1
+            X Offset:0
+            Y Offset:0
+            Content:
+            !100
+            {1
+            """
+        content += "\n"
+        content += String(repeating: "[1,1:100,100:500,500,0\n", count: depth)
+        content += "x1,1:100,100\n"
+        content += String(repeating: "]\n", count: depth)
+        content += "}\n!10\nPostamble:\nCount:1\n!10\nPost scriptum:\n"
+
+        let pdf = tempDir.appendingPathComponent("deep.pdf")
+        try Data("%PDF-1.4\n".utf8).write(to: pdf)
+        try Data(content.utf8).write(to: tempDir.appendingPathComponent("deep.synctex"))
+
+        let index = try XCTUnwrap(SyncTeXIndex(outputURL: pdf))
+        let result = index.edit(page: 1, x: 1, y: 1, outputLabel: "deep.pdf")
+        XCTAssertNotNil(result)
+    }
+
+    /// R15M-46: An empty or older plain `.synctex` must not mask a valid `.synctex.gz`.
+    func testEmptyOrOlderPlainSyncTeXDoesNotMaskValidGzip() throws {
+        var repository = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { repository.deleteLastPathComponent() }
+        let gzFixture = try Data(contentsOf: repository.appendingPathComponent("Fixtures/synctex/corpus/math-tables/main.synctex.gz"))
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("synctex-mask-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pdf = tempDir.appendingPathComponent("main.pdf")
+        let plain = tempDir.appendingPathComponent("main.synctex")
+        let gz = tempDir.appendingPathComponent("main.synctex.gz")
+        try Data("%PDF-1.4\n".utf8).write(to: pdf)
+        try gzFixture.write(to: gz)
+
+        // Case 1: 0-byte plain .synctex beside valid .synctex.gz.
+        try Data().write(to: plain)
+        XCTAssertEqual(SyncTeXIndex.companionURL(for: pdf), gz)
+        let openedOverEmpty = try XCTUnwrap(SyncTeXIndex(outputURL: pdf))
+        XCTAssertTrue(openedOverEmpty.inputLines.contains("Input:"))
+
+        // Case 2: Valid but older plain .synctex beside newer valid .synctex.gz.
+        let plainText = """
+            SyncTeX Version:1
+            Input:1:./old.tex
+            Output:pdf
+            Magnification:1000
+            Unit:1
+            X Offset:0
+            Y Offset:0
+            Content:
+            !10
+            {1
+            }
+            !10
+            Postamble:
+            Count:0
+            !10
+            Post scriptum:
+            """
+        try Data(plainText.utf8).write(to: plain)
+        let olderDate = Date().addingTimeInterval(-60)
+        let newerDate = Date()
+        try FileManager.default.setAttributes([.modificationDate: olderDate], ofItemAtPath: plain.path)
+        try FileManager.default.setAttributes([.modificationDate: newerDate], ofItemAtPath: gz.path)
+
+        XCTAssertEqual(SyncTeXIndex.companionURL(for: pdf), gz)
+        let openedOverOlder = try XCTUnwrap(SyncTeXIndex(outputURL: pdf))
+        XCTAssertFalse(openedOverOlder.inputLines.contains("./old.tex"))
+
+        // Case 3: Newer valid plain .synctex wins over older .synctex.gz.
+        try FileManager.default.setAttributes([.modificationDate: newerDate.addingTimeInterval(10)], ofItemAtPath: plain.path)
+        XCTAssertEqual(SyncTeXIndex.companionURL(for: pdf), plain)
+        let openedPlain = try XCTUnwrap(SyncTeXIndex(outputURL: pdf))
+        XCTAssertTrue(openedPlain.inputLines.contains("./old.tex"))
+    }
 }

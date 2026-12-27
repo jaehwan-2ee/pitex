@@ -621,16 +621,19 @@ enum LanguageParser {
                     || ["include", "input", "subfile", "label", "bibitem", "begin", "bibliography", "addbibresource"]
                         .contains(command) else {
                 if inactive == nil, opensConditional(bytes, name: nameStart..<index) {
-                    if let bodyStart = alwaysFalseBodyStart(bytes, command: command, after: index),
-                       !readsInactive, let end = inactiveEnd(bytes, from: bodyStart) {
-                        if end > bodyStart {
-                            result.inactiveBranches.append(bodyStart..<end)
+                    let staticResult = staticConditional(bytes, command: command, after: index)
+                    if let staticResult, !staticResult.truth,
+                       !readsInactive, let end = inactiveEnd(bytes, from: staticResult.bodyStart) {
+                        if end > staticResult.bodyStart {
+                            result.inactiveBranches.append(staticResult.bodyStart..<end)
                             inactive = (end, result, verbatimNames, printedLabels)
                             result = Parsed()
                         }
-                        index = bodyStart
+                        index = staticResult.bodyStart
+                    } else if let staticResult, staticResult.truth {
+                        index = staticResult.bodyStart
                     }
-                    conditionals.append(([], index, isTrue: command == "iftrue"))
+                    conditionals.append(([], index, isTrue: staticResult?.truth == true))
                 } else if inactive == nil, ["else", "or", "fi"].contains(command), let last = conditionals.indices.last {
                     let start = conditionals[last].start
                     conditionals[last].branches.append(try SourceRange(utf8Offset: start, utf8Length: commandStart - start))
@@ -734,15 +737,27 @@ enum LanguageParser {
                 result.bibliographyResources += keys
             case "begin":
                 let isVerbatim = verbatimNames.contains(value)
-                let marker = isVerbatim ? Array(("\\end{" + value + "}").utf8) : []
-                let end = isVerbatim ? find(marker, in: bytes, from: index) : nil
+                let endRange = isVerbatim ? TeXSourceScan.verbatimEnd(bytes, name: value, from: index) : nil
                 // The options are scanned on: they may hold a `\ref`, and an equation may start with a lone `[`.
                 if !printedLabels.contains(value) {
-                    let optionLimit = isVerbatim ? (end ?? TeXSourceScan.contentEnd(bytes, from: index)) : bytes.count
+                    let optionLimit: Int
+                    if isVerbatim {
+                        if let endRange {
+                            optionLimit = endRange.lowerBound
+                        } else {
+                            var probe = index
+                            while probe < bytes.count, bytes[probe] == 32 || bytes[probe] == 9 { probe += 1 }
+                            optionLimit = probe < bytes.count && bytes[probe] == 91
+                                ? skipOptionalArguments(after: probe, bytes: bytes)
+                                : TeXSourceScan.contentEnd(bytes, from: index)
+                        }
+                    } else {
+                        optionLimit = bytes.count
+                    }
                     try collectOptionLabels(bytes, from: index, to: optionLimit, into: &result)
                 }
                 if isVerbatim {
-                    index = end.map { $0 + marker.count } ?? bytes.count
+                    index = endRange?.upperBound ?? bytes.count
                 }
             default: break
             }
@@ -775,7 +790,7 @@ enum LanguageParser {
             let closing: UInt8 = opening == 123 ? 125 : 41
             index += 1
             if ["comment", "preamble", "string"].contains(type) {
-                index = balancedEnd(bytes, from: index, opening: opening, closing: closing) ?? bytes.count
+                index = balancedEnd(bytes, from: index, opening: opening, closing: closing, allowQuotes: type != "comment") ?? bytes.count
                 continue
             }
             let keyStart = index
@@ -938,22 +953,60 @@ enum LanguageParser {
         return !isOperand(bytes, at: name.lowerBound - 1)
     }
 
-    /// Start of the skipped body for `\iffalse` and always-false `\if0` forms
-    /// (such as `\if0 `, `\if0\n`, `\if01`, `\if0{`); nil for `\if00`,
-    /// `\if0\macro`, or any other conditional.
-    private static func alwaysFalseBodyStart(_ bytes: [UInt8], command: String, after index: Int) -> Int? {
-        if command == "iffalse" { return index }
-        guard command == "if" else { return nil }
-        var cursor = index
-        while cursor < bytes.count, bytes[cursor] == 32 || bytes[cursor] == 9 { cursor += 1 }
-        guard cursor < bytes.count, bytes[cursor] == 48 else { return nil }
-        let afterZero = cursor + 1
-        guard afterZero < bytes.count else { return nil }
-        let next = bytes[afterZero]
-        if isWhitespace(next) || (49...57).contains(next) || isLetter(next) || next == 123 {
-            return afterZero
+    /// Evaluates statically known TeX conditionals: `\iffalse`, `\iftrue`,
+    /// `\if0…` / `\if11` / `\if00`, and literal integer `\ifnum` (`0=1`, `1=1`,
+    /// `1<2`, …). Returns `(truth, bodyStart)` or `nil` when dynamic.
+    private static func staticConditional(_ bytes: [UInt8], command: String, after index: Int) -> (truth: Bool, bodyStart: Int)? {
+        if command == "iffalse" { return (false, index) }
+        if command == "iftrue" { return (true, index) }
+        if command == "if" {
+            var cursor = index
+            while cursor < bytes.count, bytes[cursor] == 32 || bytes[cursor] == 9 { cursor += 1 }
+            guard cursor < bytes.count else { return nil }
+            let first = bytes[cursor]
+            let afterFirst = cursor + 1
+            guard afterFirst < bytes.count else { return nil }
+            let next = bytes[afterFirst]
+            if first == 48 {
+                if next == 48 { return (true, afterFirst + 1) }
+                if isWhitespace(next) || (49...57).contains(next) || isLetter(next) || next == 123 {
+                    return (false, afterFirst)
+                }
+            } else if first == 49, next == 49 {
+                return (true, afterFirst + 1)
+            }
+            return nil
         }
-        return nil
+        guard command == "ifnum" else { return nil }
+        var cursor = index
+        func skipSpaces() {
+            while cursor < bytes.count, bytes[cursor] == 32 || bytes[cursor] == 9 { cursor += 1 }
+        }
+        func readInt() -> Int? {
+            skipSpaces()
+            var negative = false
+            if cursor < bytes.count, bytes[cursor] == 45 { negative = true; cursor += 1 }
+            let start = cursor
+            var value = 0
+            while cursor < bytes.count, (48...57).contains(bytes[cursor]) {
+                let digit = Int(bytes[cursor] - 48)
+                guard value <= (Int.max - digit) / 10 else { return nil }
+                value = value * 10 + digit
+                cursor += 1
+            }
+            guard cursor > start else { return nil }
+            return negative ? -value : value
+        }
+        guard let lhs = readInt() else { return nil }
+        skipSpaces()
+        guard cursor < bytes.count, [60, 61, 62].contains(bytes[cursor]) else { return nil }
+        let op = bytes[cursor]
+        cursor += 1
+        guard let rhs = readInt() else { return nil }
+        if cursor < bytes.count, bytes[cursor] == 35 { return nil } // `#1` macro parameter
+        if cursor < bytes.count, bytes[cursor] == 32 || bytes[cursor] == 9 { cursor += 1 }
+        let truth = op == 61 ? lhs == rhs : op == 60 ? lhs < rhs : lhs > rhs
+        return (truth, cursor)
     }
 
     /// Whether the control word at `start` is only named there, not run:
@@ -1183,7 +1236,9 @@ enum LanguageParser {
         return nil
     }
 
-    private static func balancedEnd(_ bytes: [UInt8], from start: Int, opening: UInt8, closing: UInt8) -> Int? {
+    private static func balancedEnd(
+        _ bytes: [UInt8], from start: Int, opening: UInt8, closing: UInt8, allowQuotes: Bool = true
+    ) -> Int? {
         let braceDelimited = opening == 123
         let baseBraceDepth = braceDelimited ? 1 : 0
         var braceDepth = baseBraceDepth
@@ -1193,7 +1248,7 @@ enum LanguageParser {
         while index < bytes.count {
             let byte = bytes[index]
             if byte == 92 { index += min(2, bytes.count - index); continue }
-            if byte == 34, braceDepth == baseBraceDepth {
+            if allowQuotes, byte == 34, braceDepth == baseBraceDepth {
                 quoted.toggle()
                 index += 1
                 continue
@@ -1205,8 +1260,12 @@ enum LanguageParser {
             if byte == 123 {
                 braceDepth += 1
             } else if byte == 125 {
-                if braceDepth > 0 { braceDepth -= 1 }
-                if braceDelimited, braceDepth == 0, !quoted { return index + 1 }
+                if quoted {
+                    if braceDepth > baseBraceDepth { braceDepth -= 1 }
+                } else {
+                    if braceDepth > 0 { braceDepth -= 1 }
+                    if braceDelimited, braceDepth == 0 { return index + 1 }
+                }
             } else if !braceDelimited, !quoted, braceDepth == 0 {
                 if byte == opening {
                     parenDepth += 1

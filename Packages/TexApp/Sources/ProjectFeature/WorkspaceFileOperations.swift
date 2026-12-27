@@ -373,9 +373,6 @@ public enum TeXReferenceUpdater {
 
     private static let verbatimEnvironments: Set<String> = TeXSourceScan.verbatimEnvironments
 
-    private static let documentClassRegex = try? NSRegularExpression(
-        pattern: #"\\documentclass(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#
-    )
     private static let graphicspathRegex = try? NSRegularExpression(
         pattern: #"\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}"#
     )
@@ -708,17 +705,32 @@ public enum TeXReferenceUpdater {
                 }
                 let dotSlash = current.hasPrefix("./")
                 var names = choices.map { formatReplacement($0, relativeTo: baseAfter, dotSlash: dotSlash) }
-                if choices.isEmpty, kind == .graphics,
-                   let found = file.range(of: "/" + current, options: caseInsensitive ? [.backwards, .caseInsensitive] : .backwards),
-                   case let added = file[found.upperBound...], added.isEmpty || (added.hasPrefix(".") && !added.contains("/")),
-                   case let folder = String(file[..<found.lowerBound]), moved(folder, by: move, folding: caseInsensitive) == nil {
-                    // Found through a `\graphicspath` folder: the new name from that folder, which is right
-                    // for every document with the entry. It may leave the folder (`../img/plot`, R12M-27).
-                    // shortcut: TeX then goes through the folder, and git keeps no empty one; name the file
-                    // from the main document's folder if the last figure leaves.
-                    let renamed = WorkspacePathRules.relativePath(fromDirectory: folder, to: after[0])
-                    if !added.isEmpty, renamed.lowercased().hasSuffix(added.lowercased()) { names.append(String(renamed.dropLast(added.count))) }
-                    names.append(renamed)
+                if choices.isEmpty, kind == .graphics {
+                    var needle = current
+                    while needle.hasPrefix("./") { needle.removeFirst(2) }
+                    if !needle.isEmpty {
+                        let match: (folder: String, added: Substring)?
+                        if let found = file.range(of: "/" + needle, options: caseInsensitive ? [.backwards, .caseInsensitive] : .backwards) {
+                            match = (String(file[..<found.lowerBound]), file[found.upperBound...])
+                        } else if folded(file).hasPrefix(folded(needle)) {
+                            match = ("", file.dropFirst(needle.count))
+                        } else {
+                            match = nil
+                        }
+                        if let match,
+                           match.added.isEmpty || (match.added.hasPrefix(".") && !match.added.contains("/")),
+                           match.folder.isEmpty || moved(match.folder, by: move, folding: caseInsensitive) == nil {
+                            // Found through a `\graphicspath` folder: the new name from that folder, which is right
+                            // for every document with the entry. It may leave the folder (`../img/plot`, R12M-27).
+                            // shortcut: TeX then goes through the folder, and git keeps no empty one; name the file
+                            // from the main document's folder if the last figure leaves.
+                            let renamed = formatReplacement(after[0], relativeTo: match.folder, dotSlash: dotSlash)
+                            if !match.added.isEmpty, renamed.lowercased().hasSuffix(match.added.lowercased()) {
+                                names.append(String(renamed.dropLast(match.added.count)))
+                            }
+                            names.append(renamed)
+                        }
+                    }
                 }
                 if let next = names.first(where: { reads($0, kind, before: step + 1, baseDir: baseAfter, paths: paths) == after }) {
                     current = next
@@ -818,7 +830,7 @@ public enum TeXReferenceUpdater {
         var unwritable: [String] = []
         var ambiguous: [String] = []
         for filePath in files.keys.sorted() {
-            guard !isDisplaced(filePath, by: moves) else { continue }
+            guard !isDisplaced(filePath, by: moves, caseInsensitive: caseInsensitive) else { continue }
             guard let text = files[filePath], let owners = ownerMap[filePath], let first = owners.first else { continue }
             let ownersDirs = owners.map { baseDirsThroughMoves(rootFile: $0.root, rootDir: buildRootDirectory) }
             let baseDirs = ownersDirs[0]
@@ -893,17 +905,43 @@ public enum TeXReferenceUpdater {
     /// True when `filePath` is overwritten by one of `moves` without moving away first.
     private static func isDisplaced(
         _ filePath: String,
-        by moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
+        by moves: [(oldPath: String, newPath: String, isDirectory: Bool)],
+        caseInsensitive: Bool
     ) -> Bool {
         var current = filePath
         for move in moves {
-            if let next = moved(current, by: move, folding: false) {
+            if let next = moved(current, by: move, folding: caseInsensitive) {
                 current = next
-            } else if current == move.newPath || (move.isDirectory && current.hasPrefix(move.newPath + "/")) {
+            } else if WorkspacePathRules.isPath(current, coveredBy: [move.newPath], caseInsensitive: caseInsensitive) {
                 return true
             }
         }
         return false
+    }
+
+    private static func firstDocumentClass(in stripped: String) -> String? {
+        let bytes = Array(stripped.utf8)
+        let needle: [UInt8] = Array("\\documentclass".utf8)
+        var i = 0
+        while i + needle.count <= bytes.count {
+            if bytes[i] == 92 {
+                if bytes[i..<(i + needle.count)].elementsEqual(needle) {
+                    let after = i + needle.count
+                    if after >= bytes.count || !isLetter(bytes[after]) {
+                        let groupStart = skipOptionalArguments(after: after, bytes: bytes)
+                        let trimmedStart = skipWhitespaceAndComments(after: groupStart, bytes: bytes)
+                        if let group = parseGroup(after: trimmedStart, bytes: bytes) {
+                            return String(decoding: bytes[group.contentStart..<group.contentEnd], as: UTF8.self)
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                }
+                i += 2
+                continue
+            }
+            i += 1
+        }
+        return nil
     }
 
     /// A shared chapter may inherit a different graphics path in each paper.
@@ -931,11 +969,8 @@ public enum TeXReferenceUpdater {
             }
             let stripped = graphics[path]?.source ?? blankingNonCode(text)
             strippedByFile[path] = stripped
-            if let match = documentClassRegex?.firstMatch(in: stripped, range: NSRange(location: 0, length: (stripped as NSString).length)) {
-                let cls = (stripped as NSString).substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if cls != "subfiles" {
-                    standaloneRoots.insert(path)
-                }
+            if let cls = firstDocumentClass(in: stripped), cls != "subfiles" {
+                standaloneRoots.insert(path)
             }
         }
 
@@ -949,7 +984,7 @@ public enum TeXReferenceUpdater {
             rootsToTrace.append(root)
         }
         let includeRegex = try? NSRegularExpression(
-            pattern: #"\\(?:input|include|subfile)\*?\s*\{([^}]+)\}|\\input(?:[ \t]+(?:\r\n|\r|\n)?[ \t]*|(?:\r\n|\r|\n)[ \t]*)((?:"[^"\r\n]*"|[^\s{}%\\"])+)"#
+            pattern: #"\\(?:input|include|subfile)\*?\s*\{([^}]+)\}|\\((?:sub)?(?:import|includefrom|inputfrom))\*?\s*\{([^}]*)\}\s*\{([^}]+)\}|\\input(?:[ \t]+(?:\r\n|\r|\n)(?:[ \t]+(?:\r\n|\r|\n))*[ \t]*|[ \t]+|(?:\r\n|\r|\n)(?:[ \t]+(?:\r\n|\r|\n))*[ \t]*)((?:"[^"\r\n]*"|[^\s{}%\\"])+)"#
         )
         for root in rootsToTrace {
             let rootDir = WorkspacePathRules.parentDirectory(of: root)
@@ -960,18 +995,30 @@ public enum TeXReferenceUpdater {
                 guard let stripped = strippedByFile[current] else { continue }
                 let ns = stripped as NSString
                 for match in includeRegex?.matches(in: stripped, range: NSRange(location: 0, length: ns.length)) ?? [] {
+                    let target: String
+                    let searchDir: String
                     if match.range(at: 2).location != NSNotFound {
-                        let afterMatch = NSMaxRange(match.range)
-                        if afterMatch < ns.length, ns.character(at: afterMatch) == 92 { // \
-                            var wordEnd = afterMatch + 1
-                            while wordEnd < ns.length, isLetter(ns.character(at: wordEnd)) { wordEnd += 1 }
-                            let control = ns.substring(with: NSRange(location: afterMatch + 1, length: wordEnd - (afterMatch + 1)))
-                            guard ["relax", "par", "end", "input"].contains(control) else { continue }
+                        let cmd = ns.substring(with: match.range(at: 2))
+                        let dir = ns.substring(with: match.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let file = ns.substring(with: match.range(at: 4)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let prefix = dir.isEmpty || dir.hasSuffix("/") ? dir : dir + "/"
+                        target = prefix + file
+                        searchDir = cmd.hasPrefix("sub") ? WorkspacePathRules.parentDirectory(of: current) : rootDir
+                    } else {
+                        if match.range(at: 5).location != NSNotFound {
+                            let afterMatch = NSMaxRange(match.range)
+                            if afterMatch < ns.length, ns.character(at: afterMatch) == 92 { // \
+                                var wordEnd = afterMatch + 1
+                                while wordEnd < ns.length, isLetter(ns.character(at: wordEnd)) { wordEnd += 1 }
+                                let control = ns.substring(with: NSRange(location: afterMatch + 1, length: wordEnd - (afterMatch + 1)))
+                                guard ["relax", "par", "end", "input"].contains(control) else { continue }
+                            }
                         }
+                        let name = match.range(at: 1).location == NSNotFound ? match.range(at: 5) : match.range(at: 1)
+                        target = ns.substring(with: name).trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\"", with: "")
+                        searchDir = rootDir
                     }
-                    let name = match.range(at: 1).location == NSNotFound ? match.range(at: 2) : match.range(at: 1)
-                    let target = ns.substring(with: name).trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\"", with: "")
-                    for candidate in TeXLookupOrder.inputCandidates(target, mainDirectory: rootDir).map(spelled) where files[candidate] != nil {
+                    for candidate in TeXLookupOrder.inputCandidates(target, mainDirectory: searchDir).map(spelled) where files[candidate] != nil {
                         let paths: [String]? = switch graphics[current]?.state(at: match.range.location) ?? .inherited {
                         case .inherited: inherited
                         case let .declared(list): list
@@ -1244,24 +1291,23 @@ public enum TeXReferenceUpdater {
 
             let contentStart = group.contentStart
             let contentEnd = group.contentEnd
-            let rawContent = String(decoding: bytes[contentStart..<contentEnd], as: UTF8.self)
 
             switch kind {
             case .bibliographyList, .texIncludeList, .package:
                 var tokenStart = contentStart
                 var cursor = contentStart
                 while cursor <= contentEnd {
+                    if cursor < contentEnd, bytes[cursor] == 92 {
+                        cursor = min(cursor + 2, contentEnd)
+                        continue
+                    }
                     if cursor < contentEnd, bytes[cursor] == 37 {
                         cursor = min(TeXSourceScan.contentEnd(bytes, from: cursor), contentEnd)
                         cursor = min(cursor + TeXSourceScan.lineBreakLength(bytes, at: cursor), contentEnd)
                         continue
                     }
                     if cursor == contentEnd || bytes[cursor] == 44 {
-                        let trimStart = min(skipWhitespaceAndComments(after: tokenStart, bytes: bytes), cursor)
-                        var trimEnd = cursor
-                        if let pct = bytes[trimStart..<trimEnd].firstIndex(of: 37) { trimEnd = pct }
-                        while trimEnd > trimStart, isWhitespace(bytes[trimEnd - 1]) { trimEnd -= 1 }
-                        if trimStart < trimEnd {
+                        if let (trimStart, trimEnd) = trimTeXArgument(from: tokenStart, to: cursor, bytes: bytes) {
                             let target = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
                             if !target.contains("\\"), let replacement = rewrite(target, kind, nameStart - 1), replacement != target {
                                 appendEdit(start: trimStart, end: trimEnd, oldTarget: target, newTarget: replacement, at: commandLine)
@@ -1279,11 +1325,7 @@ public enum TeXReferenceUpdater {
                     guard cursor < contentEnd, bytes[cursor] == 123,
                           let inner = parseGroup(after: cursor, bytes: bytes),
                           inner.end <= contentEnd else { break }
-                    var trimStart = inner.contentStart
-                    var trimEnd = inner.contentEnd
-                    while trimStart < trimEnd, isWhitespace(bytes[trimStart]) { trimStart += 1 }
-                    while trimEnd > trimStart, isWhitespace(bytes[trimEnd - 1]) { trimEnd -= 1 }
-                    if trimStart < trimEnd {
+                    if let (trimStart, trimEnd) = trimTeXArgument(from: inner.contentStart, to: inner.contentEnd, bytes: bytes) {
                         let entry = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
                         if !entry.contains("\\"), let replacement = rewriteDirectory(entry), replacement != entry {
                             appendEdit(start: trimStart, end: trimEnd, oldTarget: entry, newTarget: replacement, at: commandLine)
@@ -1294,39 +1336,39 @@ public enum TeXReferenceUpdater {
 
             case let .importPair(isRelative):
                 guard let secondGroup = parseGroup(after: group.end, bytes: bytes) else { continue }
-                var dirStart = contentStart
-                var dirEnd = contentEnd
-                while dirStart < dirEnd, isWhitespace(bytes[dirStart]) { dirStart += 1 }
-                while dirEnd > dirStart, isWhitespace(bytes[dirEnd - 1]) { dirEnd -= 1 }
-                var fileStart = secondGroup.contentStart
-                var fileEnd = secondGroup.contentEnd
-                while fileStart < fileEnd, isWhitespace(bytes[fileStart]) { fileStart += 1 }
-                while fileEnd > fileStart, isWhitespace(bytes[fileEnd - 1]) { fileEnd -= 1 }
-                let dirEntry = String(decoding: bytes[dirStart..<dirEnd], as: UTF8.self)
-                let fileEntry = String(decoding: bytes[fileStart..<fileEnd], as: UTF8.self)
+                let dirSpan: (start: Int, end: Int)?
+                if skipWhitespaceAndComments(after: contentStart, bytes: bytes) >= contentEnd {
+                    dirSpan = (contentStart, contentStart)
+                } else {
+                    dirSpan = trimTeXArgument(from: contentStart, to: contentEnd, bytes: bytes)
+                }
+                guard let dirSpan,
+                      let fileSpan = trimTeXArgument(from: secondGroup.contentStart, to: secondGroup.contentEnd, bytes: bytes) else {
+                    continue
+                }
+                let dirEntry = String(decoding: bytes[dirSpan.start..<dirSpan.end], as: UTF8.self)
+                let fileEntry = String(decoding: bytes[fileSpan.start..<fileSpan.end], as: UTF8.self)
                 if !dirEntry.contains("\\"), !fileEntry.contains("\\") {
                     let rewritten = rewriteImport(dirEntry, fileEntry, isRelative)
                     if let newDir = rewritten.dir, newDir != dirEntry {
-                        appendEdit(start: dirStart, end: dirEnd, oldTarget: dirEntry, newTarget: newDir, at: commandLine)
+                        appendEdit(start: dirSpan.start, end: dirSpan.end, oldTarget: dirEntry, newTarget: newDir, at: commandLine)
                     }
                     if let newFile = rewritten.file, newFile != fileEntry {
-                        appendEdit(start: fileStart, end: fileEnd, oldTarget: fileEntry, newTarget: newFile, at: commandLine)
+                        appendEdit(start: fileSpan.start, end: fileSpan.end, oldTarget: fileEntry, newTarget: newFile, at: commandLine)
                     }
                 }
 
             case .texInclude, .graphics, .bibResource, .directFile, .unspacedFile, .csvTable, .pdfInclude, .mintedFile, .svg,
                  .documentClass, .bibliographyStyle:
-                var trimStart = contentStart
-                var trimEnd = contentEnd
-                while trimStart < trimEnd, isWhitespace(bytes[trimStart]) { trimStart += 1 }
-                while trimEnd > trimStart, isWhitespace(bytes[trimEnd - 1]) { trimEnd -= 1 }
+                guard var (trimStart, trimEnd) = trimTeXArgument(from: contentStart, to: contentEnd, bytes: bytes) else { continue }
                 // `\input{"my file"}`: TeX reads the name between the quotes.
                 if trimEnd - trimStart >= 2, bytes[trimStart] == 34, bytes[trimEnd - 1] == 34 {
                     trimStart += 1
                     trimEnd -= 1
                 }
-                if trimStart < trimEnd, !rawContent.contains("\\") {
+                if trimStart < trimEnd {
                     let target = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
+                    guard !target.contains("\\") else { continue }
                     if kind == .graphics, let (stem, rest) = bracedStem(target) {
                         if let replacement = rewrite(stem + rest, kind, nameStart - 1) {
                             let end = rest.isEmpty ? replacement.endIndex : replacement.lastIndex(of: ".") ?? replacement.endIndex
@@ -1413,6 +1455,38 @@ public enum TeXReferenceUpdater {
             nextLine = true
         }
         return cursor
+    }
+
+    /// Trims leading and trailing ASCII whitespace and `%` comments inside
+    /// `start..<end`. Returns `nil` when empty or when a `%` comment joins
+    /// tokens across lines (e.g. `refs%\n2`), leaving comment-joined names
+    /// untouched. Escaped `\%` is skipped as part of the token.
+    private static func trimTeXArgument(from start: Int, to end: Int, bytes: [UInt8]) -> (start: Int, end: Int)? {
+        let trimStart = min(skipWhitespaceAndComments(after: start, bytes: bytes), end)
+        guard trimStart < end else { return nil }
+        var scan = trimStart
+        var pct: Int?
+        while scan < end {
+            if bytes[scan] == 92 {
+                scan = min(scan + 2, end)
+                continue
+            }
+            if bytes[scan] == 37 {
+                pct = scan
+                break
+            }
+            scan += 1
+        }
+        var trimEnd: Int
+        if let pct {
+            guard skipWhitespaceAndComments(after: pct, bytes: bytes) >= end else { return nil }
+            trimEnd = pct
+        } else {
+            trimEnd = end
+        }
+        while trimEnd > trimStart, isWhitespace(bytes[trimEnd - 1]) { trimEnd -= 1 }
+        guard trimStart < trimEnd else { return nil }
+        return (trimStart, trimEnd)
     }
 
     private static func skipWhitespaceAndComments(after start: Int, bytes: [UInt8]) -> Int {

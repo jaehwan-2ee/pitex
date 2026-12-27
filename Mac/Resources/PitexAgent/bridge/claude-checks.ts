@@ -2519,3 +2519,90 @@ test("R14M-49: CLAUDE_MISSING and CLI startup exit are not misreported as CLAUDE
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("R15M-07: abort() during openQuery cancels the pending prompt instead of running it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-r15m07-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const base = scriptedQuery(opened, "record");
+  let delayMs = 0;
+  const adapter = new ClaudeAdapter({
+    query: (args) => {
+      const handle = base(args);
+      if (delayMs > 0) {
+        const origModels = handle.supportedModels.bind(handle);
+        handle.supportedModels = async () => {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          return origModels();
+        };
+      }
+      return handle;
+    },
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const collected = collect();
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    delayMs = 120;
+    opened[0].query.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const p1 = adapter.handleCommand({ type: "prompt", id: "p1", message: "aborted while opening" }, collected.host);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const a1 = adapter.handleCommand({ type: "abort", id: "a1" }, collected.host);
+    await Promise.all([p1, a1]);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(collected.responses.find((item) => item.id === "p1")?.success, false);
+    assert.equal(opened.at(-1)?.query.received.length, 0);
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R15M-38: set_mode restores previous mode when CLI rejects setPermissionMode, while plan approval still succeeds", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-r15m38-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const base = scriptedQuery(opened, "record");
+  let rejectMode = false;
+  const adapter = new ClaudeAdapter({
+    query: (args) => {
+      const handle = base(args);
+      const origSet = handle.setPermissionMode.bind(handle);
+      handle.setPermissionMode = async (mode: string) => {
+        if (rejectMode) throw new Error("CLI rejected mode switch");
+        return origSet(mode);
+      };
+      return handle;
+    },
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const collected = collect();
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await adapter.handleCommand({ type: "set_mode", id: "m1", modeId: "acceptEdits" }, collected.host);
+    assert.equal(collected.responses.find((item) => item.id === "m1")?.success, true);
+
+    rejectMode = true;
+    const modeEventsBefore = collected.events.filter((e) => e.type === "mode_changed").length;
+    await adapter.handleCommand({ type: "set_mode", id: "m2", modeId: "default" }, collected.host);
+    assert.equal(collected.responses.find((item) => item.id === "m2")?.success, false);
+    assert.equal(collected.events.filter((e) => e.type === "mode_changed").length, modeEventsBefore);
+    await adapter.handleCommand({ type: "get_state", id: "st" }, collected.host);
+    assert.equal((collected.responses.find((item) => item.id === "st")?.data as { mode: { id: string } }).mode.id, "acceptEdits");
+
+    // Plan approval still succeeds even if setPermissionMode rejects.
+    const canUseTool = opened[0].options.canUseTool!;
+    const ac = new AbortController();
+    const ask = canUseTool("ExitPlanMode", { plan: "1. Do work" }, { signal: ac.signal, toolUseID: "plan-1" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await adapter.handleCommand({ type: "approval_response", id: "plan-1", actionId: "approve_plan", decision: "approve" }, collected.host);
+    const result = await ask;
+    assert.equal(result.behavior, "allow");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

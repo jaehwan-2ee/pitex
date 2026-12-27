@@ -1089,9 +1089,10 @@ extension WorkspaceModel {
                 }
             }
         }
+        discardedSessions = []
         for url in affected {
             guard await resolveConflictsBeforeClose(matching: url, insideFileOperation: insideFileOperation),
-                  await confirmLocalClose(matching: url, insideFileOperation: insideFileOperation) else {
+                  await confirmLocalClose(matching: url, insideFileOperation: insideFileOperation, resetDiscarded: false) else {
                 resumeAutosaves()
                 return false
             }
@@ -2084,7 +2085,15 @@ extension WorkspaceModel {
     // MARK: - Utilities
 
     private func affectedOpenDocuments(for relativePaths: [String], root: URL) -> [URL] {
-        openDocuments.filter { Self.isURL($0, coveredBy: relativePaths, root: root) }
+        var result = openDocuments.filter { Self.isURL($0, coveredBy: relativePaths, root: root) }
+        var seen = Set(result.map(\.standardizedFileURL))
+        for session in registeredSessions {
+            let url = root.appendingPathComponent(session.path.rawValue).standardizedFileURL
+            if Self.isURL(url, coveredBy: relativePaths, root: root), seen.insert(url).inserted {
+                result.append(url)
+            }
+        }
+        return result
     }
 
     private static func isURL(_ url: URL, coveredBy relativePaths: [String], root: URL) -> Bool {

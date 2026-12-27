@@ -46,9 +46,9 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, closeSync, existsSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, existsSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { promptImages, RECONNECTING_COMMANDS, SessionGate, statsFromUsage, type AdapterHost, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
@@ -96,7 +96,7 @@ import {
   writeSessionPrelude,
 } from "./session-index.ts";
 import { withoutTodoTools } from "./todos.ts";
-import { approvalProblem, bounded } from "./tool-detail.ts";
+import { approvalProblem, bounded, sanitizeOutbound } from "./tool-detail.ts";
 
 export const CLAUDE_MISSING =
   "Claude Code was not found. Install the official Claude Code CLI, then run `claude auth login`.";
@@ -712,10 +712,14 @@ export class ClaudeAdapter implements CliAdapter {
           host.respond("approval_response", true, {}, undefined, command.id);
           return;
         case "fork_session":
-          await this.fork(command, host);
+          await this.sessionGate.run(() => this.fork(command, host));
           return;
         case "rewind":
-          await this.rewind(command, host);
+          if (command.dryRun === true) {
+            await this.rewind(command, host);
+          } else {
+            await this.sessionGate.run(() => this.rewind(command, host));
+          }
           return;
         default:
           host.respond(command.type, false, undefined, `Unsupported command: ${command.type}`, command.id);
@@ -935,6 +939,7 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   private async abort(host: AdapterHost, id?: string): Promise<void> {
+    if (this.queryOpening) this.sessionEpoch += 1;
     // Close open tool cards first; the results the interrupt produces are then ignored.
     const before = this.stream.transcript.length;
     // The interrupt's result then ends the turn as canceled, not failed.
@@ -1138,7 +1143,18 @@ export class ClaudeAdapter implements CliAdapter {
       host.respond("set_mode", false, undefined, "Claude Code cannot use that permission mode.", command.id);
       return;
     }
-    await this.applyMode(command.modeId, true);
+    const previous = this.mode;
+    this.mode = command.modeId;
+    if (this.query?.setPermissionMode) {
+      try {
+        await this.query.setPermissionMode(command.modeId);
+      } catch (error) {
+        this.mode = previous;
+        throw error;
+      }
+    }
+    this.remember();
+    this.emitMode();
     host.respond("set_mode", true, { mode: this.modeState() }, undefined, command.id);
   }
 
@@ -1472,21 +1488,35 @@ function rewindResult(value: unknown): RewindFilesResult {
   return { ...result, filesChanged: Array.isArray(result.filesChanged) ? result.filesChanged.filter((path) => typeof path === "string") : [] };
 }
 
+/** Resolves `target` through symlinks and its deepest existing ancestor; null on a symlink loop. */
+function resolveRealOrAncestor(target: string, depth = 0): string | null {
+  if (depth > 40) return null;
+  try {
+    return realpathSync(target);
+  } catch {
+    // Missing path or dangling symlink.
+  }
+  try {
+    if (lstatSync(target).isSymbolicLink()) {
+      return resolveRealOrAncestor(resolve(dirname(target), readlinkSync(target)), depth + 1);
+    }
+  } catch {
+    // Target does not exist; resolve through its parent.
+  }
+  const parent = dirname(target);
+  if (parent === target) return target;
+  const resolvedParent = resolveRealOrAncestor(parent, depth + 1);
+  return resolvedParent === null ? null : join(resolvedParent, basename(target));
+}
+
 /** True when `path` is the project folder or inside it (symlinked roots compare by their real path). */
 export function insideProject(root: string, path: string): boolean {
-  const real = (target: string) => {
-    try {
-      return realpathSync(target);
-    } catch {
-      return target;
-    }
-  };
-  const base = real(resolve(root));
-  const target = resolve(base, path);
-  // A file the rewind would recreate may not exist now; compare through its folder.
-  const full = existsSync(target) ? real(target) : join(real(dirname(target)), basename(target));
+  const base = resolveRealOrAncestor(resolve(root));
+  if (base === null) return false;
+  const full = resolveRealOrAncestor(resolve(base, path));
+  if (full === null) return false;
   const rel = relative(base, full);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 /** A Pitex mirror holding `messages` (the first must be the opening prompt, as in every mirror). */
@@ -1500,7 +1530,7 @@ function writeMirror(sessionPath: string, messages: Json[], cwd: string): void {
 }
 
 function appendPiMessage(sessionPath: string, message: Json): void {
-  writeFileSync(sessionPath, `${JSON.stringify({ type: "message", message })}\n`, { flag: "a" });
+  writeFileSync(sessionPath, `${JSON.stringify(sanitizeOutbound({ type: "message", message }))}\n`, { flag: "a" });
 }
 
 function joinSession(sessionDir: string, name: string): string {

@@ -854,12 +854,15 @@ public actor BuildOrchestrator {
     ) -> URL? {
         let output = outputURL.standardizedFileURL.resolvingSymlinksInPath()
         var elsewhere: URL?
-        if let pending = active?.pendingCheck, pending != .checked(source) { elsewhere = output }
+        var unscopedWritten = false
+        if let pending = active?.pendingCheck, pending == .unscoped { elsewhere = output }
         for report in active?.reportedOutputs ?? [] {
             let url = report.url
             if url == output, report.evidence == .written || report.evidence == .checked(source) { return nil }
+            if url == output, report.evidence == .unscopedWritten { unscopedWritten = true }
             if elsewhere?.lastPathComponent != output.lastPathComponent { elsewhere = url }
         }
+        if unscopedWritten { return output }
         guard let elsewhere, let current = FileStamp.regularFile(output) else { return elsewhere }
         // A newer timestamp than another paper's PDF says nothing about
         // whether this one includes the latest edits. An SSH build may not
@@ -1033,7 +1036,16 @@ public actor BuildOrchestrator {
         }
         let written = "Output written on ", finished = "Latexmk: All targets ("
         if trimmed.hasPrefix(written), let end = trimmed.range(of: " (", options: .backwards) {
-            report(trimmed[..<end.lowerBound].dropFirst(written.count))
+            let rawName = trimmed[..<end.lowerBound].dropFirst(written.count)
+            let cleanName = rawName.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+            let scoped = directory.isKnown || cleanName.hasPrefix("/")
+            let evidence: OutputEvidence = scoped ? .written : .unscopedWritten
+            report(rawName, evidence: evidence)
+            if !scoped {
+                // Keep a following `Latexmk: All targets (...) are up-to-date`
+                // from upgrading an unscoped relative write to `.written`.
+                active?.pendingCheck = .unscopedWritten
+            }
         } else if trimmed.hasPrefix(finished), let end = trimmed.range(of: ") are up-to-date") {
             // `main.pdf`, `aux/main.xdv main.pdf`, or `main.dvi main.ps main.pdf`.
             var name = trimmed[..<end.lowerBound].dropFirst(finished.count)
@@ -1077,7 +1089,8 @@ public actor BuildOrchestrator {
         if let writtenRange = line.range(of: "Output written on ") {
             let rest = line[writtenRange.upperBound...]
             let target = rest.range(of: " (").map { rest[..<$0.lowerBound] } ?? rest
-            if matchesOutput(target) {
+            let cleanTarget = target.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "'\"")))
+            if matchesOutput(target), directory.isKnown || cleanTarget.hasPrefix("/") {
                 active?.loggedOutputWritten = true
             }
         }
@@ -1658,6 +1671,7 @@ public actor BuildOrchestrator {
         case written
         case checked(URL)
         case unscoped
+        case unscopedWritten
     }
 
     private struct ActiveBuild: Sendable {

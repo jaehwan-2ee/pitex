@@ -14,6 +14,7 @@ public enum TeXBrackets {
         // Each bracket of the pair, with the start of the comment or literal
         // holding it, or nil in code.
         var brackets: [(offset: Int, span: Int?)] = []
+        var verbatimNames = TeXSourceScan.verbatimEnvironments
         func note(_ range: Range<Int>, span: Int?) {
             for j in range where units[j] == pair.open || units[j] == pair.close { brackets.append((j, span)) }
         }
@@ -32,10 +33,41 @@ public enum TeXBrackets {
             }
             var end = i + 1
             while end < units.count, TeXSourceScan.isLetter(units[end]) { end += 1 }
-            if end > i + 1, let literal = TeXSourceScan.literalEnd(units, name: (i + 1)..<end) {
-                note(end..<literal, span: i)
-                i = literal
-                continue
+            if end > i + 1 {
+                let nameRange = (i + 1)..<end
+                let declared = TeXSourceScan.verbatimDeclaration(units, name: nameRange)
+                if !declared.isEmpty { verbatimNames.formUnion(declared) }
+                if let literal = TeXSourceScan.literalEnd(units, name: nameRange) {
+                    note(end..<literal, span: i)
+                    i = literal
+                    continue
+                }
+                if TeXSourceScan.matches(units, nameRange, "begin") {
+                    var open = end
+                    while open < units.count, units[open] == 32 || units[open] == 9 { open += 1 }
+                    if open < units.count, units[open] == 123 {
+                        var close = open + 1
+                        while close < units.count, units[close] != 125, TeXSourceScan.lineBreakLength(units, at: close) == 0 {
+                            close += 1
+                        }
+                        if close < units.count, units[close] == 125 {
+                            let envName = String(decoding: units[(open + 1)..<close], as: UTF16.self)
+                            if verbatimNames.contains(envName) {
+                                note(open..<(close + 1), span: nil)
+                                let bodyStart = close + 1
+                                if let endRange = TeXSourceScan.verbatimEnd(units, name: envName, from: bodyStart) {
+                                    note(bodyStart..<endRange.lowerBound, span: i)
+                                    note(endRange, span: nil)
+                                    i = endRange.upperBound
+                                } else {
+                                    note(bodyStart..<units.count, span: i)
+                                    i = units.count
+                                }
+                                continue
+                            }
+                        }
+                    }
+                }
             }
             // `\%` and `\\` are skipped whole; `\{` keeps its brace, so
             // `\left\{` still pairs with `\right\}`.

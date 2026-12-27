@@ -465,22 +465,62 @@ public enum ProjectSearch {
             if c == "[" {
                 let classStart = i
                 var depth = 1
+                var negated = false
+                var hasNested = false
+                var bodyElements = 0
+                func skipClassIgnorables() {
+                    while i < s.count {
+                        if freeSpacing, s[i].properties.isPatternWhitespace {
+                            i += 1
+                            continue
+                        }
+                        if freeSpacing, s[i] == "#" {
+                            while i < s.count, !isLineBreak(s[i]) { i += 1 }
+                            if i < s.count { i += 1 }
+                            continue
+                        }
+                        if s[i] == "\\", i + 3 < s.count,
+                           s[i + 1] == "Q", s[i + 2] == "\\", s[i + 3] == "E" {
+                            i += 4
+                            continue
+                        }
+                        break
+                    }
+                }
                 i += 1
-                if i < s.count, s[i] == "^" { i += 1 }
-                if i < s.count, s[i] == "]" { i += 1 }
+                skipClassIgnorables()
+                if i < s.count, s[i] == "^" {
+                    negated = true
+                    i += 1
+                    skipClassIgnorables()
+                }
+                if i < s.count, s[i] == "]" {
+                    bodyElements += 1
+                    i += 1
+                }
                 while i < s.count, depth > 0 {
+                    if freeSpacing, s[i].properties.isPatternWhitespace {
+                        i += 1
+                        continue
+                    }
                     if freeSpacing, s[i] == "#" {
                         while i < s.count, !isLineBreak(s[i]) { i += 1 }
                         if i < s.count { i += 1 }
                         continue
                     }
                     if s[i] == "\\" {
+                        let start = i
                         if i + 1 < s.count, s[i + 1] == "Q" {
-                            let end = scanQuoteEnd(from: i + 2)
+                            let bodyStart = i + 2
+                            let end = scanQuoteEnd(from: bodyStart)
+                            let count = end - bodyStart
+                            if depth == 1 { bodyElements += count }
                             i = end < s.count ? end + 2 : s.count
                         } else if i + 1 < s.count, s[i + 1] == "c" {
+                            if depth == 1 { bodyElements += 1 }
                             i = min(i + 3, s.count)
                         } else if i + 1 < s.count, s[i + 1] == "p" || s[i + 1] == "P" {
+                            if depth == 1 { hasNested = true }
                             if i + 2 < s.count, s[i + 2] == "{" {
                                 i = scanTo("}", from: i + 3)
                             } else {
@@ -488,13 +528,37 @@ public enum ProjectSearch {
                             }
                         } else if i + 1 < s.count, s[i + 1] == "N" || s[i + 1] == "x",
                                   i + 2 < s.count, s[i + 2] == "{" {
+                            if depth == 1 { bodyElements += 1 }
                             i = scanTo("}", from: i + 3)
+                        } else if i + 1 < s.count, s[i + 1] == "x",
+                                  i + 2 < s.count, isHex(s[i + 2]) {
+                            if depth == 1 { bodyElements += 1 }
+                            var end = i + 3
+                            if end < s.count, isHex(s[end]) { end += 1 }
+                            i = end
+                        } else if i + 1 < s.count, s[i + 1] == "u",
+                                  i + 6 <= s.count, s[(i + 2)..<(i + 6)].allSatisfy(isHex) {
+                            if depth == 1 { bodyElements += 1 }
+                            i += 6
+                        } else if i + 1 < s.count, s[i + 1] == "U",
+                                  i + 10 <= s.count, s[(i + 2)..<(i + 10)].allSatisfy(isHex) {
+                            if depth == 1 { bodyElements += 1 }
+                            i += 10
+                        } else if i + 1 < s.count, s[i + 1] == "0",
+                                  i + 2 < s.count, isOctal(s[i + 2]) {
+                            if depth == 1 { bodyElements += 1 }
+                            let maxDigits = s[i + 2].value <= 0x33 ? 3 : 2
+                            var end = i + 3
+                            while end < s.count, end - (i + 2) < maxDigits, isOctal(s[end]) { end += 1 }
+                            i = end
                         } else {
-                            i = min(i + 2, s.count)
+                            if depth == 1 { bodyElements += 1 }
+                            i = min(start + 2, s.count)
                         }
                         continue
                     }
                     if s[i] == "[" {
+                        hasNested = true
                         if i + 1 < s.count, s[i + 1] == ":" {
                             var j = i + 2
                             while j + 1 < s.count, !(s[j] == ":" && s[j + 1] == "]") { j += 1 }
@@ -503,16 +567,29 @@ public enum ProjectSearch {
                         }
                         depth += 1
                         i += 1
-                        if i < s.count, s[i] == "^" { i += 1 }
+                        skipClassIgnorables()
+                        if i < s.count, s[i] == "^" {
+                            i += 1
+                            skipClassIgnorables()
+                        }
                         if i < s.count, s[i] == "]" { i += 1 }
                         continue
                     }
                     if s[i] == "]" {
                         depth -= 1
+                        i += 1
+                        continue
                     }
+                    if depth == 1 { bodyElements += 1 }
                     i += 1
                 }
-                appendSlice(classStart..<i)
+                if depth == 0, !negated, !hasNested, bodyElements == 1,
+                   i > classStart + 1, s[i - 1] == "]" {
+                    appendSlice(classStart..<(i - 1))
+                    out.append("\\x{D800}]")
+                } else {
+                    appendSlice(classStart..<i)
+                }
                 continue
             }
             if c == "\\" {
@@ -611,7 +688,11 @@ public enum ProjectSearch {
                     appendSlice(i..<end)
                     i = end
                 default:
-                    appendSlice(i..<(i + 2))
+                    if !next.isASCII && (next.properties.changesWhenCaseMapped || next.properties.changesWhenCaseFolded) {
+                        wrapSingle(i..<(i + 2))
+                    } else {
+                        appendSlice(i..<(i + 2))
+                    }
                     i += 2
                 }
                 continue
