@@ -5,6 +5,23 @@
 
 const pitexMd = markdownit({ html: true, linkify: true });
 
+// texmath's own patterns end `\[…\]` and `\(…\)` at a row break that stands
+// before the bracket (`\\]`), and its block rules drop whatever follows a
+// display on its last line. Read a backslash together with the character
+// after it, and leave a display with text behind it to the inline rules.
+// The loops are unrolled because WebKit gives up on `(?:…|…)+?` in long math.
+// shortcut: a display with text behind it stays source text when a blank line
+// or a line that starts a Markdown block (`- b`) splits its paragraph, needs a
+// block rule of our own if that turns up.
+{
+    const { inline: [round], block: [numbered, plain] } = texmath.rules.brackets;
+    round.rex = /\\\((?!\\\))([^\\\n]*(?:\\[^)\n][^\\\n]*)*)\\\)/gy;
+    numbered.rex = /\\\[(?!\\\])([^\\]*(?:\\[^\]][^\\]*)*)\\\]\s*?\(([^)$\r\n]+?)\)(?=[ \t]*$)/gmy;
+    plain.rex = /\\\[(?!\\\])([^\\]*(?:\\[^\]][^\\]*)*)\\\](?=[ \t]*$)/gmy;
+    for (const rule of texmath.rules.dollars.block)
+        rule.rex = new RegExp(rule.rex.source + '(?=[ \\t]*$)', 'gmy');
+}
+
 pitexMd.use(texmath, {
     engine: katex,
     delimiters: ['dollars', 'brackets'],

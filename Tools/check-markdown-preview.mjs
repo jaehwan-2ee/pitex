@@ -124,6 +124,29 @@ check('wrapped $…$ runs past an escaped dollar',
   whole('$a +\n\\text{\\$5}$ end', 'a +\n\\text{\\$5}'));
 check('wrapped \\[…\\] runs past a \\\\ before a bracket',
   whole('so \\[\\begin{matrix}[a\n\\\\]\\end{matrix}\\] end', '\\begin{matrix}[a\n\\\\]\\end{matrix}'));
+// R17L-12: the same holds where texmath's own rules see the math first.
+check('\\[…\\] at the start of a block runs past a \\\\ before a bracket',
+  whole('\\[\\begin{matrix}[a\n\\\\]\\end{matrix}\\]', '\\begin{matrix}[a\n\\\\]\\end{matrix}'));
+for (const [where, before, after] of [['at the start of a block', '', ''], ['inside a paragraph', 'so ', ' end']])
+  check(`\\(…\\) ${where} runs past a \\\\ before a parenthesis`,
+    whole(`${before}\\(\\begin{matrix}a\\\\)b\\end{matrix}\\)${after}`, '\\begin{matrix}a\\\\)b\\end{matrix}'));
+check('a numbered \\[…\\] runs past a \\\\ before a bracket',
+  whole('\\[a\\\\]b\\] (1)', 'a\\\\]b') && render('\\[a\\\\]b\\] (1)').includes('<span>(1)</span>'));
+// R17L-13: text after a display on its last line stays, and so does a second display.
+// `<x>` stands for the display x, the rest is what the reader sees.
+const katexDisplay = vm.runInContext('tex => katex.renderToString(tex, { displayMode: true, throwOnError: false })', ctx);
+const reads = text => ['x', 'y'].reduce((out, tex) => out.replaceAll(katexDisplay(tex), `&lt;${tex}&gt;`), render(text))
+  .replace(/<[^>]*>/g, '').replaceAll('&lt;', '<').replaceAll('&gt;', '>').trim();
+for (const [open, close] of [['\\[', '\\]'], ['$$', '$$']]) {
+  const x = `${open}x${close}`, y = `${open}y${close}`;
+  check(`${x} keeps the text after it`, reads(`${x} tail here`) === '<x> tail here');
+  check(`${x} (1) keeps its number`, reads(`${x} (1)`) === '<x>(1)' && render(`${x} (1)`).includes('class="eqno"'));
+  check(`${x} (1) keeps the text after it`, reads(`${x} (1) tail here`) === '<x> (1) tail here');
+  check(`${x} and ${y} on one line both render`, reads(`${x} and ${y}`) === '<x> and <y>');
+  check(`${x} and ${y} on one line keep the text after them`, reads(`${x} and ${y} tail here`) === '<x> and <y> tail here');
+  check(`${x} with text does not merge with ${y} on the next line`, reads(`${x} tail here\n${y}`) === '<x> tail here\n<y>');
+  check(`${x} with spaces after it stays a block`, render(`${x} \t`).startsWith('<section data-line="0">'));
+}
 check('an even number of backslashes leaves the dollar closing',
   whole('$a\nb\\\\$ end', 'a\nb\\\\'));
 check('wrapped price with an escaped dollar stays text',
