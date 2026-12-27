@@ -245,15 +245,31 @@ final class RemoteRound15RegressionTests: XCTestCase {
     // MARK: - R15M-54: pull() includes remoteDirectories in caseClashes
 
     func testPullIncludesEmptyRemoteDirectoriesInCaseClashes() async throws {
+        // Pure rule check runs on every host (including case-insensitive APFS).
+        let ruleClashes = RemoteSyncRules.caseClashes(
+            ["main.tex", "notes", "Notes/", "Drafts/", "drafts/"],
+            foldsCase: true
+        )
+        XCTAssertTrue(RemoteSyncRules.isCaseClash("notes", ruleClashes, foldsCase: true))
+        XCTAssertTrue(RemoteSyncRules.isCaseClash("Notes/", ruleClashes, foldsCase: true))
+        XCTAssertTrue(RemoteSyncRules.isCaseClash("Drafts/", ruleClashes, foldsCase: true))
+        XCTAssertTrue(RemoteSyncRules.isCaseClash("drafts/", ruleClashes, foldsCase: true))
+        XCTAssertFalse(RemoteSyncRules.isCaseClash("main.tex", ruleClashes, foldsCase: true))
+
         let fixture = try Fixture(foldsCase: true)
         defer { fixture.cleanup() }
         try put("doc\n", "main.tex", in: fixture.remote)
         try put("file\n", "notes", in: fixture.remote)
+        // Skip before creating colliding directory names on case-insensitive APFS,
+        // where creating `Notes/` beside file `notes` throws EEXIST.
+        try XCTSkipIf(
+            FileManager.default.fileExists(atPath: fixture.remote.appendingPathComponent("Notes").path),
+            "Host filesystem cannot hold distinct-case remote entries"
+        )
         try FileManager.default.createDirectory(at: fixture.remote.appendingPathComponent("Notes"), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: fixture.remote.appendingPathComponent("Drafts"), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: fixture.remote.appendingPathComponent("drafts"), withIntermediateDirectories: true)
 
-        // Skip if the host filesystem itself is case-insensitive and collapsed the remote dirs.
         let remoteEntries = try FileManager.default.contentsOfDirectory(atPath: fixture.remote.path)
         try XCTSkipUnless(remoteEntries.contains("Drafts") && remoteEntries.contains("drafts") && remoteEntries.contains("Notes") && remoteEntries.contains("notes"),
                           "Host filesystem cannot hold distinct-case remote entries")
