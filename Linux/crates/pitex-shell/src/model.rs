@@ -9443,8 +9443,13 @@ impl WorkspaceModel {
         // The mirror cannot prove the bytes currently on the device.
         let generated_bbl = self.remote.is_none()
             && generated_bibliography(&root, &remote_core::join_relative(&root, &format!("{stem}.bbl")));
-        let regenerable_ind = self.remote.is_none() && has_regenerable_index(&root, &stem);
-        let targets = clean_targets(&stem, &sources, generated_bbl, regenerable_ind);
+        let regenerable_ind = self.remote.is_none() && has_regenerable_index(&root, &stem, "ind", "ilg");
+        let mut targets = clean_targets(&stem, &sources, generated_bbl, regenerable_ind);
+        for (ext, log) in [("gls", "glg"), ("acr", "alg"), ("nls", "ilg")] {
+            if self.remote.is_some() || !has_regenerable_index(&root, &stem, ext, log) {
+                targets.retain(|target| *target != format!("{stem}.{ext}"));
+            }
+        }
         let kept = remove_build_outputs(&root, &targets);
         if let (Some(remote), Some(sink)) = (&self.remote, self.sink()) {
             let sync = remote.sync.clone();
@@ -10700,17 +10705,12 @@ fn retain_uploads_to_verify(
     Ok(())
 }
 
-/// Whether makeindex wrote `<stem>.ind` as it is now, so Build → Clean can
-/// remove it: it writes its log `<stem>.ilg` last. An index written or
-/// corrected by hand has no log or an older one (R15L-02, R16L-01).
-fn has_regenerable_index(project_root: &Path, stem: &str) -> bool {
-    let time = |ext: &str| {
-        std::fs::symlink_metadata(remote_core::join_relative(project_root, &format!("{stem}.{ext}")))
-            .ok()
-            .filter(|meta| meta.file_type().is_file())
-            .and_then(|meta| meta.modified().ok())
-    };
-    time("ilg").is_some_and(|log| time("ind").is_none_or(|ind| log >= ind))
+/// Whether the index tool that logs to `<stem>.<log>` left `<stem>.<ext>` as it
+/// is now, so Build → Clean can remove it. One written or corrected by hand
+/// has no log, an older one, or one about another file (R15L-02, R16L-01, R17L-02).
+fn has_regenerable_index(project_root: &Path, stem: &str, ext: &str, log: &str) -> bool {
+    let path = |ext: &str| remote_core::join_relative(project_root, &format!("{stem}.{ext}"));
+    build_core::index_tool_wrote(&path(ext), &path(log))
 }
 
 /// What Build → Clean removes, relative to the project root: the main
@@ -11085,6 +11085,8 @@ mod clean_outputs {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "x").unwrap();
         }
+        // makeglossaries writes its log last and names what it wrote.
+        std::fs::write(root.join("thesis/main.glg"), "Output written in main.gls.\n").unwrap();
         // A link with an output's name points at the user's figure.
         std::os::unix::fs::symlink(root.join("thesis/figures/plot.pdf"), root.join("thesis/main.log")).unwrap();
         let mut model = WorkspaceModel::new();
@@ -11100,11 +11102,52 @@ mod clean_outputs {
         for rel in generated {
             assert!(!root.join(rel).exists(), "{rel} is removed");
         }
+        assert!(!root.join("thesis/main.glg").exists());
         assert!(!root.join("thesis/_minted-main").exists());
         for rel in kept {
             assert!(root.join(rel).exists(), "{rel} is kept");
         }
         assert!(root.join("thesis/main.log").is_symlink(), "a link is the user's");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R17W-02, R17L-03: a glossary, acronym list or nomenclature goes only
+    /// as its tool left it. An index shares the nomenclature's log.
+    #[test]
+    fn clean_keeps_a_glossary_or_nomenclature_corrected_after_its_log() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("pitex-clean-gls-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}").unwrap();
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        model.project_files = vec![root.join("main.tex")];
+        model.pinned_build_target = Some(root.join("main.tex"));
+        // Each age in seconds: the newer file has the smaller one.
+        for (output, age, log, goes) in [
+            ("main.gls", 20, Some(("main.glg", 10, "Output written in main.gls.\n")), true),
+            ("main.gls", 10, Some(("main.glg", 20, "Output written in main.gls.\n")), false),
+            ("main.gls", 10, None, false),
+            ("main.acr", 20, Some(("main.alg", 10, "Output written in main.acr.\n")), true),
+            ("main.acr", 10, Some(("main.alg", 20, "Output written in main.acr.\n")), false),
+            ("main.nls", 20, Some(("main.ilg", 10, "Output written in main.nls.\n")), true),
+            ("main.nls", 10, Some(("main.ilg", 20, "Output written in main.nls.\n")), false),
+            ("main.nls", 20, Some(("main.ilg", 10, "Output written in main.ind.\n")), false),
+            ("main.ind", 20, Some(("main.ilg", 10, "Output written in main.nls.\n")), false),
+        ] {
+            let put = |name: &str, age: u64, text: &str| {
+                std::fs::write(root.join(name), text).unwrap();
+                let time = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+                std::fs::File::options().write(true).open(root.join(name)).unwrap().set_modified(time).unwrap();
+            };
+            put(output, age, "x");
+            if let Some((name, age, text)) = log {
+                put(name, age, text);
+            }
+            model.clean_build_artifacts().unwrap();
+            assert_eq!(!root.join(output).exists(), goes, "{output} {log:?}");
+            let _ = std::fs::remove_file(root.join(output));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -12644,28 +12687,28 @@ mod wave2a_fixes {
         std::fs::write(base.join("main.tex"), "\\documentclass{article}").unwrap();
         std::fs::write(base.join("main.ind"), "hand-edited index").unwrap();
 
-        assert!(!has_regenerable_index(&base, "main"));
+        assert!(!has_regenerable_index(&base, "main", "ind", "ilg"));
         let targets_without = clean_targets("main", &["main.tex".into()], false, false);
         assert!(!targets_without.iter().any(|t| t == "main.ind"));
 
         // R16L-01: `\makeindex` writes an `.idx` even when no makeindex ran.
         std::fs::write(base.join("main.idx"), "\\indexentry{a}{1}").unwrap();
-        assert!(!has_regenerable_index(&base, "main"));
+        assert!(!has_regenerable_index(&base, "main", "ind", "ilg"));
         let targets_with = clean_targets("main", &["main.tex".into()], false, true);
         assert!(targets_with.iter().any(|t| t == "main.ind"));
 
         std::fs::remove_file(base.join("main.idx")).unwrap();
-        std::fs::write(base.join("main.ilg"), "makeindex log").unwrap();
+        std::fs::write(base.join("main.ilg"), "Output written in main.ind.\nTranscript written in main.ilg.\n").unwrap();
         let set_time = |name: &str, time: std::time::SystemTime| {
             std::fs::File::options().write(true).open(base.join(name)).unwrap().set_modified(time).unwrap();
         };
         let built = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
         set_time("main.ind", built);
         set_time("main.ilg", built);
-        assert!(has_regenerable_index(&base, "main"), "equal times are makeindex's own");
+        assert!(has_regenerable_index(&base, "main", "ind", "ilg"), "equal times are makeindex's own");
         // R16L-01: corrected by hand after makeindex ran.
         set_time("main.ind", built + std::time::Duration::from_secs(5));
-        assert!(!has_regenerable_index(&base, "main"));
+        assert!(!has_regenerable_index(&base, "main", "ind", "ilg"));
         let _ = std::fs::remove_dir_all(&base);
     }
 

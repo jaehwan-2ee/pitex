@@ -2570,7 +2570,7 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
     // Files with their age in seconds; the source is 100 and its PDF 50 seconds old.
     type Case<'a> = (&'a str, &'a str, &'a [(&'a str, u64)], String, Option<&'a str>);
     let died = "!  ==> Fatal error occurred, no output PDF file produced!\n".to_string();
-    let cases: [Case; 14] = [
+    let cases: [Case; 16] = [
         ("another document was built", "", &[("supplement.pdf", 0)], written("supplement.pdf"), None),
         ("both are up to date", "", &[("supplement.pdf", 40)], up_to_date("main.pdf") + &up_to_date("supplement.pdf"), None),
         (
@@ -2620,6 +2620,20 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
             Some("paper.pdf"),
         ),
         (
+            "a nomenclature its log names is not a newer source (R17L-02)",
+            "sub/",
+            &[("sub/main.fls", 50), ("sub/main.nls", 10), ("sub/main.ilg", 10), ("paper.pdf", 0)],
+            written("paper.pdf"),
+            None,
+        ),
+        (
+            "an index beside a nomenclature's log is a source (R17L-02)",
+            "sub/",
+            &[("sub/main.fls", 50), ("sub/main.ind", 10), ("sub/main.ilg", 10), ("paper.pdf", 0)],
+            written("paper.pdf"),
+            Some("paper.pdf"),
+        ),
+        (
             "a rewritten recorder output is not a changed source",
             "sub/",
             &[("sub/main.fls", 50), ("ch/main.tex", 100), ("ch/notes.aux", 10), ("paper.pdf", 0)],
@@ -2641,7 +2655,9 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
             let file = fixture.root.join(path);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             let text = if *path == "sub/main.fls" {
-                format!("PWD {}\nINPUT ch/main.tex\nINPUT sub/main.bbl\nINPUT ch/notes.aux\nOUTPUT ch/notes.aux\n", fixture.root.display())
+                format!("PWD {}\nINPUT ch/main.tex\nINPUT sub/main.bbl\nINPUT sub/main.ind\nINPUT sub/main.nls\nINPUT ch/notes.aux\nOUTPUT ch/notes.aux\n", fixture.root.display())
+            } else if path.ends_with(".ilg") {
+                "Output written in sub/main.nls.\n".to_string()
             } else if path.ends_with(".fls") {
                 "PWD /x\nINPUT ch/a.tex\nOUTPUT main.pdf\n".to_string()
             } else if path.ends_with("main.pdf") && elsewhere.is_none() && folder.is_empty() {
