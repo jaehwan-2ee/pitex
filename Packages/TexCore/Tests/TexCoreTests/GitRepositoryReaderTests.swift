@@ -546,29 +546,55 @@ final class GitRepositoryReaderTests: XCTestCase {
         let nfd = "cafe\u{0301}.tex"
         let nfcPath = root.path + "/" + nfc
         let nfdPath = root.path + "/" + nfd
-        try Data("hello\n".utf8).write(to: URL(fileURLWithPath: nfcPath))
+        // Write raw UTF-8 filenames via C stdio (`fopen`) rather than `URL(fileURLWithPath:)`,
+        // because Darwin's `fileSystemRepresentation` decomposes NFC paths to NFD before `open(2)`.
+        func writeRawUTF8File(atPath path: String, content: String) throws {
+            guard let stream = path.withCString({ fopen($0, "wb") }) else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            defer { fclose(stream) }
+            let bytes = Array(content.utf8)
+            let written = bytes.withUnsafeBytes { buf in
+                fwrite(buf.baseAddress, 1, buf.count, stream)
+            }
+            guard written == bytes.count else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+
+        try writeRawUTF8File(atPath: nfcPath, content: "hello\n")
         let reader = GitRepositoryReader()
 
         let first = try await read(reader, commands: commands, root: root, elapsed: 0)
         let firstChange = try XCTUnwrap(first.status.unstaged.first)
+        #if os(Linux)
         XCTAssertEqual(Array(firstChange.path.utf8), Array(nfc.utf8))
+        #endif
 
         // Replace NFC filename with NFD bytes. On filesystems that preserve distinct
         // byte spellings (Linux, APFS, remote devices), Refresh must not hit the NFC cache.
-        try FileManager.default.removeItem(atPath: nfcPath)
-        try Data("hello\n".utf8).write(to: URL(fileURLWithPath: nfdPath))
-        let diskNames = try FileManager.default.contentsOfDirectory(atPath: root.path)
-        if diskNames.contains(where: { Array($0.utf8) == Array(nfd.utf8) }) {
-            let second = try await read(reader, commands: commands, root: root, elapsed: 4)
-            let secondChange = try XCTUnwrap(second.status.unstaged.first)
-            XCTAssertEqual(Array(secondChange.path.utf8), Array(nfd.utf8))
-            XCTAssertNotEqual(firstChange.id, secondChange.id)
-            XCTAssertNotEqual(first.status, second.status)
+        var exercisedOnDiskNFD = false
+        if Array(firstChange.path.utf8) == Array(nfc.utf8) {
+            XCTAssertEqual(nfcPath.withCString { unlink($0) }, 0)
+            try writeRawUTF8File(atPath: nfdPath, content: "hello\n")
+            let ls = await commands.run(["ls-files", "--others", "-z"], in: root.path)
+            let rawNames = ls.stdout.split(separator: "\0").map { Array($0.utf8) }
+            if ls.code == 0, rawNames.contains(Array(nfd.utf8)) {
+                exercisedOnDiskNFD = true
+                let second = try await read(reader, commands: commands, root: root, elapsed: 4)
+                let secondChange = try XCTUnwrap(second.status.unstaged.first)
+                XCTAssertEqual(Array(secondChange.path.utf8), Array(nfd.utf8))
+                XCTAssertNotEqual(firstChange.id, secondChange.id)
+                XCTAssertNotEqual(first.status, second.status)
 
-            let probe = await commands.run(GitSupport.rowProbeArgs(secondChange), in: root.path)
-            XCTAssertEqual(probe.code, 0)
-            XCTAssertNil(GitSupport.rowRefusal(secondChange, probe: probe.stdout, rewritesWorktree: false))
+                let probe = await commands.run(GitSupport.rowProbeArgs(secondChange), in: root.path)
+                XCTAssertEqual(probe.code, 0)
+                XCTAssertNil(GitSupport.rowRefusal(secondChange, probe: probe.stdout, rewritesWorktree: false))
+            }
         }
+        #if os(Linux)
+        XCTAssertTrue(exercisedOnDiskNFD)
+        #endif
 
         // NFC vs NFD branch name change at the same HEAD must invalidate history cache.
         let nfcBranch = "caf\u{00E9}"
