@@ -75,6 +75,9 @@ if [ "$cmd" = "release view nightly" ]; then
 fi
 
 if [ "$cmd" = "release view nightly --json assets -q .assets[].name" ]; then
+  if [ "${FAIL_LISTING:-}" = "yes" ]; then
+    exit 22
+  fi
   if [ "$mode" = "existing" ]; then
     echo "Pitex-Nightly-${VERSION}-macos-arm64.dmg"
     echo "Pitex-Nightly-0.0.0-old-macos-arm64.dmg"
@@ -374,6 +377,16 @@ if ! grep -qF -- "-f sha=" <<<"$put_line"; then
   exit 1
 fi
 
+echo "=== failed asset listing ==="
+status=0
+FAIL_LISTING=yes run_mode existing "$SHA" || status=$?
+[ "$status" -eq 22 ] || { echo "FAIL: listing failure did not stop publication" >&2; exit 1; }
+assert_contains "$PITEX_GH_LOG" "release view nightly --json assets" "asset listing was attempted"
+assert_count "$PITEX_GH_LOG" "SHA256SUMS" 0 "failed listing replaced the previous SHA256SUMS"
+assert_count "$PITEX_GH_LOG" "nightly.json" 0 "failed listing still advanced nightly.json"
+assert_count "$PITEX_GH_LOG" "install-pitex-deb.sh" 0 "failed listing clobbered install-pitex-deb.sh"
+assert_count "$PITEX_GH_LOG" "git/refs" 0 "failed listing advanced the tag"
+
 echo "=== failed manifest upload ==="
 status=0
 FAIL_MANIFEST=yes run_mode existing "$SHA" || status=$?
@@ -411,6 +424,13 @@ FAIL_CASK=yes run_mode existing "$SHA" || status=$?
 [ "$status" -eq 22 ] || { echo "FAIL: cask failure did not fail publish job" >&2; exit 1; }
 assert_contains "$PITEX_GH_LOG" "pitex@nightly.rb" "cask PUT was attempted"
 assert_count "$PITEX_GH_LOG" "release delete-asset" 0 "failed cask update deleted previous DMG/assets"
+# The script changed (the old digest is 3333...) and cleanup never ran: the live
+# sums must already match the new script and still verify the previous release.
+assert_count "$PITEX_GH_LOG" "release upload nightly --clobber dist/install-pitex-deb.sh ${work}/tmp/SHA256SUMS" 1 "new install-pitex-deb.sh not uploaded together with its digest"
+assert_count "$work/live-SHA256SUMS" "install-pitex-deb.sh" 1 "SHA256SUMS must list the new install-pitex-deb.sh exactly once"
+assert_contains "$work/live-SHA256SUMS" "$(sha256sum < "$work/dist/install-pitex-deb.sh" | cut -d' ' -f1)  install-pitex-deb.sh" "live SHA256SUMS does not match the new install-pitex-deb.sh"
+assert_contains "$work/live-SHA256SUMS" "1111111111111111111111111111111111111111111111111111111111111111  Pitex-Nightly-0.0.0-old-macos-arm64.dmg" "old DMG digest missing after the script cutover"
+assert_contains "$work/live-SHA256SUMS" "Pitex-Nightly-${VERSION}-macos-arm64.dmg" "new DMG digest missing after the script cutover"
 
 echo "=== existing release without HOMEBREW_TAP_TOKEN ==="
 HOMEBREW_TAP_TOKEN="" run_mode existing "1111111111111111111111111111111111111111"

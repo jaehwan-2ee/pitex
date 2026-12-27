@@ -170,7 +170,12 @@ jobs:
           # any failed manifest upload. Handle install-pitex-deb.sh once and
           # reject conflicting digests for the same versioned asset name.
           SUMS_TO_UPLOAD="dist/SHA256SUMS"
-          if [ "$EXISTING_RELEASE" -eq 1 ] && gh release view nightly --json assets -q '.assets[].name' | grep -qxF "SHA256SUMS"; then
+          PUBLISHED=""
+          if [ "$EXISTING_RELEASE" -eq 1 ]; then
+            # Its own assignment, so a failed listing stops the step here.
+            PUBLISHED=$(gh release view nightly --json assets -q '.assets[].name')
+          fi
+          if grep -qxF "SHA256SUMS" <<<"$PUBLISHED"; then
             PREV_SUMS="${RUNNER_TEMP}/prev-SHA256SUMS"
             TRANSITIONAL_SUMS="${RUNNER_TEMP}/SHA256SUMS"
             gh release download nightly --pattern SHA256SUMS --output "$PREV_SUMS" --clobber
@@ -214,7 +219,16 @@ jobs:
           fi
           gh release upload nightly --clobber "$SUMS_TO_UPLOAD"
           gh release upload nightly dist/nightly.json --clobber
-          gh release upload nightly --clobber dist/install-pitex-deb.sh
+          # The transitional sums hold the old script's digest until the new
+          # script goes up, so upload the new digest together with it.
+          if [ "$SUMS_TO_UPLOAD" != "dist/SHA256SUMS" ]; then
+            grep -v '  install-pitex-deb\.sh$' "$SUMS_TO_UPLOAD" > "${SUMS_TO_UPLOAD}.next" || true
+            grep '  install-pitex-deb\.sh$' dist/SHA256SUMS >> "${SUMS_TO_UPLOAD}.next"
+            mv "${SUMS_TO_UPLOAD}.next" "$SUMS_TO_UPLOAD"
+            gh release upload nightly --clobber dist/install-pitex-deb.sh "$SUMS_TO_UPLOAD"
+          else
+            gh release upload nightly --clobber dist/install-pitex-deb.sh
+          fi
           gh release edit nightly \
             --draft=false \
             --prerelease \
