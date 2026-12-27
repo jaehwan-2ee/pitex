@@ -2347,7 +2347,7 @@ final class WorkspaceModel: ObservableObject {
 
     /// Documents a close under way leaves unsaved: a write queued before the answer skips them. They
     /// retire only when the close goes through, so one the user backs out of leaves them savable.
-    private var discardedSessions: Set<UUID> = []
+    var discardedSessions: Set<UUID> = []
 
     /// The user backed out of a close after answering Don't Save for some documents: they save again.
     func resumeAutosaves() {
@@ -4005,7 +4005,7 @@ final class WorkspaceModel: ObservableObject {
                 shouldWrite: { $0.saveState == .dirty },
                 baseline: { $0.diskBaselineHash }
             ).value
-            if result.kind == .saved { savedAny = true }
+            if case .saved = result.kind { savedAny = true }
             switch result.kind {
             case .saved, .skipped:
                 // A conflict recorded while the write was queued blocks
