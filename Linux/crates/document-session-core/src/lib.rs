@@ -1205,7 +1205,7 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
             let classified = classify_io(error);
             if !replacing_symlink
                 && matches!(classified, StoreError::Permission)
-                && url.exists()
+                && std::fs::metadata(url).is_ok_and(|meta| meta.is_file())
                 && is_writable(url)
             {
                 return write_in_place(bytes, url, destination);
@@ -2064,5 +2064,42 @@ mod tests {
         assert_eq!(mode, 0o460);
         assert_eq!(got, val.len() as isize);
         assert_eq!(&buf[..val.len()], val);
+    }
+
+    /// R15L-66: read-only folder fallback must check `is_file()` so a writable
+    /// FIFO in a `0o555` directory fails immediately instead of hanging.
+    #[cfg(unix)]
+    #[test]
+    fn readonly_folder_fallback_refuses_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "pitex-r15l66-fifo-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe.tex");
+        let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o666) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = replace(b"hello", &fifo, Destination::Chosen);
+
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            matches!(result, Err(StoreError::Permission)),
+            "expected Permission error on FIFO in 0o555 dir"
+        );
     }
 }

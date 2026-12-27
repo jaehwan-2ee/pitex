@@ -562,6 +562,25 @@ fn is_wsl_launcher(program: &str) -> bool {
 /// PowerShell passes what follows `--%` as it is; Git Bash enters the
 /// folder itself and hands `cmd` only the file name.
 #[cfg(any(windows, test))]
+/// R15W-08: trusted absolute system path for `cmd.exe`, avoiding bare `cmd`
+/// lookup in the project or mirror working directory.
+fn windows_cmd_executable() -> String {
+    let root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| {
+            let trimmed = s.trim();
+            !trimmed.is_empty()
+                && !trimmed.contains(['%', '"', '\r', '\n', '\0'])
+                && (cfg!(windows)
+                    || (trimmed.as_bytes().len() >= 2
+                        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                        && trimmed.as_bytes()[1] == b':'))
+        })
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    format!(r"{}\System32\cmd.exe", root.trim_end_matches('\\'))
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn windows_batch_command(script: &str, shell: WindowsShell) -> String {
     let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
     match shell {
@@ -573,18 +592,20 @@ pub(crate) fn windows_batch_command(script: &str, shell: WindowsShell) -> String
             Some((folder, name)) => format!("(cd {} && cmd //c {})", quote(folder), quote(name)),
             None => format!("cmd //c {}", quote(script)),
         },
-        // R14W-32: avoid PowerShell `--%` (which expands `%VAR%`); pass the
-        // script through a single-quoted environment variable so neither
-        // PowerShell nor `cmd.exe /s /c` expands `%VAR%` inside the path.
+        // R14W-32 + R15W-08: avoid PowerShell `--%` (which expands `%VAR%`);
+        // pass the script through a single-quoted environment variable and
+        // invoke the trusted absolute `cmd.exe` path.
         WindowsShell::PowerShell => format!(
-            "$env:PITEX_BATCH = {}; try {{ & cmd.exe /s /c '\"\"%PITEX_BATCH%\"\"' }} finally {{ Remove-Item Env:PITEX_BATCH -ErrorAction SilentlyContinue }}",
+            "$env:PITEX_BATCH = {}; try {{ & {} /s /c '\"\"%PITEX_BATCH%\"\"' }} finally {{ Remove-Item Env:PITEX_BATCH -ErrorAction SilentlyContinue }}",
             remote_core::quote_powershell(script),
+            remote_core::quote_powershell(&windows_cmd_executable()),
         ),
-        // R14W-32: under interactive `cmd.exe`, a bare `%VAR%` inside double
-        // quotes still expands before execution. Keep `cmd /s /c ^""<path>"^"`
-        // for normal paths (R10W-08), and when `script` contains `%`, invoke
-        // the batch file directly with `%` split outside quotes via `^%` so
-        // no two `%` enclose a live variable name and metacharacters stay quoted.
+        // R14W-32 + R15W-08: under interactive `cmd.exe`, a bare `%VAR%` inside
+        // double quotes still expands before execution. Use the trusted
+        // absolute `cmd.exe` path for normal paths (R10W-08), and when `script`
+        // contains `%`, invoke the batch file directly with `%` split outside
+        // quotes via `^%` so no two `%` enclose a live variable name and
+        // metacharacters stay quoted.
         WindowsShell::Cmd | WindowsShell::Other => {
             if script.contains('%') {
                 let mut out = String::new();
@@ -600,7 +621,7 @@ pub(crate) fn windows_batch_command(script: &str, shell: WindowsShell) -> String
                 }
                 out
             } else {
-                format!("cmd /s /c ^\"\"{script}\"^\"")
+                format!("\"{}\" /s /c ^\"\"{script}\"^\"", windows_cmd_executable())
             }
         }
     }
@@ -617,11 +638,11 @@ pub(crate) fn windows_local_shell(shell: WindowsShell) -> remote_core::LocalShel
     }
 }
 
+/// R15W-23: fish-compatible (and POSIX sh/bash/zsh-compatible) WSL directory
+/// guard that checks for a nonempty converted path before calling `cd`.
 fn wsl_change_directory(dir: &str) -> String {
-    format!(
-        "p=$(wslpath -u '{}') && [ -n \"$p\" ] && cd -- \"$p\"",
-        dir.replace('\'', "'\\''")
-    )
+    let quoted = dir.replace('\'', "'\\''");
+    format!("test -n \"$(wslpath -u '{quoted}')\" && cd -- \"$(wslpath -u '{quoted}')\"")
 }
 
 pub(crate) const CMD_UNSAFE_DIR_MESSAGE: &str =
@@ -681,7 +702,9 @@ pub(crate) fn try_windows_command_in_dir(
             if command.trim().is_empty() {
                 Ok(format!("Set-Location -LiteralPath {quoted}"))
             } else {
-                Ok(format!("Set-Location -LiteralPath {quoted}; {command}"))
+                // R15W-22: gate execution on Set-Location success using syntax
+                // compatible with Windows PowerShell 5.1 and PowerShell 7.
+                Ok(format!("Set-Location -LiteralPath {quoted}; if ($?) {{ {command} }}"))
             }
         }
         WindowsShell::Cmd => {
@@ -711,12 +734,23 @@ pub(crate) fn windows_command_in_dir(command: &str, dir: Option<&Path>, shell: W
     try_windows_command_in_dir(command, dir, shell).unwrap_or_default()
 }
 
-/// R10W-09: the raw command line of the conhost fallback's `cmd`. The
-/// `\"` that `Command::arg` writes for a quote means nothing to `cmd`, and
-/// a `cmd /c start` in front would read the line once more.
+/// R10W-09 + R15W-13: the raw command line of the conhost fallback's `cmd`.
+/// `/s /k "{command}"` wraps the command in a single outer quote pair that
+/// `cmd.exe /s` always strips once, preserving inner quotes and `%`-split
+/// batch paths without `\"` mangling.
 #[cfg(any(windows, test))]
 fn windows_conhost_line(command: &str) -> String {
-    format!("/k {command}")
+    format!("/s /k \"{command}\"")
+}
+
+/// R15W-14: Windows Terminal (`wt.exe`) parses its command line through
+/// `CommandLineToArgvW`, which strips syntactic `cmd.exe` quotes and splits
+/// quote-sensitive commands (Agent Sign-In, `cd /d "C:\"`, `cd /d "C:\R&D"`).
+/// Route quote/metacharacter-sensitive commands straight to the direct
+/// new-console `cmd.exe /s /k` path.
+#[cfg(any(windows, test))]
+fn prefer_direct_conhost(command: &str) -> bool {
+    command.contains(['"', '^', '&', '|', '<', '>', '%', '(', ')', ';'])
 }
 
 /// R14W-06: raw command line for Windows Terminal (`wt.exe`). Passes `-d`
@@ -1057,16 +1091,18 @@ fn spawn_external_terminal_with_probe(
 fn spawn_external_terminal(command: &str, dir: Option<&Path>) -> bool {
     use std::os::windows::process::CommandExt;
     let clean_dir = dir.map(crate::workspace_ops::strip_verbatim_prefix);
-    let mut wt = std::process::Command::new("wt");
-    wt.raw_arg(windows_wt_line(command, clean_dir.as_deref()));
-    if let Some(d) = &clean_dir {
-        wt.current_dir(d);
-    }
-    if spawn_and_reap_terminal(wt) {
-        return true;
+    if !prefer_direct_conhost(command) {
+        let mut wt = std::process::Command::new("wt");
+        wt.raw_arg(windows_wt_line(command, clean_dir.as_deref()));
+        if let Some(d) = &clean_dir {
+            wt.current_dir(d);
+        }
+        if spawn_and_reap_terminal(wt) {
+            return true;
+        }
     }
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-    let mut conhost = std::process::Command::new("cmd");
+    let mut conhost = std::process::Command::new(windows_cmd_executable());
     conhost.raw_arg(windows_conhost_line(command)).creation_flags(CREATE_NEW_CONSOLE);
     if let Some(d) = &clean_dir {
         conhost.current_dir(d);
@@ -1275,13 +1311,13 @@ mod tests {
             windows_command_in_dir("pdflatex main.tex", Some(Path::new(r"\\server\share\paper")), windows_shell(None)),
             r#"popd 2>nul & pushd "\\server\share\paper" && pdflatex main.tex"#
         );
-        assert_eq!(run(Some("pwsh.exe")), r"Set-Location -LiteralPath 'C:\o''brien'; pdflatex main.tex");
+        assert_eq!(run(Some("pwsh.exe")), r"Set-Location -LiteralPath 'C:\o''brien'; if ($?) { pdflatex main.tex }");
         assert_eq!(run(Some(r"C:\Program Files\PowerShell\7\pwsh.exe")), run(Some("powershell")));
         assert_eq!(run(Some(r"C:\Program Files\Git\bin\bash.exe")), r"cd -- 'C:\o'\''brien' && pdflatex main.tex");
         assert_eq!(run(Some(r"C:\msys64\usr\bin\zsh.exe")), run(Some("bash")));
         assert_eq!(
             run(Some("wsl.exe")),
-            r#"p=$(wslpath -u 'C:\o'\''brien') && [ -n "$p" ] && cd -- "$p" && pdflatex main.tex"#
+            r#"test -n "$(wslpath -u 'C:\o'\''brien')" && cd -- "$(wslpath -u 'C:\o'\''brien')" && pdflatex main.tex"#
         );
         // R9W-11: the WSL launcher is not Git Bash.
         for launcher in [r"C:\Windows\System32\bash.exe", r"C:\WINDOWS\Sysnative\BASH.EXE"] {
@@ -1298,12 +1334,16 @@ mod tests {
         assert_eq!(windows_local_shell(shell), remote_core::LocalShell::PowerShell);
         let ps_bat = windows_batch_command(r"C:\a b\x.bat", shell);
         assert!(!ps_bat.contains("--%"), "PowerShell batch must not use --%: {ps_bat}");
-        assert!(ps_bat.contains("& cmd.exe /s /c") && ps_bat.contains(r"'C:\a b\x.bat'"), "{ps_bat}");
+        assert!(
+            ps_bat.contains(&format!("& '{}' /s /c", windows_cmd_executable()))
+                && ps_bat.contains(r"'C:\a b\x.bat'"),
+            "{ps_bat}"
+        );
         let wsl = windows_shell(Some(r#""wsl.exe" -d Ubuntu"#));
         assert_eq!(windows_local_shell(wsl), remote_core::LocalShell::Wsl);
         assert_eq!(
             windows_batch_command(r"C:\My Apps\login.bat", wsl),
-            r#"(p=$(wslpath -u 'C:\My Apps') && [ -n "$p" ] && cd -- "$p" && cmd.exe /c 'login.bat')"#
+            r#"(test -n "$(wslpath -u 'C:\My Apps')" && cd -- "$(wslpath -u 'C:\My Apps')" && cmd.exe /c 'login.bat')"#
         );
     }
 
@@ -1314,7 +1354,10 @@ mod tests {
         let bash = windows_shell(Some(r"C:\Git\bin\bash.exe"));
         assert_eq!(windows_batch_command(r"C:\Users\me\Pitex Agent Login.bat", bash), r"(cd 'C:\Users\me' && cmd //c 'Pitex Agent Login.bat')");
         assert_eq!(windows_batch_command(r"C:\o'k\a.bat", bash), r"(cd 'C:\o'\''k' && cmd //c 'a.bat')");
-        assert_eq!(windows_batch_command(r"C:\a b\x.bat", windows_shell(None)), r#"cmd /s /c ^""C:\a b\x.bat"^""#);
+        assert_eq!(
+            windows_batch_command(r"C:\a b\x.bat", windows_shell(None)),
+            format!("\"{}\" /s /c ^\"\"C:\\a b\\x.bat\"^\"", windows_cmd_executable())
+        );
         assert_eq!(windows_local_shell(bash), remote_core::LocalShell::Posix);
         assert_eq!(windows_local_shell(windows_shell(Some("pwsh"))), remote_core::LocalShell::PowerShell);
         assert_eq!(windows_local_shell(windows_shell(None)), remote_core::LocalShell::Cmd);
@@ -1323,7 +1366,7 @@ mod tests {
     #[test]
     fn windows_conhost_fallback_passes_the_command_raw() {
         let command = windows_batch_command(r"C:\Users\Kim (Lab)\pi\Pitex Agent Login.bat", WindowsShell::Cmd);
-        assert_eq!(windows_conhost_line(&command), format!("/k {command}"));
+        assert_eq!(windows_conhost_line(&command), format!("/s /k \"{command}\""));
         assert!(!windows_conhost_line(&command).contains(r#"\""#));
     }
 
@@ -1344,11 +1387,15 @@ mod tests {
         let script = r"C:\Users\Kim (Lab) & Co\pi\Pitex Agent Login.bat";
         assert_eq!(
             windows_batch_command(script, WindowsShell::Cmd),
-            r#"cmd /s /c ^""C:\Users\Kim (Lab) & Co\pi\Pitex Agent Login.bat"^""#
+            format!("\"{}\" /s /c ^\"\"{script}\"^\"", windows_cmd_executable())
         );
         let ps = windows_batch_command(script, WindowsShell::PowerShell);
         assert!(!ps.contains("--%"), "must not use --%: {ps}");
-        assert!(ps.contains("& cmd.exe /s /c") && ps.contains(&format!("'{script}'")), "{ps}");
+        assert!(
+            ps.contains(&format!("& '{}' /s /c", windows_cmd_executable()))
+                && ps.contains(&format!("'{script}'")),
+            "{ps}"
+        );
         assert_eq!(
             windows_batch_command(script, WindowsShell::Posix),
             r"(cd 'C:\Users\Kim (Lab) & Co\pi' && cmd //c 'Pitex Agent Login.bat')"
@@ -1415,7 +1462,11 @@ mod tests {
             unc, r#"cd -- "$(wslpath -u '\\server\share\paper')""#,
             "unguarded wslpath -u silently executes `cd -- \"\"` with exit 0 on unmounted UNC"
         );
-        assert!(unc.contains(r#"[ -n "$p" ]"#) && unc.contains(r#"cd -- "$p""#), "{unc}");
+        assert!(
+            unc.contains(r#"test -n "$(wslpath -u '\\server\share\paper')""#)
+                && unc.contains(r#"cd -- "$(wslpath -u '\\server\share\paper')""#),
+            "{unc}"
+        );
         let with_cmd = windows_command_in_dir("ls", Some(Path::new(r"C:\proj")), WindowsShell::Wsl);
         assert!(with_cmd.contains("wslpath") && with_cmd.ends_with(" && ls"), "WSL terminal_send dropped dir: {with_cmd}");
         assert_eq!(windows_local_shell(WindowsShell::Wsl), remote_core::LocalShell::Wsl);
@@ -1447,7 +1498,11 @@ mod tests {
 
         let ps = windows_batch_command("C:\\100%TEMP%\\O\u{2019}Brien\\login.bat", WindowsShell::PowerShell);
         assert!(!ps.contains("--%"), "{ps}");
-        assert!(ps.contains("& cmd.exe /s /c") && ps.contains("O\u{2019}\u{2019}Brien"), "{ps}");
+        assert!(
+            ps.contains(&format!("& '{}' /s /c", windows_cmd_executable()))
+                && ps.contains("O\u{2019}\u{2019}Brien"),
+            "{ps}"
+        );
 
         let cmd_pct = windows_batch_command(r"C:\Users\100%TEMP%\Kim (Lab)\login.bat", WindowsShell::Cmd);
         assert_eq!(cmd_pct, r#""C:\Users\100"^%"TEMP"^%"\Kim (Lab)\login.bat""#);
@@ -1526,5 +1581,47 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(ran.exists());
+    }
+
+    #[test]
+    fn r15w_08_13_14_22_23_windows_terminal_command_guards() {
+        // R15W-08: trusted absolute cmd.exe path, never bare `cmd `.
+        let bat = windows_batch_command(r"C:\Users\Kim (Lab)\pi\Pitex Agent Login.bat", WindowsShell::Cmd);
+        assert!(
+            bat.starts_with('"') && bat.contains(r"\System32\cmd.exe") && !bat.starts_with("cmd "),
+            "{bat}"
+        );
+        let ps_bat = windows_batch_command(r"C:\Users\Kim (Lab)\pi\Pitex Agent Login.bat", WindowsShell::PowerShell);
+        assert!(
+            ps_bat.contains(r"\System32\cmd.exe' /s /c") && !ps_bat.contains("& cmd.exe "),
+            "{ps_bat}"
+        );
+
+        // R15W-13: conhost wraps once with `/s /k "{command}"` for both normal and %-split batch paths.
+        let pct_bat = windows_batch_command(r"C:\Users\Kim (Lab)\100%TEMP%\login.bat", WindowsShell::Cmd);
+        let conhost_pct = windows_conhost_line(&pct_bat);
+        assert_eq!(conhost_pct, format!("/s /k \"{pct_bat}\""));
+        assert!(try_cmd_change_directory(r"C:\Papers\100% final").is_err());
+
+        // R15W-14: quote/metacharacter-sensitive commands bypass wt.exe for direct conhost.
+        assert!(prefer_direct_conhost(&bat));
+        assert!(prefer_direct_conhost(&pct_bat));
+        assert!(prefer_direct_conhost(r#"cd /d "C:\""#));
+        assert!(prefer_direct_conhost(r#"cd /d "C:\R&D""#));
+        assert!(!prefer_direct_conhost("pdflatex main.tex"));
+
+        // R15W-22: PowerShell gates command on Set-Location success using PS 5.1 compatible `if ($?)`.
+        let ps_dir = try_windows_command_in_dir("pdflatex main.tex", Some(Path::new(r"C:\my paper")), WindowsShell::PowerShell).unwrap();
+        assert_eq!(ps_dir, r"Set-Location -LiteralPath 'C:\my paper'; if ($?) { pdflatex main.tex }");
+        let ps_only = try_windows_command_in_dir("", Some(Path::new(r"C:\my paper")), WindowsShell::PowerShell).unwrap();
+        assert_eq!(ps_only, r"Set-Location -LiteralPath 'C:\my paper'");
+
+        // R15W-23: WSL directory guard is fish-compatible (no `p=$(...)` assignment) with nonempty check.
+        let wsl_dir = try_windows_command_in_dir("echo ok", Some(Path::new(r"C:\O'Brien\My paper")), WindowsShell::Wsl).unwrap();
+        assert!(!wsl_dir.contains("p=$("), "POSIX assignment breaks fish: {wsl_dir}");
+        assert_eq!(
+            wsl_dir,
+            r#"test -n "$(wslpath -u 'C:\O'\''Brien\My paper')" && cd -- "$(wslpath -u 'C:\O'\''Brien\My paper')" && echo ok"#
+        );
     }
 }

@@ -129,6 +129,37 @@ impl WindowsJob {
         // Store an integer so the owned handle can move to the reaper thread.
         Ok(Self(job.0 as usize))
     }
+
+    /// Terminates every process in the job and waits up to `timeout` for
+    /// `ActiveProcesses` to reach zero so descendants release session files
+    /// before cleanup (R15W-21, matching `PreviewEngine/Windows/src/process_tree.rs`).
+    fn terminate_and_wait(&self, timeout: std::time::Duration) {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        let handle = HANDLE(self.0 as *mut std::ffi::c_void);
+        let _ = unsafe { TerminateJobObject(handle, 1) };
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            let read = unsafe {
+                QueryInformationJobObject(
+                    Some(handle),
+                    JobObjectBasicAccountingInformation,
+                    (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    std::mem::size_of_val(&accounting) as u32,
+                    None,
+                )
+            }
+            .is_ok();
+            if !read || accounting.ActiveProcesses == 0 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 }
 
 #[cfg(all(windows, feature = "embedded-preview"))]
@@ -216,9 +247,21 @@ impl Session {
     /// the group and remove the session directory now.
     fn terminate_now(mut self) {
         #[cfg(all(windows, feature = "embedded-preview"))]
-        drop(self.job.take());
+        let job = self.job.take();
+        #[cfg(all(windows, feature = "embedded-preview"))]
+        let has_job = if let Some(job) = job {
+            job.terminate_and_wait(std::time::Duration::from_secs(2));
+            drop(job);
+            true
+        } else {
+            false
+        };
+        #[cfg(not(all(windows, feature = "embedded-preview")))]
+        let has_job = false;
         if let Some(mut child) = self.child.take() {
-            kill_group(child.id());
+            if !has_job {
+                kill_group(child.id());
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -239,17 +282,31 @@ impl Drop for Session {
         // included) and the session directory.
         std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            let mut exited = false;
             while std::time::Instant::now() < deadline {
                 if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(40));
             }
             #[cfg(all(windows, feature = "embedded-preview"))]
-            drop(job);
-            kill_group(pid);
-            let _ = child.kill();
-            let _ = child.wait();
+            let has_job = if let Some(job) = job {
+                job.terminate_and_wait(std::time::Duration::from_secs(2));
+                drop(job);
+                true
+            } else {
+                false
+            };
+            #[cfg(not(all(windows, feature = "embedded-preview")))]
+            let has_job = false;
+            if !has_job && (!cfg!(windows) || !exited) {
+                kill_group(pid);
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
@@ -265,7 +322,12 @@ fn kill_group(pid: u32) {
 #[cfg(windows)]
 fn kill_group(pid: u32) {
     use std::os::windows::process::CommandExt;
-    let _ = Command::new("taskkill")
+    let system_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let taskkill = system_root.join("System32").join("taskkill.exe");
+    let _ = Command::new(taskkill)
         .args(["/T", "/F", "/PID", &pid.to_string()])
         .creation_flags(0x0800_0000)
         .stdout(Stdio::null())
@@ -521,6 +583,10 @@ pub struct EmbeddedPreview {
     /// Real source edits noted so far.
     pub edit_revision: u64,
     history: VecDeque<SentUpdate>,
+    /// Lightweight `(generation, revision)` pairs for snapshots evicted past
+    /// `SNAPSHOT_HISTORY` so lagged post-final-build renders still pass the
+    /// final-floor check (R15L-13).
+    evicted_revisions: Vec<(u64, u64)>,
     displayed: Option<Displayed>,
     draft_generation: Option<u64>,
     /// Compiled buffer snapshot of the publication SyncTeX is bound to.
@@ -551,6 +617,7 @@ impl Default for EmbeddedPreview {
             generation: 0,
             edit_revision: 0,
             history: VecDeque::new(),
+            evicted_revisions: Vec::new(),
             displayed: None,
             draft_generation: None,
             bound_snapshot: None,
@@ -665,6 +732,7 @@ impl EmbeddedPreview {
         self.last_flush = None;
         self.last_failure = None;
         self.history.clear();
+        self.evicted_revisions.clear();
         self.displayed = None;
         self.draft_generation = None;
         self.bound_snapshot = None;
@@ -837,7 +905,9 @@ impl EmbeddedPreview {
             snapshot: ctx.identity,
         });
         while self.history.len() > SNAPSHOT_HISTORY {
-            self.history.pop_front();
+            if let Some(evicted) = self.history.pop_front() {
+                self.evicted_revisions.push((evicted.generation, evicted.revision));
+            }
         }
         let generation = self.generation;
         session.post(move |o| o.update = Some((generation, ctx.buffers)));
@@ -895,7 +965,14 @@ impl EmbeddedPreview {
     /// the generation is no longer known (treated as ineligible once a
     /// final build set a floor).
     fn revision_of(&self, generation: u64) -> Option<u64> {
-        self.sent_update(generation).map(|u| u.revision)
+        self.sent_update(generation)
+            .map(|u| u.revision)
+            .or_else(|| {
+                self.evicted_revisions
+                    .binary_search_by_key(&generation, |&(g, _)| g)
+                    .ok()
+                    .map(|idx| self.evicted_revisions[idx].1)
+            })
     }
 
     fn eligible_over_final(&self, generation: u64) -> bool {
@@ -1601,5 +1678,33 @@ mod tests {
         let second_session = ep.session_id().expect("helper respawned");
         assert_ne!(second_session, first_session);
         ep.terminate_now();
+    }
+
+    /// R15L-13: sustained typing beyond `SNAPSHOT_HISTORY = 32` after a final
+    /// build must not drop valid lagged post-final-build publications as stale.
+    #[test]
+    fn lagged_publication_beyond_snapshot_history_remains_eligible_over_final_floor() {
+        let mut ep = running();
+        ep.note_final_build_started();
+        ep.note_final_build_published(); // final_floor = Some(0)
+
+        for i in 1..=35u64 {
+            ep.note_edit(i * 10);
+            assert_eq!(
+                ep.flush(ctx("main.tex", &[("/p/main.tex", i)])),
+                FlushOutcome::Sent
+            );
+        }
+        assert!(ep.snapshot_for(2).is_none(), "generation 2 should be evicted from snapshot history");
+        assert_eq!(ep.revision_of(2), Some(2));
+        assert!(ep.eligible_over_final(2));
+
+        let mut pub2 = publication(2);
+        pub2.bytes = Some(vec![b'%'].into());
+        let outcome = ep.apply(1, PreviewEvent::Published(pub2));
+        assert!(
+            matches!(outcome, ApplyOutcome::Display(_)),
+            "expected Display for lagged gen=2 above final_floor"
+        );
     }
 }

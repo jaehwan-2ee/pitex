@@ -541,15 +541,94 @@ fn default_ssh_executable() -> PathBuf {
     PathBuf::from("/usr/bin/ssh")
 }
 
-#[cfg(windows)]
-fn default_ssh_executable() -> PathBuf {
-    if let Some(root) = std::env::var_os("SystemRoot") {
-        let bundled = Path::new(&root).join("System32").join("OpenSSH").join("ssh.exe");
-        if bundled.is_file() {
-            return bundled;
+/// R15W-08: resolves a trusted absolute Windows OpenSSH executable path,
+/// checking `%SystemRoot%\System32\OpenSSH\ssh.exe`, trusted installed
+/// locations, and absolute `PATH` directories (excluding CWD/relative entries).
+#[cfg(any(windows, test))]
+fn resolve_trusted_windows_ssh_in(
+    system_root: Option<&str>,
+    program_files: Option<&str>,
+    path_env: Option<&str>,
+) -> PathBuf {
+    let root = system_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(['%', '"', '\r', '\n', '\0']))
+        .unwrap_or(r"C:\Windows");
+    let bundled = Path::new(root)
+        .join("System32")
+        .join("OpenSSH")
+        .join("ssh.exe");
+    if bundled.is_file() {
+        return bundled;
+    }
+    if let Some(pf) = program_files
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(['%', '"', '\r', '\n', '\0']))
+    {
+        for rel in [r"OpenSSH\ssh.exe", r"Git\usr\bin\ssh.exe"] {
+            let candidate = Path::new(pf).join(rel);
+            if candidate.is_file() {
+                return candidate;
+            }
         }
     }
-    PathBuf::from("ssh.exe")
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            // Never search relative or empty PATH entries (which resolve CWD).
+            let raw = dir.to_string_lossy();
+            let is_abs_win = raw.starts_with(r"\\")
+                || (raw.as_bytes().len() >= 3
+                    && raw.as_bytes()[0].is_ascii_alphabetic()
+                    && raw.as_bytes()[1] == b':'
+                    && matches!(raw.as_bytes()[2], b'\\' | b'/'));
+            if !dir.is_absolute() && !is_abs_win {
+                continue;
+            }
+            let candidate = dir.join("ssh.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    bundled
+}
+
+/// Trusted absolute Windows OpenSSH path for interactive `cmd.exe` / PowerShell
+/// commands (R15W-08), never falling back to a bare `ssh` name.
+fn trusted_windows_ssh_executable() -> String {
+    #[cfg(windows)]
+    {
+        resolve_trusted_windows_ssh_in(
+            std::env::var("SystemRoot").ok().as_deref(),
+            std::env::var("ProgramFiles").ok().as_deref(),
+            std::env::var("PATH").ok().as_deref(),
+        )
+        .to_string_lossy()
+        .into_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        let root = std::env::var("SystemRoot")
+            .ok()
+            .filter(|s| {
+                let t = s.trim();
+                t.as_bytes().len() >= 2
+                    && t.as_bytes()[0].is_ascii_alphabetic()
+                    && t.as_bytes()[1] == b':'
+                    && !t.contains(['%', '"', '\r', '\n', '\0'])
+            })
+            .unwrap_or_else(|| r"C:\Windows".to_string());
+        format!(r"{}\System32\OpenSSH\ssh.exe", root.trim_end_matches('\\'))
+    }
+}
+
+#[cfg(windows)]
+fn default_ssh_executable() -> PathBuf {
+    resolve_trusted_windows_ssh_in(
+        std::env::var("SystemRoot").ok().as_deref(),
+        std::env::var("ProgramFiles").ok().as_deref(),
+        std::env::var("PATH").ok().as_deref(),
+    )
 }
 
 /// `pitex` is a GUI-subsystem app on Windows — a console child spawned
@@ -1696,6 +1775,9 @@ fn paths_alias_on_disk(root: &Path, a: &str, b: &str) -> bool {
 /// Case-clashing groups for Windows pull: distinct device paths that fold
 /// together always clash, while a manifest-only or conflict-only key only
 /// clashes with a device key when the two actually alias on `root`.
+/// R15W-05: group device members independently via `case_clashing_groups` so a
+/// remote directory `"sub/"` and its own children `"sub/a.tex"` do not count
+/// as a device-side collision.
 #[cfg(any(windows, test))]
 fn clashing_groups_for_pull<'a>(
     root: &Path,
@@ -1713,32 +1795,62 @@ fn clashing_groups_for_pull<'a>(
     RemoteSyncRules::case_clashing_groups(all.iter())
         .into_iter()
         .filter_map(|group| {
-            let device_count = group
+            let (device_members, extra_members): (Vec<String>, Vec<String>) = group
                 .iter()
-                .filter(|p| device_set.contains(p.as_str()))
-                .count();
-            if device_count > 1 {
+                .cloned()
+                .partition(|p| device_set.contains(p.as_str()));
+            if device_members.is_empty() {
+                return None;
+            }
+            if !RemoteSyncRules::case_clashing_groups(device_members.iter()).is_empty() {
                 return Some(group);
             }
-            let Some(dev) = group
-                .iter()
-                .find(|p| device_set.contains(p.as_str()))
-                .cloned()
-            else {
-                return None;
-            };
-            let mut filtered: Vec<String> = group
+            let aliased_extras: Vec<String> = extra_members
                 .into_iter()
-                .filter(|p| p == &dev || paths_alias_on_disk(root, p, &dev))
+                .filter(|extra| {
+                    device_members
+                        .iter()
+                        .any(|dev| paths_alias_on_disk(root, extra, dev))
+                })
                 .collect();
-            if filtered.len() > 1 {
-                filtered.sort();
-                Some(filtered)
-            } else {
-                None
+            if aliased_extras.is_empty() {
+                return None;
             }
+            let mut filtered: Vec<String> = device_members
+                .into_iter()
+                .filter(|dev| {
+                    aliased_extras
+                        .iter()
+                        .any(|extra| paths_alias_on_disk(root, extra, dev))
+                })
+                .collect();
+            filtered.extend(aliased_extras);
+            filtered.sort();
+            filtered.dedup();
+            (filtered.len() > 1).then_some(filtered)
         })
         .collect()
+}
+
+/// R15W-18: shared Windows predicate matching `path` or any ancestor prefix
+/// against `clashing` under BMP case folding so third spellings (`MAIN.TEX`,
+/// `SUB/c.tex`) cannot bypass save validation or upload selection.
+#[cfg(any(windows, test))]
+fn is_clashing_path(clashing: &HashSet<String>, path: &str) -> bool {
+    if clashing.is_empty() {
+        return false;
+    }
+    let trimmed = path.trim_end_matches('/');
+    let folded: HashSet<String> = clashing
+        .iter()
+        .map(|entry| fold_case_bmp(entry.trim_end_matches('/')))
+        .collect();
+    if folded.contains(&fold_case_bmp(trimmed)) {
+        return true;
+    }
+    trimmed
+        .match_indices('/')
+        .any(|(end, _)| folded.contains(&fold_case_bmp(&trimmed[..end])))
 }
 
 /// R9W-12: the mirror folder on disk may be spelled `Sub` while the
@@ -1984,6 +2096,8 @@ impl SyncPlanner {
     }
 }
 
+const ROLLBACK_RECOVERY_MARKER: &str = "Recover the original at ";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
     pub downloaded: Vec<String>,
@@ -2001,6 +2115,10 @@ pub struct SyncReport {
     /// Names held back by collisions or filesystem errors.
     /// They are in `failed` too, and the next pull tries again.
     pub held: Vec<String>,
+    /// R15W-06: case-rename double failures whose original bytes are stranded
+    /// in a temporary recovery path. Also listed in `failed` for partial-sync
+    /// diagnostics, but excluded from automatic watcher retries.
+    pub rollback_recovery: Vec<String>,
 }
 
 impl SyncReport {
@@ -2010,6 +2128,22 @@ impl SyncReport {
 
     pub fn is_partial(&self) -> bool {
         !self.failed.is_empty()
+    }
+
+    /// True when this report carries a stranded case-rename recovery path
+    /// that must be surfaced immediately and never auto-retried by watchers.
+    pub fn has_rollback_recovery(&self) -> bool {
+        !self.rollback_recovery.is_empty()
+            || self
+                .held
+                .iter()
+                .chain(&self.failed)
+                .any(|entry| entry.contains(ROLLBACK_RECOVERY_MARKER))
+    }
+
+    /// True when held entries are eligible for an automatic unwatched retry.
+    pub fn has_retryable_held(&self) -> bool {
+        !self.held.is_empty() && !self.has_rollback_recovery()
     }
 }
 
@@ -2727,8 +2861,14 @@ impl RemoteSync {
         inner
             .conflicts
             .retain(|path| !RemoteSyncRules::is_excluded_path(path));
-        let (remote, remote_dirs) = self.remote_hashes_and_dirs(&mut inner)?;
-        self.apply_listing(&mut inner, remote, remote_dirs)
+        let (remote, remote_dirs, unreadable) = self.remote_hashes_and_dirs(&mut inner)?;
+        let mut report = self.apply_listing(&mut inner, remote, remote_dirs)?;
+        if !unreadable.is_empty() {
+            report.failed.extend(unreadable);
+            report.failed.sort();
+            report.failed.dedup();
+        }
+        Ok(report)
     }
 
     fn apply_listing(
@@ -2851,7 +2991,7 @@ impl RemoteSync {
         let staged = if plan.download.is_empty() {
             HashMap::new()
         } else {
-            self.download(&plan.download)?
+            self.download(&plan.download, true)?
         };
         // Missing from the listing is not proof of deletion (too large,
         // unreadable directory…): only a confirmed absence — or a confirmed
@@ -2888,8 +3028,15 @@ impl RemoteSync {
             // Before anything is written below a renamed folder.
             #[cfg(windows)]
             {
-                (report.renamed, report.held) = take_device_case(&sync.mirror.root(), &device_spellings);
+                let (renamed, held) = take_device_case(&sync.mirror.root(), &device_spellings);
+                report.renamed = renamed;
+                let (rollback_recovery, retryable_held): (Vec<String>, Vec<String>) = held
+                    .into_iter()
+                    .partition(|entry| entry.contains(ROLLBACK_RECOVERY_MARKER));
+                report.rollback_recovery = rollback_recovery;
+                report.held = retryable_held;
                 failed.extend(report.held.iter().cloned());
+                failed.extend(report.rollback_recovery.iter().cloned());
             }
             // Apply deletions first so a file <-> folder type change on the
             // device clears the untouched local entry before placing the new
@@ -3010,7 +3157,7 @@ impl RemoteSync {
             // tree without requiring a file inside them.
             for dir in &remote_dirs {
                 #[cfg(windows)]
-                if inner.clashing.contains(dir) {
+                if is_clashing_path(&inner.clashing, dir) {
                     continue;
                 }
                 let made = sync.contained_url(dir, true).is_some_and(|url| {
@@ -3067,6 +3214,18 @@ impl RemoteSync {
         };
         #[cfg(windows)]
         let paths = &spelled[..];
+        #[cfg(windows)]
+        {
+            let inner = lock(&self.inner);
+            if let Some(path) = paths.iter().find(|p| is_clashing_path(&inner.clashing, p)) {
+                return Err(SshError::Remote {
+                    status: -1,
+                    message: format!(
+                        "{path} differs only in letter case from another remote file; Windows can't hold both."
+                    ),
+                });
+            }
+        }
         let before: Vec<Option<String>> = {
             let inner = lock(&self.inner);
             paths.iter().map(|path| inner.manifest.get(path).cloned()).collect()
@@ -3146,9 +3305,7 @@ impl RemoteSync {
         #[cfg(windows)]
         {
             let inner = lock(&self.inner);
-            if inner.clashing.contains(path)
-                || path.match_indices('/').any(|(end, _)| inner.clashing.contains(&path[..end]))
-            {
+            if is_clashing_path(&inner.clashing, path) {
                 return Err(SshError::Remote {
                     status: -1,
                     message: format!(
@@ -3221,6 +3378,18 @@ impl RemoteSync {
         };
         let mut report = SyncReport::default();
         report.conflicts = inner.conflicts.iter().cloned().collect();
+        #[cfg(windows)]
+        let changed: Vec<String> = {
+            let (allowed, clashing_skipped): (Vec<String>, Vec<String>) = changed
+                .into_iter()
+                .partition(|path| !is_clashing_path(&inner.clashing, path));
+            if !clashing_skipped.is_empty() {
+                report.failed.extend(clashing_skipped);
+                report.failed.sort();
+                report.failed.dedup();
+            }
+            allowed
+        };
         if changed.is_empty() {
             return Ok(report);
         }
@@ -3347,7 +3516,7 @@ impl RemoteSync {
         }
         let mut inner = lock(&self.inner);
         #[cfg(windows)]
-        if inner.clashing.contains(path) {
+        if is_clashing_path(&inner.clashing, path) {
             return Err(SshError::Remote {
                 status: -1,
                 message: format!("{path} differs only in letter case from another remote file; Windows can't hold both."),
@@ -3436,14 +3605,15 @@ impl RemoteSync {
         let safe: Vec<String> = safe
             .into_iter()
             .filter(|path| {
-                RemoteSyncRules::is_supported_local_path(path) && !inner.clashing.contains(path)
+                RemoteSyncRules::is_supported_local_path(path)
+                    && !is_clashing_path(&inner.clashing, path)
             })
             .collect();
         if safe.is_empty() {
             return Ok((Vec::new(), BTreeSet::new(), Vec::new()));
         }
         let _staging_cleanup = RemoveOnDrop(self.mirror.staging_dir());
-        let staged = self.download(&safe)?;
+        let staged = self.download_for_fetch(&safe)?;
         let mut fetched = Vec::new();
         let mut placed = BTreeSet::new();
         let mut preserved = Vec::new();
@@ -3530,7 +3700,7 @@ impl RemoteSync {
                 let inner = lock(&self.inner);
                 if !RemoteSyncRules::is_supported_local_path(path) {
                     Some(format!("{path} is not a name Windows can hold."))
-                } else if inner.clashing.contains(path) {
+                } else if is_clashing_path(&inner.clashing, path) {
                     Some(format!(
                         "{path} differs only in letter case from another remote file; Windows can't hold both."
                     ))
@@ -3667,7 +3837,7 @@ impl RemoteSync {
             })?;
         } else {
             let _staging_cleanup = RemoveOnDrop(self.mirror.staging_dir());
-            let staged = self.download(&[path.to_string()])?;
+            let staged = self.download(&[path.to_string()], false)?;
             let Some(file) = staged.get(path) else {
                 return Err(SshError::Remote {
                     status: -1,
@@ -4041,7 +4211,12 @@ impl RemoteSync {
             .map(String::as_str)
             .filter(|p| {
                 let path = p.strip_suffix('/').unwrap_or(p);
-                RemoteSyncRules::is_safe_relative_path(path) && !RemoteSyncRules::is_excluded_path(path)
+                let live_stem_dir = p.ends_with('/')
+                    && path
+                        .strip_prefix(".pitex-live/")
+                        .is_some_and(|stem| !stem.is_empty() && !stem.contains('/'));
+                RemoteSyncRules::is_safe_relative_path(path)
+                    && (!RemoteSyncRules::is_excluded_path(path) || live_stem_dir)
             })
             .collect();
         if safe.is_empty() {
@@ -4130,8 +4305,12 @@ impl RemoteSync {
             });
         }
         let conn = &self.mirror.project.connection;
-        let ssh_cmd = if shell == LocalShell::Wsl { "ssh.exe" } else { "ssh" };
-        let mut argv: Vec<String> = vec![ssh_cmd.into(), "-t".into(), "-o".into(), "RemoteCommand=none".into()];
+        let ssh_cmd: String = match shell {
+            LocalShell::Wsl => "ssh.exe".into(),
+            LocalShell::Cmd | LocalShell::PowerShell => trusted_windows_ssh_executable(),
+            LocalShell::Posix => "ssh".into(),
+        };
+        let mut argv: Vec<String> = vec![ssh_cmd, "-t".into(), "-o".into(), "RemoteCommand=none".into()];
         if let Some(port) = conn.port {
             argv.push("-p".into());
             argv.push(port.to_string());
@@ -4351,7 +4530,7 @@ impl RemoteSync {
     /// POSIX sh no-clobber move helper: prefixes relative paths with `./`,
     /// uses atomic `ln` + `-ef` + `rm` for regular files (failing with 17 on
     /// concurrent destination creation), and guards non-file/linkless moves.
-    const MV_NX_FN: &'static str = r#"mv_nx() { case $1 in /*|./*) u=$1 ;; *) u=./$1 ;; esac; case $2 in /*|./*) v=$2 ;; *) v=./$2 ;; esac; [ ! -e "$v" ] && [ ! -L "$v" ] || return 17; if [ -f "$u" ] && [ ! -L "$u" ] && ln -- "$u" "$v" 2>/dev/null; then if [ "$v" -ef "$u" ]; then rm -f -- "$u"; return 0; else rm -f -- "$v/${u##*/}"; return 17; fi; fi; [ ! -e "$v" ] && [ ! -L "$v" ] || return 17; mv -- "$u" "$v"; }"#;
+    const MV_NX_FN: &'static str = r#"mv_nx() { case $1 in /*|./*) u=$1 ;; *) u=./$1 ;; esac; case $2 in /*|./*) v=$2 ;; *) v=./$2 ;; esac; [ ! -e "$v" ] && [ ! -L "$v" ] || return 17; if [ -f "$u" ] && [ ! -L "$u" ] && ln -- "$u" "$v" 2>/dev/null; then if [ "$v" -ef "$u" ]; then rm -f -- "$u" || { rm -f -- "$v"; return 1; }; return 0; else rm -f -- "$v/${u##*/}"; return 17; fi; fi; [ ! -e "$v" ] && [ ! -L "$v" ] || return 17; mv -- "$u" "$v"; }"#;
 
     fn verify_staged_displaced_fragment() -> String {
         format!(
@@ -4502,15 +4681,66 @@ impl RemoteSync {
 
     // ── Transfers ──
 
-    fn download(&self, paths: &[String]) -> Result<HashMap<String, StagedFile>, SshError> {
+    fn download(&self, paths: &[String], allow_missing: bool) -> Result<HashMap<String, StagedFile>, SshError> {
+        let (staged, result, _) = self.download_raw(paths)?;
+        if !allow_missing && result.status != 0 {
+            return Err(SshError::Remote {
+                status: result.status,
+                message: SshClient::reason(&result.stderr_text())
+                    .unwrap_or_else(|| "Download failed.".to_string()),
+            });
+        }
+        Ok(staged)
+    }
+
+    /// R15L-19: `fetch()` tolerates genuinely absent optional build outputs
+    /// (e.g. `absent.aux`), but must reject torn archives (`tar` exit 1),
+    /// empty/full-count non-zero exits, or unreadable existing outputs.
+    fn download_for_fetch(&self, paths: &[String]) -> Result<HashMap<String, StagedFile>, SshError> {
+        let (staged, result, unique_paths) = self.download_raw(paths)?;
+        if result.status != 0 {
+            let mut fail = result.status == 1
+                || staged.is_empty()
+                || staged.len() == unique_paths.len();
+            if !fail {
+                let missing: Vec<String> = unique_paths
+                    .iter()
+                    .filter(|p| !staged.contains_key(*p))
+                    .cloned()
+                    .collect();
+                let states = self.probe(&missing)?;
+                fail = missing
+                    .iter()
+                    .any(|p| !matches!(states.get(p), Some(RemoteFileState::Absent)));
+            }
+            if fail {
+                return Err(SshError::Remote {
+                    status: result.status,
+                    message: SshClient::reason(&result.stderr_text())
+                        .unwrap_or_else(|| "Download failed.".to_string()),
+                });
+            }
+        }
+        Ok(staged)
+    }
+
+    fn download_raw(
+        &self,
+        paths: &[String],
+    ) -> Result<(HashMap<String, StagedFile>, SshCommandResult, Vec<String>), SshError> {
         let _ = std::fs::remove_dir_all(self.mirror.staging_dir());
         std::fs::create_dir_all(self.mirror.staging_dir()).map_err(remote_io)?;
         std::fs::create_dir_all(self.mirror.work_dir()).map_err(remote_io)?;
         let archive = self.mirror.work_dir().join("download.tar");
         let _archive_cleanup = RemoveOnDrop(archive.clone());
-        let list = paths.join("\u{0}");
-        // tar exits non-zero when a listed file vanished meanwhile; what it
-        // did archive is still usable, so only an empty archive is an error.
+        let unique_paths: Vec<String> = paths
+            .iter()
+            .filter(|path| RemoteSyncRules::is_safe_relative_path(path))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let list = unique_paths.join("\u{0}");
         let result = self.client.run(
             &remote_scripts::tar_out(),
             &[self.remote_root().to_string()],
@@ -4525,21 +4755,14 @@ impl RemoteSync {
                     .unwrap_or_else(|| "Download failed.".to_string()),
             });
         }
-        let wanted: HashSet<&str> = paths
-            .iter()
-            .map(String::as_str)
-            .filter(|path| RemoteSyncRules::is_safe_relative_path(path))
-            .collect();
+        let wanted: HashSet<&str> = unique_paths.iter().map(String::as_str).collect();
         let wanted = |name: &str| wanted.contains(name);
         std::fs::File::open(&archive)
             .and_then(|file| tar::unpack(&mut std::io::BufReader::new(file), tar::Extraction::Requested(&wanted), &self.mirror.staging_dir()))
             .map_err(remote_io)?;
         let mut staged = HashMap::new();
         let staging_root = resolved(&self.mirror.staging_dir());
-        for path in paths {
-            if !RemoteSyncRules::is_safe_relative_path(path) {
-                continue;
-            }
+        for path in &unique_paths {
             let url = join_relative(&staging_root, path);
             // A symlink anywhere on the way (a hostile archive's `dir ->
             // /home/me` followed by `dir/.ssh/id_ed25519`) would make the
@@ -4551,7 +4774,7 @@ impl RemoteSync {
                 staged.insert(path.clone(), StagedFile { url, hash });
             }
         }
-        Ok(staged)
+        Ok((staged, result, unique_paths))
     }
 
     /// Uploads snapshots of `paths`; on the device each replaces the remote
@@ -4653,7 +4876,7 @@ impl RemoteSync {
     fn remote_hashes_and_dirs(
         &self,
         inner: &mut SyncInner,
-    ) -> Result<(HashMap<String, String>, Vec<String>), SshError> {
+    ) -> Result<(HashMap<String, String>, Vec<String>, Vec<String>), SshError> {
         let root = [self.remote_root().to_string()];
         let listing = match self
             .client
@@ -4670,6 +4893,7 @@ impl RemoteSync {
         };
         let (now, stats, dirs) = remote_scripts::parse_stats_and_dirs(&listing.stdout_text());
         let mut remote = HashMap::new();
+        let mut unreadable = Vec::new();
         let mut stale = String::new();
         for (path, (key, _)) in &stats {
             match inner.remote_stats.get(path) {
@@ -4693,15 +4917,14 @@ impl RemoteSync {
                 });
             }
             remote.extend(remote_scripts::parse_hashes(&hashed.stdout_text()));
-            // Probe any file missing a hash when the hasher failed (1/123) or
-            // when the file is already tracked in the manifest so an unreadable
-            // synced file cannot silently leave the mirror marked Synced.
+            // R15L-25: probe every listed file absent from `remote`
+            // unconditionally so unreadable new remote files are reported as
+            // per-file failures (never silently Synced) regardless of
+            // `sha256sum` exit status, while manifested unreadable files still
+            // fail the pull without deleting the cached copy.
             let mut missing: Vec<String> = stats
                 .keys()
-                .filter(|path| {
-                    !remote.contains_key(*path)
-                        && (hashed.status != 0 || inner.manifest.contains_key(*path))
-                })
+                .filter(|path| !remote.contains_key(*path))
                 .cloned()
                 .collect();
             missing.sort();
@@ -4714,10 +4937,13 @@ impl RemoteSync {
                         }
                         Some(RemoteFileState::Absent) => {}
                         Some(RemoteFileState::Unavailable) | None => {
-                            return Err(SshError::Remote {
-                                status: -1,
-                                message: format!("Could not read {path} on {}.", self.device_name()),
-                            });
+                            if inner.manifest.contains_key(&path) {
+                                return Err(SshError::Remote {
+                                    status: -1,
+                                    message: format!("Could not read {path} on {}.", self.device_name()),
+                                });
+                            }
+                            unreadable.push(path);
                         }
                     }
                 }
@@ -4731,7 +4957,7 @@ impl RemoteSync {
                 Some((path, (key, hash)))
             })
             .collect();
-        Ok((remote, dirs))
+        Ok((remote, dirs, unreadable))
     }
 
     fn probe(&self, paths: &[String]) -> Result<HashMap<String, RemoteFileState>, SshError> {
@@ -6146,7 +6372,7 @@ fn format_local_shell_command(argv: &[String], shell: LocalShell) -> Result<Stri
             let mut parts = Vec::with_capacity(argv.len());
             for (i, a) in argv.iter().enumerate() {
                 if i == 0 {
-                    parts.push(a.clone());
+                    parts.push(format!("& {}", quote_powershell(a)));
                 } else {
                     parts.push(quote_powershell(a));
                 }
@@ -6155,19 +6381,15 @@ fn format_local_shell_command(argv: &[String], shell: LocalShell) -> Result<Stri
         }
         LocalShell::Cmd => {
             let mut parts = Vec::with_capacity(argv.len());
-            for (i, a) in argv.iter().enumerate() {
-                if i == 0 {
-                    parts.push(a.clone());
-                } else {
-                    if a.contains('%') {
-                        return Err(SshError::Remote {
-                            status: -1,
-                            message: "cmd.exe cannot safely quote '%' in SSH terminal commands; switch the terminal shell to PowerShell.".into(),
-                        });
-                    }
-                    let escaped = a.replace('"', "\\\"");
-                    parts.push(format!("\"{escaped}\""));
+            for a in argv {
+                if a.contains('%') {
+                    return Err(SshError::Remote {
+                        status: -1,
+                        message: "cmd.exe cannot safely quote '%' in SSH terminal commands; switch the terminal shell to PowerShell.".into(),
+                    });
                 }
+                let escaped = a.replace('"', "\\\"");
+                parts.push(format!("\"{escaped}\""));
             }
             Ok(parts.join(" "))
         }
@@ -7390,5 +7612,115 @@ mod r14_unit_tests {
     fn join_relative_splits_components_cleanly() {
         let joined = join_relative(Path::new("/root"), "a/b/c.tex");
         assert_eq!(joined, Path::new("/root").join("a").join("b").join("c.tex"));
+    }
+
+    #[test]
+    fn r15w_05_clashing_groups_for_pull_does_not_deadlock_folder_case_rename() {
+        let dir = std::env::temp_dir().join(format!("pitex-r15w05-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = RemoveOnDrop(dir.clone());
+
+        // Remote has `sub/`, `sub/a.tex`, `sub/b.tex`; manifest retains stale `Sub/a.tex`,
+        // and `Sub/` is absent locally: must NOT count `sub/` + children as a device clash.
+        let device = vec![
+            "sub/".to_string(),
+            "sub/a.tex".to_string(),
+            "sub/b.tex".to_string(),
+        ];
+        let manifest = ["Sub/a.tex".to_string()];
+        let groups = clashing_groups_for_pull(&dir, &device, manifest.iter(), std::iter::empty());
+        assert!(groups.is_empty(), "folder + children must not deadlock pull: {groups:?}");
+
+        // Genuine device-side folder clash still clashes unconditionally.
+        let device_clash = vec!["Sub/a.tex".to_string(), "sub/b.tex".to_string()];
+        let groups = clashing_groups_for_pull(&dir, &device_clash, std::iter::empty(), std::iter::empty());
+        assert_eq!(groups, vec![vec!["Sub/a.tex".to_string(), "sub/b.tex".to_string()]]);
+    }
+
+    #[test]
+    fn r15w_06_sync_report_distinguishes_rollback_recovery_from_retryable_held() {
+        let mut ordinary = SyncReport::default();
+        ordinary.held.push("parts".into());
+        ordinary.failed.push("parts".into());
+        assert!(!ordinary.has_rollback_recovery());
+        assert!(ordinary.has_retryable_held());
+
+        let mut structured = SyncReport::default();
+        structured
+            .rollback_recovery
+            .push("main.tex: rename failed. Recover the original at C:\\m\\.pitex-case-1.tmp.".into());
+        structured
+            .failed
+            .push("main.tex: rename failed. Recover the original at C:\\m\\.pitex-case-1.tmp.".into());
+        assert!(structured.has_rollback_recovery());
+        assert!(!structured.has_retryable_held());
+
+        // Even if a caller populates only `held` with the recovery marker, it is never auto-retried.
+        let mut legacy_held = SyncReport::default();
+        legacy_held
+            .held
+            .push("main.tex: Recover the original at /tmp/.pitex-case-2.tmp.".into());
+        assert!(legacy_held.has_rollback_recovery());
+        assert!(!legacy_held.has_retryable_held());
+    }
+
+    #[test]
+    fn r15w_08_interactive_ssh_uses_trusted_absolute_windows_executable() {
+        let dir = std::env::temp_dir().join(format!("pitex-r15w08-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sys = dir.join("Windows").join("System32").join("OpenSSH");
+        std::fs::create_dir_all(&sys).unwrap();
+        let bundled = sys.join("ssh.exe");
+        std::fs::write(&bundled, "stub").unwrap();
+        let _cleanup = RemoveOnDrop(dir.clone());
+
+        let resolved = resolve_trusted_windows_ssh_in(
+            Some(dir.join("Windows").to_str().unwrap()),
+            None,
+            Some("."),
+        );
+        assert_eq!(resolved, bundled);
+
+        let conn = SshConnection::new("lab", "gpu.example.edu", Some("alice".into()), None, None);
+        let mirror = RemoteMirror {
+            project: RemoteProject::new(conn, "/srv/paper"),
+            directory: PathBuf::from("/tmp/m"),
+        };
+        let sync = RemoteSync::new(mirror, SshClient::new(SshConnection::new("lab", "gpu.example.edu", None, None, None)), None);
+
+        let cmd = sync.interactive_shell_command(None, LocalShell::Cmd).unwrap();
+        assert!(
+            cmd.starts_with('"') && cmd.contains(r"\System32\OpenSSH\ssh.exe") && !cmd.starts_with("ssh "),
+            "Cmd SSH must quote trusted absolute ssh.exe: {cmd}"
+        );
+        let pwsh = sync.interactive_shell_command(None, LocalShell::PowerShell).unwrap();
+        assert!(
+            pwsh.starts_with("& '") && pwsh.contains(r"\System32\OpenSSH\ssh.exe") && !pwsh.starts_with("ssh "),
+            "PowerShell SSH must invoke quoted trusted absolute ssh.exe via &: {pwsh}"
+        );
+        let wsl = sync.interactive_shell_command(None, LocalShell::Wsl).unwrap();
+        assert!(wsl.starts_with("ssh.exe "), "WSL must keep ssh.exe: {wsl}");
+    }
+
+    #[test]
+    fn r15w_18_is_clashing_path_folds_blocked_files_and_ancestors() {
+        let clashing: HashSet<String> = ["Main.tex", "main.tex", "Sub", "sub", "Sub/a.tex", "sub/b.tex"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(is_clashing_path(&clashing, "MAIN.TEX"));
+        assert!(is_clashing_path(&clashing, "SUB/c.tex"));
+        assert!(is_clashing_path(&clashing, "sub/"));
+        assert!(!is_clashing_path(&clashing, "other.tex"));
+        assert!(!is_clashing_path(&clashing, "other/Main.tex"));
+
+        // A file-level clash inside a non-clashing directory must not block unrelated siblings.
+        let file_only: HashSet<String> = ["dir/Main.tex", "dir/main.tex"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(is_clashing_path(&file_only, "DIR/MAIN.TEX"));
+        assert!(!is_clashing_path(&file_only, "dir/other.tex"));
     }
 }

@@ -209,8 +209,15 @@ fn compile(options: &SearchOptions) -> Result<Option<Regex>, InvalidPattern> {
         .map_err(|e| InvalidPattern(e.to_string()))
 }
 
+fn is_combining_mark(c: char) -> bool {
+    static MARK_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = MARK_RE.get_or_init(|| Regex::new(r"^\p{M}$").expect("valid Unicode Mark regex"));
+    let mut buf = [0u8; 4];
+    re.is_match(c.encode_utf8(&mut buf))
+}
+
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_alphanumeric() || c == '_' || (!c.is_ascii() && is_combining_mark(c))
 }
 
 fn is_reportable_match(m: Match<'_>, text: &str, whole_word: bool) -> bool {
@@ -545,4 +552,39 @@ fn glob(p: &[char], s: &[char]) -> bool {
         }
     }
     dp[n]
+}
+
+#[cfg(test)]
+mod combining_mark_tests {
+    use super::*;
+
+    #[test]
+    fn whole_word_treats_combining_marks_as_word_chars() {
+        let opts = SearchOptions {
+            query: "cafe".into(),
+            whole_word: true,
+            ..Default::default()
+        };
+        let compiled = CompiledSearch::compile(&opts).unwrap();
+        let text = "cafe\u{0301} cafe\n";
+        let hits = compiled.search(text);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].byte_column, "cafe\u{0301} ".len());
+
+        let nfd_opts = SearchOptions {
+            query: "cafe\u{0301}".into(),
+            whole_word: true,
+            ..Default::default()
+        };
+        let nfd_compiled = CompiledSearch::compile(&nfd_opts).unwrap();
+        let nfd_text = "cafe\u{0301}s cafe\u{0301}\n";
+        let nfd_hits = nfd_compiled.search(nfd_text);
+        assert_eq!(nfd_hits.len(), 1);
+        assert_eq!(nfd_hits[0].byte_column, "cafe\u{0301}s ".len());
+
+        // Mc (spacing combining mark) and Me (enclosing mark) also count as word chars.
+        assert!(is_word('\u{0301}')); // Mn
+        assert!(is_word('\u{093E}')); // Mc
+        assert!(is_word('\u{20DD}')); // Me
+    }
 }

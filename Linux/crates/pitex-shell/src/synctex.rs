@@ -146,6 +146,87 @@ pub fn companion_usable(pdf: &Path) -> bool {
     usable_companion_path(pdf).is_some()
 }
 
+/// Refuses CLI fallback when `SyncTeXIndex::open` rejected a readable file on
+/// the same fingerprint due to a budget/bomb condition (R15L-01), while still
+/// permitting legitimate `.synctex.gz` files with >16x ratio up to CSyncTeX's
+/// 128x `READ_BUDGET_GZIP_RATIO` cap.
+fn refuse_unsafe_cli_fallback(pdf: &Path, metadata: &[u8]) -> Result<(), SyncTeXSupportError> {
+    if has_cyclic_form_references(metadata) {
+        return Err(SyncTeXSupportError::Query(
+            "SyncTeX metadata contains cyclic form references.".into(),
+        ));
+    }
+    let path = metadata_path(pdf);
+    let is_gz = path.extension().is_some_and(|ext| ext == "gz");
+    if is_gz {
+        if let Ok(file_meta) = std::fs::metadata(&path) {
+            let ratio_limit = file_meta.len().saturating_mul(128).max(1 << 20);
+            if (metadata.len() as u64) > ratio_limit {
+                return Err(SyncTeXSupportError::Query(
+                    "SyncTeX gzip expansion ratio exceeds safety budget.".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Detects cyclic SyncTeX form references (`<tag` transitively referencing
+/// `ftag:`). Iterative 3-color DFS avoids stack overflow on deep chains.
+fn has_cyclic_form_references(metadata: &[u8]) -> bool {
+    let mut form_stack: Vec<i64> = Vec::new();
+    let mut edges: HashMap<i64, Vec<i64>> = HashMap::new();
+    let text = String::from_utf8_lossy(metadata);
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix('<') {
+            let digits = rest.as_bytes().iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                if let Ok(tag) = rest[..digits].parse::<i64>() {
+                    form_stack.push(tag);
+                }
+            }
+        } else if line.starts_with('>') {
+            form_stack.pop();
+        } else if let Some(rest) = line.strip_prefix('f') {
+            if let Some(&enclosing) = form_stack.last() {
+                if let Some(colon) = rest.find(':') {
+                    if let Ok(target) = rest[..colon].trim().parse::<i64>() {
+                        edges.entry(enclosing).or_default().push(target);
+                    }
+                }
+            }
+        }
+    }
+    // 0 = unvisited, 1 = visiting (on current DFS path), 2 = finished.
+    let mut state: HashMap<i64, u8> = HashMap::new();
+    for &start in edges.keys() {
+        if state.get(&start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        let mut stack: Vec<(i64, usize)> = vec![(start, 0)];
+        state.insert(start, 1);
+        while let Some((node, idx)) = stack.last_mut() {
+            let next_target = edges.get(node).and_then(|targets| targets.get(*idx)).copied();
+            if let Some(target) = next_target {
+                *idx += 1;
+                match state.get(&target).copied().unwrap_or(0) {
+                    1 => return true,
+                    0 => {
+                        state.insert(target, 1);
+                        stack.push((target, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                state.insert(*node, 2);
+                stack.pop();
+            }
+        }
+    }
+    false
+}
+
 /// `SyncTeXRunner` — resolves the tool once, runs queries, normalizes output.
 pub struct SyncTeXRunner {
     runner: ProcessRunner,
@@ -199,8 +280,10 @@ impl SyncTeXRunner {
         // so the file is read again only when the parse left no index. An
         // index parsed from a file that changed under us would answer for
         // another build; drop it and let the CLI path validate.
-        let mut index = SyncTeXIndex::open(&pdf)
-            .filter(|_| self.synctex_fingerprint(&pdf).ok() == Some(fingerprint));
+        let raw_index = SyncTeXIndex::open(&pdf);
+        let open_failed = raw_index.is_none();
+        let fingerprint_unchanged = self.synctex_fingerprint(&pdf).ok() == Some(fingerprint);
+        let mut index = raw_index.filter(|_| fingerprint_unchanged);
         let mut metadata = index.as_ref().and_then(SyncTeXIndex::input_lines);
         // Windows' CLI path refuses non-UTF-8 metadata (ANSI-code-page Input
         // paths), so the index must not answer differently there.
@@ -217,6 +300,9 @@ impl SyncTeXRunner {
                 }
             })?,
         };
+        if open_failed && fingerprint_unchanged {
+            refuse_unsafe_cli_fallback(&pdf, &metadata)?;
+        }
         let text = String::from_utf8_lossy(&metadata);
         // Parse inputs line by line — one malformed or unresolvable entry
         // (a relative path with a leading `..`, an empty path) is skipped
@@ -1276,6 +1362,85 @@ mod binding_tests {
         assert_eq!(strip_parser_prefix(&inside, &folder), Some("main.tex"));
         assert_eq!(strip_parser_prefix(&sibling, &folder), None);
         assert_eq!(strip_parser_prefix("/main.tex", "/"), Some("main.tex"));
+    }
+
+    /// R15L-01: cyclic form reference bombs (plain `.synctex` and `.synctex.gz`)
+    /// must fail closed in `refresh_binding` rather than falling back to the
+    /// unbounded system `synctex` CLI.
+    #[test]
+    fn refresh_binding_refuses_cyclic_form_bomb_cli_fallback() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let dir = Dir::new("r15l01-cyclic");
+        let main = dir.write("main.tex", "\\documentclass{article}\\begin{document}hi\\end{document}\n");
+        let pdf = dir.write("main.pdf", "%PDF-1.7\n");
+        let bomb = format!(
+            "SyncTeX Version:1\nInput:1:{}\nOutput:main.pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\nContent:\n!0\n<1\n[1,1:0,0:1000,1000,0\nf1:0,0\n]\n>\n{{1\n[1,1:0,0:1000,1000,0\nf1:0,0\n]\n}}1\nPostamble:\nCount:1\n!0\nPost scriptum:\n",
+            main.display()
+        );
+        assert!(has_cyclic_form_references(bomb.as_bytes()));
+        // Plain .synctex cyclic form bomb.
+        dir.write("main.synctex", &bomb);
+        let plain_res = SyncTeXRunner::new().refresh_binding(&dir.0, &pdf, None, "b1", "main.tex");
+        assert!(
+            matches!(plain_res, Err(SyncTeXSupportError::Query(_))),
+            "plain cyclic form bomb must refuse CLI fallback, got {plain_res:?}"
+        );
+
+        // Compressed .synctex.gz cyclic form bomb (transitive 1 -> 2 -> 1).
+        let _ = std::fs::remove_file(dir.0.join("main.synctex"));
+        let transitive_bomb = format!(
+            "SyncTeX Version:1\nInput:1:{}\nOutput:main.pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\nContent:\n!0\n<1\n[1,1:0,0:1000,1000,0\nf2:0,0\n]\n>\n<2\n[1,1:0,0:1000,1000,0\nf1:0,0\n]\n>\n{{1\n[1,1:0,0:1000,1000,0\nf1:0,0\n]\n}}1\nPostamble:\nCount:1\n!0\nPost scriptum:\n",
+            main.display()
+        );
+        assert!(has_cyclic_form_references(transitive_bomb.as_bytes()));
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(transitive_bomb.as_bytes()).unwrap();
+        std::fs::write(dir.0.join("main.synctex.gz"), gz.finish().unwrap()).unwrap();
+        let gz_res = SyncTeXRunner::new().refresh_binding(&dir.0, &pdf, None, "b2", "main.tex");
+        assert!(
+            matches!(gz_res, Err(SyncTeXSupportError::Query(_))),
+            "gzipped cyclic form bomb must refuse CLI fallback, got {gz_res:?}"
+        );
+    }
+
+    /// R15L-01: a `.synctex.gz` whose inflated size exceeds CSyncTeX's 128x
+    /// `READ_BUDGET_GZIP_RATIO` (and >1 MiB) must fail closed rather than
+    /// falling back to the `synctex` CLI.
+    #[test]
+    fn refresh_binding_refuses_high_ratio_gzip_bomb_cli_fallback() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let dir = Dir::new("r15l01-gzbomb");
+        let main = dir.write("main.tex", "\\documentclass{article}\\begin{document}hi\\end{document}\n");
+        let pdf = dir.write("main.pdf", "%PDF-1.7\n");
+        let mut payload = format!(
+            "SyncTeX Version:1\nInput:1:{}\nOutput:main.pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\nContent:\n!0\n{{1\n",
+            main.display()
+        );
+        // 2 MiB of repetitive padding compresses to ~3 KiB (>600x ratio, >1 MiB).
+        for _ in 0..40_000 {
+            payload.push_str("% 000000000000000000000000000000000000000000000000000\n");
+        }
+        payload.push_str("}1\nPostamble:\nCount:1\n!0\nPost scriptum:\n");
+        let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+        gz.write_all(payload.as_bytes()).unwrap();
+        let compressed = gz.finish().unwrap();
+        assert!(
+            (payload.len() as u64) > (compressed.len() as u64).saturating_mul(128).max(1 << 20),
+            "test fixture must exceed 128x ratio and 1 MiB"
+        );
+        std::fs::write(dir.0.join("main.synctex.gz"), compressed).unwrap();
+
+        let res = SyncTeXRunner::new().refresh_binding(&dir.0, &pdf, None, "b3", "main.tex");
+        assert!(
+            matches!(res, Err(SyncTeXSupportError::Query(_))),
+            "high-ratio gzip bomb must refuse CLI fallback, got {res:?}"
+        );
     }
 }
 

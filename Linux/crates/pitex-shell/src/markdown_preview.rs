@@ -80,6 +80,8 @@ const REFUSED_EXTENSIONS_WINDOWS: &[&str] = &[
     "bat",
     "cmd",
     "ps1",
+    "ps2",
+    "psc1",
     "psm1",
     "psd1",
     "reg",
@@ -97,6 +99,49 @@ const REFUSED_EXTENSIONS_WINDOWS: &[&str] = &[
     "appxbundle",
     "msix",
     "msixbundle",
+    "library-ms",
+    "search-ms",
+    "searchconnector-ms",
+    "theme",
+    "themepack",
+    "rdp",
+    "scf",
+    "inf",
+    "diagcab",
+    "iso",
+    "vhd",
+    "vhdx",
+    "xll",
+    "xlsm",
+    "docm",
+    "pptm",
+    "rb",
+    "rbw",
+    "pl",
+    "ahk",
+    "au3",
+];
+
+/// Local document extensions allowed to open via the OS default handler.
+/// Keeping automatic dispatch to known PDF, text, image, and source document
+/// types prevents unknown or dangerous file associations from launching.
+const ALLOWED_DOCUMENT_EXTENSIONS: &[&str] = &[
+    // PDF & document formats
+    "pdf", "ps", "eps", "dvi", "djvu", "epub", "rtf",
+    "docx", "xlsx", "pptx", "odt", "ods", "odp",
+    // Plain text, Markdown, structured data, build logs
+    "txt", "text", "md", "markdown", "mdown", "mkd", "rst", "org",
+    "csv", "tsv", "json", "yaml", "yml", "toml", "xml", "ini", "conf",
+    "log", "out", "toc", "lof", "lot", "diff", "patch",
+    // TeX / LaTeX / BibTeX sources
+    "tex", "latex", "ltx", "sty", "cls", "bib", "bst", "bbl", "aux",
+    "dtx", "ins", "def", "cfg", "fd", "tikz", "pgf", "asy", "mp",
+    // Images
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "ico",
+    "avif", "heic", "heif", "svg",
+    // Non-script source files
+    "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "rs", "go", "java",
+    "swift", "r", "m", "jl", "sql", "css",
 ];
 
 /// What a preview link click should do — the navigation policy handlers and
@@ -113,10 +158,11 @@ pub enum PreviewLinkAction {
     Ignore,
 }
 
-/// `previewLinkAction` — strict: `file:` resolves to a percent-decoded path
-/// (query/fragment dropped) that must exist; executables and the extension
-/// denylist are refused so a Markdown document can never run code; every
-/// other scheme is ignored.
+/// `previewLinkAction` — strict: `file:` must be a local path (never a remote
+/// authority or UNC share), must satisfy the local-document policy before any
+/// filesystem access, and after canonicalization must still be a regular local
+/// file with an allowed document extension (never a directory, executable,
+/// refused extension, or unknown file association). Every other scheme is ignored.
 pub fn preview_link_action(uri: &str) -> PreviewLinkAction {
     let lower = uri.to_ascii_lowercase();
     if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("mailto:") {
@@ -126,16 +172,43 @@ pub fn preview_link_action(uri: &str) -> PreviewLinkAction {
         return PreviewLinkAction::Ignore;
     }
     let bare = uri.split(['?', '#']).next().unwrap_or("");
-    let Some(path) = gio::File::for_uri(bare).path() else {
+    if !is_local_file_uri(bare) {
+        return PreviewLinkAction::Refuse;
+    }
+    let Some(raw_path) = gio::File::for_uri(bare).path() else {
         return PreviewLinkAction::Ignore;
     };
+    if is_unc_or_network_path(&raw_path) {
+        return PreviewLinkAction::Refuse;
+    }
+    // In-document `#anchor` links resolve against `<base href="file:///dir/">`
+    // to a trailing-slash directory URL; ignore them before inspecting extensions
+    // or touching the filesystem (even when the folder name ends in e.g. `.sh`).
+    if bare.ends_with('/') {
+        return PreviewLinkAction::Ignore;
+    }
+    if let Some(ext) = raw_path.extension().and_then(|e| e.to_str()) {
+        if is_refused_extension(ext, cfg!(windows)) {
+            return PreviewLinkAction::Refuse;
+        }
+        if !is_allowed_document_extension(ext) {
+            return PreviewLinkAction::Refuse;
+        }
+    }
     // Symlinks resolve first: `paper.pdf -> Evil.app` must be judged by its
     // target's extension and mode, not the link's own. Canonicalize also
     // doubles as the existence check (missing → Err → ignore).
-    let Ok(path) = std::fs::canonicalize(&path) else {
+    let Ok(path) = std::fs::canonicalize(&raw_path) else {
         return PreviewLinkAction::Ignore;
     };
     let path = crate::workspace_ops::strip_verbatim_prefix(&path);
+    if is_unc_or_network_path(&path) {
+        return PreviewLinkAction::Refuse;
+    }
+    #[cfg(windows)]
+    if !is_local_drive_path(&path) {
+        return PreviewLinkAction::Refuse;
+    }
     let refused_extension = path
         .extension()
         .and_then(|e| e.to_str())
@@ -143,16 +216,76 @@ pub fn preview_link_action(uri: &str) -> PreviewLinkAction {
     if refused_extension {
         return PreviewLinkAction::Refuse;
     }
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return PreviewLinkAction::Ignore;
+    };
+    if !meta.is_file() {
+        return PreviewLinkAction::Ignore;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
-                return PreviewLinkAction::Refuse;
-            }
+        if meta.permissions().mode() & 0o111 != 0 {
+            return PreviewLinkAction::Refuse;
         }
     }
+    let allowed_extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_allowed_document_extension);
+    if !allowed_extension {
+        return PreviewLinkAction::Refuse;
+    }
     PreviewLinkAction::OpenFile(path)
+}
+
+/// True only for `file:` URIs with no remote authority (`file:///...`,
+/// `file://localhost/...`, or `file:/...`) and no UNC/network path prefix.
+fn is_local_file_uri(bare: &str) -> bool {
+    let Some(rest) = bare.get(5..) else {
+        return false;
+    };
+    let path_part = if let Some(after_slashes) = rest.strip_prefix("//") {
+        let (authority, tail) = match after_slashes.find('/') {
+            Some(idx) => (&after_slashes[..idx], &after_slashes[idx..]),
+            None => (after_slashes, ""),
+        };
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            return false;
+        }
+        tail
+    } else {
+        rest
+    };
+    let lower_tail = path_part.to_ascii_lowercase();
+    if path_part.starts_with("//")
+        || path_part.starts_with(r"\\")
+        || path_part.starts_with(r"/\\")
+        || lower_tail.starts_with("/%5c%5c")
+        || lower_tail.starts_with("%5c%5c")
+    {
+        return false;
+    }
+    true
+}
+
+fn is_unc_or_network_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with(r"\\") || s.starts_with("//")
+}
+
+#[cfg(windows)]
+fn is_local_drive_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))
+    )
+}
+
+fn is_allowed_document_extension(extension: &str) -> bool {
+    ALLOWED_DOCUMENT_EXTENSIONS
+        .iter()
+        .any(|allowed| extension.eq_ignore_ascii_case(allowed))
 }
 
 fn is_refused_extension(extension: &str, windows: bool) -> bool {
@@ -221,6 +354,7 @@ impl RenderDedup {
 pub(crate) struct AsyncInitGate {
     creating: std::cell::Cell<bool>,
     ready: std::cell::Cell<bool>,
+    generation: std::cell::Cell<u64>,
 }
 
 #[cfg_attr(not(any(all(windows, feature = "markdown-preview"), test)), allow(dead_code))]
@@ -229,7 +363,12 @@ impl AsyncInitGate {
         if self.ready.get() || self.creating.replace(true) {
             return false;
         }
+        self.generation.set(self.generation.get().wrapping_add(1));
         true
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.get()
     }
 
     pub(crate) fn fail(&self) {
@@ -244,6 +383,14 @@ impl AsyncInitGate {
 
     pub(crate) fn is_active(&self) -> bool {
         self.creating.get() || self.ready.get()
+    }
+
+    pub(crate) fn should_retry_on_render(&self, mapped: bool, has_live: bool) -> bool {
+        mapped && !has_live && !self.is_active()
+    }
+
+    pub(crate) fn matches_generation(&self, generation: u64) -> bool {
+        self.generation.get() == generation
     }
 }
 
@@ -376,7 +523,6 @@ pub(crate) struct EngineHooks {
     pub loaded: Rc<dyn Fn()>,
     /// The engine failed to load or crashed and reset — disable ready state
     /// and re-queue the last render so recovery repaints the document.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub reset: Rc<dyn Fn()>,
     /// A cancelled navigation carrying user intent — the uri takes the
     /// `preview_link_action` route.
@@ -416,12 +562,17 @@ impl WebState {
 
     /// `reset` hook body — mark unloaded and restore the newest render script
     /// into `queued` so the next successful load repaints the document.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     fn reset_load(&self) {
         self.loaded.set(false);
         let mut queued = self.queued.borrow_mut();
         if queued.is_none() {
             *queued = self.last_script.borrow().clone();
+        }
+    }
+
+    fn retry_if_mapped(&self) {
+        if let Some(engine) = self.engine.borrow().as_ref() {
+            engine.retry_if_mapped();
         }
     }
 
@@ -585,6 +736,7 @@ impl MarkdownPreview {
             *web.last_script.borrow_mut() = Some(script.clone());
             if !web.loaded.get() {
                 *web.queued.borrow_mut() = Some(script);
+                web.retry_if_mapped();
                 return;
             }
             web.eval(&script);
@@ -1012,21 +1164,100 @@ mod portable_tests {
     fn async_init_gate_allows_retry_after_failure_until_ready() {
         let gate = AsyncInitGate::default();
         assert!(!gate.is_active());
+        assert!(gate.should_retry_on_render(true, false));
+        assert!(!gate.should_retry_on_render(false, false));
         assert!(gate.begin(), "first attempt starts");
+        let gen1 = gate.generation();
         assert!(gate.is_active());
+        assert!(!gate.should_retry_on_render(true, false));
         assert!(!gate.begin(), "re-entry while creating is suppressed");
-        // Async failure resets the guard so a subsequent remap can retry.
+        // Async failure resets the guard so a subsequent remap or render can retry.
         gate.fail();
         assert!(!gate.is_active());
+        assert!(gate.should_retry_on_render(true, false));
         assert!(gate.begin(), "retry after failure starts");
+        let gen2 = gate.generation();
+        assert_ne!(gen1, gen2);
+        assert!(!gate.matches_generation(gen1), "stale queued failure must not match new controller");
+        assert!(gate.matches_generation(gen2));
         gate.succeed();
         assert!(gate.is_active());
+        assert!(!gate.should_retry_on_render(true, true));
         assert!(!gate.begin(), "once live, further attempts short-circuit");
         // R14W-40: a ProcessFailed or navigation error after succeed() also
-        // resets the gate so remapping can recover instead of staying blank.
+        // resets the gate so remapping or a subsequent render can recover.
         gate.fail();
         assert!(!gate.is_active());
+        assert!(gate.should_retry_on_render(true, false));
         assert!(gate.begin(), "retry after post-ready failure starts");
+    }
+
+    #[test]
+    fn r15l74_and_r15w07_anchor_directories_unc_and_unknown_extensions() {
+        let dir = std::env::temp_dir().join(format!("pitex-r15-md-links-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // R15L-74: `#anchor` links resolved against `<base href="file:///dir/">`
+        // and bare directory links must be ignored, not opened in the file manager.
+        let dir_uri = gio::File::for_path(&dir).uri().to_string();
+        assert_eq!(
+            preview_link_action(&format!("{dir_uri}/#methods")),
+            PreviewLinkAction::Ignore
+        );
+        assert_eq!(
+            preview_link_action(&format!("{dir_uri}#methods")),
+            PreviewLinkAction::Ignore
+        );
+        assert_eq!(preview_link_action(&dir_uri), PreviewLinkAction::Ignore);
+        assert_eq!(preview_link_action("#methods"), PreviewLinkAction::Ignore);
+
+        // R15W-07: Remote file:// authorities and UNC paths are refused before FS access.
+        assert_eq!(
+            preview_link_action("file://evil.example/share/paper.pdf"),
+            PreviewLinkAction::Refuse
+        );
+        assert_eq!(
+            preview_link_action("file:////evil.example/share/paper.pdf"),
+            PreviewLinkAction::Refuse
+        );
+        assert_eq!(
+            preview_link_action("file:///%5C%5Cevil.example/share/paper.pdf"),
+            PreviewLinkAction::Refuse
+        );
+
+        // R15W-07: Dangerous Windows shell/script types and unknown extensions are refused.
+        for ext in [
+            "library-ms", "search-ms", "searchconnector-ms", "theme", "themepack",
+            "rdp", "scf", "inf", "diagcab", "iso", "vhd", "vhdx", "xll", "xlsm",
+            "docm", "pptm", "rb", "rbw", "pl", "ahk", "au3", "ps2", "psc1",
+        ] {
+            assert!(is_refused_extension(ext, true), "Windows must refuse .{ext}");
+        }
+        let unknown = dir.join("payload.unknownext");
+        std::fs::write(&unknown, b"x").unwrap();
+        assert_eq!(
+            preview_link_action(&gio::File::for_path(&unknown).uri()),
+            PreviewLinkAction::Refuse
+        );
+        let rdp = dir.join("connect.rdp");
+        std::fs::write(&rdp, b"full address:s:evil").unwrap();
+        assert_eq!(
+            preview_link_action(&gio::File::for_path(&rdp).uri()),
+            PreviewLinkAction::Refuse
+        );
+        // Expected documents (PDF, text, image, source) remain allowed.
+        for name in ["doc.pdf", "notes.md", "fig.png", "main.tex", "refs.bib"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"ok").unwrap();
+            let expected =
+                crate::workspace_ops::strip_verbatim_prefix(&std::fs::canonicalize(&file).unwrap());
+            assert_eq!(
+                preview_link_action(&gio::File::for_path(&file).uri()),
+                PreviewLinkAction::OpenFile(expected),
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3927,9 +3927,30 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     backend_note.set_margin_end(12);
     backend_note.set_margin_bottom(8);
     agent_group.add(&backend_note);
+#[cfg(feature = "modern-gtk")]
+fn set_plain_action_row_text(row: &adw::ActionRow, title: &str, subtitle: Option<&str>) {
+    row.set_use_markup(false);
+    row.set_title(title);
+    if let Some(subtitle) = subtitle {
+        row.set_subtitle(subtitle);
+    }
+}
+
+#[cfg(not(feature = "modern-gtk"))]
+fn set_plain_action_row_text(row: &adw::ActionRow, title: &str, subtitle: Option<&str>) {
+    row.set_title(&gtk4::glib::markup_escape_text(title));
+    if let Some(subtitle) = subtitle {
+        row.set_subtitle(&gtk4::glib::markup_escape_text(subtitle));
+    }
+}
+
     let location = adw::ActionRow::new();
-    location.set_title(&tr(lang, "settings.ai.location"));
-    location.set_subtitle(&crate::agent::pi_paths::runtime_directory().to_string_lossy());
+    let runtime_dir = crate::agent::pi_paths::runtime_directory();
+    set_plain_action_row_text(
+        &location,
+        &tr(lang, "settings.ai.location"),
+        Some(&runtime_dir.to_string_lossy()),
+    );
     agent_group.add(&location);
     let (attach_default_row, attach_default) = compat::switch_row(&tr(lang, "settings.ai.attach_default"));
     attach_default.set_active(state.borrow().store.ai_attach_default());
@@ -4124,12 +4145,14 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
             if install_row.parent().is_some() { skills_group.remove(&install_row); }
             for skill in installed_skills() {
                 let row = adw::ActionRow::new();
-                row.set_title(&skill.name);
-                if skill.builtin {
-                    row.set_subtitle(&tr(lang, "settings.ai.builtin"));
+                let subtitle = if skill.builtin {
+                    Some(tr(lang, "settings.ai.builtin"))
                 } else if !skill.description.is_empty() {
-                    row.set_subtitle(&skill.description);
-                }
+                    Some(skill.description.clone())
+                } else {
+                    None
+                };
+                set_plain_action_row_text(&row, &skill.name, subtitle.as_deref());
                 if !skill.builtin {
                     let remove = gtk4::Button::with_label(&tr(lang, "settings.ai.remove"));
                     remove.set_valign(gtk4::Align::Center);

@@ -17,7 +17,7 @@ pub use completion::{
     CompletionContext, CompletionContextDetector, CompletionContextKind, EnvironmentClosure,
 };
 pub use literal::{
-    blank_inert, inert_ranges, inline_literal_end, TexCommentScan,
+    blank_inert, inert_ranges, inline_literal_end, verbatim_declaration, TexCommentScan,
     VERBATIM_ENVIRONMENTS,
 };
 pub use navigation::{shortened, ReferenceToken, ReferenceTokenKind};
@@ -1507,8 +1507,8 @@ mod language_parser {
         let mut verbatim_body: Option<(usize, usize)> = None;
         // Environments of `\newlist`, whose `label=` is an item mark.
         let mut custom_lists: Vec<String> = Vec::new();
-        // The open conditionals: their finished branches and where the current one starts.
-        let mut conditionals: Vec<(Vec<SourceRange>, usize)> = Vec::new();
+        // The open conditionals: their finished branches, where the current one starts, and whether it is `\iftrue`.
+        let mut conditionals: Vec<(Vec<SourceRange>, usize, bool)> = Vec::new();
         let mut inactive: Option<Inactive> = None;
         let mut index = 0usize;
         while index < bytes.len() || inactive.is_some() {
@@ -1626,30 +1626,55 @@ mod language_parser {
                 let citation_command = !reference_command && CompletionContextDetector::CITATION_COMMANDS.contains(&command);
                 if !reference_command && !citation_command {
                     if inactive.is_none() && opens_conditional(bytes, command_start, command) {
-                        if command == "iffalse" && !reads_inactive {
-                            if let Some(end) = inactive_end(bytes, index) {
-                                result
-                                    .inactive_branches
-                                    .push(SourceRange::new(index as i64, (end - index) as i64)?);
-                                let before = std::mem::take(&mut result);
-                                inactive = Some(Inactive {
-                                    end,
-                                    before,
-                                    custom_verbatim: custom_verbatim.clone(),
-                                    custom_lists: custom_lists.clone(),
-                                });
+                        if let Some(body_start) = always_false_body_start(bytes, command, index) {
+                            if !reads_inactive {
+                                if let Some(end) = inactive_end(bytes, body_start, true) {
+                                    if end > body_start {
+                                        result.inactive_branches.push(SourceRange::new(
+                                            body_start as i64,
+                                            (end - body_start) as i64,
+                                        )?);
+                                        let before = std::mem::take(&mut result);
+                                        inactive = Some(Inactive {
+                                            end,
+                                            before,
+                                            custom_verbatim: custom_verbatim.clone(),
+                                            custom_lists: custom_lists.clone(),
+                                        });
+                                    }
+                                    index = body_start;
+                                }
                             }
                         }
-                        conditionals.push((Vec::new(), index));
+                        conditionals.push((Vec::new(), index, command == "iftrue"));
                     } else if inactive.is_none() && matches!(command, "else" | "or" | "fi") {
-                        if let Some((branches, start)) = conditionals.last_mut() {
+                        if let Some((branches, start, is_true)) = conditionals.last_mut() {
                             branches.push(SourceRange::new(*start as i64, (command_start - *start) as i64)?);
                             *start = index;
-                        }
-                        if command == "fi" {
-                            result
-                                .conditional_branches
-                                .extend(conditionals.pop().map(|(branches, _)| branches).filter(|b| b.len() > 1));
+                            if command == "else" && *is_true && !reads_inactive {
+                                if let Some(end) = inactive_end(bytes, index, false) {
+                                    if end > index {
+                                        result.inactive_branches.push(SourceRange::new(
+                                            index as i64,
+                                            (end - index) as i64,
+                                        )?);
+                                        let before = std::mem::take(&mut result);
+                                        inactive = Some(Inactive {
+                                            end,
+                                            before,
+                                            custom_verbatim: custom_verbatim.clone(),
+                                            custom_lists: custom_lists.clone(),
+                                        });
+                                    }
+                                }
+                            } else if command == "fi" {
+                                result.conditional_branches.extend(
+                                    conditionals
+                                        .pop()
+                                        .map(|(branches, _, _)| branches)
+                                        .filter(|b| b.len() > 1),
+                                );
+                            }
                         }
                     } else if command == "newlist" {
                         custom_lists.extend(group_after(index, bytes).map(|g| trimmed(&group_text(bytes, g.0, g.1)).to_string()));
@@ -1776,6 +1801,8 @@ mod language_parser {
                                 close += 1;
                             }
                             verbatim_body = Some((options_end, (close + 1).min(bytes.len())));
+                        } else {
+                            verbatim_body = Some((options_end, bytes.len()));
                         }
                     }
                 }
@@ -2270,10 +2297,36 @@ mod language_parser {
         }
         let end = start + 1 + name.len();
         let before_group = bytes[end..].iter().find(|b| !is_whitespace(**b)) == Some(&b'{');
-        let takes_arguments = name != "iffalse"
+        let takes_arguments = !matches!(name, "iffalse" | "iftrue" | "if")
             && before_group
             && group_after(end, bytes).map_or(true, |first| group_after(first.2, bytes).is_some());
         !takes_arguments && !is_operand(bytes, start)
+    }
+
+    /// Start of the skipped body for `\iffalse` and always-false `\if0` forms
+    /// (such as `\if0 `, `\if0\n`, `\if01`, `\if0{`); `None` for `\if00`,
+    /// `\if0\macro`, or any other conditional.
+    fn always_false_body_start(bytes: &[u8], command: &str, after: usize) -> Option<usize> {
+        if command == "iffalse" {
+            return Some(after);
+        }
+        if command != "if" {
+            return None;
+        }
+        let mut cursor = after;
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'0') {
+            return None;
+        }
+        let after_zero = cursor + 1;
+        let &next = bytes.get(after_zero)?;
+        if is_whitespace(next) || (b'1'..=b'9').contains(&next) || is_letter(next) || next == b'{' {
+            Some(after_zero)
+        } else {
+            None
+        }
     }
 
     /// Whether the control word at `start` is only named there, not run:
@@ -2300,10 +2353,11 @@ mod language_parser {
         false
     }
 
-    /// Where the branch of an `\iffalse` whose name ends at `start` ends: at
-    /// its `\else` or `\fi`. None without a `\fi`: a stray `\iffalse` hides
-    /// nothing. TeX looks at control words alone here, in verbatim text too.
-    fn inactive_end(bytes: &[u8], start: usize) -> Option<usize> {
+    /// Where a skipped branch starting at `start` ends: at its `\else` (when
+    /// `stop_at_else` is true) or `\fi`. None without a `\fi`: a stray
+    /// conditional hides nothing. TeX looks at control words alone here, in
+    /// verbatim text too.
+    fn inactive_end(bytes: &[u8], start: usize, stop_at_else: bool) -> Option<usize> {
         let mut depth = 0usize;
         let mut alternative = None;
         let mut index = start;
@@ -2326,7 +2380,7 @@ mod language_parser {
                 "" => index += 1,
                 "fi" if depth == 0 => return Some(alternative.unwrap_or(command)),
                 "fi" => depth -= 1,
-                "else" if depth == 0 => alternative = alternative.or(Some(command)),
+                "else" if stop_at_else && depth == 0 => alternative = alternative.or(Some(command)),
                 name if opens_conditional(bytes, command, name) => depth += 1,
                 _ => {}
             }
@@ -2489,5 +2543,50 @@ mod language_parser {
             cursor = close + 1;
         }
         Ok(cursor)
+    }
+}
+
+#[cfg(test)]
+mod conditional_and_verbatim_tests {
+    use super::*;
+
+    fn parse(src: &str) -> language_parser::Parsed {
+        language_parser::parse("main.tex", src, TeXDialect::Latex, false).unwrap()
+    }
+
+    #[test]
+    fn nested_iftrue_and_dead_branches_stay_inactive() {
+        // Nested `\iftrue {a} {b} \fi` inside `\iffalse` must not close the outer `\iffalse`.
+        let nested = "\\iffalse\n\\iftrue {a} {b} \\fi\n\\section{Dead}\n\\bibliography{dead}\n\\fi\n\\section{Live}\n";
+        let parsed = parse(nested);
+        assert_eq!(parsed.outline.len(), 1);
+        assert_eq!(parsed.outline[0].title, "Live");
+        assert!(parsed.bibliography_resources.is_empty());
+
+        // Dead `\else` branch of `\iftrue` stays inactive.
+        let dead_else = "\\iftrue\n\\section{Live}\n\\else\n\\section{Dead}\n\\bibliography{dead}\n\\fi\n";
+        let parsed = parse(dead_else);
+        assert_eq!(parsed.outline.len(), 1);
+        assert_eq!(parsed.outline[0].title, "Live");
+        assert!(parsed.bibliography_resources.is_empty());
+        assert_eq!(parsed.inactive_branches.len(), 1);
+
+        // Always-false `\if0` and `\if01` stay inactive, while `\if00` stays live.
+        let if0 = "\\if0\n\\section{Dead0}\n\\fi\n\\if01\n\\section{Dead01}\n\\fi\n\\if00\n\\section{Live00}\n\\fi\n";
+        let parsed = parse(if0);
+        assert_eq!(parsed.outline.len(), 1);
+        assert_eq!(parsed.outline[0].title, "Live00");
+        assert_eq!(parsed.inactive_branches.len(), 2);
+    }
+
+    #[test]
+    fn unclosed_verbatim_does_not_leak_body_as_live_latex() {
+        let src = "\\section{Real}\n\\begin{verbatim}\n\\section{Fake}\n\\bibliography{fake}\n\\input{fake}\n\\label{fake}\n";
+        let parsed = parse(src);
+        assert_eq!(parsed.outline.len(), 1);
+        assert_eq!(parsed.outline[0].title, "Real");
+        assert!(parsed.bibliography_resources.is_empty());
+        assert!(parsed.includes.is_empty());
+        assert!(parsed.references.is_empty());
     }
 }

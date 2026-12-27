@@ -482,7 +482,7 @@ impl LinuxDefaultEditorRegistration {
             .chain(Self::MARKDOWN_TYPES)
             .map(|t| format!("{t};"))
             .collect();
-        let exec_path = Self::escape_desktop_exec_arg(&exe.to_string_lossy());
+        let exec_path = Self::escape_desktop_exec_arg(&exe.to_string_lossy())?;
         let entry = format!(
             "[Desktop Entry]\nType=Application\nName={name}\nComment=LaTeX environment\n\
              Exec=\"{exec_path}\" %u\nIcon={icon}\nTerminal=false\n\
@@ -495,17 +495,22 @@ impl LinuxDefaultEditorRegistration {
 
     /// Escapes `path` for use inside a double-quoted `Exec=` argument in a
     /// freedesktop `.desktop` file: Exec quoting first (`\`, `"`, `` ` ``,
-    /// `$` backslash-escaped, `%` doubled), then Desktop Entry `string`
-    /// escaping (`\` -> `\\`) so `GKeyFile` unescapes cleanly before
-    /// `GDesktopAppInfo` parses the Exec command line.
-    fn escape_desktop_exec_arg(path: &str) -> String {
+    /// `$` backslash-escaped), then Desktop Entry `string` escaping (`\` -> `\\`)
+    /// so `GKeyFile` unescapes cleanly before `GDesktopAppInfo` parses the Exec
+    /// command line. Refuses `\n`, `\r`, NUL, and `%` (R15L-77).
+    fn escape_desktop_exec_arg(path: &str) -> std::io::Result<String> {
+        if path.chars().any(|c| matches!(c, '\n' | '\r' | '\0' | '%')) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "executable path cannot contain newline, carriage return, NUL, or '%' characters",
+            ));
+        }
         let exec_quoted = path
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
             .replace('`', "\\`")
-            .replace('$', "\\$")
-            .replace('%', "%%");
-        exec_quoted.replace('\\', "\\\\")
+            .replace('$', "\\$");
+        Ok(exec_quoted.replace('\\', "\\\\"))
     }
 
     /// Resolves an existing entry across the XDG applications directories —
@@ -919,15 +924,28 @@ mod tests {
             "/tmp/my\\dir/pitex",
             "/tmp/a\\nb/pitex",
             "/tmp/a\\\\b/pitex",
-            "/tmp/100%dir/pitex",
         ] {
-            let escaped = LinuxDefaultEditorRegistration::escape_desktop_exec_arg(path);
+            let escaped = LinuxDefaultEditorRegistration::escape_desktop_exec_arg(path)
+                .unwrap_or_else(|e| panic!("unexpected error for {path:?}: {e}"));
             let exec_line_value = format!("\"{escaped}\" %u");
             let after_keyfile = unescape_keyfile_string(&exec_line_value)
                 .unwrap_or_else(|e| panic!("keyfile parse failed for {path:?}: {e}"));
             let argv0 = unescape_double_quoted_exec(&after_keyfile)
                 .unwrap_or_else(|e| panic!("exec parse failed for {path:?}: {e}"));
             assert_eq!(argv0, path, "round-trip mismatch for {path:?}");
+        }
+
+        // R15L-77: control characters (\n, \r, \0) and '%' are refused.
+        for bad in [
+            "/tmp/100%dir/pitex",
+            "/tmp/a\nb/pitex",
+            "/tmp/a\rb/pitex",
+            "/tmp/a\0b/pitex",
+            "/tmp/foo\nExec=/bin/sh -c id\n#bar",
+        ] {
+            let err = LinuxDefaultEditorRegistration::escape_desktop_exec_arg(bad)
+                .expect_err(&format!("expected refusal for {bad:?}"));
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
     }
 

@@ -35,6 +35,8 @@ pub const VERBATIM_ENVIRONMENTS: &[&str] = &[
     "tcblisting",
     "tcblisting*",
     "tcbverbatimwrite",
+    "luacode",
+    "luacode*",
 ];
 
 /// How an inline literal command reads a `{`-delimited argument.
@@ -88,7 +90,8 @@ fn scan_inline_literal(text: &str, at: usize) -> Option<(usize, usize)> {
         "lstinline" => (false, true, false, Brace::FirstClose),
         "mintinline" | "mint" => (false, true, true, Brace::Nested),
         "path" | "url" | "nolinkurl" => (false, false, false, Brace::Nested),
-        "href" | "doi" => (false, false, false, Brace::Only),
+        "href" => (false, true, false, Brace::Only),
+        "doi" => (false, false, false, Brace::Only),
         _ => return None,
     };
     // Every scan stops at the line's end, found as it is reached: the lexer
@@ -324,41 +327,63 @@ impl TexCommentScan {
 /// Extracts custom verbatim environment names declared at `line[p]`:
 /// - `\lstnewenvironment{name}`
 /// - `\DefineVerbatimEnvironment{name}` / `\RecustomVerbatimEnvironment{name}`
-/// - `\newtcblisting[...]{name}` / `\DeclareTCBListing{name}`
+/// - `\newtcblisting[...]{name}` / `\renewtcblisting` / `\{New,Renew,Provide,Declare}TCBListing`
 /// - `\newminted[envname]{lang}` (declares `envname` and `envname*`, or `{lang}code` and `{lang}code*`)
-pub(crate) fn verbatim_declaration(line: &str, p: usize) -> Option<Vec<String>> {
+pub fn verbatim_declaration(line: &str, p: usize) -> Option<Vec<String>> {
     let bytes = line.as_bytes();
     if bytes.get(p) != Some(&b'\\') {
         return None;
     }
-    let line_end = bytes[p..]
-        .iter()
-        .position(|&b| b == b'\n' || b == b'\r')
-        .map_or(bytes.len(), |i| p + i);
-    let line = &line[..line_end];
-    let bytes = line.as_bytes();
     let name_end = (p + 1..bytes.len())
         .find(|&i| !bytes[i].is_ascii_alphabetic())
         .unwrap_or(bytes.len());
     let cmd = &line[p + 1..name_end];
-    let rest = line[name_end..].trim_start_matches([' ', '\t']);
+    if !matches!(
+        cmd,
+        "lstnewenvironment"
+            | "DefineVerbatimEnvironment"
+            | "RecustomVerbatimEnvironment"
+            | "newtcblisting"
+            | "renewtcblisting"
+            | "NewTCBListing"
+            | "RenewTCBListing"
+            | "ProvideTCBListing"
+            | "DeclareTCBListing"
+            | "newminted"
+    ) {
+        return None;
+    }
+    let line_end = bytes[name_end..]
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .map_or(bytes.len(), |i| name_end + i);
+    let rest = line[name_end..line_end].trim_start_matches([' ', '\t']);
     match cmd {
         "lstnewenvironment" | "DefineVerbatimEnvironment" | "RecustomVerbatimEnvironment" => {
             let env = braced_arg(rest)?.0.trim();
             (!env.is_empty()).then(|| vec![env.to_string()])
         }
-        "newtcblisting" | "DeclareTCBListing" => {
+        "newtcblisting"
+        | "renewtcblisting"
+        | "NewTCBListing"
+        | "RenewTCBListing"
+        | "ProvideTCBListing"
+        | "DeclareTCBListing" => {
             let rest = skip_opt_bracket(rest).trim_start_matches([' ', '\t']);
             let env = braced_arg(rest)?.0.trim();
             (!env.is_empty()).then(|| vec![env.to_string()])
         }
         "newminted" => {
-            if let Some((opt, _)) = opt_bracket(rest) {
-                let base = opt.trim();
-                if !base.is_empty() {
-                    return Some(vec![base.to_string(), format!("{base}*")]);
+            let rest = match opt_bracket(rest) {
+                Some((opt, tail)) => {
+                    let base = opt.trim();
+                    if !base.is_empty() {
+                        return Some(vec![base.to_string(), format!("{base}*")]);
+                    }
+                    tail.trim_start_matches([' ', '\t'])
                 }
-            }
+                None => rest,
+            };
             let lang = braced_arg(rest)?.0.trim();
             (!lang.is_empty()).then(|| vec![format!("{lang}code"), format!("{lang}code*")])
         }
@@ -603,5 +628,34 @@ z = 5 % 6
             .filter_map(|line| scan.comment_start(line).map(|at| &line[at..]))
             .collect();
         assert_eq!(comments, vec!["% actual comment"]);
+    }
+
+    #[test]
+    fn href_options_luacode_and_extended_verbatim_declarations() {
+        assert_eq!(
+            literal("\\href[pdfnewwindow=true]{https://example.com/a%20b}{link}"),
+            Some("\\href[pdfnewwindow=true]{https://example.com/a%20b}")
+        );
+        for env in ["luacode", "luacode*"] {
+            let mut scan = TexCommentScan::default();
+            assert_eq!(scan.comment_start(&format!("\\begin{{{env}}}")), None);
+            assert_eq!(scan.comment_start("local s = string.format('%d', x % 2)"), None, "{env}");
+            assert_eq!(scan.comment_start(&format!("\\end{{{env}}}")), None);
+            assert_eq!(scan.comment_start("% real comment"), Some(0), "{env}");
+        }
+        assert_eq!(
+            verbatim_declaration("\\newminted[]{python}{}", 0),
+            Some(vec!["pythoncode".into(), "pythoncode*".into()])
+        );
+        for cmd in ["renewtcblisting", "NewTCBListing", "RenewTCBListing", "ProvideTCBListing"] {
+            let decl = format!("\\{cmd}[init]{{mybox}}{{}}");
+            assert_eq!(verbatim_declaration(&decl, 0), Some(vec!["mybox".into()]), "{cmd}");
+        }
+        // Declarations truncated at CR or LF do not read across lines.
+        assert_eq!(verbatim_declaration("\\newminted[]{py\n}", 0), None);
+        assert_eq!(verbatim_declaration("\\NewTCBListing{box\r}", 0), None);
+        // Non-declaration commands reject immediately without scanning long lines.
+        let long = "\\emph{x} ".repeat(2000);
+        assert_eq!(verbatim_declaration(&long, 0), None);
     }
 }

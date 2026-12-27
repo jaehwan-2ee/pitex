@@ -3,7 +3,7 @@
 //! `NSRange`.
 
 use document_session_core::{utf16_len, utf16_to_byte};
-use language_core::inline_literal_end;
+use language_core::{inline_literal_end, verbatim_declaration, VERBATIM_ENVIRONMENTS};
 use std::ops::Range;
 
 /// A replacement and the selection to show after it, in UTF-16 units.
@@ -132,12 +132,31 @@ pub fn list_item_newline(text: &str, caret: usize) -> Option<SelectionEdit> {
 }
 
 /// The innermost `\begin{…}` still open at the end of `text`, skipping `%`
-/// comments and inline literals; an `\end` closes its matching `\begin` and anything left open inside it.
+/// comments, inline literals, and verbatim environment bodies (built-in and
+/// declared); an `\end` closes its matching `\begin` and anything left open
+/// inside it. Returns `None` when inside an unclosed verbatim environment.
 fn innermost_environment(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut open = Vec::new();
+    let mut custom_verbatim: Vec<String> = Vec::new();
+    let mut verbatim: Option<&str> = None;
     let mut i = 0;
     while i < bytes.len() {
+        if let Some(verb_name) = verbatim {
+            if bytes[i] == b'\\' {
+                if let Some(after) = text[i + 1..].strip_prefix("end{") {
+                    if let Some(len) = after.find(['}', '\n', '\r']).filter(|&n| after.as_bytes()[n] == b'}') {
+                        if &after[..len] == verb_name {
+                            verbatim = None;
+                            i = text.len() - after.len() + len + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
         match bytes[i] {
             b'%' => {
                 while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
@@ -145,13 +164,24 @@ fn innermost_environment(text: &str) -> Option<&str> {
                 }
             }
             b'\\' => {
+                if let Some(declared) = verbatim_declaration(text, i) {
+                    for env_name in declared {
+                        if !custom_verbatim.iter().any(|v| v == &env_name) {
+                            custom_verbatim.push(env_name);
+                        }
+                    }
+                }
                 let rest = &text[i + 1..];
                 let group = rest.strip_prefix("begin{").map(|r| (true, r)).or_else(|| rest.strip_prefix("end{").map(|r| (false, r)));
                 if let Some((begin, after)) = group {
                     if let Some(len) = after.find(['}', '\n', '\r']).filter(|&n| after.as_bytes()[n] == b'}') {
                         let name = &after[..len];
                         if begin {
-                            open.push(name);
+                            if VERBATIM_ENVIRONMENTS.contains(&name) || custom_verbatim.iter().any(|v| v == name) {
+                                verbatim = Some(name);
+                            } else {
+                                open.push(name);
+                            }
                         } else if let Some(index) = open.iter().rposition(|&n| n == name) {
                             open.truncate(index);
                         }
@@ -165,10 +195,13 @@ fn innermost_environment(text: &str) -> Option<&str> {
                     continue;
                 }
                 // Skips the escaped character, so `\%` starts no comment.
-                i += 2;
+                i += 1 + text[i + 1..].chars().next().map_or(0, char::len_utf8);
             }
             _ => i += 1,
         }
+    }
+    if verbatim.is_some() {
+        return None;
     }
     open.pop()
 }
@@ -337,5 +370,18 @@ mod tests {
         assert_eq!(titles.len(), SURROUND_COMMANDS.len());
         let keys: Vec<_> = SURROUND_COMMANDS.iter().filter_map(|c| c.key).collect();
         assert_eq!(keys, ['b', 'i', 'e', 'm']);
+    }
+
+    #[test]
+    fn return_skips_builtin_and_custom_verbatim_environments() {
+        // `\end{itemize}` inside a verbatim block must not pop the real itemize.
+        let closed_verb = "\\begin{itemize}\n\\begin{verbatim}\n\\end{itemize}\n\\end{verbatim}\n\\item a|";
+        assert!(newline_at(closed_verb, "|").is_some());
+        // `\begin{itemize}` inside an unclosed verbatim block must not trigger `\item `.
+        let open_verb = "\\begin{verbatim}\n\\begin{itemize}\n\\item a|";
+        assert!(newline_at(open_verb, "|").is_none());
+        // Custom verbatim environment declared via `\NewTCBListing` is also skipped.
+        let custom = "\\NewTCBListing{codebox}{}\n\\begin{itemize}\n\\begin{codebox}\n\\end{itemize}\n\\end{codebox}\n\\item a|";
+        assert!(newline_at(custom, "|").is_some());
     }
 }
