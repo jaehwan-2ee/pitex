@@ -3614,6 +3614,8 @@ impl RemoteSync {
             .filter(|path| {
                 RemoteSyncRules::is_supported_local_path(path)
                     && !is_clashing_path(&inner.clashing, path)
+                    // `Main.pdf` was synced before this build first made `main.pdf`.
+                    && manifest_key(&self.mirror.root(), path, &inner.manifest) == *path
             })
             .collect();
         if safe.is_empty() {
@@ -7426,6 +7428,25 @@ mod r14_unit_tests {
             RemoteSyncRules::case_clashing_groups(greek.iter()),
             vec![vec!["ΑΣ1.tex".to_string(), "ασ1.tex".to_string()]]
         );
+    }
+
+    /// R17W-05: `Main.pdf` came with the last pull; a build's first `main.pdf` is another file.
+    #[cfg(windows)]
+    #[test]
+    fn a_build_output_never_lands_on_a_synced_file_in_another_letter_case() {
+        let store = std::env::temp_dir().join(format!("pitex-r17w05-{}", uuid::Uuid::new_v4()));
+        let project = RemoteProject::new(SshConnection::new("lab", "host.test", None, None, None), "/srv/project");
+        let mirror = RemoteMirror::prepare(project, &store).unwrap();
+        let mut client = SshClient::new(mirror.project.connection.clone());
+        client.ssh_executable = store.join("never-run.exe");
+        let sync = RemoteSync::new(mirror, client, None);
+        let figure = sync.mirror.root().join("Main.pdf");
+        std::fs::write(&figure, "figure").unwrap();
+        lock(&sync.inner).manifest.insert("Main.pdf".into(), sha256_hex(b"figure"));
+        let fetched = sync.fetch_checked(&["main.pdf".into()], None, None).map(|(fetched, ..)| fetched);
+        let kept = std::fs::read_to_string(&figure).unwrap();
+        std::fs::remove_dir_all(&store).unwrap();
+        assert_eq!((fetched.ok(), kept.as_str()), (Some(Vec::new()), "figure"));
     }
 
     #[test]
