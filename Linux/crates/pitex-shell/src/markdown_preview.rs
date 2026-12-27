@@ -706,6 +706,11 @@ impl MarkdownPreview {
             .borrow_mut()
             .needs_render(url, revision, text, font_size, dark)
         {
+            // The view may have failed since: nothing else retries it.
+            #[cfg(feature = "markdown-preview")]
+            if let Some(web) = self.web.borrow().as_ref().filter(|web| !web.loaded.get()) {
+                web.retry_if_mapped();
+            }
             return;
         }
         #[cfg(feature = "markdown-preview")]

@@ -109,10 +109,18 @@ impl BibliographyImport {
             .into_iter()
             .find(|entry| {
                 bibtex_fields(entry_text(bib, entry)).is_some_and(|(_, fields)| {
-                    fields.iter().any(|(name, value)| name == "doi" && plain(value).eq_ignore_ascii_case(doi))
+                    fields.iter().any(|(name, value)| name == "doi" && field_doi(value).eq_ignore_ascii_case(doi))
                 })
             })
             .map(|entry| entry.key)
+    }
+
+    /// The DOI of the entry `key` in `bib`, as `field_doi` reads it.
+    pub fn doi_for_key(bib: &str, key: &str) -> Option<String> {
+        let entries = LanguageIndex::bibliography_entries(bib);
+        let entry = entries.iter().find(|entry| entry.key == key)?;
+        let (_, fields) = bibtex_fields(entry_text(bib, entry))?;
+        fields.iter().find(|(name, _)| name == "doi").and_then(|(_, value)| parse_doi(&field_doi(value)))
     }
 
     /// A Better BibTeX pick: every picked key in order, and the source text
@@ -569,6 +577,13 @@ fn percent_encoded(text: &str) -> String {
 /// A field value without its braces and quotes.
 fn plain(value: &str) -> String {
     value.replace(['{', '}', '"'], "")
+}
+
+/// The DOI in a `doi` field: without a `https://doi.org/` and without the
+/// backslashes some exporters put before `_`, `%` or `&`.
+fn field_doi(value: &str) -> String {
+    let text = plain(value).replace('\\', "");
+    parse_doi(text.trim()).unwrap_or(text)
 }
 
 fn first_year(text: &str) -> Option<String> {

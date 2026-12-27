@@ -2477,3 +2477,142 @@ fn submission_inputs_collect_what_pgfplots_and_datatool_read() {
         assert!(inputs.missing_figures.is_empty() && inputs.missing_inputs.is_empty(), "{body}: {inputs:?}");
     }
 }
+
+/// R16L-02: a style's tcolorbox listing prints its body, whichever command
+/// declares it, so an `\input` shown in it names no file.
+#[test]
+fn submission_inputs_skip_listings_declared_by_any_tcolorbox_command() {
+    for command in ["newtcblisting", "renewtcblisting", "NewTCBListing", "RenewTCBListing", "ProvideTCBListing", "DeclareTCBListing"] {
+        let style = format!("\\RequirePackage{{tcolorbox}}\n\\{command}{{mydemo}}{{}}{{listing only}}\n");
+        let (dir, main) = project("tcb-listing", &[
+            ("main.tex", "\\documentclass{article}\n\\usepackage{localdefs}\n\\begin{document}\n\\input{chapter}\n\\end{document}\n"),
+            ("localdefs.sty", &style),
+            ("chapter.tex", "\\begin{mydemo}\n\\input{private} % shown\n\\end{mydemo}\n"),
+            ("private.tex", "PRIVATE\n"),
+        ]);
+        let files = relative(&dir.0, &TeXProjectResolver::new().submission_inputs(&main).files);
+        assert!(files.contains(&"chapter.tex".to_string()) && !files.contains(&"private.tex".to_string()), "{command}: {files:?}");
+        // The comment it prints stays.
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        assert!(read.values().any(|bytes| String::from_utf8_lossy(bytes).contains("\\input{private} % shown")), "{command}");
+    }
+}
+
+/// R16L-03: TeX stops at `\end{document}`: what is named after it never
+/// ships, and a file missing there does not stop the export.
+#[test]
+fn export_leaves_out_what_the_paper_names_after_its_end() {
+    let (dir, main) = project("after-end", &[
+        ("main.tex", "\\documentclass{article}\n\\newif\\ifshort\n\\begin{document}\nVisible \\input{body}\n\\ifshort\\end{document}\\fi\n\\input{late}\n\\end{document}\n\\input{notes}\n\\input{gone/away}\n\\includegraphics{secretfig}\n"),
+        ("body.tex", "Body\n"),
+        ("late.tex", "Late\n"),
+        ("notes.tex", "UNPUBLISHED\n"),
+        ("secretfig.png", "png"),
+    ]);
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
+    let mut files = relative(&dir.0, &inputs.files);
+    files.sort();
+    assert_eq!(files, ["body.tex", "late.tex", "main.tex"]);
+    assert!(inputs.missing_inputs.is_empty() && inputs.missing_figures.is_empty(), "{inputs:?}");
+    let zip = dir.0.join("out.zip");
+    export(&dir.0, &main, &zip).unwrap();
+    let Some(read) = read_zip(&zip) else { return };
+    assert!(read.values().all(|bytes| !String::from_utf8_lossy(bytes).contains("UNPUBLISHED")));
+    if let Some(text) = compiled_text(&read) {
+        assert!(text.contains("Body") && text.contains("Late"), "{text}");
+    }
+}
+
+/// R16L-04: the alternative of a file TeX finds is not shipped. TeX does not
+/// search the chapter's own folder, so a flag found only there proves nothing.
+#[test]
+fn submission_inputs_skip_the_alternative_only_when_tex_finds_the_tested_file() {
+    let main_text = "\\documentclass{article}\n\\begin{document}\n\\include{chapters/ch1}\n\\end{document}\n";
+    let chapter = "\\IfFileExists{flag.tex}{Flagged}{\\input{chapters/fallback}}\n\\InputIfFileExists{flag}{}{\\input{chapters/second}}\n";
+    for (flag, ships) in [("flag.tex", false), ("chapters/flag.tex", true)] {
+        let (dir, main) = project("if-file", &[
+            ("main.tex", main_text),
+            ("chapters/ch1.tex", chapter),
+            ("chapters/fallback.tex", "Fallback one\n"),
+            ("chapters/second.tex", "Fallback two\n"),
+            (flag, "Flag text\n"),
+        ]);
+        let files = relative(&dir.0, &TeXProjectResolver::new().submission_inputs(&main).files);
+        for name in ["chapters/fallback.tex", "chapters/second.tex"] {
+            assert_eq!(files.contains(&name.to_string()), ships, "{flag}: {files:?}");
+        }
+        assert!(files.contains(&flag.to_string()), "{flag}: {files:?}");
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        if let Some(text) = compiled_text(&read) {
+            assert_eq!(text.contains("Fallback one") && text.contains("Fallback two"), ships, "{flag}: {text}");
+        }
+    }
+}
+
+/// R16L-04: a figure linked from outside the project does not ship, so the
+/// paper needs its alternative.
+#[cfg(unix)]
+#[test]
+fn submission_inputs_keep_the_alternative_of_a_file_that_does_not_ship() {
+    let (dir, main) = project("if-file-link", &[
+        ("paper/main.tex", "\\documentclass{article}\n\\begin{document}\n\\IfFileExists{fig.pdf}{\\includegraphics{fig.pdf}}{\\input{drawn}}\n\\end{document}\n"),
+        ("paper/drawn.tex", "Drawn\n"),
+        ("library/fig.pdf", "%PDF"),
+    ]);
+    let paper = main.parent().unwrap().join("paper");
+    std::os::unix::fs::symlink(dir.0.join("library/fig.pdf"), paper.join("fig.pdf")).unwrap();
+    let files = relative(&paper, &TeXProjectResolver::new().submission_inputs(&paper.join("main.tex")).files);
+    assert!(files.contains(&"drawn.tex".to_string()), "{files:?}");
+}
+
+/// R16L-13: brackets in a listing's options do not hide the file it prints.
+#[test]
+fn submission_inputs_read_listing_options_with_nested_brackets() {
+    let (dir, main) = project("listing-options", &[
+        ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\lstinputlisting[language={[LaTeX]TeX}]{a.tex}\n\\lstinputlisting[caption={Array [i]}, label=x]{b.py}\n\\VerbatimInput[label={[x]y}]{c.txt}\n\\inputminted[label={[x]y}]{python}{d.py}\n\\lstinputlisting{e.py}\n\\lstinputlisting[caption={\\texttt{\\textbf{main}} loop}]{f.py}\n\\lstinputlisting[caption={The \\{ char}]{g.py}\n\\VerbatimInput[label={\\texttt{\\textbf{x}}}]{h.txt}\n\\inputminted[label={a \\} b}]{python}{i.py}\n\\end{document}\n"),
+        ("a.tex", "n = 42 % 10\n"),
+        ("b.py", "b"),
+        ("c.txt", "c"),
+        ("d.py", "d"),
+        ("e.py", "e"),
+        ("f.py", "f"),
+        ("g.py", "g"),
+        ("h.txt", "h"),
+        ("i.py", "i"),
+    ]);
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
+    let mut listings = relative(&dir.0, &inputs.listings);
+    listings.sort();
+    assert_eq!(listings, ["a.tex", "b.py", "c.txt", "d.py", "e.py", "f.py", "g.py", "h.txt", "i.py"]);
+}
+
+/// R16L-09: a cited key that no database has any more still exports, and the
+/// report names it.
+#[test]
+fn export_names_the_citations_a_rebuilt_bibliography_has_no_entry_for() {
+    let bibtex = "\\documentclass{article}\n\\begin{document}\n\\cite{keep,lost}\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n";
+    let biber = "\\documentclass{article}\n\\usepackage[backend=biber]{biblatex}\n\\addbibresource{refs.bib}\n\\begin{document}\\cite{keep,lost}\\printbibliography\\end{document}\n";
+    for (tool, text) in [("bibtex", bibtex), ("biber", biber)] {
+        if tool == "biber" && !Command::new("kpsewhich").arg("biblatex.sty").output().is_ok_and(|o| o.status.success()) {
+            continue;
+        }
+        let entry = |key: &str, title: &str| format!("@book{{{key},author={{A. Fox}},title={{{title}}},publisher={{P}},year={{2020}}}}\n");
+        let (dir, main) = project("lost-cite", &[("main.tex", text), ("refs.bib", &(entry("keep", "Keptbook") + &entry("lost", "Lostbook")))]);
+        let tex = || run(&dir.0, "pdflatex", &["-no-shell-escape", "-interaction=batchmode", "main.tex"]);
+        if tex().is_none() || run(&dir.0, tool, &["main"]).is_none() {
+            return;
+        }
+        tex().unwrap();
+        let zip = dir.0.join("out.zip");
+        assert!(export(&dir.0, &main, &zip).unwrap().missing_figures.is_empty(), "{tool}");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(dir.0.join("refs.bib"), entry("keep", "Changedbook")).unwrap();
+        assert_eq!(export(&dir.0, &main, &zip).unwrap().missing_figures, ["\\cite{lost}"], "{tool}");
+        let Some(read) = read_zip(&zip) else { return };
+        assert!(String::from_utf8_lossy(&read["main.bbl"]).contains("Changedbook"), "{tool}");
+    }
+}

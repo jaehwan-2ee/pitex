@@ -924,7 +924,8 @@ fn snapshot_local_entry_path(full: &Path, label: &str) -> Result<String, String>
         #[cfg(unix)]
         let exec = {
             use std::os::unix::fs::MetadataExt;
-            if open_meta.mode() & 0o111 != 0 { "755" } else { "644" }
+            // Git records the owner's bit only.
+            if open_meta.mode() & 0o100 != 0 { "755" } else { "644" }
         };
         #[cfg(not(unix))]
         let exec = "644";
@@ -2944,6 +2945,8 @@ fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -
     let mut has_problematic = false;
     #[cfg(windows)]
     let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+    #[cfg(windows)]
+    let mut seen_folders: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
     for entry in raw.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
@@ -2969,6 +2972,7 @@ fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -
         }
         #[cfg(windows)]
         {
+            has_problematic |= respells_folder(&mut seen_folders, path);
             if is_windows_unrepresentable_archive_path(path) || !seen_lower.insert(path.to_ascii_lowercase()) {
                 has_problematic = true;
                 bad_paths.insert(path.to_string());
@@ -3039,6 +3043,18 @@ fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -
         }
     }
     Some(needed.into_iter().collect())
+}
+
+/// Whether a folder of `path` was seen before in another letter case
+/// (`Figures/` and `figures/`): each file is fine alone, but Windows cannot
+/// unpack both folders (R16W-11).
+#[cfg(any(windows, test))]
+fn respells_folder(seen: &mut std::collections::HashMap<String, String>, path: &str) -> bool {
+    path.match_indices('/').fold(false, |respelled, (end, _)| {
+        let folder = &path[..end];
+        let first = seen.entry(folder.to_lowercase()).or_insert_with(|| folder.to_string());
+        respelled | (first != folder)
+    })
 }
 
 #[cfg(windows)]
@@ -6583,6 +6599,19 @@ mod tests {
         let _ = std::fs::remove_file(git_dir.join("MERGE_HEAD"));
     }
 
+    /// R16W-11: the archive cannot hold `Figures/` and `figures/` on Windows.
+    #[test]
+    fn r16w11_a_folder_in_two_letter_cases_is_noticed() {
+        let respelled = |paths: &[&str]| {
+            let mut seen = std::collections::HashMap::new();
+            paths.iter().filter(|path| respells_folder(&mut seen, path)).count()
+        };
+        assert_eq!(respelled(&["main.tex", "Figures/a.pdf", "Figures/sub/b.pdf", "Figures/sub/c.pdf"]), 0);
+        assert_eq!(respelled(&["Figures/a.pdf", "figures/b.pdf"]), 1);
+        assert_eq!(respelled(&["a/Sub/x", "a/sub/y", "a/z"]), 1);
+        assert_eq!(respelled(&["Figures", "figures"]), 0, "files are compared on their own");
+    }
+
     /// R15L-23: `commit -am` fingerprint must detect `chmod +x` mode changes
     /// and submodule HEAD commit changes.
     #[cfg(unix)]
@@ -6603,6 +6632,12 @@ mod tests {
         assert_ne!(tag_644, tag_755, "chmod +x must change local worktree tag");
         assert!(tag_644.starts_with("F:644:"));
         assert!(tag_755.starts_with("F:755:"));
+
+        // R16L-18: Git looks at the owner's bit alone (0650 is a plain file).
+        for (mode, tag) in [(0o650, "F:644:"), (0o605, "F:644:"), (0o744, "F:755:")] {
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(snapshot_local_entry_path(&script, "run.sh").unwrap().starts_with(tag), "{mode:o}");
+        }
 
         // Nested git repo (submodule layout) tracks its HEAD OID.
         let sub = project.0.join("sub");

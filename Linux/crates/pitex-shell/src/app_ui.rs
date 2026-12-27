@@ -412,12 +412,14 @@ fn effective_windows_custom_command_shell<'a>(
     configured: &'a str,
     running: crate::compat::WindowsShell,
 ) -> &'a str {
-    if running == crate::compat::WindowsShell::Cmd
-        && crate::compat::windows_shell(Some(configured)) != crate::compat::WindowsShell::Cmd
-    {
-        "cmd.exe"
-    } else {
-        configured
+    use crate::compat::WindowsShell;
+    // The setting may name another shell than the one still running.
+    match running {
+        _ if crate::compat::windows_shell(Some(configured)) == running => configured,
+        WindowsShell::Cmd => "cmd.exe",
+        WindowsShell::PowerShell => "powershell.exe",
+        // `shell_quote` writes every other dialect the POSIX way.
+        WindowsShell::Posix | WindowsShell::Wsl | WindowsShell::Other => "sh",
     }
 }
 
@@ -4480,7 +4482,11 @@ impl AppState {
             window.present();
         }
         let Some((target, declared)) = resolved_target else { return };
-        let (keys, new_entries) = crate::bib_import::zotero_entries(&picked, &self.import_existing_keys(&target));
+        let (keys, new_entries) = crate::bib_import::zotero_entries(
+            &picked,
+            &self.import_existing_keys(&target),
+            &self.import_target_text(&target),
+        );
         // An empty pick is Zotero's cancel.
         if keys.is_empty() {
             return;
@@ -16942,23 +16948,48 @@ for line in sys.stdin:
     }
 }
 
+/// Runs `test` on one thread shared by every caller. The thread that
+/// initialises GTK keeps GLib's default main context for good, so tests of the
+/// ordinary parallel run that need GTK or that context must not start on
+/// threads of their own (R16L-06).
+#[cfg(test)]
+fn on_shared_gtk_thread(test: impl FnOnce() + Send + 'static) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static JOBS: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let (jobs, queue) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || queue.into_iter().for_each(|job| job()));
+        std::sync::Mutex::new(jobs)
+    });
+    let (done, finished) = std::sync::mpsc::channel();
+    let job: Job = Box::new(move || {
+        let _ = done.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(test)));
+    });
+    jobs.lock().unwrap().send(job).unwrap();
+    if let Err(panic) = finished.recv().unwrap() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 #[cfg(test)]
 mod assistant_close_tests {
     use super::*;
 
     #[test]
     fn refresh_assistant_returns_when_a_remote_close_removed_the_agent() {
-        adw::init().unwrap();
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let mut state = AppState::new(
-            crate::settings::SettingsStore::new(crate::settings::Preferences::standard()),
-            tx,
-            "test".into(),
-        );
-        state.pending_remote_save = Some(RemoteSaveAction::CloseWindow);
-        state.agent = None;
-        state.refresh_assistant();
-        assert!(state.agent.is_none());
+        on_shared_gtk_thread(|| {
+            adw::init().unwrap();
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut state = AppState::new(
+                crate::settings::SettingsStore::new(crate::settings::Preferences::standard()),
+                tx,
+                "test".into(),
+            );
+            state.pending_remote_save = Some(RemoteSaveAction::CloseWindow);
+            state.agent = None;
+            state.refresh_assistant();
+            assert!(state.agent.is_none());
+        });
     }
 
     /// LX-17: an image path that is a pipe is refused at once with a
@@ -23970,6 +24001,14 @@ mod r14_app_ui_tests {
             effective_windows_custom_command_shell("pwsh.exe", WindowsShell::PowerShell),
             "pwsh.exe"
         );
+        // R16W-12: the shell that still runs decides, whatever the setting says now.
+        assert_eq!(effective_windows_custom_command_shell("wsl.exe", WindowsShell::Wsl), "wsl.exe");
+        assert_eq!(effective_windows_custom_command_shell("cmd.exe", WindowsShell::PowerShell), "powershell.exe");
+        for running in [WindowsShell::Posix, WindowsShell::Wsl, WindowsShell::Other] {
+            let shell = effective_windows_custom_command_shell("pwsh.exe", running);
+            let line = WorkspaceModel::substitute_placeholders_for_source("O'Brien.tex", "cat \"{file}\"", "", shell, false);
+            assert_eq!(line, "cat 'O'\"'\"'Brien.tex'", "{running:?}");
+        }
         let batch = crate::compat::windows_batch_command(r"C:\tmp\auth.bat", WindowsShell::Cmd);
         assert!(batch.contains("cmd.exe") && batch.contains(" /s /c "), "{batch}");
         assert!(!batch.contains("wslpath") && !batch.contains("$env:"));
@@ -23977,35 +24016,37 @@ mod r14_app_ui_tests {
 
     #[test]
     fn r14w09_application_accepts_new_window_option_without_unknown_option_error() {
-        let app = gio::Application::new(
-            Some("dev.pitex.test.r14w09"),
-            gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE,
-        );
-        register_application_options(&app);
-        let activated = Rc::new(Cell::new(false));
-        let flag = activated.clone();
-        app.connect_activate(move |_| flag.set(true));
-        let exit = app.run_with_args(&["pitex", "--new-window"]);
-        assert_eq!(exit, glib::ExitCode::SUCCESS);
-        assert!(activated.get(), "--new-window must reach activate cleanly");
+        on_shared_gtk_thread(|| {
+            let app = gio::Application::new(
+                Some("dev.pitex.test.r14w09"),
+                gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE,
+            );
+            register_application_options(&app);
+            let activated = Rc::new(Cell::new(false));
+            let flag = activated.clone();
+            app.connect_activate(move |_| flag.set(true));
+            let exit = app.run_with_args(&["pitex", "--new-window"]);
+            assert_eq!(exit, glib::ExitCode::SUCCESS);
+            assert!(activated.get(), "--new-window must reach activate cleanly");
 
-        let opened = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
-        let open_app = gio::Application::new(
-            Some("dev.pitex.test.r14w09.open"),
-            gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE,
-        );
-        register_application_options(&open_app);
-        let slot = opened.clone();
-        open_app.connect_open(move |_, files, _| {
-            for f in files {
-                if let Some(p) = f.path() {
-                    slot.borrow_mut().push(p);
+            let opened = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
+            let open_app = gio::Application::new(
+                Some("dev.pitex.test.r14w09.open"),
+                gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE,
+            );
+            register_application_options(&open_app);
+            let slot = opened.clone();
+            open_app.connect_open(move |_, files, _| {
+                for f in files {
+                    if let Some(p) = f.path() {
+                        slot.borrow_mut().push(p);
+                    }
                 }
-            }
+            });
+            let exit = open_app.run_with_args(&["pitex", "--new-window", "/tmp/paper.tex"]);
+            assert_eq!(exit, glib::ExitCode::SUCCESS);
+            assert_eq!(opened.borrow().as_slice(), &[PathBuf::from("/tmp/paper.tex")]);
         });
-        let exit = open_app.run_with_args(&["pitex", "--new-window", "/tmp/paper.tex"]);
-        assert_eq!(exit, glib::ExitCode::SUCCESS);
-        assert_eq!(opened.borrow().as_slice(), &[PathBuf::from("/tmp/paper.tex")]);
     }
 
     #[test]

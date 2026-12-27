@@ -4970,9 +4970,14 @@ fn has_newer_source(
     );
     // BibTeX, makeindex and makeglossaries run separately from TeX, so their
     // outputs appear as `INPUT` without a matching `OUTPUT` in `.fls` (R15L-10).
+    // Each writes its log last, so an output newer than its log, or without
+    // one, was edited by hand and is a source (R16L-05).
     for base in [output, recorder_path.as_path()] {
-        for ext in ["bbl", "ind", "gls", "acr", "nls"] {
-            generated.insert(resolving_symlinks_in_path(&base.with_extension(ext)));
+        for (ext, log) in [("bbl", "blg"), ("ind", "ilg"), ("gls", "glg"), ("acr", "alg"), ("nls", "ilg")] {
+            let written = |ext: &str| std::fs::metadata(base.with_extension(ext)).and_then(|m| m.modified()).ok();
+            if written(log) >= written(ext) {
+                generated.insert(resolving_symlinks_in_path(&base.with_extension(ext)));
+            }
         }
     }
     inputs.difference(&generated).any(|path| is_newer(path))

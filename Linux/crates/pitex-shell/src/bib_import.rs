@@ -189,26 +189,38 @@ pub fn resolve_import_target(
 /// within a single Zotero pick response: identical duplicate entries are
 /// collapsed once, while distinct entries sharing a key are disambiguated so
 /// conflicting BibTeX entries are never appended and every distinct item is
-/// cited.
-pub fn zotero_entries(bibtex: &str, existing_keys: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
-    let (raw_keys, raw_new) = BibliographyImport::zotero_entries(bibtex, existing_keys);
-    let mut new_iter = raw_new.into_iter();
+/// cited. A picked key that `target_bib` gives to a work with another DOI is
+/// such a conflict too; without two DOIs to compare, the key is that work.
+pub fn zotero_entries(
+    bibtex: &str,
+    existing_keys: &BTreeSet<String>,
+    target_bib: &str,
+) -> (Vec<String>, Vec<String>) {
+    let (raw_keys, raw_entries) = BibliographyImport::zotero_entries(bibtex, &BTreeSet::new());
     // BibTeX compares keys without regard to ASCII case.
     let mut used: BTreeSet<String> = existing_keys.iter().map(|key| key.to_ascii_lowercase()).collect();
     let mut seen_new_bodies: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     let mut cited_keys = Vec::with_capacity(raw_keys.len());
     let mut entries_to_append = Vec::new();
 
-    for key in raw_keys {
+    for (key, entry_src) in raw_keys.into_iter().zip(raw_entries) {
         if existing_keys.contains(&key) {
-            if !cited_keys.contains(&key) {
-                cited_keys.push(key);
+            let doi = BibliographyImport::doi_for_key(&entry_src, &key);
+            let other_work = doi.filter(|doi| {
+                BibliographyImport::doi_for_key(target_bib, &key).is_some_and(|own| !own.eq_ignore_ascii_case(doi))
+            });
+            // The work may be in the file already, under an earlier suffix.
+            let known = match other_work {
+                None => Some(key.clone()),
+                Some(doi) => BibliographyImport::key_for_doi(target_bib, &doi),
+            };
+            if let Some(known) = known {
+                if !cited_keys.contains(&known) {
+                    cited_keys.push(known);
+                }
+                continue;
             }
-            continue;
         }
-        let Some(entry_src) = new_iter.next() else {
-            continue;
-        };
         let normalized = entry_src.trim().to_string();
         if seen_new_bodies
             .get(&key)
@@ -443,7 +455,7 @@ mod tests {
     fn zotero_entries_disambiguates_colliding_keys_within_one_pick() {
         let pick = "@misc{same,title={one}}\n@misc{same,title={two}}";
         let existing = BTreeSet::new();
-        let (keys, entries) = zotero_entries(pick, &existing);
+        let (keys, entries) = zotero_entries(pick, &existing, "");
         assert_eq!(keys, vec!["same".to_string(), "samea".to_string()]);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0], "@misc{same,title={one}}");
@@ -451,7 +463,7 @@ mod tests {
 
         // Identical duplicate entries in one pick collapse to a single key/entry.
         let dup = "@misc{same,title={one}}\n@misc{same,title={one}}";
-        let (dup_keys, dup_entries) = zotero_entries(dup, &existing);
+        let (dup_keys, dup_entries) = zotero_entries(dup, &existing, "");
         assert_eq!(dup_keys, vec!["same".to_string()]);
         assert_eq!(dup_entries.len(), 1);
     }
@@ -460,15 +472,51 @@ mod tests {
     fn zotero_entries_keep_keys_apart_regardless_of_case() {
         let existing: BTreeSet<String> = ["Smith2020Deep".to_string()].into();
         let pick = "@misc{smith2020deep,title={one}}\n@misc{Jones2021,title={two}}\n@misc{jones2021,title={three}}";
-        let (keys, entries) = zotero_entries(pick, &existing);
+        let (keys, entries) = zotero_entries(pick, &existing, "");
         assert_eq!(keys, ["smith2020deepa", "Jones2021", "jones2021a"]);
         assert_eq!(
             entries,
             ["@misc{smith2020deepa,title={one}}", "@misc{Jones2021,title={two}}", "@misc{jones2021a,title={three}}"]
         );
         // The very key already there is that reference: it is cited, not added.
-        let (keys, entries) = zotero_entries("@misc{Smith2020Deep,title={one}}", &existing);
+        let (keys, entries) = zotero_entries("@misc{Smith2020Deep,title={one}}", &existing, "");
         assert_eq!((keys, entries.len()), (vec!["Smith2020Deep".to_string()], 0));
+    }
+
+    /// R16L-14: `kim2020` from another Zotero library is another paper.
+    #[test]
+    fn zotero_entries_never_cite_a_work_with_another_doi() {
+        let existing: BTreeSet<String> = ["kim2020".to_string()].into();
+        let bib = "@misc{kim2020,title={First},doi={10.1234/First}}\n";
+        let other = "@misc{kim2020,title={Second},doi={10.1234/second}}";
+        let (keys, entries) = zotero_entries(other, &existing, bib);
+        assert_eq!(keys, ["kim2020a"]);
+        assert_eq!(entries, ["@misc{kim2020a,title={Second},doi={10.1234/second}}"]);
+
+        // Picked again, the entry just added is cited, not added twice.
+        let existing_now: BTreeSet<String> = ["kim2020".to_string(), "kim2020a".to_string()].into();
+        for doi in ["10.1234/second", "https://doi.org/10.1234/second", "10.1234/sec\\_ond"] {
+            let pick = format!("@misc{{kim2020,title={{Second}},doi={{{doi}}}}}");
+            let (keys, entries) = zotero_entries(&pick, &existing, bib);
+            assert_eq!(keys, ["kim2020a"], "{doi}");
+            let added = format!("{bib}\n{}\n", entries[0]);
+            assert_eq!(zotero_entries(&pick, &existing_now, &added), (vec!["kim2020a".to_string()], vec![]), "{doi}");
+        }
+        let escaped = "@misc{kim2020,title={First},doi={10.1007/978-3\\_24}}\n";
+        let raw = "@misc{kim2020,title={First},doi={10.1007/978-3_24}}";
+        assert_eq!(zotero_entries(raw, &existing, escaped), (vec!["kim2020".to_string()], vec![]));
+
+        for same in [
+            "@misc{kim2020,title={First},doi={10.1234/FIRST}}",
+            "@misc{kim2020,title={First},doi={https://doi.org/10.1234/first}}",
+            "@misc{kim2020,title={First}}",
+        ] {
+            assert_eq!(zotero_entries(same, &existing, bib), (vec!["kim2020".to_string()], vec![]), "{same}");
+        }
+        let no_doi = "@misc{kim2020,title={First}}\n";
+        assert_eq!(zotero_entries(other, &existing, no_doi), (vec!["kim2020".to_string()], vec![]));
+        // The key belongs to another .bib of the project.
+        assert_eq!(zotero_entries(other, &existing, ""), (vec!["kim2020".to_string()], vec![]));
     }
 
     #[test]

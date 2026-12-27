@@ -1290,8 +1290,8 @@ fn first_unsyncable_file(from: &Path) -> Option<PathBuf> {
 
 /// Copies `from` to `to`, a folder with everything in it, and returns what
 /// it left out: a link to a folder (never followed, so a cycle cannot run
-/// away) and anything that is neither a file nor a folder (a pipe would
-/// block the copy). The caller reports those, so a partial copy never
+/// away), anything that is neither a file nor a folder (a pipe would
+/// block the copy), and a name the disk cannot tell from one already copied. The caller reports those, so a partial copy never
 /// looks complete.
 pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<Vec<PathBuf>, WorkspaceOpError> {
     fn walk(from: &Path, to: &Path, depth: usize, skipped: &mut Vec<PathBuf>) -> Result<(), WorkspaceOpError> {
@@ -1302,6 +1302,12 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<Vec<PathBuf>, Work
         }
         let meta = std::fs::symlink_metadata(from)
             .map_err(|e| WorkspaceOpError::Io(format!("Could not read {}: {e}", from.display())))?;
+        // The new folder starts empty, so a name already in it is a sibling
+        // this disk cannot tell apart (`A.tex` and `a.tex` on Windows).
+        if depth > 0 && std::fs::symlink_metadata(to).is_ok() {
+            skipped.push(from.to_path_buf());
+            return Ok(());
+        }
         if meta.is_dir() {
             std::fs::create_dir_all(to)
                 .map_err(|e| WorkspaceOpError::Io(format!("Could not create {}: {e}", to.display())))?;
@@ -1352,7 +1358,7 @@ pub fn skipped_entries_error(skipped: &[PathBuf]) -> Option<WorkspaceOpError> {
     }
     let names: Vec<String> = skipped.iter().map(|p| p.display().to_string()).collect();
     Some(WorkspaceOpError::Io(format!(
-        "The copy is incomplete: Pitex does not copy folder links or special files, so it left out {}. Copy what they point to instead.",
+        "The copy is incomplete: Pitex does not copy folder links, special files or names that differ only in letter case on this disk, so it left out {}. Copy what a link points to, or rename the file, instead.",
         names.join(", ")
     )))
 }
@@ -2690,7 +2696,8 @@ pub fn plan_reference_updates(
                             // Both halves change, or neither: half a name reads no file.
                             let readable = is_tex_argument(&new_dir, "") && is_tex_argument(&new_file, "");
                             if new_dir != dir_core {
-                                let l = dir_raw.len() - dir_raw.trim_start().len();
+                                // An empty name may still hold a comment: insert before it.
+                                let l = if dir_core.is_empty() { 0 } else { dir_raw.len() - dir_raw.trim_start().len() };
                                 let t = dir_raw.len() - dir_raw.trim_end().len();
                                 let written = readable.then_some(new_dir);
                                 edits.push((dir_match.start() + l, dir_match.end() - t, written));
@@ -4775,5 +4782,39 @@ mod tests {
         write(&bad, "hi");
         let err = plan_copy_in(&[bad], &root, &root).expect_err("expected InvalidName");
         assert!(matches!(err, WorkspaceOpError::InvalidName(_)), "{err:?}");
+    }
+
+    /// R16W-05: on a disk that ignores letter case `a.tex` lands on the
+    /// `A.tex` just copied; it is left out and named, never written over it.
+    #[test]
+    fn r16w05_copy_never_overwrites_a_sibling_it_just_copied() {
+        let base = TempDir::new("r16w05-copy");
+        let (from, to) = (base.0.join("from"), base.0.join("to"));
+        write(&from.join("A.tex"), "source");
+        write(&from.join("sub/b.tex"), "b");
+        write(&to.join("A.tex"), "sibling");
+        assert_eq!(copy_entry_recursive(&from, &to).unwrap(), [from.join("A.tex")]);
+        assert_eq!(std::fs::read_to_string(to.join("A.tex")).unwrap(), "sibling");
+        assert_eq!(std::fs::read_to_string(to.join("sub/b.tex")).unwrap(), "b");
+        let message = skipped_entries_error(&[from.join("A.tex")]).unwrap().to_string();
+        assert!(message.contains("letter case") && message.contains("A.tex"), "{message}");
+    }
+
+    /// R16W-14: an import folder that holds only a comment is empty to TeX.
+    #[test]
+    fn r16w14_move_updates_an_import_whose_folder_is_only_a_comment() {
+        let base = TempDir::new("r16w14-import");
+        let root = base.0.canonicalize().unwrap();
+        write(&root.join("parts/chapter.tex"), "Chapter\n");
+        for (folder, updated) in [("", "parts/"), ("% chosen root\n", "parts/% chosen root\n"), ("% chosen root\r\n", "parts/% chosen root\r\n")] {
+            let source = |folder: &str| format!("\\documentclass{{article}}\n\\usepackage{{import}}\n\\begin{{document}}\n\\import{{{folder}}}{{chapter}}\n\\end{{document}}\n");
+            let plan = plan_reference_updates(
+                &[(root.join("chapter.tex"), root.join("parts/chapter.tex"))],
+                &root,
+                &[(root.join("main.tex"), source(folder))],
+            );
+            assert_eq!(plan.updates.len(), 1, "{folder:?}");
+            assert_eq!(plan.updates[0].updated_text, source(updated), "{folder:?}");
+        }
     }
 }

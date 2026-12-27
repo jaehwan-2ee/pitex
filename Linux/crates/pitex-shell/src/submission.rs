@@ -15,6 +15,8 @@ use std::time::SystemTime;
 pub struct ExportReport {
     pub files: usize,
     pub latexpand: bool,
+    /// Figures and other files that are not in the archive, and each
+    /// `\cite{key}` the rebuilt bibliography has no entry for.
     pub missing_figures: Vec<String>,
 }
 
@@ -225,6 +227,10 @@ fn collect_verbatim_declarations(layout: &Layout) -> Vec<String> {
         "\\DefineVerbatimEnvironment",
         "\\RecustomVerbatimEnvironment",
         "\\newtcblisting",
+        "\\renewtcblisting",
+        "\\NewTCBListing",
+        "\\RenewTCBListing",
+        "\\ProvideTCBListing",
         "\\DeclareTCBListing",
         "\\newminted",
     ];
@@ -332,13 +338,14 @@ fn live_directory(root: &Path, main: &Path) -> PathBuf {
 /// kept it corrected by hand, and is rebuilt otherwise: its references would
 /// silently replace the edited ones, and latexmk keeps it when only the
 /// `.bib`'s time changed. The project's own `.bbl` is never written.
+/// Beside the bytes: the cited keys a rebuild found in no database.
 pub fn bbl_bytes(
     main: &Path,
     root: &Path,
     sources: &[PathBuf],
     files: &[PathBuf],
     path_env: &str,
-) -> Result<Option<Vec<u8>>, ExportError> {
+) -> Result<Option<(Vec<u8>, Vec<String>)>, ExportError> {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let main_canon = canonical(main);
     let root_canon = canonical(root);
@@ -360,14 +367,14 @@ pub fn bbl_bytes(
         .filter_map(modified)
         .max();
     let newest_input = newest_tex.max(newest_bib);
-    let read = |p: &Path| read_file(p).map(Some).map_err(|e| ExportError::Failed(format!("{}: {e}", p.display())));
+    let read = |p: &Path| read_file(p).map(|bytes| Some((bytes, Vec::new()))).map_err(|e| ExportError::Failed(format!("{}: {e}", p.display())));
     let Some(newest) = candidates.into_iter().next() else { return Ok(None) };
     let fresh = modified(&newest) >= newest_input;
     if can_ship_bbl_checked(&newest, newest_tex, newest_bib, newest_input, fresh) {
         return read(&newest);
     }
     match rebuild_bbl(&newest, main_dir, newest_tex, path_env) {
-        Some(bytes) => Ok(Some(bytes)),
+        Some(rebuilt) => Ok(Some(rebuilt)),
         None => Err(ExportError::StaleBibliography(name)),
     }
 }
@@ -934,12 +941,28 @@ fn whole_aux(bbl: &Path, aux: &str) -> Option<String> {
     Some(flat)
 }
 
+/// The cited keys BibTeX or Biber says in its log that no database has.
+fn keys_without_entry(log: &str) -> Vec<String> {
+    let missing = regex::Regex::new(
+        r#"I didn't find a database entry for (?:"([^"\r\n]+)"|'([^\r\n]+)' \(section)"#,
+    )
+    .unwrap();
+    let mut keys: Vec<String> = Vec::new();
+    for found in missing.captures_iter(log) {
+        let key = found.get(1).or(found.get(2)).map_or("", |m| m.as_str());
+        if !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+        }
+    }
+    keys
+}
+
 /// Reruns the program that wrote `bbl` (its `.blg` names it) on the last
 /// build's output beside it, in a private directory, and returns what it
-/// wrote. `None` when the program is neither plain BibTeX nor Biber, whose
+/// wrote and the cited keys it found no entry for. `None` when the program is neither plain BibTeX nor Biber, whose
 /// options are unknown, when the last build did not finish or predates
 /// `newest_tex`, whose citations it then may lack, or when the run fails.
-fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path_env: &str) -> Option<Vec<u8>> {
+fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path_env: &str) -> Option<(Vec<u8>, Vec<String>)> {
     let log = String::from_utf8_lossy(&read_file(&bbl.with_extension("blg")).ok()?).into_owned();
     let (tool, input) = match log.lines().next()? {
         line if line.starts_with("This is BibTeX,") => ("bibtex", "aux"),
@@ -1027,7 +1050,8 @@ fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path
         if !cmd.status().ok()?.success() {
             return None;
         }
-        std::fs::read(job.with_extension("bbl")).ok()
+        let log = std::fs::read(job.with_extension("blg")).unwrap_or_default();
+        Some((std::fs::read(job.with_extension("bbl")).ok()?, keys_without_entry(&String::from_utf8_lossy(&log))))
     })();
     let _ = std::fs::remove_dir_all(&stage);
     result
@@ -1972,17 +1996,22 @@ fn fls_extra_inputs(
     let built = modified(&fls_path).max(modified(&fls_path.with_extension("fdb_latexmk")));
     let outdated = extras
         .iter()
-        .any(|p| has_extension(p, &["bbl"]) && is_secondary_bbl_outdated(p, built, &bib_files, &bst_files));
+        .any(|p| has_extension(p, &["bbl"]) && is_secondary_bbl_outdated(p, built, main_dir, &root_canon, &bib_files, &bst_files));
     RecorderInputs { files: extras, stale: stale || outdated, orphaned, absent }
 }
 
 /// Port of `SubmissionBundle.isSecondaryBBLOutdated` (with the 0.5 s same-batch
-/// jitter guard): flags a secondary `.bbl` (`multibib`/`chapterbib`) when its
-/// relevant `.bib`/`.bst` changed after the `.bbl` was written or when its
-/// companion `.aux` cites keys missing from that `.bbl`.
+/// jitter guard): flags a secondary `.bbl` (`multibib`/`chapterbib`) when a
+/// `.bib`/`.bst` its companion `.aux` names changed after the `.bbl` was
+/// written (any of `bib_files` and `bst_files` without an `.aux`), or when
+/// that `.aux` cites keys missing from the `.bbl`. BibTeX runs in `main_dir`,
+/// or beside the `.aux` when latexmk or the user changes there; a file it
+/// finds outside `root` is not the project's.
 fn is_secondary_bbl_outdated(
     bbl: &Path,
     built: Option<SystemTime>,
+    main_dir: &Path,
+    root: &Path,
     bib_files: &[&PathBuf],
     bst_files: &[&PathBuf],
 ) -> bool {
@@ -2004,57 +2033,27 @@ fn is_secondary_bbl_outdated(
             .collect()
     };
 
-    let matching = |candidates: &[&PathBuf], names: &[String], ext: &str| -> Vec<PathBuf> {
-        if names.is_empty() {
-            return candidates.iter().map(|p| (*p).clone()).collect();
-        }
-        let normalized: Vec<String> = names
-            .iter()
-            .map(|name| {
-                let lower = name.to_ascii_lowercase();
-                if lower.ends_with(&format!(".{ext}")) {
-                    lower
-                } else {
-                    format!("{lower}.{ext}")
-                }
+    let named = |pattern: &str, ext: &str, text: &str| -> Vec<PathBuf> {
+        capture_lists(pattern, text)
+            .into_iter()
+            .map(|name| if name.ends_with(&format!(".{ext}")) { name } else { format!("{name}.{ext}") })
+            .filter_map(|name| {
+                [Some(main_dir), bbl.parent()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|folder| std::fs::canonicalize(folder.join(&name)).map(standardize).ok())
+                    .find(|path| path.starts_with(root) && path.is_file())
             })
-            .collect();
-        let matched: Vec<PathBuf> = candidates
-            .iter()
-            .filter(|path| {
-                let lower_path = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-                let lower_name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_ascii_lowercase();
-                normalized.iter().any(|name| {
-                    if name.contains('/') {
-                        lower_path.ends_with(&format!("/{name}"))
-                    } else {
-                        lower_name == *name
-                    }
-                })
-            })
-            .map(|p| (*p).clone())
-            .collect();
-        if matched.is_empty() {
-            candidates.iter().map(|p| (*p).clone()).collect()
-        } else {
-            matched
-        }
+            .collect()
     };
-
-    let declared_bibs = aux
-        .as_deref()
-        .map(|s| capture_lists(r"\\bibdata\{([^}]*)\}", s))
-        .unwrap_or_default();
-    let declared_bsts = aux
-        .as_deref()
-        .map(|s| capture_lists(r"\\bibstyle\{([^}]*)\}", s))
-        .unwrap_or_default();
-    let mut relevant_entries = matching(bib_files, &declared_bibs, "bib");
-    relevant_entries.extend(matching(bst_files, &declared_bsts, "bst"));
+    let relevant_entries: Vec<PathBuf> = match &aux {
+        Some(aux) => {
+            let mut files = named(r"\\bibdata\{([^}]*)\}", "bib", aux);
+            files.extend(named(r"\\bibstyle\{([^}]*)\}", "bst", aux));
+            files
+        }
+        None => bib_files.iter().chain(bst_files).map(|p| (*p).clone()).collect(),
+    };
 
     let bbl_mod = modified(bbl);
     if let Some(newest_entry) = relevant_entries.iter().filter_map(|p| modified(p)).max() {
@@ -2073,8 +2072,15 @@ fn is_secondary_bbl_outdated(
     let Some(aux) = aux else { return false };
     let Ok(bbl_bytes) = read_file(bbl) else { return true };
     let bbl_text = String::from_utf8_lossy(&bbl_bytes);
+    let entries = bibitem_keys(&bbl_text);
+    let control_keys = evidenced_control_keys(bbl, &aux);
     for key in capture_lists(r"\\citation\{([^}]*)\}", &aux) {
-        if key != "*" && !bbl_text.contains(&format!("{{{key}}}")) {
+        if key == "*" || control_keys.contains(&key) {
+            continue;
+        }
+        // harvard and biblatex write no `\bibitem`: look for the key alone.
+        let found = if entries.is_empty() { bbl_text.contains(&format!("{{{key}}}")) } else { entries.contains(&key) };
+        if !found {
             return true;
         }
     }
@@ -2153,7 +2159,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
     }
     let mut layout = layout(root, main, &inputs)?;
     layout.as_written = may_print_percent(&layout, &path_env);
-    let bbl = bbl_bytes(main, root, &inputs.sources, &inputs.files, &path_env)?;
+    let (bbl, uncited) = bbl_bytes(main, root, &inputs.sources, &inputs.files, &path_env)?.unzip();
     let flattened = flatten(&layout, bbl.as_deref(), &path_env);
     let entries = bundle_entries(&layout, flattened.as_deref(), bbl.as_deref())?;
     write_zip(destination, &entries).map_err(|e| ExportError::Failed(e.to_string()))?;
@@ -2162,6 +2168,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
     if !recorded.stale {
         missing_figures.extend(recorded.absent);
     }
+    missing_figures.extend(uncited.into_iter().flatten().map(|key| format!("\\cite{{{key}}}")));
     Ok(ExportReport {
         files: entries.len(),
         latexpand: flattened.is_some(),
@@ -2952,11 +2959,80 @@ mod tests {
         write_aged(&fls, b"INPUT sec.bbl\n", 5);
         let built = std::fs::metadata(&fls).unwrap().modified().ok();
         // Even though `main.fls` is newer than `refs.bib`, `refs.bib` is >0.5s newer than `sec.bbl`.
-        assert!(is_secondary_bbl_outdated(&sec_bbl, built, &[&refs_bib], &[]));
+        assert!(is_secondary_bbl_outdated(&sec_bbl, built, &dir.0, &dir.0, &[&refs_bib], &[]));
 
         // Fresh timestamps, but `sec.aux` cites `b` which is missing from `sec.bbl`.
         write_aged(&refs_bib, b"@article{a, title={Old}}\n", 50);
         write_aged(&sec_aux, b"\\citation{a,b}\n\\bibdata{refs}\n", 10);
-        assert!(is_secondary_bbl_outdated(&sec_bbl, built, &[&refs_bib], &[]));
+        assert!(is_secondary_bbl_outdated(&sec_bbl, built, &dir.0, &dir.0, &[&refs_bib], &[]));
+    }
+
+    #[test]
+    fn r16l09_missing_keys_are_read_from_either_log() {
+        let log = "Warning--I didn't find a database entry for \"lost\"\nWarning--I didn't find a database entry for \"lost\"\n\
+                   [12] Biber.pm:131> WARN - I didn't find a database entry for 'o'neil:20' (section 0)\n";
+        assert_eq!(keys_without_entry(log), ["lost", "o'neil:20"]);
+        assert!(keys_without_entry("This is BibTeX\nWarning--empty year in lost\n").is_empty());
+    }
+
+    /// R16L-10, 11, 12: which databases, keys and control entries decide
+    /// whether a second bibliography is current.
+    #[test]
+    fn r16_secondary_bbl_is_checked_against_what_its_aux_names() {
+        let dir = TempDir::new("r16l10-secondary");
+        let root = std::fs::canonicalize(&dir.0).unwrap();
+        let write_aged = |name: &str, text: &str, age_secs: u64| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            let time = SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        };
+        let main_bib = root.join("refs.bib");
+        // Only the main paper's database is known from the sources.
+        let outdated = || {
+            let built = std::fs::metadata(root.join("main.fls")).unwrap().modified().ok();
+            is_secondary_bbl_outdated(&root.join("s.bbl"), built, &root, &root, &[&main_bib], &[])
+        };
+        write_aged("main.fls", "", 30);
+        write_aged("s.bbl", "\\begin{thebibliography}{1}\n\\bibitem{b} {BERT} and {a}.\n\\end{thebibliography}\n", 40);
+        write_aged("s.aux", "\\citation{b}\n\\bibstyle{own}\n\\bibdata{lists/other,shared}\n", 30);
+        write_aged("lists/other.bib", "@misc{b}", 50);
+        write_aged("own.bst", "", 50);
+
+        write_aged("refs.bib", "@misc{a}", 10);
+        assert!(!outdated(), "the main database is not this bibliography's");
+        write_aged("lists/other.bib", "@misc{b}", 10);
+        assert!(outdated(), "its own database is newer");
+        write_aged("lists/other.bib", "@misc{b}", 50);
+        write_aged("own.bst", "", 10);
+        assert!(outdated(), "its own style is newer");
+        write_aged("own.bst", "", 50);
+
+        // R16L-11: `{BERT}` in a title is no entry.
+        write_aged("s.aux", "\\citation{b,BERT}\n\\bibdata{lists/other}\n", 30);
+        assert!(outdated(), "BERT was never typeset");
+        // harvard writes no \\bibitem.
+        write_aged("s.bbl", "\\harvarditem{Doe}{2025}{b}\n", 40);
+        write_aged("s.aux", "\\citation{b}\n\\bibdata{lists/other}\n", 30);
+        assert!(!outdated(), "harvard");
+
+        // R16L-12: the IEEEtran control entry prints nothing.
+        write_aged("s.bbl", "\\begin{thebibliography}{1}\n\\bibitem{b} B.\n\\end{thebibliography}\n", 40);
+        write_aged("s.aux", "\\citation{settings}\n\\citation{b}\n\\bibdata{lists/other}\n", 30);
+        assert!(outdated(), "nothing says `settings` is a control entry");
+        write_aged("s.blg", "** IEEEtran BST control entry \"settings\" detected.\n", 40);
+        assert!(!outdated(), "IEEEtran control entry");
+
+        // `latexmk -bibtex` runs BibTeX beside a chapter's `.aux`.
+        write_aged("chapters/ch1.bbl", "\\begin{thebibliography}{1}\n\\bibitem{c} C.\n\\end{thebibliography}\n", 40);
+        write_aged("chapters/ch1.aux", "\\citation{c}\n\\bibdata{own}\n", 30);
+        write_aged("chapters/own.bib", "@misc{c}", 10);
+        let built = std::fs::metadata(root.join("main.fls")).unwrap().modified().ok();
+        assert!(is_secondary_bbl_outdated(&root.join("chapters/ch1.bbl"), built, &root, &root, &[&main_bib], &[]));
+
+        // Without an `.aux` any changed database counts, as before.
+        std::fs::remove_file(root.join("s.aux")).unwrap();
+        assert!(outdated());
     }
 }

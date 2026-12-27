@@ -2570,7 +2570,7 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
     // Files with their age in seconds; the source is 100 and its PDF 50 seconds old.
     type Case<'a> = (&'a str, &'a str, &'a [(&'a str, u64)], String, Option<&'a str>);
     let died = "!  ==> Fatal error occurred, no output PDF file produced!\n".to_string();
-    let cases: [Case; 12] = [
+    let cases: [Case; 14] = [
         ("another document was built", "", &[("supplement.pdf", 0)], written("supplement.pdf"), None),
         ("both are up to date", "", &[("supplement.pdf", 40)], up_to_date("main.pdf") + &up_to_date("supplement.pdf"), None),
         (
@@ -2601,9 +2601,23 @@ fn a_build_of_another_document_keeps_an_up_to_date_pdf() {
         (
             "a generated bibliography beside the main output is not a newer source (R15L-10)",
             "sub/",
-            &[("sub/main.fls", 50), ("sub/main.bbl", 10), ("paper.pdf", 0)],
+            &[("sub/main.fls", 50), ("sub/main.bbl", 10), ("sub/main.blg", 10), ("paper.pdf", 0)],
             written("paper.pdf"),
             None,
+        ),
+        (
+            "a bibliography written by hand is a source (R16L-05)",
+            "sub/",
+            &[("sub/main.fls", 50), ("sub/main.bbl", 10), ("paper.pdf", 0)],
+            written("paper.pdf"),
+            Some("paper.pdf"),
+        ),
+        (
+            "a bibliography corrected after BibTeX ran is a source (R16L-05)",
+            "sub/",
+            &[("sub/main.fls", 50), ("sub/main.blg", 60), ("sub/main.bbl", 10), ("paper.pdf", 0)],
+            written("paper.pdf"),
+            Some("paper.pdf"),
         ),
         (
             "a rewritten recorder output is not a changed source",
