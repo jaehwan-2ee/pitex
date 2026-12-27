@@ -4945,6 +4945,13 @@ impl WorkspaceModel {
         if !self.read_write && in_project {
             return Some(READ_ONLY_PROJECT.into());
         }
+        // A hard link outside the project is a project file too: the store
+        // writes through it (R17L-04).
+        if !self.read_write
+            && self.project_files.iter().any(|file| crate::workspace_ops::is_same_filesystem_entry(file, &url))
+        {
+            return Some(READ_ONLY_PROJECT.into());
+        }
         if let (Some(remote), Some(rel)) = (&self.remote, remote_rel.as_deref()) {
             if let Err(err) = remote.sync.validate_save_as(rel, byte_count) {
                 return Some(err.to_string());

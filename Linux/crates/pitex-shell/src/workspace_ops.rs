@@ -1396,7 +1396,7 @@ pub fn create_new_folder(parent_dir: &Path, name: &str, project_root: &Path) -> 
     Ok(path)
 }
 
-fn is_same_filesystem_entry(a: &Path, b: &Path) -> bool {
+pub(crate) fn is_same_filesystem_entry(a: &Path, b: &Path) -> bool {
     matches!(
         (build_core::file_identity(a), build_core::file_identity(b)),
         (Ok(Some((ia, _))), Ok(Some((ib, _)))) if ia == ib
