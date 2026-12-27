@@ -467,30 +467,58 @@ impl LinuxDefaultEditorRegistration {
 
     /// `xdg-mime default` only sticks when the desktop ID resolves under an
     /// applications directory; install a minimal session-local entry when
-    /// the app was launched unpackaged.
+    /// the app was launched unpackaged, and refresh one whose program moved.
     fn ensure_desktop_entry() -> std::io::Result<()> {
-        if Self::installed_desktop_entry().is_some() {
+        let (head, tail) = Self::own_desktop_entry();
+        let installed = Self::installed_desktop_entry();
+        let exe = std::env::current_exe()?;
+        if let Some(installed) = &installed {
+            // Only the path may differ: any other entry is the user's or a
+            // package's (R17L-16). A program replaced while it runs has no path.
+            let ours = std::fs::read_to_string(installed).is_ok_and(|text| {
+                text.strip_prefix(&head)
+                    .and_then(|rest| rest.strip_suffix(&tail))
+                    .is_some_and(|path| !path.contains('\n'))
+            });
+            if !ours || !exe.is_file() {
+                return Ok(());
+            }
+        }
+        let entry = format!("{head}{}{tail}", Self::escape_desktop_exec_arg(&exe.to_string_lossy())?);
+        if installed.as_ref().is_some_and(|path| std::fs::read_to_string(path).is_ok_and(|text| text == entry)) {
             return Ok(());
         }
-        let applications = dirs::data_dir()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no data dir"))?
-            .join("applications");
-        std::fs::create_dir_all(&applications)?;
-        let exe = std::env::current_exe()?;
+        let path = match installed {
+            Some(installed) => installed,
+            None => {
+                let applications = dirs::data_dir()
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no data dir"))?
+                    .join("applications");
+                std::fs::create_dir_all(&applications)?;
+                applications.join(Self::desktop_id())
+            }
+        };
+        std::fs::write(path, entry)
+    }
+
+    /// The entry `ensure_desktop_entry` writes, before and after the
+    /// program's path inside `Exec="…"`.
+    fn own_desktop_entry() -> (String, String) {
         let mime: String = Self::TEX_TYPES
             .iter()
             .chain(Self::MARKDOWN_TYPES)
             .map(|t| format!("{t};"))
             .collect();
-        let exec_path = Self::escape_desktop_exec_arg(&exe.to_string_lossy())?;
-        let entry = format!(
-            "[Desktop Entry]\nType=Application\nName={name}\nComment=LaTeX environment\n\
-             Exec=\"{exec_path}\" %u\nIcon={icon}\nTerminal=false\n\
-             Categories=Development;TextEditor;\nStartupNotify=true\nMimeType={mime}\n",
-            name = app_ports::identity::current().linux_desktop_name,
-            icon = app_ports::identity::current().linux_icon_name,
+        let head = format!(
+            "[Desktop Entry]\nType=Application\nName={}\nComment=LaTeX environment\nExec=\"",
+            app_ports::identity::current().linux_desktop_name,
         );
-        std::fs::write(applications.join(Self::desktop_id()), entry)
+        let tail = format!(
+            "\" %u\nIcon={}\nTerminal=false\n\
+             Categories=Development;TextEditor;\nStartupNotify=true\nMimeType={mime}\n",
+            app_ports::identity::current().linux_icon_name,
+        );
+        (head, tail)
     }
 
     /// Escapes `path` for use inside a double-quoted `Exec=` argument in a
@@ -740,6 +768,43 @@ mod tests {
         assert!(matches!(error, PlatformPortError::DefaultEditorNotSet(_)), "{error:?}");
         assert!(error.to_string().contains("desktop entry"), "{error}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R17L-16: an entry this function wrote for a program that moved is
+    /// refreshed; one the user or a package changed stays.
+    #[test]
+    fn a_moved_program_refreshes_only_its_own_desktop_entry() {
+        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("pitex-desktop-moved-{}", Uuid::new_v4()));
+        let file = base.join("applications").join(LinuxDefaultEditorRegistration::desktop_id());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let previous = ["XDG_DATA_HOME", "XDG_DATA_DIRS"].map(|key| (key, std::env::var_os(key)));
+        std::env::set_var("XDG_DATA_HOME", &base);
+        std::env::set_var("XDG_DATA_DIRS", base.join("system"));
+        let (head, tail) = LinuxDefaultEditorRegistration::own_desktop_entry();
+        let moved = format!("{head}/old/place/pitex{tail}");
+        let refresh = |text: Option<&str>| {
+            let _ = std::fs::remove_file(&file);
+            if let Some(text) = text {
+                std::fs::write(&file, text).unwrap();
+            }
+            LinuxDefaultEditorRegistration::ensure_desktop_entry().unwrap();
+            std::fs::read_to_string(&file).unwrap()
+        };
+        let new = refresh(None);
+        let refreshed = refresh(Some(&moved));
+        let users = [moved.replace("Terminal=false", "Terminal=true"), moved.replace("%u", "--safe %u"), format!("{moved}Actions=x;\n")];
+        let kept = users.each_ref().map(|text| refresh(Some(text)));
+        for (key, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(new.contains("Exec=\"") && !new.contains("/old/place"), "{new}");
+        assert_eq!(refreshed, new);
+        assert_eq!(kept, users);
     }
 
     #[test]
