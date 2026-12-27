@@ -2194,8 +2194,10 @@ unsafe fn aux_load_original(path: &str) -> Option<String> {
     if crate::embedded_aux::searched_in_tex_tree(path) {
         if let Ok(name) = std::ffi::CString::new(path) {
             if let Some(found) = crate::xetex_common_texlive_provider::texlive_search(&name) {
+                let found = found.to_string_lossy();
+                if let Some(text) = aux_editor_buffer(&found) { return Some(text); }
                 return crate::embedded_aux::read_regular_file_bounded(
-                    std::path::Path::new(found.to_string_lossy().as_ref()),
+                    std::path::Path::new(found.as_ref()),
                     libc::O_NONBLOCK,
                     crate::embedded_aux::MAX_AUX_READ_BYTES,
                 );

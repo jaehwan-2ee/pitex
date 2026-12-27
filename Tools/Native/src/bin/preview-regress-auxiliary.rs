@@ -39,6 +39,7 @@ fn unsaved_databases(bin: &Path, work: &Path) -> Result<(), Box<dyn Error>> {
         ("bare", "main.tex", "refs.bib", None, "refs", "Unsavedversion"),
         ("absolute-search", "main.tex", "refs.bib", Some("ROOT:"), "refs", "Unsavedversion"),
         ("folder-search", "main.tex", "bib/refs.bib", Some("./bib:"), "refs", "Unsavedversion"),
+        ("later-search", "main.tex", "bib/refs.bib", Some(".:./bib:"), "refs", "Unsavedversion"),
         ("dot", "main.tex", "refs.bib", None, "./refs", "Unsavedversion"),
         ("dot-folder", "main.tex", "bib/refs.bib", None, "./bib/refs", "Unsavedversion"),
         ("dot-nested", "paper/main.tex", "paper/refs.bib", None, "./refs", "Unsavedversion"),

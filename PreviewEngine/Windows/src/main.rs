@@ -121,6 +121,20 @@ fn remove_file_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Removes the BibTeX databases and styles an earlier generation's TeX wrote.
+fn remove_written_databases(directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            remove_written_databases(&path)?;
+        } else if path.extension().is_some_and(|e| e == "bib" || e == "bst") {
+            remove_file_if_present(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn canonical(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize().map(tex_path)
 }
@@ -608,6 +622,9 @@ impl Session {
                 remove_file_if_present(&self.artifact(extension))?;
             }
             fs::create_dir_all(&self.build)?;
+            // TeX writes the databases it still needs again; one the paper no
+            // longer writes must not hide the project's.
+            remove_written_databases(&self.build)?;
             self.mirror_build_directories()
         } else {
             self.clear_build()
@@ -717,7 +734,7 @@ impl Session {
                 .ok()
                 .and_then(|line| line.trim_end().strip_prefix("\\@input{")?.strip_suffix('}'))
                 .map(Path::new)
-                .filter(|name| name.components().all(|c| matches!(c, Component::Normal(_))));
+                .filter(|name| name.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)));
             match chapter {
                 Some(name) => out.extend(fs::read(self.build.join(name)).unwrap_or_default()),
                 None => out.extend(line),
@@ -739,6 +756,11 @@ impl Session {
         }
         let capture = File::create(self.build.join("bibliography-output.log"))?;
         let mut command = Command::new(tool);
+        if tool == "biber" {
+            // Biber tries its working directory before BIBINPUTS.
+            let build = work_relative_from_main(&self.cfg.main) + "/../build";
+            command.arg(format!("--input-directory={build}"));
+        }
         command
             .current_dir(self.main_dir())
             .arg(BIBLIOGRAPHY_JOB)

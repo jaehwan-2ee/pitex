@@ -49,16 +49,19 @@ fn main() {
         std::process::exit(1);
     }
     if tool == "bibtex" || tool == "biber" {
-        // `./refs` is relative to the working directory; a bare name comes from BIBINPUTS.
-        let stem = &args[0];
+        // `./refs` is relative to the working directory; a bare name comes from
+        // BIBINPUTS. Biber tries --input-directory, then the working directory first.
+        let stem = args.last().unwrap();
         let request = fs::read_to_string(format!("{stem}.{}", if tool == "bibtex" { "aux" } else { "bcf" })).unwrap();
         let name = request.split("\\bibdata{").nth(1).or_else(|| request.split("BIB=").nth(1)).unwrap();
         let name = &name[..name.find(|c| c == '}' || c == '\n').unwrap_or(name.len())];
         let inputs = env::var("BIBINPUTS").unwrap();
         let separator = if cfg!(windows) { ';' } else { ':' };
-        let bib = if name.starts_with("./") {
-            fs::read_to_string(format!("{name}.bib")).unwrap()
-        } else {
+        let local = args[0].strip_prefix("--input-directory=")
+            .and_then(|dir| fs::read_to_string(format!("{dir}/{name}.bib")).ok())
+            .or_else(|| fs::read_to_string(format!("{name}.bib")).ok())
+            .filter(|_| tool == "biber" || name.starts_with("./"));
+        let bib = if let Some(bib) = local { bib } else {
             inputs.split(separator).find_map(|dir| fs::read_to_string(PathBuf::from(dir.trim_end_matches('/')).join(format!("{name}.bib"))).ok()).unwrap()
         };
         fs::write(format!("{stem}.bbl"), format!("{tool}:{}", bib.trim())).unwrap();
@@ -113,6 +116,7 @@ fn main() {
     });
     let mut next = format!("% {tool}\n");
     if text.contains("PKG") { next += "PKG\n"; }
+    if text.contains("WRITESBIB") { fs::write(out.join("refs.bib"), "written entry").unwrap(); }
     let refs = if text.contains("DOTREFS") { "./refs" } else { "refs" };
     if text.contains("CITE") { next += &format!("\\citation{{key}}\n\\bibdata{{{refs}}}\n"); }
     if text.contains("LABELS") { next += "\\newlabel{draft}{{1}{1}}\n"; }
@@ -503,12 +507,20 @@ fn citations_use_the_database_beside_a_nested_paper() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pitex-preview"));
         command.env("PATH", path_with(&bin)).env_remove("PITEX_PREVIEW_TEX_ENGINE").env_remove("PITEX_PREVIEW_PROGRAM");
         let mut peer = Peer::spawn_main(&root, &format!("{folder}/main.tex"), &temp.0.join("preview"), command);
-        for (generation, (text, tool)) in
-            (1..).zip([("CITE", "bibtex"), ("CITE DOTREFS", "bibtex"), ("BIBLATEX", "biber"), ("BIBLATEX DOTREFS", "biber")])
-        {
+        // A database TeX writes itself comes first, but only while it writes it.
+        for (generation, (text, tool, entry)) in (1..).zip([
+            ("CITE", "bibtex", "sibling"),
+            ("CITE DOTREFS", "bibtex", "sibling"),
+            ("CITE WRITESBIB", "bibtex", "written"),
+            ("CITE", "bibtex", "sibling"),
+            ("BIBLATEX", "biber", "sibling"),
+            ("BIBLATEX DOTREFS", "biber", "sibling"),
+            ("BIBLATEX WRITESBIB", "biber", "written"),
+            ("BIBLATEX", "biber", "sibling"),
+        ]) {
             peer.update(generation, json!([{ "path":main, "text":text }]), json!([]));
             let published = peer.published(generation);
-            assert!(body(&published).contains(&format!("{tool}:sibling entry")), "{folder} {text}: {}", body(&published));
+            assert!(body(&published).contains(&format!("{tool}:{entry} entry")), "{folder} {text}: {}", body(&published));
             peer.release(&published);
         }
         peer.quit();
@@ -1153,8 +1165,11 @@ fn real_tex_bibliography_inside_an_included_chapter() {
     fs::write(root.join("chapters/intro.tex"), "See \\cite{knuth}.\n").unwrap();
     fs::write(root.join("chapters/references.tex"), "\\bibliographystyle{plain}\n\\bibliography{refs}\n").unwrap();
     let text = "% !TEX program = pdflatex\n\\documentclass{article}\n\\begin{document}\n\\include{chapters/intro}\n\\include{chapters/references}\n\\end{document}\n";
-    for bbl in real_bibliographies(&root, &temp.0.join("preview"), "main.tex", &[text, text]) {
-        assert!(bbl.contains("Included"), "{bbl}");
+    // One session each: a bibliography left from the other spelling would hide a failure.
+    for (out, text) in [("plain", text), ("dotted", &text.replace("{chapters", "{./chapters"))] {
+        for bbl in real_bibliographies(&root, &temp.0.join(out), "main.tex", &[text, text]) {
+            assert!(bbl.contains("Included"), "{out}: {bbl}");
+        }
     }
 }
 
@@ -1172,6 +1187,22 @@ fn real_tex_bibliography_the_paper_writes_wins_over_an_old_copy() {
     let made = real_bibliographies(&root, &temp.0.join("preview"), "main.tex", &[&text("First"), &text("Second")]);
     assert!(made[0].contains("First") && made[1].contains("Second"), "{made:?}");
     assert_eq!(fs::read_to_string(root.join("mainNotes.bib")).unwrap(), cited("Stale"));
+}
+
+/// A database only an earlier generation wrote no longer hides the project's.
+#[test]
+#[ignore = "requires an installed pdfLaTeX and BibTeX"]
+fn real_tex_bibliography_moved_out_of_the_paper_comes_from_the_project() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    // The project's copy is under another folder, so LaTeX still writes its own.
+    fs::create_dir(root.join("data")).unwrap();
+    let paper = "\\documentclass{article}\n\\begin{document}\nSee \\cite{knuth}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n";
+    let embedded = |title: &str| format!("% !TEX program = pdflatex\n\\begin{{filecontents*}}[overwrite]{{refs.bib}}\n{}\\end{{filecontents*}}\n{paper}", cited(title));
+    fs::write(root.join("data/refs.bib"), cited("Project")).unwrap();
+    let made = real_bibliographies(&root, &temp.0.join("preview"), "main.tex",
+        &[&embedded("First"), &embedded("Second"), &format!("% !TEX program = pdflatex\n{paper}")]);
+    assert!(made[0].contains("First") && made[1].contains("Second") && made[2].contains("Project"), "{made:?}");
 }
 
 /// Query the published bytes through the installed native CLI. Metadata
