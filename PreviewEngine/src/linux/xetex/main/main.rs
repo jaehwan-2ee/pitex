@@ -1256,14 +1256,23 @@ pub unsafe extern "C" fn ttstub_get_last_input_abspath(
     mut buffer: *mut ::core::ffi::c_char,
     mut len: size_t,
 ) -> ssize_t {
+    if len == 0 as size_t {
+        return -(1 as ::core::ffi::c_int) as ssize_t;
+    }
     let mut llen: size_t = strlen(&raw mut last_open as *mut ::core::ffi::c_char);
+    let copy_len: size_t = if llen >= len {
+        len.wrapping_sub(1 as size_t)
+    } else {
+        llen
+    };
     memmove(
         buffer as *mut ::core::ffi::c_void,
         &raw mut last_open as *mut ::core::ffi::c_char as *const ::core::ffi::c_void,
-        if llen > len { len } else { llen },
+        copy_len,
     );
-    if llen < len {
-        *buffer.offset(llen as isize) = '\0' as i32 as ::core::ffi::c_char;
+    *buffer.offset(copy_len as isize) = '\0' as i32 as ::core::ffi::c_char;
+    if llen >= len {
+        return -(1 as ::core::ffi::c_int) as ssize_t;
     }
     return llen as ssize_t;
 }

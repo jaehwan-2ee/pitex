@@ -288,6 +288,9 @@ XeTeXFontMgr::findFont(const char* name, char* variant, double ptSize)
         }
         strcpy(variant, varString.c_str());
 
+        if ((reqItal || reqBold) && !parent)
+            return font->fontRef;
+
         std::map<std::string,Font*>::iterator i;
         if (reqItal) {
             Font* bestMatch = font;
@@ -373,7 +376,7 @@ XeTeXFontMgr::findFont(const char* name, char* variant, double ptSize)
     // if there's optical size info, try to apply it
     if (ptSize < 0.0)
         ptSize = dsize;
-    if (font != NULL && font->opSizeInfo.subFamilyID != 0 && ptSize > 0.0) {
+    if (font != NULL && parent != NULL && font->opSizeInfo.subFamilyID != 0 && ptSize > 0.0) {
         double bestMismatch = my_fmax(font->opSizeInfo.minSize - ptSize, ptSize - font->opSizeInfo.maxSize);
         if (bestMismatch > 0.0) {
             Font* bestMatch = font;

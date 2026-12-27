@@ -175,8 +175,8 @@ resolve_dep() {
                 done
             fi
             return 1 ;;
+        *) return 1 ;;
     esac
-    return 0
 }
 
 # Enqueue a file's non-system dylib refs. $1 = file as it exists on disk
@@ -201,7 +201,7 @@ enqueue_deps() {
             printf '%s\t%s\n' "$resolved" "$base" >> "$WORK/copied.tsv"
             printf '%s\n' "$resolved" >> "$QUEUE"
         fi
-    done < <(otool -L "$file" | awk 'NR>1 {print $1}')
+    done < <(otool -L "$file" | sed -e '1d' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*(compatibility version .*$//' -e 's/[[:space:]]*$//')
 }
 
 # Seed the queue with both binaries' deps, then BFS through copied dylibs.
@@ -245,7 +245,7 @@ for f in "$PAYLOAD/pitex-preview" "$PAYLOAD/pitex-preview-xetex" "$LIB_DIR"/*; d
             /usr/lib/*|/System/*|@loader_path/*) ;;
             *) echo "bundle: unbundled ref $d in $(basename "$f")" >&2; fail=1 ;;
         esac
-    done < <(otool -L "$f" | awk 'NR>1 {print $1}')
+    done < <(otool -L "$f" | sed -e '1d' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*(compatibility version .*$//' -e 's/[[:space:]]*$//')
 done
 [ "$fail" -eq 0 ] || { echo "bundle: refusing to ship unresolved refs" >&2; exit 1; }
 
@@ -314,9 +314,9 @@ record_bundled_deps() {
                 line=$(printf '%s' "$info" | python3 -c 'import json,sys
 try:
   f=json.load(sys.stdin)["formulae"][0]
-  v=f.get("versions",{}).get("stable",""); r=f.get("revision",0) or 0
-  u=f.get("urls",{}).get("stable",{})
-  print(v, r, u.get("url",""), u.get("checksum",""), sep="|")
+  v=(f.get("versions") or {}).get("stable") or ""; r=f.get("revision",0) or 0
+  u=(f.get("urls") or {}).get("stable") or {}
+  print(v, r, u.get("url") or "", u.get("checksum") or "", sep="|")
 except Exception: print("")' 2>/dev/null)
                 IFS='|' read -r stable_ver revision src_url src_sha <<EOF
 $line

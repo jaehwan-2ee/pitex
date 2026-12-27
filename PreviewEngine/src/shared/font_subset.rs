@@ -367,7 +367,9 @@ fn sized_index(d: &[u8], at: usize, count: usize) -> Option<Vec<usize>> {
     let starts = (0..=count)
         .map(|i| {
             let v = be(d, at.checked_add(3)?.checked_add(i.checked_mul(size)?)?, size)?;
-            (v >= 1).then(|| base.checked_add(v)).flatten()
+            (if i == 0 { v == 1 } else { v >= 1 })
+                .then(|| base.checked_add(v))
+                .flatten()
         })
         .collect::<Option<Vec<_>>>()?;
     (starts.windows(2).all(|w| w[0] <= w[1]) && *starts.last()? <= d.len()).then_some(starts)
@@ -400,7 +402,7 @@ fn dict_operands(dict: &[u8], operator: u16) -> Option<Vec<i64>> {
             251..=254 => operands.push(-(b - 251) * 256 - next - 108),
             _ => return None,
         }
-        at += match dict[at] {
+        at += match b {
             28 => 3,
             29 => 5,
             247..=254 => 2,
@@ -885,6 +887,9 @@ pub fn subset_type1(binary: &[u8], keep: &BTreeSet<&[u8]>) -> Option<Vec<u8>> {
         .and_then(|at| token(&plain, at + 6))
         .and_then(|(s, e)| std::str::from_utf8(&plain[s..e]).ok()?.parse::<i32>().ok())
         .unwrap_or(4);
+    if skip > 16 {
+        return None;
+    }
     let decode = |code: &[u8]| match usize::try_from(skip) {
         Ok(skip) => decrypt(code, CHARSTRING).split_off(skip.min(code.len())),
         Err(_) => code.to_vec(),
@@ -900,7 +905,8 @@ pub fn subset_type1(binary: &[u8], keep: &BTreeSet<&[u8]>) -> Option<Vec<u8>> {
         let index = token(&plain, e)?;
         let length = token(&plain, index.1)?;
         let rd = token(&plain, length.1)?;
-        let body = rd.1 + 1..rd.1 + 1 + number(&plain, length)?;
+        let body_start = rd.1.checked_add(1)?;
+        let body = body_start..body_start.checked_add(number(&plain, length)?)?;
         at = body.end;
         let close_start = at;
         while let Some((s, e)) = token(&plain, at) {
@@ -923,7 +929,8 @@ pub fn subset_type1(binary: &[u8], keep: &BTreeSet<&[u8]>) -> Option<Vec<u8>> {
         }
         let length = token(&plain, name_end)?;
         let (_, rd) = token(&plain, length.1)?;
-        let charstring = rd + 1..rd + 1 + number(&plain, length)?;
+        let charstring_start = rd.checked_add(1)?;
+        let charstring = charstring_start..charstring_start.checked_add(number(&plain, length)?)?;
         at = charstring.end;
         // Skip the closing token(s) ("ND", "|-", "noaccess def") up to the next entry or "end".
         while let Some((s, e)) = token(&plain, at) {
@@ -1397,5 +1404,24 @@ mod tests {
         // count=1, offSize=1, offsets=[0, 2] -> zero offset violates 1-based CFF INDEX spec
         let zero_offset = [0, 1, 1, 0, 2, 14];
         assert!(cff_index(&zero_offset, 0).is_none());
+
+        // count=1, offSize=1, offsets=[9, 10] -> offsets[0] != 1 violates CFF INDEX spec
+        let shifted = [0, 1, 1, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0, 14];
+        assert!(cff_index(&shifted, 0).is_none());
+    }
+
+    #[test]
+    fn dict_operands_matches_original_bcd_opcode() {
+        // BCD real (30) terminated by non-canonical 0xf8 followed directly by operator 17.
+        // Matching on mutated dict[at] (0xf8 in 247..=254) would advance by 2 and skip 17.
+        let dict = [30, 0x12, 0xf8, 17];
+        assert_eq!(dict_operands(&dict, 17), Some(vec![0]));
+    }
+
+    #[test]
+    fn subset_type1_rejects_excessive_leniv() {
+        let plain = b"dup /lenIV 2147483647 def /CharStrings 1 dict dup begin /.notdef 1 RD \x0e ND end";
+        let encrypted = encrypt(&[b"0000".as_slice(), plain.as_slice()].concat(), EEXEC);
+        assert!(subset_type1(&encrypted, &BTreeSet::new()).is_none());
     }
 }

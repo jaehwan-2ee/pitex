@@ -202,6 +202,15 @@ pub unsafe extern "C" fn pbuf_real(mut b: *mut pbuf, mut v: ::core::ffi::c_doubl
         b"%.6f\0" as *const u8 as *const ::core::ffi::c_char,
         v,
     );
+    if n <= 0 as ::core::ffi::c_int || (n as usize) >= tmp.len() {
+        tmp[0 as ::core::ffi::c_int as usize] = '0' as i32 as ::core::ffi::c_char;
+        pbuf_append(
+            b,
+            &raw mut tmp as *mut ::core::ffi::c_char as *const ::core::ffi::c_void,
+            1 as size_t,
+        );
+        return;
+    }
     while n > 0 as ::core::ffi::c_int
         && tmp[(n - 1 as ::core::ffi::c_int) as usize] as ::core::ffi::c_int == '0' as i32
     {

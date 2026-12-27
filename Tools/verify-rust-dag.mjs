@@ -40,6 +40,17 @@ function stripTomlComment(rawLine) {
   return rawLine;
 }
 
+function decodeTomlEscape(s, i) {
+  const next = s[i + 1];
+  if (next === 'u' && /^[0-9A-Fa-f]{4}$/.test(s.slice(i + 2, i + 6))) {
+    return { ch: String.fromCodePoint(parseInt(s.slice(i + 2, i + 6), 16)), nextIndex: i + 6 };
+  }
+  if (next === 'U' && /^[0-9A-Fa-f]{8}$/.test(s.slice(i + 2, i + 10))) {
+    return { ch: String.fromCodePoint(parseInt(s.slice(i + 2, i + 10), 16)), nextIndex: i + 10 };
+  }
+  return { ch: next, nextIndex: i + 2 };
+}
+
 function parseTomlKeyPath(text) {
   const parts = [];
   let i = 0;
@@ -50,8 +61,11 @@ function parseTomlKeyPath(text) {
       const q = text[i++];
       let val = '';
       while (i < text.length && text[i] !== q) {
-        if (q === '"' && text[i] === '\\' && i + 1 < text.length) { val += text[i + 1]; i += 2; }
-        else val += text[i++];
+        if (q === '"' && text[i] === '\\' && i + 1 < text.length) {
+          const esc = decodeTomlEscape(text, i);
+          val += esc.ch;
+          i = esc.nextIndex;
+        } else val += text[i++];
       }
       if (text[i] !== q) return null;
       i++;
@@ -74,11 +88,17 @@ function parseTomlKeyPath(text) {
 function parseTomlStringValue(text) {
   const s = text.trim();
   if (s.length < 2) return null;
+  if (s.startsWith('"""') || s.startsWith("'''")) return null;
   const q = s[0];
   if (q !== '"' && q !== "'") return null;
   let val = '';
   for (let i = 1; i < s.length; i++) {
-    if (q === '"' && s[i] === '\\' && i + 1 < s.length) { val += s[++i]; continue; }
+    if (q === '"' && s[i] === '\\' && i + 1 < s.length) {
+      const esc = decodeTomlEscape(s, i);
+      val += esc.ch;
+      i = esc.nextIndex - 1;
+      continue;
+    }
     if (s[i] === q) return s.slice(i + 1).trim() === '' ? val : null;
     val += s[i];
   }
@@ -133,6 +153,7 @@ function parseInlineTableFields(valueText) {
   const s = valueText.trim();
   if (!s.startsWith('{') || !s.endsWith('}')) return null;
   const fields = new Map();
+  let hasWorkspace = false;
   for (const part of splitTopLevel(s.slice(1, -1), ',')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
@@ -140,16 +161,24 @@ function parseInlineTableFields(valueText) {
     if (eq.length < 2) continue;
     const keyParts = parseTomlKeyPath(eq[0].trim());
     if (!keyParts || keyParts.length !== 1) continue;
-    const strVal = parseTomlStringValue(eq.slice(1).join('='));
+    const rawVal = eq.slice(1).join('=').trim();
+    if (keyParts[0] === 'workspace' && rawVal === 'true') {
+      hasWorkspace = true;
+      continue;
+    }
+    const strVal = parseTomlStringValue(rawVal);
     if (strVal !== null) fields.set(keyParts[0], strVal);
   }
-  return fields;
+  return { fields, hasWorkspace };
 }
 
 // TOML dependency scanner: parses [dependencies], [dev-dependencies],
-// [build-dependencies], sub-tables ([dependencies.<name>], ...), and
-// target-scoped variants ([target.<cfg>.(dev-|build-)?dependencies(.<name>)?]),
-// including renamed `package = "..."` entries, dotted keys, and multi-line inline tables.
+// [build-dependencies], [workspace.dependencies], sub-tables
+// ([dependencies.<name>], ...), and target-scoped variants
+// ([target.<cfg>.(dev-|build-)?dependencies(.<name>)?]), including renamed
+// `package = "..."` entries, dotted keys, `workspace = true` inheritance, and
+// multi-line inline tables. Fails closed on unresolved `workspace = true`,
+// `[target.*]` non-dependency tables, and multi-line strings.
 function parseCargoToml(source) {
   const sections = {
     dependencies: [],
@@ -158,7 +187,9 @@ function parseCargoToml(source) {
     'target-dependencies': [],
     'target-dev-dependencies': [],
     'target-build-dependencies': [],
+    'workspace-dependencies': [],
   };
+  const unsupported = [];
   let section = null;
   let subtableDep = null;
   let tableEntries = null;
@@ -175,6 +206,10 @@ function parseCargoToml(source) {
 
     if (subtableDep) {
       if (keyParts.length === 1) {
+        if (keyParts[0] === 'workspace' && rhs === 'true') {
+          subtableDep.workspace = true;
+          return;
+        }
         const strVal = parseTomlStringValue(rhs);
         if (keyParts[0] === 'package' && strVal !== null) subtableDep.name = strVal;
         else if (keyParts[0] === 'path' && strVal !== null) subtableDep.path = strVal;
@@ -184,19 +219,25 @@ function parseCargoToml(source) {
 
     const alias = keyParts[0];
     if (keyParts.length === 1) {
-      const fields = parseInlineTableFields(rhs);
+      const parsedTable = parseInlineTableFields(rhs);
       const entry = {
-        name: fields?.get('package') ?? alias,
-        path: fields?.get('path') ?? null,
+        alias,
+        name: parsedTable?.fields.get('package') ?? alias,
+        path: parsedTable?.fields.get('path') ?? null,
+        workspace: Boolean(parsedTable?.hasWorkspace),
       };
       sections[section].push(entry);
       tableEntries.set(alias, entry);
     } else if (keyParts.length === 2) {
       let entry = tableEntries.get(alias);
       if (!entry) {
-        entry = { name: alias, path: null };
+        entry = { alias, name: alias, path: null, workspace: false };
         sections[section].push(entry);
         tableEntries.set(alias, entry);
+      }
+      if (keyParts[1] === 'workspace' && rhs === 'true') {
+        entry.workspace = true;
+        return;
       }
       const strVal = parseTomlStringValue(rhs);
       if (keyParts[1] === 'package' && strVal !== null) entry.name = strVal;
@@ -207,6 +248,10 @@ function parseCargoToml(source) {
   for (const rawLine of source.split('\n')) {
     const line = stripTomlComment(rawLine).trim();
     if (!line) continue;
+
+    if (section && (line.includes('"""') || line.includes("'''"))) {
+      unsupported.push(`multi-line TOML string in [${section}] is not supported`);
+    }
 
     if (pending) {
       pending += ' ' + line;
@@ -230,21 +275,33 @@ function parseCargoToml(source) {
       if (line.startsWith('[[')) continue;
       if (!line.endsWith(']')) continue;
       const parts = parseTomlKeyPath(line.slice(1, -1).trim());
-      if (!parts) continue;
+      if (!parts) {
+        if (/^\[\s*target\b/.test(line)) unsupported.push(`unsupported target table header: ${line}`);
+        continue;
+      }
       if (parts.length === 1 && DEP_KINDS.has(parts[0])) {
         section = parts[0];
         tableEntries = new Map();
       } else if (parts.length === 2 && DEP_KINDS.has(parts[0])) {
         section = parts[0];
-        subtableDep = { name: parts[1], path: null };
+        subtableDep = { alias: parts[1], name: parts[1], path: null, workspace: false };
+        sections[section].push(subtableDep);
+      } else if (parts.length === 2 && parts[0] === 'workspace' && parts[1] === 'dependencies') {
+        section = 'workspace-dependencies';
+        tableEntries = new Map();
+      } else if (parts.length === 3 && parts[0] === 'workspace' && parts[1] === 'dependencies') {
+        section = 'workspace-dependencies';
+        subtableDep = { alias: parts[2], name: parts[2], path: null, workspace: false };
         sections[section].push(subtableDep);
       } else if (parts.length === 3 && parts[0] === 'target' && DEP_KINDS.has(parts[2])) {
         section = `target-${parts[2]}`;
         tableEntries = new Map();
       } else if (parts.length === 4 && parts[0] === 'target' && DEP_KINDS.has(parts[2])) {
         section = `target-${parts[2]}`;
-        subtableDep = { name: parts[3], path: null };
+        subtableDep = { alias: parts[3], name: parts[3], path: null, workspace: false };
         sections[section].push(subtableDep);
+      } else if (parts[0] === 'target') {
+        unsupported.push(`unsupported target table header: ${line}`);
       }
       continue;
     }
@@ -260,7 +317,7 @@ function parseCargoToml(source) {
     processStatement(line);
   }
   if (pending) processStatement(pending);
-  return sections;
+  return { sections, unsupported };
 }
 
 function resolvePathDepEdge(crateDir, depPath, dirToCrate) {
@@ -271,15 +328,33 @@ function resolvePathDepEdge(crateDir, depPath, dirToCrate) {
   return posix.basename(normalized);
 }
 
-function checkCrateManifest({ name, dir, manifestSource, rustRoot, dirToCrate, configured, externalEdges, guiDeps, nonPortable, violations }) {
+function checkCrateManifest({ name, dir, manifestSource, rustRoot, dirToCrate, configured, externalEdges, guiDeps, nonPortable, workspaceDeps = new Map(), violations }) {
   const rel = `Linux/${dir}/Cargo.toml`;
   const crateDir = resolve(rustRoot, dir);
-  const parsed = parseCargoToml(manifestSource);
+  const { sections: parsed, unsupported } = parseCargoToml(manifestSource);
+  for (const message of unsupported) {
+    add(violations, 'UNSUPPORTED_MANIFEST_SYNTAX', rel, message);
+  }
+  for (const section of Object.values(parsed)) {
+    for (const dep of section) {
+      if (!dep.workspace) continue;
+      const ws = workspaceDeps.get(dep.alias);
+      if (!ws) {
+        add(violations, 'UNSUPPORTED_MANIFEST_SYNTAX', rel, `dependency ${dep.alias} uses workspace = true but is not defined in [workspace.dependencies]`);
+        continue;
+      }
+      dep.name = ws.name;
+      if (ws.path !== null) {
+        dep.path = ws.path;
+        dep.baseDir = rustRoot;
+      }
+    }
+  }
   const expected = [...(configured.get(name) ?? [])].sort();
   const external = new Set(externalEdges.get(name) ?? []);
   const internal = [...parsed.dependencies, ...parsed['target-dependencies']]
     .filter((dep) => dep.path !== null)
-    .map((dep) => resolvePathDepEdge(crateDir, dep.path, dirToCrate));
+    .map((dep) => resolvePathDepEdge(dep.baseDir ?? crateDir, dep.path, dirToCrate));
   const uniqueInternal = [...new Set(internal)].sort();
   const workspaceInternal = uniqueInternal.filter((edge) => !external.has(edge));
   if (internal.length !== uniqueInternal.length) {
@@ -303,7 +378,7 @@ function checkCrateManifest({ name, dir, manifestSource, rustRoot, dirToCrate, c
     for (const section of Object.values(parsed)) {
       for (const dep of section) {
         if (guiDeps.has(dep.name)) add(violations, 'GUI_DEPENDENCY', rel, `portable crate ${name} depends on ${dep.name}`);
-        const edge = resolvePathDepEdge(crateDir, dep.path, dirToCrate);
+        const edge = resolvePathDepEdge(dep.baseDir ?? crateDir, dep.path, dirToCrate);
         if (edge && nonPortable.has(edge)) {
           add(violations, 'PORTABILITY_EDGE', rel, `portable crate ${name} depends on non-portable crate ${edge}`);
         }
@@ -362,8 +437,17 @@ export async function verifyRustDag({ root = DEFAULT_ROOT } = {}) {
   const memberDirs = new Map(); // crate name -> directory
   const dirToCrate = new Map(); // resolved dir -> crate name
   let members = null;
+  const workspaceDeps = new Map();
   try {
-    members = workspaceMembers(await read(join(rustRoot, 'Cargo.toml')));
+    const wsSource = await read(join(rustRoot, 'Cargo.toml'));
+    members = workspaceMembers(wsSource);
+    const parsedWs = parseCargoToml(wsSource);
+    for (const msg of parsedWs.unsupported) {
+      add(violations, 'UNSUPPORTED_MANIFEST_SYNTAX', 'Linux/Cargo.toml', msg);
+    }
+    for (const dep of parsedWs.sections['workspace-dependencies']) {
+      workspaceDeps.set(dep.alias, dep);
+    }
   } catch (error) {
     add(violations, 'MANIFEST_MALFORMED', 'Linux/Cargo.toml', error.code === 'ENOENT' ? 'workspace manifest is missing' : error.message);
   }
@@ -412,7 +496,7 @@ export async function verifyRustDag({ root = DEFAULT_ROOT } = {}) {
       add(violations, 'MANIFEST_MALFORMED', rel, error.code === 'ENOENT' ? 'crate manifest is missing' : error.message);
       continue;
     }
-    checkCrateManifest({ name, dir, manifestSource, rustRoot, dirToCrate, configured, externalEdges, guiDeps, nonPortable, violations });
+    checkCrateManifest({ name, dir, manifestSource, rustRoot, dirToCrate, configured, externalEdges, guiDeps, nonPortable, workspaceDeps, violations });
   }
 
   // ── Composition root: the `pitex` binary composes only `pitex-shell` ────
@@ -437,6 +521,11 @@ function runSelfTests() {
   const externalEdges = new Map();
   const guiDeps = new Set(['gtk4']);
   const nonPortable = new Set(['pitex-shell']);
+  const workspaceDeps = new Map([
+    ['serde', { alias: 'serde', name: 'serde', path: null }],
+    ['ui_kit', { alias: 'ui_kit', name: 'gtk4', path: null }],
+    ['pitex-shell', { alias: 'pitex-shell', name: 'pitex-shell', path: 'crates/pitex-shell' }],
+  ]);
   const check = (toml) => {
     const violations = [];
     checkCrateManifest({
@@ -449,6 +538,7 @@ function runSelfTests() {
       externalEdges,
       guiDeps,
       nonPortable,
+      workspaceDeps,
       violations,
     });
     return violations.map((v) => v.code);
@@ -466,6 +556,16 @@ function runSelfTests() {
   assert(check('[dependencies]\npitex-shell = { path = "./../pitex-shell" }\n').includes('FORBIDDEN_EDGE'));
   assert(check('[dependencies]\npitex-shell = { path = "foo/../../pitex-shell/" }\n').includes('PORTABILITY_EDGE'));
   assert(check("[target.'cfg(unix)'.dependencies.pitex-shell]\npath = \"./../pitex-shell\"\n").includes('FORBIDDEN_EDGE'));
+  assert.deepEqual(check('[dependencies]\nserde = { workspace = true }\n'), []);
+  assert(check('[dependencies]\nui_kit = { workspace = true }\n').includes('GUI_DEPENDENCY'));
+  assert(check('[dependencies]\npitex-shell = { workspace = true }\n').includes('FORBIDDEN_EDGE'));
+  assert(check('[dependencies]\npitex-shell.workspace = true\n').includes('PORTABILITY_EDGE'));
+  assert(check('[dependencies.unknown_ws]\nworkspace = true\n').includes('UNSUPPORTED_MANIFEST_SYNTAX'));
+  assert(check("[target.'cfg(unix)']\ndependencies.gtk4 = \"0.8\"\n").includes('UNSUPPORTED_MANIFEST_SYNTAX'));
+  assert(check("[target]\n'cfg(unix)'.dependencies.gtk4 = \"0.8\"\n").includes('UNSUPPORTED_MANIFEST_SYNTAX'));
+  assert(check('[dependencies]\nui = { package = """gtk4""", version = "0.8" }\n').includes('UNSUPPORTED_MANIFEST_SYNTAX'));
+  assert(check("[dependencies]\npitex-shell = { path = '''../pitex-shell''' }\n").includes('UNSUPPORTED_MANIFEST_SYNTAX'));
+  assert(check('[dependencies]\nui = { package = "\\u0067tk4", version = "0.8" }\n').includes('GUI_DEPENDENCY'));
 }
 
 function report(violations, evidence) {

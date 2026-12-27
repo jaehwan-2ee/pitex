@@ -83,10 +83,16 @@ fn list(values: &[f64]) -> String {
             .join(" ")
     )
 }
+fn valid_ranges(values: &[f64]) -> bool {
+    values.len() % 2 == 0
+        && values
+            .chunks_exact(2)
+            .all(|r| r[0].is_finite() && r[1].is_finite() && r[0] <= r[1])
+}
 fn pdf_name(value: &str) -> String {
     let mut out = String::from("/");
     for byte in value.bytes() {
-        if byte <= 32 || byte >= 127 || b"#/%()<>[]{}".contains(&byte) {
+        if byte <= 32 || byte >= 127 || b"#/%()<>[]{}@".contains(&byte) {
             out += &format!("#{byte:02X}");
         } else {
             out.push(byte as char);
@@ -366,6 +372,9 @@ impl Interpreter {
                 if n == 3 { "RangeHIJ" } else { "RangeHIJK" },
                 &range(n),
             )?;
+            if !valid_ranges(&limits) {
+                return Err("rangecheck: CIE range".into());
+            }
             for (i, value) in values.iter_mut().enumerate() {
                 if let Some(proc) = procedures.get(i) {
                     *value = self.color_call(proc, &[*value], 1)?[0];
@@ -439,6 +448,9 @@ impl Interpreter {
                 }
             }
             let limits = parameter(dict, "RangeABC", &range(3))?;
+            if !valid_ranges(&limits) {
+                return Err("rangecheck: RangeABC".into());
+            }
             values = abc
                 .iter()
                 .enumerate()
@@ -468,6 +480,9 @@ impl Interpreter {
             )
         };
         let ranges = parameter(dict, "RangeLMN", &range(3))?;
+        if !valid_ranges(&ranges) {
+            return Err("rangecheck: RangeLMN".into());
+        }
         let procedures = vector(dict, "DecodeLMN")?;
         for (i, value) in lmn.iter_mut().enumerate() {
             *value = value.clamp(ranges[2 * i], ranges[2 * i + 1]);
@@ -871,7 +886,15 @@ impl Interpreter {
                 .ok_or_else(|| format!("undefined: Function {key}"))
         };
         let domain = color::numbers(get("Domain")?)?;
+        if domain.is_empty() || !valid_ranges(&domain) {
+            return Err("rangecheck: Function Domain".into());
+        }
         let range = dict.get("Range").map(color::numbers).transpose()?;
+        if let Some(ref range) = range {
+            if range.is_empty() || !valid_ranges(range) {
+                return Err("rangecheck: Function Range".into());
+            }
+        }
         let kind = get("FunctionType")?.number()? as i32;
         let data = |value: &Value| -> Result<Vec<u8>, String> {
             match value {
@@ -962,7 +985,11 @@ impl Interpreter {
                     .iter()
                     .try_fold(output, |a, b| a.checked_mul(*b))
                     .ok_or("limitcheck: function samples")?;
-                if bytes.len() < (samples * bits + 7) / 8 {
+                let required_bits = samples
+                    .checked_mul(bits)
+                    .and_then(|n| n.checked_add(7))
+                    .ok_or("limitcheck: function samples")?;
+                if bytes.len() < required_bits / 8 {
                     return Err("rangecheck: function sample data".into());
                 }
                 let encode = dict
@@ -970,11 +997,17 @@ impl Interpreter {
                     .map(color::numbers)
                     .transpose()?
                     .unwrap_or_else(|| sizes.iter().flat_map(|n| [0., (*n - 1) as f64]).collect());
+                if encode.len() != sizes.len() * 2 {
+                    return Err("rangecheck: function Encode".into());
+                }
                 let decode = dict
                     .get("Decode")
                     .map(color::numbers)
                     .transpose()?
                     .unwrap_or_else(|| range.clone().unwrap());
+                if decode.len() != output * 2 {
+                    return Err("rangecheck: function Decode".into());
+                }
                 FunctionKind::Sampled {
                     sizes,
                     bits,
@@ -1235,6 +1268,44 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("limitcheck"), "{err}");
+    }
+    #[test]
+    fn inverted_ranges_and_bad_sampled_encode_decode_return_error() {
+        let mut i = Interpreter::new();
+        assert!(i
+            .special(
+                "pst: [/CIEBasedA << /WhitePoint [.9505 1 1.089] /RangeLMN [1 0 0 1 0 1] >>] setcolorspace 0 setcolor currentrgbcolor",
+                0.,
+                0.,
+                |_| None,
+            )
+            .is_err());
+
+        let mut i = Interpreter::new();
+        assert!(i
+            .special(
+                "pst: << /ShadingType 2 /ColorSpace [/CIEBasedA << /WhitePoint [.9505 1 1.089] /RangeA [0 100] >>] /Coords [0 0 10 0] /Function [ << /FunctionType 0 /Domain [0 1] /Range [0 100] /Size [2] /BitsPerSample 8 /Encode [] /DataSource <00FF> >> ] >> shfill",
+                0.,
+                0.,
+                |_| None,
+            )
+            .is_err());
+
+        let mut i = Interpreter::new();
+        assert!(i
+            .special(
+                "pst: << /ShadingType 2 /ColorSpace [/CIEBasedA << /WhitePoint [.9505 1 1.089] /RangeA [0 100] >>] /Coords [0 0 10 0] /Function [ << /FunctionType 0 /Domain [0 1] /Range [0 100] /Size [2] /BitsPerSample 8 /Decode [] /DataSource <00FF> >> ] >> shfill",
+                0.,
+                0.,
+                |_| None,
+            )
+            .is_err());
+    }
+    #[test]
+    fn pdf_name_escapes_at_in_spot_colorant() {
+        let escaped = pdf_name("Spot@@0@@Ink");
+        assert_eq!(escaped, "/Spot#40#400#40#40Ink");
+        assert!(!escaped.contains("@@"));
     }
 
 }

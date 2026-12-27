@@ -2154,6 +2154,19 @@ static mut AUX_GENERATED_FILES: std::collections::BTreeSet<String> = std::collec
 static mut AUX_WARNINGS: Vec<String> = Vec::new();
 static mut AUX_SOURCE_WARNINGS: Vec<String> = Vec::new();
 unsafe fn aux_load_original(path: &str) -> Option<String> {
+    if crate::embedded_aux::searched_in_tex_tree(path) {
+        if let Ok(name) = std::ffi::CString::new(path) {
+            if let Some(found) = crate::xetex_common_texlive_provider::texlive_user_file_before_cwd(&name, None) {
+                if let Some(text) = crate::embedded_aux::read_regular_file_bounded(
+                    std::path::Path::new(found.to_string_lossy().as_ref()),
+                    libc::O_NONBLOCK,
+                    crate::embedded_aux::MAX_AUX_READ_BYTES,
+                ) {
+                    return Some(text);
+                }
+            }
+        }
+    }
     if let Some(text) = AUX_ORIGINAL_BUFFERS.get(path) { return Some(text.clone()); }
     let main_dir = std::ffi::CStr::from_ptr(cfg.main_dir.as_ptr()).to_string_lossy();
     if let Some(text) = crate::embedded_aux::read_regular_file_bounded(
@@ -2217,6 +2230,19 @@ unsafe fn aux_load_after_pass(path: &str) -> Option<String> {
         // Only actual outputs from this embedded session are authoritative;
         // an unrelated previous on-disk AUX/BCF must not drive new citations.
         return None;
+    }
+    if path.ends_with(".bib") || path.ends_with(".bst") {
+        if let Ok(key)=std::ffi::CString::new(path) {
+            let entry=filesystem_lookup(txp_engine_fs(engine),key.as_ptr());
+            if !entry.is_null() && (*entry).seen>=0 && (*entry).saved.level==FILE_WRITE && !(*entry).saved.data.is_null() {
+                let data=(*entry).saved.data;
+                return Some(String::from_utf8_lossy(std::slice::from_raw_parts((*data).data,(*data).len)).into_owned());
+            }
+            if !entry.is_null() && (*entry).edit_data_from_convergence && !(*entry).edit_data.is_null() {
+                let data=(*entry).edit_data;
+                return Some(String::from_utf8_lossy(std::slice::from_raw_parts((*data).data,(*data).len)).into_owned());
+            }
+        }
     }
     aux_load_original(path)
 }

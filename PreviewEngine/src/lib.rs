@@ -110,15 +110,14 @@ pub fn predictor_dimensions(colors: i32, bpc: i32, columns: i32) -> Option<(usiz
     let colors = colors as i64;
     let bpc = bpc as i64;
     let columns = columns as i64;
-    let bpp = (colors * bpc + 7) / 8;
-    let row = (colors * bpc * columns + 7) / 8;
+    let bits_per_pixel = colors.checked_mul(bpc)?;
+    let bpp = bits_per_pixel.checked_add(7)? / 8;
+    let row = bits_per_pixel.checked_mul(columns)?.checked_add(7)? / 8;
     if bpp <= 0 || row <= 0 {
         return None;
     }
     let row = usize::try_from(row).ok()?;
-    if row.wrapping_add(1) == 0 {
-        return None;
-    }
+    row.checked_add(1)?;
     Some((usize::try_from(bpp).ok()?, row))
 }
 
@@ -260,6 +259,7 @@ mod tests {
         assert_eq!(predictor_dimensions(1, 1, -15), None);
         assert_eq!(predictor_dimensions(0, 8, 1), None);
         assert_eq!(predictor_dimensions(1, 0, 1), None);
+        assert_eq!(predictor_dimensions(i32::MAX, i32::MAX, i32::MAX), None);
         assert_eq!(predictor_dimensions(1, 8, 1), Some((1, 1)));
     }
 

@@ -209,15 +209,17 @@ impl<'a> Reader<'a> {
                     let s = String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned();
                     if literal {
                         Value::Name(s)
-                    } else if let Ok(n) = s.parse::<f64>() {
+                    } else if let Some(n) = s.parse::<f64>().ok().filter(|n| n.is_finite()) {
                         Value::Number(n)
                     } else if let Some((base, digits)) = s.split_once('#') {
+                        let radix: u32 = base
+                            .parse()
+                            .ok()
+                            .filter(|r| (2..=36).contains(r))
+                            .ok_or("syntaxerror: radix")?;
                         Value::Number(
-                            i64::from_str_radix(
-                                digits,
-                                base.parse().map_err(|_| "syntaxerror: radix")?,
-                            )
-                            .map_err(|_| "syntaxerror: number")? as f64,
+                            i64::from_str_radix(digits, radix)
+                                .map_err(|_| "syntaxerror: number")? as f64,
                         )
                     } else {
                         Value::Word(s)
@@ -1033,21 +1035,33 @@ impl Interpreter {
         end: f64,
         clockwise: bool,
     ) -> Result<(), String> {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !r.is_finite()
+            || !start.is_finite()
+            || !end.is_finite()
+        {
+            return Err("rangecheck: non-finite arc parameter".into());
+        }
         if r < 0. {
             return Err("rangecheck: negative arc radius".into());
         }
-        let mut sweep = end - start;
-        if clockwise {
-            while sweep > 0. {
-                sweep -= 360.
-            }
-            sweep = sweep.max(-360.);
-        } else {
-            while sweep < 0. {
-                sweep += 360.
-            }
-            sweep = sweep.min(360.);
+        let raw = end - start;
+        if !raw.is_finite() {
+            return Err("rangecheck: non-finite arc sweep".into());
         }
+        let sweep = if clockwise {
+            if raw > 0. {
+                let rem = raw.rem_euclid(360.);
+                if rem == 0. { 0. } else { rem - 360. }
+            } else {
+                raw.max(-360.)
+            }
+        } else if raw < 0. {
+            raw.rem_euclid(360.)
+        } else {
+            raw.min(360.)
+        };
         let n = (sweep.abs() / 90.).ceil().max(1.) as usize;
         let step = sweep.to_radians() / n as f64;
         let mut a = start.to_radians();
@@ -2273,5 +2287,46 @@ mod tests {
             .special("pst: [0] cvx dup 0 1 index put bind", 0., 0., |_| None)
             .unwrap_err();
         assert!(err.contains("limitcheck"), "{err}");
+    }
+    #[test]
+    fn arc_handles_huge_and_non_finite_angles_and_preserves_multiples_of_360() {
+        let mut i = Interpreter::new();
+        i.special("pst: 0 0 10 0 1e20 arcn", 0., 0., |_| None).unwrap();
+        let mut i = Interpreter::new();
+        i.special("pst: 0 0 10 0 -1e20 arc", 0., 0., |_| None).unwrap();
+
+        let mut i = Interpreter::new();
+        assert!(i.arc(0., 0., 10., 0., f64::NAN, true).is_err());
+        assert!(i.arc(0., 0., 10., 0., f64::INFINITY, false).is_err());
+
+        // Exact multiples of 360 keep the same sweep semantics as repeated +/-360.
+        let mut i = Interpreter::new();
+        i.arc(0., 0., 10., 0., 360., true).unwrap();
+        assert_eq!(i.graphics.path.len(), 2); // Move + 1 zero-sweep curve
+        let mut i = Interpreter::new();
+        i.arc(0., 0., 10., 0., -360., true).unwrap();
+        assert_eq!(i.graphics.path.len(), 5); // Move + 4 quarter-circle curves
+        let mut i = Interpreter::new();
+        i.arc(0., 0., 10., 0., -360., false).unwrap();
+        assert_eq!(i.graphics.path.len(), 2); // Move + 1 zero-sweep curve
+    }
+    #[test]
+    fn reader_rejects_invalid_radix_and_keeps_nan_inf_as_words() {
+        for bad in ["pst: 1#0", "pst: 37#0", "pst: 0#0"] {
+            let mut i = Interpreter::new();
+            assert!(i.special(bad, 0., 0., |_| None).is_err(), "{bad}");
+        }
+        let tokens = Reader {
+            bytes: b"NaN inf -inf infinity 16#FF",
+            pos: 0,
+            one: false,
+        }
+        .values(None)
+        .unwrap();
+        assert!(matches!(&tokens[0], Value::Word(w) if w == "NaN"));
+        assert!(matches!(&tokens[1], Value::Word(w) if w == "inf"));
+        assert!(matches!(&tokens[2], Value::Word(w) if w == "-inf"));
+        assert!(matches!(&tokens[3], Value::Word(w) if w == "infinity"));
+        assert!(matches!(&tokens[4], Value::Number(n) if (*n - 255.).abs() < 1e-12));
     }
 }

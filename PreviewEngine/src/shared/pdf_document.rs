@@ -1145,6 +1145,7 @@ impl Document {
             let n = doc.outlines.len();
             let mut parent = vec![None; n];
             let mut children = vec![Vec::new(); n + 1];
+            let mut sibling_index = vec![0usize; n];
             let mut stack: Vec<usize> = Vec::new();
             for i in 0..n {
                 while stack
@@ -1154,28 +1155,19 @@ impl Document {
                     stack.pop();
                 }
                 parent[i] = stack.last().copied();
-                children[parent[i].map(|p| p + 1).unwrap_or(0)].push(i);
+                let slot = parent[i].map(|p| p + 1).unwrap_or(0);
+                sibling_index[i] = children[slot].len();
+                children[slot].push(i);
                 stack.push(i);
             }
-            fn visible(children: &[Vec<usize>], items: &[Outline], node: usize) -> usize {
-                children[node]
-                    .iter()
-                    .map(|i| {
-                        1 + if items[*i].open {
-                            visible(children, items, i + 1)
-                        } else {
-                            0
-                        }
-                    })
-                    .sum()
-            }
+            let visible = outline_visible_counts(&parent, &doc.outlines);
             for i in 0..n {
                 let item = &doc.outlines[i];
                 let mut dict = item.dict.clone();
                 let p = parent[i].map(|p| doc.outlines[p].object).unwrap_or(root);
                 dict.insert("Parent".into(), format!("{p} 0 R"));
                 let siblings = &children[parent[i].map(|p| p + 1).unwrap_or(0)];
-                let at = siblings.iter().position(|v| *v == i).unwrap();
+                let at = sibling_index[i];
                 if at > 0 {
                     dict.insert(
                         "Prev".into(),
@@ -1195,7 +1187,7 @@ impl Document {
                         format!("{} 0 R", doc.outlines[*first].object),
                     );
                     dict.insert("Last".into(), format!("{} 0 R", doc.outlines[*last].object));
-                    let count = visible(&children, &doc.outlines, i + 1) as i32;
+                    let count = visible[i + 1] as i32;
                     dict.insert(
                         "Count".into(),
                         (if item.open { count } else { -count }).to_string(),
@@ -1205,10 +1197,7 @@ impl Document {
             }
             let mut dict = BTreeMap::new();
             dict.insert("Type".into(), "/Outlines".into());
-            dict.insert(
-                "Count".into(),
-                visible(&children, &doc.outlines, 0).to_string(),
-            );
+            dict.insert("Count".into(), visible[0].to_string());
             dict.insert(
                 "First".into(),
                 format!("{} 0 R", doc.outlines[children[0][0]].object),
@@ -1509,6 +1498,34 @@ mod tests {
         assert!((dimension("25.4mm").unwrap() - 72.).abs() < 1e-10);
         assert!((dimension("65536sp").unwrap() - 72. / 72.27).abs() < 1e-10);
     }
+    #[test]
+    fn deep_outline_visibility_computes_bottom_up() {
+        let depth: usize = 6000;
+        let outlines: Vec<Outline> = (0..depth)
+            .map(|i| Outline {
+                level: i as i32 + 1,
+                open: i != depth / 2,
+                object: i as i32 + 1,
+                dict: BTreeMap::new(),
+            })
+            .collect();
+        let parent: Vec<Option<usize>> = (0..depth).map(|i| i.checked_sub(1)).collect();
+        let visible = outline_visible_counts(&parent, &outlines);
+        // Root sees items 0..=depth/2 (closed node itself is visible, its descendants are not).
+        assert_eq!(visible[0], depth / 2 + 1);
+        // The closed node's own child count still reflects its open descendants.
+        assert_eq!(visible[depth / 2 + 1], depth - depth / 2 - 1);
+    }
+}
+
+fn outline_visible_counts(parent: &[Option<usize>], outlines: &[Outline]) -> Vec<usize> {
+    let n = outlines.len();
+    let mut visible = vec![0usize; n + 1];
+    for i in (0..n).rev() {
+        let slot = parent[i].map(|p| p + 1).unwrap_or(0);
+        visible[slot] += 1 + if outlines[i].open { visible[i + 1] } else { 0 };
+    }
+    visible
 }
 
 unsafe fn diagnostic(c: *mut conv_ctx, feature: &str, message: &str) {

@@ -915,12 +915,11 @@ pub unsafe extern "C" fn findGraphiteFeatureSettingNamed(
 ) -> c_long {
     let face = graphite(engine);
     if !face.is_null() {
-        let tag = hb_tag_from_string(name, length);
         let feature = gr_face_find_fref(face, id);
         for index in 0..gr_fref_n_values(feature) {
             let (mut language, mut bytes) = (0x409, 0);
             let label = gr_fref_value_label(feature, index, &mut language, 1, &mut bytes);
-            let matches = gr_fref_id(feature) == tag || prefix(label.cast(), name, length);
+            let matches = prefix(label.cast(), name, length);
             gr_label_destroy(label);
             if matches {
                 return gr_fref_value(feature, index) as c_long;

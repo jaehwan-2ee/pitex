@@ -312,7 +312,10 @@ pub fn read_regular_file_bounded(
     if buf.len() > max_bytes {
         return None;
     }
-    if path.extension().is_some_and(|extension| extension == "bib") {
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "bib" || extension == "bst")
+    {
         return Some(bib_text(&buf));
     }
     String::from_utf8(buf).ok()
@@ -2325,7 +2328,7 @@ fn parse_two_digits(s: &str) -> Option<u32> {
         .then(|| s.parse().ok())
         .flatten()
 }
-fn parse_edtf_side(raw: &str) -> Option<Vec<(&'static str, String)>> {
+fn parse_edtf_side(raw: &str, allow_unspecified: bool) -> Option<Vec<(&'static str, String)>> {
     // ISO 8601-2 year divisions 21 through 41, in biblatex's spelling.
     const DIVISIONS: [&str; 21] = [
         "spring", "summer", "autumn", "winter",
@@ -2370,67 +2373,131 @@ fn parse_edtf_side(raw: &str) -> Option<Vec<(&'static str, String)>> {
             return None;
         }
         let year_str = parts[0];
-        if year_str.len() != 4 || !year_str.bytes().all(|b| b.is_ascii_digit()) {
+        if year_str.len() != 4 {
             return None;
         }
-        let year_abs = year_str.parse::<i64>().ok()?;
-        let signed_year = if bce { -year_abs } else { year_abs };
-        let year = year_str.trim_start_matches('0');
-        out.push(("year", if year.is_empty() { "0" } else { year }.into()));
-        out.push(("dateera", if bce || year.is_empty() { "bce" } else { "ce" }.into()));
-        let mut has_day = false;
-        if let Some(&month_str) = parts.get(1) {
-            let code = parse_two_digits(month_str)?;
-            if (21..=41).contains(&code) {
-                if parts.len() > 2 || time.is_some() {
+        if !year_str.bytes().all(|b| b.is_ascii_digit()) {
+            if !allow_unspecified || parts.len() != 1 || time.is_some() {
+                return None;
+            }
+            let (start_y, end_y, unspec) = if let Some(prefix) = year_str.strip_suffix("XX") {
+                if !prefix.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
-                out.push(("yeardivision", DIVISIONS[(code - 21) as usize].into()));
-            } else if (1..=12).contains(&code) {
-                out.push(("month", code.to_string()));
-                if let Some(&day_str) = parts.get(2) {
-                    let day = parse_two_digits(day_str)?;
-                    if day == 0 || day > days_in_month(signed_year, code) {
-                        return None;
-                    }
-                    out.push(("day", day.to_string()));
-                    has_day = true;
+                let base = prefix.parse::<i64>().ok()? * 100;
+                (base, base + 99, "yearincentury")
+            } else if let Some(prefix) = year_str.strip_suffix('X') {
+                if !prefix.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
                 }
+                let base = prefix.parse::<i64>().ok()? * 10;
+                (base, base + 9, "yearindecade")
             } else {
                 return None;
-            }
-        }
-        if let Some(time) = time {
-            if !has_day {
-                return None;
-            }
-            let (clock, zone) = time.split_at(time.find(['Z', '+', '-']).unwrap_or(time.len()));
-            let clock_parts = clock.split(':').collect::<Vec<_>>();
-            if clock_parts.len() != 3 {
-                return None;
-            }
-            let hour = parse_two_digits(clock_parts[0])?;
-            let minute = parse_two_digits(clock_parts[1])?;
-            let second = parse_two_digits(clock_parts[2])?;
-            if hour > 23 || minute > 59 || second > 59 {
-                return None;
-            }
-            out.push(("hour", hour.to_string()));
-            out.push(("minute", minute.to_string()));
-            out.push(("second", second.to_string()));
-            match zone {
-                "" => {}
-                "Z" | "+00:00" | "-00:00" => out.push(("timezone", "Z".into())),
-                _ => {
-                    let sign = zone.as_bytes().first().copied()?;
-                    if sign != b'+' && sign != b'-' {
+            };
+            out.push(("year", start_y.to_string()));
+            out.push(("dateera", if bce || start_y == 0 { "bce" } else { "ce" }.into()));
+            out.push(("endyear", end_y.to_string()));
+            out.push(("enddateera", if bce { "bce" } else { "ce" }.into()));
+            out.push(("dateunspecified", unspec.into()));
+        } else {
+            let year_abs = year_str.parse::<i64>().ok()?;
+            let signed_year = if bce { -year_abs } else { year_abs };
+            let year = year_str.trim_start_matches('0');
+            let year_out = if year.is_empty() { "0" } else { year };
+            let era = if bce || year.is_empty() { "bce" } else { "ce" };
+            out.push(("year", year_out.into()));
+            out.push(("dateera", era.into()));
+            let mut has_day = false;
+            if let Some(&month_str) = parts.get(1) {
+                if month_str == "XX" {
+                    if !allow_unspecified || time.is_some() {
                         return None;
                     }
-                    let (zh, zm) = zone[1..].split_once(':')?;
-                    if parse_two_digits(zh)? > 23 || parse_two_digits(zm)? > 59 {
+                    if let Some(&day_str) = parts.get(2) {
+                        if day_str != "XX" {
+                            return None;
+                        }
+                        out.push(("month", "1".into()));
+                        out.push(("day", "1".into()));
+                        out.push(("endyear", year_out.into()));
+                        out.push(("endmonth", "12".into()));
+                        out.push(("endday", "31".into()));
+                        out.push(("enddateera", era.into()));
+                        out.push(("dateunspecified", "dayinyear".into()));
+                    } else {
+                        out.push(("month", "1".into()));
+                        out.push(("endyear", year_out.into()));
+                        out.push(("endmonth", "12".into()));
+                        out.push(("enddateera", era.into()));
+                        out.push(("dateunspecified", "monthinyear".into()));
+                    }
+                } else {
+                    let code = parse_two_digits(month_str)?;
+                    if (21..=41).contains(&code) {
+                        if parts.len() > 2 || time.is_some() {
+                            return None;
+                        }
+                        out.push(("yeardivision", DIVISIONS[(code - 21) as usize].into()));
+                    } else if (1..=12).contains(&code) {
+                        out.push(("month", code.to_string()));
+                        if let Some(&day_str) = parts.get(2) {
+                            if day_str == "XX" {
+                                if !allow_unspecified || time.is_some() {
+                                    return None;
+                                }
+                                out.push(("day", "1".into()));
+                                out.push(("endyear", year_out.into()));
+                                out.push(("endmonth", code.to_string()));
+                                out.push(("endday", days_in_month(signed_year, code).to_string()));
+                                out.push(("enddateera", era.into()));
+                                out.push(("dateunspecified", "dayinmonth".into()));
+                            } else {
+                                let day = parse_two_digits(day_str)?;
+                                if day == 0 || day > days_in_month(signed_year, code) {
+                                    return None;
+                                }
+                                out.push(("day", day.to_string()));
+                                has_day = true;
+                            }
+                        }
+                    } else {
                         return None;
                     }
-                    out.push(("timezone", zone.replace(':', "\\bibtzminsep ")));
+                }
+            }
+            if let Some(time) = time {
+                if !has_day {
+                    return None;
+                }
+                let (clock, zone) = time.split_at(time.find(['Z', '+', '-']).unwrap_or(time.len()));
+                let clock_parts = clock.split(':').collect::<Vec<_>>();
+                if clock_parts.len() != 3 {
+                    return None;
+                }
+                let hour = parse_two_digits(clock_parts[0])?;
+                let minute = parse_two_digits(clock_parts[1])?;
+                let second = parse_two_digits(clock_parts[2])?;
+                if hour > 23 || minute > 59 || second > 59 {
+                    return None;
+                }
+                out.push(("hour", hour.to_string()));
+                out.push(("minute", minute.to_string()));
+                out.push(("second", second.to_string()));
+                match zone {
+                    "" => {}
+                    "Z" | "+00:00" | "-00:00" => out.push(("timezone", "Z".into())),
+                    _ => {
+                        let sign = zone.as_bytes().first().copied()?;
+                        if sign != b'+' && sign != b'-' {
+                            return None;
+                        }
+                        let (zh, zm) = zone[1..].split_once(':')?;
+                        if parse_two_digits(zh)? > 23 || parse_two_digits(zm)? > 59 {
+                            return None;
+                        }
+                        out.push(("timezone", zone.replace(':', "\\bibtzminsep ")));
+                    }
                 }
             }
         }
@@ -2451,10 +2518,10 @@ fn parse_date_field(prefix: &str, value: &str) -> Option<Vec<(String, String)>> 
         }
     };
     let Some((start, end)) = value.split_once('/') else {
-        push_side(&mut fields, "", parse_edtf_side(value)?);
+        push_side(&mut fields, "", parse_edtf_side(value, true)?);
         return Some(fields);
     };
-    if start.is_empty() && end.is_empty() {
+    if end.contains('/') || (start.is_empty() && end.is_empty()) {
         return None;
     }
     let start_empty_or_open = start.is_empty() || start == "..";
@@ -2464,14 +2531,14 @@ fn parse_date_field(prefix: &str, value: &str) -> Option<Vec<(String, String)>> 
     } else if start == ".." {
         fields.push((format!("{prefix}year"), String::new()));
     } else {
-        push_side(&mut fields, "", parse_edtf_side(start)?);
+        push_side(&mut fields, "", parse_edtf_side(start, false)?);
     }
     if end.is_empty() {
         fields.push((format!("{prefix}endyear"), String::new()));
         fields.push((format!("{prefix}enddateunknown"), "true".into()));
     } else if end == ".." {
         fields.push((format!("{prefix}endyear"), String::new()));
-    } else if let Some(end_parts) = parse_edtf_side(end) {
+    } else if let Some(end_parts) = parse_edtf_side(end, false) {
         push_side(&mut fields, "end", end_parts);
     } else if start_empty_or_open {
         return None;
@@ -4796,5 +4863,62 @@ mod tests {
         let bbl = &prepared.files["main.bbl"];
         assert!(!bbl.contains("\\refsection{0}"), "{bbl}");
         assert!(bbl.contains("\\refsection{1}"), "{bbl}");
+    }
+
+    #[test]
+    fn read_regular_file_bounded_decodes_non_utf8_bst() {
+        let dir = std::env::temp_dir().join(format!(
+            "pitex-bst-latin1-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let bst = dir.join("latin1.bst");
+        let raw = b"% caf\xe9\nENTRY {} {} {}\n";
+        std::fs::write(&bst, raw).unwrap();
+        let text = read_regular_file_bounded(&bst, 0, 1024).expect("decode latin1 bst");
+        assert_eq!(text, bib_text(raw));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edtf_unspecified_digits_and_second_slash_rejection() {
+        let map = |v: &str| -> BTreeMap<String, String> {
+            parse_date_field("", v)
+                .expect(v)
+                .into_iter()
+                .collect()
+        };
+        let dec = map("198X");
+        assert_eq!(dec.get("year").map(String::as_str), Some("1980"));
+        assert_eq!(dec.get("endyear").map(String::as_str), Some("1989"));
+        assert_eq!(dec.get("dateunspecified").map(String::as_str), Some("yearindecade"));
+
+        let cent = map("19XX");
+        assert_eq!(cent.get("year").map(String::as_str), Some("1900"));
+        assert_eq!(cent.get("endyear").map(String::as_str), Some("1999"));
+        assert_eq!(cent.get("dateunspecified").map(String::as_str), Some("yearincentury"));
+
+        let mon = map("2020-XX");
+        assert_eq!(mon.get("year").map(String::as_str), Some("2020"));
+        assert_eq!(mon.get("month").map(String::as_str), Some("1"));
+        assert_eq!(mon.get("endmonth").map(String::as_str), Some("12"));
+        assert_eq!(mon.get("dateunspecified").map(String::as_str), Some("monthinyear"));
+
+        let day_leap = map("2020-02-XX");
+        assert_eq!(day_leap.get("day").map(String::as_str), Some("1"));
+        assert_eq!(day_leap.get("endday").map(String::as_str), Some("29"));
+        assert_eq!(day_leap.get("dateunspecified").map(String::as_str), Some("dayinmonth"));
+
+        let day_noleap = map("2021-02-XX");
+        assert_eq!(day_noleap.get("endday").map(String::as_str), Some("28"));
+
+        let day_year = map("2020-XX-XX");
+        assert_eq!(day_year.get("month").map(String::as_str), Some("1"));
+        assert_eq!(day_year.get("endmonth").map(String::as_str), Some("12"));
+        assert_eq!(day_year.get("day").map(String::as_str), Some("1"));
+        assert_eq!(day_year.get("endday").map(String::as_str), Some("31"));
+        assert_eq!(day_year.get("dateunspecified").map(String::as_str), Some("dayinyear"));
+
+        assert_eq!(parse_date_field("", "2018/2019/2020"), None);
     }
 }

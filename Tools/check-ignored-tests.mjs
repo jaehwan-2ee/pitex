@@ -116,7 +116,7 @@ function ignoredTests() {
         } else if (c === '}') {
           depth--;
           if (scopes.length && scopes.at(-1)[0] === depth) scopes.pop();
-        } else if (src.startsWith('#[ignore', i) || (src.startsWith('#[cfg_attr(', i) && /^#\[cfg_attr\([^\]]*\bignore\b/.test(src.slice(i, i + 300)))) {
+        } else if (c === '#' && (/^#\[\s*ignore\b/.test(src.slice(i, i + 40)) || /^#\[\s*cfg_attr\s*\([^\]]*\bignore\b/.test(src.slice(i, i + 300)))) {
           const fn = /\bfn\s+(\w+)/.exec(src.slice(i));
           tests.push({ pkg, target: owner.target, path: [...owner.path, ...scopes.map((s) => s[1]), fn[1]].join('::'), file });
         }
@@ -217,8 +217,21 @@ function selector(segment) {
   const flagIdx = ignoredIdx >= 0 ? ignoredIdx : includeIgnoredIdx;
   if (flagIdx < 0) return DISABLED;
   if (cargoEnd < 0 && tokens.includes('cargo')) return DISABLED;
-  // A test binary started directly (e.g. under gdb) is matched by filters alone.
-  const args = cargoEnd >= 0 ? tokens.slice(cargoEnd) : tokens.slice(Math.max(0, flagIdx - 1));
+  // A test binary started directly (e.g. under gdb) is matched by explicit filters alone (never a wildcard).
+  let directStart = 0;
+  if (cargoEnd < 0) {
+    const argsFlag = tokens.indexOf('--args');
+    if (argsFlag >= 0) directStart = argsFlag + 2;
+    else {
+      const dd = tokens.lastIndexOf('--', flagIdx);
+      if (dd >= 0) directStart = dd + 2;
+      else {
+        while (directStart < flagIdx && /^\w+=/.test(tokens[directStart])) directStart++;
+        directStart += 1; // skip the binary itself
+      }
+    }
+  }
+  const args = cargoEnd >= 0 ? tokens.slice(cargoEnd) : tokens.slice(Math.min(directStart, flagIdx));
   const pkgs = [], excludes = [], targets = [], filters = [], skips = [];
   let manifestPkg = null, exact = false, after = cargoEnd < 0, ignored = false, noRun = false;
   const cargoValueFlags = new Set(['--features', '-F', '-j', '--jobs', '--target', '--profile', '--target-dir', '--color', '--message-format', '--config', '-Z']);
@@ -286,6 +299,7 @@ function selector(segment) {
   }
   if (!pkgs.length && manifestPkg) pkgs.push(manifestPkg);
   if (!ignored || noRun) return DISABLED;
+  if (cargoEnd < 0 && !filters.length) return DISABLED;
   return { pkgs, excludes, targets, filters, skips, exact, disabled: false };
 }
 
@@ -298,6 +312,25 @@ function selectorsFromCommand(command) {
   return found;
 }
 
+// Join trailing backslash continuations (skipping YAML/shell comment lines).
+function joinLineContinuations(lines) {
+  const joined = [];
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].replace(/\r$/, '');
+    if (/^\s*#/.test(raw)) {
+      joined.push({ text: raw, startIdx: i });
+      continue;
+    }
+    let cur = raw;
+    const startIdx = i;
+    while (cur.endsWith('\\') && i + 1 < lines.length) {
+      cur = cur.slice(0, -1) + lines[++i].replace(/\r$/, '');
+    }
+    joined.push({ text: cur, startIdx });
+  }
+  return joined;
+}
+
 // [{pkgs, excludes, targets, filters, skips, exact}] for each `--ignored` command in pull-request workflows.
 function selectors() {
   const out = [];
@@ -305,8 +338,8 @@ function selectors() {
     const text = read(file);
     if (!/^on:[\s\S]*?^\s+pull_request:/m.test(text.split(/^jobs:/m)[0])) continue;
     const lines = text.split('\n');
-    lines.forEach((line, n) => {
-      if (!/\s--(?:include-)?ignored\b/.test(line) || /^\s*#/.test(line)) return; // YAML comments select nothing
+    for (const { text: line, startIdx: n } of joinLineContinuations(lines)) {
+      if (!/\s--(?:include-)?ignored\b/.test(line) || /^\s*#/.test(line)) continue; // YAML comments select nothing
       // Expand `for NAME in a b c; do` loops from the lines above.
       let commands = [line];
       for (const v of new Set([...line.matchAll(/\$\{?(\w+)\}?/g)].map((m) => m[1]))) {
@@ -316,7 +349,7 @@ function selectors() {
       for (const command of commands) {
         out.push(...selectorsFromCommand(command));
       }
-    });
+    }
   }
   return out;
 }
@@ -402,6 +435,29 @@ fn unrun_test() {}
   assert(blanked.includes('#[ignore]'), 'raw byte/C strings must not swallow #[ignore]');
   assert(blanked.includes('fn unrun_test()'), 'fn after raw strings must remain visible');
   assert(!blanked.includes('contains one'), 'raw byte string contents must be blanked');
+
+  // (9) Trailing backslash continuations are joined before scanning.
+  const joined = joinLineContinuations([
+    '  cargo test -p demo --lib real_ran_test \\',
+    '    -- --ignored',
+  ]);
+  assert.equal(joined.length, 1);
+  assert(anySelects(joined[0].text, ran));
+  assert(!anySelects(joined[0].text, unrun));
+
+  // (10) Direct binary invocations preserve filters before flags and never become wildcards.
+  assert(anySelects('"$binary" real_ran_test --nocapture --ignored', ran));
+  assert(!anySelects('"$binary" real_ran_test --nocapture --ignored', unrun));
+  assert(anySelects('xvfb-run -a -- gdb -batch --args "$binary" real_ran_test --ignored --nocapture', ran));
+  assert(!anySelects('xvfb-run -a -- gdb -batch --args "$binary" real_ran_test --ignored --nocapture', unrun));
+  assert(!anySelects('"$binary" --nocapture --ignored', unrun));
+  assert(!anySelects('"$binary" --ignored', unrun));
+  assert(!anySelects('  -- --ignored', unrun));
+
+  // (11) Spaced #[ ignore ] attributes are recognized.
+  assert(/^#\[\s*ignore\b/.test('#[ ignore ]'));
+  assert(/^#\[\s*ignore\b/.test('#[  ignore = "reason" ]'));
+  assert(/^#\[\s*cfg_attr\s*\([^\]]*\bignore\b/.test('#[ cfg_attr(unix, ignore) ]'));
 }
 
 runSelfTests();

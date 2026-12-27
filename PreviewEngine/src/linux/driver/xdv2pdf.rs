@@ -335,6 +335,7 @@ pub struct cached_image {
     pub img: pdf_image,
     pub pdf: bool,
     pub doc: *mut pr_doc,
+    pub warning: *mut ::core::ffi::c_char,
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -2140,10 +2141,18 @@ unsafe extern "C" fn parse_dimen(
     mut ok: *mut bool,
 ) -> ::core::ffi::c_double {
     let mut p: *const ::core::ffi::c_char = skip_ws(*pp, end);
+    let rem = if p < end { end.offset_from(p) as usize } else { 0 };
+    let mut buf = Vec::with_capacity(rem + 1);
+    if rem > 0 {
+        buf.extend_from_slice(std::slice::from_raw_parts(p as *const u8, rem));
+    }
+    buf.push(0);
     let mut q: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    let mut v: ::core::ffi::c_double = strtod(p, &raw mut q);
-    *ok = q != p as *mut ::core::ffi::c_char;
-    p = skip_ws(q, end);
+    let mut v: ::core::ffi::c_double = strtod(buf.as_ptr() as *const ::core::ffi::c_char, &raw mut q);
+    let consumed = q.offset_from(buf.as_ptr() as *const ::core::ffi::c_char) as isize;
+    *ok = consumed > 0;
+    let q_orig = p.offset(consumed);
+    p = skip_ws(q_orig, end);
     static mut units: [C2RustUnnamed_6; 10] = [
         C2RustUnnamed_6 {
             u: b"truept\0" as *const u8 as *const ::core::ffi::c_char,
@@ -2203,7 +2212,7 @@ unsafe extern "C" fn parse_dimen(
         }
         i = i.wrapping_add(1);
     }
-    *pp = q;
+    *pp = q_orig;
     return v;
 }
 unsafe extern "C" fn parse_paper(
@@ -2234,7 +2243,7 @@ unsafe extern "C" fn page_size_prescan(
     let mut h: ::core::ffi::c_double = (*c).default_h;
     while p < end {
         let mut n: ::core::ffi::c_long = xdv_insn_length(p, end);
-        if n <= 0 as ::core::ffi::c_long {
+        if n <= 0 as ::core::ffi::c_long || n > end.offset_from(p) as ::core::ffi::c_long {
             break;
         }
         if *p.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_int
@@ -2735,6 +2744,14 @@ unsafe extern "C" fn get_image(
     while !ci.is_null() {
         if (*ci).file == data && (*ci).config_key == (*(*c).document).backend.image_key() {
             tbuf_drop(data);
+            if !(*ci).warning.is_null() {
+                warn_once(
+                    c,
+                    file,
+                    b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+                    (*ci).warning,
+                );
+            }
             if (*ci).pdf&&!(*ci).doc.is_null()&&!pdf_inclusion::version(c,(*ci).doc,file){return std::ptr::null_mut();}
             return ci;
         }
@@ -2750,6 +2767,11 @@ unsafe extern "C" fn get_image(
     (*ci_0).file = data;
     (*ci_0).filename = strdup(file);
     (*ci_0).config_key = (*(*c).document).backend.image_key();
+    let mut img_warn: pbuf = pbuf {
+        data: ::core::ptr::null_mut::<::core::ffi::c_uchar>(),
+        len: 0,
+        cap: 0,
+    };
     if (*data).len >= 5 as size_t
         && memcmp(
             (*data).data as *const ::core::ffi::c_void,
@@ -2761,17 +2783,15 @@ unsafe extern "C" fn get_image(
         (*ci_0).pdf = true_0 != 0;
         (*ci_0).doc = pr_open((*data).data, (*data).len);
         if (*ci_0).doc.is_null() {
-            warn_once(
-                c,
-                file,
+            pbuf_printf(
+                &raw mut img_warn,
                 b"unreadable PDF figure: %s\0" as *const u8
                     as *const ::core::ffi::c_char,
                 file,
             );
         } else if pr_is_encrypted((*ci_0).doc) {
-            warn_once(
-                c,
-                file,
+            pbuf_printf(
+                &raw mut img_warn,
                 b"encrypted PDF figures are not previewed: %s\0" as *const u8
                     as *const ::core::ffi::c_char,
                 file,
@@ -2785,9 +2805,34 @@ unsafe extern "C" fn get_image(
             (*data).len,
             file,
             &raw mut (*ci_0).img,
-            (*c).warnings,
+            &raw mut img_warn,
         );
     }
+    if img_warn.len > 0 {
+        let mut wlen = img_warn.len;
+        while wlen > 0 && *img_warn.data.offset((wlen - 1) as isize) == b'\n' {
+            wlen -= 1;
+        }
+        if wlen > 0 {
+            let wbuf = malloc(wlen + 1) as *mut ::core::ffi::c_char;
+            if !wbuf.is_null() {
+                memcpy(
+                    wbuf as *mut ::core::ffi::c_void,
+                    img_warn.data as *const ::core::ffi::c_void,
+                    wlen,
+                );
+                *wbuf.offset(wlen as isize) = 0;
+                (*ci_0).warning = wbuf;
+                warn_once(
+                    c,
+                    file,
+                    b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+                    (*ci_0).warning,
+                );
+            }
+        }
+    }
+    pbuf_free(&raw mut img_warn);
     (*ci_0).next = (*(*c).w).images as *mut cached_image;
     (*(*c).w).images = ci_0;
     if (*ci_0).pdf&&!(*ci_0).doc.is_null()&&!pdf_inclusion::version(c,(*ci_0).doc,file){return std::ptr::null_mut();}
@@ -4873,7 +4918,7 @@ unsafe extern "C" fn interpret(
 ) {
     while p < end {
         let mut n: ::core::ffi::c_long = xdv_insn_length(p, end);
-        if n <= 0 as ::core::ffi::c_long {
+        if n <= 0 as ::core::ffi::c_long || n > end.offset_from(p) as ::core::ffi::c_long {
             break;
         }
         let mut op: ::core::ffi::c_int = *p.offset(0 as ::core::ffi::c_int as isize)
@@ -5861,6 +5906,7 @@ pub unsafe extern "C" fn xdv2pdf_free(mut w: *mut xdv2pdf) {
         let mut n: *mut cached_image = (*ci).next as *mut cached_image;
         tbuf_drop((*ci).file);
         free((*ci).filename.cast());
+        free((*ci).warning.cast());
         image_free(&raw mut (*ci).img);
         pr_close((*ci).doc);
         free(ci as *mut ::core::ffi::c_void);
@@ -5878,6 +5924,7 @@ unsafe extern "C" fn prune_images(mut w: *mut xdv2pdf) {
             *pp = (*ci).next as *mut cached_image;
             tbuf_drop((*ci).file);
             free((*ci).filename.cast());
+            free((*ci).warning.cast());
             image_free(&raw mut (*ci).img);
             pr_close((*ci).doc);
             free(ci as *mut ::core::ffi::c_void);
@@ -6562,6 +6609,23 @@ mod r14_tests {
             pbuf_free(&raw mut warn);
             xdv2pdf_free(w);
             xdv_index_free(idx);
+        }
+    }
+
+    #[test]
+    fn parse_dimen_does_not_read_past_end() {
+        unsafe {
+            let raw = b"200,3005in";
+            let mut w = 0.0;
+            let mut h = 0.0;
+            assert!(parse_paper(
+                raw.as_ptr() as *const ::core::ffi::c_char,
+                raw.as_ptr().add(7) as *const ::core::ffi::c_char,
+                &raw mut w,
+                &raw mut h,
+            ));
+            assert_eq!(w, 200.0);
+            assert_eq!(h, 300.0);
         }
     }
 }

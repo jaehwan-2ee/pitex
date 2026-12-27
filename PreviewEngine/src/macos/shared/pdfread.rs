@@ -1338,12 +1338,29 @@ unsafe extern "C" fn apply_predictor(
         Some(dims) => dims,
         None => return false_0 != 0,
     };
-    let mut nrows: size_t = (*data).len.wrapping_div(row.wrapping_add(1 as size_t));
-    let mut out: *mut ::core::ffi::c_uchar =
-        malloc(nrows.wrapping_mul(row).wrapping_add(1 as size_t)) as *mut ::core::ffi::c_uchar;
-    let mut prev: *mut ::core::ffi::c_uchar = calloc(row, 1 as size_t) as *mut ::core::ffi::c_uchar;
+    let stride = match row.checked_add(1 as size_t) {
+        Some(s) => s,
+        None => return false_0 != 0,
+    };
+    if (*data).len < stride {
+        return false_0 != 0;
+    }
+    let mut nrows: size_t = (*data).len / stride;
+    let out_len = match nrows.checked_mul(row) {
+        Some(n) => n,
+        None => return false_0 != 0,
+    };
+    let out_cap = match out_len.checked_add(1 as size_t) {
+        Some(n) => n,
+        None => return false_0 != 0,
+    };
+    let mut out: *mut ::core::ffi::c_uchar = malloc(out_cap) as *mut ::core::ffi::c_uchar;
+    let mut prev: *mut ::core::ffi::c_uchar = calloc(row, 1 as size_t)
+        as *mut ::core::ffi::c_uchar;
     if out.is_null() || prev.is_null() {
-        abort();
+        free(out as *mut ::core::ffi::c_void);
+        free(prev as *mut ::core::ffi::c_void);
+        return false_0 != 0;
     }
     let mut r: size_t = 0 as size_t;
     while r < nrows {
@@ -1789,14 +1806,26 @@ unsafe extern "C" fn load_xref_stream(mut d: *mut pr_doc, mut s: *mut pr_obj) ->
         nr = 1 as ::core::ffi::c_int;
     }
     let mut rowlen: size_t = (W[0 as ::core::ffi::c_int as usize]
-        + W[1 as ::core::ffi::c_int as usize]
-        + W[2 as ::core::ffi::c_int as usize]) as size_t;
+        + W[1 as ::core::ffi::c_int as usize] + W[2 as ::core::ffi::c_int as usize])
+        as size_t;
+    if rowlen == 0 as size_t {
+        pbuf_free(&raw mut buf);
+        return false_0 != 0;
+    }
     let mut pos: size_t = 0 as size_t;
     let mut r: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     while r < nr {
-        let mut k: ::core::ffi::c_longlong = 0 as ::core::ffi::c_longlong;
-        while k < ranges[(2 as ::core::ffi::c_int * r + 1 as ::core::ffi::c_int) as usize] {
-            if pos.wrapping_add(rowlen) > buf.len {
+        let mut count: ::core::ffi::c_longlong =
+            ranges[(2 as ::core::ffi::c_int * r + 1 as ::core::ffi::c_int) as usize];
+        if count <= 0 as ::core::ffi::c_longlong {
+            r += 1;
+            continue;
+        }
+        let remaining_rows: size_t = buf.len.saturating_sub(pos) / rowlen;
+        let limit: size_t = usize::try_from(count).unwrap_or(usize::MAX).min(remaining_rows);
+        let mut k: size_t = 0 as size_t;
+        while k < limit {
+            if buf.len.saturating_sub(pos) < rowlen {
                 break;
             }
             let mut f: [::core::ffi::c_ulonglong; 3] = [
@@ -1810,51 +1839,61 @@ unsafe extern "C" fn load_xref_stream(mut d: *mut pr_doc, mut s: *mut pr_obj) ->
             let mut j: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
             while j < 3 as ::core::ffi::c_int {
                 if !(W[j as usize] == 0 as ::core::ffi::c_int) {
-                    let mut v_0: ::core::ffi::c_ulonglong = 0 as ::core::ffi::c_ulonglong;
+                    let mut v_0: ::core::ffi::c_ulonglong = 0
+                        as ::core::ffi::c_ulonglong;
                     let mut b_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
                     while b_0 < W[j as usize] {
                         let fresh15 = pos;
                         pos = pos.wrapping_add(1);
                         v_0 = v_0 << 8 as ::core::ffi::c_int
-                            | *buf.data.offset(fresh15 as isize) as ::core::ffi::c_ulonglong;
+                            | *buf.data.offset(fresh15 as isize)
+                                as ::core::ffi::c_ulonglong;
                         b_0 += 1;
                     }
                     f[j as usize] = v_0;
                 }
                 j += 1;
             }
-            let mut num: ::core::ffi::c_longlong =
-                ranges[(2 as ::core::ffi::c_int * r) as usize] + k;
-            if !(num < 0 as ::core::ffi::c_longlong
-                || num >= MAX_OBJECTS as ::core::ffi::c_longlong)
+            if let Some(num) = ::core::ffi::c_longlong::try_from(k)
+                .ok()
+                .and_then(|k_ll| ranges[(2 as ::core::ffi::c_int * r) as usize].checked_add(k_ll))
             {
-                if f[0 as ::core::ffi::c_int as usize] == 1 as ::core::ffi::c_ulonglong {
-                    set_entry(
-                        d,
-                        num as ::core::ffi::c_int,
-                        1 as ::core::ffi::c_int,
-                        f[1 as ::core::ffi::c_int as usize] as size_t,
-                        0 as ::core::ffi::c_int,
-                        false_0 != 0,
-                    );
-                } else if f[0 as ::core::ffi::c_int as usize] == 2 as ::core::ffi::c_ulonglong {
-                    set_entry(
-                        d,
-                        num as ::core::ffi::c_int,
-                        2 as ::core::ffi::c_int,
-                        f[1 as ::core::ffi::c_int as usize] as size_t,
-                        f[2 as ::core::ffi::c_int as usize] as ::core::ffi::c_int,
-                        false_0 != 0,
-                    );
-                } else if f[0 as ::core::ffi::c_int as usize] == 0 as ::core::ffi::c_ulonglong {
-                    if ensure_xref(d, num as ::core::ffi::c_int) as ::core::ffi::c_int != 0
-                        && (*(*d).xref.offset(num as isize)).type_0 == 0
+                if !(num < 0 as ::core::ffi::c_longlong
+                    || num >= MAX_OBJECTS as ::core::ffi::c_longlong)
+                {
+                    if f[0 as ::core::ffi::c_int as usize] == 1 as ::core::ffi::c_ulonglong {
+                        set_entry(
+                            d,
+                            num as ::core::ffi::c_int,
+                            1 as ::core::ffi::c_int,
+                            f[1 as ::core::ffi::c_int as usize] as size_t,
+                            0 as ::core::ffi::c_int,
+                            false_0 != 0,
+                        );
+                    } else if f[0 as ::core::ffi::c_int as usize]
+                        == 2 as ::core::ffi::c_ulonglong
                     {
-                        (*(*d).xref.offset(num as isize)).type_0 = 3 as ::core::ffi::c_uchar;
+                        set_entry(
+                            d,
+                            num as ::core::ffi::c_int,
+                            2 as ::core::ffi::c_int,
+                            f[1 as ::core::ffi::c_int as usize] as size_t,
+                            f[2 as ::core::ffi::c_int as usize] as ::core::ffi::c_int,
+                            false_0 != 0,
+                        );
+                    } else if f[0 as ::core::ffi::c_int as usize]
+                        == 0 as ::core::ffi::c_ulonglong
+                    {
+                        if ensure_xref(d, num as ::core::ffi::c_int) as ::core::ffi::c_int
+                            != 0 && (*(*d).xref.offset(num as isize)).type_0 == 0
+                        {
+                            (*(*d).xref.offset(num as isize)).type_0 = 3
+                                as ::core::ffi::c_uchar;
+                        }
                     }
                 }
             }
-            k += 1;
+            k = k.wrapping_add(1);
         }
         r += 1;
     }

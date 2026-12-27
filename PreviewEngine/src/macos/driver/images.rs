@@ -1217,33 +1217,6 @@ unsafe extern "C" fn png_encode(
         return -(1 as ::core::ffi::c_int);
     }
     pbuf_free(&raw mut idat);
-    let mut gray: bool = ct == 0 as ::core::ffi::c_int || ct == 4 as ::core::ffi::c_int;
-    let mut outc: ::core::ffi::c_int = if gray as ::core::ffi::c_int != 0 {
-        1 as ::core::ffi::c_int
-    } else {
-        3 as ::core::ffi::c_int
-    };
-    let mut alpha: bool = ct == 4 as ::core::ffi::c_int
-        || ct == 6 as ::core::ffi::c_int
-        || has_trns as ::core::ffi::c_int != 0;
-    let mut npix: size_t = (w as size_t).wrapping_mul(h as size_t);
-    let mut color: *mut ::core::ffi::c_uchar =
-        malloc(npix.wrapping_mul(outc as size_t)) as *mut ::core::ffi::c_uchar;
-    let mut amask: *mut ::core::ffi::c_uchar = (if alpha as ::core::ffi::c_int != 0 {
-        malloc(npix)
-    } else {
-        NULL
-    }) as *mut ::core::ffi::c_uchar;
-    if color.is_null() || alpha as ::core::ffi::c_int != 0 && amask.is_null() {
-        abort();
-    }
-    if !amask.is_null() {
-        memset(
-            amask as *mut ::core::ffi::c_void,
-            255 as ::core::ffi::c_int,
-            npix,
-        );
-    }
     static mut ax0: [::core::ffi::c_int; 7] = [
         0 as ::core::ffi::c_int,
         4 as ::core::ffi::c_int,
@@ -1285,6 +1258,60 @@ unsafe extern "C" fn png_encode(
     } else {
         1 as ::core::ffi::c_int
     };
+    let mut expected: size_t = 0 as size_t;
+    let mut ep: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+    while ep < passes {
+        let x0: ::core::ffi::c_int = if interlace != 0 { ax0[ep as usize] } else { 0 };
+        let y0: ::core::ffi::c_int = if interlace != 0 { ay0[ep as usize] } else { 0 };
+        let dx: ::core::ffi::c_int = if interlace != 0 { adx[ep as usize] } else { 1 };
+        let dy: ::core::ffi::c_int = if interlace != 0 { ady[ep as usize] } else { 1 };
+        if (x0 as uint32_t) < w && (y0 as uint32_t) < h {
+            let pw: size_t = ((w - x0 as uint32_t) + dx as uint32_t - 1) as size_t / dx as size_t;
+            let ph: size_t = ((h - y0 as uint32_t) + dy as uint32_t - 1) as size_t / dy as size_t;
+            let stride: size_t = (pw * channels as size_t * bd as size_t + 7) / 8;
+            let Some(pass_bytes) = stride.checked_add(1).and_then(|r| ph.checked_mul(r)) else {
+                pbuf_free(&raw mut raw);
+                return -(1 as ::core::ffi::c_int);
+            };
+            let Some(next) = expected.checked_add(pass_bytes) else {
+                pbuf_free(&raw mut raw);
+                return -(1 as ::core::ffi::c_int);
+            };
+            expected = next;
+        }
+        ep += 1;
+    }
+    if raw.len < expected {
+        pbuf_free(&raw mut raw);
+        return -(1 as ::core::ffi::c_int);
+    }
+    let mut gray: bool = ct == 0 as ::core::ffi::c_int || ct == 4 as ::core::ffi::c_int;
+    let mut outc: ::core::ffi::c_int = if gray as ::core::ffi::c_int != 0 {
+        1 as ::core::ffi::c_int
+    } else {
+        3 as ::core::ffi::c_int
+    };
+    let mut alpha: bool = ct == 4 as ::core::ffi::c_int
+        || ct == 6 as ::core::ffi::c_int
+        || has_trns as ::core::ffi::c_int != 0;
+    let mut npix: size_t = (w as size_t).wrapping_mul(h as size_t);
+    let mut color: *mut ::core::ffi::c_uchar =
+        malloc(npix.wrapping_mul(outc as size_t)) as *mut ::core::ffi::c_uchar;
+    let mut amask: *mut ::core::ffi::c_uchar = (if alpha as ::core::ffi::c_int != 0 {
+        malloc(npix)
+    } else {
+        NULL
+    }) as *mut ::core::ffi::c_uchar;
+    if color.is_null() || alpha as ::core::ffi::c_int != 0 && amask.is_null() {
+        abort();
+    }
+    if !amask.is_null() {
+        memset(
+            amask as *mut ::core::ffi::c_void,
+            255 as ::core::ffi::c_int,
+            npix,
+        );
+    }
     let mut rpos: size_t = 0 as size_t;
     let mut bpp: ::core::ffi::c_int =
         (channels * bd + 7 as ::core::ffi::c_int) / 8 as ::core::ffi::c_int;
@@ -1880,6 +1907,45 @@ mod r14_tests {
                     name
                 ),
                 0
+            );
+            image_free(&raw mut img);
+            pbuf_free(&raw mut warn);
+        }
+    }
+
+    #[test]
+    fn png_encode_rejects_truncated_giant_png_before_allocating() {
+        unsafe {
+            let mut data = Vec::new();
+            data.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let ihdr: [u8; 13] = [
+                0, 0, 0x75, 0x30, // width = 30000
+                0, 0, 0x75, 0x30, // height = 30000
+                8, 6, 0, 0, 0, // 8-bit RGBA, non-interlaced
+            ];
+            data.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+            data.extend_from_slice(b"IHDR");
+            data.extend_from_slice(&ihdr);
+            data.extend_from_slice(&[0; 4]);
+            let idat: [u8; 9] = [0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01];
+            data.extend_from_slice(&(idat.len() as u32).to_be_bytes());
+            data.extend_from_slice(b"IDAT");
+            data.extend_from_slice(&idat);
+            data.extend_from_slice(&[0; 4]);
+            data.extend_from_slice(&0u32.to_be_bytes());
+            data.extend_from_slice(b"IEND");
+            data.extend_from_slice(&[0; 4]);
+
+            let mut warn = pbuf {
+                data: ::core::ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            };
+            let mut img: pdf_image = ::core::mem::zeroed();
+            let name = b"big8.png\0".as_ptr().cast();
+            assert_eq!(
+                png_encode(data.as_ptr(), data.len(), &raw mut img, &raw mut warn, name),
+                -1
             );
             image_free(&raw mut img);
             pbuf_free(&raw mut warn);
