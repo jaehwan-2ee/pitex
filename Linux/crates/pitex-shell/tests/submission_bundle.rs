@@ -2553,19 +2553,41 @@ fn submission_inputs_skip_the_alternative_only_when_tex_finds_the_tested_file() 
     }
 }
 
+/// R16L-04: a figure linked from outside the project does not ship, so the
+/// paper needs its alternative.
+#[cfg(unix)]
+#[test]
+fn submission_inputs_keep_the_alternative_of_a_file_that_does_not_ship() {
+    let (dir, main) = project("if-file-link", &[
+        ("paper/main.tex", "\\documentclass{article}\n\\begin{document}\n\\IfFileExists{fig.pdf}{\\includegraphics{fig.pdf}}{\\input{drawn}}\n\\end{document}\n"),
+        ("paper/drawn.tex", "Drawn\n"),
+        ("library/fig.pdf", "%PDF"),
+    ]);
+    let paper = main.parent().unwrap().join("paper");
+    std::os::unix::fs::symlink(dir.0.join("library/fig.pdf"), paper.join("fig.pdf")).unwrap();
+    let files = relative(&paper, &TeXProjectResolver::new().submission_inputs(&paper.join("main.tex")).files);
+    assert!(files.contains(&"drawn.tex".to_string()), "{files:?}");
+}
+
 /// R16L-13: brackets in a listing's options do not hide the file it prints.
 #[test]
 fn submission_inputs_read_listing_options_with_nested_brackets() {
     let (dir, main) = project("listing-options", &[
-        ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\lstinputlisting[language={[LaTeX]TeX}]{a.tex}\n\\lstinputlisting[caption={Array [i]}, label=x]{b.py}\n\\VerbatimInput[label={[x]y}]{c.txt}\n\\inputminted[label={[x]y}]{python}{d.py}\n\\lstinputlisting{e.py}\n\\end{document}\n"),
+        ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\lstinputlisting[language={[LaTeX]TeX}]{a.tex}\n\\lstinputlisting[caption={Array [i]}, label=x]{b.py}\n\\VerbatimInput[label={[x]y}]{c.txt}\n\\inputminted[label={[x]y}]{python}{d.py}\n\\lstinputlisting{e.py}\n\\lstinputlisting[caption={\\texttt{\\textbf{main}} loop}]{f.py}\n\\lstinputlisting[caption={The \\{ char}]{g.py}\n\\VerbatimInput[label={\\texttt{\\textbf{x}}}]{h.txt}\n\\inputminted[label={a \\} b}]{python}{i.py}\n\\end{document}\n"),
         ("a.tex", "n = 42 % 10\n"),
         ("b.py", "b"),
         ("c.txt", "c"),
         ("d.py", "d"),
         ("e.py", "e"),
+        ("f.py", "f"),
+        ("g.py", "g"),
+        ("h.txt", "h"),
+        ("i.py", "i"),
     ]);
     let inputs = TeXProjectResolver::new().submission_inputs(&main);
-    assert_eq!(relative(&dir.0, &inputs.listings), ["a.tex", "b.py", "c.txt", "d.py", "e.py"].map(String::from));
+    let mut listings = relative(&dir.0, &inputs.listings);
+    listings.sort();
+    assert_eq!(listings, ["a.tex", "b.py", "c.txt", "d.py", "e.py", "f.py", "g.py", "h.txt", "i.py"]);
 }
 
 /// R16L-09: a cited key that no database has any more still exports, and the

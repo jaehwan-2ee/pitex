@@ -1330,6 +1330,14 @@ macro_rules! plot_options {
     };
 }
 
+/// `plot_options!`, or up to the first `]` where its nesting is too deep
+/// (`caption={\texttt{\textbf{x}}}`) or a brace is escaped (`\{`).
+macro_rules! listing_options {
+    () => {
+        concat!(r"(?:", plot_options!(), r"|\s*\[[^\]]*\])")
+    };
+}
+
 /// Optional Beamer `<...>` overlay spec and `[...]` options (with nested
 /// braces or one level of nested brackets, e.g. `alt={a [b] c}`).
 macro_rules! figure_options {
@@ -2048,9 +2056,9 @@ impl TeXProjectResolver {
             // name without a TeX suffix is tried with `.tex` first; minted
             // hands the name to Pygments as written.
             for (pattern, ext) in [
-                (concat!(r"\\lstinputlisting", plot_options!(), r"\s*\{([^}]+)\}"), "tex"),
-                (concat!(r"\\(?:verbatiminput|[BL]?VerbatimInput)\*?", plot_options!(), r"\s*\{([^}]+)\}"), "tex"),
-                (concat!(r"\\inputminted", plot_options!(), r"\s*\{[^}]*\}\s*\{([^}]+)\}"), ""),
+                (concat!(r"\\lstinputlisting", listing_options!(), r"\s*\{([^}]+)\}"), "tex"),
+                (concat!(r"\\(?:verbatiminput|[BL]?VerbatimInput)\*?", listing_options!(), r"\s*\{([^}]+)\}"), "tex"),
+                (concat!(r"\\inputminted", listing_options!(), r"\s*\{[^}]*\}\s*\{([^}]+)\}"), ""),
             ] {
                 for (at, name) in Self::captures_at(pattern, &stripped) {
                     let ext = if ext.is_empty() {
@@ -2393,7 +2401,10 @@ impl TeXProjectResolver {
     fn unread_ranges(source: &str, dirs: &[PathBuf], is_main: bool) -> Vec<language_core::SourceRange> {
         let mut ranges = Vec::new();
         for (at, name) in Self::captures_at(r"\\(?:Input)?IfFileExists\s*\{([^}]*)\}", source) {
-            if Self::find_named(dirs, &name, "tex").is_none() {
+            // A link may lead out of the project; then the file does not ship.
+            let ships = Self::find_named_with_origin(dirs, &name, "tex")
+                .is_some_and(|(dir, found)| Self::canonical(&found).starts_with(Self::canonical(&dir)));
+            if !ships {
                 continue;
             }
             let after = source[at..].find('}').map_or(source.len(), |n| at + n + 1);
@@ -2412,7 +2423,8 @@ impl TeXProjectResolver {
 
     /// The offset after the last `\end{document}` of the blanked `source`
     /// outside braces and after a `\begin{document}`. The last one, so that
-    /// an early end inside a conditional hides nothing.
+    /// an early end inside a conditional hides nothing; none when the braces
+    /// do not balance, as after printed text the scan does not know.
     fn document_end(source: &str) -> Option<usize> {
         let mark = regex::Regex::new(r"^\\(begin|end)\s*\{document\}").unwrap();
         let bytes = source.as_bytes();
@@ -2437,7 +2449,7 @@ impl TeXProjectResolver {
             }
             at += 1;
         }
-        end
+        end.filter(|_| depth == 0)
     }
 
     /// The ranges of the blanked `source` whose commands may not run: an
@@ -4247,8 +4259,7 @@ impl WorkspaceModel {
             }
             let report = sync.push().map_err(|e| e.to_string())?;
             if report.conflicts.is_empty() {
-                refuse_left_out_uploads(&report)?;
-                expected.retain(|path, _| written.contains(path) || report.uploaded.contains(path));
+                retain_uploads_to_verify(&mut expected, &report, &written)?;
                 sync.verify_uploaded(&expected).map_err(|e| e.to_string())?;
             }
             Ok(report.conflicts)
@@ -10575,17 +10586,24 @@ fn generated_bibliography(project_root: &Path, bbl: &Path) -> bool {
     false
 }
 
-/// A push that ends without a conflict still leaves out a name Windows
-/// cannot tell from another one on the device. That edit is not saved: a
-/// build would compile the old text and closing would drop it (R16W-03).
-fn refuse_left_out_uploads(report: &remote_core::SyncReport) -> Result<(), String> {
-    if report.failed.is_empty() {
-        return Ok(());
+/// Keeps in `expected` what this Save wrote or uploaded, to compare with the
+/// device. A push that ends without a conflict still leaves out a name
+/// Windows cannot tell from another one on the device. That edit is not
+/// saved: a build would compile the old text and closing would drop it
+/// (R16W-03).
+fn retain_uploads_to_verify(
+    expected: &mut HashMap<String, String>,
+    report: &remote_core::SyncReport,
+    written: &HashSet<String>,
+) -> Result<(), String> {
+    if !report.failed.is_empty() {
+        return Err(format!(
+            "{} was not uploaded: the device has another file whose name differs only in letter case.",
+            report.failed.join(", ")
+        ));
     }
-    Err(format!(
-        "{} was not uploaded: the device has another file whose name differs only in letter case.",
-        report.failed.join(", ")
-    ))
+    expected.retain(|path, _| written.contains(path) || report.uploaded.contains(path));
+    Ok(())
 }
 
 /// Whether makeindex wrote `<stem>.ind` as it is now, so Build → Clean can
@@ -12516,10 +12534,17 @@ mod wave2a_fixes {
 
     #[test]
     fn r16w03_an_edit_left_out_of_a_push_is_not_saved() {
-        let mut report = remote_core::SyncReport::default();
-        assert_eq!(refuse_left_out_uploads(&report), Ok(()));
+        let open = || ["saved.tex", "sent.tex", "clean.tex"].map(|name| (name.to_string(), String::new())).into();
+        let written = HashSet::from(["saved.tex".to_string()]);
+        let mut report = remote_core::SyncReport { uploaded: vec!["sent.tex".into()], ..Default::default() };
+        let mut expected: HashMap<String, String> = open();
+        assert_eq!(retain_uploads_to_verify(&mut expected, &report, &written), Ok(()));
+        assert!(expected.len() == 2 && !expected.contains_key("clean.tex"), "{expected:?}");
+        // The second Save writes nothing, so nothing would be compared.
+        report.uploaded.clear();
         report.failed = vec!["chapter.tex".into()];
-        assert!(refuse_left_out_uploads(&report).unwrap_err().contains("chapter.tex was not uploaded"));
+        let refused = retain_uploads_to_verify(&mut open(), &report, &HashSet::new()).unwrap_err();
+        assert!(refused.contains("chapter.tex was not uploaded"), "{refused}");
     }
 
     /// R16W-01: a folder or file opened inside an SSH mirror opens the
@@ -12632,6 +12657,7 @@ mod wave2a_fixes {
         assert_eq!(end("\\begin{document}\\{\\end{document}after"), Some("after"));
         assert_eq!(end("\\newcommand\\stop{\\end{document}}\\begin{document}a"), None);
         assert_eq!(end("\\end{document}\\begin{document}a"), None);
+        assert_eq!(end("\\begin{document}|\\end{document}| and |{|\\input{late}\\end{document}"), None, "printed by a short verb");
         assert_eq!(end("\\begin{document}\\\\end{document}a"), None, "a line break, then text");
     }
 

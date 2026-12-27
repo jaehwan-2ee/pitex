@@ -2004,8 +2004,9 @@ fn fls_extra_inputs(
 /// jitter guard): flags a secondary `.bbl` (`multibib`/`chapterbib`) when a
 /// `.bib`/`.bst` its companion `.aux` names changed after the `.bbl` was
 /// written (any of `bib_files` and `bst_files` without an `.aux`), or when
-/// that `.aux` cites keys missing from the `.bbl`. BibTeX runs in `main_dir`;
-/// a file it finds outside `root` is not the project's.
+/// that `.aux` cites keys missing from the `.bbl`. BibTeX runs in `main_dir`,
+/// or beside the `.aux` when latexmk or the user changes there; a file it
+/// finds outside `root` is not the project's.
 fn is_secondary_bbl_outdated(
     bbl: &Path,
     built: Option<SystemTime>,
@@ -2036,8 +2037,13 @@ fn is_secondary_bbl_outdated(
         capture_lists(pattern, text)
             .into_iter()
             .map(|name| if name.ends_with(&format!(".{ext}")) { name } else { format!("{name}.{ext}") })
-            .filter_map(|name| std::fs::canonicalize(main_dir.join(name)).map(standardize).ok())
-            .filter(|path| path.starts_with(root) && path.is_file())
+            .filter_map(|name| {
+                [Some(main_dir), bbl.parent()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|folder| std::fs::canonicalize(folder.join(&name)).map(standardize).ok())
+                    .find(|path| path.starts_with(root) && path.is_file())
+            })
             .collect()
     };
     let relevant_entries: Vec<PathBuf> = match &aux {
@@ -3017,6 +3023,13 @@ mod tests {
         assert!(outdated(), "nothing says `settings` is a control entry");
         write_aged("s.blg", "** IEEEtran BST control entry \"settings\" detected.\n", 40);
         assert!(!outdated(), "IEEEtran control entry");
+
+        // `latexmk -bibtex` runs BibTeX beside a chapter's `.aux`.
+        write_aged("chapters/ch1.bbl", "\\begin{thebibliography}{1}\n\\bibitem{c} C.\n\\end{thebibliography}\n", 40);
+        write_aged("chapters/ch1.aux", "\\citation{c}\n\\bibdata{own}\n", 30);
+        write_aged("chapters/own.bib", "@misc{c}", 10);
+        let built = std::fs::metadata(root.join("main.fls")).unwrap().modified().ok();
+        assert!(is_secondary_bbl_outdated(&root.join("chapters/ch1.bbl"), built, &root, &root, &[&main_bib], &[]));
 
         // Without an `.aux` any changed database counts, as before.
         std::fs::remove_file(root.join("s.aux")).unwrap();

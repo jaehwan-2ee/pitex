@@ -494,9 +494,17 @@ mod tests {
         assert_eq!(entries, ["@misc{kim2020a,title={Second},doi={10.1234/second}}"]);
 
         // Picked again, the entry just added is cited, not added twice.
-        let added = format!("{bib}\n{}\n", entries[0]);
         let existing_now: BTreeSet<String> = ["kim2020".to_string(), "kim2020a".to_string()].into();
-        assert_eq!(zotero_entries(other, &existing_now, &added), (vec!["kim2020a".to_string()], vec![]));
+        for doi in ["10.1234/second", "https://doi.org/10.1234/second", "10.1234/sec\\_ond"] {
+            let pick = format!("@misc{{kim2020,title={{Second}},doi={{{doi}}}}}");
+            let (keys, entries) = zotero_entries(&pick, &existing, bib);
+            assert_eq!(keys, ["kim2020a"], "{doi}");
+            let added = format!("{bib}\n{}\n", entries[0]);
+            assert_eq!(zotero_entries(&pick, &existing_now, &added), (vec!["kim2020a".to_string()], vec![]), "{doi}");
+        }
+        let escaped = "@misc{kim2020,title={First},doi={10.1007/978-3\\_24}}\n";
+        let raw = "@misc{kim2020,title={First},doi={10.1007/978-3_24}}";
+        assert_eq!(zotero_entries(raw, &existing, escaped), (vec!["kim2020".to_string()], vec![]));
 
         for same in [
             "@misc{kim2020,title={First},doi={10.1234/FIRST}}",
