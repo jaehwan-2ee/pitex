@@ -2336,6 +2336,9 @@ fn parse_edtf_side(raw: &str, allow_unspecified: bool) -> Option<Vec<(&'static s
         "springS", "summerS", "autumnS", "winterS",
         "Q1", "Q2", "Q3", "Q4", "QD1", "QD2", "QD3", "S1", "S2",
     ];
+    // Biber expands unspecified digits only without a sign or a qualifier.
+    let allow_unspecified =
+        allow_unspecified && !raw.starts_with('-') && !raw.ends_with(['?', '~', '%']);
     let (body, uncertain, circa) = if let Some(rest) = raw.strip_suffix('?') {
         (rest, true, false)
     } else if let Some(rest) = raw.strip_suffix('~') {
@@ -4918,6 +4921,22 @@ mod tests {
         assert_eq!(day_year.get("day").map(String::as_str), Some("1"));
         assert_eq!(day_year.get("endday").map(String::as_str), Some("31"));
         assert_eq!(day_year.get("dateunspecified").map(String::as_str), Some("dayinyear"));
+
+        // Biber 2.19 gives these no date.
+        for form in ["198X", "19XX", "2020-XX", "2020-XX-XX", "2021-06-XX"] {
+            assert!(parse_date_field("", form).is_some(), "{form}");
+            for unsupported in [
+                format!("-{form}"),
+                format!("{form}?"),
+                format!("{form}~"),
+                format!("{form}%"),
+            ] {
+                assert_eq!(parse_date_field("", &unsupported), None, "{unsupported}");
+            }
+        }
+        // Signs and qualifiers still work on a date without unspecified digits.
+        assert_eq!(map("-0190").get("dateera").map(String::as_str), Some("bce"));
+        assert_eq!(map("2021-06-05?").get("dateuncertain").map(String::as_str), Some("true"));
 
         assert_eq!(parse_date_field("", "2018/2019/2020"), None);
     }

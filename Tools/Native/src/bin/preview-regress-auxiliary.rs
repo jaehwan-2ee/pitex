@@ -10,7 +10,7 @@ use std::{
     error::Error,
     fs,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
@@ -26,6 +26,53 @@ fn text(event: &Value) -> Result<String, Box<dyn Error>> {
         return Err("PDF text extraction failed".into());
     }
     Ok(String::from_utf8(result.stdout)?)
+}
+/// An unsaved database shows the editor's text however the paper names it, and
+/// another database that `BIBINPUTS` puts first still wins.
+fn unsaved_databases(bin: &Path, work: &Path) -> Result<(), Box<dyn Error>> {
+    const NATBIB: &str = r"\bibliographystyle{plain}\bibliography{";
+    let other = work.join("other-databases");
+    fs::create_dir(&other)?;
+    fs::write(other.join("refs.bib"), "@misc{key,title={Otherversion}}")?;
+    // name, main file, edited database, BIBINPUTS, database as written, expected
+    for (name, main, database, inputs, written, expected) in [
+        ("bare", "main.tex", "refs.bib", None, "refs", "Unsavedversion"),
+        ("absolute-search", "main.tex", "refs.bib", Some("ROOT:"), "refs", "Unsavedversion"),
+        ("folder-search", "main.tex", "bib/refs.bib", Some("./bib:"), "refs", "Unsavedversion"),
+        ("dot", "main.tex", "refs.bib", None, "./refs", "Unsavedversion"),
+        ("dot-folder", "main.tex", "bib/refs.bib", None, "./bib/refs", "Unsavedversion"),
+        ("dot-nested", "paper/main.tex", "paper/refs.bib", None, "./refs", "Unsavedversion"),
+        ("dot-biblatex", "main.tex", "refs.bib", None, "./refs.bib", "Unsavedversion"),
+        ("other-first", "main.tex", "refs.bib", Some("OTHER:"), "refs", "Otherversion"),
+    ] {
+        let root = work.join(format!("database-{name}"));
+        let out = root.join("preview");
+        fs::create_dir_all(&out)?;
+        for file in [main, database] {
+            fs::create_dir_all(root.join(file).parent().ok_or("no folder")?)?;
+        }
+        let source = if name == "dot-biblatex" {
+            format!("\\documentclass{{article}}\\usepackage[backend=biber]{{biblatex}}\\addbibresource{{{written}}}\\begin{{document}}\\cite{{key}}\\printbibliography\\end{{document}}")
+        } else {
+            format!("\\documentclass{{article}}\\begin{{document}}\\cite{{key}}{NATBIB}{written}}}\\end{{document}}")
+        };
+        fs::write(root.join(main), source)?;
+        fs::write(root.join(database), "@misc{key,title={Diskversion}}")?;
+        let mut command = Command::new(bin.join("pitex-preview"));
+        command.arg("--root").arg(&root).args(["--main", main]).arg("--out").arg(&out)
+            .arg("--cache").arg(work.join("cache")).env_remove("BIBINPUTS").stderr(Stdio::null());
+        if let Some(inputs) = inputs {
+            command.env("BIBINPUTS", inputs.replace("ROOT", &root.to_string_lossy()).replace("OTHER", &other.to_string_lossy()));
+        }
+        let mut session = Session::spawn(&mut command, &out)?;
+        session.send(&json!({"op":"update","generation":1,"files":[{"path":root.join(database),"text":"@misc{key,title={Unsavedversion}}"}],"closed":[]}))?;
+        let rendered = text(&session.wait_published(1, TIMEOUT)?)?;
+        if !rendered.contains(expected) {
+            return Err(format!("database {name}: {expected} missing: {rendered}").into());
+        }
+        println!("PASS: database {name}: {expected}");
+    }
+    Ok(())
 }
 fn run() -> Result<(), Box<dyn Error>> {
     preview_regression::watch_interrupt();
@@ -127,7 +174,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         if sentinel.exists(){return Err("external generator executed".into());}
         println!("PASS: {name}: two unsaved generations, removal, diagnostics, no project writes or external generators");
     }
-    Ok(())
+    unsaved_databases(&bin, &work)
 }
 fn main() {
     if let Err(error) = run() {

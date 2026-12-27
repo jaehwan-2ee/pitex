@@ -18,6 +18,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 const MAX_PUBLICATIONS: usize = 4;
 const PASS_TIMEOUT: Duration = Duration::from_secs(60);
+/// Nothing in a project has this name; no leading dot, `openout_any=p` refuses it.
+const BIBLIOGRAPHY_JOB: &str = "pitex-bibliography";
 const MAX_PASSES: u8 = 3;
 // An update lets the running generation finish and publish unless it has
 // already taken this many times the last finished generation's time.
@@ -672,12 +674,12 @@ impl Session {
     /// `name` searches the source snapshot first, then the distribution
     /// (trailing separator). No original source is overwritten, even if an
     /// unsaved include is compiled.
-    fn search_path(&self, command: &mut Command, name: &str, from_build: bool) {
+    fn search_path(&self, command: &mut Command, name: &str, bibliography: bool) {
         let separator = if cfg!(windows) { ";" } else { ":" };
         let existing = std::env::var(name).unwrap_or_default();
         command.env(
             name,
-            format_search_path(&self.work, &self.cfg.main, from_build, &existing, separator),
+            format_search_path(&self.cfg.main, bibliography, &existing, separator),
         );
     }
 
@@ -696,8 +698,7 @@ impl Session {
     /// BibTeX for `\bibdata` (natbib, biblatex's bibtex backend), else Biber
     /// for a biblatex control file, as the Unix engine converges citations.
     fn bibliography_tool(&self) -> Option<&'static str> {
-        let aux = fs::read(self.artifact("aux")).unwrap_or_default();
-        if aux.windows(9).any(|w| w == b"\\bibdata{") {
+        if self.bibliography_aux().windows(9).any(|w| w == b"\\bibdata{") {
             Some("bibtex")
         } else if self.artifact("bcf").is_file() {
             Some("biber")
@@ -706,18 +707,58 @@ impl Session {
         }
     }
 
+    /// The main `.aux` with each `\include`d chapter's in place of the line
+    /// naming it, as BibTeX reads them.
+    fn bibliography_aux(&self) -> Vec<u8> {
+        let main = fs::read(self.artifact("aux")).unwrap_or_default();
+        let mut out = Vec::new();
+        for line in main.split_inclusive(|&b| b == b'\n') {
+            let chapter = std::str::from_utf8(line)
+                .ok()
+                .and_then(|line| line.trim_end().strip_prefix("\\@input{")?.strip_suffix('}'))
+                .map(Path::new)
+                .filter(|name| name.components().all(|c| matches!(c, Component::Normal(_))));
+            match chapter {
+                Some(name) => out.extend(fs::read(self.build.join(name)).unwrap_or_default()),
+                None => out.extend(line),
+            }
+        }
+        out
+    }
+
+    /// Runs in the paper's own folder, as its own build does: `refs`, `./refs`
+    /// and `../refs` resolve there, and no folder name has to survive the ANSI
+    /// code page of an environment variable. The job name spares project files.
     fn start_bibliography(&mut self, tool: &str, generation: u64, total_started: Instant) -> io::Result<()> {
+        let job = self.main_dir().join(BIBLIOGRAPHY_JOB);
+        remove_file_if_present(&job.with_extension("bbl"))?;
+        if tool == "biber" {
+            fs::copy(self.artifact("bcf"), job.with_extension("bcf"))?;
+        } else {
+            fs::write(job.with_extension("aux"), self.bibliography_aux())?;
+        }
         let capture = File::create(self.build.join("bibliography-output.log"))?;
         let mut command = Command::new(tool);
         command
-            .current_dir(&self.build)
-            .arg(file_argument(self.cfg.main.file_stem().unwrap()))
+            .current_dir(self.main_dir())
+            .arg(BIBLIOGRAPHY_JOB)
             .stdin(Stdio::null())
             .stdout(Stdio::from(capture.try_clone()?))
             .stderr(Stdio::from(capture));
         self.search_path(&mut command, "BIBINPUTS", true);
         self.search_path(&mut command, "BSTINPUTS", true);
         self.spawn(command, generation, 2, true, total_started)
+    }
+
+    fn collect_bibliography(&self) -> io::Result<()> {
+        let job = self.main_dir().join(BIBLIOGRAPHY_JOB);
+        for extension in ["bbl", "blg"] {
+            match fs::rename(job.with_extension(extension), self.artifact(extension)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn start_pass(&mut self, generation: u64, pass: u8, total_started: Instant) -> io::Result<()> {
@@ -825,7 +866,10 @@ impl Session {
                 if run.bibliography {
                     // Its warnings and errors still leave TeX to report what
                     // is missing; the database log lands in the .blg file.
-                    if let Err(e) = self.start_pass(run.generation, run.pass, run.total_started) {
+                    if let Err(e) = self
+                        .collect_bibliography()
+                        .and_then(|()| self.start_pass(run.generation, run.pass, run.total_started))
+                    {
                         self.failed(run.generation, "io", e);
                     }
                     return;
@@ -977,59 +1021,14 @@ fn work_relative_from_main(main: &Path) -> String {
     }
 }
 
-/// Relative ASCII path from `work` to `main`'s parent when `main` is nested
-/// and every component can be placed safely in `BIBINPUTS`/`BSTINPUTS`.
-fn nested_main_search_dir(main: &Path, separator: &str) -> Option<String> {
-    let parent = main.parent()?;
-    let mut parts = Vec::new();
-    for component in parent.components() {
-        match component {
-            Component::CurDir => {}
-            Component::Normal(part) => {
-                let text = part.to_str()?;
-                if text.is_empty()
-                    || !text.is_ascii()
-                    || (!separator.is_empty() && text.contains(separator))
-                    || text.bytes().any(|b| {
-                        b.is_ascii_control()
-                            || matches!(b, b';' | b':' | b'$' | b'{' | b'}' | b'!' | b'/' | b'\\')
-                    })
-                {
-                    return None;
-                }
-                parts.push(text);
-            }
-            _ => return None,
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
-}
-
-/// Formats `TEXINPUTS` (from `main_dir`) or `BIBINPUTS`/`BSTINPUTS` (from
-/// `build`). TeX searches `.` before recursing from the snapshot root so
+/// Formats `TEXINPUTS`, `BIBINPUTS` or `BSTINPUTS` for a tool running in the
+/// main file's folder. `.` comes before recursing from the snapshot root so
 /// sibling files next to a nested `main.tex` are not shadowed by other folders.
-fn format_search_path(
-    work: &Path,
-    main: &Path,
-    from_build: bool,
-    existing: &str,
-    separator: &str,
-) -> String {
-    if from_build {
-        // Windows BibTeX reads the variable in the ANSI code page, so the
-        // tools in the build directory get the ASCII path to its sibling.
-        let source_search = format!("../{}", work.file_name().unwrap().to_string_lossy());
-        if let Some(main_dir) = nested_main_search_dir(main, separator) {
-            format!(
-                "{source_search}/{main_dir}{separator}{source_search}//{separator}{existing}{separator}"
-            )
-        } else {
-            format!("{source_search}//{separator}{existing}{separator}")
-        }
-    } else {
-        let source_search = work_relative_from_main(main);
-        format!(".{separator}{source_search}//{separator}{existing}{separator}")
-    }
+/// `build` holds the databases TeX itself writes (REVTeX, biblatex, filecontents).
+fn format_search_path(main: &Path, bibliography: bool, existing: &str, separator: &str) -> String {
+    let root = work_relative_from_main(main);
+    let written = if bibliography { format!("{root}/../build{separator}") } else { String::new() };
+    format!("{written}.{separator}{root}//{separator}{existing}{separator}")
 }
 
 /// `name` as an argument that names a file: TeX, BibTeX and Biber read one
@@ -1175,38 +1174,37 @@ mod tests {
     #[test]
     fn texinputs_prepends_dot_before_relative_snapshot_root() {
         use std::path::Path;
-        let work = Path::new("/tmp/미리보기/sources");
         assert_eq!(
-            super::format_search_path(work, Path::new("main.tex"), false, "", ";"),
+            super::format_search_path(Path::new("main.tex"), false, "", ";"),
             ".;.//;;"
         );
         assert_eq!(
-            super::format_search_path(work, Path::new("tex/main.tex"), false, "", ";"),
+            super::format_search_path(Path::new("tex/main.tex"), false, "", ";"),
             ".;..//;;"
         );
         assert_eq!(
-            super::format_search_path(work, Path::new("논문/2026/main.tex"), false, "/extra", ":"),
+            super::format_search_path(Path::new("논문/2026/main.tex"), false, "/extra", ":"),
             ".:../..//:/extra:"
         );
         assert_eq!(
-            super::format_search_path(work, Path::new("main.tex"), true, "", ";"),
-            "../sources//;;"
+            super::format_search_path(Path::new("main.tex"), true, "", ";"),
+            "./../build;.;.//;;"
         );
         assert_eq!(
-            super::format_search_path(work, Path::new("tex/main.tex"), true, "", ";"),
-            "../sources/tex;../sources//;;"
+            super::format_search_path(Path::new("tex/main.tex"), true, "", ";"),
+            "../../build;.;..//;;"
         );
         assert_eq!(
-            super::format_search_path(work, Path::new("tex/sub/main.tex"), true, "/extra", ":"),
-            "../sources/tex/sub:../sources//:/extra:"
+            super::format_search_path(Path::new("tex/sub/main.tex"), true, "/extra", ":"),
+            "../../../build:.:../..//:/extra:"
         );
         assert_eq!(
-            super::format_search_path(work, Path::new("논문/2026/main.tex"), true, "", ";"),
-            "../sources//;;"
+            super::format_search_path(Path::new("논문/2026/main.tex"), true, "", ";"),
+            "../../../build;.;../..//;;"
         );
         assert_eq!(
-            super::format_search_path(work, Path::new("a;b/main.tex"), true, "", ";"),
-            "../sources//;;"
+            super::format_search_path(Path::new("a;b/main.tex"), true, "", ";"),
+            "../../build;.;..//;;"
         );
     }
 
