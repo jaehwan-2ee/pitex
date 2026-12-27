@@ -109,10 +109,17 @@ Section "Install"
       ; FileOpen drops a `/` from the name and would create another file.
       ${WordReplace} "$1" "/" "\" "+" $1
       ${If} ${FileExists} "$INSTDIR\$1"
-        ; As File /r does, or a read-only file looks like a held one.
-        SetFileAttributes "$INSTDIR\$1" NORMAL
         FileOpen $2 "$INSTDIR\$1" a
-        ${If} ${Errors}
+        ${If} $2 == ""
+          ; A read-only file only looks held, so look again without that.
+          ${GetFileAttributes} "$INSTDIR\$1" "READONLY" $3
+          ${If} $3 == 1
+            SetFileAttributes "$INSTDIR\$1" NORMAL
+            FileOpen $2 "$INSTDIR\$1" a
+            SetFileAttributes "$INSTDIR\$1" READONLY|ARCHIVE
+          ${EndIf}
+        ${EndIf}
+        ${If} $2 == ""
           MessageBox MB_ICONSTOP "Another program is using $INSTDIR\$1. Close it before installing ${NAME}." /SD IDOK
           SetErrorLevel 1
           Quit
