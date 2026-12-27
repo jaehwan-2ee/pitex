@@ -45,6 +45,13 @@ fn unsaved_databases(bin: &Path, work: &Path) -> Result<(), Box<dyn Error>> {
         ("dot-nested", "paper/main.tex", "paper/refs.bib", None, "./refs", "Unsavedversion"),
         ("dot-biblatex", "main.tex", "refs.bib", None, "./refs.bib", "Unsavedversion"),
         ("other-first", "main.tex", "refs.bib", Some("OTHER:"), "refs", "Otherversion"),
+        // R17L-14: Biber reads the file beside the paper first. BibTeX reads it
+        // only when the path holds the working folder, so here it finds nothing.
+        ("other-first-biblatex", "main.tex", "refs.bib", Some("OTHER:"), "refs.bib", "Unsavedversion"),
+        ("other-only-biblatex", "main.tex", "refs.bib", Some("OTHER"), "refs.bib", "Unsavedversion"),
+        ("written-biblatex", "main.tex", "refs.bib", Some("OTHER:"), "refs.bib", "Writtenversion"),
+        ("dot-written-biblatex", "main.tex", "refs.bib", None, "./refs.bib", "Writtenversion"),
+        ("excluded", "main.tex", "refs.bib", Some("OTHER/none"), "refs", "[?]"),
     ] {
         let root = work.join(format!("database-{name}"));
         let out = root.join("preview");
@@ -52,12 +59,18 @@ fn unsaved_databases(bin: &Path, work: &Path) -> Result<(), Box<dyn Error>> {
         for file in [main, database] {
             fs::create_dir_all(root.join(file).parent().ok_or("no folder")?)?;
         }
-        let source = if name == "dot-biblatex" {
+        let source = if name.ends_with("biblatex") {
             format!("\\documentclass{{article}}\\usepackage[backend=biber]{{biblatex}}\\addbibresource{{{written}}}\\begin{{document}}\\cite{{key}}\\printbibliography\\end{{document}}")
         } else {
             format!("\\documentclass{{article}}\\begin{{document}}\\cite{{key}}{NATBIB}{written}}}\\end{{document}}")
         };
-        fs::write(root.join(main), source)?;
+        // A paper that writes its own database reads that one, not the project's.
+        let written_here = if expected == "Writtenversion" {
+            "\\begin{filecontents*}[overwrite]{refs.bib}\n@misc{key,title={Writtenversion}}\n\\end{filecontents*}\n"
+        } else {
+            ""
+        };
+        fs::write(root.join(main), format!("{written_here}{source}"))?;
         fs::write(root.join(database), "@misc{key,title={Diskversion}}")?;
         let mut command = Command::new(bin.join("pitex-preview"));
         command.arg("--root").arg(&root).args(["--main", main]).arg("--out").arg(&out)

@@ -1650,7 +1650,14 @@ fn bibliography(
             } else {
                 format!("{item}.bib")
             };
-            if let Some(source) = load(&path) {
+            // Biber reads the file beside the paper first, whatever BIBINPUTS says.
+            // One `./` only: a database TeX wrote itself is not found under two.
+            let beside = if biblatex {
+                load(&format!("./{}", path.trim_start_matches("./")))
+            } else {
+                None
+            };
+            if let Some(source) = beside.or_else(|| load(&path)) {
                 database.push_str(&source);
                 database.push('\n');
             } else {
@@ -2526,6 +2533,13 @@ fn parse_date_field(prefix: &str, value: &str) -> Option<Vec<(String, String)>> 
     };
     if end.contains('/') || (start.is_empty() && end.is_empty()) {
         return None;
+    }
+    // Biber expands the unspecified digits of a first side and ignores the second.
+    if let Some(parts) = parse_edtf_side(start, true)
+        .filter(|parts| parts.iter().any(|(name, _)| *name == "dateunspecified"))
+    {
+        push_side(&mut fields, "", parts);
+        return Some(fields);
     }
     let start_empty_or_open = start.is_empty() || start == "..";
     if start.is_empty() {
@@ -4584,6 +4598,29 @@ mod tests {
             }
         }
         assert!(!bbl.contains(r"\field{eventmonth}"));
+    }
+
+    /// R17L-15: the expected fields are what Biber 2.19 writes.
+    #[test]
+    fn a_range_that_starts_with_unspecified_digits_follows_biber() {
+        let decade = "year=1990 dateera=ce endyear=1999 enddateera=ce dateunspecified=yearindecade";
+        for (date, expected) in [
+            ("199X/2020", decade),
+            ("199X/", decade),
+            ("199X/..", decade),
+            ("199X/199X", decade),
+            ("19XX/", "year=1900 dateera=ce endyear=1999 enddateera=ce dateunspecified=yearincentury"),
+            ("1999-XX/", "year=1999 dateera=ce month=1 endyear=1999 endmonth=12 enddateera=ce dateunspecified=monthinyear"),
+            ("1999-01-XX/", "year=1999 dateera=ce month=1 day=1 endyear=1999 endmonth=1 endday=31 enddateera=ce dateunspecified=dayinmonth"),
+            ("1999-XX-XX/2001", "year=1999 dateera=ce month=1 day=1 endyear=1999 endmonth=12 endday=31 enddateera=ce dateunspecified=dayinyear"),
+            // A second side is not expanded, and Biber drops it.
+            ("1999/200X", "year=1999 dateera=ce"),
+        ] {
+            let fields = parse_date_field("", date).unwrap_or_default();
+            let fields = fields.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>();
+            assert_eq!(fields.join(" "), expected, "{date}");
+        }
+        assert!(parse_date_field("", "199X/2020/2021").is_none());
     }
 
     #[test]

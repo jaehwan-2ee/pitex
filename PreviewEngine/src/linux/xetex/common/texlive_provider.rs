@@ -618,6 +618,11 @@ pub unsafe fn texlive_user_file_before_cwd(name: &std::ffi::CStr, extension: Opt
     })?;
     std::ffi::CString::new(std::os::unix::ffi::OsStringExt::into_vec(found.into_os_string())).ok()
 }
+/// Whether the search path for `name` includes the working folder.
+pub unsafe fn texlive_searches_cwd(name: &str) -> bool {
+    !list_texlive_files()
+        || (*(&raw const user_trees)).as_ref().is_none_or(|trees| trees.searches_cwd(name.as_bytes()))
+}
 /// The path of `name` in any TeX tree, in kpathsea's order.
 pub unsafe fn texlive_search(name: &std::ffi::CStr) -> Option<std::ffi::CString> {
     texlive_user_file(name, None).or_else(|| {
