@@ -14,6 +14,8 @@
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
+!include "TextFunc.nsh"
+!include "WordFunc.nsh"
 
 !ifndef VERSION
   !define VERSION "0.0.0"
@@ -93,6 +95,33 @@ Section "Install"
     ${EndIf}
   ${EndIf}
   installChecked:
+  ; File /r stops at the first file another program holds and leaves the ones
+  ; before it already new, so refuse before the first one is replaced.
+  ${If} ${FileExists} "$INSTDIR\installed-files.txt"
+    FileOpen $0 "$INSTDIR\installed-files.txt" r
+    ${Do}
+      ClearErrors
+      FileRead $0 $1
+      ${If} ${Errors}
+        ${ExitDo}
+      ${EndIf}
+      ${TrimNewLines} "$1" $1
+      ; FileOpen drops a `/` from the name and would create another file.
+      ${WordReplace} "$1" "/" "\" "+" $1
+      ${If} ${FileExists} "$INSTDIR\$1"
+        ; As File /r does, or a read-only file looks like a held one.
+        SetFileAttributes "$INSTDIR\$1" NORMAL
+        FileOpen $2 "$INSTDIR\$1" a
+        ${If} ${Errors}
+          MessageBox MB_ICONSTOP "Another program is using $INSTDIR\$1. Close it before installing ${NAME}." /SD IDOK
+          SetErrorLevel 1
+          Quit
+        ${EndIf}
+        FileClose $2
+      ${EndIf}
+    ${Loop}
+    FileClose $0
+  ${EndIf}
   ; Snapshot the previous release's file list before extraction so we only
   ; prune obsolete files and empty directories after File /r succeeds; a failed
   ; extraction then leaves the prior install intact.
@@ -206,10 +235,15 @@ Section "Uninstall"
   ; folder only once it is empty (R9W-16).
   Delete "$INSTDIR\uninstall.exe"
   !include "uninstall-files.nsh"
-  Delete "$SMPROGRAMS\${NAME}\${NAME}.lnk"
-  Delete "$SMPROGRAMS\${NAME}\Uninstall ${NAME}.lnk"
-  RMDir "$SMPROGRAMS\${NAME}"
-  Delete "$DESKTOP\${NAME}.lnk"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${REGKEY}"
-  DeleteRegKey HKCU "Software\${REGKEY}"
+  ; A later install in another folder owns the shortcuts and both keys.
+  ReadRegStr $0 HKCU "Software\${REGKEY}" "InstallDir"
+  ${If} $0 == $INSTDIR
+  ${OrIfNot} ${FileExists} "$0\bin\${BINARY}"
+    Delete "$SMPROGRAMS\${NAME}\${NAME}.lnk"
+    Delete "$SMPROGRAMS\${NAME}\Uninstall ${NAME}.lnk"
+    RMDir "$SMPROGRAMS\${NAME}"
+    Delete "$DESKTOP\${NAME}.lnk"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${REGKEY}"
+    DeleteRegKey HKCU "Software\${REGKEY}"
+  ${EndIf}
 SectionEnd
