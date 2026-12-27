@@ -471,6 +471,7 @@ fn remote_scripts_are_valid_single_line_sh() {
         remote_scripts::probe(),
         remote_scripts::commit_upload(),
         remote_scripts::tar_out(),
+        remote_scripts::tar_existing_out(),
         remote_scripts::list_directory(),
         remote_scripts::login_exec(),
         remote_scripts::make_directories(),
@@ -4318,6 +4319,52 @@ fn r15l_19_fetch_rejects_unreadable_output_but_skips_absent_output() {
         .fetch(&["main.pdf".to_string(), "absent.aux".to_string()])
         .unwrap();
     assert_eq!(fetched, ["main.pdf"]);
+}
+
+/// R16W-02: BSD tar exits 1 for an absent file where GNU tar exits 2. An
+/// absent optional output never reaches `tar`, so neither can fail a build,
+/// while an error of a present file still does.
+#[cfg(unix)]
+#[test]
+fn r16w_02_fetch_skips_absent_outputs_whatever_tar_the_device_has() {
+    let directory = TempDir::new("r16w-02-bsd-tar");
+    let remote = directory.join("remote");
+    write(&remote.join("paper/main.pdf"), "%PDF-1.7");
+    write(&remote.join("paper/a b.log"), "log");
+    let bin = directory.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let real = ["/usr/bin/tar", "/bin/tar"].into_iter().find(|p| Path::new(p).exists()).unwrap();
+    write_test_executable(
+        &bin.join("tar"),
+        &format!("#!/bin/sh\n{real} \"$@\"; s=$?; [ $s = 2 ] && exit 1; [ -e \"${{0%/*}}/torn\" ] && exit 1; exit $s\n"),
+        0o700,
+    );
+    let executable = directory.join("ssh-bsd");
+    write_test_executable(
+        &executable,
+        &format!(
+            "#!/bin/sh\nPATH={}:$PATH; export PATH\nfor argument do command=$argument; done\nexec /bin/sh -c \"exec $command\"\n",
+            SshClient::quote(bin.to_str().unwrap())
+        ),
+        0o700,
+    );
+    let mut client = local_shell_client(&directory);
+    client.ssh_executable = executable;
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror, client, None);
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+    let (mut fetched, _) = sync.fetch(&names(&["paper/main.pdf", "paper/main.idx", "paper/a b.log"])).unwrap();
+    fetched.sort();
+    assert_eq!(fetched, ["paper/a b.log", "paper/main.pdf"]);
+    assert!(sync.fetch(&names(&["paper/main.idx"])).unwrap().0.is_empty(), "nothing to fetch is no error");
+    // A file that changes while tar reads it: exit 1 stays an error.
+    write(&bin.join("torn"), "");
+    sync.fetch(&names(&["paper/main.pdf", "paper/main.idx"])).unwrap_err();
 }
 
 /// R15L-25: an unmanifested unreadable remote file is reported in

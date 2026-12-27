@@ -2439,6 +2439,13 @@ pub mod remote_scripts {
         r#"cd -- "$1" || exit 3; tar -cf - --null -T -"#.to_string()
     }
 
+    /// A tar of the newline-separated relative paths on stdin that exist, so
+    /// an absent optional file never hides or imitates a real `tar` error
+    /// (GNU tar exits 2 for one, BSD tar 1). Empty when none exist.
+    pub fn tar_existing_out() -> String {
+        r#"cd -- "$1" || exit 3; t=$(mktemp) || exit 4; trap 'rm -f -- "$t"' EXIT; any=0; while IFS= read -r p; do [ -n "$p" ] || continue; if [ -e "$p" ] || [ -L "$p" ]; then printf '%s\000' "$p" >> "$t"; any=1; fi; done; [ "$any" = 1 ] || exit 0; tar -cf - --null -T - < "$t""#.to_string()
+    }
+
     /// `pwd -P`, then `D/name` / `F/name` for each visible entry of $1
     /// (empty = home).
     pub fn list_directory() -> String {
@@ -3906,7 +3913,7 @@ impl RemoteSync {
     /// entry on either the local mirror or the device) and mirrors it locally
     /// with an updated manifest entry.
     pub fn create_file(&self, path: &str) -> Result<(), SshError> {
-        self.validate_workspace_path(path)?;
+        self.validate_destination(path)?;
         let mut inner = lock(&self.inner);
         if self.contained_url(path, false).is_some_and(|local| item_exists(&local)) {
             return Err(SshError::Remote {
@@ -3954,7 +3961,7 @@ impl RemoteSync {
     /// local entry or non-directory remote entry; adopting an existing real
     /// remote directory that is not yet in the mirror) and mirrors it locally.
     pub fn create_directory(&self, path: &str) -> Result<(), SshError> {
-        self.validate_workspace_path(path)?;
+        self.validate_destination(path)?;
         if self.contained_url(path, false).is_some_and(|local| item_exists(&local)) {
             return Err(SshError::Remote {
                 status: 17,
@@ -3968,7 +3975,7 @@ impl RemoteSync {
     /// a real folder already there): a folder copied in here, even an empty
     /// one, reaches the device, which uploading its files alone would miss.
     pub fn push_directory(&self, path: &str) -> Result<(), SshError> {
-        self.validate_workspace_path(path)?;
+        self.validate_destination(path)?;
         let mut inner = lock(&self.inner);
         let script = format!(
             "cd -- \"$1\" || exit 3; {ancestry}; p=$2; \
@@ -4006,7 +4013,7 @@ impl RemoteSync {
         let local_trash = replace;
         let replace = local_trash.is_some();
         self.validate_workspace_path(from)?;
-        self.validate_workspace_path(to)?;
+        self.validate_destination(to)?;
         // A destination holding the source would go to the Trash with it.
         if from == to || is_descendant_rel(to, from) || is_descendant_rel(from, to) {
             return Err(SshError::Remote {
@@ -4101,7 +4108,7 @@ impl RemoteSync {
     /// existing destination) and mirrors the copy locally.
     pub fn duplicate_entry(&self, from: &str, to: &str) -> Result<(), SshError> {
         self.validate_workspace_path(from)?;
-        self.validate_workspace_path(to)?;
+        self.validate_destination(to)?;
         if from == to || is_descendant_rel(to, from) {
             return Err(SshError::Remote {
                 status: -1,
@@ -4344,6 +4351,21 @@ impl RemoteSync {
         argv.push(target_host);
         argv.push(remote_login_command(&target));
         format_local_shell_command(&argv, shell)
+    }
+
+    /// `validate_workspace_path` for a name about to be created: a further
+    /// spelling of a name Windows cannot tell apart would never sync. Trash
+    /// and Rename must still reach the clashing names to resolve them.
+    fn validate_destination(&self, path: &str) -> Result<(), SshError> {
+        self.validate_workspace_path(path)?;
+        #[cfg(windows)]
+        if is_clashing_path(&lock(&self.inner).clashing, path) {
+            return Err(SshError::Remote {
+                status: -1,
+                message: format!("{path} differs only in letter case from another remote file; Windows can't hold both."),
+            });
+        }
+        Ok(())
     }
 
     fn validate_workspace_path(&self, path: &str) -> Result<(), SshError> {
@@ -4682,52 +4704,38 @@ impl RemoteSync {
     // ── Transfers ──
 
     fn download(&self, paths: &[String], allow_missing: bool) -> Result<HashMap<String, StagedFile>, SshError> {
-        let (staged, result, _) = self.download_raw(paths)?;
-        if !allow_missing && result.status != 0 {
-            return Err(SshError::Remote {
-                status: result.status,
-                message: SshClient::reason(&result.stderr_text())
-                    .unwrap_or_else(|| "Download failed.".to_string()),
-            });
+        let (staged, result) = self.download_raw(paths, false)?;
+        if !allow_missing {
+            Self::check_download(&result)?;
         }
         Ok(staged)
     }
 
-    /// R15L-19: `fetch()` tolerates genuinely absent optional build outputs
-    /// (e.g. `absent.aux`), but must reject torn archives (`tar` exit 1),
-    /// empty/full-count non-zero exits, or unreadable existing outputs.
+    /// R15L-19, R16W-02: an absent optional build output (`main.idx`) is
+    /// left out on the device, so any `tar` error is a real one: a torn
+    /// archive or an output that cannot be read.
     fn download_for_fetch(&self, paths: &[String]) -> Result<HashMap<String, StagedFile>, SshError> {
-        let (staged, result, unique_paths) = self.download_raw(paths)?;
-        if result.status != 0 {
-            let mut fail = result.status == 1
-                || staged.is_empty()
-                || staged.len() == unique_paths.len();
-            if !fail {
-                let missing: Vec<String> = unique_paths
-                    .iter()
-                    .filter(|p| !staged.contains_key(*p))
-                    .cloned()
-                    .collect();
-                let states = self.probe(&missing)?;
-                fail = missing
-                    .iter()
-                    .any(|p| !matches!(states.get(p), Some(RemoteFileState::Absent)));
-            }
-            if fail {
-                return Err(SshError::Remote {
-                    status: result.status,
-                    message: SshClient::reason(&result.stderr_text())
-                        .unwrap_or_else(|| "Download failed.".to_string()),
-                });
-            }
-        }
+        let (staged, result) = self.download_raw(paths, true)?;
+        Self::check_download(&result)?;
         Ok(staged)
+    }
+
+    fn check_download(result: &SshCommandResult) -> Result<(), SshError> {
+        if result.status == 0 {
+            return Ok(());
+        }
+        Err(SshError::Remote {
+            status: result.status,
+            message: SshClient::reason(&result.stderr_text())
+                .unwrap_or_else(|| "Download failed.".to_string()),
+        })
     }
 
     fn download_raw(
         &self,
         paths: &[String],
-    ) -> Result<(HashMap<String, StagedFile>, SshCommandResult, Vec<String>), SshError> {
+        only_existing: bool,
+    ) -> Result<(HashMap<String, StagedFile>, SshCommandResult), SshError> {
         let _ = std::fs::remove_dir_all(self.mirror.staging_dir());
         std::fs::create_dir_all(self.mirror.staging_dir()).map_err(remote_io)?;
         std::fs::create_dir_all(self.mirror.work_dir()).map_err(remote_io)?;
@@ -4740,15 +4748,26 @@ impl RemoteSync {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let list = unique_paths.join("\u{0}");
+        let (script, separator) = if only_existing {
+            (remote_scripts::tar_existing_out(), "\n")
+        } else {
+            (remote_scripts::tar_out(), "\u{0}")
+        };
+        let mut list = unique_paths.join(separator);
+        if only_existing {
+            list.push('\n'); // `read` drops a last line without one
+        }
         let result = self.client.run(
-            &remote_scripts::tar_out(),
+            &script,
             &[self.remote_root().to_string()],
             Some(list.as_bytes()),
             Some(&archive),
         )?;
         let size = std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
         if size == 0 {
+            if only_existing && result.status == 0 {
+                return Ok((HashMap::new(), result));
+            }
             return Err(SshError::Remote {
                 status: result.status,
                 message: SshClient::reason(&result.stderr_text())
@@ -4774,7 +4793,7 @@ impl RemoteSync {
                 staged.insert(path.clone(), StagedFile { url, hash });
             }
         }
-        Ok((staged, result, unique_paths))
+        Ok((staged, result))
     }
 
     /// Uploads snapshots of `paths`; on the device each replaces the remote
@@ -6049,6 +6068,31 @@ mod windows_tests {
         let mirror = RemoteMirror::prepare(project, store.path()).unwrap();
         let client = SshClient::new(mirror.project.connection.clone());
         (store, RemoteSync::new(mirror, client, None))
+    }
+
+    /// R16W-06, R16W-03: no further spelling of two names the device tells
+    /// apart is created, Trash and Rename still reach both, and an edit of
+    /// one is reported as left out, never as uploaded.
+    #[test]
+    fn r16w_06_a_third_spelling_is_refused_before_the_device_is_asked() {
+        let (_store, mut sync) = mirror("r16w06-spelling");
+        sync.client.ssh_executable = sync.mirror.directory.join("no-such-ssh.exe");
+        std::fs::create_dir_all(sync.mirror.root()).unwrap();
+        std::fs::write(sync.mirror.root().join("main.tex"), "edited").unwrap();
+        lock(&sync.inner).clashing = ["Main.tex", "main.tex"].map(String::from).into();
+        let refused = |result: Result<(), SshError>| result.unwrap_err().to_string().contains("letter case");
+        assert!(refused(sync.create_file("MAIN.tex")));
+        assert!(refused(sync.create_directory("MAIN.tex")));
+        assert!(refused(sync.push_directory("MAIN.tex")));
+        assert!(refused(sync.move_entry("other.tex", "MAIN.tex", None)));
+        assert!(refused(sync.duplicate_entry("other.tex", "MAIN.tex")));
+        // Renaming one of the two away gets as far as the device.
+        assert!(!refused(sync.move_entry("main.tex", "chapter.tex", None)));
+        assert!(sync.validate_workspace_path("main.tex").is_ok());
+
+        let report = sync.push().unwrap();
+        assert_eq!(report.failed, ["main.tex"]);
+        assert!(report.uploaded.is_empty() && report.conflicts.is_empty());
     }
 
     #[test]
