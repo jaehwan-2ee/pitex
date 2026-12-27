@@ -242,4 +242,24 @@ final class CompletionContextTests: XCTestCase {
         assertArgument("\\documentclass[11pt]{ams", .documentClass, "ams", 21, ["amsart", "amsbook", "amsproc"])
         XCTAssertEqual(argument("\\documentclass{art").names, ["article"])
     }
+
+    /// R16M-13: a closed `{…}` group before the caret and a `%` comment after it do not hide the
+    /// key group; text after a citation is still no citation.
+    func testCitationGroupCaretSkipsClosedGroupsAndComments() {
+        func inserted(_ source: String, at marker: String) -> String? {
+            let units = source as NSString
+            return CompletionContextDetector.citationGroupCaret(in: source, caretUTF16Offset: units.range(of: marker).location)
+                .map { units.replacingCharacters(in: NSRange(location: $0, length: 0), with: ",new") }
+        }
+        for source in [
+            #"\cite[\emph{see} p. 2]{old}"#,
+            #"\cite[{see [1]} p. 2]{old}"#,
+            "\\cite[see p. 2]% note\n{old}",
+            "\\cite[see p. 2 % old ]{draft}\n]{old}",
+        ] {
+            XCTAssertEqual(inserted(source, at: "p. 2"), source.replacingOccurrences(of: "{old}", with: "{old,new}"), source)
+        }
+        XCTAssertNil(inserted(#"\cite[see]{old} p. 2"#, at: "p. 2"))
+        XCTAssertNil(inserted(#"\footnote{\cite{old} p. 2}"#, at: "p. 2"))
+    }
 }

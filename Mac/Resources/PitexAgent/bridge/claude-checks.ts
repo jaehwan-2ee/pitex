@@ -2606,3 +2606,70 @@ test("R15M-38: set_mode restores previous mode when CLI rejects setPermissionMod
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("R16M-14: a mode request rejected after New Chat, or after a later pick, leaves the current mode alone", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-r16m14-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const base = scriptedQuery(opened, "record");
+  const sent: [number, string][] = [];
+  const held: ((error: Error) => void)[] = [];
+  const adapter = new ClaudeAdapter({
+    query: (args) => {
+      const handle = base(args);
+      const chat = opened.length;
+      handle.setPermissionMode = async (mode: string) => {
+        sent.push([chat, mode]);
+        if (mode === "plan") await new Promise((_, reject) => held.push(reject));
+      };
+      return handle;
+    },
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const collected = collect();
+  const command = (type: string, id: string, modeId?: string) => adapter.handleCommand({ type, id, modeId }, collected.host);
+  const answered = (id: string) => collected.responses.find((item) => item.id === id);
+  const mode = async (id: string) => {
+    await command("get_state", id);
+    return (answered(id)?.data as { mode: { id: string } }).mode.id;
+  };
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await command("set_mode", "edits", "acceptEdits");
+    assert.equal(answered("edits")?.success, true);
+
+    // A later pick in the same chat stands.
+    const early = command("set_mode", "early", "plan");
+    await command("set_mode", "later", "default");
+    held.shift()!(new Error("rejected"));
+    await early;
+    assert.equal(answered("early")?.success, false);
+    assert.equal(await mode("s1"), "default");
+
+    // The old chat's late rejection does not bring its mode into the new one.
+    await command("set_mode", "edits2", "acceptEdits");
+    const late = command("set_mode", "late", "plan");
+    await command("new_session", "new");
+    assert.equal(answered("new")?.success, true);
+    const chat = opened.length;
+    held.shift()!(new Error("query closed"));
+    await late;
+    assert.equal(answered("late")?.success, false);
+    assert.equal(await mode("s2"), "default");
+    assert.deepEqual(sent.filter(([index, id]) => index === chat && id === "acceptEdits"), []);
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R16M-18: a picked label goes back to Claude as offered, hidden characters included", () => {
+  const label = "עברית\u200f 2026";
+  const input = { questions: [{ header: "Edition", question: "Which edition?", multiSelect: true, options: [{ label: "English" }, { label }] }] };
+  const card = claudeApprovalEvent("q", "AskUserQuestion", input, {}) as { questions: { options: { label: string }[] }[] };
+  const shown = card.questions[0].options[1].label;
+  assert.notEqual(shown, label, "the card writes the mark out");
+  assert.deepEqual(claudeAnswers(input, { "0": [shown, "English"] }), { "Which edition?": `${label}, English` });
+  assert.deepEqual(claudeAnswers(input, { "0": " my own " }), { "Which edition?": "my own" });
+});

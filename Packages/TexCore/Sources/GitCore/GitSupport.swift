@@ -544,23 +544,7 @@ public enum GitSupport {
     /// Reads in-progress head refs directly from `.git` for standard local repos
     /// without spawning a subprocess. Returns `nil` for non-standard layouts.
     public static func readLocalInProgressHeads(in root: String) -> [String: String]? {
-        guard ProcessInfo.processInfo.environment["GIT_DIR"] == nil else { return nil }
-        let dotGit = (root as NSString).appendingPathComponent(".git")
-        var info = stat()
-        guard lstat(dotGit, &info) == 0 else { return nil }
-        let gitDir: String
-        if info.st_mode & S_IFMT == S_IFDIR {
-            gitDir = dotGit
-        } else if info.st_mode & S_IFMT == S_IFREG,
-                  let text = try? String(contentsOfFile: dotGit, encoding: .utf8),
-                  let firstLine = text.split(whereSeparator: \.isNewline).first,
-                  firstLine.hasPrefix("gitdir:") {
-            let raw = firstLine.dropFirst(7).trimmingCharacters(in: .whitespaces)
-            guard !raw.isEmpty else { return nil }
-            gitDir = raw.hasPrefix("/") ? raw : (root as NSString).appendingPathComponent(raw)
-        } else {
-            return nil
-        }
+        guard ProcessInfo.processInfo.environment["GIT_DIR"] == nil, let gitDir = gitDirectory(of: root) else { return nil }
         var heads: [String: String] = [:]
         for ref in inProgressHeadRefs {
             let refPath = (gitDir as NSString).appendingPathComponent(ref)
@@ -580,6 +564,35 @@ public enum GitSupport {
             heads[ref] = oid
         }
         return heads
+    }
+
+    private static func gitDirectory(of root: String) -> String? {
+        let dotGit = (root as NSString).appendingPathComponent(".git")
+        var info = stat()
+        guard lstat(dotGit, &info) == 0 else { return nil }
+        if info.st_mode & S_IFMT == S_IFDIR { return dotGit }
+        guard info.st_mode & S_IFMT == S_IFREG,
+              let text = try? String(contentsOfFile: dotGit, encoding: .utf8),
+              let firstLine = text.split(whereSeparator: \.isNewline).first,
+              firstLine.hasPrefix("gitdir:") else { return nil }
+        let raw = firstLine.dropFirst(7).trimmingCharacters(in: .whitespaces)
+        guard !raw.isEmpty else { return nil }
+        return raw.hasPrefix("/") ? raw : (root as NSString).appendingPathComponent(raw)
+    }
+
+    /// The commit checked out in the submodule at `path`: HEAD, or the loose or packed branch it
+    /// names. A linked worktree keeps its branches in the common directory. Empty for a plain folder.
+    private static func checkedOutHead(in path: String) -> String {
+        func read(_ file: String) -> String? {
+            (try? String(contentsOfFile: file, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let gitDir = gitDirectory(of: path), let head = read(gitDir + "/HEAD") else { return "" }
+        guard head.hasPrefix("ref: ") else { return head }
+        let ref = head.dropFirst(5)
+        let common = read(gitDir + "/commondir").map { $0.hasPrefix("/") ? $0 : gitDir + "/" + $0 } ?? gitDir
+        if let loose = read(common + "/" + ref) { return loose }
+        let packed = read(common + "/packed-refs")?.split(whereSeparator: \.isNewline).first { $0.hasSuffix(" " + ref) }
+        return packed.map { String($0.prefix { $0 != " " }) } ?? ""
     }
 
     public static func readInProgressHeads(
@@ -659,7 +672,7 @@ public enum GitSupport {
                     mixString("S:changed\0")
                     continue
                 }
-                mixString("F:\(openInfo.st_size):")
+                mixString("F:\(openInfo.st_mode & S_IXUSR != 0 ? 755 : 644):\(openInfo.st_size):")
                 var chunk = [UInt8](repeating: 0, count: 65_536)
                 while true {
                     let count = chunk.withUnsafeMutableBytes { buf in
@@ -676,7 +689,7 @@ public enum GitSupport {
                 }
                 mixString("\0")
             case S_IFDIR:
-                mixString("D\0")
+                mixString("D:\(checkedOutHead(in: fullPath))\0")
             default:
                 mixString("S:\(info.st_mode & S_IFMT):\(info.st_dev):\(info.st_ino)\0")
             }
@@ -903,13 +916,15 @@ public enum GitSupport {
     }
     /// Snapshots remote worktree entries via a one-shot git alias that checks
     /// `[ -L ]` + `readlink` before `git hash-object` so broken symlinks,
-    /// directory symlinks, and FIFOs never fail or block.
+    /// directory symlinks, and FIFOs never fail or block. The mode is the owner's
+    /// execute bit, the one git records; `[ -x ]` would ask about the login instead.
     public static func remoteSnapshotArgs(_ files: [String]) -> [String] {
         let alias =
             #"alias.pitex-snapshot=!f() { shift; for p in "$@"; do q=$p; case $p in -*) q="./$p" ;; esac; "#
             + #"if [ -L "$q" ]; then t=$(readlink "$q" 2>/dev/null && printf x) || exit 4; printf 'L:%s\0' "${t%x}"; "#
-            + #"elif [ -f "$q" ]; then h=$(git hash-object --no-filters -- "$p") || exit 5; printf 'F:%s\0' "$h"; "#
-            + #"elif [ -d "$q" ]; then printf 'D\0'; "#
+            + #"elif [ -f "$q" ]; then h=$(git hash-object --no-filters -- "$p") || exit 5; case $(ls -ld -- "$q") in ???[xs]*) m=755 ;; *) m=644 ;; esac; printf 'F:%s:%s\0' "$m" "$h"; "#
+            // git exports GIT_DIR to an alias in a linked worktree, which would name this repository.
+            + #"elif [ -d "$q" ]; then printf 'D:%s\0' "$(unset GIT_DIR GIT_WORK_TREE; git -C "$q" rev-parse -q --verify HEAD 2>/dev/null)"; "#
             + #"elif [ -e "$q" ]; then printf 'S\0'; "#
             + #"else exit 6; fi; done; }; f"#
         // `--` first: git treats an alias's first argument `--help` as a help request.

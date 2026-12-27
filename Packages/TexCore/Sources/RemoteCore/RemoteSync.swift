@@ -1185,6 +1185,15 @@ public actor RemoteSync {
                 // name leaves a stale local regular file blocking its parent.
                 // Remove it only when the manifest proves it is untouched here.
                 removeUntouchedBlockingAncestors(of: path, report: &report)
+                if local[path] == nil, let url = containedURL(path, create: false) {
+                    // No hash here can also be a file this Mac may not read: keep it.
+                    if isRegularFile(url) {
+                        conflicts[path] = .file(file.hash)
+                        continue
+                    }
+                    // The device has a file where a synced folder was.
+                    if Self.entryType(url) == S_IFDIR { removeUntouchedFolder(path, known: previousDirectories, report: &report) }
+                }
                 do { try place(file.url, at: path, hash: file.hash) } catch { failed.append(path); continue }
                 if folds { placedFolded.insert(path.lowercased()) }
                 manifest[path] = file.hash
@@ -1435,7 +1444,17 @@ public actor RemoteSync {
         var fetched: [String: FileIdentity] = [:]
         try await commitLocally {
             for path in safe {
-                guard let file = staged[path] else { continue }
+                guard let file = staged[path] else {
+                    // TeX deletes a companion it no longer writes. A copy left here would map
+                    // the new PDF with the old one's lines. The manifest keeps it for the next
+                    // pull, so one that a failed build's rollback puts back is not uploaded.
+                    if path.hasSuffix(".synctex") || path.hasSuffix(".synctex.gz"),
+                       let url = containedURL(path, create: false), isRegularFile(url) {
+                        unlink(url.path)
+                        localCache[path] = nil
+                    }
+                    continue
+                }
                 // Export compares the build's recorder with sources dated by this Mac's clock, not the device's.
                 if path.hasSuffix(".fls") { try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.url.path) }
                 // Excluded outputs (`.pitex-live/…`) are mirrored and
@@ -2332,6 +2351,18 @@ public actor RemoteSync {
         conflicts[path] = nil
         report.deleted.append(path)
         return true
+    }
+
+    /// Clears the synced files below `path` that are untouched here, then its
+    /// folders; rmdir(2) leaves one that holds anything else.
+    private func removeUntouchedFolder(_ path: String, known directories: [String], report: inout SyncReport) {
+        for file in manifest.keys.filter({ $0.hasPrefix(path + "/") }) {
+            guard let url = containedURL(file, create: false), isRegularFile(url) else { continue }
+            _ = removeUntouchedSyncedFile(file, at: url, report: &report)
+        }
+        for directory in directories.filter({ $0.hasPrefix(path + "/") }).sorted().reversed() + [path] {
+            if let url = containedURL(directory, create: false), rmdir(url.path) == 0 { report.removedDirectories.append(directory) }
+        }
     }
 
     private func removeUntouchedBlockingAncestors(of path: String, report: inout SyncReport) {

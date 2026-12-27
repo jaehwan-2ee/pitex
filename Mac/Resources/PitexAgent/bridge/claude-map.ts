@@ -398,7 +398,8 @@ export function claudeAnswers(input: Json, answers: unknown): Record<string, str
     const value = given[question.id];
     const parts = (Array.isArray(value) ? value : [value])
       .filter((part): part is string => typeof part === "string")
-      .map((part) => part.trim())
+      // The card shows a label with its hidden characters written out: answer with the label Claude offered.
+      .map((part) => question.options.find((option) => readableCard(option.label) === part)?.label ?? part.trim())
       .filter(Boolean);
     if (parts.length > 0) out[question.question] = parts.join(", ");
   }

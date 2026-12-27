@@ -83,18 +83,19 @@ public struct TeXRecorder: Sendable {
         pwd: String,
         suffixRelative: String
     ) -> Bool {
-        let relativePrefix = suffixRelative + "/"
-        let absolutePrefix = (pwd == "/" ? "" : pwd) + "/" + relativePrefix
-        return entries.contains { entry in
-            guard entry.isInput else { return false }
+        let below = (pwd == "/" ? "" : pwd) + "/"
+        let names = entries.lazy.filter(\.isInput).compactMap { entry -> Substring? in
             var path = entry.path
             if path.hasPrefix("/") {
-                return path.hasPrefix(absolutePrefix)
+                guard path.hasPrefix(below) else { return nil }
+                path = path.dropFirst(below.count)
             }
-            while path.hasPrefix("./") {
-                path = path.dropFirst(2)
-            }
-            return path.hasPrefix(relativePrefix)
+            while path.hasPrefix("./") { path = path.dropFirst(2) }
+            return path
         }
+        let isNested = { (path: Substring) in path.hasPrefix(suffixRelative + "/") }
+        // `…/paper` is the main's folder or a project of that name. Only the main source,
+        // which TeX opens first after a preamble format, tells: `paper/chapter` can also be `paper/paper/chapter`.
+        return pwd.hasSuffix("/" + suffixRelative) ? names.first { !$0.hasSuffix(".fmt") }.map(isNested) ?? false : names.contains(where: isNested)
     }
 }

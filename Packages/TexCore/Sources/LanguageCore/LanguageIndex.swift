@@ -621,7 +621,11 @@ enum LanguageParser {
                     || ["include", "input", "subfile", "label", "bibitem", "begin", "bibliography", "addbibresource"]
                         .contains(command) else {
                 if inactive == nil, opensConditional(bytes, name: nameStart..<index) {
-                    let staticResult = staticConditional(bytes, command: command, after: index)
+                    // e-TeX's `\unless` turns the test around.
+                    var before = commandStart
+                    while before > 0, isWhitespace(bytes[before - 1]) { before -= 1 }
+                    let negated = text(bytes, max(0, before - 7), before) == "\\unless"
+                    let staticResult = negated ? nil : staticConditional(bytes, command: command, after: index)
                     if let staticResult, !staticResult.truth,
                        !readsInactive, let end = inactiveEnd(bytes, from: staticResult.bodyStart) {
                         if end > staticResult.bodyStart {
@@ -1004,6 +1008,12 @@ enum LanguageParser {
         cursor += 1
         guard let rhs = readInt() else { return nil }
         if cursor < bytes.count, bytes[cursor] == 35 { return nil } // `#1` macro parameter
+        if cursor < bytes.count, bytes[cursor] == 92 {
+            // TeX expands what follows a number: a macro there can add digits.
+            var end = cursor + 1
+            while end < bytes.count, isLetter(bytes[end]) { end += 1 }
+            guard ["relax", "else", "or", "fi"].contains(text(bytes, cursor + 1, end)) else { return nil }
+        }
         if cursor < bytes.count, bytes[cursor] == 32 || bytes[cursor] == 9 { cursor += 1 }
         let truth = op == 61 ? lhs == rhs : op == 60 ? lhs < rhs : lhs > rhs
         return (truth, cursor)

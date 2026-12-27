@@ -103,4 +103,21 @@ final class TeXSourceScanTests: XCTestCase {
         XCTAssertTrue(TeXSourceScan.verbatimEnvironments.contains("tcblisting"))
         XCTAssertTrue(TeXSourceScan.verbatimEnvironments.contains("luacode"))
     }
+
+    /// R16M-06: listings, fancyvrb, minted and filecontents print `\end {name}`; the verbatim
+    /// package and tcolorbox end there.
+    func testASpacedEndClosesOnlyTheEnvironmentsThatReadIt() throws {
+        for (name, spaced) in [
+            ("verbatim", true), ("verbatim*", true), ("comment", true), ("tcblisting", true), ("mybox", true),
+            ("lstlisting", false), ("Verbatim", false), ("BVerbatim*", false), ("minted", false), ("filecontents*", false),
+        ] {
+            let text = "a\n\\end {\(name)}\nb\n\\end{\(name)}\nc"
+            let found = try XCTUnwrap(TeXSourceScan.verbatimEnd(Array(text.utf8), name: name, from: 0), name)
+            let end = spaced ? "\\end {\(name)}" : "\\end{\(name)}"
+            XCTAssertEqual(String(decoding: Array(text.utf8)[found], as: UTF8.self), end)
+        }
+        let source = "\\begin{lstlisting}\n\\end {lstlisting}\n\\ref{a} 100%\n\\end{lstlisting}\n\\label{a}\\ref{a}\n"
+        let renamed = ProjectLanguageIndex.renameLabel(in: source, from: "a", to: "b")
+        XCTAssertEqual(renamed.text, source.replacingOccurrences(of: "\\label{a}\\ref{a}", with: "\\label{b}\\ref{b}"))
+    }
 }

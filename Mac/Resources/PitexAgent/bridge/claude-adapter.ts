@@ -1059,12 +1059,13 @@ export class ClaudeAdapter implements CliAdapter {
     if (keep < 1) throw new Error("Pick a message after the first one to fork from.");
     const sessions = this.deps.sessions ?? (await defaultSessions());
     if (!sessions.forkSession) throw new Error("This Claude Code SDK cannot fork conversations.");
-    const cut = claudeTurnCut(await this.savedRows(command.turns), keep);
+    const rows = await this.savedRows(command.turns);
+    const cut = claudeTurnCut(rows, keep);
     if (!cut.keepUuid || !this.sessionId) throw new Error("Claude Code has no saved message to fork from.");
     const { sessionId: forked } = await sessions.forkSession(this.sessionId, { dir: this.cwd, upToMessageId: cut.keepUuid });
     const sessionPath = joinSession(this.sessionDir, `claude-${forked}.jsonl`);
     writeMirror(sessionPath, keepTurnsOf(this.stream.transcript, keep), this.cwd);
-    rememberSession(this.sessionDir, sessionPath, forked, this.modelId ?? undefined, this.mode, this.stream.todos);
+    rememberSession(this.sessionDir, sessionPath, forked, this.modelId ?? undefined, this.mode, replayClaudeMessages(rowsThrough(rows, cut.keepUuid)).todos);
     await this.openSession(sessionPath, forked);
     host.respond("fork_session", true, { sessionPath }, undefined, command.id);
   }
@@ -1079,7 +1080,8 @@ export class ClaudeAdapter implements CliAdapter {
     const conversation = command.conversation === true && command.dryRun !== true;
     const files = command.files === true;
     if (!conversation && !files) throw new Error("Choose what to rewind.");
-    const cut = claudeTurnCut(await this.savedRows(command.turns), keep);
+    const rows = await this.savedRows(command.turns);
+    const cut = claudeTurnCut(rows, keep);
     if (!cut.dropPromptUuid) throw new Error("Nothing comes after this message.");
     let filesChanged: string[] = [];
     if (files) {
@@ -1102,10 +1104,9 @@ export class ClaudeAdapter implements CliAdapter {
         this.sessionEpoch += 1;
         this.resumeAt = cut.keepUuid;
         const kept = keepTurnsOf(this.stream.transcript, keep);
-        const todos = this.stream.todos;
         this.stream = createClaudeStreamState();
         this.stream.transcript = kept;
-        this.stream.todos = todos;
+        this.stream.todos = replayClaudeMessages(rowsThrough(rows, cut.keepUuid)).todos;
         if (this.sessionPath) writeMirror(this.sessionPath, this.stream.transcript, this.cwd);
         this.persistedTranscript = this.stream.transcript.length;
         this.remember();
@@ -1144,12 +1145,14 @@ export class ClaudeAdapter implements CliAdapter {
       return;
     }
     const previous = this.mode;
+    const query = this.query;
     this.mode = command.modeId;
-    if (this.query?.setPermissionMode) {
+    if (query?.setPermissionMode) {
       try {
-        await this.query.setPermissionMode(command.modeId);
+        await query.setPermissionMode(command.modeId);
       } catch (error) {
-        this.mode = previous;
+        // Another conversation (its own CLI) or a later pick has set the mode since.
+        if (this.query === query && this.mode === command.modeId) this.mode = previous;
         throw error;
       }
     }
