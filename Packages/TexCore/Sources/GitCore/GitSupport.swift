@@ -585,7 +585,7 @@ public enum GitSupport {
     public static func readInProgressHeads(
         in root: String,
         isRemote: Bool,
-        run: (_ arguments: [String]) async -> GitCommandResult
+        run: @Sendable (_ arguments: [String]) async -> GitCommandResult
     ) async -> GitReadOutcome<[String: String]> {
         if !isRemote, let local = readLocalInProgressHeads(in: root) {
             return .ok(local)
@@ -689,7 +689,7 @@ public enum GitSupport {
         for status: GitStatus,
         in root: URL,
         isRemote: Bool,
-        run: (_ arguments: [String]) async -> GitCommandResult
+        run: @Sendable (_ arguments: [String]) async -> GitCommandResult
     ) async -> GitReadOutcome<String?> {
         guard !status.hasCommittableStagedChanges, status.hasCommittableChanges else { return .ok(nil) }
         if !isRemote {
