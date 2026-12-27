@@ -198,6 +198,9 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         if exists, faccessat(folder, name, W_OK, 0) != 0 {
             return .permissionFailure(path: reportedPath)
         }
+        // The mark that the file keeps counts too, or it could not be opened again.
+        let bytes = Self.fileBytes(text, marked: exists && hasByteOrderMark(named: name, in: folder))
+        guard bytes.count <= maxTextBytes else { return .interruptedWrite(path: reportedPath) }
         // Preserve inode identity for hard-linked files so sibling links stay in sync.
         if exists, existing.st_nlink > 1 {
             return saveInPlace(
@@ -236,7 +239,7 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
                 if exists {
                     copyPreservedMetadata(fromName: name, in: folder, to: descriptor, existingStat: existing)
                 }
-                try handle.write(contentsOf: Self.fileBytes(text, marked: exists && hasByteOrderMark(named: name, in: folder)))
+                try handle.write(contentsOf: bytes)
                 try handle.synchronize()
                 try handle.close()
             } catch {
@@ -305,35 +308,43 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
                 )
             }
 
-            guard lseek(descriptor, 0, SEEK_SET) == 0 else {
-                throw POSIXPersistenceError(code: errno)
-            }
             let bytes = Array(Self.fileBytes(text, marked: currentData.starts(with: DiskContentHash.byteOrderMark)))
-            var offset = 0
-            while offset < bytes.count {
-                let written = bytes.withUnsafeBytes { raw in
-                    systemWrite(descriptor, raw.baseAddress!.advanced(by: offset), bytes.count - offset)
-                }
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    throw POSIXPersistenceError(code: errno)
-                }
-                offset += written
-            }
-            guard ftruncate(descriptor, off_t(bytes.count)) == 0 else {
-                throw POSIXPersistenceError(code: errno)
-            }
-            if fsync(descriptor) != 0 {
-                let code = errno
-                #if canImport(Darwin)
-                if code != EINVAL && code != ENOTSUP { throw POSIXPersistenceError(code: code) }
-                #elseif canImport(Glibc)
-                if code != EINVAL && code != EOPNOTSUPP && code != EROFS { throw POSIXPersistenceError(code: code) }
-                #endif
+            do {
+                try Self.overwrite(descriptor, with: bytes)
+            } catch {
+                // A full disk must not leave the new text's start over the old text. The
+                // truncation frees what the new bytes took, so the old ones fit again.
+                _ = ftruncate(descriptor, off_t(currentData.count))
+                try? Self.overwrite(descriptor, with: Array(currentData))
+                throw error
             }
             return .saved(local)
         } catch {
             return saveFailure(error, path: reportedPath)
+        }
+    }
+
+    private static func overwrite(_ descriptor: Int32, with bytes: [UInt8]) throws {
+        guard lseek(descriptor, 0, SEEK_SET) == 0 else { throw POSIXPersistenceError(code: errno) }
+        var offset = 0
+        while offset < bytes.count {
+            let written = bytes.withUnsafeBytes { raw in
+                systemWrite(descriptor, raw.baseAddress!.advanced(by: offset), bytes.count - offset)
+            }
+            if written < 0 {
+                if errno == EINTR { continue }
+                throw POSIXPersistenceError(code: errno)
+            }
+            offset += written
+        }
+        guard ftruncate(descriptor, off_t(bytes.count)) == 0 else { throw POSIXPersistenceError(code: errno) }
+        if fsync(descriptor) != 0 {
+            let code = errno
+            #if canImport(Darwin)
+            if code != EINVAL && code != ENOTSUP { throw POSIXPersistenceError(code: code) }
+            #elseif canImport(Glibc)
+            if code != EINVAL && code != EOPNOTSUPP && code != EROFS { throw POSIXPersistenceError(code: code) }
+            #endif
         }
     }
 

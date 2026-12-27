@@ -1163,6 +1163,67 @@ final class DocumentSessionPersistenceTests: XCTestCase {
             initialText: initialText
         )
     }
+
+    /// R16M-01: an in-place write that fails partway (here at a file size limit) puts the old bytes back.
+    func testFailedInPlaceSaveRestoresTheOldBytes() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("main.tex")
+        let sibling = root.appendingPathComponent("link.tex")
+        let old = String(repeating: "a", count: 768)
+        try Data(old.utf8).write(to: url)
+        try FileManager.default.linkItem(at: url, to: sibling)
+
+        #if canImport(Glibc)
+        let fileSize = __rlimit_resource_t(RLIMIT_FSIZE.rawValue)
+        #else
+        let fileSize = RLIMIT_FSIZE
+        #endif
+        var saved = rlimit()
+        XCTAssertEqual(getrlimit(fileSize, &saved), 0)
+        let handler = signal(SIGXFSZ, SIG_IGN)
+        var small = saved
+        small.rlim_cur = 1024
+        XCTAssertEqual(setrlimit(fileSize, &small), 0)
+        let outcome = FoundationAtomicDocumentStore().save(
+            text: String(repeating: "b", count: 2048), to: url, expectedBaselineHash: .hashing(old)
+        )
+        XCTAssertEqual(setrlimit(fileSize, &saved), 0)
+        signal(SIGXFSZ, handler)
+
+        if case .saved = outcome { XCTFail("the write went past the limit") }
+        XCTAssertEqual(try Data(contentsOf: url), Data(old.utf8))
+        XCTAssertEqual(try Data(contentsOf: sibling), Data(old.utf8))
+        // The file is still the version the editor knows, so a retry is no conflict.
+        XCTAssertEqual(
+            FoundationAtomicDocumentStore().save(text: "new\n", to: url, expectedBaselineHash: .hashing(old)),
+            .saved(PersistedDocument(text: "new\n"))
+        )
+    }
+
+    /// R16M-16: the byte order mark that a file keeps counts toward the size that can be opened again.
+    func testSaveCountsTheKeptByteOrderMarkTowardTheLimit() throws {
+        let mark = Data(DiskContentHash.byteOrderMark)
+        for hardLinked in [false, true] {
+            let root = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let url = root.appendingPathComponent("big.tex")
+            try (mark + Data("small".utf8)).write(to: url)
+            if hardLinked { try FileManager.default.linkItem(at: url, to: root.appendingPathComponent("link.tex")) }
+
+            let store = FoundationAtomicDocumentStore(maxTextBytes: 10)
+            XCTAssertEqual(
+                store.save(text: "12345678", to: url, expectedBaselineHash: .hashing("small")),
+                .interruptedWrite(path: url.path)
+            )
+            XCTAssertEqual(try Data(contentsOf: url), mark + Data("small".utf8))
+            XCTAssertEqual(
+                store.save(text: "1234567", to: url, expectedBaselineHash: .hashing("small")),
+                .saved(PersistedDocument(text: "1234567"))
+            )
+            XCTAssertEqual(try Data(contentsOf: url).count, 10)
+        }
+    }
 }
 
 private final class ResultBox<T>: @unchecked Sendable {
