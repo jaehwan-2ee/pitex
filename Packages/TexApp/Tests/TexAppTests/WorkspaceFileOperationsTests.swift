@@ -1177,6 +1177,143 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertTrue(rootPlan.updates[0].updatedText.contains("\\includegraphics{chart}"))
     }
 
+    /// R16M-05, R16M-11: names inside an `\import`ed chapter are read from the import folder first and
+    /// beside the main source next. The folder follows a chapter that leaves it, with those names.
+    func testReferenceUpdaterReadsAnImportedChaptersNamesFromItsFolder() {
+        func plan(_ files: [String: String], _ from: String, _ to: String, main: String = "paper/main.tex") -> [String: String] {
+            let plan = TeXReferencePlan(
+                files: files, moves: [(from, to, false)], existingPaths: Set(files.keys),
+                buildRootDirectory: WorkspacePathRules.parentDirectory(of: main), buildSourcePath: main
+            )
+            XCTAssertNil(plan.unwritableNotice, "\(from) to \(to)")
+            return Dictionary(uniqueKeysWithValues: plan.updates.map { ($0.fileRelativePath, $0.updatedText) })
+        }
+        func main(_ body: String) -> String { "\\documentclass{article}\n\\begin{document}\n\(body)\n\\end{document}\n" }
+        let files = [
+            "paper/main.tex": main("\\import{../shared/}{ch}"),
+            "shared/ch.tex": "\\input{detail} \\includegraphics{plot}\n",
+            "shared/detail.tex": "Shared\n",
+            "shared/plot.pdf": "",
+        ]
+        var namesake = files
+        namesake["paper/detail.tex"] = "Unrelated\n"
+
+        // Rename a file the chapter reads, with and without a namesake beside the main source.
+        for files in [files, namesake] {
+            XCTAssertEqual(plan(files, "shared/detail.tex", "shared/renamed.tex"),
+                           ["shared/ch.tex": "\\input{renamed} \\includegraphics{plot}\n"])
+        }
+        XCTAssertEqual(plan(files, "shared/plot.pdf", "shared/figure.pdf"),
+                       ["shared/ch.tex": "\\input{detail} \\includegraphics{figure}\n"])
+        XCTAssertEqual(plan(namesake, "paper/detail.tex", "paper/renamed.tex"), [:])
+        // With no such file in the import folder, the one beside the main source is read.
+        var beside = namesake
+        beside["shared/detail.tex"] = nil
+        XCTAssertEqual(plan(beside, "paper/detail.tex", "paper/renamed.tex"),
+                       ["shared/ch.tex": "\\input{renamed} \\includegraphics{plot}\n"])
+
+        // The chapter leaves the folder: both arguments and its own names follow.
+        XCTAssertEqual(plan(namesake, "shared/ch.tex", "elsewhere/ch.tex"), [
+            "paper/main.tex": main("\\import{../elsewhere/}{ch}"),
+            "shared/ch.tex": "\\input{../shared/detail} \\includegraphics{../shared/plot}\n",
+        ])
+        // Below the folder, the folder stays, and so do the names.
+        XCTAssertEqual(plan(namesake, "shared/ch.tex", "shared/sub/ch.tex"),
+                       ["paper/main.tex": main("\\import{../shared/}{sub/ch}")])
+
+        // Two papers that read the chapter's names in different ways: nothing is edited, with a notice.
+        var two = namesake
+        two["other/main.tex"] = main("\\input{../shared/ch}")
+        two["other/detail.tex"] = "Other\n"
+        let disputed = TeXReferencePlan(
+            files: two, moves: [("shared/detail.tex", "shared/renamed.tex", false)], existingPaths: Set(two.keys),
+            buildRootDirectory: "paper", buildSourcePath: "paper/main.tex"
+        )
+        XCTAssertTrue(disputed.updates.isEmpty)
+        XCTAssertNotNil(disputed.unwritableNotice)
+    }
+
+    /// What the import folder does not cover, checked against pdfTeX.
+    func testReferenceUpdaterLimitsAnImportFolderToWhatLaTeXReadsThere() {
+        func plan(_ files: [String: String], _ from: String, _ to: String, caseInsensitive: Bool = false) -> (updates: [String: String], notice: String?) {
+            let plan = TeXReferencePlan(
+                files: files, moves: [(from, to, false)], existingPaths: Set(files.keys),
+                buildRootDirectory: "", buildSourcePath: "main.tex", caseInsensitive: caseInsensitive
+            )
+            return (Dictionary(uniqueKeysWithValues: plan.updates.map { ($0.fileRelativePath, $0.updatedText) }), plan.unwritableNotice)
+        }
+        func project(_ chapter: String, _ others: [String: String], main: String = "\\import{shared/}{ch}", preamble: String = "") -> [String: String] {
+            others.merging(["main.tex": "\\documentclass{article}\(preamble)\n\\begin{document}\n\(main)\n\\end{document}\n", "shared/ch.tex": chapter]) { $1 }
+        }
+
+        // BibTeX, pgfplots, csvsimple and fancyvrb read beside the main source only.
+        for (command, name) in [("\\bibliography{refs}", "refs.bib"), ("\\pgfplotstabletypeset{data.txt}", "data.txt"),
+                                ("\\csvautotabular{data.txt}", "data.txt"), ("\\VerbatimInput{data.txt}", "data.txt")] {
+            let files = project(command, [name: "", "shared/" + name: ""])
+            let new = (name as NSString).pathExtension == "bib" ? "new.bib" : "new.txt"
+            XCTAssertEqual(plan(files, "shared/" + name, "shared/" + new).updates, [:], command)
+            XCTAssertEqual(plan(files, name, new).updates.keys.sorted(), ["shared/ch.tex"], command)
+        }
+
+        // `\graphicspath` starts at the main source; one inside the chapter replaces the import folder.
+        func preamble(_ figure: String) -> [String: String] {
+            project("\\includegraphics{plot}", [figure: ""], preamble: "\\graphicspath{{figs/}}")
+        }
+        XCTAssertEqual(plan(preamble("figs/plot.pdf"), "figs/plot.pdf", "figs/new.pdf").updates, ["shared/ch.tex": "\\includegraphics{new}"])
+        XCTAssertEqual(plan(preamble("shared/figs/plot.pdf"), "shared/figs/plot.pdf", "shared/figs/new.pdf").updates, [:])
+        let own = project("\\graphicspath{{figs/}}\\includegraphics{plot}", ["figs/plot.pdf": "", "shared/plot.pdf": ""])
+        XCTAssertEqual(plan(own, "shared/plot.pdf", "shared/new.pdf").updates, [:])
+        XCTAssertEqual(plan(own, "figs/plot.pdf", "figs/new.pdf").updates,
+                       ["shared/ch.tex": "\\graphicspath{{figs/}}\\includegraphics{new}"])
+
+        // Two chapters of one folder share a file; when one leaves, they read its names in different ways.
+        let shared = project("\\input{detail}", ["shared/b.tex": "\\input{detail}", "shared/detail.tex": "\\input{deep}", "shared/deep.tex": ""],
+                             main: "\\import{shared/}{ch}\\import{shared/}{b}")
+        for chapter in ["ch", "b"] {
+            let left = plan(shared, "shared/\(chapter).tex", "elsewhere/\(chapter).tex")
+            XCTAssertNil(left.updates["shared/detail.tex"], chapter)
+            XCTAssertNotNil(left.notice, chapter)
+        }
+
+        // A name read beside the main source must not land on another file in the import folder.
+        let taken = plan(project("\\input{other}", ["other.tex": "", "shared/detail.tex": ""]), "other.tex", "detail.tex")
+        XCTAssertEqual(taken.updates, [:])
+        XCTAssertNotNil(taken.notice)
+
+        // `\subimport` starts at the import folder, also in a chapter below it.
+        let nested = project("\\subimport{inner/}{d}", ["shared/inner/d.tex": "\\input{e}", "shared/inner/e.tex": ""])
+        XCTAssertEqual(plan(nested, "shared/ch.tex", "shared/sub/ch.tex").updates.keys.sorted(), ["main.tex"])
+        XCTAssertEqual(plan(nested, "shared/ch.tex", "elsewhere/ch.tex").updates["shared/ch.tex"], "\\subimport{../shared/inner/}{d}")
+
+        // With an empty folder the names follow the main source.
+        let empty = project("", ["ch.tex": "\\input{detail}", "detail.tex": ""], main: "\\import{}{ch}")
+        XCTAssertEqual(plan(empty, "main.tex", "paper/main.tex").updates["ch.tex"], "\\input{../detail}")
+
+        // A folder named in another case is still the chapter's folder where case is folded.
+        let cased = project("", ["shared/parts/ch.tex": "\\input{detail}", "shared/detail.tex": "", "z.tex": ""], main: "\\import{Shared/}{parts/ch}")
+        XCTAssertEqual(plan(cased, "z.tex", "y.tex", caseInsensitive: true).updates, [:])
+    }
+
+    /// R16M-12: `\end {verbatim}` ends the environment for the include walk and for the edits, while
+    /// listings prints it.
+    func testReferenceUpdaterEndsVerbatimAtASpacedEnd() {
+        for (env, end, expected) in [
+            ("verbatim", "\\end {verbatim}", "\\input{new}"),
+            ("lstlisting", "\\end {lstlisting}\n\\input{body}\n\\end{lstlisting}", "\\input{new}"),
+        ] {
+            func source(_ last: String) -> String {
+                "\\documentclass{article}\n\\begin{document}\n\\begin{\(env)}\n\\input{body}\n\(end)\n\(last)\n\\end{document}\n"
+            }
+            let files = ["main.tex": source("\\input{body}"), "body.tex": "\\input{inner}\n", "inner.tex": "Text\n"]
+            func updates(_ from: String, _ to: String) -> [String] {
+                TeXReferencePlan(files: files, moves: [(from, to, false)], existingPaths: Set(files.keys),
+                                 buildRootDirectory: "", buildSourcePath: "main.tex").updates.map(\.updatedText)
+            }
+            XCTAssertEqual(updates("body.tex", "new.tex"), [source(expected)], env)
+            XCTAssertEqual(updates("inner.tex", "new.tex"), ["\\input{new}\n"], env)
+        }
+    }
+
     private var repositoryRoot: URL {
         var url = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { url.deleteLastPathComponent() }

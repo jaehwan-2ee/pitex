@@ -23,6 +23,13 @@ public enum TeXSourceScan {
         "luacode", "luacode*",
     ]
 
+    /// Those that end only at the exact `\end{name}`: fancyvrb, listings,
+    /// minted and filecontents print `\end {name}` as text.
+    private static let exactEndEnvironments: Set<String> = [
+        "Verbatim", "Verbatim*", "BVerbatim", "BVerbatim*", "LVerbatim", "LVerbatim*", "SaveVerbatim",
+        "lstlisting", "lstlisting*", "minted", "minted*", "filecontents", "filecontents*",
+    ]
+
     /// Command names whose inline argument(s) `literalEnd` scans as literal text.
     public static let literalCommands: Set<String> = [
         "verb", "Verb", "lstinline", "mintinline", "mint", "SaveVerb", "url", "href", "path", "nolinkurl", "doi",
@@ -126,16 +133,16 @@ public enum TeXSourceScan {
     }
 
     /// Returns the range `(start..<end)` of the first `\end{name}` (or `\end {name}`
-    /// when `allowSpaceBeforeBrace` is true) at or after `start` in `b`.
+    /// where the environment allows it) at or after `start` in `b`.
     public static func verbatimEnd<C: RandomAccessCollection>(
         _ b: C,
         name: String,
-        from start: Int,
-        allowSpaceBeforeBrace: Bool = true
+        from start: Int
     ) -> Range<Int>?
     where C.Index == Int, C.Element: UnsignedInteger {
         let nameBytes = Array(name.utf8)
         let n = nameBytes.count
+        let allowSpaceBeforeBrace = !exactEndEnvironments.contains(name)
         var j = start
         while j + 6 + n <= b.endIndex {
             if b[j] == 92, b[j + 1] == 101, b[j + 2] == 110, b[j + 3] == 100 {
