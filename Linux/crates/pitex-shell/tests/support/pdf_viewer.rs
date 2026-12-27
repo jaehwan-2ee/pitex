@@ -329,12 +329,12 @@ fn page_layouts_place_pages(state: &Rc<RefCell<AppState>>, window: &adw::Applica
     });
     pump_until("both pages of the first row rendered", || shown(state, 0) && shown(state, 1));
     snap(window, "pdf-two-up");
-    // A link still lands on its row; zoomed in so the rows can scroll.
+    // A link and row-stepping still land on their row; keep zoomed in so all
+    // four two-up rows exceed the viewport height regardless of pane font metrics.
     state.borrow_mut().pdf_zoom(2.5);
     pump_until("page 1 rendered zoomed", || shown(state, 0));
     click(state, 0, 200.0, 100.0);
     pump_until("the link jumped in two-page layout", || position(state).page == 2);
-    state.borrow_mut().pdf_zoom_to_fit(crate::pdf::PdfFit::Width);
 
     // Previous/Next move by rows; a jump to a right-hand page keeps it current.
     state.borrow_mut().pdf_go_to_page_number(1);
@@ -350,6 +350,7 @@ fn page_layouts_place_pages(state: &Rc<RefCell<AppState>>, window: &adw::Applica
     assert_eq!(state.borrow().pdf_page, 3, "the right-hand page stays current");
     state.borrow_mut().pdf_go_to_page_number(3);
     pump_until("page 3, the left of its row", || state.borrow().pdf_page == 2);
+    state.borrow_mut().pdf_zoom_to_fit(crate::pdf::PdfFit::Width);
 
     state.borrow_mut().set_pdf_page_layout(PDFPageLayout::SinglePage);
     pump_until("only page 3 is on screen", || {

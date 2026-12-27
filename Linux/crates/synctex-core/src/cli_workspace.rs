@@ -96,16 +96,33 @@ pub fn metadata_path(pdf: &Path) -> PathBuf {
     })
 }
 
-/// That file's bytes, decompressed.
+/// Maximum decompressed SyncTeX metadata size accepted by `read_metadata` (R14L-11).
+pub const MAX_SYNCTEX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// That file's bytes, decompressed, capped at [`MAX_SYNCTEX_BYTES`].
 pub fn read_metadata(pdf: &Path) -> io::Result<Vec<u8>> {
+    read_metadata_capped(pdf, MAX_SYNCTEX_BYTES)
+}
+
+fn read_metadata_capped(pdf: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     let path = metadata_path(pdf);
+    let file = std::fs::File::open(&path)?;
+    let mut bytes = Vec::new();
     if path.extension().is_some_and(|extension| extension == "gz") {
-        let mut bytes = Vec::new();
-        flate2::read::MultiGzDecoder::new(std::fs::File::open(path)?).read_to_end(&mut bytes)?;
-        Ok(bytes)
+        flate2::read::MultiGzDecoder::new(file)
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)?;
     } else {
-        std::fs::read(path)
+        if file.metadata()?.len() > max_bytes {
+            return Err(invalid("SyncTeX metadata exceeds maximum allowed size"));
+        }
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)?;
     }
+    if bytes.len() as u64 > max_bytes {
+        return Err(invalid("SyncTeX metadata exceeds maximum allowed size"));
+    }
+    Ok(bytes)
 }
 
 impl CliWorkspace {
@@ -434,6 +451,49 @@ mod tests {
         assert!(!staging.exists());
         assert!(std::fs::metadata(&pdf).unwrap().permissions().readonly());
         std::fs::set_permissions(&pdf, original_permissions).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_metadata_caps_gzip_and_plain_decompression() {
+        use std::io::Write;
+        let (root, pdf) = fixture();
+
+        // Exact boundary and over-boundary with a small cap for fast exact checks.
+        let mut plain_at_cap = b"SyncTeX Version:1\nInput:1:a.tex\n".to_vec();
+        plain_at_cap.resize(128, b'\n');
+        let mut gz_encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz_encoder.write_all(&plain_at_cap).unwrap();
+        std::fs::write(pdf.with_extension("synctex.gz"), gz_encoder.finish().unwrap()).unwrap();
+        assert_eq!(read_metadata_capped(&pdf, 128).unwrap().len(), 128);
+        assert_eq!(
+            read_metadata_capped(&pdf, 127).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Plain .synctex over cap is also rejected.
+        std::fs::remove_file(pdf.with_extension("synctex.gz")).unwrap();
+        std::fs::write(pdf.with_extension("synctex"), &plain_at_cap).unwrap();
+        assert_eq!(read_metadata_capped(&pdf, 128).unwrap().len(), 128);
+        assert_eq!(
+            read_metadata_capped(&pdf, 127).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::remove_file(pdf.with_extension("synctex")).unwrap();
+
+        // Full default 64 MiB cap: a tiny compressed gzip stream expanding past
+        // MAX_SYNCTEX_BYTES must fail cleanly without exhausting memory (R14L-11).
+        let mut bomb = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        bomb.write_all(b"SyncTeX Version:1\nInput:1:main.tex\nContent:\n")
+            .unwrap();
+        let chunk = vec![b'\n'; 1024 * 1024];
+        for _ in 0..65 {
+            bomb.write_all(&chunk).unwrap();
+        }
+        std::fs::write(pdf.with_extension("synctex.gz"), bomb.finish().unwrap()).unwrap();
+        let err = read_metadata(&pdf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

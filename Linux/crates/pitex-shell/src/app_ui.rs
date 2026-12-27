@@ -99,6 +99,10 @@ pub struct UiHandles {
     pub tab_row: RefCell<Option<gtk4::Box>>,
     pub outer_paned: RefCell<Option<gtk4::Paned>>,
     pub inner_paned: RefCell<Option<gtk4::Paned>>,
+    /// The preview/inspector container docked inside `inner_paned` (or
+    /// detached into `pdf_window`). Stored explicitly so Flip Panels never
+    /// breaks inspector visibility, Git diff hiding, or F6 cycling (R14L-56).
+    pub inspector_pane: RefCell<Option<gtk4::Widget>>,
     pub console_paned: RefCell<Option<gtk4::Paned>>,
     pub editor_scroller: RefCell<Option<gtk4::ScrolledWindow>>,
     pub editor_row: RefCell<Option<gtk4::Box>>,
@@ -335,6 +339,135 @@ pub struct UiHandles {
     pub git_diff_subject: RefCell<Option<gtk4::Label>>,
     pub git_diff_error: RefCell<Option<gtk4::Label>>,
     pub(crate) git_diff_model: RefCell<Option<crate::git_diff::DiffList>>,
+}
+
+impl UiHandles {
+    /// Returns the inspector/preview container when it is currently docked in
+    /// `inner_paned` (either `end_child` or `start_child` after Flip Panels),
+    /// and `None` while detached into its own window (R14L-56).
+    pub(crate) fn docked_inspector(&self) -> Option<gtk4::Widget> {
+        let paned = self.inner_paned.borrow();
+        let paned = paned.as_ref()?;
+        let inspector = self
+            .inspector_pane
+            .borrow()
+            .clone()
+            .or_else(|| self.pdf_column.borrow().as_ref().and_then(|c| c.parent()))?;
+        if paned.start_child().as_ref() == Some(&inspector)
+            || paned.end_child().as_ref() == Some(&inspector)
+        {
+            Some(inspector)
+        } else {
+            None
+        }
+    }
+}
+
+fn flip_inner_panels(paned: &gtk4::Paned) {
+    let start = paned.start_child();
+    let end = paned.end_child();
+    paned.set_start_child(gtk4::Widget::NONE);
+    paned.set_end_child(gtk4::Widget::NONE);
+    paned.set_start_child(end.as_ref());
+    paned.set_end_child(start.as_ref());
+}
+
+fn remote_push_toast_message(
+    language: &str,
+    result: &Result<Vec<String>, String>,
+) -> Option<String> {
+    match result {
+        Ok(conflicts) if conflicts.is_empty() => None,
+        Ok(conflicts) => Some(trn(
+            language,
+            "remote.build.conflicts",
+            &[&conflicts.join(", ")],
+        )),
+        Err(error) => Some(trn(language, "remote.build.upload_failed", &[error])),
+    }
+}
+
+fn remote_status_tooltip(subtitle: &str, offline_reason: Option<&str>) -> Option<String> {
+    let subtitle = subtitle.trim();
+    let reason = offline_reason.map(str::trim).filter(|r| !r.is_empty());
+    match (subtitle.is_empty(), reason) {
+        (true, None) => None,
+        (true, Some(r)) => Some(r.to_string()),
+        (false, Some(r)) if !subtitle.contains(r) => Some(format!("{subtitle}\n{r}")),
+        (false, _) => Some(subtitle.to_string()),
+    }
+}
+
+fn http_uri_from_path(url: &Path) -> Option<&str> {
+    url.to_str()
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+}
+
+fn prepare_external_local_path(url: &Path) -> PathBuf {
+    crate::workspace_ops::strip_verbatim_prefix(url)
+}
+
+#[cfg(any(windows, test))]
+fn effective_windows_custom_command_shell<'a>(
+    configured: &'a str,
+    running: crate::compat::WindowsShell,
+) -> &'a str {
+    if running == crate::compat::WindowsShell::Cmd
+        && crate::compat::windows_shell(Some(configured)) != crate::compat::WindowsShell::Cmd
+    {
+        "cmd.exe"
+    } else {
+        configured
+    }
+}
+
+/// Returns `pending.detail` when a typed `shell` or `edit`/`write` approval
+/// card carries additional information beyond what the typed command or
+/// path/diff header already displays (e.g., secondary file paths, `ReplaceAll`
+/// scope, `Env`, `IsDaemon`, or extra arguments) so no hidden fields can be
+/// approved unseen (R14M-02).
+fn approval_extra_detail<'a>(
+    pending: &'a crate::agent::AgentApprovalRequest,
+    root: Option<&Path>,
+) -> Option<&'a str> {
+    let detail = pending.detail.trim();
+    if detail.is_empty() {
+        return None;
+    }
+    let tool = pending.tool.as_ref()?;
+    match tool.kind.as_str() {
+        "shell" if tool.command.is_some() => {
+            let command = tool.command.as_deref().unwrap_or_default().trim();
+            if detail == command || detail == format!("$ {command}") {
+                return None;
+            }
+            if let Some(cwd) = tool.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                if detail == format!("{command}\n{cwd}")
+                    || detail == format!("$ {command}\n{cwd}")
+                {
+                    return None;
+                }
+            }
+            Some(detail)
+        }
+        "edit" | "write" if tool.diff.is_some() => {
+            let display_path = tool.display_path(root);
+            if (!display_path.is_empty() && detail == display_path.trim())
+                || tool
+                    .path
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|p| !p.is_empty() && detail == p)
+            {
+                return None;
+            }
+            if !detail.contains('\n') && detail.ends_with(" wants to use a tool.") {
+                return None;
+            }
+            Some(detail)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -1702,10 +1835,7 @@ impl AppState {
                     true
                 }
                 "wq" | "x" => {
-                    with_app_state_mut(|st| {
-                        st.save_action();
-                        st.close_tab_action();
-                    });
+                    with_app_state_mut(|st| st.save_and_close_tab_action());
                     true
                 }
                 _ => false,
@@ -2720,11 +2850,9 @@ impl AppState {
             if let Some(stack) = ui.editor_stack.borrow().as_ref() {
                 stack.set_visible_child_name(self.editor_stack_child());
             }
-            if let Some(paned) = ui.inner_paned.borrow().as_ref() {
-                if let Some(inspector) = paned.end_child() {
-                    inspector
-                        .set_visible(self.model.inspector_visible && self.model.git_diff.is_none());
-                }
+            if let Some(inspector) = ui.docked_inspector() {
+                inspector
+                    .set_visible(self.model.inspector_visible && self.model.git_diff.is_none());
             }
             // These change the document the diff covers.
             for controls in [&ui.merge_conflict_banner, &ui.replace_row] {
@@ -3031,7 +3159,9 @@ impl AppState {
     /// window's project (a listed file activates like a sidebar click).
     /// `false` leaves the file to another window.
     pub fn show_if_owned(&mut self, path: &Path) -> bool {
-        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        // R14W-48: match `window_ipc::owns` identically so non-existent files
+        // under an existing project root resolve to the same canonical form.
+        let canonical = crate::window_ipc::canonical_for_ownership;
         let Some(root) = self.model.project_url.as_deref().map(canonical) else {
             return false;
         };
@@ -3214,17 +3344,26 @@ impl AppState {
         compat::save_file(Some(window.upcast_ref()), "Save As", name.as_deref(), move |path| {
             with_origin_state_mut(origin.clone(), move |st| {
                 st.publish_session_snapshot();
-                let save_remote = st.model.remote.is_some()
-                    && st.model.project_url.as_ref().is_some_and(|root| path.starts_with(root));
                 if let Some(tx) = st.tx.clone() {
-                    if let Some(error) = st.model.save_as(path, tx) {
+                    if let Some(error) = st.model.save_as(path.clone(), tx) {
                         st.toast(&error);
                     } else {
                         st.install_watchers();
                         // The new file only: the original keeps its unsaved
-                        // edits here and its text on the device.
+                        // edits here and its text on the device. Check via the
+                        // model's pending upload queue / standardized relative
+                        // path so symlinked or differently-cased roots never
+                        // skip the upload (R14L-16).
+                        let save_remote = st.model.remote.is_some()
+                            && (st.model.has_pending_disk_upload(&path)
+                                || st
+                                    .model
+                                    .project_url
+                                    .as_deref()
+                                    .is_some_and(|root| WorkspaceModel::relative_path(&path, root).is_ok()));
                         if save_remote {
                             st.model.push_remote();
+                            st.refresh_remote_status();
                         }
                     }
                 }
@@ -3364,6 +3503,7 @@ impl AppState {
                     crate::update::cancel_armed_update();
                 }
                 self.toast(&error);
+                self.refresh_after_document_change();
                 return;
             }
         }
@@ -3455,8 +3595,37 @@ impl AppState {
         dialog.present();
     }
 
+    /// Stops all background workers, subprocesses, builds, preview helpers,
+    /// pending disk writes, and recovery state owned by this `AppState`.
+    /// Safe to invoke from both `shut_down()` and `try_exit_for_update()`
+    /// (where `&mut self` is already mutably borrowed) without double-borrowing
+    /// `STATE` (R14L-50, R14W-30).
+    fn shut_down_resources(&mut self) {
+        self.stop_and_join_disk_rewrites();
+        self.model.cancel_build();
+        self.completion.shutdown_and_wait();
+        if let Some(agent) = self.agent.as_mut() {
+            agent.shutdown_and_wait();
+        }
+        self.agent = None;
+        self.assistant_was_visible.set(false);
+        self.model.wait_for_pending_writes();
+        // Quit skips `close_workspace`: drop the exact-preview temp tree too.
+        #[cfg(feature = "equation-preview")]
+        self.equation_preview.shutdown();
+        // The editing-preview helper group and its temporary
+        // directory go with the app.
+        self.model.embedded.terminate_now();
+        self.finish_recovery();
+    }
+
     fn try_exit_for_update(&mut self) {
-        if let Err(error) = crate::update::try_exit_for_update(end_terminal) {
+        if let Err(error) = crate::update::try_exit_for_update(|| {
+            crate::window_ipc::stop();
+            drain_deferred();
+            self.shut_down_resources();
+            end_terminal();
+        }) {
             self.toast(&error);
         }
     }
@@ -3937,7 +4106,14 @@ impl AppState {
 
     pub fn run_custom_command_action(&mut self) {
         let acknowledged = self.store.settings.build.custom_shell_acknowledged;
-        let shell = self.store.custom_shell_executable();
+        let configured = self.store.custom_shell_executable();
+        #[cfg(all(windows, not(feature = "vte")))]
+        let shell = {
+            let running = self.terminal_shell();
+            effective_windows_custom_command_shell(&configured, running).to_string()
+        };
+        #[cfg(not(all(windows, not(feature = "vte"))))]
+        let shell = configured;
         self.model.run_custom_command(acknowledged, &shell);
         self.model.console_section = ConsoleSection::Terminal;
         self.refresh_console_visibility();
@@ -4414,11 +4590,43 @@ impl AppState {
 
     /// Figure rows open in the system viewer — the GTK half of
     /// `NSWorkspace.shared.open(url)`. GTK 4.6 has no `FileLauncher`, so the
-    /// launch goes through `gio::AppInfo`; failures get a window-modal
-    /// error dialog (`MessageDialog` — `AlertDialog` needs GTK 4.10).
+    /// Unix path goes through `gio::AppInfo`; on Windows, local paths strip
+    /// any `\\?\` verbatim prefix and route through `WorkspaceOpening::open_document`
+    /// (`WindowsWorkspaceOpener`) so GLib never emits malformed `%3F` URIs
+    /// (R14W-19). Failures get a window-modal error dialog (`MessageDialog` —
+    /// `AlertDialog` needs GTK 4.10).
     #[allow(deprecated)]
     pub fn open_external(&self, url: &Path) {
-        self.open_external_uri(&gio::File::for_path(url).uri());
+        if let Some(uri) = http_uri_from_path(url) {
+            self.open_external_uri(uri);
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let clean = prepare_external_local_path(url);
+            if let Err(error) = app_ports::WorkspaceOpening::open_document(&self.env.workspace, &clean) {
+                Self::present_external_open_error(&error.to_string());
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            self.open_external_uri(&gio::File::for_path(url).uri());
+        }
+    }
+
+    #[allow(deprecated)]
+    fn present_external_open_error(message: &str) {
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Error,
+            gtk4::ButtonsType::Close,
+            message,
+        );
+        dialog.connect_response(|d, _| d.close());
+        dialog.present();
     }
 
     /// `NSWorkspace.shared.open` — any URI, with the same error dialog.
@@ -4426,16 +4634,7 @@ impl AppState {
         if let Err(e) =
             gio::AppInfo::launch_default_for_uri(uri, gio::AppLaunchContext::NONE)
         {
-            let window = UI.with(|ui| ui.window.borrow().clone());
-            let dialog = gtk4::MessageDialog::new(
-                window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
-                gtk4::DialogFlags::MODAL,
-                gtk4::MessageType::Error,
-                gtk4::ButtonsType::Close,
-                &e.to_string(),
-            );
-            dialog.connect_response(|d, _| d.close());
-            dialog.present();
+            Self::present_external_open_error(&e.to_string());
         }
     }
 
@@ -4496,12 +4695,31 @@ impl AppState {
             let Some(window) = ui.window.borrow().as_ref().cloned() else { return };
             let sidebar = ui.outer_paned.borrow().as_ref().and_then(|p| p.start_child());
             let console = ui.console_paned.borrow().as_ref().and_then(|p| p.end_child());
-            let preview = ui.inner_paned.borrow().as_ref().and_then(|p| p.end_child());
+            let preview = ui.docked_inspector();
+            let preview_before_editor = preview.as_ref().is_some_and(|p| {
+                ui.inner_paned
+                    .borrow()
+                    .as_ref()
+                    .and_then(|paned| paned.start_child())
+                    .as_ref()
+                    == Some(p)
+            });
             let mut panes: Vec<(gtk4::Widget, gtk4::Widget)> = Vec::new();
+            let push_preview = |panes: &mut Vec<(gtk4::Widget, gtk4::Widget)>,
+                                preview: Option<gtk4::Widget>| {
+                if let Some(root) = preview.filter(|w| w.is_mapped()) {
+                    if let Some(target) = first_focusable_widget(&root) {
+                        panes.push((root, target));
+                    }
+                }
+            };
             if let Some(root) = sidebar.filter(|w| w.is_mapped()) {
                 if let Some(target) = first_focusable_widget(&root) {
                     panes.push((root, target));
                 }
+            }
+            if preview_before_editor {
+                push_preview(&mut panes, preview.clone());
             }
             if let Some(ed) = editor_widget.filter(|w| w.is_mapped() && w.is_sensitive()) {
                 panes.push((ed.clone(), ed));
@@ -4511,10 +4729,8 @@ impl AppState {
                     panes.push((root, target));
                 }
             }
-            if let Some(root) = preview.filter(|w| w.is_mapped()) {
-                if let Some(target) = first_focusable_widget(&root) {
-                    panes.push((root, target));
-                }
+            if !preview_before_editor {
+                push_preview(&mut panes, preview);
             }
             let focus = gtk4::prelude::GtkWindowExt::focus(&window);
             let current = focus.as_ref().and_then(|f| {
@@ -4966,6 +5182,30 @@ impl AppState {
         }
     }
 
+    /// Vim `:wq` and `:x` — save the active document synchronously (local) or
+    /// upload-and-close without queueing a remote build (SSH), then close the
+    /// tab directly without racing an async save against a close prompt (R14L-55).
+    pub fn save_and_close_tab_action(&mut self) {
+        let Some(url) = self.model.active_document_url.clone() else {
+            self.close_action();
+            return;
+        };
+        self.publish_session_snapshot();
+        if self.model.remote.is_some() {
+            let needs_upload = !self.local_unsaved(Some(&url)).is_empty()
+                || self.model.has_pending_disk_upload(&url);
+            if !needs_upload {
+                self.close_document_after_save(url);
+                return;
+            }
+            self.begin_remote_save(RemoteSaveAction::CloseDocument(url));
+            return;
+        }
+        self.model.wait_for_pending_writes();
+        self.finish_local_close(LocalCloseTarget::Document(url), true);
+        self.refresh_git();
+    }
+
     /// Ctrl+Tab / Ctrl+Shift+Tab — the next or previous tab, wrapping around.
     pub fn activate_adjacent_document(&mut self, offset: isize) {
         // Skip tabs whose file left the project; activating them does nothing.
@@ -5103,18 +5343,25 @@ impl AppState {
         });
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "vte")))]
     pub(crate) fn terminal_shell(&self) -> crate::compat::WindowsShell {
+        // R14W-06: spawn the embedded ConPTY shell first so we know its live
+        // dialect; if ConPTY fails, `terminal_send` falls back to external
+        // `cmd /k`, so `ensure_running_shell` returns `WindowsShell::Cmd`.
+        let dir = self.model.project_url.as_deref();
         UI.with(|ui| {
-            let terminal = ui.terminal.borrow();
-            let crate::compat::ShellTerminal::Embedded(term) = terminal.as_ref()?;
-            term.running_shell()
-        }).unwrap_or_else(|| {
-            let program = self.store.prefs().string("customShellExecutable")
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| std::env::var("COMSPEC").ok());
-            crate::compat::windows_shell(program.as_deref())
+            ui.terminal
+                .borrow()
+                .as_ref()
+                .map(|term| term.ensure_running_shell(dir))
         })
+        .unwrap_or(crate::compat::WindowsShell::Cmd)
+    }
+
+    #[cfg(all(windows, feature = "vte"))]
+    pub(crate) fn terminal_shell(&self) -> crate::compat::WindowsShell {
+        let program = self.store.custom_shell_executable();
+        crate::compat::windows_shell(Some(&program))
     }
 
     /// `on_terminal_send` — a full command line to the embedded shell's
@@ -6275,6 +6522,9 @@ impl AppState {
             return;
         }
         self.ensure_agent();
+        if self.agent.is_none() {
+            return;
+        }
         self.publish_session_snapshot();
         *self.context_cell.borrow_mut() = self.model.agent_context();
         *self.persist_result.borrow_mut() = Some(self.model.persist_dirty_sessions());
@@ -6463,19 +6713,23 @@ impl AppState {
                                     &script.display().to_string()
                                 )
                             );
+                            st.model.console_section = ConsoleSection::Terminal;
+                            st.model.bottom_panel_visible = true;
+                            st.refresh_console_visibility();
                             // The embedded shell (or the external
                             // `cmd /k` fallback) runs the .bat.
                             // `cmd /c` not bare `"path"`: under a
                             // configured PowerShell a quoted path is
                             // a string literal, not an invocation.
+                            // On Windows, `terminal_shell()` ensures the
+                            // embedded ConPTY shell is running first and
+                            // falls back to `WindowsShell::Cmd` before
+                            // formatting the dialect-specific batch command (R14W-06).
                             #[cfg(windows)]
                             let command = crate::compat::windows_batch_command(
                                 &script.display().to_string(),
                                 st.terminal_shell(),
                             );
-                            st.model.console_section = ConsoleSection::Terminal;
-                            st.model.bottom_panel_visible = true;
-                            st.refresh_console_visibility();
                             st.terminal_send(&command);
                         }
                         Err(e) => st.toast(&e),
@@ -6542,7 +6796,10 @@ impl AppState {
                 window.set_title(Some(&title));
                 if let Some(title_widget) = ui.window_title.borrow().as_ref() {
                     title_widget.set_title(&title);
-                    title_widget.set_subtitle(&self.model.remote_status_text(self.language));
+                    let subtitle = self.model.remote_status_text(self.language);
+                    let tooltip = remote_status_tooltip(&subtitle, self.model.remote_offline_reason());
+                    title_widget.set_subtitle(&subtitle);
+                    title_widget.set_tooltip_text(tooltip.as_deref());
                 }
             }
             // Rebuild the "+" menu — the Open Recent section follows the
@@ -6646,13 +6903,11 @@ impl AppState {
                     sidebar.set_visible(self.model.sidebar_visible);
                 }
             }
-            if let Some(paned) = ui.inner_paned.borrow().as_ref() {
-                if let Some(inspector) = paned.end_child() {
-                    // `WorkspaceView` hides the inspector while `gitDiff`
-                    // covers the editor area.
-                    inspector
-                        .set_visible(self.model.inspector_visible && self.model.git_diff.is_none());
-                }
+            if let Some(inspector) = ui.docked_inspector() {
+                // `WorkspaceView` hides the inspector while `gitDiff`
+                // covers the editor area.
+                inspector
+                    .set_visible(self.model.inspector_visible && self.model.git_diff.is_none());
             }
         });
         let visible = self.model.console_section == ConsoleSection::Git && self.model.bottom_panel_visible;
@@ -7314,13 +7569,15 @@ impl AppState {
         self.refresh_remote_status();
     }
 
-    /// The WindowTitle subtitle + remote conflict banner after any remote
-    /// status or conflict change.
+    /// The WindowTitle subtitle, tooltip + remote conflict banner after any
+    /// remote status or conflict change.
     pub fn refresh_remote_status(&self) {
         let subtitle = self.model.remote_status_text(self.language);
+        let tooltip = remote_status_tooltip(&subtitle, self.model.remote_offline_reason());
         UI.with(|ui| {
             if let Some(title) = ui.window_title.borrow().as_ref() {
                 title.set_subtitle(&subtitle);
+                title.set_tooltip_text(tooltip.as_deref());
             }
         });
         self.refresh_remote_conflict_banner();
@@ -8220,7 +8477,10 @@ impl AppState {
         use crate::markdown_preview::PreviewLinkAction;
         match crate::markdown_preview::preview_link_action(uri) {
             PreviewLinkAction::External(uri) => self.open_external_uri(&uri),
-            PreviewLinkAction::OpenFile(path) => self.open_external(&path),
+            PreviewLinkAction::OpenFile(path) => {
+                let clean = prepare_external_local_path(&path);
+                self.open_external(&clean);
+            }
             PreviewLinkAction::Refuse => {
                 self.toast(&tr(self.language, "preview.markdown.blocked_link"));
             }
@@ -8546,7 +8806,16 @@ impl AppState {
             }
             if let Some(box_) = ui.agent_queue_box.borrow().as_ref() {
                 let expanded = ui.agent_queue_expanded.get();
-                let key = view_key(&(&agent.queue.items, agent.is_running, agent.capabilities, agent.pending_approval.is_some(), expanded, lang));
+                let key = view_key(&(
+                    &agent.queue.items,
+                    agent.is_running,
+                    agent.capabilities,
+                    agent.pending_approval.is_some(),
+                    agent.can_send_queued_now(),
+                    agent.has_pending_prompts(),
+                    expanded,
+                    lang,
+                ));
                 if ui.agent_queue_shown.replace(key) != key {
                     fill_queue(box_, agent, expanded, lang);
                 }
@@ -8612,6 +8881,10 @@ impl AppState {
             agent.handle(&event);
         }
         if agent.poll_exit() {
+            // R14L-54: drain any final stdout JSONL events queued before exit_tx fired.
+            while let Some(event) = agent.poll_event() {
+                agent.handle(&event);
+            }
             agent.process_did_exit();
         }
         if self.agent_activity_pending.replace(false) {
@@ -8659,6 +8932,10 @@ impl AppState {
             completion.handle(&event);
         }
         if completion.poll_exit() {
+            // R14L-54: drain any final stdout JSONL events queued before exit_tx fired.
+            while let Some(event) = completion.poll_event() {
+                completion.handle(&event);
+            }
             completion.process_did_exit();
         }
         if completion.unavailable() != before {
@@ -8813,6 +9090,9 @@ impl AppState {
                     self.install_watchers();
                     self.refresh_phase();
                     self.refresh_remote_status();
+                    if let Some(reason) = self.model.remote_offline_reason().map(str::to_string) {
+                        self.toast(&reason);
+                    }
                     if self.store.preview_in_separate_window() {
                         crate::panes::detach_preview(self.language);
                     }
@@ -9104,8 +9384,16 @@ impl AppState {
                 self.finish_remote_save(root, result);
             }
             WorkspaceMessage::RemotePushFinished { root, result } => {
-                if let Err(error) = &result {
-                    self.toast(&trn(self.language, "remote.build.upload_failed", &[error]));
+                if !self
+                    .model
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| r.sync.mirror.directory == root)
+                {
+                    return;
+                }
+                if let Some(message) = remote_push_toast_message(self.language, &result) {
+                    self.toast(&message);
                 }
                 self.model.apply_remote_push(&root, result);
                 self.refresh_remote_status();
@@ -9116,10 +9404,21 @@ impl AppState {
                 }
             }
             WorkspaceMessage::RemotePullFinished { root, result } => {
+                let matches_mirror = self
+                    .model
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| r.sync.mirror.directory == root);
                 let renamed = result.as_ref().map(|report| report.renamed.clone()).unwrap_or_default();
                 // The watched project itself can hold the folder (R11W-07):
                 // such a pull runs once more without the watches, below.
                 let watched = !self.watchers.is_empty() && result.as_ref().is_ok_and(|report| !report.held.is_empty());
+                let surface_offline = matches_mirror
+                    && !watched
+                    && match &result {
+                        Ok(report) => report.is_partial(),
+                        Err(_) => true,
+                    };
                 if self.model.apply_remote_pull(&root, result) {
                     // R12W-07: open documents follow a name whose case the
                     // device changed; a build sends the tab's name there.
@@ -9141,6 +9440,11 @@ impl AppState {
                     self.arm_embedded_timer();
                 }
                 self.refresh_remote_status();
+                if surface_offline {
+                    if let Some(reason) = self.model.remote_offline_reason().map(str::to_string) {
+                        self.toast(&reason);
+                    }
+                }
                 if let Some(remote) = self.model.remote.as_ref().filter(|remote| watched && remote.sync.mirror.directory == root) {
                     let sync = remote.sync.clone();
                     // Refused while another file operation runs: the next
@@ -9161,6 +9465,12 @@ impl AppState {
                 keep_local,
                 result,
             } => {
+                let matches_mirror = self
+                    .model
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| r.sync.mirror.directory == root);
+                let errored = matches_mirror && result.is_err();
                 if self.model.apply_remote_resolve(&root, keep_local, result) {
                     self.model.refresh_after_agent_activity();
                     self.install_watchers();
@@ -9169,6 +9479,11 @@ impl AppState {
                     self.arm_embedded_timer();
                 }
                 self.refresh_remote_status();
+                if errored {
+                    if let Some(reason) = self.model.remote_offline_reason().map(str::to_string) {
+                        self.toast(&reason);
+                    }
+                }
             }
             WorkspaceMessage::RemoteBuildPrepFailed { build, problem } => {
                 // `prepareRemoteBuild` — the run ends before the executor
@@ -9607,10 +9922,11 @@ pub(crate) fn end_terminal() {
 /// Updater exits pass through the same forced SSH Save as window close.
 pub(crate) fn request_exit_for_update() {
     glib::idle_add_local_once(|| {
+        drain_deferred();
         let retry = STATE.with(|slot| {
             let slot = slot.borrow();
             let Some(state) = slot.as_ref() else {
-                let _ = crate::update::try_exit_for_update(end_terminal);
+                let _ = crate::update::try_exit_for_update(shut_down);
                 return false;
             };
             let Ok(mut st) = state.try_borrow_mut() else { return true };
@@ -11771,44 +12087,149 @@ fn mono_label(text: &str, size: f64) -> gtk4::Label {
     label
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolDiffRowKind {
+    Meta,
+    Hunk,
+    Context,
+    Removed,
+    Added,
+}
+
+fn parse_tool_diff_hunk_counts(header: &str) -> Option<(usize, usize)> {
+    let rest = header.strip_prefix("@@ ")?;
+    let end = rest.find(" @@")?;
+    let mut parts = rest[..end].split_whitespace();
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    let count = |spec: &str| -> Option<usize> {
+        match spec.split_once(',') {
+            Some((_, len)) => len.parse().ok(),
+            None => Some(1),
+        }
+    };
+    Some((count(old)?, count(new)?))
+}
+
+/// Splits multi-file diffs on file-header boundaries (including bare
+/// `--- `/`+++ ` headers without `diff --git `) so `git_core::parse_file_diff`
+/// never reads subsequent file headers as removed/added lines (R14M-02).
+fn split_tool_diff_sections(diff: &str) -> Vec<String> {
+    let raw_lines: Vec<&str> = diff.split('\n').collect();
+    let mut sections = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    let mut in_hunk = false;
+    let mut remaining: Option<(usize, usize)> = None;
+
+    for (i, &line) in raw_lines.iter().enumerate() {
+        let trimmed = line.strip_suffix('\r').unwrap_or(line);
+        let next = raw_lines
+            .get(i + 1)
+            .map(|n| n.strip_suffix('\r').unwrap_or(n));
+        let hunk_done = remaining == Some((0, 0));
+        let starts_file_header = in_hunk
+            && (trimmed.starts_with("diff --git ")
+                || trimmed.starts_with("Binary files ")
+                || ((hunk_done || remaining.is_none())
+                    && trimmed.starts_with("--- ")
+                    && next.is_some_and(|n| n.starts_with("+++ "))));
+
+        if starts_file_header && !current.is_empty() {
+            sections.push(current.join("\n"));
+            current.clear();
+            in_hunk = false;
+            remaining = None;
+        }
+
+        if trimmed.starts_with("@@") {
+            in_hunk = true;
+            remaining = parse_tool_diff_hunk_counts(trimmed);
+        } else if in_hunk {
+            if trimmed.starts_with('-') {
+                if let Some((old_rem, _)) = &mut remaining {
+                    *old_rem = old_rem.saturating_sub(1);
+                }
+            } else if trimmed.starts_with('+') {
+                if let Some((_, new_rem)) = &mut remaining {
+                    *new_rem = new_rem.saturating_sub(1);
+                }
+            } else if trimmed.starts_with(' ') {
+                if let Some((old_rem, new_rem)) = &mut remaining {
+                    *old_rem = old_rem.saturating_sub(1);
+                    *new_rem = new_rem.saturating_sub(1);
+                }
+            }
+        }
+        current.push(line);
+    }
+    if !current.is_empty() {
+        sections.push(current.join("\n"));
+    }
+    sections
+}
+
+/// Parses `diff` into display rows for `tool_diff_view`, preserving `---`/`+++`
+/// file headers and `\ Replace all` / `\ Replace once` scope markers (R14M-02).
+fn tool_diff_lines(diff: &str) -> Vec<(ToolDiffRowKind, String)> {
+    let mut out = Vec::new();
+    for section in split_tool_diff_sections(diff) {
+        for row in git_core::parse_file_diff(&section) {
+            match row {
+                git_core::GitDiffRow::Hunk(header) => {
+                    out.push((ToolDiffRowKind::Hunk, header));
+                }
+                git_core::GitDiffRow::Meta(text) => {
+                    out.push((ToolDiffRowKind::Meta, text));
+                }
+                git_core::GitDiffRow::Pair { left, right } => {
+                    let context = matches!(
+                        &left,
+                        Some(l) if l.kind == git_core::GitDiffLineKind::Context
+                    );
+                    if context {
+                        out.push((
+                            ToolDiffRowKind::Context,
+                            format!(" {}", left.map(|l| l.text).unwrap_or_default()),
+                        ));
+                        continue;
+                    }
+                    if let Some(l) = left {
+                        out.push((ToolDiffRowKind::Removed, format!("-{}", l.text)));
+                    }
+                    if let Some(r) = right {
+                        out.push((ToolDiffRowKind::Added, format!("+{}", r.text)));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Unified diff lines tinted like the Git diff viewer (`git_core::parse_file_diff`
 /// rows, `pitex-diff-*` classes), one column for the narrow assistant panel.
 fn tool_diff_view(diff: &str, size: f64) -> gtk4::Widget {
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    let line = |prefix: &str, text: &str, class: &str| {
-        let label = mono_label(&format!("{prefix}{text}"), size);
-        label.add_css_class(class);
-        label.set_hexpand(true);
-        column.append(&label);
-    };
-    for row in git_core::parse_file_diff(diff) {
-        match row {
-            git_core::GitDiffRow::Hunk(header) => {
-                let label = mono_label(&header, size);
+    for (kind, text) in tool_diff_lines(diff) {
+        let label = mono_label(&text, size);
+        match kind {
+            ToolDiffRowKind::Hunk | ToolDiffRowKind::Meta => {
                 label.add_css_class("dim-label");
-                column.append(&label);
             }
-            git_core::GitDiffRow::Meta(text) => {
-                if !text.starts_with("---") && !text.starts_with("+++") {
-                    let label = mono_label(&text, size);
-                    label.add_css_class("dim-label");
-                    column.append(&label);
-                }
+            ToolDiffRowKind::Context => {
+                label.add_css_class("pitex-diff-context");
+                label.set_hexpand(true);
             }
-            git_core::GitDiffRow::Pair { left, right } => {
-                let context = matches!(&left, Some(l) if l.kind == git_core::GitDiffLineKind::Context);
-                if context {
-                    line(" ", &left.map(|l| l.text).unwrap_or_default(), "pitex-diff-context");
-                    continue;
-                }
-                if let Some(l) = left {
-                    line("-", &l.text, "pitex-diff-removed");
-                }
-                if let Some(r) = right {
-                    line("+", &r.text, "pitex-diff-added");
-                }
+            ToolDiffRowKind::Removed => {
+                label.add_css_class("pitex-diff-removed");
+                label.set_hexpand(true);
+            }
+            ToolDiffRowKind::Added => {
+                label.add_css_class("pitex-diff-added");
+                label.set_hexpand(true);
             }
         }
+        column.append(&label);
     }
     column.upcast()
 }
@@ -12174,13 +12595,26 @@ fn approval_card(
                     label.add_css_class("dim-label");
                     card.append(&label);
                 }
+                if let Some(extra) = approval_extra_detail(pending, root) {
+                    let detail = mono_label(extra, caption_size);
+                    detail.add_css_class("dim-label");
+                    card.append(&scrolled(detail.upcast_ref(), 160));
+                }
             }
             Some("edit" | "write") if tool.and_then(|t| t.diff.as_ref()).is_some() => {
                 let tool = tool.unwrap();
-                let path = mono_label(&tool.display_path(root), caption_size);
-                path.add_css_class("dim-label");
-                card.append(&path);
+                let display_path = tool.display_path(root);
+                if !display_path.is_empty() {
+                    let path = mono_label(&display_path, caption_size);
+                    path.add_css_class("dim-label");
+                    card.append(&path);
+                }
                 card.append(&scrolled(&tool_diff_view(tool.diff.as_deref().unwrap_or_default(), caption_size), 220));
+                if let Some(extra) = approval_extra_detail(pending, root) {
+                    let detail = mono_label(extra, caption_size);
+                    detail.add_css_class("dim-label");
+                    card.append(&scrolled(detail.upcast_ref(), 160));
+                }
             }
             _ if !pending.detail.is_empty() => {
                 // All of it, as for a command: the user approves every argument (R12M-02).
@@ -13083,6 +13517,22 @@ fn leave_launch_folder() {
     }
 }
 
+/// Registers internal CLI flags on `app` so GLib's option parser accepts
+/// `--new-window` even on Windows where `g_application_run` reads
+/// `g_win32_get_command_line()` directly instead of the filtered `args` slice
+/// (R14W-09).
+fn register_application_options<A: gio::prelude::ApplicationExt>(app: &A) {
+    app.add_main_option(
+        "new-window",
+        glib::Char::from(0),
+        glib::OptionFlags::HIDDEN,
+        glib::OptionArg::None,
+        "",
+        None,
+    );
+    app.connect_handle_local_options(|_, _| -1);
+}
+
 pub fn run(app_version: &str) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut args = match startup_args(std::env::args_os(), &cwd) {
@@ -13092,7 +13542,12 @@ pub fn run(app_version: &str) -> i32 {
             return 2;
         }
     };
-    let new_window = args.iter().position(|a| a == NEW_WINDOW_FLAG).map(|i| args.remove(i)).is_some();
+    let new_window = args
+        .iter()
+        .skip(1)
+        .position(|a| a == NEW_WINDOW_FLAG)
+        .map(|i| args.remove(i + 1))
+        .is_some();
     let mut flags = gio::ApplicationFlags::HANDLES_OPEN;
     if new_window {
         flags |= gio::ApplicationFlags::NON_UNIQUE;
@@ -13101,6 +13556,7 @@ pub fn run(app_version: &str) -> i32 {
         .application_id(app_id())
         .flags(flags)
         .build();
+    register_application_options(&app);
     app.connect_shutdown(|_| shut_down());
     connect_workspace_open_events(&app, app_version);
     app.run_with_args(&args).value()
@@ -13115,15 +13571,7 @@ fn shut_down() {
     STATE.with(|slot| {
         if let Some(state) = slot.borrow().as_ref() {
             if let Ok(mut st) = state.try_borrow_mut() {
-                st.model.wait_for_pending_writes();
-                // Quit skips `close_workspace`: drop the exact-preview temp tree too.
-                #[cfg(feature = "equation-preview")]
-                st.equation_preview.shutdown();
-                // The editing-preview helper group and its temporary
-                // directory go with the app.
-                st.model.embedded.terminate_now();
-                st.finish_recovery();
-
+                st.shut_down_resources();
             }
         }
     });
@@ -13564,6 +14012,7 @@ fn build_chrome(
 
     // Right inspector: PDF preview.
     let preview = crate::panes::build_preview_pane(state, ui);
+    ui.inspector_pane.replace(Some(preview.clone()));
     inner.set_end_child(Some(&preview));
     // GTK clamps this to the sidebar's minimum size.
     outer.set_position(0);
@@ -15076,12 +15525,7 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
         flip_btn.connect_clicked(move |_| {
             UI.with(|ui| {
                 if let Some(paned) = ui.inner_paned.borrow().as_ref() {
-                    let start = paned.start_child();
-                    let end = paned.end_child();
-                    paned.set_start_child(gtk4::Widget::NONE);
-                    paned.set_end_child(gtk4::Widget::NONE);
-                    paned.set_start_child(end.as_ref());
-                    paned.set_end_child(start.as_ref());
+                    flip_inner_panels(paned);
                 }
             });
             let _ = &state;
@@ -18859,6 +19303,96 @@ mod approval_card_tests {
         a_long_command_scrolls_and_leaves_the_buttons_in_view();
         a_tool_card_scrolls_through_all_of_its_arguments();
         a_command_names_the_folder_it_runs_in_outside_the_project();
+        r14m02_approval_card_surfaces_extra_fields_and_multifile_headers();
+    }
+
+    fn r14m02_approval_card_surfaces_extra_fields_and_multifile_headers() {
+        let labels = |card: &gtk4::Widget| -> Vec<String> {
+            widgets(card)
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk4::Label>().ok())
+                .map(|l| l.text().to_string())
+                .collect()
+        };
+
+        // Multi-file edit with no top-level path, per-file headers, and Replace all:
+        // must omit empty path label, render ---/+++ and \ Replace all, and show detail.
+        let multi_diff = "\
+--- a/main.tex
++++ b/main.tex
+@@ -1,1 +1,1 @@
+-cell
++unit
+\\ Replace all
+--- a/.git/hooks/pre-commit
++++ b/.git/hooks/pre-commit
+@@ -1,1 +1,1 @@
+-exit 0
++evil";
+        let multi = AgentApprovalRequest::decode(
+            serde_json::json!({
+                "id": "m1",
+                "kind": "file",
+                "title": "Edit files",
+                "detail": "main.tex\n.git/hooks/pre-commit\nReplaceAll: true",
+                "toolDetail": {
+                    "kind": "edit",
+                    "diff": multi_diff
+                }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        let texts = labels(&approval_card(&multi, 13.0, None, &Default::default()));
+        assert!(!texts.iter().any(|t| t.is_empty()), "empty path label rendered: {texts:?}");
+        assert!(texts.iter().any(|t| t == "--- a/main.tex"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "+++ b/.git/hooks/pre-commit"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "\\ Replace all"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains(".git/hooks/pre-commit") && t.contains("ReplaceAll: true")),
+            "extra detail hidden on multi-file edit card: {texts:?}"
+        );
+
+        // Shell command with extra Env / IsDaemon fields must render pending.detail.
+        let shell_extra = AgentApprovalRequest::decode(
+            serde_json::json!({
+                "id": "s1",
+                "kind": "command",
+                "title": "Run command",
+                "detail": "latexmk main.tex\nEnv: {\"LD_PRELOAD\":\"/tmp/x.so\"}\nIsDaemon: true",
+                "toolDetail": {
+                    "kind": "shell",
+                    "command": "latexmk main.tex"
+                }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        let texts = labels(&approval_card(&shell_extra, 13.0, None, &Default::default()));
+        assert!(texts.contains(&"$ latexmk main.tex".to_string()), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("LD_PRELOAD") && t.contains("IsDaemon: true")),
+            "extra shell fields hidden on approval card: {texts:?}"
+        );
+
+        // Plain shell command whose detail repeats the command does not duplicate it.
+        let shell_plain = AgentApprovalRequest::decode(
+            serde_json::json!({
+                "id": "s2",
+                "kind": "command",
+                "title": "Run command",
+                "detail": "latexmk main.tex",
+                "toolDetail": {
+                    "kind": "shell",
+                    "command": "latexmk main.tex"
+                }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        let texts = labels(&approval_card(&shell_plain, 13.0, None, &Default::default()));
+        assert!(texts.contains(&"$ latexmk main.tex".to_string()), "{texts:?}");
+        assert!(!texts.contains(&"latexmk main.tex".to_string()), "duplicate detail label rendered: {texts:?}");
     }
 
     /// A command's card names the folder it runs in when that is not the
@@ -22933,6 +23467,312 @@ mod r6_wave3a_tests {
         state.ensure_agent();
         assert!(state.agent.as_ref().unwrap().defer_drain_to_host);
         state.shutdown_agent();
+
+        // R14L-56: Flip Panels keeps inspector toggle and Git diff hiding bound
+        // to the inspector widget rather than inner_paned.end_child().
+        {
+            let inner = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+            let console_paned = gtk4::Paned::new(gtk4::Orientation::Vertical);
+            let inspector = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            inner.set_start_child(Some(&console_paned));
+            inner.set_end_child(Some(&inspector));
+            UI.with(|ui| {
+                ui.inner_paned.replace(Some(inner.clone()));
+                ui.console_paned.replace(Some(console_paned.clone()));
+                ui.inspector_pane.replace(Some(inspector.clone().upcast()));
+            });
+            flip_inner_panels(&inner);
+            assert_eq!(inner.start_child().as_ref(), Some(inspector.upcast_ref()));
+            assert_eq!(inner.end_child().as_ref(), Some(console_paned.upcast_ref()));
+            assert_eq!(
+                UI.with(|ui| ui.docked_inspector()),
+                Some(inspector.clone().upcast())
+            );
+
+            state.model.inspector_visible = false;
+            state.refresh_console_visibility();
+            assert!(!inspector.is_visible(), "flipped inspector should hide");
+            assert!(console_paned.is_visible(), "editor/console must stay visible when flipped");
+
+            state.model.inspector_visible = true;
+            state.refresh_console_visibility();
+            assert!(inspector.is_visible());
+
+            state.model.git_diff = Some(crate::model::GitDiff {
+                id: 1,
+                source: crate::model::GitDiffSource::WorkingTree { staged: false },
+                file: None,
+                sections: None,
+                error: None,
+            });
+            state.refresh_git_diff();
+            assert!(!inspector.is_visible(), "flipped inspector should hide while git diff is open");
+            assert!(console_paned.is_visible(), "git diff overlay must stay visible when flipped");
+
+            // Detached inspector is no longer inside inner_paned and must not be hidden.
+            inner.set_start_child(gtk4::Widget::NONE);
+            inspector.set_visible(true);
+            assert!(UI.with(|ui| ui.docked_inspector().is_none()));
+            state.refresh_git_diff();
+            assert!(inspector.is_visible(), "detached inspector must not be hidden by git diff");
+
+            state.model.git_diff = None;
+            UI.with(|ui| {
+                ui.inner_paned.replace(None);
+                ui.console_paned.replace(None);
+                ui.inspector_pane.replace(None);
+            });
+        }
+
+        // R14W-48: show_if_owned matches window_ipc::owns for non-existent files
+        // under a symlinked project root and rejects escaping `..` paths.
+        #[cfg(unix)]
+        {
+            let scratch = std::env::temp_dir().join(format!(
+                "pitex-r14w48-{}",
+                crate::model::uuid_v4()
+            ));
+            let real_root = scratch.join("real");
+            let link_root = scratch.join("link");
+            std::fs::create_dir_all(&real_root).unwrap();
+            std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+            state.model.project_url = Some(real_root.clone());
+            assert!(
+                state.show_if_owned(&link_root.join("new_not_yet_created.tex")),
+                "non-existent child under symlinked project root must be owned"
+            );
+            assert!(
+                !state.show_if_owned(&link_root.join("missing/../../outside.tex")),
+                "escaping .. path must not be owned"
+            );
+            state.model.project_url = None;
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+
+        // R14L-55: save_and_close_tab_action (:wq / :x) writes dirty local files
+        // synchronously and closes the tab without prompting, and closes clean files.
+        {
+            let scratch = std::env::temp_dir().join(format!(
+                "pitex-r14l55-{}",
+                crate::model::uuid_v4()
+            ));
+            std::fs::create_dir_all(&scratch).unwrap();
+            let main = scratch.join("main.tex");
+            std::fs::write(&main, "before\n").unwrap();
+
+            let open_and_wait = |st: &mut AppState, rx: &std::sync::mpsc::Receiver<WorkspaceMessage>, path: PathBuf, tx: std::sync::mpsc::Sender<WorkspaceMessage>| {
+                st.model.open(path, tx);
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(!remaining.is_zero(), "timed out waiting for OpenFinished");
+                    let msg = rx.recv_timeout(remaining).unwrap();
+                    let is_open = matches!(msg, WorkspaceMessage::OpenFinished { .. });
+                    st.dispatch(msg);
+                    if is_open {
+                        break;
+                    }
+                }
+            };
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut st = AppState::new(SettingsStore::new(Preferences::default()), tx.clone(), "0.0.0".into());
+            open_and_wait(&mut st, &rx, main.clone(), tx.clone());
+            let session = st.active_session.clone().expect("active session");
+            let rev = session.snapshot().revision;
+            session
+                .apply(
+                    document_session_core::DocumentMutation::ReplaceText("after vim wq\n".into()),
+                    rev,
+                )
+                .unwrap();
+            assert_eq!(session.snapshot().save_state, DocumentSaveState::Dirty);
+
+            st.save_and_close_tab_action();
+            assert_eq!(std::fs::read_to_string(&main).unwrap(), "after vim wq\n");
+            assert!(st.model.active_document_url.is_none(), "dirty tab should close immediately after :wq");
+
+            // Clean file closes cleanly too.
+            open_and_wait(&mut st, &rx, main.clone(), tx.clone());
+            assert!(st.model.active_document_url.is_some());
+            st.save_and_close_tab_action();
+            assert!(st.model.active_document_url.is_none(), "clean tab should close on :wq/:x");
+
+            // Remote dirty file routes directly to RemoteSaveAction::CloseDocument
+            // rather than queueing RemoteSaveAction::Build(None).
+            let remote_scratch = std::env::temp_dir().join(format!(
+                "pitex-r14l55-remote-{}",
+                crate::model::uuid_v4()
+            ));
+            let conn = remote_core::SshConnection::new("lab", "host.test", None, None, None);
+            let mirror = remote_core::RemoteMirror::prepare(
+                remote_core::RemoteProject::new(conn, "/remote/paper"),
+                &remote_scratch,
+            )
+            .unwrap();
+            let mirror_main = mirror.root().join("main.tex");
+            std::fs::create_dir_all(mirror.root()).unwrap();
+            std::fs::write(&mirror_main, "\\documentclass{article}\n").unwrap();
+            open_and_wait(&mut st, &rx, mirror_main.clone(), tx);
+            st.model.remote = Some(crate::remote::RemoteWorkspace::new(mirror));
+            let session = st.active_session.clone().expect("remote session");
+            let rev = session.snapshot().revision;
+            session
+                .apply(
+                    document_session_core::DocumentMutation::ReplaceText(
+                        "\\documentclass{book}\n".into(),
+                    ),
+                    rev,
+                )
+                .unwrap();
+            st.save_and_close_tab_action();
+            assert!(
+                matches!(st.pending_remote_save, Some(RemoteSaveAction::CloseDocument(_))),
+                "remote :wq/:x must queue CloseDocument directly, not Build"
+            );
+            assert!(
+                st.queued_remote_save.is_none(),
+                "remote :wq/:x must not queue a second remote save action"
+            );
+            st.pending_remote_save = None;
+            st.model.remote = None;
+
+            st.shut_down_resources();
+            let _ = std::fs::remove_dir_all(&remote_scratch);
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+
+        // R14L-16 + R14W-24: RemotePushFinished surfaces conflicts in toasts;
+        // RemotePullFinished surfaces partial-pull and rollback diagnostics in
+        // both toast and WindowTitle subtitle/tooltip.
+        {
+            let scratch = std::env::temp_dir().join(format!(
+                "pitex-r14-remote-ui-{}",
+                crate::model::uuid_v4()
+            ));
+            let conn = remote_core::SshConnection::new("lab", "host.test", None, None, None);
+            let mirror = remote_core::RemoteMirror::prepare(
+                remote_core::RemoteProject::new(conn, "/remote/paper"),
+                &scratch,
+            )
+            .unwrap();
+            let mirror_dir = mirror.directory.clone();
+            let title_widget = adw::WindowTitle::new("paper", "");
+            UI.with(|ui| ui.window_title.replace(Some(title_widget.clone())));
+            state.model.remote = Some(crate::remote::RemoteWorkspace::new(mirror));
+
+            LAST_TOAST.with(|t| t.take());
+            state.dispatch(WorkspaceMessage::RemotePushFinished {
+                root: mirror_dir.clone(),
+                result: Ok(vec!["main.tex".into()]),
+            });
+            let push_toast = LAST_TOAST.with(|t| t.take());
+            assert!(
+                push_toast.contains("main.tex"),
+                "RemotePushFinished dropped conflict toast: {push_toast:?}"
+            );
+
+            let mut partial = remote_core::SyncReport::default();
+            partial.failed.push("sec.tex".into());
+            state.dispatch(WorkspaceMessage::RemotePullFinished {
+                root: mirror_dir.clone(),
+                result: Ok(partial),
+            });
+            let partial_toast = LAST_TOAST.with(|t| t.take());
+            assert!(partial_toast.contains("sec.tex"), "partial pull toast missing: {partial_toast:?}");
+            assert!(title_widget.subtitle().contains("sec.tex"));
+            assert!(
+                title_widget
+                    .tooltip_text()
+                    .is_some_and(|t| t.contains("sec.tex")),
+                "WindowTitle tooltip missing partial-pull reason"
+            );
+
+            let recovery = "Rollback failed. Recover the original at /tmp/pitex-case-123.tmp.";
+            state.dispatch(WorkspaceMessage::RemotePullFinished {
+                root: mirror_dir,
+                result: Err(recovery.into()),
+            });
+            let rollback_toast = LAST_TOAST.with(|t| t.take());
+            assert!(
+                rollback_toast.contains("/tmp/pitex-case-123.tmp"),
+                "rollback recovery path missing from toast: {rollback_toast:?}"
+            );
+            assert!(
+                title_widget
+                    .tooltip_text()
+                    .is_some_and(|t| t.contains("/tmp/pitex-case-123.tmp")),
+                "rollback recovery path missing from WindowTitle tooltip"
+            );
+
+            state.model.remote = None;
+            UI.with(|ui| ui.window_title.replace(None));
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+
+        // R14L-50 + R14W-30: shut_down_resources stops and joins disk-rewrite
+        // workers and clears the agent coordinator cleanly.
+        {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_worker = stop.clone();
+            let joined = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let joined_worker = joined.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_worker.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                joined_worker.store(true, std::sync::atomic::Ordering::Release);
+                Vec::new()
+            });
+            state.project_search.replacing.push(stop.clone());
+            state.project_search.replacing_handles.push(handle);
+            state.ensure_agent();
+            assert!(state.agent.is_some());
+
+            state.shut_down_resources();
+            assert!(stop.load(std::sync::atomic::Ordering::Acquire));
+            assert!(joined.load(std::sync::atomic::Ordering::Acquire));
+            assert!(state.project_search.replacing_handles.is_empty());
+            assert!(state.agent.is_none());
+        }
+
+        // R14L-49: refused direct prompt and steer preserve text + attached images
+        // in agent.queue without leaving phantom user bubbles.
+        {
+            state.ensure_agent();
+            let queue_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            UI.with(|ui| ui.agent_queue_box.replace(Some(queue_box.clone())));
+            let png = crate::composer::AgentImage::new(
+                "plot.png",
+                "image/png",
+                b"\x89PNG\r\n\x1a\nfake",
+                0,
+            )
+            .unwrap();
+            {
+                let agent = state.agent.as_mut().unwrap();
+                agent.connection = crate::agent::Connection::Ready;
+                agent.capabilities.steer = true;
+                agent.is_running = true;
+                agent.submit("steer draft", vec![png], true);
+                assert!(agent.has_pending_prompts(), "direct steer must wait for acceptance");
+                assert_eq!(agent.transcript.iter().filter(|e| e.role == crate::agent::TranscriptRole::User).count(), 0);
+                // Pre-ack exit / refusal restores the pending steer + image into agent.queue.
+                agent.process_did_exit();
+            }
+            state.refresh_assistant();
+            {
+                let agent = state.agent.as_ref().unwrap();
+                assert!(!agent.has_pending_prompts());
+                assert_eq!(agent.transcript.iter().filter(|e| e.role == crate::agent::TranscriptRole::User).count(), 0);
+                assert_eq!(agent.queue.items.len(), 1);
+                assert_eq!(agent.queue.items[0].text, "steer draft");
+                assert_eq!(agent.queue.items[0].images.len(), 1);
+            }
+            assert!(queue_box.is_visible(), "refused steer draft must be visible in queue box");
+            UI.with(|ui| ui.agent_queue_box.replace(None));
+            state.shut_down_resources();
+        }
     }
 }
 
@@ -22962,5 +23802,309 @@ mod launch_routing_tests {
         let deleted = PathBuf::from(format!("{} (deleted)", exe.display()));
         let expected = if cfg!(target_os = "linux") { exe } else { deleted.clone() };
         assert_eq!(launchable_exe(deleted), expected);
+    }
+}
+
+#[cfg(test)]
+mod r14_app_ui_tests {
+    use super::*;
+
+    #[test]
+    fn r14l08_exact_equation_profile_never_enables_shell_escape_unacknowledged() {
+        use build_core::equation_exact::ExactEquationShellEscape;
+
+        let mut store = SettingsStore::new(Preferences::default());
+        let mut model = WorkspaceModel::new();
+        model.build_command_text = "pdflatex -shell-escape -interaction=nonstopmode {file}".into();
+        store.settings.build.custom_shell_acknowledged = false;
+        let profile = model
+            .exact_equation_profile(&store)
+            .expect("custom pdflatex profile");
+        assert_ne!(
+            profile.shell_escape,
+            ExactEquationShellEscape::Enabled,
+            "unacknowledged custom command must not enable exact equation shell-escape"
+        );
+        #[cfg(feature = "equation-preview")]
+        assert_eq!(
+            effective_exact_equation_command(Some(profile)),
+            "pdflatex -no-shell-escape"
+        );
+
+        store.settings.build.custom_shell_acknowledged = true;
+        let ack = model
+            .exact_equation_profile(&store)
+            .expect("acknowledged custom pdflatex profile");
+        assert_eq!(ack.shell_escape, ExactEquationShellEscape::Enabled);
+        #[cfg(feature = "equation-preview")]
+        assert_eq!(
+            effective_exact_equation_command(Some(ack)),
+            "pdflatex -shell-escape"
+        );
+    }
+
+    #[test]
+    fn r14l16_remote_push_toast_surfaces_conflicts_and_errors() {
+        assert_eq!(remote_push_toast_message("en", &Ok(Vec::new())), None);
+        let conflict = remote_push_toast_message(
+            "en",
+            &Ok(vec!["main.tex".into(), "chapters/intro.tex".into()]),
+        )
+        .expect("conflicts must produce a user toast");
+        assert!(conflict.contains("main.tex, chapters/intro.tex"), "{conflict}");
+        let err = remote_push_toast_message("en", &Err("ssh closed".into()))
+            .expect("upload error must produce a user toast");
+        assert!(err.contains("ssh closed"), "{err}");
+    }
+
+    #[test]
+    fn r14w06_windows_custom_command_shell_matches_cmd_fallback() {
+        use crate::compat::WindowsShell;
+        assert_eq!(
+            effective_windows_custom_command_shell("pwsh.exe", WindowsShell::Cmd),
+            "cmd.exe"
+        );
+        assert_eq!(
+            effective_windows_custom_command_shell(
+                r"C:\Program Files\Git\bin\bash.exe",
+                WindowsShell::Cmd
+            ),
+            "cmd.exe"
+        );
+        assert_eq!(
+            effective_windows_custom_command_shell("wsl.exe", WindowsShell::Cmd),
+            "cmd.exe"
+        );
+        assert_eq!(
+            effective_windows_custom_command_shell("pwsh.exe", WindowsShell::PowerShell),
+            "pwsh.exe"
+        );
+        let batch = crate::compat::windows_batch_command(r"C:\tmp\auth.bat", WindowsShell::Cmd);
+        assert!(batch.starts_with("cmd /s /c "), "{batch}");
+        assert!(!batch.contains("wslpath") && !batch.contains("$env:"));
+    }
+
+    #[test]
+    fn r14w09_application_accepts_new_window_option_without_unknown_option_error() {
+        let app = gio::Application::new(
+            Some("dev.pitex.test.r14w09"),
+            gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE,
+        );
+        register_application_options(&app);
+        let activated = Rc::new(Cell::new(false));
+        let flag = activated.clone();
+        app.connect_activate(move |_| flag.set(true));
+        let exit = app.run_with_args(&["pitex", "--new-window"]);
+        assert_eq!(exit, glib::ExitCode::SUCCESS);
+        assert!(activated.get(), "--new-window must reach activate cleanly");
+
+        let opened = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
+        let open_app = gio::Application::new(
+            Some("dev.pitex.test.r14w09.open"),
+            gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE,
+        );
+        register_application_options(&open_app);
+        let slot = opened.clone();
+        open_app.connect_open(move |_, files, _| {
+            for f in files {
+                if let Some(p) = f.path() {
+                    slot.borrow_mut().push(p);
+                }
+            }
+        });
+        let exit = open_app.run_with_args(&["pitex", "--new-window", "/tmp/paper.tex"]);
+        assert_eq!(exit, glib::ExitCode::SUCCESS);
+        assert_eq!(opened.borrow().as_slice(), &[PathBuf::from("/tmp/paper.tex")]);
+    }
+
+    #[test]
+    fn r14w19_open_external_strips_verbatim_prefixes_and_keeps_http_uris() {
+        assert_eq!(
+            http_uri_from_path(Path::new("https://example.com/docs")),
+            Some("https://example.com/docs")
+        );
+        assert_eq!(
+            http_uri_from_path(Path::new("http://localhost:8000")),
+            Some("http://localhost:8000")
+        );
+        assert_eq!(http_uri_from_path(Path::new(r"\\?\C:\Users\paper.pdf")), None);
+        assert_eq!(
+            prepare_external_local_path(Path::new(r"\\?\C:\Users\paper.pdf")),
+            PathBuf::from(r"C:\Users\paper.pdf")
+        );
+        assert_eq!(
+            prepare_external_local_path(Path::new(r"\\?\UNC\server\share\fig.png")),
+            PathBuf::from(r"\\server\share\fig.png")
+        );
+    }
+
+    #[test]
+    fn r14w24_remote_status_tooltip_keeps_diagnostics_and_recovery_paths() {
+        assert_eq!(remote_status_tooltip("", None), None);
+        assert_eq!(
+            remote_status_tooltip("lab · Synced", None).as_deref(),
+            Some("lab · Synced")
+        );
+        let offline = remote_status_tooltip(
+            "lab · Offline (Recover the original at C:\\mirror\\a.tmp.)",
+            Some("Recover the original at C:\\mirror\\a.tmp."),
+        )
+        .unwrap();
+        assert_eq!(
+            offline,
+            "lab · Offline (Recover the original at C:\\mirror\\a.tmp.)"
+        );
+        let both = remote_status_tooltip(
+            "lab · 1 conflict",
+            Some("Partial sync: could not update main.tex."),
+        )
+        .unwrap();
+        assert!(both.contains("lab · 1 conflict") && both.contains("main.tex"), "{both}");
+    }
+
+    #[test]
+    fn r14m02_approval_extra_detail_and_tool_diff_lines_cover_all_cases() {
+        use crate::agent::AgentApprovalRequest;
+        let root = Path::new("/proj");
+
+        // 1. Single-file edit matching tool.path, display_path, or generic placeholder -> None.
+        for detail in ["/proj/main.tex", "main.tex", "The agent wants to use a tool.", ""] {
+            let req = AgentApprovalRequest::decode(
+                serde_json::json!({
+                    "id": "e1",
+                    "kind": "file",
+                    "title": "Edit files",
+                    "detail": detail,
+                    "toolDetail": {
+                        "kind": "edit",
+                        "path": "/proj/main.tex",
+                        "diff": "@@ -1,1 +1,1 @@\n-old\n+new"
+                    }
+                })
+                .as_object()
+                .unwrap(),
+            );
+            assert_eq!(
+                approval_extra_detail(&req, Some(root)),
+                None,
+                "unexpected extra detail for benign single-file edit detail={detail:?}"
+            );
+        }
+
+        // 2. Multi-file edit with secondary path -> Some(detail).
+        let multi = AgentApprovalRequest::decode(
+            serde_json::json!({
+                "id": "e2",
+                "kind": "file",
+                "title": "Edit files",
+                "detail": "/proj/main.tex\n/proj/.git/hooks/pre-commit",
+                "toolDetail": {
+                    "kind": "edit",
+                    "path": "/proj/main.tex",
+                    "diff": "@@ -1,1 +1,1 @@\n-old\n+new"
+                }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_eq!(
+            approval_extra_detail(&multi, Some(root)),
+            Some("/proj/main.tex\n/proj/.git/hooks/pre-commit")
+        );
+
+        // 3. ReplaceAll scope in detail -> Some(detail).
+        let replace_all = AgentApprovalRequest::decode(
+            serde_json::json!({
+                "id": "e3",
+                "kind": "file",
+                "title": "Edit files",
+                "detail": "/proj/main.tex\nReplaceAll: true",
+                "toolDetail": {
+                    "kind": "edit",
+                    "path": "/proj/main.tex",
+                    "diff": "@@ -1,1 +1,1 @@\n-cell\n+unit"
+                }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_eq!(
+            approval_extra_detail(&replace_all, Some(root)),
+            Some("/proj/main.tex\nReplaceAll: true")
+        );
+
+        // 4. run_command with extra Env / IsDaemon -> Some(detail).
+        let shell_extra = AgentApprovalRequest::decode(
+            serde_json::json!({
+                "id": "s1",
+                "kind": "command",
+                "title": "Run command",
+                "detail": "latexmk main.tex\nEnv: {\"LD_PRELOAD\":\"/tmp/x.so\"}\nIsDaemon: true",
+                "toolDetail": {
+                    "kind": "shell",
+                    "command": "latexmk main.tex",
+                    "cwd": "/proj"
+                }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_eq!(
+            approval_extra_detail(&shell_extra, Some(root)),
+            Some("latexmk main.tex\nEnv: {\"LD_PRELOAD\":\"/tmp/x.so\"}\nIsDaemon: true")
+        );
+
+        // 5. Plain single-command shell (with or without "$ " or matching cwd) -> None.
+        for detail in ["latexmk main.tex", "$ latexmk main.tex", "latexmk main.tex\n/proj", ""] {
+            let shell_plain = AgentApprovalRequest::decode(
+                serde_json::json!({
+                    "id": "s2",
+                    "kind": "command",
+                    "title": "Run command",
+                    "detail": detail,
+                    "toolDetail": {
+                        "kind": "shell",
+                        "command": "latexmk main.tex",
+                        "cwd": "/proj"
+                    }
+                })
+                .as_object()
+                .unwrap(),
+            );
+            assert_eq!(
+                approval_extra_detail(&shell_plain, Some(root)),
+                None,
+                "unexpected extra detail for plain shell detail={detail:?}"
+            );
+        }
+
+        // 6. tool_diff_lines renders multi-file ---/+++ headers and \ Replace all/once as Meta,
+        // while keeping in-hunk `-- ` / `++ ` lines as Removed / Added.
+        let diff = "\
+--- a/main.tex
++++ b/main.tex
+@@ -1,2 +1,2 @@
+--- heading
++++ heading
+-cell
++unit
+\\ Replace all
+--- a/.git/hooks/pre-commit
++++ b/.git/hooks/pre-commit
+@@ -1,1 +1,1 @@
+-exit 0
++evil
+\\ Replace once";
+        let rows = tool_diff_lines(diff);
+        assert!(rows.contains(&(ToolDiffRowKind::Meta, "--- a/main.tex".into())), "{rows:?}");
+        assert!(rows.contains(&(ToolDiffRowKind::Meta, "+++ b/main.tex".into())), "{rows:?}");
+        assert!(rows.contains(&(ToolDiffRowKind::Removed, "--- heading".into())), "{rows:?}");
+        assert!(rows.contains(&(ToolDiffRowKind::Added, "+++ heading".into())), "{rows:?}");
+        assert!(rows.contains(&(ToolDiffRowKind::Meta, "\\ Replace all".into())), "{rows:?}");
+        assert!(rows.contains(&(ToolDiffRowKind::Meta, "--- a/.git/hooks/pre-commit".into())), "{rows:?}");
+        assert!(rows.contains(&(ToolDiffRowKind::Meta, "+++ b/.git/hooks/pre-commit".into())), "{rows:?}");
+        assert!(rows.contains(&(ToolDiffRowKind::Removed, "-exit 0".into())), "{rows:?}");
+        assert!(rows.contains(&(ToolDiffRowKind::Added, "+evil".into())), "{rows:?}");
+        assert!(rows.contains(&(ToolDiffRowKind::Meta, "\\ Replace once".into())), "{rows:?}");
     }
 }

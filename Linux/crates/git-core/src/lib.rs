@@ -59,6 +59,27 @@ pub struct GitCommit {
     pub message: String,
 }
 
+/// Extra commit-scope state captured alongside `GitStatus` so Commit refuses
+/// when an in-progress merge/cherry-pick/revert starts or changes, when
+/// `HEAD` switches between detached and a literal branch named `HEAD`, or
+/// when the staged/worktree file bytes that Commit would record change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommitGuardState {
+    /// True when `HEAD` is detached (`## HEAD (no branch)` or no symbolic ref).
+    pub detached_head: bool,
+    /// Full symbolic ref name when attached (e.g. `refs/heads/main` or `refs/heads/HEAD`).
+    pub symbolic_head: Option<String>,
+    /// Active `MERGE_HEAD` OID, if a merge is in progress.
+    pub merge_head: Option<String>,
+    /// Active `CHERRY_PICK_HEAD` OID, if a cherry-pick is in progress.
+    pub cherry_pick_head: Option<String>,
+    /// Active `REVERT_HEAD` OID, if a revert is in progress.
+    pub revert_head: Option<String>,
+    /// Content fingerprint of the index entries (staged commit) or tracked
+    /// worktree files (`commit -am`) that Commit would record.
+    pub content_fingerprint: Option<String>,
+}
+
 /// Repository snapshot for the Git Integration panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitStatus {
@@ -378,7 +399,10 @@ impl RowGuard {
 
     /// The error to show when `status_args` output lists an entry under one
     /// of the names, or no longer lists the row as it was shown.
-    pub fn refusal(&self, raw: &str) -> Option<String> {
+    /// Accepts raw bytes (`&[u8]`) as well as `&str`/`&String` so callers can
+    /// avoid lossy UTF-8 decoding before checking row guards.
+    pub fn refusal(&self, raw: impl AsRef<[u8]>) -> Option<String> {
+        let raw = raw.as_ref();
         if !is_untracked_folder(&self.row) {
             if let Some(error) = self.entry_inside(raw) {
                 return Some(error);
@@ -416,46 +440,59 @@ impl RowGuard {
         args
     }
 
-    fn entry_inside(&self, raw: &str) -> Option<String> {
-        for field in porcelain_records(raw) {
-            let (Some(&x), Some(path)) = (field.as_bytes().first(), field.get(3..)) else { continue };
+    fn entry_inside(&self, raw: &[u8]) -> Option<String> {
+        for field in porcelain_records_bytes(raw) {
+            let (Some(&x), Some(path)) = (field.first(), field.get(3..)) else { continue };
             if self.indexed_only && matches!(x, b' ' | b'?' | b'!') {
                 continue;
             }
-            let inside = |name: &&String| path.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('/'));
+            let inside = |name: &&String| {
+                path.strip_prefix(name.as_bytes())
+                    .is_some_and(|rest| rest.starts_with(b"/"))
+            };
             if let Some(name) = self.names().find(inside) {
-                return Some(format!("Cannot change '{name}': '{path}' is in its place. Move it first; nothing was changed."));
+                let display = String::from_utf8_lossy(path);
+                return Some(format!("Cannot change '{name}': '{display}' is in its place. Move it first; nothing was changed."));
             }
         }
         None
     }
 }
-/// The `XY path` records of `status --porcelain=v1 -z` output. A rename or
-/// copy, in the index (`R `) or in the worktree (` R`), is followed by its
-/// source name as a field of its own, which is skipped.
-fn porcelain_records(raw: &str) -> impl Iterator<Item = &str> {
-    let mut fields = raw.split('\0');
+/// The `XY path` records of `status --porcelain=v1 -z` output as raw bytes.
+/// A rename or copy, in the index (`R `) or in the worktree (` R`), is
+/// followed by its source name as a field of its own, which is skipped.
+fn porcelain_records_bytes(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut fields = raw.split(|&byte| byte == 0);
     std::iter::from_fn(move || {
         let field = fields.next()?;
-        if field.bytes().take(2).any(|status| matches!(status, b'R' | b'C')) {
+        if field.iter().take(2).any(|&status| matches!(status, b'R' | b'C')) {
             fields.next();
         }
         Some(field)
     })
 }
+/// Raw-byte counterpart of `snapshot_files`: returns the exact raw path bytes
+/// of every present worktree file listed in `status --porcelain=v1 -z` output
+/// without lossy UTF-8 conversion, avoiding `U+FFFD` sibling collisions.
+pub fn snapshot_files_bytes(raw: &[u8]) -> Vec<Vec<u8>> {
+    let mut files = Vec::new();
+    for field in porcelain_records_bytes(raw) {
+        let (Some(&[x, y, b' ']), Some(path)) = (field.get(..3), field.get(3..)) else { continue };
+        let absent = (y == b'D' && x != b'U') || (x == b'D' && y == b' ');
+        if !absent && !path.is_empty() && !path.ends_with(b"/") {
+            files.push(path.to_vec());
+        }
+    }
+    files
+}
 /// The worktree files `RowGuard::snapshot_status_args` output lists; a
 /// deleted file has no content to read, and a nested repository's `dir/`
 /// line is not a file.
 pub fn snapshot_files(raw: &str) -> Vec<String> {
-    let mut files = Vec::new();
-    for field in porcelain_records(raw) {
-        let (Some(&[x, y, b' ']), Some(path)) = (field.as_bytes().get(..3), field.get(3..)) else { continue };
-        let absent = (y == b'D' && x != b'U') || (x == b'D' && y == b' ');
-        if !absent && !path.is_empty() && !path.ends_with('/') {
-            files.push(path.to_owned());
-        }
-    }
-    files
+    snapshot_files_bytes(raw.as_bytes())
+        .into_iter()
+        .filter_map(|bytes| String::from_utf8(bytes).ok())
+        .collect()
 }
 pub fn hash_object_args(files: &[String]) -> Vec<String> {
     let mut args: Vec<String> = ["hash-object", "--no-filters", "--"].map(String::from).to_vec();
@@ -558,6 +595,30 @@ pub fn latexdiff_args(rev: &str, main: &str, outdir: &str) -> Vec<String> {
         "-r".into(),
         rev.into(),
         main.into(),
+    ]
+}
+
+/// `git archive` argv extracting `rev` as an uncompressed tar archive to
+/// `archive_path` without invoking Perl `latexdiff-vc` or a shell.
+pub fn latexdiff_archive_args(archive_path: &str, rev: &str) -> Vec<String> {
+    vec![
+        "archive".into(),
+        "--format=tar".into(),
+        "-o".into(),
+        archive_path.into(),
+        rev.into(),
+        "--".into(),
+    ]
+}
+
+/// Direct `latexdiff` argv comparing an unpacked historical file `old_main`
+/// against `current_main` with `--flatten` and no `latexdiff-vc` shell wrapper.
+pub fn latexdiff_direct_args(old_main: &str, current_main: &str) -> Vec<String> {
+    vec![
+        "--flatten".into(),
+        "--".into(),
+        old_main.into(),
+        current_main.into(),
     ]
 }
 
@@ -666,6 +727,148 @@ pub fn commit_scope_changed(shown: &GitStatus, now: &GitStatus) -> bool {
         || shown.head_oid != now.head_oid
         || shown.has_committable_staged_changes() != now.has_committable_staged_changes()
         || scope(shown) != scope(now)
+}
+
+/// Full commit-guard comparison including active merge/cherry-pick/revert
+/// heads, detached vs literal-branch `HEAD`, and staged/worktree content
+/// fingerprints.
+pub fn commit_scope_changed_with_state(
+    shown: &GitStatus,
+    shown_state: &CommitGuardState,
+    now: &GitStatus,
+    now_state: &CommitGuardState,
+) -> bool {
+    commit_scope_changed(shown, now)
+        || shown_state.detached_head != now_state.detached_head
+        || shown_state.symbolic_head != now_state.symbolic_head
+        || shown_state.merge_head != now_state.merge_head
+        || shown_state.cherry_pick_head != now_state.cherry_pick_head
+        || shown_state.revert_head != now_state.revert_head
+        || shown_state.content_fingerprint != now_state.content_fingerprint
+}
+
+/// True when `git status --porcelain=v1 -z --branch` reports a detached HEAD
+/// (`## HEAD (no branch)`), as opposed to a literal branch named `HEAD`.
+pub fn is_detached_head_status(raw: impl AsRef<[u8]>) -> bool {
+    raw.as_ref()
+        .split(|&byte| byte == 0)
+        .find_map(|field| field.strip_prefix(b"## "))
+        .is_some_and(|header| {
+            let text = String::from_utf8_lossy(header);
+            let branch = text.rfind(" [").map_or(text.as_ref(), |i| &text[..i]);
+            let branch = branch.find("...").map_or(branch, |i| &branch[..i]);
+            let branch = branch.strip_prefix("No commits yet on ").unwrap_or(branch);
+            branch.starts_with("HEAD (")
+        })
+}
+
+/// Reads symbolic `HEAD`, `HEAD` OID, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, and
+/// `REVERT_HEAD` in one read-only git process.
+pub fn commit_state_args() -> Vec<String> {
+    let alias = concat!(
+        "alias.pitex-commit-state=!f() { ",
+        "sym=$(git symbolic-ref -q HEAD 2>/dev/null || true); printf 'SYM=%s\\n' \"$sym\"; ",
+        "for r in HEAD MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do ",
+        "o=$(git rev-parse -q --verify \"$r\" 2>/dev/null || true); ",
+        "printf '%s=%s\\n' \"$r\" \"$o\"; ",
+        "done; }; f"
+    );
+    ["-c", alias, "pitex-commit-state"].map(String::from).to_vec()
+}
+
+/// Parses `commit_state_args` output into `(head_oid, CommitGuardState)`.
+pub fn parse_commit_state(raw: &str) -> (Option<String>, CommitGuardState) {
+    let mut head_oid = None;
+    let mut state = CommitGuardState::default();
+    for line in raw.lines() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim();
+        let value = (!value.is_empty()).then(|| value.to_string());
+        match key {
+            "SYM" => state.symbolic_head = value,
+            "HEAD" => head_oid = value,
+            "MERGE_HEAD" => state.merge_head = value,
+            "CHERRY_PICK_HEAD" => state.cherry_pick_head = value,
+            "REVERT_HEAD" => state.revert_head = value,
+            _ => {}
+        }
+    }
+    state.detached_head = state.symbolic_head.is_none() && head_oid.is_some();
+    (head_oid, state)
+}
+
+/// Chunked `git ls-files --stage -z -- <paths...>` commands fingerprinting
+/// the staged entries Commit will record (excluding `.pitex-live/**`).
+/// Returns `None` when nothing committable is staged (`commit -am` mode).
+pub fn commit_index_stage_args(status: &GitStatus) -> Option<Vec<Vec<String>>> {
+    if !status.has_committable_staged_changes() {
+        return None;
+    }
+    let command = ["ls-files", "--stage", "-z", "--"];
+    let start = || command.map(String::from).to_vec();
+    let mut commands = Vec::new();
+    let mut current = start();
+    let mut length = 0usize;
+    let mut any = false;
+    for change in &status.staged {
+        if is_live_output_path(&change.path) {
+            continue;
+        }
+        any = true;
+        let paths: Vec<String> = row_names(change).map(|p| literal_pathspec(p)).collect();
+        let size: usize = paths.iter().map(|p| p.len() + 3).sum();
+        if length + size > UNSTAGE_ALL_COMMAND_LIMIT && current.len() > command.len() {
+            commands.push(std::mem::replace(&mut current, start()));
+            length = 0;
+        }
+        length += size;
+        current.extend(paths);
+    }
+    if !any {
+        return None;
+    }
+    commands.push(current);
+    Some(commands)
+}
+
+/// Worktree files whose current bytes `commit -am` will stage and commit.
+/// Empty when staged changes exist (`commit -m` commits the index only).
+pub fn commit_worktree_files(status: &GitStatus) -> Vec<String> {
+    if status.has_committable_staged_changes() {
+        return Vec::new();
+    }
+    let mut files: Vec<String> = status
+        .unstaged
+        .iter()
+        .filter(|c| {
+            !matches!(
+                c.kind,
+                GitChangeKind::Untracked | GitChangeKind::Deleted | GitChangeKind::Conflicted
+            ) && !is_live_output_path(&c.path)
+        })
+        .map(|c| c.path.clone())
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Filters `.pitex-live/**` entries out of raw `git ls-files --stage -z`
+/// output so live build outputs never cause false commit-guard mismatches.
+pub fn normalize_index_stage_output(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        if let Some(tab) = entry.iter().position(|&b| b == b'\t') {
+            if let Ok(path) = std::str::from_utf8(&entry[tab + 1..]) {
+                if is_live_output_path(path) {
+                    continue;
+                }
+            }
+        }
+        out.extend_from_slice(entry);
+        out.push(0);
+    }
+    out
 }
 
 pub fn untrack_live_output_args() -> [&'static str; 7] {
@@ -1185,6 +1388,9 @@ pub fn parse_commit_diff(raw: &str) -> Vec<(String, bool, Vec<GitDiffRow>)> {
         let mut path = String::new();
         let mut binary = false;
         for line in text.split('\n') {
+            if line.starts_with("@@") {
+                break;
+            }
             if let Some(rest) = line.strip_prefix("+++ ") {
                 if let Some(name) = header_path(rest, "b/") { path = name; }
             } else if line.starts_with("Binary files") {
@@ -1196,6 +1402,9 @@ pub fn parse_commit_diff(raw: &str) -> Vec<(String, bool, Vec<GitDiffRow>)> {
         }
         if path.is_empty() {
             for line in text.split('\n') {
+                if line.starts_with("@@") {
+                    break;
+                }
                 if let Some(rest) = line.strip_prefix("--- ") {
                     if let Some(name) = header_path(rest, "a/") { path = name; break; }
                 }
@@ -1229,6 +1438,9 @@ pub fn parse_commit_diff_sections(raw: &str) -> Vec<GitDiffFileSection> {
     parse_commit_diff(raw).into_iter().map(|(mut path, binary, rows)| {
         let mut kind = GitChangeKind::Modified;
         for row in &rows {
+            if matches!(row, GitDiffRow::Hunk(_)) {
+                break;
+            }
             let GitDiffRow::Meta(line) = row else { continue };
             if line.starts_with("new file mode ") { kind = GitChangeKind::Added; }
             else if line.starts_with("deleted file mode ") { kind = GitChangeKind::Deleted; }
@@ -3284,5 +3496,147 @@ mod tests {
         let shown = parse_status(raw, "");
         assert!(shown.unstaged.contains(&untracked));
         assert_eq!(row_guard(&untracked, &shown).refusal(raw), None);
+    }
+
+    #[test]
+    fn commit_diff_stops_header_parsing_at_hunk_boundary() {
+        let patch = concat!(
+            "diff --git a/main.tex b/main.tex\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/main.tex\n",
+            "+++ b/main.tex\n",
+            "@@ -1,1 +1,3 @@\n",
+            " line1\n",
+            "+++ b/hijacked.tex\n",
+            "--- a/also-hijacked.tex\n",
+        );
+        let sections = parse_commit_diff_sections(patch);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].file.path, "main.tex");
+        assert_eq!(sections[0].file.kind, GitChangeKind::Modified);
+        assert!(!sections[0].binary);
+    }
+
+    #[test]
+    fn raw_byte_snapshot_and_row_guard_preserve_non_utf8_siblings() {
+        let raw = b"?? dump/a\xff.tex\0?? dump/a\xef\xbf\xbd.tex\0 D dump/gone.tex\0?? dump/nested/\0";
+        let files = snapshot_files_bytes(raw);
+        assert_eq!(
+            files,
+            vec![
+                b"dump/a\xff.tex".to_vec(),
+                b"dump/a\xef\xbf\xbd.tex".to_vec(),
+            ]
+        );
+        // RowGuard::refusal must accept raw bytes so a non-UTF-8 file cannot
+        // impersonate a U+FFFD sibling, and entry_inside catches non-UTF-8 children.
+        let shown = parse_status(b"## main\0?? a\xef\xbf\xbd.tex\0", "/r");
+        let row = &shown.unstaged[0];
+        let guard = row_guard(row, &shown);
+        assert_eq!(guard.refusal(&b"?? a\xef\xbf\xbd.tex\0"[..]), None);
+        assert!(guard.refusal(&b"?? a\xff.tex\0"[..]).is_some());
+
+        let file_shown = parse_status(b"## main\0 M doc\0", "/r");
+        let file_guard = row_guard(&file_shown.unstaged[0], &file_shown);
+        let inside = file_guard.refusal(&b"?? doc/child\xff.tex\0"[..]);
+        assert!(inside.as_deref().is_some_and(|m| m.contains("is in its place")), "{inside:?}");
+    }
+
+    #[test]
+    fn commit_guard_state_detects_merge_cherry_pick_revert_detached_head_and_content_edits() {
+        let repo = TempRepo::new("commit-guard-state");
+        repo.write("main.tex", "base\n");
+        repo.git(&[], &["add", "main.tex"]);
+        repo.git(&[], &["commit", "-qm", "base"]);
+        repo.git(&[], &["checkout", "-qb", "feature"]);
+        repo.write("main.tex", "feature\n");
+        repo.git(&[], &["commit", "-qam", "feature"]);
+        repo.git(&[], &["checkout", "-q", "main"]);
+        repo.git(&[], &["commit", "--allow-empty", "-qm", "main-tip"]);
+
+        // Stage identical-looking `M  main.tex` without MERGE_HEAD.
+        repo.write("main.tex", "feature\n");
+        repo.git(&[], &["add", "main.tex"]);
+        let status_before = parse_status(repo.git(&[], &status_args()), "");
+        let (head_before, mut state_before) = parse_commit_state(&repo.git(&[], &commit_state_args()));
+        let mut status_before = status_before;
+        status_before.head_oid = head_before;
+        let idx_cmds = commit_index_stage_args(&status_before).unwrap();
+        let idx_before: Vec<u8> = idx_cmds
+            .iter()
+            .flat_map(|cmd| normalize_index_stage_output(repo.git(&[], cmd).as_bytes()))
+            .collect();
+        state_before.content_fingerprint = Some(String::from_utf8_lossy(&idx_before).into_owned());
+        assert!(state_before.merge_head.is_none());
+        assert!(!state_before.detached_head);
+        assert_eq!(state_before.symbolic_head.as_deref(), Some("refs/heads/main"));
+
+        // Re-staging different bytes with identical `M  main.tex` flips fingerprint.
+        repo.write("main.tex", "feature-edited\n");
+        repo.git(&[], &["add", "main.tex"]);
+        let mut status_restaged = parse_status(repo.git(&[], &status_args()), "");
+        let (head_restaged, mut state_restaged) = parse_commit_state(&repo.git(&[], &commit_state_args()));
+        status_restaged.head_oid = head_restaged;
+        let idx_restaged: Vec<u8> = commit_index_stage_args(&status_restaged)
+            .unwrap()
+            .iter()
+            .flat_map(|cmd| normalize_index_stage_output(repo.git(&[], cmd).as_bytes()))
+            .collect();
+        state_restaged.content_fingerprint = Some(String::from_utf8_lossy(&idx_restaged).into_owned());
+        assert!(!commit_scope_changed(&status_before, &status_restaged));
+        assert!(commit_scope_changed_with_state(&status_before, &state_before, &status_restaged, &state_restaged));
+
+        // Start a `--no-commit --no-ff` merge producing identical `HEAD`, branch, and `M  main.tex`.
+        repo.git(&[], &["restore", "--staged", "main.tex"]);
+        repo.git(&[], &["checkout", "--", "main.tex"]);
+        repo.git(&[], &["merge", "--no-commit", "--no-ff", "feature"]);
+        let mut status_merge = parse_status(repo.git(&[], &status_args()), "");
+        let (head_merge, mut state_merge) = parse_commit_state(&repo.git(&[], &commit_state_args()));
+        status_merge.head_oid = head_merge;
+        let idx_merge: Vec<u8> = commit_index_stage_args(&status_merge)
+            .unwrap()
+            .iter()
+            .flat_map(|cmd| normalize_index_stage_output(repo.git(&[], cmd).as_bytes()))
+            .collect();
+        state_merge.content_fingerprint = Some(String::from_utf8_lossy(&idx_merge).into_owned());
+        assert!(state_merge.merge_head.is_some());
+        assert!(!commit_scope_changed(&status_before, &status_merge));
+        assert!(commit_scope_changed_with_state(&status_before, &state_before, &status_merge, &state_merge));
+
+        // Detached HEAD vs literal branch named `HEAD` distinguish cleanly.
+        assert!(is_detached_head_status("## HEAD (no branch)\0"));
+        assert!(!is_detached_head_status("## HEAD\0"));
+        assert!(!is_detached_head_status("## HEAD...origin/HEAD [ahead 1]\0"));
+        assert!(!is_detached_head_status("## No commits yet on HEAD\0"));
+        let literal_head = CommitGuardState {
+            detached_head: false,
+            symbolic_head: Some("refs/heads/HEAD".into()),
+            ..CommitGuardState::default()
+        };
+        let detached_head = CommitGuardState {
+            detached_head: true,
+            symbolic_head: None,
+            ..CommitGuardState::default()
+        };
+        let mut s_head = parse_status("## HEAD\0M  main.tex\0", "/r");
+        s_head.head_oid = Some("abc".into());
+        assert!(commit_scope_changed_with_state(&s_head, &literal_head, &s_head, &detached_head));
+
+        // Unstaged commit (-am) worktree file list excludes untracked, deleted, and .pitex-live.
+        let unstaged = parse_status(" M main.tex\0 M .pitex-live/main/main.pdf\0 D old.tex\0?? new.tex\0", "/r");
+        assert_eq!(commit_worktree_files(&unstaged), ["main.tex"]);
+        assert!(commit_index_stage_args(&unstaged).is_none());
+    }
+
+    #[test]
+    fn latexdiff_direct_helpers_avoid_latexdiff_vc() {
+        assert_eq!(
+            latexdiff_archive_args("/tmp/my dir/old.tar", "abc123"),
+            ["archive", "--format=tar", "-o", "/tmp/my dir/old.tar", "abc123", "--"]
+        );
+        assert_eq!(
+            latexdiff_direct_args("/tmp/my dir/old/my paper.tex", "my paper.tex"),
+            ["--flatten", "--", "/tmp/my dir/old/my paper.tex", "my paper.tex"]
+        );
     }
 }

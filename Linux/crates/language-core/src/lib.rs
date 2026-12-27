@@ -114,6 +114,14 @@ pub struct DeterministicTeXLexer;
 
 impl DeterministicTeXLexer {
     pub fn tokenize(source: &str, dialect: TeXDialect) -> Vec<LanguageToken> {
+        Self::tokenize_with_custom_verbatim(source, dialect, &[])
+    }
+
+    pub(crate) fn tokenize_with_custom_verbatim(
+        source: &str,
+        dialect: TeXDialect,
+        initial_custom_verbatim: &[String],
+    ) -> Vec<LanguageToken> {
         // ASCII syntax can be scanned in the existing UTF-8 buffer without
         // allocating a scalar vector and its byte-offset vector per edit.
         let bytes = source.as_bytes();
@@ -127,7 +135,11 @@ impl DeterministicTeXLexer {
         let mut missing_math_closers = HashSet::new();
 
         let mut result: Vec<LanguageToken> = Vec::new();
-        let mut custom_verbatim: Vec<String> = Vec::new();
+        let mut custom_verbatim: Vec<String> = if dialect == TeXDialect::Latex {
+            initial_custom_verbatim.to_vec()
+        } else {
+            Vec::new()
+        };
         let mut index = 0usize;
         while index < bytes.len() {
             let start = index;
@@ -849,6 +861,10 @@ pub struct LanguageFileSnapshot {
     /// The branches of each `\if…\else…\fi`: TeX runs one of them.
     #[serde(rename = "conditionalBranches", default)]
     pub conditional_branches: Vec<Vec<SourceRange>>,
+    /// UTF-8 ranges skipped by TeX (`\iffalse … \fi`). Navigation still
+    /// indexes their file links.
+    #[serde(rename = "inactiveBranches", default)]
+    pub inactive_branches: Vec<SourceRange>,
     /// Labels exist that no `\label{key}` in the text shows: a macro makes
     /// them from its arguments, or another document does (`xr`).
     #[serde(rename = "definesHiddenLabels", default)]
@@ -899,6 +915,7 @@ impl LanguageFileSnapshot {
             diagnostics: parsed.diagnostics,
             bibliography_resources: parsed.bibliography_resources,
             conditional_branches: parsed.conditional_branches,
+            inactive_branches: parsed.inactive_branches,
             defines_hidden_labels: parsed.defines_hidden_labels,
         })
     }
@@ -1398,6 +1415,7 @@ impl LanguageIndex {
 mod language_parser {
     use super::*;
 
+    #[derive(Default)]
     pub struct Parsed {
         pub outline: Vec<OutlineRecord>,
         pub includes: Vec<IncludeRecord>,
@@ -1407,6 +1425,7 @@ mod language_parser {
         pub diagnostics: Vec<LanguageDiagnostic>,
         pub bibliography_resources: Vec<String>,
         pub conditional_branches: Vec<Vec<SourceRange>>,
+        pub inactive_branches: Vec<SourceRange>,
         pub defines_hidden_labels: bool,
     }
 
@@ -1470,29 +1489,19 @@ mod language_parser {
         }
     }
 
-    /// The `\iffalse` branch around the scan: its end and how much was
-    /// recorded before it.
+    /// Parse a skipped `\iffalse … \fi` branch separately so its declarations
+    /// (`defines_hidden_labels`, `bibliography_resources`, `custom_verbatim`,
+    /// `custom_lists`) cannot affect live diagnostics or indexing.
     struct Inactive {
         end: usize,
-        references: usize,
-        outline: usize,
-        minimap: usize,
-        diagnostics: usize,
+        before: Parsed,
+        custom_verbatim: Vec<String>,
+        custom_lists: Vec<String>,
     }
 
     fn parse_latex(source_id: &str, source: &str, reads_inactive: bool) -> Result<Parsed, LanguageCoreError> {
         let bytes = source.as_bytes();
-        let mut result = Parsed {
-            outline: Vec::new(),
-            includes: Vec::new(),
-            references: Vec::new(),
-            bibliography: Vec::new(),
-            minimap: Vec::new(),
-            diagnostics: Vec::new(),
-            bibliography_resources: Vec::new(),
-            conditional_branches: Vec::new(),
-            defines_hidden_labels: false,
-        };
+        let mut result = Parsed::default();
         let mut custom_verbatim: Vec<String> = Vec::new();
         // (start, end) of the verbatim body after the options of its `\begin`.
         let mut verbatim_body: Option<(usize, usize)> = None;
@@ -1503,15 +1512,17 @@ mod language_parser {
         let mut inactive: Option<Inactive> = None;
         let mut index = 0usize;
         while index < bytes.len() || inactive.is_some() {
-            if let Some(skipped) = inactive.as_ref().filter(|skipped| index >= skipped.end) {
+            if inactive.as_ref().is_some_and(|skipped| index >= skipped.end) {
                 // Files named there stay in the project; nothing else counts.
-                result.references.truncate(skipped.references);
-                result.outline.truncate(skipped.outline);
-                result.minimap.truncate(skipped.minimap);
-                result.diagnostics.truncate(skipped.diagnostics);
+                let skipped = inactive.take().unwrap();
+                let links = result.includes;
+                result = skipped.before;
+                result.includes.extend(links);
+                custom_verbatim = skipped.custom_verbatim;
+                custom_lists = skipped.custom_lists;
                 index = skipped.end;
-                inactive = None;
                 verbatim_body = None;
+                continue;
             }
             if let Some((_, end)) = verbatim_body.filter(|&(start, _)| index >= start) {
                 verbatim_body = None;
@@ -1616,13 +1627,18 @@ mod language_parser {
                 if !reference_command && !citation_command {
                     if inactive.is_none() && opens_conditional(bytes, command_start, command) {
                         if command == "iffalse" && !reads_inactive {
-                            inactive = inactive_end(bytes, index).map(|end| Inactive {
-                                end,
-                                references: result.references.len(),
-                                outline: result.outline.len(),
-                                minimap: result.minimap.len(),
-                                diagnostics: result.diagnostics.len(),
-                            });
+                            if let Some(end) = inactive_end(bytes, index) {
+                                result
+                                    .inactive_branches
+                                    .push(SourceRange::new(index as i64, (end - index) as i64)?);
+                                let before = std::mem::take(&mut result);
+                                inactive = Some(Inactive {
+                                    end,
+                                    before,
+                                    custom_verbatim: custom_verbatim.clone(),
+                                    custom_lists: custom_lists.clone(),
+                                });
+                            }
                         }
                         conditionals.push((Vec::new(), index));
                     } else if inactive.is_none() && matches!(command, "else" | "or" | "fi") {
@@ -1771,17 +1787,7 @@ mod language_parser {
 
     fn parse_bibtex(source_id: &str, source: &str) -> Result<Parsed, LanguageCoreError> {
         let bytes = source.as_bytes();
-        let mut result = Parsed {
-            outline: Vec::new(),
-            includes: Vec::new(),
-            references: Vec::new(),
-            bibliography: Vec::new(),
-            minimap: Vec::new(),
-            diagnostics: Vec::new(),
-            bibliography_resources: Vec::new(),
-            conditional_branches: Vec::new(),
-            defines_hidden_labels: false,
-        };
+        let mut result = Parsed::default();
         let mut index = 0usize;
         while index < bytes.len() {
             if bytes[index] == b'%' {

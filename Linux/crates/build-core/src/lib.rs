@@ -227,6 +227,10 @@ impl LoginShellCommandPlan {
         if !validate_command_field(&shell_executable, false) {
             return Err(BuildCoreError::InvalidExecutable);
         }
+        #[cfg(windows)]
+        if parse_windows_shell(&shell_executable).is_none() {
+            return Err(BuildCoreError::InvalidExecutable);
+        }
         if !validate_command_field(&command, false) {
             return Err(BuildCoreError::InvalidArgument { index: 0 });
         }
@@ -252,18 +256,151 @@ impl LoginShellCommandPlan {
     }
 }
 
+/// Splits a Windows custom-shell setting into its executable path (with
+/// surrounding quotes removed) and any extra shell flags (R14W-05).
+/// Supports quoted paths with flags (`"C:\Program Files\...\pwsh.exe" -NoLogo`),
+/// unquoted paths with spaces and flags after `.exe`/`.cmd`/`.bat`/`.com`/`.ps1`
+/// (`C:\msys64\msys2_shell.cmd -ucrt64`), bare shell names with flags
+/// (`pwsh -NoLogo`), and unquoted paths with spaces and no flags.
+#[cfg(any(windows, test))]
+fn parse_windows_shell(shell_executable: &str) -> Option<(String, Vec<String>)> {
+    let setting = shell_executable.trim();
+    if setting.is_empty() {
+        return None;
+    }
+    let (program, rest) = if let Some(after_quote) = setting.strip_prefix('"') {
+        let (path, tail) = after_quote.split_once('"')?;
+        if !tail.is_empty() && !tail.starts_with([' ', '\t']) {
+            return None;
+        }
+        (path, tail)
+    } else if let Some((path, tail)) = split_unquoted_windows_shell(setting) {
+        (path, tail)
+    } else {
+        (setting, "")
+    };
+    if program.trim().is_empty() {
+        return None;
+    }
+    let extra = split_windows_shell_args(rest)?;
+    Some((program.to_string(), extra))
+}
+
+#[cfg(any(windows, test))]
+fn split_unquoted_windows_shell(setting: &str) -> Option<(&str, &str)> {
+    // Prefer an executable extension immediately followed by whitespace, so
+    // unquoted paths under `C:\Program Files\...` keep their directory spaces
+    // while still splitting trailing flags like `pwsh.exe -NoLogo` or
+    // `msys2_shell.cmd -ucrt64`.
+    let lower = setting.to_ascii_lowercase();
+    let mut best: Option<usize> = None;
+    for ext in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
+        let mut offset = 0;
+        while let Some(pos) = lower[offset..].find(ext) {
+            let end = offset + pos + ext.len();
+            if setting[end..].starts_with([' ', '\t']) {
+                best = Some(best.map_or(end, |prev| prev.min(end)));
+                break;
+            }
+            offset = end;
+        }
+    }
+    if let Some(split) = best {
+        return Some(setting.split_at(split));
+    }
+    if let Some(space) = setting.find([' ', '\t']) {
+        let (word, rest) = setting.split_at(space);
+        if !word.contains(['\\', '/', ':']) && rest.trim_start().starts_with(['-', '/']) {
+            return Some((word, rest));
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn split_windows_shell_args(rest: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c == ' ' || c == '\t' {
+            chars.next();
+            continue;
+        }
+        let mut arg = String::new();
+        let mut in_quotes = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    if in_quotes && chars.peek() == Some(&'"') {
+                        chars.next();
+                        arg.push('"');
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                }
+                ' ' | '\t' if !in_quotes => break,
+                _ => arg.push(ch),
+            }
+        }
+        if in_quotes {
+            return None;
+        }
+        args.push(arg);
+    }
+    Some(args)
+}
+
 #[cfg(any(windows, test))]
 fn windows_invocation_arguments(shell_executable: &str, command: &str) -> Vec<String> {
-    let name = shell_executable.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
-    let stem = name.strip_suffix(".exe").unwrap_or(&name);
-    if name.starts_with("powershell") || name.starts_with("pwsh") {
-        vec!["-NoProfile".into(), "-Command".into(), command.into()]
-    } else if matches!(stem, "bash" | "sh" | "zsh" | "dash" | "ksh" | "mksh" | "fish") {
+    let (program, mut args) = parse_windows_shell(shell_executable)
+        .unwrap_or_else(|| (shell_executable.trim().to_string(), Vec::new()));
+    let name = program
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let stem = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".cmd"))
+        .or_else(|| name.strip_suffix(".bat"))
+        .or_else(|| name.strip_suffix(".com"))
+        .unwrap_or(&name);
+    if stem == "powershell" || stem == "pwsh" || name.starts_with("powershell") || name.starts_with("pwsh") {
+        if !args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("-NoProfile") || a.eq_ignore_ascii_case("-NoP"))
+        {
+            args.push("-NoProfile".into());
+        }
+        args.push("-Command".into());
+        args.push(command.into());
+    } else if stem == "msys2_shell" {
+        for flag in ["-defterm", "-no-start", "-here"] {
+            if !args.iter().any(|a| a.eq_ignore_ascii_case(flag)) {
+                args.push(flag.into());
+            }
+        }
+        args.push("-c".into());
+        args.push(command.into());
+    } else if stem == "wsl" {
+        if !args
+            .iter()
+            .any(|a| a == "--" || a == "-e" || a.eq_ignore_ascii_case("--exec"))
+        {
+            args.push("--".into());
+        }
+        args.push("sh".into());
+        args.push("-lc".into());
+        args.push(command.into());
+    } else if matches!(stem, "bash" | "sh" | "zsh" | "dash" | "ksh" | "mksh" | "fish" | "nu") {
         // R10W-06: a POSIX shell (Git Bash) reads `/c` as a script name.
-        vec!["-c".into(), command.into()]
+        args.push("-c".into());
+        args.push(command.into());
     } else {
-        vec!["/c".into(), command.into()]
+        args.push("/c".into());
+        args.push(command.into());
     }
+    args
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -645,6 +782,7 @@ pub struct BuildLogParser {
     run: Option<Vec<u64>>,
     /// The issues of each document's last finished run, by the log file it wrote.
     finished_runs: HashMap<PathBuf, Vec<u64>>,
+    latexmk_pass: bool,
     superseded: HashSet<u64>,
     /// Reading a `.log` file, which holds more than TeX prints to the terminal.
     is_log_file: bool,
@@ -655,14 +793,21 @@ const TRANSCRIPT: &str = "Transcript written on ";
 /// Port of `BuildLogParser` in `BuildLogParser.swift`; the two read the same
 /// logs the same way.
 impl BuildLogParser {
+    /// Supply a working directory via [`Self::with_base_directory`] for a fixed
+    /// job. With only a project root, relative transcript names can belong to
+    /// unrelated shell commands (R14L-10).
     pub fn new(project_root: &Path) -> Self {
-        Self::with_base_directory(project_root, project_root)
+        Self::new_with_scope(project_root, project_root, false)
     }
 
     pub fn with_base_directory(project_root: &Path, base_directory: &Path) -> Self {
+        Self::new_with_scope(project_root, base_directory, true)
+    }
+
+    fn new_with_scope(project_root: &Path, base_directory: &Path, fixed: bool) -> Self {
         Self {
             project_root: standardized_path(project_root),
-            directory: LogDirectory::new(project_root, base_directory, base_directory),
+            directory: LogDirectory::new(project_root, base_directory, base_directory, fixed),
             buffers: HashMap::new(),
             file_stack: Vec::new(),
             parenthesis_stack: Vec::new(),
@@ -679,6 +824,7 @@ impl BuildLogParser {
             biber_copies: HashMap::new(),
             run: None,
             finished_runs: HashMap::new(),
+            latexmk_pass: false,
             superseded: HashSet::new(),
             is_log_file: false,
         }
@@ -688,7 +834,16 @@ impl BuildLogParser {
     /// (for example the main source's folder when `latexmk -cd` runs, started
     /// from `launch`).
     pub fn set_base_directory(&mut self, base_directory: &Path, launch: &Path) {
-        self.directory = LogDirectory::new(&self.project_root, base_directory, launch);
+        self.set_base_directory_scoped(base_directory, launch, true);
+    }
+
+    pub(crate) fn set_base_directory_scoped(
+        &mut self,
+        base_directory: &Path,
+        launch: &Path,
+        fixed: bool,
+    ) {
+        self.directory = LogDirectory::new(&self.project_root, base_directory, launch, fixed);
     }
 
     /// The records, by sequence, that a later run of the same document has
@@ -851,6 +1006,10 @@ impl BuildLogParser {
         // It may build a document of the same name in another folder.
         if line.starts_with("Latexmk: This is Latexmk") || line.starts_with("make") && line.contains(": Entering directory ") {
             self.finished_runs.clear();
+            self.latexmk_pass = false;
+        }
+        if line.starts_with("Run number ") && line.contains(" of rule '") {
+            self.latexmk_pass = true;
         }
         // A TeX that starts inside a run belongs to it: TikZ externalization.
         if self.run.is_none() && line.starts_with("This is ") && line.contains("TeX, Version ") {
@@ -878,17 +1037,21 @@ impl BuildLogParser {
     }
 
     /// `Transcript written on main.log.` ends a run: what an earlier run of the
-    /// same document said no longer holds.
-    /// shortcut: two documents of one name count as one when the shell goes from
-    /// folder to folder and runs TeX itself; tell them apart if that matters.
+    /// same document said no longer holds when the job's working directory is
+    /// known, inside a `latexmk` pass, or for an absolute log path (R14L-10).
     fn end_run(&mut self, line: &str) -> bool {
         let Some(name) = line.strip_prefix(TRANSCRIPT).and_then(|name| name.strip_suffix('.')) else {
             return false;
         };
         self.echo = Echo::None;
         if let Some(issues) = self.run.take() {
-            let log = self.directory.url(name.trim_matches('"'));
-            self.superseded.extend(self.finished_runs.insert(log, issues).unwrap_or_default());
+            let name = name.trim_matches('"');
+            if self.directory.is_known || self.latexmk_pass || Path::new(name).is_absolute() {
+                let log = self.directory.url(name);
+                self.superseded
+                    .extend(self.finished_runs.insert(log, issues).unwrap_or_default());
+            }
+            self.latexmk_pass = false;
         }
         true
     }
@@ -1239,10 +1402,7 @@ impl BuildLogParser {
                 candidate = from_root;
             }
         }
-        if candidate == self.project_root {
-            return Some(".".to_string());
-        }
-        let Ok(relative) = candidate.strip_prefix(&self.project_root) else {
+        let Some(relative) = strip_project_prefix(&candidate, &self.project_root) else {
             return Some(path.to_string());
         };
         let parts: Vec<String> = relative
@@ -1262,14 +1422,21 @@ struct LogDirectory {
     project_root: PathBuf,
     launch: PathBuf,
     current: PathBuf,
+    fixed: bool,
+    /// A direct command (or literal `latexmk` invocation) has a known working
+    /// directory. A shell can change folders silently unless `latexmk` reports
+    /// an absolute in-project directory change (R14L-03, R14M-04).
+    is_known: bool,
 }
 
 impl LogDirectory {
-    fn new(project_root: &Path, current: &Path, launch: &Path) -> Self {
+    fn new(project_root: &Path, current: &Path, launch: &Path, fixed: bool) -> Self {
         Self {
             project_root: standardized_path(project_root),
             launch: standardized_path(launch),
             current: standardized_path(current),
+            fixed,
+            is_known: fixed,
         }
     }
 
@@ -1281,12 +1448,18 @@ impl LogDirectory {
     fn read(&mut self, line: &str) {
         if let Some(quoted) = line.strip_prefix("Latexmk: Changing directory to ") {
             let path = quoted.trim_matches(['\'', '`']);
+            let parsed = Path::new(path);
+            let is_relative = parsed.is_relative() && !parsed.has_root();
             let folder = standardized_path(&self.launch.join(path));
             // A full path outside the project is one on an SSH device.
-            let is_here = Path::new(path).is_relative() || folder.starts_with(&self.project_root);
+            let is_here = is_relative || strip_project_prefix(&folder, &self.project_root).is_some();
             self.current = if is_here { folder } else { self.launch.clone() };
+            // R14M-04: when `fixed == false`, a relative `Changing directory to 'sub/'`
+            // may have been preceded by `cd other`, so it must not mark `is_known = true`.
+            self.is_known = self.fixed || (!is_relative && is_here);
         } else if line.starts_with("Latexmk: Undoing directory change") {
             self.current = self.launch.clone();
+            self.is_known = self.fixed;
         }
     }
 }
@@ -1442,9 +1615,91 @@ fn escape_controls(text: &str) -> String {
 // ---------------------------------------------------------------------------
 // Path helpers mirroring Foundation URL semantics.
 
+/// Strip Windows `\\?\` drive and `\\?\UNC\` verbatim prefixes returned by
+/// `std::fs::canonicalize` so project-root comparisons and log normalization
+/// match normal `C:\...` / `\\server\share\...` paths (R14W-16).
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::path::Prefix;
+    let mut components = path.components().peekable();
+    match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(drive) => {
+                let mut out = if matches!(components.peek(), Some(Component::RootDir)) {
+                    components.next();
+                    PathBuf::from(format!("{}:\\", drive as char))
+                } else {
+                    PathBuf::from(format!("{}:", drive as char))
+                };
+                out.extend(components);
+                out
+            }
+            Prefix::VerbatimUNC(server, share) => {
+                let mut unc = OsString::from(r"\\");
+                unc.push(server);
+                unc.push(r"\");
+                unc.push(share);
+                if matches!(components.peek(), Some(Component::RootDir)) {
+                    components.next();
+                    unc.push(r"\");
+                }
+                let mut out = PathBuf::from(unc);
+                out.extend(components);
+                out
+            }
+            _ => path.to_path_buf(),
+        },
+        _ => path.to_path_buf(),
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Strips `base` from `path`, comparing prefix components case-insensitively on
+/// Windows (R14W-16) and preserving exact `OsStr` bytes on Unix.
+fn strip_project_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut path_components = path.components();
+        for base_component in base.components() {
+            let next = path_components.next()?;
+            let matched = match (next, base_component) {
+                (Component::Prefix(pa), Component::Prefix(pb)) => {
+                    pa.as_os_str().to_string_lossy().to_lowercase()
+                        == pb.as_os_str().to_string_lossy().to_lowercase()
+                }
+                (Component::Normal(na), Component::Normal(nb)) => {
+                    na == nb
+                        || match (na.to_str(), nb.to_str()) {
+                            (Some(sa), Some(sb)) => sa.to_lowercase() == sb.to_lowercase(),
+                            _ => false,
+                        }
+                }
+                (a, b) => a == b,
+            };
+            if !matched {
+                return None;
+            }
+        }
+        Some(path_components.as_path().to_path_buf())
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(base).ok().map(Path::to_path_buf)
+    }
+}
+
 /// `URL.standardizedFileURL` — lexical `.`/`..`/duplicate-separator cleanup
 /// without touching the filesystem.
 pub(crate) fn standardized_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let stripped = strip_verbatim_prefix(path);
+    #[cfg(windows)]
+    let path = stripped.as_path();
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -1464,6 +1719,7 @@ pub(crate) fn resolving_symlinks_in_path(path: &Path) -> PathBuf {
     for ancestor in path.ancestors() {
         if ancestor.exists() {
             if let Ok(canon) = ancestor.canonicalize() {
+                let canon = strip_verbatim_prefix(&canon);
                 if let Ok(rest) = path.strip_prefix(ancestor) {
                     if rest.as_os_str().is_empty() {
                         return canon;
@@ -1474,7 +1730,7 @@ pub(crate) fn resolving_symlinks_in_path(path: &Path) -> PathBuf {
             }
         }
     }
-    path.to_path_buf()
+    strip_verbatim_prefix(path)
 }
 
 /// `NSString.deletingPathExtension` on the last path component.
@@ -1907,6 +2163,21 @@ fn resolved_executable(
     if Path::new(executable).is_absolute() {
         return Ok(executable.to_string());
     }
+    // R14W-51: short-circuit on relative paths with `/` or `\` (e.g. `.\tool.exe`,
+    // `scripts\build.cmd`) instead of searching `PATH`, resolving against `directory`.
+    if executable.contains(['/', '\\']) {
+        let candidate = standardized_path(&directory.join(executable));
+        if candidate.is_file() {
+            return Ok(candidate.to_string_lossy().into_owned());
+        }
+        for name in pathext_candidates(executable, environment) {
+            let with_ext = standardized_path(&directory.join(name));
+            if with_ext.is_file() {
+                return Ok(with_ext.to_string_lossy().into_owned());
+            }
+        }
+        return Ok(candidate.to_string_lossy().into_owned());
+    }
     let names = pathext_candidates(executable, environment);
     let path = windows_variable(environment, "PATH").cloned().unwrap_or_default();
     for entry in std::env::split_paths(&path) {
@@ -1928,9 +2199,11 @@ fn resolved_executable(
     Err(ProcessRunnerError::SpawnFailed { code: 2 })
 }
 
-/// `name` → `[name.exe, name.cmd, name.bat, name.com, name.ps1, name]` in
-/// PATHEXT order (extension-bearing names pass through unchanged).
-#[cfg(windows)]
+/// `name` → `[name.COM, name.EXE, name.BAT, name.CMD, ...]` in `PATHEXT` order
+/// (extension-bearing names pass through unchanged). Omits the extensionless
+/// fallback during `PATH` lookup when `PATHEXT` applies so extensionless shell
+/// shims (e.g. MSYS2 `/usr/bin`) cannot shadow `.exe` binaries (R14W-51).
+#[cfg(any(windows, test))]
 fn pathext_candidates(executable: &str, environment: &HashMap<String, String>) -> Vec<String> {
     if Path::new(executable).extension().is_some() {
         return vec![executable.to_string()];
@@ -1938,12 +2211,16 @@ fn pathext_candidates(executable: &str, environment: &HashMap<String, String>) -
     let pathext = windows_variable(environment, "PATHEXT")
         .map(|s| s.as_str())
         .unwrap_or(".COM;.EXE;.BAT;.CMD");
-    pathext
+    let candidates: Vec<String> = pathext
         .split(';')
         .filter(|e| !e.is_empty())
         .map(|e| format!("{executable}{e}"))
-        .chain(std::iter::once(executable.to_string()))
-        .collect()
+        .collect();
+    if candidates.is_empty() {
+        vec![executable.to_string()]
+    } else {
+        candidates
+    }
 }
 
 /// R9W-02: Windows variable names ignore case, and a process started from
@@ -2171,9 +2448,10 @@ fn spawn(
         _ => {
             let mut c = std::process::Command::new(executable);
             match arguments {
-                [flag, line] if flag.eq_ignore_ascii_case("/c") && is_cmd(executable) => {
+                [extra @ .., flag, line] if flag.eq_ignore_ascii_case("/c") && is_cmd(executable) => {
                     use std::os::windows::process::CommandExt;
                     let (raw, unc) = cmd_command_line(line, directory);
+                    c.args(extra);
                     c.raw_arg(raw);
                     if unc {
                         c.current_dir(std::env::temp_dir());
@@ -2339,8 +2617,16 @@ impl ProcessRunner {
         cancel: Option<&CancellationToken>,
         output_handler: Option<&(dyn Fn(ProcessOutputChunk) + Send + Sync)>,
     ) -> Result<ProcessResult, ProcessRunnerError> {
+        #[cfg(windows)]
+        let shell_program = parse_windows_shell(&plan.shell_executable)
+            .map(|(program, _)| program)
+            .unwrap_or_else(|| plan.shell_executable.clone());
+        #[cfg(windows)]
+        let executable = shell_program.as_str();
+        #[cfg(not(windows))]
+        let executable = plan.shell_executable.as_str();
         self.run_invocation(
-            &plan.shell_executable,
+            executable,
             &plan.invocation_arguments(),
             &plan.working_directory,
             &plan.environment,
@@ -2516,6 +2802,7 @@ impl TeXMagicComments {
 
     /// The first value of each key wins, like `% !TEX root`.
     pub fn parse(text: &str) -> Self {
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         let mut result = Self::default();
         let mut seen = HashSet::new();
         for (start, content_end, _) in tex_domain::line_end::lines_with_breaks(text) {
@@ -2722,7 +3009,12 @@ impl BuildTarget {
         Self::validate_relative(relative_path)?;
         let candidate =
             resolving_symlinks_in_path(&standardized_path(&self.project_root.join(relative_path)));
-        if candidate == self.project_root || candidate.strip_prefix(&self.project_root).is_err() {
+        let Some(relative) = strip_project_prefix(&candidate, &self.project_root) else {
+            return Err(BuildOrchestratorError::PathTraversal(
+                relative_path.to_string(),
+            ));
+        };
+        if relative.as_os_str().is_empty() {
             return Err(BuildOrchestratorError::PathTraversal(
                 relative_path.to_string(),
             ));
@@ -2826,6 +3118,13 @@ pub enum BuildEvent {
 
 pub type EventHandler = Arc<dyn Fn(BuildEvent) + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OutputEvidence {
+    Written,
+    Checked(PathBuf),
+    Unscoped,
+}
+
 struct ActiveBuild {
     id: BuildID,
     lifecycle: BuildLifecycle,
@@ -2842,22 +3141,23 @@ struct ActiveBuild {
     no_pages: bool,
     /// A TeX run ended at a fatal error: a PDF this build did not touch may be the one it was to make.
     lost_pdf: bool,
-    /// Lowercased end of the log so far, so `NO_PAGES` split across chunks is found.
-    log_tail: String,
-    /// Line buffer for detecting `Output written on <path>` and latexmk aux moves.
-    output_scan_line: String,
+    /// Lowercased end of each channel's log so far, so `NO_PAGES` split across chunks is found (R14L-12).
+    log_tail: HashMap<BuildLogChannel, String>,
+    /// Per-channel line buffer for detecting `Output written on <path>` and latexmk lines (R14L-12).
+    output_scan_line: HashMap<BuildLogChannel, String>,
     /// Where the running stage's log names relative paths from.
     log_directory: LogDirectory,
-    /// The PDFs TeX (`Output written on ...`) and latexmk named in the log, as named and in full.
-    reported_outputs: Vec<(String, PathBuf)>,
+    /// A no-work message identifies the source; the following targets line names its PDF (R14L-03).
+    pending_check: Option<OutputEvidence>,
+    /// The PDFs TeX (`Output written on ...`) and latexmk named in the log, with their evidence.
+    reported_outputs: Vec<(PathBuf, OutputEvidence)>,
     /// The documents latexmk finished, and the logs shown since the last one.
     latexmk_runs: Vec<LatexmkRun>,
     shown_logs: HashSet<String>,
     /// True when latexmk logged moving/copying a PDF from an aux directory.
     moved_output_pdf: bool,
-    /// latexmk said "Nothing to do", so it ran no pass. (It prints "All
-    /// targets ... are up-to-date" after a pass as well.)
-    latexmk_up_to_date: bool,
+    /// True while a preset `latexmk` stage is executing.
+    current_stage_is_latexmk: bool,
 }
 
 const NO_PAGES: &str = "no pages of output.";
@@ -3080,14 +3380,20 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 log_carry: HashMap::new(),
                 no_pages: false,
                 lost_pdf: false,
-                log_tail: String::new(),
-                output_scan_line: String::new(),
-                log_directory: LogDirectory::new(&target.project_root, &target.project_root, &target.project_root),
+                log_tail: HashMap::new(),
+                output_scan_line: HashMap::new(),
+                log_directory: LogDirectory::new(
+                    &target.project_root,
+                    &target.project_root,
+                    &target.project_root,
+                    false,
+                ),
+                pending_check: None,
                 reported_outputs: Vec::new(),
                 latexmk_runs: Vec::new(),
                 shown_logs: HashSet::new(),
                 moved_output_pdf: false,
-                latexmk_up_to_date: false,
+                current_stage_is_latexmk: false,
             });
             state.log_sequence = 0;
             (target, pipeline)
@@ -3096,8 +3402,11 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             started_at_milliseconds: started,
         }));
 
-        let output_url = match target.url(&target.output_pdf_path) {
-            Ok(url) => url,
+        let (source_url, output_url) = match target
+            .url(&target.source_path)
+            .and_then(|source| target.url(&target.output_pdf_path).map(|output| (source, output)))
+        {
+            Ok(urls) => urls,
             Err(error) => {
                 // A setup error still clears the active build before returning.
                 let lifecycle = BuildLifecycle::Failed {
@@ -3179,18 +3488,25 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                         let stage_source_dir = source_directory_for(&target)?;
                         // latexmk passes -cd, so TeX runs in the source directory;
                         // direct engines run in project_root.
-                        let parser_base = match stage.tool {
+                        let is_latexmk = matches!(
+                            stage.tool,
                             BuildToolStage::Latexmk
-                            | BuildToolStage::LatexmkXeLaTeX
-                            | BuildToolStage::LatexmkLuaLaTeX => stage_source_dir.as_path(),
-                            _ => target.project_root.as_path(),
+                                | BuildToolStage::LatexmkXeLaTeX
+                                | BuildToolStage::LatexmkLuaLaTeX
+                        );
+                        let parser_base = if is_latexmk {
+                            stage_source_dir.as_path()
+                        } else {
+                            target.project_root.as_path()
                         };
-                        if let Some(active) = self.state.lock().unwrap().active.as_mut() {
-                            if active.id == id {
-                                active.parser.set_base_directory(parser_base, &target.project_root);
-                                active.log_directory = LogDirectory::new(&target.project_root, parser_base, &target.project_root);
-                            }
-                        }
+                        self.set_log_directory(
+                            &id,
+                            &target.project_root,
+                            parser_base,
+                            &target.project_root,
+                            true,
+                            is_latexmk,
+                        );
                         let plan = command_plan_for(stage.tool, &stage.options, &target)?;
                         let request = BuildProcessRequest {
                             build_id: id.clone(),
@@ -3200,19 +3516,15 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                             source_directory: stage_source_dir.clone(),
                         };
                         let result = self.execute_with_receive(&request, &id)?;
-                        let latexmk_aux = matches!(
-                            stage.tool,
-                            BuildToolStage::Latexmk
-                                | BuildToolStage::LatexmkXeLaTeX
-                                | BuildToolStage::LatexmkLuaLaTeX
-                        ) && (latexmkrc_uses_aux_dir(&target.project_root, &stage_source_dir)
-                            || self
-                                .state
-                                .lock()
-                                .unwrap()
-                                .active
-                                .as_ref()
-                                .is_some_and(|a| a.id == id && a.moved_output_pdf));
+                        let latexmk_aux = is_latexmk
+                            && (latexmkrc_uses_aux_dir(&target.project_root, &stage_source_dir)
+                                || self
+                                    .state
+                                    .lock()
+                                    .unwrap()
+                                    .active
+                                    .as_ref()
+                                    .is_some_and(|a| a.id == id && a.moved_output_pdf));
                         ownership.record_stage_run(
                             result.placed_outputs,
                             if latexmk_aux {
@@ -3238,12 +3550,30 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                     });
                     // The callback itself may cancel; never launch after it.
                     self.ensure_not_cancelled(&id)?;
+                    let stage_source_dir = source_directory_for(&target)?;
+                    let custom_working_dir = match &command.working_directory {
+                        WorkingDirectoryPolicy::ProjectRoot => target.project_root.clone(),
+                        WorkingDirectoryPolicy::SourceDirectory => stage_source_dir.clone(),
+                        WorkingDirectoryPolicy::Explicit(path) => {
+                            standardized_path(&target.project_root.join(path))
+                        }
+                    };
+                    let known = LatexmkRun::working_directory(&command.command, &custom_working_dir);
+                    let directory = known.as_deref().unwrap_or(&custom_working_dir);
+                    self.set_log_directory(
+                        &id,
+                        &target.project_root,
+                        directory,
+                        directory,
+                        known.is_some(),
+                        false,
+                    );
                     let request = BuildProcessRequest {
                         build_id: id.clone(),
                         stage_index: 0,
                         command: BuildProcessCommand::LoginShell(command.clone()),
                         project_root: target.project_root.clone(),
-                        source_directory: source_directory_for(&target)?,
+                        source_directory: stage_source_dir,
                     };
                     let result = self.execute_with_receive(&request, &id)?;
                     // A configured command may install its PDF by rename (MAC-04).
@@ -3305,15 +3635,40 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             Ok(mut snapshot) => Ok(snapshot.bytes.take()),
             Err(_) => Err(()),
         };
+        let custom_command = match &pipeline {
+            BuildPipeline::Custom(plan) => Some(plan.command.as_str()),
+            BuildPipeline::Stages(_) => None,
+        };
+        let resolved_source = resolving_symlinks_in_path(&source_url);
+        let resolved_output = resolving_symlinks_in_path(&output_url);
         // TeX's "no pages" with the old file still in place is the old
         // paper, not this run's; a no-op rerun (no TeX pass) keeps its PDF.
-        let (no_pages, up_to_date, reported_elsewhere) = {
+        let (no_pages, checked, reported_elsewhere) = {
             let state = self.state.lock().unwrap();
             let active = state.active.as_ref();
+            let checked = active.is_some_and(|a| {
+                a.reported_outputs.iter().any(|(url, evidence)| {
+                    *url == resolved_output
+                        && *evidence == OutputEvidence::Checked(resolved_source.clone())
+                }) || (a.current_stage_is_latexmk
+                    && a.pending_check.as_ref()
+                        == Some(&OutputEvidence::Checked(resolved_source.clone())))
+            });
             (
                 active.is_some_and(|a| a.no_pages),
-                active.is_some_and(|a| a.latexmk_up_to_date),
-                active.and_then(|a| output_elsewhere(&a.reported_outputs, a.lost_pdf, &output_url, &preexisting, &target, started)),
+                checked,
+                active.and_then(|a| {
+                    output_elsewhere(
+                        &a.reported_outputs,
+                        a.pending_check.as_ref(),
+                        a.lost_pdf,
+                        &output_url,
+                        &preexisting,
+                        &resolved_source,
+                        &target,
+                        custom_command,
+                    )
+                }),
             )
         };
         // Only these two cases ask, and the PDF is already in `read`.
@@ -3321,9 +3676,9 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             Some(bytes) => matches!(&read, Ok(Some(data)) if data == bytes),
             None => unchanged_without_bytes(&preexisting, &output_url),
         });
-        // R6-12: if the compiler wrote its PDF elsewhere (e.g. `.latexmkrc`
-        // `$out_dir = "build"`) and `output_url` was not updated, fail clearly
-        // instead of publishing an older PDF or reporting a cryptic MissingPDF.
+        // R6-12 / R14L-03: if the compiler wrote its PDF elsewhere (e.g. `.latexmkrc`
+        // `$out_dir = "build"`) or failed to verify this paper, fail clearly instead
+        // of publishing an older PDF or reporting a cryptic MissingPDF.
         if let Some(resolved_reported) = reported_elsewhere {
             if !output_url.exists() || is_unchanged == Some(true) {
                 let disposition =
@@ -3333,15 +3688,20 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                     finished_at_milliseconds: now_milliseconds(),
                 };
                 let _ = self.finish(&id, lifecycle, disposition);
-                let display_reported = resolved_reported
-                    .strip_prefix(&target.project_root)
+                if resolved_reported == resolved_output {
+                    return Err(BuildOrchestratorError::ProcessError(format!(
+                        "The build did not verify that {} is up to date.",
+                        target.output_pdf_path
+                    )));
+                }
+                let display_reported = strip_project_prefix(&resolved_reported, &target.project_root)
                     .map(|rel| {
                         rel.components()
                             .map(|c| c.as_os_str().to_string_lossy().into_owned())
                             .collect::<Vec<_>>()
                             .join("/")
                     })
-                    .unwrap_or_else(|_| resolved_reported.display().to_string());
+                    .unwrap_or_else(|| resolved_reported.display().to_string());
                 return Err(BuildOrchestratorError::ProcessError(format!(
                     "Build succeeded, but output was written to {display_reported} instead of {}.",
                     target.output_pdf_path
@@ -3362,15 +3722,15 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 return Err(BuildOrchestratorError::MissingPDF);
             }
         };
-        // R9L-01: latexmk compared contents and ran nothing, so the recorder
-        // still describes these sources; date it now so a source re-saved
-        // with the same text does not make it look stale to Export. With
-        // `$aux_dir` latexmk's recorder is elsewhere, and the file beside the
-        // PDF is a leftover (R10L-02).
-        let recorder_elsewhere = || {
-            source_directory_for(&target).map_or(true, |dir| latexmkrc_uses_aux_dir(&target.project_root, &dir))
-        };
-        if up_to_date && !recorder_elsewhere() {
+        // R9L-01 / R14L-03: latexmk compared contents for this exact source and
+        // ran nothing, so the recorder still describes these sources; date it
+        // now so a source re-saved with the same text does not make it look
+        // stale to Export. With `$aux_dir` / `-auxdir=` latexmk's recorder is
+        // elsewhere, and any file beside the PDF is a leftover.
+        let source_dir = source_url.parent().unwrap_or(&target.project_root);
+        if checked
+            && auxiliary_directory(custom_command, &[&target.project_root, source_dir]).is_none()
+        {
             let recorder = output_url.with_extension("fls");
             if let Ok(file) = std::fs::File::options().write(true).open(&recorder) {
                 let _ = file.set_modified(std::time::SystemTime::now());
@@ -3472,6 +3832,25 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         Ok(removed)
     }
 
+    fn set_log_directory(
+        &self,
+        id: &BuildID,
+        project_root: &Path,
+        directory: &Path,
+        launch: &Path,
+        fixed: bool,
+        is_latexmk: bool,
+    ) {
+        if let Some(active) = self.state.lock().unwrap().active.as_mut() {
+            if active.id == *id {
+                active.pending_check = None;
+                active.current_stage_is_latexmk = is_latexmk;
+                active.parser.set_base_directory_scoped(directory, launch, fixed);
+                active.log_directory = LogDirectory::new(project_root, directory, launch, fixed);
+            }
+        }
+    }
+
     fn receive(&self, output: BuildProcessOutput, id: &BuildID) {
         let (log, parsed, superseded) = {
             let mut state = self.state.lock().unwrap();
@@ -3490,16 +3869,25 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             let parsed = active.parser.consume_bytes(&output.bytes, output.channel);
             let superseded = active.parser.take_superseded();
             if !active.no_pages {
-                active.log_tail.push_str(&text.to_ascii_lowercase());
-                active.no_pages = active.log_tail.contains(NO_PAGES);
-                let keep = active.log_tail.len().saturating_sub(NO_PAGES.len());
-                let keep = (keep..=active.log_tail.len()).find(|&i| active.log_tail.is_char_boundary(i)).unwrap_or(0);
-                active.log_tail.drain(..keep);
+                let tail = active.log_tail.entry(output.channel).or_default();
+                tail.push_str(&text.to_ascii_lowercase());
+                active.no_pages = tail.contains(NO_PAGES);
+                let keep = tail.len().saturating_sub(NO_PAGES.len());
+                let keep = (keep..=tail.len())
+                    .find(|&i| tail.is_char_boundary(i))
+                    .unwrap_or(0);
+                tail.drain(..keep);
             }
-            active.output_scan_line.push_str(&text);
-            while let Some(nl) = active.output_scan_line.find('\n') {
-                let line = active.output_scan_line[..nl].trim_end_matches('\r').to_string();
-                active.output_scan_line.drain(..=nl);
+            let mut completed_lines = Vec::new();
+            {
+                let scan_line = active.output_scan_line.entry(output.channel).or_default();
+                scan_line.push_str(&text);
+                while let Some(nl) = scan_line.find('\n') {
+                    completed_lines.push(scan_line[..nl].trim_end_matches('\r').to_string());
+                    scan_line.drain(..=nl);
+                }
+            }
+            for line in completed_lines {
                 scan_build_output_line(active, &line);
             }
             let log = (!text.is_empty()).then(|| {
@@ -3528,10 +3916,18 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             };
             let parsed = active.parser.finish();
             let superseded = active.parser.take_superseded();
-            if !active.output_scan_line.is_empty() {
-                let line = std::mem::take(&mut active.output_scan_line);
-                scan_build_output_line(active, line.trim_end_matches('\r'));
+            for channel in [
+                BuildLogChannel::StandardOutput,
+                BuildLogChannel::StandardError,
+                BuildLogChannel::System,
+            ] {
+                if let Some(line) = active.output_scan_line.remove(&channel) {
+                    if !line.is_empty() {
+                        scan_build_output_line(active, line.trim_end_matches('\r'));
+                    }
+                }
             }
+            active.log_tail.clear();
             // A sequence still incomplete when the process ended is kept in
             // the log as-is (lossily), exactly as before.
             let mut tails: Vec<(BuildLogChannel, String)> = active
@@ -3560,24 +3956,17 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
     /// latexmk runs only the tools whose files changed. What the others said is
     /// in the logs of their last run, which describe the same sources (R12M-09).
     fn read_logs_of_skipped_tools(&self, id: &BuildID, target: &BuildTarget, pipeline: &BuildPipeline) {
-        let (runs, launch) = match self.state.lock().unwrap().active.as_mut() {
+        let runs = match self.state.lock().unwrap().active.as_mut() {
             Some(active) if active.id == *id && !active.cancellation_requested => {
-                (std::mem::take(&mut active.latexmk_runs), active.log_directory.launch.clone())
+                std::mem::take(&mut active.latexmk_runs)
             }
             _ => return,
         };
-        let output = target.url(&target.output_pdf_path).unwrap_or_default();
         let command = match pipeline {
             BuildPipeline::Custom(plan) => Some(plan.command.as_str()),
             BuildPipeline::Stages(_) => None,
         };
-        for mut run in runs {
-            // `cd sub && latexmk main.tex` names `main.pdf` in a folder the log
-            // does not tell; another paper's logs may lie where it started.
-            let pdf = Path::new(&run.pdf_path);
-            if run.directory == launch && pdf.is_relative() && output.ends_with(pdf) {
-                run.directory = output.ancestors().nth(pdf.components().count()).unwrap_or(&launch).to_path_buf();
-            }
+        for run in runs {
             let auxiliary = auxiliary_directory(command, &[&run.directory, &target.project_root]);
             for log in run.logs_of_skipped_tools(auxiliary) {
                 let is_small = std::fs::metadata(&log).is_ok_and(|m| m.is_file() && m.len() <= MAX_BUILD_PDF_BYTES);
@@ -4402,24 +4791,54 @@ impl OutputOwnership {
 
 fn scan_build_output_line(active: &mut ActiveBuild, line: &str) {
     let trimmed = line.trim();
+    if trimmed.ends_with("no output PDF file produced!") {
+        active.lost_pdf = true;
+    }
+    if trimmed.contains("Moving '") || trimmed.contains("Copying '") {
+        active.moved_output_pdf = true;
+    }
     active.log_directory.read(line);
+    if let Some(name) = trimmed
+        .strip_prefix("Latexmk: Nothing to do for '")
+        .and_then(|rest| rest.strip_suffix("'."))
+    {
+        // A shell can silently cd to another paper with the same name (R14L-03).
+        let scoped = active.log_directory.is_known || Path::new(name).is_absolute();
+        active.pending_check = Some(if scoped {
+            OutputEvidence::Checked(resolving_symlinks_in_path(&active.log_directory.url(name)))
+        } else {
+            OutputEvidence::Unscoped
+        });
+        return;
+    }
+    if trimmed.starts_with("Latexmk: This is Latexmk")
+        || trimmed.starts_with("Latexmk: Changing directory")
+        || trimmed.starts_with("Latexmk: Undoing directory")
+    {
+        active.pending_check = None;
+    }
     // Where TeX and latexmk say the PDF is.
-    let mut report = |name: &str| {
+    let report = |active: &mut ActiveBuild, name: &str, evidence: OutputEvidence| {
         // XeTeX names its `main.xdv`; the PDF made from it lies beside it.
         let name = name.trim_matches(['"', ' ']);
         if !name.is_empty() {
             let path = Path::new(name).with_extension("pdf").to_string_lossy().into_owned();
-            let url = active.log_directory.url(&path);
-            active.reported_outputs.push((path, url));
+            let url = resolving_symlinks_in_path(&active.log_directory.url(&path));
+            active.reported_outputs.push((url, evidence));
         }
+        active.pending_check = None;
     };
     if let Some((name, _)) = trimmed.strip_prefix("Output written on ").and_then(|rest| rest.rsplit_once(" (")) {
-        report(name);
-    } else if let Some((targets, _)) = trimmed.strip_prefix("Latexmk: All targets (").and_then(|rest| rest.split_once(") are up-to-date")) {
+        report(active, name, OutputEvidence::Written);
+    } else if let Some((targets, _)) = trimmed
+        .strip_prefix("Latexmk: All targets (")
+        .and_then(|rest| rest.split_once(") are up-to-date"))
+    {
         // `main.pdf`, `aux/main.xdv main.pdf`, or `main.dvi main.ps main.pdf`.
         let (intermediate, name) = targets.split_once(".xdv ").map_or((None, targets), |(xdv, pdf)| (Some(xdv), pdf));
         let name = [".dvi ", ".ps "].iter().fold(name, |name, made| name.split_once(made).map_or(name, |(_, pdf)| pdf));
-        report(name);
+        let evidence = active.pending_check.take().unwrap_or(OutputEvidence::Written);
+        report(active, name, evidence);
         active.latexmk_runs.push(LatexmkRun {
             directory: active.log_directory.current.clone(),
             pdf_path: name.to_string(),
@@ -4434,15 +4853,6 @@ fn scan_build_output_line(active: &mut ActiveBuild, line: &str) {
             active.shown_logs.insert(if end == ".aux" { format!("{name}.blg") } else { name.to_string() });
         }
     }
-    if trimmed.ends_with("no output PDF file produced!") {
-        active.lost_pdf = true;
-    }
-    if trimmed.starts_with("Latexmk: Nothing to do for ") {
-        active.latexmk_up_to_date = true;
-    }
-    if trimmed.contains("Moving '") || trimmed.contains("Copying '") {
-        active.moved_output_pdf = true;
-    }
 }
 
 fn last_component(path: &str) -> &str {
@@ -4450,67 +4860,278 @@ fn last_component(path: &str) -> &str {
 }
 
 /// The PDF the build wrote somewhere else than the output, when the one at the
-/// output is not its paper (R6-12). A command may also build other documents
-/// and find this one up to date (R12M-08).
+/// output is not its paper (R6-12, R14L-03). A command may also build other
+/// documents and find this one up to date (R12M-08).
+#[allow(clippy::too_many_arguments)]
 fn output_elsewhere(
-    reported: &[(String, PathBuf)],
+    reported: &[(PathBuf, OutputEvidence)],
+    pending_check: Option<&OutputEvidence>,
     lost_pdf: bool,
     output_url: &Path,
     found: &PdfSnapshot,
+    resolved_source: &Path,
     target: &BuildTarget,
-    started_at_milliseconds: u64,
+    command: Option<&str>,
 ) -> Option<PathBuf> {
     let output = resolving_symlinks_in_path(output_url);
-    let modified = |path: &Path| std::fs::metadata(path).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
-    let started = UNIX_EPOCH + Duration::from_millis(started_at_milliseconds);
-    let mut elsewhere: Option<(PathBuf, SystemTime)> = None;
-    for (path, url) in reported {
-        let url = resolving_symlinks_in_path(url);
-        if url == output {
-            return None;
-        }
-        let Some(written) = modified(&url) else { continue };
-        // `cd sub && latexmk main.tex` names `main.pdf` in a folder the log
-        // does not tell; the one here is another paper's, not written now.
-        if Path::new(path).is_relative() && output.ends_with(path) && written < started {
-            return None;
-        }
-        if !elsewhere.as_ref().is_some_and(|(url, _)| url.file_name() == output.file_name()) {
-            elsewhere = Some((url, written));
+    let modified = |path: &Path| {
+        std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+    };
+    let mut elsewhere: Option<PathBuf> = None;
+    if let Some(pending) = pending_check {
+        if *pending != OutputEvidence::Checked(resolved_source.to_path_buf()) {
+            elsewhere = Some(output.clone());
         }
     }
-    let (url, written) = elsewhere?;
-    let Some(current) = modified(&output) else { return Some(url) };
+    for (url, evidence) in reported {
+        if *url == output
+            && (*evidence == OutputEvidence::Written
+                || *evidence == OutputEvidence::Checked(resolved_source.to_path_buf()))
+        {
+            return None;
+        }
+        if !elsewhere
+            .as_ref()
+            .is_some_and(|existing| existing.file_name() == output.file_name())
+        {
+            elsewhere = Some(url.clone());
+        }
+    }
+    let elsewhere = elsewhere?;
+    let Some(current) = modified(&output) else {
+        return Some(elsewhere);
+    };
+    // A newer timestamp than another paper's PDF says nothing about whether
+    // this one includes the latest edits. An SSH build may not even have
+    // fetched the other paper's PDF.
+    if lost_pdf || has_newer_source(current, &output, resolved_source, target, command) {
+        return Some(elsewhere);
+    }
+    if elsewhere == output || elsewhere.file_name() != output.file_name() {
+        return None;
+    }
+    let Some(other) = modified(&elsewhere) else {
+        return None;
+    };
     // Made from the other one, as `cp build/main.pdf main.pdf` does.
-    if current > written || found.bytes.is_some() && std::fs::read(&url).ok() == found.bytes {
+    if current > other || (found.bytes.is_some() && std::fs::read(&elsewhere).ok() == found.bytes) {
         return None;
     }
-    // Another document's PDF: this one may still be older than its sources.
-    if url.file_name() != output.file_name() && !lost_pdf && !has_newer_source(current, &output, target) {
-        return None;
-    }
-    Some(url)
+    Some(elsewhere)
 }
 
 /// Only exact outputs are exempt. A chapter can have the same stem as the PDF.
-fn has_newer_source(pdf: SystemTime, output: &Path, target: &BuildTarget) -> bool {
-    let Ok(source) = target.url(&target.source_path) else { return true };
-    let is_newer = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|modified| modified > pdf);
-    if is_newer(&source) {
+/// Tracks active `PWD` line by line over raw OS bytes, maps remote device
+/// prefixes into the local mirror, lexically standardizes and resolves paths
+/// before subtracting `OUTPUT` from `INPUT`, and consults `auxiliary_directory`
+/// (R14L-02).
+fn has_newer_source(
+    pdf: SystemTime,
+    output: &Path,
+    source: &Path,
+    target: &BuildTarget,
+    command: Option<&str>,
+) -> bool {
+    let is_newer = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|modified| modified > pdf)
+    };
+    if is_newer(source) {
         return true;
     }
-    let recorder = std::fs::read(output.with_extension("fls")).unwrap_or_default();
-    let recorder = String::from_utf8_lossy(&recorder);
-    let folder = recorder.lines().find_map(|line| line.strip_prefix("PWD "))
-        .map(Path::new)
-        .filter(|path| path.is_absolute() && path.is_dir())
-        .unwrap_or_else(|| source.parent().unwrap_or(&target.project_root));
-    let paths = |prefix: &'static str| recorder.lines()
-        .filter_map(move |line| line.strip_prefix(prefix))
-        .map(|path| folder.join(path));
-    let generated: HashSet<_> = paths("OUTPUT ").collect();
-    let inputs: HashSet<_> = paths("INPUT ").collect();
+    let local_root = resolving_symlinks_in_path(&target.project_root);
+    let local_dir = resolving_symlinks_in_path(source.parent().unwrap_or(&local_root));
+    let recorder = read_recorder_bytes(output, &local_dir, &local_root, target, command);
+    if recorder.is_empty() {
+        return false;
+    }
+    let (inputs, generated) = parse_recorder_paths(
+        &recorder,
+        &local_dir,
+        &local_root,
+        &target.source_path,
+        &target.output_pdf_path,
+    );
     inputs.difference(&generated).any(|path| is_newer(path))
+}
+
+fn read_recorder_bytes(
+    output: &Path,
+    local_dir: &Path,
+    local_root: &Path,
+    target: &BuildTarget,
+    command: Option<&str>,
+) -> Vec<u8> {
+    let default_fls = output.with_extension("fls");
+    if let Some(aux) = auxiliary_directory(command, &[local_dir, local_root]) {
+        if let Some(file_name) = default_fls.file_name() {
+            for base in [local_dir, local_root] {
+                let candidate = standardized_path(&base.join(&aux)).join(file_name);
+                if let Ok(bytes) = std::fs::read(&candidate) {
+                    return bytes;
+                }
+            }
+        }
+        // With `-auxdir=` / `$aux_dir`, a `.fls` beside the PDF is a leftover
+        // unless a live build directory (`-outdir`) may have placed it there.
+        if target.build_directory_path.is_none() {
+            return Vec::new();
+        }
+    }
+    std::fs::read(default_fls).unwrap_or_default()
+}
+
+fn raw_bytes_to_path(raw: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(raw))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(raw).as_ref())
+    }
+}
+
+fn is_rooted_recorder_path(raw: &[u8], path: &Path) -> bool {
+    path.is_absolute() || path.has_root() || raw.starts_with(b"/")
+}
+
+/// For a nested main (`papers/main.tex`), widen a remote device `PWD` like
+/// `/srv/proj/papers` to `(/srv/proj, <local_root>)` so absolute sibling inputs
+/// (`/srv/proj/shared/macros.tex`) map into the local mirror.
+fn widen_device_mapping(
+    device_pwd: &Path,
+    local_dir: &Path,
+    local_root: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    let suffix = strip_project_prefix(local_dir, local_root)?;
+    let suffix_comps: Vec<_> = suffix.components().collect();
+    if suffix_comps.is_empty() {
+        return None;
+    }
+    let pwd_comps: Vec<_> = device_pwd.components().collect();
+    if pwd_comps.len() <= suffix_comps.len() {
+        return None;
+    }
+    let split = pwd_comps.len() - suffix_comps.len();
+    let tail_matches = pwd_comps[split..]
+        .iter()
+        .zip(suffix_comps.iter())
+        .all(|(a, b)| a.as_os_str() == b.as_os_str());
+    let prefix_has_normal = pwd_comps[..split]
+        .iter()
+        .any(|c| matches!(c, Component::Normal(_)));
+    if !tail_matches || !prefix_has_normal {
+        return None;
+    }
+    let mut device_root = PathBuf::new();
+    for comp in &pwd_comps[..split] {
+        device_root.push(comp.as_os_str());
+    }
+    Some((device_root, local_root.to_path_buf()))
+}
+
+fn block_targets_from_root(lines: &[&[u8]], source_path: &str, output_pdf_path: &str) -> bool {
+    let source_std = standardized_path(Path::new(source_path));
+    let output_std = standardized_path(Path::new(output_pdf_path));
+    for line in lines {
+        if line.starts_with(b"PWD ") {
+            break;
+        }
+        let raw = line
+            .strip_prefix(b"INPUT ")
+            .or_else(|| line.strip_prefix(b"OUTPUT "));
+        if let Some(raw) = raw {
+            let p = raw_bytes_to_path(raw);
+            if !is_rooted_recorder_path(raw, &p) {
+                let std_rel = standardized_path(&p);
+                if std_rel == source_std || std_rel == output_std {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn parse_recorder_paths(
+    recorder: &[u8],
+    local_dir: &Path,
+    local_root: &Path,
+    source_path: &str,
+    output_pdf_path: &str,
+) -> (HashSet<PathBuf>, HashSet<PathBuf>) {
+    let lines: Vec<&[u8]> = recorder
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .collect();
+    let mut directory = local_dir.to_path_buf();
+    let mut mapping: Option<(PathBuf, PathBuf)> = None;
+    let mut inputs = HashSet::new();
+    let mut generated = HashSet::new();
+
+    let resolve = |raw: &[u8], directory: &Path, mapping: Option<&(PathBuf, PathBuf)>| -> PathBuf {
+        let raw_path = raw_bytes_to_path(raw);
+        let resolved = if is_rooted_recorder_path(raw, &raw_path) {
+            let std_abs = standardized_path(&raw_path);
+            if let Some((device, mirror)) = mapping {
+                if let Ok(rel) = std_abs.strip_prefix(device) {
+                    standardized_path(&mirror.join(rel))
+                } else {
+                    std_abs
+                }
+            } else {
+                std_abs
+            }
+        } else {
+            standardized_path(&directory.join(&raw_path))
+        };
+        resolving_symlinks_in_path(&resolved)
+    };
+
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(pwd_bytes) = line.strip_prefix(b"PWD ") {
+            let std_pwd = standardized_path(&raw_bytes_to_path(pwd_bytes));
+            let local_pwd = if std_pwd.is_absolute() && std_pwd.is_dir() {
+                let resolved = resolving_symlinks_in_path(&std_pwd);
+                strip_project_prefix(&resolved, local_root).map(|_| resolved)
+            } else if std_pwd.is_absolute()
+                && strip_project_prefix(&std_pwd, local_root).is_some()
+            {
+                Some(std_pwd.clone())
+            } else {
+                None
+            };
+            if let Some(resolved_pwd) = local_pwd {
+                directory = resolved_pwd.clone();
+                mapping = (std_pwd != resolved_pwd).then_some((std_pwd, resolved_pwd));
+            } else if let Some((device_root, mirror_root)) =
+                widen_device_mapping(&std_pwd, local_dir, local_root)
+            {
+                directory = local_dir.to_path_buf();
+                mapping = Some((device_root, mirror_root));
+            } else if local_dir != local_root
+                && block_targets_from_root(&lines[idx + 1..], source_path, output_pdf_path)
+            {
+                directory = local_root.to_path_buf();
+                mapping = Some((std_pwd, local_root.to_path_buf()));
+            } else {
+                directory = local_dir.to_path_buf();
+                mapping = Some((std_pwd, local_dir.to_path_buf()));
+            }
+        } else if let Some(raw) = line.strip_prefix(b"INPUT ") {
+            inputs.insert(resolve(raw, &directory, mapping.as_ref()));
+        } else if let Some(raw) = line.strip_prefix(b"OUTPUT ") {
+            generated.insert(resolve(raw, &directory, mapping.as_ref()));
+        }
+    }
+    (inputs, generated)
 }
 
 /// A document latexmk finished: it prints `All targets (main.pdf) are
@@ -4525,7 +5146,116 @@ struct LatexmkRun {
     shown_logs: HashSet<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ShellWordToken {
+    Word(String),
+    AndAnd,
+}
+
+/// Tokenize simple POSIX single- and double-quoted words for literal command
+/// analysis, rejecting shell metacharacters outside single quotes and `$`/
+/// backtick/backslash expansions inside double quotes (R14L-03, R14M-16).
+fn tokenize_simple_shell_command(command: &str) -> Option<Vec<ShellWordToken>> {
+    let mut tokens = Vec::new();
+    let mut chars = command.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        match c {
+            ' ' | '\t' => {
+                chars.next();
+            }
+            '\n' | '\r' | '\0' => return None,
+            '&' => {
+                chars.next();
+                if chars.next() != Some('&') {
+                    return None;
+                }
+                tokens.push(ShellWordToken::AndAnd);
+            }
+            _ => {
+                let mut word = String::new();
+                while let Some(&ch) = chars.peek() {
+                    match ch {
+                        ' ' | '\t' | '&' => break,
+                        '\n' | '\r' | '\0' => return None,
+                        '\'' => {
+                            chars.next();
+                            let mut closed = false;
+                            for q in chars.by_ref() {
+                                if q == '\'' {
+                                    closed = true;
+                                    break;
+                                }
+                                if matches!(q, '\n' | '\r' | '\0') {
+                                    return None;
+                                }
+                                word.push(q);
+                            }
+                            if !closed {
+                                return None;
+                            }
+                        }
+                        '"' => {
+                            chars.next();
+                            let mut closed = false;
+                            for q in chars.by_ref() {
+                                if q == '"' {
+                                    closed = true;
+                                    break;
+                                }
+                                if matches!(q, '$' | '`' | '\\' | '!' | '\n' | '\r' | '\0') {
+                                    return None;
+                                }
+                                word.push(q);
+                            }
+                            if !closed {
+                                return None;
+                            }
+                        }
+                        ';' | '|' | '<' | '>' | '(' | ')' | '`' | '$' | '\\' | '*' | '?' | '['
+                        | ']' | '{' | '}' | '#' | '!' | '~' | '^' | '%' => return None,
+                        other if other.is_control() => return None,
+                        other => {
+                            chars.next();
+                            word.push(other);
+                        }
+                    }
+                }
+                tokens.push(ShellWordToken::Word(word));
+            }
+        }
+    }
+    Some(tokens)
+}
+
 impl LatexmkRun {
+    /// A single literal `latexmk` invocation has a known working directory,
+    /// including `cd sub && latexmk -pdf -outdir='.pitex-live/main' 'main.tex'`.
+    /// Do not guess the cwd of arbitrary shell code (R14L-03, R14M-16).
+    fn working_directory(command: &str, launch: &Path) -> Option<PathBuf> {
+        let tokens = tokenize_simple_shell_command(command)?;
+        let is_latexmk = |w: &str| {
+            let base = w.rsplit(['/', '\\']).next().unwrap_or(w);
+            base == "latexmk" || base.eq_ignore_ascii_case("latexmk.exe")
+        };
+        match tokens.as_slice() {
+            [ShellWordToken::Word(cmd), rest @ ..]
+                if is_latexmk(cmd)
+                    && rest.iter().all(|t| matches!(t, ShellWordToken::Word(_))) =>
+            {
+                Some(standardized_path(launch))
+            }
+            [ShellWordToken::Word(cd), ShellWordToken::Word(dir), ShellWordToken::AndAnd, ShellWordToken::Word(cmd), rest @ ..]
+                if cd == "cd"
+                    && !dir.is_empty()
+                    && !dir.starts_with('-')
+                    && is_latexmk(cmd)
+                    && rest.iter().all(|t| matches!(t, ShellWordToken::Word(_))) =>
+            {
+                Some(standardized_path(&launch.join(dir)))
+            }
+            _ => None,
+        }
+    }
     /// The logs of the tools latexmk did not run, as its database names them.
     /// None when the database is one of other sources: a leftover beside the
     /// PDF, or a copy the SSH device did not refresh.
@@ -4567,7 +5297,7 @@ fn auxiliary_directory(command: Option<&str>, directories: &[&Path]) -> Option<P
                 Some(quote) => value[1..].split(quote).next(),
                 None => value.split_whitespace().next(),
             };
-            return value.map(PathBuf::from);
+            return value.filter(|v| !v.is_empty()).map(PathBuf::from);
         }
     }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
@@ -4577,7 +5307,8 @@ fn auxiliary_directory(command: Option<&str>, directories: &[&Path]) -> Option<P
     settings.filter_map(|file| std::fs::read(file).ok()).find_map(|content| {
         String::from_utf8_lossy(&content).lines().find_map(|line| {
             let (_, value) = line.split('#').next()?.split_once("$aux_dir")?;
-            Some(PathBuf::from(value.split(';').next()?.trim_matches([' ', '\t', '=', '\'', '"'])))
+            let value = value.split(';').next()?.trim_matches([' ', '\t', '=', '\'', '"']);
+            (!value.is_empty()).then(|| PathBuf::from(value))
         })
     })
 }
@@ -4979,5 +5710,132 @@ mod windows_command_tests {
         assert_eq!(cmd_command_line(command, Path::new(r"\\?\UNC\nas\share\paper")), (pushd.clone(), true));
         assert_eq!(cmd_command_line(command, Path::new(r"\\nas\share\paper")), (pushd, true));
         assert!(!cmd_command_line("x", Path::new(r"\\?\C:\paper")).1, "a verbatim local path is not UNC");
+    }
+
+    /// R14W-05: quoted and flag-bearing custom Windows shell settings split
+    /// cleanly and select the matching command-execution dialect.
+    #[test]
+    fn windows_shells_parse_quoted_and_flag_bearing_executables() {
+        assert_eq!(
+            parse_windows_shell(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#),
+            Some((
+                r"C:\Program Files\PowerShell\7\pwsh.exe".to_string(),
+                vec!["-NoLogo".to_string()],
+            ))
+        );
+        assert_eq!(
+            windows_invocation_arguments(
+                r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#,
+                "pdflatex main.tex"
+            ),
+            vec!["-NoLogo", "-NoProfile", "-Command", "pdflatex main.tex"]
+        );
+        assert_eq!(
+            windows_invocation_arguments(
+                r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -NoLogo"#,
+                "pdflatex main.tex"
+            ),
+            vec!["-NoProfile", "-NoLogo", "-Command", "pdflatex main.tex"]
+        );
+        assert_eq!(
+            parse_windows_shell(r"C:\msys64\msys2_shell.cmd -ucrt64"),
+            Some((
+                r"C:\msys64\msys2_shell.cmd".to_string(),
+                vec!["-ucrt64".to_string()],
+            ))
+        );
+        assert_eq!(
+            windows_invocation_arguments(r"C:\msys64\msys2_shell.cmd -ucrt64", "make pdf"),
+            vec!["-ucrt64", "-defterm", "-no-start", "-here", "-c", "make pdf"]
+        );
+        assert_eq!(
+            windows_invocation_arguments(r#""C:\Program Files\Git\bin\bash.exe" -l"#, "make"),
+            vec!["-l", "-c", "make"]
+        );
+        assert_eq!(
+            windows_invocation_arguments(r#""C:\Program Files\Git\bin\bash.exe""#, "make"),
+            vec!["-c", "make"]
+        );
+        assert_eq!(
+            parse_windows_shell(r"C:\Program Files\Git\bin\bash.exe"),
+            Some((r"C:\Program Files\Git\bin\bash.exe".to_string(), vec![]))
+        );
+        assert_eq!(
+            parse_windows_shell(r"C:\Program Files\PowerShell\7\pwsh.exe -NoLogo"),
+            Some((
+                r"C:\Program Files\PowerShell\7\pwsh.exe".to_string(),
+                vec!["-NoLogo".to_string()],
+            ))
+        );
+        assert_eq!(
+            windows_invocation_arguments(r#"wsl.exe -d "Ubuntu 24.04""#, "latexmk main.tex"),
+            vec!["-d", "Ubuntu 24.04", "--", "sh", "-lc", "latexmk main.tex"]
+        );
+        assert_eq!(
+            windows_invocation_arguments(r"cmd.exe /d", "echo hi"),
+            vec!["/d", "/c", "echo hi"]
+        );
+        assert_eq!(parse_windows_shell(""), None);
+        assert_eq!(parse_windows_shell(r#""""#), None);
+        assert_eq!(parse_windows_shell(r#""C:\unclosed.exe"#), None);
+        assert_eq!(parse_windows_shell(r#""C:\bin\pwsh.exe" -c "unclosed"#), None);
+    }
+
+    /// R14W-51: PATHEXT lookup omits the extensionless fallback so MSYS2
+    /// shell/Perl shims cannot shadow `.exe` binaries later on PATH.
+    #[test]
+    fn pathext_candidates_omits_extensionless_fallback_when_pathext_applies() {
+        let default_env = HashMap::new();
+        let candidates = pathext_candidates("latexmk", &default_env);
+        assert_eq!(
+            candidates,
+            vec!["latexmk.COM", "latexmk.EXE", "latexmk.BAT", "latexmk.CMD"]
+        );
+        assert!(!candidates.iter().any(|c| c == "latexmk"));
+
+        let custom_env = HashMap::from([("PathExt".to_string(), ".EXE;.CMD".to_string())]);
+        assert_eq!(
+            pathext_candidates("pdflatex", &custom_env),
+            vec!["pdflatex.EXE", "pdflatex.CMD"]
+        );
+        assert_eq!(
+            pathext_candidates("pdflatex.exe", &custom_env),
+            vec!["pdflatex.exe"]
+        );
+        let empty_env = HashMap::from([("PATHEXT".to_string(), String::new())]);
+        assert_eq!(pathext_candidates("tool", &empty_env), vec!["tool"]);
+    }
+
+    /// R14W-16: strip `\\?\` and `\\?\UNC\` verbatim prefixes and compare
+    /// project-root prefix components case-insensitively on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_prefixes_are_stripped_and_matched_case_insensitively() {
+        assert_eq!(
+            standardized_path(Path::new(r"\\?\C:\Users\Alice\paper\..\paper")),
+            Path::new(r"C:\Users\Alice\paper")
+        );
+        assert_eq!(
+            standardized_path(Path::new(r"\\?\UNC\Server\Share\paper")),
+            Path::new(r"\\Server\Share\paper")
+        );
+        assert_eq!(
+            standardized_path(Path::new(r"\\?\Volume{01234567}\paper")),
+            Path::new(r"\\?\Volume{01234567}\paper")
+        );
+
+        let root = Path::new(r"\\?\C:\Users\Alice\paper");
+        let mut parser = BuildLogParser::with_base_directory(root, root);
+        let issues = parser.consume(
+            "c:\\users\\alice\\paper\\main.tex:12: Undefined control sequence.\n",
+            BuildLogChannel::StandardOutput,
+        );
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].file.as_deref(), Some("main.tex"));
+
+        let mut dir = LogDirectory::new(root, root, root, false);
+        dir.read("Latexmk: Changing directory to 'c:\\users\\alice\\paper\\sub'");
+        assert!(dir.is_known);
+        assert_eq!(dir.current, Path::new(r"c:\users\alice\paper\sub"));
     }
 }

@@ -6,7 +6,7 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
     System::{
@@ -74,12 +74,14 @@ impl WindowsJob {
     }
 
     /// Killing the job schedules all descendants for termination. Wait for
-    /// the accounting count to reach zero before consuming output/cleaning
-    /// files; a descendant may have redirected its inherited stdout.
+    /// the accounting count to reach zero (up to a finite deadline) before
+    /// consuming output/cleaning files; a descendant may have redirected its
+    /// inherited stdout or be stuck in kernel teardown (R14W-50).
     pub(crate) fn stop(&self) -> io::Result<()> {
         if unsafe { TerminateJobObject(self.handle(), 1) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
             if unsafe {
@@ -94,7 +96,7 @@ impl WindowsJob {
             {
                 return Err(io::Error::last_os_error());
             }
-            if accounting.ActiveProcesses == 0 {
+            if accounting.ActiveProcesses == 0 || Instant::now() >= deadline {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -127,27 +129,39 @@ fn resume(child: &Child) -> io::Result<()> {
     let mut entry = THREADENTRY32::default();
     entry.dwSize = std::mem::size_of_val(&entry) as u32;
     let mut found = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    let mut resumed_any = false;
+    let mut last_error: Option<io::Error> = None;
+    // R14W-50: iterate every thread of `child.id()`, because AV/EDR/debugger
+    // injection can add a running thread (ResumeThread == 0) ahead of the
+    // CREATE_SUSPENDED primary thread.
     while found {
         if entry.th32OwnerProcessID == child.id() {
             let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
             if thread.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let resumed = unsafe { ResumeThread(thread) };
-            let result = if resumed == u32::MAX {
-                Err(io::Error::last_os_error())
+                last_error = Some(io::Error::last_os_error());
             } else {
-                Ok(())
-            };
-            unsafe {
-                CloseHandle(thread);
+                let previous_suspend_count = unsafe { ResumeThread(thread) };
+                if previous_suspend_count == u32::MAX {
+                    last_error = Some(io::Error::last_os_error());
+                } else if previous_suspend_count > 0 {
+                    resumed_any = true;
+                }
+                unsafe {
+                    CloseHandle(thread);
+                }
             }
-            return result;
         }
+        entry.dwSize = std::mem::size_of_val(&entry) as u32;
         found = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Suspended process thread not found",
-    ))
+    if resumed_any {
+        Ok(())
+    } else {
+        Err(last_error.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Suspended process thread not found",
+            )
+        }))
+    }
 }

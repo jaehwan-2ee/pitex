@@ -184,9 +184,9 @@ cat > "$DIST/etc/fonts/fonts.conf" <<'EOF'
 <?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
 <fontconfig>
-  <dir>C:/Windows/Fonts</dir>
-  <dir>~/AppData/Local/Microsoft/Windows/Fonts</dir>
-  <cachedir>~/.cache/fontconfig</cachedir>
+  <dir>WINDOWSFONTDIR</dir>
+  <dir>WINDOWSUSERFONTDIR</dir>
+  <cachedir>LOCAL_APPDATA_FONTCONFIG_CACHE</cachedir>
 </fontconfig>
 EOF
 

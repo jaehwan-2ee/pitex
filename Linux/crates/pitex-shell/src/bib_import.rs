@@ -57,8 +57,10 @@ fn capped(body: Vec<u8>) -> Result<String, String> {
 /// within two seconds.
 pub fn kpsewhich(directory: &Path, name: &str) -> TexLibrary {
     let Some(hit) = kpsewhich_line(directory, name) else { return TexLibrary::Missing };
-    let mut roots: Vec<PathBuf> = kpsewhich_line(directory, "-var-value=TEXMFHOME").map(PathBuf::from).into_iter().collect();
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    let mut roots: Vec<PathBuf> = kpsewhich_line(directory, "-var-value=TEXMFHOME")
+        .map(|list| search_roots(std::ffi::OsStr::new(&list), &home, directory))
+        .unwrap_or_default();
     for variable in ["BIBINPUTS", "TEXBIB"] {
         if let Some(list) = std::env::var_os(variable) {
             roots.extend(search_roots(&list, &home, directory));
@@ -85,17 +87,28 @@ fn search_roots(list: &std::ffi::OsStr, home: &Path, directory: &Path) -> Vec<Pa
         .collect()
 }
 
-/// The first line `kpsewhich argument` prints when run in `directory`.
-fn kpsewhich_line(directory: &Path, argument: &str) -> Option<String> {
+fn kpsewhich_command(directory: &Path, argument: &str) -> std::process::Command {
+    use std::collections::HashMap;
     use std::process::Stdio;
     let mut command = std::process::Command::new("kpsewhich");
-    command.arg(argument).current_dir(directory).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command
+        .arg(argument)
+        .current_dir(directory)
+        .envs(build_core::augmented_environment(&HashMap::new()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = command.spawn().ok()?;
+    command
+}
+
+/// The first line `kpsewhich argument` prints when run in `directory`.
+fn kpsewhich_line(directory: &Path, argument: &str) -> Option<String> {
+    let mut child = kpsewhich_command(directory, argument).spawn().ok()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while child.try_wait().ok()?.is_none() {
         if std::time::Instant::now() > deadline {
@@ -486,5 +499,34 @@ mod tests {
         );
         assert_eq!(target, PathBuf::from("/proj/refs.bib"));
         assert!(declared);
+    }
+
+    #[test]
+    fn kpsewhich_command_uses_augmented_environment_path() {
+        let expected = build_core::augmented_environment(&std::collections::HashMap::new());
+        let command = kpsewhich_command(Path::new("."), "refs.bib");
+        let path_env = command
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(path_env, expected.get("PATH").cloned());
+    }
+
+    #[test]
+    fn multi_path_texmfhome_roots_recognize_libraries_in_each_tree() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("pitex-texmfhome-{}-{nanos}", std::process::id()));
+        let first_tree = root.join("tree-a");
+        let second_tree = root.join("tree-b");
+        let bib = second_tree.join("bibtex/bib/shared.bib");
+        std::fs::create_dir_all(&first_tree).unwrap();
+        std::fs::create_dir_all(bib.parent().unwrap()).unwrap();
+        std::fs::write(&bib, "@article{k, title = {T}}\n").unwrap();
+        let joined = std::env::join_paths([&first_tree, &second_tree]).unwrap();
+        let roots = search_roots(&joined, &root, &root);
+        assert_eq!(roots, vec![first_tree, second_tree]);
+        assert_eq!(tex_library(&bib, &roots), TexLibrary::Own(crate::model::standardize(bib)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

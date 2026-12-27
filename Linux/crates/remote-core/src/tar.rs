@@ -60,6 +60,55 @@ pub(crate) enum Extraction<'a> {
 }
 
 pub(crate) fn unpack(archive: &mut impl Read, mode: Extraction<'_>, directory: &Path) -> io::Result<()> {
+    unpack_with_case_check(archive, mode, directory, cfg!(windows))
+}
+
+#[cfg(any(windows, test))]
+fn record_directory_prefixes(
+    seen_dirs: &mut HashMap<String, String>,
+    relative_path: &str,
+    is_dir_entry: bool,
+) -> io::Result<()> {
+    let dir_part = if is_dir_entry {
+        relative_path.trim_end_matches('/')
+    } else {
+        match relative_path.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => return Ok(()),
+        }
+    };
+    if dir_part.is_empty() {
+        return Ok(());
+    }
+    let mut prefix = String::new();
+    for component in dir_part.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(component);
+        let folded = super::fold_case_bmp(&prefix);
+        if let Some(existing) = seen_dirs.get(&folded) {
+            if existing != &prefix {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Cannot extract Git entry {relative_path}: directory {prefix} collides with {existing}"
+                    ),
+                ));
+            }
+        } else {
+            seen_dirs.insert(folded, prefix.clone());
+        }
+    }
+    Ok(())
+}
+
+fn unpack_with_case_check(
+    archive: &mut impl Read,
+    mode: Extraction<'_>,
+    directory: &Path,
+    check_case_dirs: bool,
+) -> io::Result<()> {
     let place = |name: &[u8]| -> io::Result<Option<std::path::PathBuf>> {
         let text = std::str::from_utf8(name).ok();
         let accepted = match mode {
@@ -77,9 +126,13 @@ pub(crate) fn unpack(archive: &mut impl Read, mode: Extraction<'_>, directory: &
                 "Cannot extract Git entry {}", String::from_utf8_lossy(name)
             )));
         }
-        Ok(accepted.map(|path| directory.join(path)))
+        Ok(accepted.map(|path| super::join_relative(directory, path)))
     };
     let mut extended = HashMap::new();
+    #[cfg(any(windows, test))]
+    let mut seen_dirs: HashMap<String, String> = HashMap::new();
+    #[cfg(not(any(windows, test)))]
+    let _ = check_case_dirs;
     while let Some(header) = next_header(archive)? {
         let kind = header[156];
         let mut size = number(&header[124..136]);
@@ -113,9 +166,47 @@ pub(crate) fn unpack(archive: &mut impl Read, mode: Extraction<'_>, directory: &
                 _ => name.to_vec(),
             }
         });
+        if matches!(mode, Extraction::Git) && !matches!(kind, 0 | b'0' | b'1' | b'5' | b'7') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Cannot extract Git entry {}", String::from_utf8_lossy(&name)),
+            ));
+        }
+        if matches!(mode, Extraction::Git) && kind == b'5' {
+            let trimmed = match std::str::from_utf8(&name) {
+                Ok(s) => s.trim_end_matches('/'),
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Cannot extract Git entry {}", String::from_utf8_lossy(&name)),
+                    ));
+                }
+            };
+            if !trimmed.is_empty() && trimmed != "." {
+                place(trimmed.as_bytes())?;
+                #[cfg(any(windows, test))]
+                if check_case_dirs {
+                    record_directory_prefixes(&mut seen_dirs, trimmed, true)?;
+                }
+            }
+        }
         let mut data = archive.by_ref().take(size);
         if matches!(kind, 0 | b'0' | b'1' | b'7') {
             if let Some(target) = place(&name)? {
+                #[cfg(any(windows, test))]
+                if matches!(mode, Extraction::Git) && check_case_dirs {
+                    if let Ok(rel) = std::str::from_utf8(&name) {
+                        record_directory_prefixes(&mut seen_dirs, rel, false)?;
+                        if let Some(existing) = seen_dirs.get(&super::fold_case_bmp(rel)) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "Cannot extract Git entry {rel}: collides with directory {existing}"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 let result = if kind == b'1' && size == 0 {
                     let link = extended.get("linkpath").map_or(field(&header[157..257]), |link| link.as_slice());
                     match place(link)? {
@@ -161,7 +252,9 @@ fn write_file(target: &Path, header: &[u8; BLOCK], data: &mut impl Read, sparse_
                 file.set_len(size)?;
                 for (offset, length) in sparse_map(data)? {
                     file.seek(SeekFrom::Start(offset))?;
-                    io::copy(&mut data.by_ref().take(length), &mut file)?;
+                    if io::copy(&mut data.by_ref().take(length), &mut file)? != length {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
                 }
             }
         }
@@ -180,13 +273,12 @@ fn write_file(target: &Path, header: &[u8; BLOCK], data: &mut impl Read, sparse_
     Ok(())
 }
 
-/// The next entry's header; None at the end of the archive.
+/// The next entry's header; None at the all-zero end-of-archive trailer block.
 fn next_header(archive: &mut impl Read) -> io::Result<Option<[u8; BLOCK]>> {
     let mut header = [0u8; BLOCK];
     let mut filled = 0;
     while filled < BLOCK {
         match archive.read(&mut header[filled..])? {
-            0 if filled == 0 => return Ok(None),
             0 => return Err(io::ErrorKind::UnexpectedEof.into()),
             count => filled += count,
         }
@@ -450,5 +542,87 @@ mod tests {
             std::fs::create_dir_all(&received).unwrap();
             assert_unpacks(&std::fs::read(&download).unwrap(), &files, &received);
         }
+    }
+
+    #[test]
+    fn truncated_at_entry_boundary_and_short_sparse_segments_fail() {
+        let scratch = Scratch::new("r14-trunc-sparse");
+        // Entry-boundary truncation (no zero end-of-archive block).
+        let mut two = Vec::new();
+        append_file(&mut two, "a.tex", 0o644, 0, b"hello a\n");
+        append_file(&mut two, "b.tex", 0o644, 0, b"hello b\n");
+        finish(&mut two);
+        // 512 header + 512 data = 1024 bytes: cleanly cut between a.tex and b.tex.
+        let truncated = &two[..2 * BLOCK];
+        let err = unpack(&mut &truncated[..], Extraction::Requested(&|_| true), &scratch.0.join("req")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let tar_path = scratch.0.join("trunc.tar");
+        std::fs::write(&tar_path, truncated).unwrap();
+        let err = crate::unpack_archive(&tar_path, &scratch.0.join("git")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Truncated GNU sparse segment payload (declares 100 bytes, only 5 present).
+        let mut sparse = Vec::new();
+        let pax = ["GNU.sparse.realsize=4096", "GNU.sparse.name=sparse.dat"]
+            .map(|r| {
+                let len = (1..).find(|n: &usize| n.to_string().len() + r.len() + 2 == *n).unwrap();
+                format!("{len} {r}\n")
+            })
+            .concat();
+        append_entry(&mut sparse, b"pax", b'x', 0o644, 0, pax.as_bytes());
+        let mut payload = b"1\n0\n100\n".to_vec();
+        payload.resize(BLOCK, 0);
+        payload.extend_from_slice(b"hello");
+        append_entry(&mut sparse, b"sparse.dat", b'0', 0o644, 0, &payload);
+        finish(&mut sparse);
+        let sparse_tar = scratch.0.join("sparse.tar");
+        std::fs::write(&sparse_tar, &sparse).unwrap();
+        let out_git = scratch.0.join("out-sparse-git");
+        let err = crate::unpack_archive(&sparse_tar, &out_git).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!out_git.join("sparse.dat").exists(), "partial sparse file must be removed");
+        // In Requested mode, the corrupt sparse file is also removed and never written zero-padded.
+        let out_req = scratch.0.join("out-sparse-req");
+        unpack(&mut sparse.as_slice(), Extraction::Requested(&|_| true), &out_req).unwrap();
+        assert!(!out_req.join("sparse.dat").exists());
+    }
+
+    #[test]
+    fn git_archive_rejects_symlinks_special_entries_and_case_colliding_dirs() {
+        let scratch = Scratch::new("r14-git-strict");
+        // Symlink entry (b'2') and FIFO entry (b'6') must fail with InvalidData.
+        for kind in [b'2', b'3', b'4', b'6'] {
+            let mut archive = Vec::new();
+            append_file(&mut archive, "main.tex", 0o644, 0, b"\\input{macros}\n");
+            append_entry(&mut archive, b"macros.tex", kind, 0o777, 0, b"");
+            finish(&mut archive);
+            let tar = scratch.0.join(format!("kind-{kind}.tar"));
+            std::fs::write(&tar, archive).unwrap();
+            let err = crate::unpack_archive(&tar, &scratch.0.join(format!("out-{kind}"))).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "kind {kind}: {err}");
+        }
+        // Directory entries (b'5') with consistent spelling succeed, while case-colliding
+        // directory spellings fail when case-directory checking is active (Windows).
+        let mut ok_archive = Vec::new();
+        append_entry(&mut ok_archive, b"Sub/", b'5', 0o755, 0, b"");
+        append_file(&mut ok_archive, "Sub/a.tex", 0o644, 0, b"a");
+        append_file(&mut ok_archive, "Sub/b.tex", 0o644, 0, b"b");
+        finish(&mut ok_archive);
+        unpack_with_case_check(&mut ok_archive.as_slice(), Extraction::Git, &scratch.0.join("ok-dirs"), true).unwrap();
+
+        let mut clash_archive = Vec::new();
+        append_file(&mut clash_archive, "Sub/a.tex", 0o644, 0, b"a");
+        append_file(&mut clash_archive, "sub/b.tex", 0o644, 0, b"b");
+        finish(&mut clash_archive);
+        let err = unpack_with_case_check(&mut clash_archive.as_slice(), Extraction::Git, &scratch.0.join("clash-dirs"), true)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+
+        // Unicode expansion siblings (straße/ vs strasse/) do NOT collide on NTFS.
+        let mut sharp_s = Vec::new();
+        append_file(&mut sharp_s, "straße/a.tex", 0o644, 0, b"a");
+        append_file(&mut sharp_s, "strasse/b.tex", 0o644, 0, b"b");
+        finish(&mut sharp_s);
+        unpack_with_case_check(&mut sharp_s.as_slice(), Extraction::Git, &scratch.0.join("sharp-s"), true).unwrap();
     }
 }

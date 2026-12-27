@@ -1738,9 +1738,9 @@ impl TeXProjectResolver {
         }
         for (is_sub, dir, name) in import_links {
             let from = if is_sub { current_import_dir } else { base };
-            let next_dir = lexical(&from.join(&dir));
             let joined = Path::new(&dir).join(&name).to_string_lossy().into_owned();
-            if let Some(target) = Self::named_target(&[from, base], &joined, "tex") {
+            if let Some((origin, target)) = Self::named_target_with_origin(&[from, base], &joined, "tex") {
+                let next_dir = lexical(&origin.join(&dir));
                 if !targets.iter().any(|(t, _)| t == &target) {
                     targets.push((target, next_dir));
                 }
@@ -1795,7 +1795,7 @@ impl TeXProjectResolver {
         // file's directories, so `dirs[0]` is the path `\subimport` extends.
         let mut queue = vec![(main.clone(), vec![base.clone()])];
         let mut seen = HashSet::from([(main.clone(), base.clone())]);
-        let mut sources: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+        let mut sources: Vec<(PathBuf, Vec<PathBuf>, std::sync::Arc<SnapshotScan>)> = Vec::new();
         // Every name a source is read by: two links to one file are two inputs.
         let mut source_names = vec![main.clone()];
         let mut checked: Vec<PathBuf> = Vec::new();
@@ -1815,15 +1815,32 @@ impl TeXProjectResolver {
         while let Some((file, dirs)) = queue.pop() {
             let mut lookup = dirs.clone();
             lookup.extend(file.parent().map(Path::to_path_buf));
-            sources.push((file.clone(), dirs.clone()));
-            let Some((_, parsed, scan)) = self.snapshot_entry(&file) else {
+            let Some((parsed, scan)) = self
+                .snapshot_entry(&file)
+                .map(|(_, parsed, scan)| (parsed.clone(), scan.clone()))
+            else {
                 if !unreadable_sources.contains(&file) {
                     unreadable_sources.push(file);
                 }
                 continue;
             };
+            // Navigation keeps all links; export scans only the active text
+            // so existing private files inside `\iffalse ... \fi` never enter
+            // the bundle or `latexpand` staging directory (R14L-04).
+            let active_source = Self::blank_inactive(&parsed.source, &parsed.inactive_branches);
+            let active_scan = if parsed.inactive_branches.is_empty() {
+                scan
+            } else {
+                std::sync::Arc::new(Self::build_snapshot_scan(&active_source))
+            };
+            sources.push((file.clone(), dirs.clone(), active_scan.clone()));
             let index = sources.len() - 1;
-            graphics_scopes.extend(scan.graphics_path_decls.iter().map(|(_, decl)| (index, decl.clone())));
+            graphics_scopes.extend(
+                active_scan
+                    .graphics_path_decls
+                    .iter()
+                    .map(|(_, decl)| (index, decl.clone())),
+            );
             let mut push = |target: PathBuf, dirs: Vec<PathBuf>| {
                 if !source_names.contains(&target) {
                     source_names.push(target.clone());
@@ -1833,8 +1850,9 @@ impl TeXProjectResolver {
                 }
             };
             // The commands the build runs, at their offsets: no comment,
-            // verbatim body or inline literal argument names a file.
-            let stripped = language_core::blank_inert(&parsed.source);
+            // verbatim body, inline literal argument, or inactive `\iffalse`
+            // branch names an exported file.
+            let stripped = language_core::blank_inert(&active_source);
             if includeonly.is_none() {
                 includeonly = Self::captures(r"\\includeonly\s*\{([^}]*)\}", &stripped).pop().map(|list| {
                     list.split(',').map(Self::include_name).collect()
@@ -1843,6 +1861,13 @@ impl TeXProjectResolver {
             // Where a use may not run, so the file it names may be absent.
             let unsure = Self::conditional_ranges(&stripped, &lookup);
             let runs = |at: usize| !unsure.iter().any(|r| r.contains(&at));
+            let in_inactive = |at: usize| {
+                parsed.inactive_branches.iter().any(|r| {
+                    let s = r.utf8_offset.max(0) as usize;
+                    let e = r.end_utf8_offset().max(0) as usize;
+                    at >= s && at < e
+                })
+            };
             // A file `\IfFileExists` tests may be absent on purpose.
             for found in conditional.captures_iter(&stripped) {
                 let name = found[2].trim();
@@ -1859,8 +1884,11 @@ impl TeXProjectResolver {
             let mut required: Vec<(String, Vec<PathBuf>, bool)> = parsed
                 .includes
                 .iter()
-                .map(|inc| {
+                .filter_map(|inc| {
                     let at = inc.range.utf8_offset.max(0) as usize;
+                    if in_inactive(at) {
+                        return None;
+                    }
                     // `\includeonly` skips every other `\include`.
                     let skipped = source[at..].strip_prefix("\\include").is_some_and(|rest| {
                         !rest.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -1868,7 +1896,7 @@ impl TeXProjectResolver {
                                 .as_ref()
                                 .is_some_and(|only: &Vec<String>| !only.contains(&Self::include_name(&inc.target)))
                     });
-                    (inc.target.clone(), dirs.clone(), runs(at) && !skipped)
+                    Some((inc.target.clone(), dirs.clone(), runs(at) && !skipped))
                 })
                 .collect();
             let subfiles = Self::captures_at(r"\\subfile\s*\{([^}]+)\}", &stripped);
@@ -1956,7 +1984,7 @@ impl TeXProjectResolver {
                 (concat!(addplot!(), r"graphics\s*(?:\[[^\]]*\])?"), None),
             ] {
                 page_figures.extend(Self::balanced_arg_captures_at(pattern, &stripped).into_iter().map(|(at, name)| {
-                    (index, name, Self::scope_at(&scan.graphics_path_decls, at), ext)
+                    (index, name, Self::scope_at(&active_scan.graphics_path_decls, at), ext)
                 }));
             }
             // Data files read by pgfplotstable, csvsimple, pgfplots and
@@ -2016,10 +2044,7 @@ impl TeXProjectResolver {
         // it, the order of expansion decides, so each one is tried: every
         // file a build could pick ships.
         let unscoped = Vec::new();
-        for (index, (file, dirs)) in sources.iter().enumerate() {
-            let Some((_, _, scan)) = self.snapshot_entry(file) else {
-                continue;
-            };
+        for (index, (file, dirs, scan)) in sources.iter().enumerate() {
             let parent = file.parent().unwrap_or(&base);
             for (name, ext) in &scan.extra_links {
                 if !ext.eq_ignore_ascii_case("tex") {
@@ -2152,6 +2177,33 @@ impl TeXProjectResolver {
         Self::named_target(&[base, file.parent().unwrap_or(base)], name, ext)
     }
 
+    /// Replaces inactive `\iffalse ... \fi` spans with spaces (preserving line
+    /// breaks) so byte offsets stay aligned while export scans ignore them.
+    fn blank_inactive<'a>(
+        source: &'a str,
+        ranges: &[language_core::SourceRange],
+    ) -> std::borrow::Cow<'a, str> {
+        if ranges.is_empty() {
+            return std::borrow::Cow::Borrowed(source);
+        }
+        let mut bytes = source.as_bytes().to_vec();
+        for range in ranges {
+            let start = (range.utf8_offset.max(0) as usize).min(bytes.len());
+            let end = (range.end_utf8_offset().max(0) as usize).min(bytes.len());
+            if start < end {
+                for b in &mut bytes[start..end] {
+                    if !matches!(*b, b'\n' | b'\r') {
+                        *b = b' ';
+                    }
+                }
+            }
+        }
+        std::borrow::Cow::Owned(
+            String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        )
+    }
+
     /// The canonical first `name` in `directories`. Unless `name` already ends
     /// in a known suffix for `ext` (kpathsea's TeX suffixes for `"tex"`, or
     /// `.ext` otherwise), tries `name.ext` before `name` so dotted stems like
@@ -2161,8 +2213,27 @@ impl TeXProjectResolver {
         Self::find_named(directories, name, ext).map(|p| Self::canonical(&p))
     }
 
+    /// Like `named_target`, also returning the directory from `directories`
+    /// that actually resolved `name`.
+    fn named_target_with_origin<P: AsRef<Path>>(
+        directories: &[P],
+        name: &str,
+        ext: &str,
+    ) -> Option<(PathBuf, PathBuf)> {
+        Self::find_named_with_origin(directories, name, ext)
+            .map(|(origin, found)| (origin, Self::canonical(&found)))
+    }
+
     /// `named_target`, named the way the build reads it.
     fn find_named<P: AsRef<Path>>(directories: &[P], name: &str, ext: &str) -> Option<PathBuf> {
+        Self::find_named_with_origin(directories, name, ext).map(|(_, found)| found)
+    }
+
+    fn find_named_with_origin<P: AsRef<Path>>(
+        directories: &[P],
+        name: &str,
+        ext: &str,
+    ) -> Option<(PathBuf, PathBuf)> {
         let name = &Self::tex_file_name(name);
         let raw = Path::new(name);
         if name.is_empty()
@@ -2187,9 +2258,15 @@ impl TeXProjectResolver {
         } else {
             vec![format!("{name}.{ext}"), name.to_string()]
         };
-        names.iter().flat_map(|name| directories.iter().map(move |dir| dir.as_ref().join(name)))
-            .find(|p| is_readable_file(p))
-            .map(|p| Self::read_as(&p))
+        names
+            .iter()
+            .flat_map(|name| {
+                directories
+                    .iter()
+                    .map(move |dir| (dir.as_ref().to_path_buf(), dir.as_ref().join(name)))
+            })
+            .find(|(_, p)| is_readable_file(p))
+            .map(|(origin, p)| (origin, Self::read_as(&p)))
     }
 
     /// An `\include` name as `\includeonly` compares it.
@@ -2389,11 +2466,12 @@ impl TeXProjectResolver {
     }
 
     fn dependencies(&mut self, main: &Path) -> HashSet<PathBuf> {
+        const MAX_IMPORT_DEPTH: usize = 15;
         let base = main.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut visited = HashSet::new();
         let mut seen_states = HashSet::new();
-        let mut pending = vec![(Self::canonical(main), base.clone())];
-        while let Some((file, import_dir)) = pending.pop() {
+        let mut pending = vec![(Self::canonical(main), base.clone(), 0usize)];
+        while let Some((file, import_dir, depth)) = pending.pop() {
             visited.insert(file.clone());
             if !seen_states.insert((file.clone(), import_dir.clone())) {
                 continue;
@@ -2405,7 +2483,12 @@ impl TeXProjectResolver {
             {
                 continue;
             }
-            pending.extend(self.direct_links_in(&file, &base, &import_dir, None));
+            for (target, next_dir) in self.direct_links_in(&file, &base, &import_dir, None) {
+                let next_depth = if next_dir != import_dir { depth + 1 } else { depth };
+                if next_depth <= MAX_IMPORT_DEPTH {
+                    pending.push((target, next_dir, next_depth));
+                }
+            }
         }
         visited
     }
@@ -2828,6 +2911,9 @@ pub struct WorkspaceModel {
     remote_saved_magic: Option<build_core::TeXMagicComments>,
     /// SSH mirror paths written by disk-only edits and not yet uploaded.
     pending_disk_uploads: HashSet<PathBuf>,
+    /// Mirror paths written by Save As that must be verified on the device
+    /// via `RemoteSync::verify_saved_as` once uploaded (R14L-16).
+    pending_save_as_verifications: HashMap<PathBuf, Vec<u8>>,
     /// `buildCancelRequested` — Cancel pressed while a remote build was
     /// still in its upload/prep phase (nothing to cancel yet). Shared
     /// with the build thread so the flag lands mid-upload.
@@ -3084,6 +3170,7 @@ impl WorkspaceModel {
             remote_saved_build_source: None,
             remote_saved_magic: None,
             pending_disk_uploads: HashSet::new(),
+            pending_save_as_verifications: HashMap::new(),
             build_cancel_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             synctex_runner: Arc::new(SyncTeXRunner::new()),
             registered_sessions: Vec::new(),
@@ -3341,8 +3428,21 @@ impl WorkspaceModel {
             resolver.project_root(selected)
         });
         let scan = Self::discover_tex_files(&root, selected, is_directory)?;
-        let initial_url =
-            Self::initial_opened_document(is_directory, &scan, selected, &mut resolver)?;
+        let initial_url = match Self::initial_opened_document(is_directory, &scan, selected, &mut resolver) {
+            Ok(url) => url,
+            Err(WorkspaceOpenError::NoTexSources) => {
+                if let Some(ws) = &remote {
+                    if let crate::remote::RemoteStatus::Offline(reason) = &ws.status {
+                        return Err(OpenFailure::RemoteOpen {
+                            device: ws.project.connection.name.clone(),
+                            error: reason.clone(),
+                        });
+                    }
+                }
+                return Err(WorkspaceOpenError::NoTexSources.into());
+            }
+            Err(err) => return Err(err.into()),
+        };
         let files = scan.files;
         let directories = scan.directories;
         let initial_text = Self::read_exact_utf8(&initial_url)?;
@@ -3939,12 +4039,17 @@ impl WorkspaceModel {
             .iter()
             .map(|session| {
                 let path = session.path().raw_value().to_string();
-                let url = project_root.join(&path);
+                let url = remote_core::join_relative(&project_root, &path);
                 let is_clean = session.snapshot().save_state == DocumentSaveState::Clean;
                 (path, url, is_clean)
             })
             .collect();
         let remote = self.remote.as_mut().unwrap();
+        if remote.last_pull.is_none() {
+            if let crate::remote::RemoteStatus::Offline(reason) = &remote.status {
+                remote.pending_offline_reason = Some(reason.clone());
+            }
+        }
         remote.status = crate::remote::RemoteStatus::Syncing;
         let sync = remote.sync.clone();
         let root = sync.mirror.directory.clone();
@@ -4017,28 +4122,54 @@ impl WorkspaceModel {
     /// build finishes reading its sources first (the build's end calls this
     /// again).
     pub fn push_remote(&mut self) {
-        if self.pending_disk_uploads.is_empty() || self.is_building() {
+        if (self.pending_disk_uploads.is_empty() && self.pending_save_as_verifications.is_empty())
+            || self.is_building()
+        {
             return;
         }
         let written = std::mem::take(&mut self.pending_disk_uploads);
+        let pending_verifications = std::mem::take(&mut self.pending_save_as_verifications);
         let Some(root) = self.project_url.clone() else { return };
         // Absolute paths: anything left from an earlier project drops out here.
-        let paths: Vec<String> = written
+        let mut paths: Vec<String> = written
             .iter()
             .filter_map(|url| Self::relative_path(url, &root).ok())
             .map(|relative| relative.raw_value().to_string())
             .collect();
+        let mut verifications: Vec<(String, Vec<u8>)> = Vec::new();
+        for (url, bytes) in pending_verifications {
+            if let Ok(relative) = Self::relative_path(&url, &root) {
+                let rel = relative.raw_value().to_string();
+                if !paths.contains(&rel) {
+                    paths.push(rel.clone());
+                }
+                verifications.push((rel, bytes));
+            }
+        }
         let Some(remote) = self.remote.as_mut() else { return };
+        if remote.last_pull.is_none() {
+            if let crate::remote::RemoteStatus::Offline(reason) = &remote.status {
+                remote.pending_offline_reason = Some(reason.clone());
+            }
+        }
         remote.status = crate::remote::RemoteStatus::Syncing;
         let sync = remote.sync.clone();
         let mirror_root = sync.mirror.directory.clone();
+        let run = move || -> Result<Vec<String>, String> {
+            let report = sync.push_paths(&paths).map_err(|e| e.to_string())?;
+            for (path, bytes) in &verifications {
+                sync.verify_saved_as(path, bytes, &report)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(report.conflicts)
+        };
         if let Some(sink) = self.sink() {
             std::thread::spawn(move || {
-                let result = sync.push_paths(&paths).map(|report| report.conflicts).map_err(|e| e.to_string());
+                let result = run();
                 let _ = sink.send(WorkspaceMessage::RemotePushFinished { root: mirror_root, result });
             });
         } else {
-            let result = sync.push_paths(&paths).map(|report| report.conflicts).map_err(|e| e.to_string());
+            let result = run();
             self.apply_remote_push(&mirror_root, result);
         }
     }
@@ -4067,6 +4198,11 @@ impl WorkspaceModel {
     /// `resolveRemoteConflict` — settle one conflicting file either way.
     pub fn resolve_remote_conflict(&mut self, path: String, keep_local: bool) {
         let Some(remote) = self.remote.as_mut() else { return };
+        if remote.last_pull.is_none() {
+            if let crate::remote::RemoteStatus::Offline(reason) = &remote.status {
+                remote.pending_offline_reason = Some(reason.clone());
+            }
+        }
         remote.status = crate::remote::RemoteStatus::Syncing;
         let sync = remote.sync.clone();
         let root = remote.sync.mirror.directory.clone();
@@ -4095,7 +4231,15 @@ impl WorkspaceModel {
         match result {
             Ok(conflicts) => {
                 remote.conflicts = conflicts;
-                remote.status = crate::remote::RemoteStatus::Synced;
+                if remote.last_pull.is_none() {
+                    if let Some(reason) = remote.pending_offline_reason.clone() {
+                        remote.status = crate::remote::RemoteStatus::Offline(reason);
+                    } else if !matches!(remote.status, crate::remote::RemoteStatus::Offline(_)) {
+                        remote.status = crate::remote::RemoteStatus::Synced;
+                    }
+                } else {
+                    remote.status = crate::remote::RemoteStatus::Synced;
+                }
             }
             Err(error) => remote.status = crate::remote::RemoteStatus::Offline(error),
         }
@@ -4135,6 +4279,7 @@ impl WorkspaceModel {
                 changed
             }
             Err(error) => {
+                remote.pending_offline_reason = Some(error.clone());
                 remote.status = crate::remote::RemoteStatus::Offline(error);
                 false
             }
@@ -4248,7 +4393,15 @@ impl WorkspaceModel {
         match result {
             Ok(remaining) => {
                 remote.conflicts = remaining;
-                remote.status = crate::remote::RemoteStatus::Synced;
+                if remote.last_pull.is_none() {
+                    if let Some(reason) = remote.pending_offline_reason.clone() {
+                        remote.status = crate::remote::RemoteStatus::Offline(reason);
+                    } else if !matches!(remote.status, crate::remote::RemoteStatus::Offline(_)) {
+                        remote.status = crate::remote::RemoteStatus::Synced;
+                    }
+                } else {
+                    remote.status = crate::remote::RemoteStatus::Synced;
+                }
                 !keep_local
             }
             Err(error) => {
@@ -4266,6 +4419,11 @@ impl WorkspaceModel {
             .unwrap_or_default()
     }
 
+    /// Detailed offline or partial-sync diagnostic for status tooltips or notices.
+    pub fn remote_offline_reason(&self) -> Option<&str> {
+        self.remote.as_ref().and_then(|remote| remote.offline_reason())
+    }
+
     /// `recentTitle(for:)` — a mirror's Open Recent label names its device.
     pub fn recent_title(language: &str, url: &Path) -> String {
         crate::remote::recent_title(language, url)
@@ -4276,11 +4434,7 @@ impl WorkspaceModel {
         // A reply for this tab still in flight holds its session: make it
         // stale so it cannot reopen the discarded draft.
         self.drop_activation_under(&[url.to_path_buf()]);
-        if let Some(index) = self.registered_sessions.iter().position(|s| {
-            Self::relative_path(url, &root)
-                .map(|p| s.path() == &p)
-                .unwrap_or(false)
-        }) {
+        if let Some(index) = self.session_index_for_url(url) {
             let session = self.registered_sessions.remove(index);
             let _ = self.registry.close(&root, &session);
         }
@@ -4331,13 +4485,25 @@ impl WorkspaceModel {
         }
     }
 
-    fn session_for_url(&self, url: &Path) -> Option<DocumentSession> {
+    fn session_index_for_url(&self, url: &Path) -> Option<usize> {
         let root = self.project_url.as_ref()?;
-        let relative = Self::relative_path(url, root).ok()?;
-        self.registered_sessions
-            .iter()
-            .find(|s| s.path() == &relative)
-            .cloned()
+        if let Ok(relative) = Self::relative_path(url, root) {
+            if let Some(index) = self.registered_sessions.iter().position(|s| s.path() == &relative) {
+                return Some(index);
+            }
+        }
+        // R14W-14: after a case-differing Replace or external case-only rename
+        // on NTFS, `relative_path` reflects the new on-disk spelling while the
+        // session still carries its original key.
+        let norm = standardize(url.to_path_buf());
+        self.registered_sessions.iter().position(|s| {
+            standardize(remote_core::join_relative(root, s.path().raw_value())) == norm
+        })
+    }
+
+    pub(crate) fn session_for_url(&self, url: &Path) -> Option<DocumentSession> {
+        self.session_index_for_url(url)
+            .map(|index| self.registered_sessions[index].clone())
     }
 
     /// `close` — watchers/monitors are owned by the UI which unsubscribes
@@ -4350,6 +4516,8 @@ impl WorkspaceModel {
         self.writes.own().clear();
         // While the executor still reaches the device the build runs on.
         self.cancel_build();
+        self.pending_disk_uploads.clear();
+        self.pending_save_as_verifications.clear();
         self.end_remote_session();
         // Release the capability lease first — `endAccess(capabilityLease)`.
         if let Some(lease) = self.capability_lease.take() {
@@ -4499,29 +4667,72 @@ impl WorkspaceModel {
         }
     }
 
+    /// Raw project-relative POSIX path when `url` lexically targets inside
+    /// `root` (even through an excluded folder or a symlink pointing outside
+    /// the project, which `relative_path` would reject after canonicalizing).
+    fn raw_relative_under(url: &Path, root: &Path) -> Option<String> {
+        let lex_url = crate::workspace_ops::lexical_normalize(url);
+        for base in [
+            crate::workspace_ops::lexical_normalize(root),
+            standardize(root.to_path_buf()),
+        ] {
+            if let Ok(rel) = lex_url.strip_prefix(&base) {
+                let parts: Option<Vec<&str>> =
+                    rel.components().map(|c| c.as_os_str().to_str()).collect();
+                if let Some(parts) = parts {
+                    let joined = parts.join("/");
+                    if !joined.is_empty() {
+                        return Some(joined);
+                    }
+                }
+            }
+        }
+        Self::relative_path(url, root)
+            .ok()
+            .map(|rel| rel.raw_value().to_string())
+    }
+
     /// File → Save As…
     pub fn save_as(&mut self, url: PathBuf, sink: Sender<WorkspaceMessage>) -> Option<String> {
         let Some(snapshot) = self.document_snapshot.clone() else { return None };
-        if snapshot.text.len() as u64 > MAX_TEXT_BYTES {
+        let byte_count = snapshot.text.len() as u64;
+        if byte_count > MAX_TEXT_BYTES {
             return Some(WorkspaceOpenError::SaveTooLarge(url.display().to_string()).to_string());
+        }
+        // Validate remote mirror destinations BEFORE writing anything so
+        // excluded folders, symlinks, oversized files, and Windows case clashes
+        // are rejected cleanly (R14L-16).
+        let remote_rel = self
+            .project_url
+            .as_ref()
+            .and_then(|root| Self::raw_relative_under(&url, root));
+        if let (Some(remote), Some(rel)) = (&self.remote, remote_rel.as_deref()) {
+            if let Err(err) = remote.sync.validate_save_as(rel, byte_count) {
+                return Some(err.to_string());
+            }
         }
         // Its own name: an ordinary save, so the session takes the new
         // baseline and a change made on disk meanwhile is a conflict (LX-20).
         if let Some(root) = self.project_url.clone() {
             if Self::relative_path(&url, &root).is_ok_and(|rel| rel == snapshot.path) {
-                let own = root.join(snapshot.path.raw_value());
+                let own = remote_core::join_relative(&root, snapshot.path.raw_value());
                 let problem = self.persist_dirty_sessions_matching(|file| file == own);
                 if problem.is_none() && self.remote.is_some() {
-                    self.pending_disk_uploads.insert(own);
+                    self.pending_disk_uploads.insert(own.clone());
+                    self.pending_save_as_verifications
+                        .insert(own, snapshot.text.as_bytes().to_vec());
                 }
                 return problem;
             }
         }
         {
             let _write_gate = remote_core::MirrorWrites::shared().ticket();
-            if let Err(error) =
+            let write_result = if self.remote.is_some() && remote_rel.is_some() {
+                AtomicDocumentStore::replace_bytes(snapshot.text.as_bytes(), &url)
+            } else {
                 AtomicDocumentStore::replace_bytes_following_symlink(snapshot.text.as_bytes(), &url)
-            {
+            };
+            if let Err(error) = write_result {
                 return Some(error);
             }
         }
@@ -4529,6 +4740,8 @@ impl WorkspaceModel {
             if Self::relative_path(&url, &root).is_ok() {
                 if self.remote.is_some() {
                     self.pending_disk_uploads.insert(url.clone());
+                    self.pending_save_as_verifications
+                        .insert(url.clone(), snapshot.text.as_bytes().to_vec());
                 }
                 if !self.project_files.contains(&url) {
                     self.project_files.push(url.clone());
@@ -4591,7 +4804,9 @@ impl WorkspaceModel {
     /// sessions always flag a conflict so unsaved typing is never silently
     /// overwritten. Explicitly changed paths also evict sidebar caches.
     pub fn process_disk_change(&mut self, url: &Path) {
-        let Some(root) = self.project_url.clone() else { return };
+        if self.project_url.is_none() {
+            return;
+        }
         let norm_url = standardize(url.to_path_buf());
         // Evict caches for an explicitly changed path even when the file is
         // closed or its timestamp was preserved.
@@ -4611,15 +4826,10 @@ impl WorkspaceModel {
         if is_bib {
             self.bibliography_cache_key = None;
         }
-        let Ok(relative) = Self::relative_path(url, &root) else { return };
-        let Some(session) = self
-            .registered_sessions
-            .iter()
-            .find(|s| s.path() == &relative)
-            .cloned()
-        else {
+        let Some(session) = self.session_for_url(url) else {
             return;
         };
+        let relative = session.path().clone();
         let is_active = self
             .document_snapshot
             .as_ref()
@@ -5624,8 +5834,7 @@ impl WorkspaceModel {
     /// The open session's snapshot for `url`. The editor commits every
     /// buffer change to it at once; `document_snapshot` catches up on idle.
     fn open_session_snapshot(&self, url: &Path) -> Option<DocumentSnapshot> {
-        let relative = Self::relative_path(url, self.project_url.as_ref()?).ok()?;
-        self.registered_sessions.iter().find(|s| s.path() == &relative).map(|s| s.snapshot())
+        self.session_for_url(url).map(|s| s.snapshot())
     }
 
     /// The text project search and Replace all read for an open document:
@@ -7496,12 +7705,14 @@ impl WorkspaceModel {
             }
         }
 
-        let rel_moves: Vec<(String, String)> = norm_moves
+        // R14W-14: compute relative moves from the raw paths before on-disk
+        // standardization collapses case-only renames to identical spellings.
+        let rel_moves: Vec<(String, String)> = moves
             .iter()
             .filter_map(|(old, new)| {
                 Some((
-                    Self::relative_path(old, &root).ok()?.raw_value().to_string(),
-                    Self::relative_path(new, &root).ok()?.raw_value().to_string(),
+                    crate::workspace_ops::relative_posix_path(old, &root)?,
+                    crate::workspace_ops::relative_posix_path(new, &root)?,
                 ))
             })
             .collect();
@@ -7793,27 +8004,43 @@ impl WorkspaceModel {
         result
     }
 
-    /// Shell-appropriate quoting: POSIX single-quote for POSIX shells and
-    /// PowerShell (literal there too), double-quote for `cmd.exe` where
-    /// single quotes are ordinary characters.
+    /// Shell-appropriate quoting: POSIX single-quote for POSIX/WSL shells,
+    /// PowerShell single-quote doubling ASCII and Unicode smart quotes via
+    /// `remote_core::quote_powershell`, and `cmd.exe` quoting that escapes `%`.
     fn shell_quote(shell: &str, value: &str) -> String {
-        const SAFE: &[u8] = b"/._-=+:@%";
+        let dialect = crate::compat::windows_shell(Some(shell));
+        let safe: &[u8] = if dialect == crate::compat::WindowsShell::Cmd {
+            b"/._-=+:@"
+        } else {
+            b"/._-=+:@%"
+        };
         let clean = !value.is_empty()
             && value
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || SAFE.contains(&b));
+                .all(|b| b.is_ascii_alphanumeric() || safe.contains(&b));
         if clean {
             return value.to_string();
         }
-        let exe = Path::new(shell)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(shell)
-            .to_ascii_lowercase();
-        if exe == "cmd" || exe == "cmd.exe" {
-            format!("\"{}\"", value.replace('"', "\"\""))
-        } else {
-            format!("'{}'", value.replace('\'', "'\"'\"'"))
+        match dialect {
+            crate::compat::WindowsShell::Cmd => {
+                if !value.contains('%') {
+                    return format!("\"{}\"", value.replace('"', "\"\""));
+                }
+                let mut out = String::with_capacity(value.len() + 8);
+                for (i, part) in value.split('%').enumerate() {
+                    if i > 0 {
+                        out.push_str("^%");
+                    }
+                    if !part.is_empty() {
+                        out.push('"');
+                        out.push_str(&part.replace('"', "\"\""));
+                        out.push('"');
+                    }
+                }
+                out
+            }
+            crate::compat::WindowsShell::PowerShell => remote_core::quote_powershell(value),
+            _ => format!("'{}'", value.replace('\'', "'\"'\"'")),
         }
     }
 
@@ -8507,7 +8734,16 @@ impl WorkspaceModel {
             let shell = if self.remote.is_some() {
                 "/bin/sh".to_string()
             } else {
-                store.custom_shell_executable()
+                let configured = store.custom_shell_executable();
+                if configured.trim().is_empty() {
+                    if cfg!(windows) {
+                        "cmd.exe".to_string()
+                    } else {
+                        "/bin/sh".to_string()
+                    }
+                } else {
+                    configured
+                }
             };
             let command = if token.kind == LiveRunKind::Live {
                 Self::substitute_placeholders_for_source(&relative_source, &effective, out_dir, &shell, true)
@@ -8686,6 +8922,12 @@ impl WorkspaceModel {
             None
         };
         self.dispatch_live_requests(follow_up, store, language);
+        if !self.is_building()
+            && self.remote.is_some()
+            && (!self.pending_disk_uploads.is_empty() || !self.pending_save_as_verifications.is_empty())
+        {
+            self.push_remote();
+        }
         published
     }
 
@@ -8831,7 +9073,8 @@ impl WorkspaceModel {
             .map(|rel| rel.raw_value().to_string())
             .collect();
         // The mirror cannot prove the bytes currently on the device.
-        let generated_bbl = self.remote.is_none() && generated_bibliography(&root.join(format!("{stem}.bbl")));
+        let generated_bbl = self.remote.is_none()
+            && generated_bibliography(&root, &remote_core::join_relative(&root, &format!("{stem}.bbl")));
         let targets = clean_targets(&stem, &sources, generated_bbl);
         let kept = remove_build_outputs(&root, &targets);
         if let (Some(remote), Some(sink)) = (&self.remote, self.sink()) {
@@ -8971,12 +9214,26 @@ impl WorkspaceModel {
         if !command_text.is_empty() {
             // The final build applies `% !TeX program` to a preset only.
             if Self::engine_stage_for_preset(command_text).is_none() {
-                return build_core::equation_exact::ExactEquationProfile::resolve(command_text);
+                let mut profile =
+                    build_core::equation_exact::ExactEquationProfile::resolve(command_text)?;
+                if !build_prefs.custom_shell_acknowledged
+                    && profile.shell_escape
+                        == build_core::equation_exact::ExactEquationShellEscape::Enabled
+                {
+                    profile.shell_escape =
+                        build_core::equation_exact::ExactEquationShellEscape::Disabled;
+                }
+                return Some(profile);
             }
-            return build_core::equation_exact::ExactEquationProfile::resolve_with_magic(
+            let mut profile = build_core::equation_exact::ExactEquationProfile::resolve_with_magic(
                 command_text,
                 &magic,
-            );
+            )?;
+            if magic.shell_escape && build_prefs.custom_shell_acknowledged {
+                profile.shell_escape =
+                    build_core::equation_exact::ExactEquationShellEscape::Enabled;
+            }
+            return Some(profile);
         }
         let stage = match build_prefs.engine {
             TeXEnginePreference::PdfLaTeX => BuildToolStage::Latexmk,
@@ -9515,15 +9772,22 @@ fn windows_directory_identity(path: &Path) -> Option<(u64, u64)> {
 /// when the file system says so: a case-sensitive folder can hold both
 /// `a.tex` and `A.tex`.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn windows_entry_identity(path: &Path) -> Option<(u64, u64)> {
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    windows_handle_identity(path, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+    build_core::file_identity(path)
+        .ok()
+        .flatten()
+        .map(|(id, _)| (id.device, id.inode))
 }
 
 #[cfg(windows)]
 fn windows_handle_identity(path: &Path, flags: u32) -> Option<(u64, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
 
     #[repr(C)]
     struct Filetime {
@@ -9553,7 +9817,8 @@ fn windows_handle_identity(path: &Path, flags: u32) -> Option<(u64, u64)> {
     }
 
     let file = std::fs::OpenOptions::new()
-        .read(true)
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(flags)
         .open(path)
         .ok()?;
@@ -9983,7 +10248,7 @@ const CLEAN_AUXILIARY_EXTENSIONS: [&str; 9] = ["glo", "gls", "glg", "glsdefs", "
 /// latexmk records both the rule that produced the BBL and checksums of
 /// the files it read. A later TeX pass can record a hand edit as an input,
 /// so also require that the producer's log is at least as recent as the BBL.
-fn generated_bibliography(bbl: &Path) -> bool {
+fn generated_bibliography(project_root: &Path, bbl: &Path) -> bool {
     use gtk4::glib::{compute_checksum_for_data, ChecksumType};
     let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let Some(written) = modified(bbl) else { return false };
@@ -9994,11 +10259,24 @@ fn generated_bibliography(bbl: &Path) -> bool {
     let Some(name) = bbl.file_name().and_then(|n| n.to_str()) else { return false };
     let Some(db) = read_bytes_capped(&bbl.with_extension("fdb_latexmk"), MAX_TEXT_BYTES)
         .and_then(|bytes| String::from_utf8(bytes).ok()) else { return false };
+    let root_canon = std::fs::canonicalize(project_root).map(standardize).ok();
     let matches = |file: &Path, record: &str| {
         let Some(digest) = record.split_whitespace().nth(2) else { return false };
         read_bytes_capped(file, MAX_TEXT_BYTES)
             .and_then(|bytes| compute_checksum_for_data(ChecksumType::Md5, &bytes))
             .is_some_and(|sum| sum.as_str() == digest)
+    };
+    let has_project_bib = |raw: &str| -> bool {
+        let path = Path::new(raw);
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            folder.join(path)
+        };
+        let Ok(canon) = std::fs::canonicalize(&candidate).map(standardize) else {
+            return false;
+        };
+        canon.is_file() && root_canon.as_ref().is_some_and(|root| canon.starts_with(root))
     };
     for tool in ["bibtex", "biber"] {
         let rule = format!("{tool} {}", name.strip_suffix(".bbl").unwrap_or(name));
@@ -10012,10 +10290,12 @@ fn generated_bibliography(bbl: &Path) -> bool {
                 continue;
             }
             let Some((path, record)) = line.strip_prefix("  \"").and_then(|line| line.split_once("\" ")) else { continue };
-            if producing && path.ends_with(".bib") {
-                let path = Path::new(path);
-                if !path.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
-                    || !matches(&folder.join(path), record) {
+            if producing
+                && Path::new(path)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bib"))
+            {
+                if !has_project_bib(path) {
                     return false;
                 }
                 database = true;
@@ -10033,8 +10313,9 @@ fn generated_bibliography(bbl: &Path) -> bool {
 
 /// What Build → Clean removes, relative to the project root: the main
 /// document's `stem.ext` outputs, the `.aux` every TeX source of the project
-/// writes (`\include{chapters/ch1}` leaves `chapters/ch1.aux`), and
-/// minted's cache folders beside the main document. A folder ends in `/`.
+/// writes (`\include{chapters/ch1}` leaves `chapters/ch1.aux`), minted's cache
+/// folders beside the main document, and the local `.pitex-live/<stem>/` live
+/// build directory. A folder ends in `/`.
 fn clean_targets(stem: &str, sources: &[String], can_recreate_bbl: bool) -> Vec<String> {
     let mut paths: Vec<String> = WorkspaceModel::GENERATED_OUTPUT_EXTENSIONS
         .iter()
@@ -10056,6 +10337,7 @@ fn clean_targets(stem: &str, sources: &[String], can_recreate_bbl: bool) -> Vec<
     };
     paths.push(format!("{directory}_minted-{base}/"));
     paths.push(format!("{directory}_minted/"));
+    paths.push(format!(".pitex-live/{stem}/"));
     let mut seen = HashSet::new();
     paths.retain(|path| seen.insert(path.clone()));
     paths
@@ -10198,26 +10480,86 @@ fn remove_build_outputs(root: &Path, targets: &[String]) -> Vec<String> {
     kept
 }
 
-/// Path-based fallback where the `*at` calls do not exist.
-#[cfg(not(unix))]
-fn remove_build_outputs(root: &Path, targets: &[String]) -> Vec<String> {
+/// Path-based fallback where the `*at` calls do not exist (Windows, R14W-36).
+/// Walks every component from `root`, rejecting `..`, prefixes, symlinks, and
+/// Windows reparse points (junctions), and skips only `ErrorKind::NotFound`
+/// while reporting `PermissionDenied` and other failures in `kept`.
+#[cfg(any(not(unix), test))]
+fn remove_build_outputs_path_checked(root: &Path, targets: &[String]) -> Vec<String> {
+    fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x0400 != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     let mut kept = Vec::new();
     for target in targets {
-        let folder = target.strip_suffix('/');
-        let path = root.join(folder.unwrap_or(target));
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        let removed = if folder.is_some() && meta.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else if folder.is_none() && meta.is_file() {
-            std::fs::remove_file(&path)
-        } else {
+        let folder_target = target.ends_with('/');
+        let raw = target.strip_suffix('/').unwrap_or(target);
+        if raw.is_empty() || raw.contains('\\') || raw.contains('\0') {
             continue;
-        };
-        if removed.is_err() {
-            kept.push(target.clone());
+        }
+        let parts: Vec<&str> = raw.split('/').collect();
+        if parts.iter().any(|c| {
+            c.is_empty()
+                || *c == "."
+                || *c == ".."
+                || matches!(
+                    Path::new(c).components().next(),
+                    Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+                )
+        }) {
+            continue;
+        }
+        let mut current = root.to_path_buf();
+        let last_idx = parts.len() - 1;
+        for (idx, part) in parts.iter().enumerate() {
+            current.push(part);
+            let meta = match std::fs::symlink_metadata(&current) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => {
+                    kept.push(target.clone());
+                    break;
+                }
+            };
+            if is_link_or_reparse(&meta) {
+                break;
+            }
+            if idx < last_idx {
+                if !meta.is_dir() {
+                    break;
+                }
+            } else {
+                let removed = if folder_target && meta.is_dir() {
+                    std::fs::remove_dir_all(&current)
+                } else if !folder_target && meta.is_file() {
+                    std::fs::remove_file(&current)
+                } else {
+                    break;
+                };
+                if let Err(err) = removed {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        kept.push(target.clone());
+                    }
+                }
+            }
         }
     }
     kept
+}
+
+#[cfg(not(unix))]
+fn remove_build_outputs(root: &Path, targets: &[String]) -> Vec<String> {
+    remove_build_outputs_path_checked(root, targets)
 }
 
 #[cfg(all(test, unix))] // the test links a file, which needs privileges on Windows
@@ -11458,5 +11800,298 @@ mod wave2a_fixes {
         assert_eq!(profile.engine, build_core::equation_exact::ExactEquationEngine::XeLaTeX);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r14l07_circular_subimport_terminates_without_hanging() {
+        let root = temp_dir("r14l07-subimport");
+        std::fs::create_dir_all(root.join("parts")).unwrap();
+        std::fs::write(
+            root.join("main.tex"),
+            "\\documentclass{article}\n\\usepackage{import}\n\\begin{document}\\import{parts/}{a}\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("parts/a.tex"), "\\subimport{parts/}{a}\n").unwrap();
+        let mut resolver = TeXProjectResolver::new();
+        let deps = resolver.dependencies(&root.join("main.tex"));
+        assert!(deps.contains(&standardize(root.join("main.tex"))));
+        assert!(deps.contains(&standardize(root.join("parts/a.tex"))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r14l08_exact_equation_profile_gates_shell_escape_on_acknowledgement() {
+        use build_core::equation_exact::ExactEquationShellEscape;
+        let root = temp_dir("r14l08-eq-shell");
+        let main = root.join("main.tex");
+        std::fs::write(&main, "% !TEX options = --shell-escape\n\\documentclass{article}\n").unwrap();
+
+        let mut store = SettingsStore::new(crate::settings::Preferences::standard());
+        store.settings.build.custom_shell_acknowledged = false;
+        let mut model = WorkspaceModel::new();
+        model.pinned_build_target = Some(main.clone());
+        model.build_command_text = "pdflatex -shell-escape {file}".into();
+        let unack = model.exact_equation_profile(&store).expect("custom profile");
+        assert_eq!(
+            unack.shell_escape,
+            ExactEquationShellEscape::Disabled,
+            "unacknowledged custom -shell-escape must not enable shell escape"
+        );
+
+        store.settings.build.custom_shell_acknowledged = true;
+        let ack_custom = model.exact_equation_profile(&store).expect("custom profile ack");
+        assert_eq!(ack_custom.shell_escape, ExactEquationShellEscape::Enabled);
+
+        model.build_command_text = "pdflatex -interaction=nonstopmode -synctex=1 {file}".into();
+        let ack_preset = model.exact_equation_profile(&store).expect("preset profile ack");
+        assert_eq!(
+            ack_preset.shell_escape,
+            ExactEquationShellEscape::Enabled,
+            "acknowledged preset + magic --shell-escape must enable shell escape"
+        );
+
+        store.settings.build.custom_shell_acknowledged = false;
+        let unack_preset = model.exact_equation_profile(&store).expect("preset profile unack");
+        assert_ne!(unack_preset.shell_escape, ExactEquationShellEscape::Enabled);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r14l09_clean_removes_live_dir_and_allows_sibling_or_edited_bib() {
+        use gtk4::glib::{compute_checksum_for_data, ChecksumType};
+        let root = temp_dir("r14l09-clean");
+        std::fs::create_dir_all(root.join("paper")).unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::create_dir_all(root.join(".pitex-live/paper/main")).unwrap();
+        std::fs::write(root.join("paper/main.tex"), "\\documentclass{article}\n").unwrap();
+        std::fs::write(root.join("shared/REFS.BIB"), "@book{s, title={Initial}}\n").unwrap();
+        let bbl_bytes = b"\\begin{thebibliography}{1}\\bibitem{s} S.\\end{thebibliography}\n";
+        let bbl_path = root.join("paper/main.bbl");
+        std::fs::write(&bbl_path, bbl_bytes).unwrap();
+        std::fs::write(root.join("paper/main.blg"), "This is BibTeX\n").unwrap();
+        std::fs::write(root.join(".pitex-live/paper/main/main.bbl"), "stale live bbl\n").unwrap();
+        let bbl_md5 = compute_checksum_for_data(ChecksumType::Md5, bbl_bytes).unwrap();
+        let fdb = format!(
+            "[\"bibtex main\"] 100 \"main.bbl\" 0\n  \"../shared/REFS.BIB\" 100 24 deadbeef \"\"\n  \"main.bbl\" 100 {} {} \"bibtex main\"\n",
+            bbl_bytes.len(),
+            bbl_md5.as_str()
+        );
+        std::fs::write(root.join("paper/main.fdb_latexmk"), &fdb).unwrap();
+
+        // Sibling ../shared/REFS.BIB (uppercase .BIB + edited content with different MD5) still proves generated bbl.
+        assert!(generated_bibliography(&root, &bbl_path));
+
+        // Hand-edited main.bbl (MD5 mismatch) is preserved.
+        std::fs::write(&bbl_path, b"hand edited bbl\n").unwrap();
+        assert!(!generated_bibliography(&root, &bbl_path));
+
+        // Restore generated bbl; clean_build_artifacts removes both paper/main.bbl and .pitex-live/paper/main/.
+        std::fs::write(&bbl_path, bbl_bytes).unwrap();
+        std::fs::write(root.join("paper/main.blg"), "This is BibTeX\n").unwrap();
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        model.project_files = vec![root.join("paper/main.tex"), root.join("shared/REFS.BIB")];
+        model.pinned_build_target = Some(root.join("paper/main.tex"));
+        model.clean_build_artifacts().unwrap();
+        assert!(!bbl_path.exists(), "generated bbl with sibling/edited .bib must be cleaned");
+        assert!(
+            !root.join(".pitex-live/paper/main").exists(),
+            "Clean must remove .pitex-live/<stem>/"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r14_win_shell_quote_powershell_and_cmd_percent() {
+        let ps = WorkspaceModel::shell_quote("pwsh.exe", "Alice's paper.tex");
+        assert_eq!(ps, "'Alice''s paper.tex'", "PowerShell received POSIX quote syntax: {ps}");
+        let ps_quoted = WorkspaceModel::shell_quote(
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#,
+            "O\u{2019}Brien's.tex",
+        );
+        assert_eq!(ps_quoted, "'O\u{2019}\u{2019}Brien''s.tex'");
+        let cmd = WorkspaceModel::shell_quote("cmd.exe", "100%TEMP%.tex");
+        assert_ne!(cmd, "100%TEMP%.tex", "cmd.exe treated % as SAFE without escaping");
+        assert!(!cmd.contains("%TEMP%"), "cmd.exe left unescaped %TEMP%: {cmd}");
+        assert_eq!(WorkspaceModel::shell_quote("/bin/sh", "50%.tex"), "50%.tex");
+    }
+
+    #[test]
+    fn r14w14_case_differing_session_lookup_and_adopt_moved_paths() {
+        let root = temp_dir("r14w14-case");
+        std::fs::create_dir_all(root.join("chapters")).unwrap();
+        let ch = root.join("chapters/intro.tex");
+        std::fs::write(&ch, "orig\n").unwrap();
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        model.project_files = vec![ch.clone()];
+        let session = open_session(&mut model, &root, "chapters/intro.tex", "orig\n");
+        model.open_documents = vec![ch.clone()];
+        model.active_document_url = Some(ch.clone());
+        model.document_snapshot = Some(session.snapshot());
+        model.collapsed_project_dirs.insert("chapters".into());
+
+        // Raw moves preserve the old folder spelling even if the directory already moved.
+        std::fs::rename(root.join("chapters"), root.join("Chapters")).unwrap();
+        let moved = model.adopt_moved_paths(&[(root.join("chapters"), root.join("Chapters"))]);
+        assert!(moved);
+        assert!(
+            model.collapsed_project_dirs.contains("Chapters")
+                && !model.collapsed_project_dirs.contains("chapters"),
+            "collapsed_project_dirs did not remap raw folder move: {:?}",
+            model.collapsed_project_dirs
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r14w24_remote_offline_preserved_across_push_resolve_and_empty_open() {
+        let root = temp_dir("r14w24-offline");
+        let conn = remote_core::SshConnection::new("lab", "host.test", None, None, None);
+        let mirror = remote_core::RemoteMirror::prepare(
+            remote_core::RemoteProject::new(conn, "/remote/paper"),
+            &root.join("store"),
+        )
+        .unwrap();
+        let mirror_dir = mirror.directory.clone();
+        let mut ws = crate::remote::RemoteWorkspace::new(mirror);
+        let mut partial = remote_core::SyncReport::default();
+        partial.failed.push("main.tex".into());
+        ws.note_pull(&partial);
+        let mut model = WorkspaceModel::new();
+        model.remote = Some(ws);
+
+        // Intervening push or conflict resolve must preserve Offline(reason) while last_pull is None.
+        model.remote.as_mut().unwrap().status = crate::remote::RemoteStatus::Syncing;
+        model.apply_remote_push(&mirror_dir, Ok(Vec::new()));
+        assert!(
+            matches!(model.remote.as_ref().unwrap().status, crate::remote::RemoteStatus::Offline(ref r) if r.contains("main.tex")),
+            "{:?}",
+            model.remote.as_ref().unwrap().status
+        );
+        assert!(model.remote_offline_reason().is_some_and(|r| r.contains("main.tex")));
+
+        model.remote.as_mut().unwrap().status = crate::remote::RemoteStatus::Syncing;
+        model.apply_remote_resolve(&mirror_dir, true, Ok(Vec::new()));
+        assert!(
+            matches!(model.remote.as_ref().unwrap().status, crate::remote::RemoteStatus::Offline(ref r) if r.contains("main.tex")),
+            "{:?}",
+            model.remote.as_ref().unwrap().status
+        );
+
+        // Clean pull clears Offline and restores Synced.
+        model.apply_remote_pull(&mirror_dir, Ok(remote_core::SyncReport::default()));
+        assert!(matches!(model.remote.as_ref().unwrap().status, crate::remote::RemoteStatus::Synced));
+        assert!(model.remote_offline_reason().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14l16_save_as_validates_remote_destination_and_verifies_upload() {
+        let base = temp_dir("r14l16-save-as");
+        let base_canon = std::fs::canonicalize(&base).unwrap();
+        let device = base_canon.join("device");
+        let outside = base_canon.join("outside");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(device.join("main.tex"), "hello\n").unwrap();
+        std::fs::write(device.join("drifted.tex"), "initial\n").unwrap();
+
+        let ssh = base_canon.join("ssh");
+        crate::write_test_executable(
+            &ssh,
+            "#!/bin/sh\nwhile [ \"$#\" -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+            0o700,
+        );
+        let conn = remote_core::SshConnection::new("lab", "host.test", None, None, None);
+        let mirror = remote_core::RemoteMirror::prepare(
+            remote_core::RemoteProject::new(conn.clone(), device.to_str().unwrap()),
+            &base_canon.join("store"),
+        )
+        .unwrap();
+        let mut client = remote_core::SshClient::new(conn);
+        client.ssh_executable = ssh;
+        client.control_directory = None;
+        let sync = remote_core::RemoteSync::install(
+            mirror.clone(),
+            client,
+            Some(std::sync::Arc::new(crate::remote::SharedGate)),
+        );
+        sync.pull().unwrap();
+
+        let mirror_root = mirror.root();
+        std::fs::create_dir_all(mirror_root.join("venv")).unwrap();
+        std::os::unix::fs::symlink(&outside, mirror_root.join("link")).unwrap();
+
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(mirror_root.clone());
+        model.project_files = vec![mirror_root.join("main.tex"), mirror_root.join("drifted.tex")];
+        let mut ws = crate::remote::RemoteWorkspace::new(mirror);
+        ws.note_pull(&remote_core::SyncReport::default());
+        model.remote = Some(ws);
+        let session = open_session(&mut model, &mirror_root, "main.tex", "initial\n");
+        model.active_document_url = Some(mirror_root.join("main.tex"));
+        model.document_snapshot = Some(session.snapshot());
+
+        let (tx, _rx) = mpsc::channel();
+        // Excluded folder rejected before writing.
+        assert!(model.save_as(mirror_root.join("venv/new.tex"), tx.clone()).is_some());
+        assert!(!mirror_root.join("venv/new.tex").exists());
+        // Symlinked directory pointing outside mirror rejected before writing.
+        assert!(model.save_as(mirror_root.join("link/new.tex"), tx.clone()).is_some());
+        assert!(!outside.join("new.tex").exists());
+
+        // Drifted device file where new local bytes equal manifest[path]: verify_saved_as fails cleanly.
+        std::fs::write(device.join("drifted.tex"), "remote drifted\n").unwrap();
+        assert!(model.save_as(mirror_root.join("drifted.tex"), tx).is_none());
+        model.push_remote();
+        assert!(
+            matches!(model.remote.as_ref().unwrap().status, crate::remote::RemoteStatus::Offline(_)),
+            "expected Offline error from verify_saved_as on drifted remote bytes, got {:?}",
+            model.remote.as_ref().unwrap().status
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14w36_remove_build_outputs_path_checked_rejects_symlinks_dotdot_and_reports_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_dir("r14w36-clean");
+        let root = base.join("proj");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("locked")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("main.pdf"), "outside").unwrap();
+        std::fs::write(root.join("main.aux"), "aux").unwrap();
+        std::fs::write(root.join("locked/main.pdf"), "locked").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(outside.join("main.pdf"), root.join("main.log")).unwrap();
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let targets: Vec<String> = [
+            "../outside/main.pdf",
+            "linked/main.pdf",
+            "main.log",
+            "missing.aux",
+            "main.aux",
+            "locked/main.pdf",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let kept = remove_build_outputs_path_checked(&root, &targets);
+        let is_root = std::fs::read_dir(root.join("locked")).is_ok();
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(std::fs::read_to_string(outside.join("main.pdf")).unwrap(), "outside");
+        assert!(root.join("main.log").is_symlink());
+        assert!(!root.join("main.aux").exists());
+        if !is_root {
+            assert_eq!(kept, vec!["locked/main.pdf".to_string()]);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

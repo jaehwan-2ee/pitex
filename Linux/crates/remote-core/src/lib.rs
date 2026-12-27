@@ -1297,11 +1297,14 @@ impl RemoteMirror {
         ]
         .join("\u{0}");
         let digest = sha256_hex(key.as_bytes())[..12].to_string();
-        let slug = format!(
+        let mut slug = format!(
             "{}-{}-{digest}",
             Self::sanitized(&project.connection.name),
             Self::sanitized(&project.folder_name())
         );
+        if RemoteSyncRules::is_reserved_windows_name(&slug) {
+            slug.insert(0, '_');
+        }
         let mirror = RemoteMirror {
             directory: store.join(slug),
             project,
@@ -1525,7 +1528,6 @@ impl RemoteSyncRules {
         !Self::is_reserved_windows_name(name)
     }
 
-    #[cfg(any(windows, test))]
     pub fn is_reserved_windows_name(name: &str) -> bool {
         let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ').to_ascii_uppercase();
         matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
@@ -1546,24 +1548,24 @@ impl RemoteSyncRules {
         let mut folder_spellings: HashMap<String, HashSet<&str>> = HashMap::new();
         for path in &paths {
             for (end, _) in path.match_indices('/') {
-                folder_spellings.entry(path[..end].to_uppercase()).or_default().insert(&path[..end]);
+                folder_spellings.entry(fold_case_bmp(&path[..end])).or_default().insert(&path[..end]);
             }
         }
         // R10W-05: a file `Data` beside a folder `data/` clashes too (the
         // same spelling is a type change, not a clash).
         let file_folders: HashSet<String> = paths
             .iter()
-            .map(|path| path.to_uppercase())
+            .map(|path| fold_case_bmp(path))
             .zip(&paths)
             .filter(|(fold, path)| folder_spellings.get(fold).is_some_and(|spellings| !spellings.contains(path.as_str())))
             .map(|(fold, _)| fold)
             .collect();
         let mut by_fold: HashMap<String, HashSet<&String>> = HashMap::new();
         for path in paths {
-            let fold = path.to_uppercase();
+            let fold = fold_case_bmp(path);
             let clashing_folder = path
                 .match_indices('/')
-                .map(|(end, _)| path[..end].to_uppercase())
+                .map(|(end, _)| fold_case_bmp(&path[..end]))
                 .chain(file_folders.contains(&fold).then(|| fold.clone()))
                 .find(|folder| {
                     folder_spellings.get(folder).is_some_and(|spellings| spellings.len() > 1) || file_folders.contains(folder)
@@ -1588,6 +1590,27 @@ impl RemoteSyncRules {
     }
 }
 
+/// 1-to-1 simple BMP uppercase folding, matching NTFS `$UpCase`:
+/// multi-character Unicode expansions (`ß` -> `SS`, `ﬁ` -> `FI`, ...) and
+/// non-BMP codepoints stay unchanged, while 1-to-1 BMP mappings (`ς`/`σ` -> `Σ`,
+/// `µ` -> `Μ`, `ü` -> `Ü`, `a` -> `A`) fold together.
+pub(crate) fn fold_case_bmp(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c as u32 <= 0xFFFF {
+            let mut up = c.to_uppercase();
+            if let (Some(first), None) = (up.next(), up.next()) {
+                if first as u32 <= 0xFFFF {
+                    out.push(first);
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Every file of `paths` and every folder above one, by case-folded name.
 /// A folder ends in `/`, so a file never lends its spelling to a folder.
 /// `None`: two spellings share the name.
@@ -1601,7 +1624,7 @@ fn spellings<'a>(paths: impl Iterator<Item = &'a String>) -> HashMap<String, Opt
         }
         for end in path.match_indices('/').map(|(slash, _)| slash + 1).chain([path.len()]) {
             let name = &path[..end];
-            let spelled = known.entry(name.to_uppercase()).or_insert(Some(name));
+            let spelled = known.entry(fold_case_bmp(name)).or_insert(Some(name));
             if *spelled != Some(name) {
                 *spelled = None;
             }
@@ -1610,26 +1633,112 @@ fn spellings<'a>(paths: impl Iterator<Item = &'a String>) -> HashMap<String, Opt
     known
 }
 
-/// `path` as `known` spells it and the folders above it.
+/// `path` as `known` spells it and the folders above it, verifying each
+/// respelling aliases the same local entry via `same_entry`.
 #[cfg(any(windows, test))]
-fn respelled(root: &Path, path: &str, known: &HashMap<String, Option<&str>>) -> String {
+fn respelled_with(
+    path: &str,
+    known: &HashMap<String, Option<&str>>,
+    same_entry: impl Fn(&str, &str) -> bool,
+) -> String {
     let mut spelled = String::new();
     for part in path.split_inclusive('/') {
         spelled.push_str(part);
-        let Some(Some(name)) = known.get(&spelled.to_uppercase()) else { continue };
+        let Some(Some(name)) = known.get(&fold_case_bmp(&spelled)) else { continue };
         if *name == spelled {
             continue;
         }
         // Unicode case conversion proposes candidates. Only the filesystem
         // can say whether two spellings address the same local entry.
-        let old = root.join(spelled.trim_end_matches('/'));
-        let new = root.join(name.trim_end_matches('/'));
-        if !matches!((file_identity(&old), file_identity(&new)), (Ok(a), Ok(b)) if a == b) {
+        if !same_entry(spelled.trim_end_matches('/'), name.trim_end_matches('/')) {
             return path.to_string();
         }
         spelled = name.to_string();
     }
     spelled
+}
+
+/// `path` as `known` spells it and the folders above it.
+#[cfg(any(windows, test))]
+fn respelled(root: &Path, path: &str, known: &HashMap<String, Option<&str>>) -> String {
+    respelled_with(path, known, |old, new| {
+        is_same_file(&join_relative(root, old), &join_relative(root, new))
+    })
+}
+
+/// True when `a` and `b` share a case-folded prefix component that resolves to
+/// the same entry on `root` (e.g. `Main.tex` vs `main.tex` on case-insensitive
+/// NTFS, or `Data` vs `data/x.tex`). False on case-sensitive directories or
+/// when neither path exists.
+#[cfg(any(windows, test))]
+fn paths_alias_on_disk(root: &Path, a: &str, b: &str) -> bool {
+    let a = a.trim_end_matches('/');
+    let b = b.trim_end_matches('/');
+    let mut pa = String::new();
+    let mut pb = String::new();
+    for (ca, cb) in a.split('/').zip(b.split('/')) {
+        if !pa.is_empty() {
+            pa.push('/');
+            pb.push('/');
+        }
+        pa.push_str(ca);
+        pb.push_str(cb);
+        if pa != pb
+            && fold_case_bmp(&pa) == fold_case_bmp(&pb)
+            && is_same_file(&join_relative(root, &pa), &join_relative(root, &pb))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Case-clashing groups for Windows pull: distinct device paths that fold
+/// together always clash, while a manifest-only or conflict-only key only
+/// clashes with a device key when the two actually alias on `root`.
+#[cfg(any(windows, test))]
+fn clashing_groups_for_pull<'a>(
+    root: &Path,
+    device_names: &[String],
+    manifest_keys: impl Iterator<Item = &'a String>,
+    conflict_keys: impl Iterator<Item = &'a String>,
+) -> Vec<Vec<String>> {
+    let device_set: HashSet<&str> = device_names.iter().map(String::as_str).collect();
+    let mut all: Vec<String> = device_names.to_vec();
+    for extra in manifest_keys.chain(conflict_keys) {
+        if !device_set.contains(extra.as_str()) {
+            all.push(extra.clone());
+        }
+    }
+    RemoteSyncRules::case_clashing_groups(all.iter())
+        .into_iter()
+        .filter_map(|group| {
+            let device_count = group
+                .iter()
+                .filter(|p| device_set.contains(p.as_str()))
+                .count();
+            if device_count > 1 {
+                return Some(group);
+            }
+            let Some(dev) = group
+                .iter()
+                .find(|p| device_set.contains(p.as_str()))
+                .cloned()
+            else {
+                return None;
+            };
+            let mut filtered: Vec<String> = group
+                .into_iter()
+                .filter(|p| p == &dev || paths_alias_on_disk(root, p, &dev))
+                .collect();
+            if filtered.len() > 1 {
+                filtered.sort();
+                Some(filtered)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// R9W-12: the mirror folder on disk may be spelled `Sub` while the
@@ -1638,10 +1747,27 @@ fn respelled(root: &Path, path: &str, known: &HashMap<String, Option<&str>>) -> 
 /// uploading as new ones beside it.
 #[cfg(any(windows, test))]
 fn manifest_spelling<V>(root: &Path, local: HashMap<String, V>, manifest: &HashMap<String, String>) -> HashMap<String, V> {
+    manifest_spelling_with(local, manifest, |old, new| {
+        is_same_file(&join_relative(root, old), &join_relative(root, new))
+    })
+}
+
+#[cfg(any(windows, test))]
+fn manifest_spelling_with<V>(
+    local: HashMap<String, V>,
+    manifest: &HashMap<String, String>,
+    same_entry: impl Fn(&str, &str) -> bool,
+) -> HashMap<String, V> {
     let known = spellings(manifest.keys());
     local
         .into_iter()
-        .map(|(path, hash)| if manifest.contains_key(&path) { (path, hash) } else { (respelled(root, &path, &known), hash) })
+        .map(|(path, hash)| {
+            if manifest.contains_key(&path) {
+                (path, hash)
+            } else {
+                (respelled_with(&path, &known, &same_entry), hash)
+            }
+        })
         .collect()
 }
 
@@ -1659,10 +1785,29 @@ fn adopt_case_renames(
     conflicts: &mut BTreeSet<String>,
     local: &mut HashMap<String, String>,
 ) {
+    adopt_case_renames_with(
+        remote,
+        known,
+        manifest,
+        conflicts,
+        local,
+        |old, new| is_same_file(&join_relative(root, old), &join_relative(root, new)),
+    );
+}
+
+#[cfg(any(windows, test))]
+fn adopt_case_renames_with(
+    remote: &HashMap<String, String>,
+    known: &HashMap<String, Option<&str>>,
+    manifest: &mut HashMap<String, String>,
+    conflicts: &mut BTreeSet<String>,
+    local: &mut HashMap<String, String>,
+    same_entry: impl Fn(&str, &str) -> bool,
+) {
     let renamed: Vec<(String, String)> = manifest
         .keys()
         .filter(|old| !remote.contains_key(*old))
-        .map(|old| (old.clone(), respelled(root, old, known)))
+        .map(|old| (old.clone(), respelled_with(old, known, &same_entry)))
         .collect();
     for (old, new) in renamed {
         if manifest.contains_key(&new) {
@@ -1700,7 +1845,7 @@ fn take_device_case(root: &Path, known: &HashMap<String, Option<&str>>) -> (Vec<
             }
         };
         // Plan the whole folder before moving anything. Two local names
-        // can have the same uppercase expansion but different identities.
+        // can have the same uppercase fold but different identities.
         let names: HashSet<_> = entries.iter().map(|entry| entry.file_name()).collect();
         let mut moves = HashMap::new();
         for entry in &entries {
@@ -1721,7 +1866,7 @@ fn take_device_case(root: &Path, known: &HashMap<String, Option<&str>>) -> (Vec<
             }
             let slash = if meta.is_dir() { "/" } else { "" };
             let old = format!("{prefix}{name}{slash}");
-            let new = known.get(&old.to_uppercase()).copied().flatten();
+            let new = known.get(&fold_case_bmp(&old)).copied().flatten();
             let leaf = new.and_then(|path| path.trim_end_matches('/').rsplit('/').next());
             if let (Some(new), Some(leaf)) = (new, leaf.filter(|leaf| *leaf != name)) {
                 // An exact entry owns this name. Other local drafts stay put.
@@ -1729,8 +1874,18 @@ fn take_device_case(root: &Path, known: &HashMap<String, Option<&str>>) -> (Vec<
                     continue;
                 }
                 let to = folder.join(leaf);
-                let source = (!cfg!(windows) || is_same_file(&url, &to)).then_some((url, to, old, meta.is_dir()));
-                moves.entry(new).and_modify(|plan| *plan = None).or_insert(source);
+                // On Windows, skip entries that do not alias `to` BEFORE inserting
+                // into `moves` so unrelated siblings never poison a real rename.
+                if cfg!(windows) && !is_same_file(&url, &to) {
+                    if meta.is_dir() {
+                        folders.push((url, old));
+                    }
+                    continue;
+                }
+                moves
+                    .entry(new)
+                    .and_modify(|plan| *plan = None)
+                    .or_insert(Some((url, to, old, meta.is_dir())));
             } else if meta.is_dir() {
                 folders.push((url, old));
             }
@@ -1995,28 +2150,31 @@ pub mod remote_scripts {
         )
     }
 
+    /// Print the device clock, select GNU or BSD stat, and find mirrored files.
+    /// A missing file is only a deletion candidate until `probe` checks it.
+    fn find_files() -> String {
+        format!(
+            "cd -- \"$1\" || exit 3; date +%s; if stat -c %s . >/dev/null 2>&1; then o=-c; m='%s %Y %Z %i %n'; else o=-f; m='%z %m %c %i %N'; fi; n=$(printf '\\nx'); n=${{n%x}}; find . {} -o -path \"*$n*\" -o -type f -size -{}c",
+            prune(),
+            RemoteSyncRules::MAXIMUM_FILE_SIZE
+        )
+    }
+
     /// The device clock (`date +%s`), then `size mtime ctime inode ./path`
     /// for every mirrored file under $1 (GNU/busybox `stat -c`, else BSD
     /// `stat -f`; `/dev/null` keeps an empty tree from failing). Names
     /// holding a newline are left out. A file missing here is only a
     /// deletion candidate (`probe` decides).
     pub fn stat_tree() -> String {
-        format!(
-            "cd -- \"$1\" || exit 3; date +%s; if stat -c %s . >/dev/null 2>&1; then o=-c; m='%s %Y %Z %i %n'; else o=-f; m='%z %m %c %i %N'; fi; n=$(printf '\\nx'); n=${{n%x}}; find . {} -o -path \"*$n*\" -o -type f -size -{}c -print0 | xargs -0 stat \"$o\" \"$m\" /dev/null",
-            prune(),
-            RemoteSyncRules::MAXIMUM_FILE_SIZE
-        )
+        format!("{} -print0 | xargs -0 stat \"$o\" \"$m\" /dev/null", find_files())
     }
 
-    /// `stat_tree` plus `D/./dir` lines for real directories under `$1` so
-    /// empty folders on the device are also mirrored locally. A file that
-    /// went away before `stat` reached it is left out (xargs exits 123, or
-    /// 1 on BSD); any other failure fails the listing.
+    /// A single traversal reports both directories and files. With `-exec ... +`
+    /// `find` propagates a failed `stat` as well as its own traversal errors.
     pub(super) fn stat_tree_with_dirs() -> String {
         format!(
-            "{}; s=$?; case $s in 0|1|123) ;; *) exit $s ;; esac; (find . {} -o -path \"*$n*\" -o -type d ! -path . -exec printf 'D/%s\\n' {{}} + 2>/dev/null || true)",
-            stat_tree(),
-            prune(),
+            "{} -exec stat \"$o\" \"$m\" {{}} + -o -type d ! -path . -exec printf 'D/%s\\n' {{}} +",
+            find_files(),
         )
     }
 
@@ -2367,7 +2525,8 @@ pub struct RemoteSync {
 type ReplacedOutputs = HashMap<String, (String, String)>;
 
 fn restorable_output(path: &str) -> bool {
-    [".pdf", ".synctex", ".synctex.gz"].iter().any(|end| path.ends_with(end))
+    let lower = path.to_ascii_lowercase();
+    [".pdf", ".synctex", ".synctex.gz"].iter().any(|end| lower.ends_with(end))
 }
 
 struct SyncInner {
@@ -2641,11 +2800,11 @@ impl RemoteSync {
         #[cfg(windows)]
         let (plan, blocked): (PullPlan, Vec<String>) = {
             let mut plan = plan;
-            let groups = RemoteSyncRules::case_clashing_groups(
-                device_names
-                    .iter()
-                    .chain(inner.manifest.keys())
-                    .chain(inner.conflicts.iter()),
+            let groups = clashing_groups_for_pull(
+                &self.mirror.root(),
+                &device_names,
+                inner.manifest.keys(),
+                inner.conflicts.iter(),
             );
             let clashing: HashSet<String> =
                 groups.iter().flatten().map(|path| path.trim_end_matches('/').to_owned()).collect();
@@ -2743,12 +2902,34 @@ impl RemoteSync {
                         if sync.local_hash(path).as_deref() != inner.manifest.get(path).map(String::as_str) {
                             inner.conflicts.insert(path.clone());
                             can_delete = false;
-                        } else if let Some(kept) = remote
-                            .keys()
-                            .filter(|other| *other != path && other.to_lowercase() == path.to_lowercase())
-                            .filter_map(|other| sync.contained_url(other, false))
-                            .find(|other| is_same_file(&url, other))
-                        {
+                        } else if let Some(kept) = {
+                            let is_single_link = {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::MetadataExt;
+                                    std::fs::symlink_metadata(&url).is_ok_and(|meta| meta.nlink() == 1)
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    true
+                                }
+                            };
+                            if is_single_link {
+                                let url_parent = url.parent();
+                                remote
+                                    .keys()
+                                    .filter(|other| *other != path)
+                                    .filter_map(|other| sync.contained_url(other, false))
+                                    .find(|other| {
+                                        url_parent
+                                            .zip(other.parent())
+                                            .is_some_and(|(a, b)| a == b || is_same_file(a, b))
+                                            && is_same_file(&url, other)
+                                    })
+                            } else {
+                                None
+                            }
+                        } {
                             // A case-only rename on the device: on a
                             // case-insensitive mirror (ext4 casefold) the new
                             // spelling is this same file, so rename it.
@@ -2797,16 +2978,18 @@ impl RemoteSync {
                     inner.conflicts.insert(path.clone());
                     continue;
                 }
-                if let Err(error) = sync.place(&file.url, path) {
-                    if matches!(
-                        &error,
-                        SshError::Remote { message, .. }
-                            if message.ends_with("is not inside the project folder.")
-                    ) {
-                        return Err(error);
+                if let Err(error) = sync.place_checked(&file.url, path) {
+                    match error {
+                        PlaceError::Redirected(error) => {
+                            let _ = sync.save_manifest(inner);
+                            return Err(error);
+                        }
+                        PlaceError::File(_) => {
+                            inner.remote_stats.remove(path);
+                            failed.push(path.clone());
+                            continue;
+                        }
                     }
-                    failed.push(path.clone());
-                    continue;
                 }
                 inner.manifest.insert(path.clone(), file.hash.clone());
                 sync.remember_local_hash(path, &file.hash);
@@ -2870,9 +3053,11 @@ impl RemoteSync {
     /// `push` limited to `paths`: uploads what one edit wrote, while other
     /// pending mirror changes wait for an explicit Save.
     /// A requested file that did not reach the device (50 MB or more,
-    /// unreadable) is an error naming it, never a silent success. An
-    /// excluded name (`.DS_Store`, `.git/…`) never syncs, so it is skipped
-    /// quietly like every other sync skips it.
+    /// unreadable, unsafe/unrepresentable, or symlink-redirected) is an error
+    /// naming it, never a silent success. Explicitly requested excluded names
+    /// (`.DS_Store`, `.git/…`, `venv/…`) are reported in `report.failed` rather
+    /// than silently returning an empty report. Unchanged-vs-manifest files
+    /// are verified on the device so remote drift is caught.
     pub fn push_paths(&self, paths: &[String]) -> Result<SyncReport, SshError> {
         // The upload and the checks below use the manifest's spelling.
         #[cfg(windows)]
@@ -2886,24 +3071,54 @@ impl RemoteSync {
             let inner = lock(&self.inner);
             paths.iter().map(|path| inner.manifest.get(path).cloned()).collect()
         };
-        let report = self.push_matching(|path| paths.iter().any(|p| p == path))?;
-        let inner = lock(&self.inner);
-        let missing: Vec<&str> = paths
-            .iter()
-            .zip(before)
-            .filter(|(path, _)| !RemoteSyncRules::is_excluded_path(path))
-            // Sent by this push: a write made since goes with the next one.
-            .filter(|(path, before)| inner.manifest.get(*path) == before.as_ref())
-            .map(|(path, _)| path)
-            .filter(|path| {
-                let Some(local) = self.local_hash(path) else {
-                    // Gone since it was written: nothing to upload.
-                    return self.contained_url(path, false).is_some_and(|url| item_exists(&url));
-                };
-                !inner.conflicts.contains(*path) && inner.manifest.get(*path) != Some(&local)
-            })
-            .map(String::as_str)
-            .collect();
+        let mut report = self.push_matching(|path| paths.iter().any(|p| p == path))?;
+        let mut excluded: Vec<String> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        let mut verify_unchanged: HashMap<String, String> = HashMap::new();
+        {
+            let inner = lock(&self.inner);
+            for (path, prev) in paths.iter().zip(before) {
+                if RemoteSyncRules::is_excluded_path(path) {
+                    excluded.push(path.clone());
+                    continue;
+                }
+                if !RemoteSyncRules::is_safe_relative_path(path) {
+                    missing.push(path.clone());
+                    continue;
+                }
+                #[cfg(windows)]
+                if !RemoteSyncRules::is_supported_local_path(path) {
+                    missing.push(path.clone());
+                    continue;
+                }
+                // Sent by this push: a write made since goes with the next one.
+                if inner.manifest.get(path) != prev.as_ref() {
+                    continue;
+                }
+                if let Some(local) = self.local_hash(path) {
+                    if inner.conflicts.contains(path) {
+                        continue;
+                    }
+                    if inner.manifest.get(path) != Some(&local) {
+                        missing.push(path.clone());
+                    } else {
+                        // Local bytes equal manifest[path] so push_matching
+                        // skipped upload; verify the device has not drifted.
+                        verify_unchanged.insert(path.clone(), local);
+                    }
+                } else {
+                    let blocked = match self.contained_url_checked(path, false) {
+                        Ok(url) => item_exists(&url),
+                        Err(ContainedUrlError::NotFound) => false,
+                        Err(_) => true,
+                    };
+                    let raw_exists = item_exists(&join_relative(&self.mirror.root(), path));
+                    if blocked || raw_exists {
+                        missing.push(path.clone());
+                    }
+                }
+            }
+        }
         if !missing.is_empty() {
             return Err(SshError::Remote {
                 status: -1,
@@ -2914,7 +3129,73 @@ impl RemoteSync {
                 ),
             });
         }
+        if !verify_unchanged.is_empty() {
+            self.verify_uploaded(&verify_unchanged)?;
+        }
+        if !excluded.is_empty() {
+            report.failed.extend(excluded);
+            report.failed.sort();
+            report.failed.dedup();
+        }
         Ok(report)
+    }
+
+    /// Save As must reject a destination the mirror would skip before it
+    /// writes the copy. The final component can be a new file.
+    pub fn validate_save_as(&self, path: &str, byte_count: u64) -> Result<(), SshError> {
+        #[cfg(windows)]
+        {
+            let inner = lock(&self.inner);
+            if inner.clashing.contains(path)
+                || path.match_indices('/').any(|(end, _)| inner.clashing.contains(&path[..end]))
+            {
+                return Err(SshError::Remote {
+                    status: -1,
+                    message: format!(
+                        "{path} differs only in letter case from another remote file; Windows can't hold both."
+                    ),
+                });
+            }
+        }
+        let valid_target = RemoteSyncRules::is_safe_relative_path(path)
+            && !RemoteSyncRules::is_excluded_path(path)
+            && byte_count < RemoteSyncRules::MAXIMUM_FILE_SIZE
+            && self.contained_url(path, false).is_some_and(|url| {
+                match std::fs::symlink_metadata(&url) {
+                    Ok(meta) => meta.is_file() && !is_reparse_point(&meta),
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                }
+            });
+        if !valid_target {
+            return Err(SshError::Remote {
+                status: -1,
+                message: format!(
+                    "Cannot save {path} to {}. Choose a regular file smaller than 50 MB outside excluded folders.",
+                    self.device_name()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Verifies that Save As reached the device with `bytes` and did not
+    /// collide with remote changes.
+    pub fn verify_saved_as(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        report: &SyncReport,
+    ) -> Result<(), SshError> {
+        if report.conflicts.iter().any(|conflict| conflict == path) {
+            return Err(SshError::Remote {
+                status: 2,
+                message: format!(
+                    "{path} changed on {}. Resolve the conflict before saving.",
+                    self.device_name()
+                ),
+            });
+        }
+        self.verify_uploaded(&HashMap::from([(path.to_string(), sha256_hex(bytes))]))
     }
 
     fn push_matching(&self, wanted: impl Fn(&str) -> bool) -> Result<SyncReport, SshError> {
@@ -3100,7 +3381,7 @@ impl RemoteSync {
     /// Downloads `paths` into the mirror: the ones fetched, and the files
     /// placed for them, by identity.
     pub fn fetch(&self, paths: &[String]) -> Result<(Vec<String>, BTreeSet<FileIdentity>), SshError> {
-        let (fetched, placed, _) = self.fetch_checked(paths, None)?;
+        let (fetched, placed, _) = self.fetch_checked(paths, None, None)?;
         Ok((fetched, placed))
     }
 
@@ -3132,11 +3413,15 @@ impl RemoteSync {
     /// path whose local mirror file changed since `baseline` is NOT
     /// overwritten: the external local edit stays intact and the downloaded
     /// remote output is preserved beside it (`<stem> (from remote build)<ext>`).
+    /// When `rollback_baseline` is provided (from Stage 0 of a multi-stage
+    /// build), `replaced_outputs` records that pre-build hash instead of the
+    /// intermediate stage's hash.
     /// Returns `(fetched, placed_identities, preserved_conflicts)`.
     fn fetch_checked(
         &self,
         paths: &[String],
         baseline: Option<&HashMap<String, Option<(FileIdentity, Option<String>)>>>,
+        rollback_baseline: Option<&HashMap<String, Option<String>>>,
     ) -> Result<(Vec<String>, BTreeSet<FileIdentity>, Vec<String>), SshError> {
         let mut inner = lock(&self.inner);
         let safe: Vec<String> = paths
@@ -3196,6 +3481,9 @@ impl RemoteSync {
                             continue;
                         }
                     }
+                }
+                if let Some(original) = rollback_baseline.and_then(|map| map.get(path)) {
+                    before = original.clone();
                 }
                 // A rename keeps the file's identity: what the build placed.
                 if let Ok(Some((identity, _))) = file_identity(&file.url) {
@@ -3257,6 +3545,13 @@ impl RemoteSync {
         // The local version the user chose against — taken before queueing
         // behind another transfer, so a save made meanwhile is not lost.
         let mine = self.local_hash(path);
+        let mine_unhashable = mine.is_none() && self.local_unhashable(path);
+        let mine_unhashable_id = if mine_unhashable {
+            self.contained_url(path, false)
+                .and_then(|url| file_identity(&url).ok().flatten())
+        } else {
+            None
+        };
         let mut inner = lock(&self.inner);
         let state = self
             .probe(&[path.to_string()])?
@@ -3342,7 +3637,19 @@ impl RemoteSync {
         };
         if state == RemoteFileState::Absent {
             self.commit_locally(&mut inner, |sync, inner| {
-                if sync.local_hash(path) != mine {
+                sync.drop_local_cache(path);
+                let current = sync.local_hash(path);
+                let current_unhashable = current.is_none() && sync.local_unhashable(path);
+                let current_unhashable_id = if current_unhashable {
+                    sync.contained_url(path, false)
+                        .and_then(|url| file_identity(&url).ok().flatten())
+                } else {
+                    None
+                };
+                if current != mine
+                    || current_unhashable != mine_unhashable
+                    || (mine_unhashable && current_unhashable_id != mine_unhashable_id)
+                {
                     return Err(changed_here());
                 }
                 if let Some(url) = sync.contained_url(path, false) {
@@ -3374,11 +3681,24 @@ impl RemoteSync {
                 });
             }
             self.commit_locally(&mut inner, |sync, inner| {
-                if sync.local_hash(path) != mine {
+                sync.drop_local_cache(path);
+                let current = sync.local_hash(path);
+                let current_unhashable = current.is_none() && sync.local_unhashable(path);
+                let current_unhashable_id = if current_unhashable {
+                    sync.contained_url(path, false)
+                        .and_then(|url| file_identity(&url).ok().flatten())
+                } else {
+                    None
+                };
+                if current != mine
+                    || current_unhashable != mine_unhashable
+                    || (mine_unhashable && current_unhashable_id != mine_unhashable_id)
+                {
                     return Err(changed_here());
                 }
                 sync.place(&file.url, path)?;
                 inner.manifest.insert(path.to_string(), file.hash.clone());
+                sync.remember_local_hash(path, &file.hash);
                 inner.conflicts.remove(path);
                 sync.save_manifest(inner)
             })?;
@@ -3427,9 +3747,9 @@ impl RemoteSync {
         let script = format!(
             "cd -- \"$1\" || exit 3; {ancestry}; p=$2; \
              a \"$p\" || [ $? = 2 ] || exit 11; \
-             [ -e \"$p\" ] || [ -L \"$p\" ] && exit 17; \
-             case $p in */*) mkdir -p -- \"${{p%/*}}\" || exit 12 ;; esac; \
-             (set -C; : > \"$p\") 2>/dev/null || exit 17",
+             [ -e \"./$p\" ] || [ -L \"./$p\" ] && exit 17; \
+             case $p in */*) mkdir -p -- \"./${{p%/*}}\" || exit 12 ;; esac; \
+             (set -C; : > \"./$p\") 2>/dev/null || exit 17",
             ancestry = remote_scripts::ANCESTRY_FN
         );
         let result = self.client.run(
@@ -3448,7 +3768,11 @@ impl RemoteSync {
             if let Some(parent) = local.parent() {
                 std::fs::create_dir_all(parent).map_err(remote_io)?;
             }
-            std::fs::write(&local, b"").map_err(remote_io)?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&local)
+                .map_err(remote_io)?;
             sync.drop_local_cache(path);
             inner.manifest.insert(path.to_string(), hash.clone());
             inner.conflicts.remove(path);
@@ -3536,7 +3860,7 @@ impl RemoteSync {
             None
         };
         let result = if replace {
-            let (mode, expected_stdin) = self.expected_displaced_spec(&inner, to);
+            let (mode, expected_stdin) = self.expected_displaced_spec(&inner, to, true);
             let script = Self::verified_move_replace_script();
             self.client.run(
                 &script,
@@ -3551,13 +3875,14 @@ impl RemoteSync {
             )?
         } else {
             let script = format!(
-                "cd -- \"$1\" || exit 3; {ancestry}; f=$2; t=$3; \
-                 a \"$f\" || exit 11; [ -e \"$f\" ] || [ -L \"$f\" ] || exit 14; \
+                "cd -- \"$1\" || exit 3; {ancestry}; {mv_nx}; f=$2; t=$3; \
+                 a \"$f\" || exit 11; [ -e \"./$f\" ] || [ -L \"./$f\" ] || exit 14; \
                  a \"$t\" || [ $? = 2 ] || exit 11; \
-                 [ -e \"$t\" ] || [ -L \"$t\" ] && exit 17; \
-                 case $t in */*) mkdir -p -- \"${{t%/*}}\" || exit 12 ;; esac; \
-                 mv -- \"$f\" \"$t\" || exit 13",
-                ancestry = remote_scripts::ANCESTRY_FN
+                 [ -e \"./$t\" ] || [ -L \"./$t\" ] && exit 17; \
+                 case $t in */*) mkdir -p -- \"./${{t%/*}}\" || exit 12 ;; esac; \
+                 mv_nx \"./$f\" \"./$t\" || {{ r=$?; [ \"$r\" = 17 ] && exit 17; exit 13; }}",
+                ancestry = remote_scripts::ANCESTRY_FN,
+                mv_nx = Self::MV_NX_FN
             );
             self.client.run(
                 &script,
@@ -3622,11 +3947,11 @@ impl RemoteSync {
         }
         let script = format!(
             "cd -- \"$1\" || exit 3; {ancestry}; f=$2; t=$3; \
-             a \"$f\" || exit 11; [ -e \"$f\" ] || [ -L \"$f\" ] || exit 14; \
+             a \"$f\" || exit 11; [ -e \"./$f\" ] || [ -L \"./$f\" ] || exit 14; \
              a \"$t\" || [ $? = 2 ] || exit 11; \
-             [ -e \"$t\" ] || [ -L \"$t\" ] && exit 17; \
-             case $t in */*) mkdir -p -- \"${{t%/*}}\" || exit 12 ;; esac; \
-             cp -Rp -- \"$f\" \"$t\" || exit 13",
+             [ -e \"./$t\" ] || [ -L \"./$t\" ] && exit 17; \
+             case $t in */*) mkdir -p -- \"./${{t%/*}}\" || exit 12 ;; esac; \
+             cp -Rp -- \"./$f\" \"./$t\" || exit 13",
             ancestry = remote_scripts::ANCESTRY_FN
         );
         let result = self.client.run(
@@ -3645,12 +3970,16 @@ impl RemoteSync {
             if let Some(parent) = local_to.parent() {
                 std::fs::create_dir_all(parent).map_err(remote_io)?;
             }
-            if let Some(local_from) = local_from {
-                if item_exists(&local_from) {
-                    copy_mirror_recursive(&local_from, &local_to)?;
-                }
+            if let Some(local_from) = local_from.filter(|path| item_exists(path)) {
+                copy_mirror_recursive(&local_from, &local_to)?;
+            } else if item_exists(&local_to) {
+                return Err(SshError::Remote {
+                    status: 17,
+                    message: format!("{to} already exists in the local copy."),
+                });
             }
-            copy_manifest_prefix(&mut inner.manifest, from, to);
+            copy_map_prefix(&mut inner.manifest, from, to);
+            copy_map_prefix(&mut lock(&sync.replaced_outputs), from, to);
             sync.save_manifest(inner)
         })
     }
@@ -3675,7 +4004,7 @@ impl RemoteSync {
         self.validate_workspace_path(path)?;
         let mut inner = lock(&self.inner);
         let before = self.displacement_baseline(&inner, path)?;
-        let (mode, expected_stdin) = self.expected_displaced_spec(&inner, path);
+        let (mode, expected_stdin) = self.expected_displaced_spec(&inner, path, as_shown);
         let result = self.client.run(
             &Self::verified_trash_script(),
             &[self.remote_root().to_string(), path.to_string(), mode.to_string()],
@@ -3693,6 +4022,7 @@ impl RemoteSync {
             remove_prefix_from_set(&mut inner.conflicts, path);
             remove_prefix_from_map(&mut inner.remote_stats, path);
             remove_prefix_from_map(&mut lock(&sync.local_cache), path);
+            remove_prefix_from_map(&mut lock(&sync.replaced_outputs), path);
             sync.save_manifest(inner)
         })
     }
@@ -3800,7 +4130,8 @@ impl RemoteSync {
             });
         }
         let conn = &self.mirror.project.connection;
-        let mut argv: Vec<String> = vec!["ssh".into(), "-t".into(), "-o".into(), "RemoteCommand=none".into()];
+        let ssh_cmd = if shell == LocalShell::Wsl { "ssh.exe" } else { "ssh" };
+        let mut argv: Vec<String> = vec![ssh_cmd.into(), "-t".into(), "-o".into(), "RemoteCommand=none".into()];
         if let Some(port) = conn.port {
             argv.push("-p".into());
             argv.push(port.to_string());
@@ -3860,6 +4191,7 @@ impl RemoteSync {
     fn displacement_baseline(&self, inner: &SyncInner, path: &str) -> Result<Displacement, SshError> {
         let mut before = Displacement::default();
         let Some(root) = self.contained_url(path, false) else { return Ok(before) };
+        let mut root_exists = false;
         let mut stack = vec![(root.clone(), path.to_string())];
         while let Some((url, key)) = stack.pop() {
             let meta = match std::fs::symlink_metadata(&url) {
@@ -3867,17 +4199,25 @@ impl RemoteSync {
                 Err(e) if url == root && e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(remote_io(e)),
             };
+            if url == root {
+                root_exists = true;
+            }
             if is_reparse_point(&meta) {
                 before.local_only.push(url);
             } else if meta.is_dir() {
+                let mut has_children = false;
                 for entry in std::fs::read_dir(&url).map_err(remote_io)? {
                     let entry = entry.map_err(remote_io)?;
+                    has_children = true;
                     match entry.file_name().to_str() {
                         Some(name) if RemoteSyncRules::is_safe_relative_path(name) && !RemoteSyncRules::is_excluded(name) => {
                             stack.push((entry.path(), format!("{key}/{name}")));
                         }
                         _ => before.local_only.push(entry.path()),
                     }
+                }
+                if has_children {
+                    ensure_dir_writable(&url)?;
                 }
                 before.directories.insert(url);
             } else if !meta.is_file() || meta.len() >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
@@ -3894,6 +4234,11 @@ impl RemoteSync {
                     });
                 }
                 before.files.insert(url);
+            }
+        }
+        if root_exists {
+            if let Some(parent) = root.parent() {
+                ensure_dir_writable(parent)?;
             }
         }
         before.local_only.sort();
@@ -3946,10 +4291,19 @@ impl RemoteSync {
     }
 
     /// Builds the `(mode, stdin)` specification for atomic verified
-    /// displacement of `target` on the device: `"F"` with `<hash>\n` for a
-    /// manifest-recorded regular file, or `"D"` with sorted `<hash> <rel>\n`
-    /// lines for a folder (or absent target).
-    fn expected_displaced_spec(&self, inner: &SyncInner, target: &str) -> (&'static str, String) {
+    /// displacement of `target` on the device:
+    /// - `"F"` with `<hash>\n` for a manifest-recorded regular file;
+    /// - `"D"` with sorted `<hash> <rel>\n` lines for a synced or empty folder;
+    /// - `"L"` for an unmanifested symlink/reparse point;
+    /// - `"B"` for an unmanifested oversized (`>= MAXIMUM_FILE_SIZE`) regular file;
+    /// - `"U"` (when `!as_shown` and absent locally) for a device-only symlink,
+    ///   oversized file, or empty folder (still refusing `< 50 MB` unsynced files).
+    fn expected_displaced_spec(
+        &self,
+        inner: &SyncInner,
+        target: &str,
+        as_shown: bool,
+    ) -> (&'static str, String) {
         if let Some(hash) = inner.manifest.get(target) {
             return ("F", format!("{hash}\n"));
         }
@@ -3959,77 +4313,68 @@ impl RemoteSync {
             .iter()
             .filter_map(|(p, h)| p.strip_prefix(&prefix).map(|rel| (rel, h.as_str())))
             .collect();
-        entries.sort_by_key(|(rel, _)| *rel);
-        let mut stdin = String::new();
-        for (rel, hash) in entries {
-            stdin.push_str(hash);
-            stdin.push(' ');
-            stdin.push_str(rel);
-            stdin.push('\n');
+        if !entries.is_empty() {
+            entries.sort_by_key(|(rel, _)| *rel);
+            let mut stdin = String::new();
+            for (rel, hash) in entries {
+                stdin.push_str(hash);
+                stdin.push(' ');
+                stdin.push_str(rel);
+                stdin.push('\n');
+            }
+            return ("D", stdin);
         }
-        ("D", stdin)
+        if let Some(local) = self.contained_url(target, false) {
+            match std::fs::symlink_metadata(&local) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                        return ("L", String::new());
+                    }
+                    if meta.is_file() && meta.len() >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
+                        return ("B", String::new());
+                    }
+                    return ("D", String::new());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !as_shown => {
+                    return ("U", String::new());
+                }
+                Err(_) => return ("D", String::new()),
+            }
+        }
+        if !as_shown {
+            ("U", String::new())
+        } else {
+            ("D", String::new())
+        }
     }
 
-    /// Atomically stages the displaced destination into a sibling temporary
-    /// directory, verifies that exact snapshot against the approved manifest
-    /// hashes, restores on mismatch (exit 18), and trashes only on match.
-    fn verified_move_replace_script() -> String {
-        format!(
-            "cd -- \"$1\" || exit 3; {ancestry}; {hash_cmd}; {trash_cmd}; f=$2; t=$3; mode=$4; \
-             a \"$f\" || exit 11; [ -e \"$f\" ] || [ -L \"$f\" ] || exit 14; \
-             a \"$t\" || [ $? = 2 ] || exit 11; \
-             case $t in */*) mkdir -p -- \"${{t%/*}}\" || exit 12; d=${{t%/*}}; b=${{t##*/}} ;; *) d=.; b=$t ;; esac; \
-             s=$d/.pitex-incoming-$$.tmp; o=$d/.pitex-displaced-$$.tmp; \
-             mv -- \"$f\" \"$s\" || exit 13; \
-             rb() {{ if [ -e \"$o/$b\" ] || [ -L \"$o/$b\" ]; then if [ ! -e \"$t\" ] && [ ! -L \"$t\" ]; then mv -- \"$o/$b\" \"$t\"; fi; rmdir \"$o\" 2>/dev/null; fi; mv -- \"$s\" \"$f\"; }}; \
-             if [ -e \"$t\" ] || [ -L \"$t\" ]; then \
-               mkdir \"$o\" || {{ mv -- \"$s\" \"$f\"; exit 13; }}; \
-               mv -- \"$t\" \"$o/$b\" || {{ rmdir \"$o\" 2>/dev/null; mv -- \"$s\" \"$f\"; exit 13; }}; \
-               if [ \"$mode\" = F ]; then \
-                 IFS= read -r eh || {{ rb; exit 18; }}; \
-                 [ -f \"$o/$b\" ] && [ ! -L \"$o/$b\" ] || {{ rb; exit 18; }}; \
-                 c=$($h < \"$o/$b\") || {{ rb; exit 18; }}; \
-                 [ \"${{c%% *}}\" = \"$eh\" ] || {{ rb; exit 18; }}; \
-               else \
-                 [ -d \"$o/$b\" ] && [ ! -L \"$o/$b\" ] || {{ rb; exit 18; }}; \
-                 ec=0; while IFS= read -r l; do [ -z \"$l\" ] && continue; eh=${{l%% *}}; rp=${{l#* }}; \
-                   [ -f \"$o/$b/$rp\" ] && [ ! -L \"$o/$b/$rp\" ] || {{ rb; exit 18; }}; \
-                   c=$($h < \"$o/$b/$rp\") || {{ rb; exit 18; }}; \
-                   [ \"${{c%% *}}\" = \"$eh\" ] || {{ rb; exit 18; }}; \
-                   ec=$((ec+1)); done; \
-                 fc=$(find \"$o/$b\" {prune} -o ! -type d -exec printf x \\; | wc -c); \
-                 [ \"$fc\" -eq \"$ec\" ] || {{ rb; exit 18; }}; \
-               fi; \
-               trash_one \"$o/$b\" || {{ r=$?; rb; exit $r; }}; \
-               rmdir \"$o\" 2>/dev/null || true; \
-             else \
-               if [ \"$mode\" = F ]; then mv -- \"$s\" \"$f\"; exit 18; fi; \
-               while IFS= read -r l; do [ -n \"$l\" ] && {{ mv -- \"$s\" \"$f\"; exit 18; }}; done; \
-             fi; \
-             mv -- \"$s\" \"$t\" || exit 13",
-            ancestry = remote_scripts::ANCESTRY_FN,
-            hash_cmd = remote_scripts::HASH_COMMAND_FN,
-            trash_cmd = remote_scripts::TRASH_TARGET_FN,
-            prune = remote_scripts::prune_expr(),
-        )
-    }
+    /// POSIX sh no-clobber move helper: prefixes relative paths with `./`,
+    /// uses atomic `ln` + `-ef` + `rm` for regular files (failing with 17 on
+    /// concurrent destination creation), and guards non-file/linkless moves.
+    const MV_NX_FN: &'static str = r#"mv_nx() { case $1 in /*|./*) u=$1 ;; *) u=./$1 ;; esac; case $2 in /*|./*) v=$2 ;; *) v=./$2 ;; esac; [ ! -e "$v" ] && [ ! -L "$v" ] || return 17; if [ -f "$u" ] && [ ! -L "$u" ] && ln -- "$u" "$v" 2>/dev/null; then if [ "$v" -ef "$u" ]; then rm -f -- "$u"; return 0; else rm -f -- "$v/${u##*/}"; return 17; fi; fi; [ ! -e "$v" ] && [ ! -L "$v" ] || return 17; mv -- "$u" "$v"; }"#;
 
-    /// Verify the staged device entry against the manifest before moving it
-    /// to Trash. Restore it on mismatch (exit 18).
-    fn verified_trash_script() -> String {
+    fn verify_staged_displaced_fragment() -> String {
         format!(
-            "cd -- \"$1\" || exit 3; {ancestry}; {hash_cmd}; {trash_cmd}; p=$2; mode=$3; \
-             a \"$p\" || exit 11; [ -e \"$p\" ] || [ -L \"$p\" ] || exit 14; \
-             case $p in */*) d=${{p%/*}}; b=${{p##*/}} ;; *) d=.; b=$p ;; esac; \
-             o=$d/.pitex-displaced-$$.tmp; \
-             rb() {{ if [ -e \"$o/$b\" ] || [ -L \"$o/$b\" ]; then if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then mv -- \"$o/$b\" \"$p\"; fi; rmdir \"$o\" 2>/dev/null; fi; }}; \
-             mkdir \"$o\" || exit $?; \
-             mv -- \"$p\" \"$o/$b\" || {{ rmdir \"$o\" 2>/dev/null; exit 13; }}; \
-             if [ \"$mode\" = F ]; then \
+            "if [ \"$mode\" = F ]; then \
                IFS= read -r eh || {{ rb; exit 18; }}; \
                [ -f \"$o/$b\" ] && [ ! -L \"$o/$b\" ] || {{ rb; exit 18; }}; \
                c=$($h < \"$o/$b\") || {{ rb; exit 18; }}; \
                [ \"${{c%% *}}\" = \"$eh\" ] || {{ rb; exit 18; }}; \
+             elif [ \"$mode\" = L ]; then \
+               [ -L \"$o/$b\" ] || {{ rb; exit 18; }}; \
+             elif [ \"$mode\" = B ]; then \
+               [ -f \"$o/$b\" ] && [ ! -L \"$o/$b\" ] || {{ rb; exit 18; }}; \
+               sz=$(stat -c %s -- \"$o/$b\" 2>/dev/null || stat -f %z -- \"$o/$b\" 2>/dev/null) || {{ rb; exit 18; }}; \
+               [ \"$sz\" -ge {max_size} ] || {{ rb; exit 18; }}; \
+             elif [ \"$mode\" = U ]; then \
+               if [ -L \"$o/$b\" ]; then :; \
+               elif [ -f \"$o/$b\" ]; then \
+                 sz=$(stat -c %s -- \"$o/$b\" 2>/dev/null || stat -f %z -- \"$o/$b\" 2>/dev/null) || {{ rb; exit 18; }}; \
+                 [ \"$sz\" -ge {max_size} ] || {{ rb; exit 18; }}; \
+               elif [ -d \"$o/$b\" ]; then \
+                 fx=$(find \"$o/$b\" {prune} -o ! -type d -exec printf x \\;) || {{ rb; exit 18; }}; \
+                 [ \"${{#fx}}\" -eq 0 ] || {{ rb; exit 18; }}; \
+               else rb; exit 18; fi; \
              else \
                [ -d \"$o/$b\" ] && [ ! -L \"$o/$b\" ] || {{ rb; exit 18; }}; \
                ec=0; while IFS= read -r l; do [ -z \"$l\" ] && continue; eh=${{l%% *}}; rp=${{l#* }}; \
@@ -4037,15 +4382,66 @@ impl RemoteSync {
                  c=$($h < \"$o/$b/$rp\") || {{ rb; exit 18; }}; \
                  [ \"${{c%% *}}\" = \"$eh\" ] || {{ rb; exit 18; }}; \
                  ec=$((ec+1)); done; \
-               fc=$(find \"$o/$b\" {prune} -o ! -type d -exec printf x \\; | wc -c); \
-               [ \"$fc\" -eq \"$ec\" ] || {{ rb; exit 18; }}; \
+               fx=$(find \"$o/$b\" {prune} -o ! -type d -exec printf x \\;) || {{ rb; exit 18; }}; \
+               [ \"${{#fx}}\" -eq \"$ec\" ] || {{ rb; exit 18; }}; \
+             fi",
+            max_size = RemoteSyncRules::MAXIMUM_FILE_SIZE,
+            prune = remote_scripts::prune_expr(),
+        )
+    }
+
+    /// Atomically stages the displaced destination into a sibling temporary
+    /// directory, verifies that exact snapshot against the approved manifest
+    /// hashes, restores on mismatch (exit 18), and trashes only on match.
+    fn verified_move_replace_script() -> String {
+        format!(
+            "cd -- \"$1\" || exit 3; {ancestry}; {hash_cmd}; {trash_cmd}; {mv_nx}; f=$2; t=$3; mode=$4; \
+             a \"$f\" || exit 11; [ -e \"./$f\" ] || [ -L \"./$f\" ] || exit 14; \
+             a \"$t\" || [ $? = 2 ] || exit 11; \
+             case $t in */*) mkdir -p -- \"./${{t%/*}}\" || exit 12; d=./${{t%/*}}; b=${{t##*/}} ;; *) d=.; b=$t ;; esac; \
+             sd=$d/.pitex-incoming-$$.tmp; s=$sd/.pitex-s-$$; o=$d/.pitex-displaced-$$.tmp; \
+             mkdir -- \"$sd\" || exit 13; \
+             mv -- \"./$f\" \"$s\" || {{ rmdir -- \"$sd\" 2>/dev/null; exit 13; }}; \
+             rb() {{ if [ -e \"$o/$b\" ] || [ -L \"$o/$b\" ]; then mv_nx \"$o/$b\" \"./$t\" 2>/dev/null; rmdir -- \"$o\" 2>/dev/null; fi; if [ -e \"$s\" ] || [ -L \"$s\" ]; then mv_nx \"$s\" \"./$f\" 2>/dev/null; rmdir -- \"$sd\" 2>/dev/null; fi; }}; \
+             if [ -e \"./$t\" ] || [ -L \"./$t\" ]; then \
+               mkdir -- \"$o\" || {{ rb; exit 13; }}; \
+               mv -- \"./$t\" \"$o/$b\" || {{ rmdir -- \"$o\" 2>/dev/null; rb; exit 13; }}; \
+               {verify}; \
+               trash_one \"$o/$b\" || {{ r=$?; rb; exit $r; }}; \
+               rmdir -- \"$o\" 2>/dev/null || true; \
+             else \
+               if [ \"$mode\" = F ]; then rb; exit 18; fi; \
+               while IFS= read -r l; do [ -n \"$l\" ] && {{ rb; exit 18; }}; done; \
              fi; \
-             trash_one \"$o/$b\" || {{ r=$?; rb; exit $r; }}; \
-             rmdir \"$o\" 2>/dev/null || true",
+             mv_nx \"$s\" \"./$t\" || {{ r=$?; rb; [ \"$r\" = 17 ] && exit 17; exit 13; }}; \
+             rmdir -- \"$sd\" 2>/dev/null || true",
             ancestry = remote_scripts::ANCESTRY_FN,
             hash_cmd = remote_scripts::HASH_COMMAND_FN,
             trash_cmd = remote_scripts::TRASH_TARGET_FN,
-            prune = remote_scripts::prune_expr(),
+            mv_nx = Self::MV_NX_FN,
+            verify = Self::verify_staged_displaced_fragment(),
+        )
+    }
+
+    /// Verify the staged device entry against the manifest before moving it
+    /// to Trash. Restore it on mismatch (exit 18).
+    fn verified_trash_script() -> String {
+        format!(
+            "cd -- \"$1\" || exit 3; {ancestry}; {hash_cmd}; {trash_cmd}; {mv_nx}; p=$2; mode=$3; \
+             a \"$p\" || exit 11; [ -e \"./$p\" ] || [ -L \"./$p\" ] || exit 14; \
+             case $p in */*) d=./${{p%/*}}; b=${{p##*/}} ;; *) d=.; b=$p ;; esac; \
+             o=$d/.pitex-displaced-$$.tmp; \
+             rb() {{ if [ -e \"$o/$b\" ] || [ -L \"$o/$b\" ]; then mv_nx \"$o/$b\" \"./$p\" 2>/dev/null; rmdir -- \"$o\" 2>/dev/null; fi; }}; \
+             mkdir -- \"$o\" || exit $?; \
+             mv -- \"./$p\" \"$o/$b\" || {{ rmdir -- \"$o\" 2>/dev/null; exit 13; }}; \
+             {verify}; \
+             trash_one \"$o/$b\" || {{ r=$?; rb; exit $r; }}; \
+             rmdir -- \"$o\" 2>/dev/null || true",
+            ancestry = remote_scripts::ANCESTRY_FN,
+            hash_cmd = remote_scripts::HASH_COMMAND_FN,
+            trash_cmd = remote_scripts::TRASH_TARGET_FN,
+            mv_nx = Self::MV_NX_FN,
+            verify = Self::verify_staged_displaced_fragment(),
         )
     }
 
@@ -4259,9 +4655,19 @@ impl RemoteSync {
         inner: &mut SyncInner,
     ) -> Result<(HashMap<String, String>, Vec<String>), SshError> {
         let root = [self.remote_root().to_string()];
-        let listing = self
+        let listing = match self
             .client
-            .run_checked(&remote_scripts::stat_tree_with_dirs(), &root, None, None)?;
+            .run_checked(&remote_scripts::stat_tree_with_dirs(), &root, None, None)
+        {
+            Ok(listing) => listing,
+            Err(SshError::Remote { status: 1 | 123, .. }) => {
+                // A file may have vanished between find and stat. Discard the
+                // partial listing and require a successful scan of what remains.
+                self.client
+                    .run_checked(&remote_scripts::stat_tree_with_dirs(), &root, None, None)?
+            }
+            Err(error) => return Err(error),
+        };
         let (now, stats, dirs) = remote_scripts::parse_stats_and_dirs(&listing.stdout_text());
         let mut remote = HashMap::new();
         let mut stale = String::new();
@@ -4274,33 +4680,48 @@ impl RemoteSync {
             }
         }
         if !stale.is_empty() {
-            let hashed = self.client.run(&remote_scripts::hash_readable_paths(), &root, Some(stale.as_bytes()), None)?;
-            let hashes = remote_scripts::parse_hashes(&hashed.stdout_text());
-            match hashed.status {
-                0 => {}
-                // xargs exits 123 (1 on BSD) when the hasher failed on some
-                // file, such as one removed since the listing: those alone
-                // are asked about again, and one gone is absent.
-                1 | 123 => {
-                    let missing: Vec<String> = stats
-                        .keys()
-                        .filter(|path| !remote.contains_key(*path) && !hashes.contains_key(*path))
-                        .cloned()
-                        .collect();
-                    for (path, state) in self.probe(&missing)? {
-                        if let RemoteFileState::File(hash) = state {
-                            remote.insert(path, hash);
+            let hashed = self.client.run(
+                &remote_scripts::hash_readable_paths(),
+                &root,
+                Some(stale.as_bytes()),
+                None,
+            )?;
+            if !matches!(hashed.status, 0 | 1 | 123) {
+                return Err(SshError::Remote {
+                    status: hashed.status,
+                    message: SshClient::reason(&hashed.stderr_text()).unwrap_or_default(),
+                });
+            }
+            remote.extend(remote_scripts::parse_hashes(&hashed.stdout_text()));
+            // Probe any file missing a hash when the hasher failed (1/123) or
+            // when the file is already tracked in the manifest so an unreadable
+            // synced file cannot silently leave the mirror marked Synced.
+            let mut missing: Vec<String> = stats
+                .keys()
+                .filter(|path| {
+                    !remote.contains_key(*path)
+                        && (hashed.status != 0 || inner.manifest.contains_key(*path))
+                })
+                .cloned()
+                .collect();
+            missing.sort();
+            if !missing.is_empty() {
+                let states = self.probe(&missing)?;
+                for path in missing {
+                    match states.get(&path) {
+                        Some(RemoteFileState::File(hash)) => {
+                            remote.insert(path, hash.clone());
+                        }
+                        Some(RemoteFileState::Absent) => {}
+                        Some(RemoteFileState::Unavailable) | None => {
+                            return Err(SshError::Remote {
+                                status: -1,
+                                message: format!("Could not read {path} on {}.", self.device_name()),
+                            });
                         }
                     }
                 }
-                status => {
-                    return Err(SshError::Remote {
-                        status,
-                        message: SshClient::reason(&hashed.stderr_text()).unwrap_or_default(),
-                    })
-                }
             }
-            remote.extend(hashes);
         }
         inner.remote_stats = stats
             .into_iter()
@@ -4353,19 +4774,18 @@ impl RemoteSync {
         body(self, inner)
     }
 
-    /// The mirror URL for `path`, or None when an existing component on the
-    /// way is anything but a real directory — a symlink there (made by an
-    /// agent or tool) would send a write or delete outside the mirror.
-    /// `create` makes missing directories; otherwise a missing one is None.
-    fn contained_url(&self, path: &str, create: bool) -> Option<PathBuf> {
+    /// The mirror URL for `path`, or a typed error distinguishing symlink or
+    /// reparse-point redirection from regular-file collision, missing parents,
+    /// unsupported paths, and `create_dir` / metadata I/O errors.
+    fn contained_url_checked(&self, path: &str, create: bool) -> Result<PathBuf, ContainedUrlError> {
         if !RemoteSyncRules::is_safe_relative_path(path) {
-            return None;
+            return Err(ContainedUrlError::Unsupported);
         }
         // A component Windows cannot hold fails the file outright — it is
         // never written under a mangled name.
         #[cfg(windows)]
         if !RemoteSyncRules::is_supported_local_path(path) {
-            return None;
+            return Err(ContainedUrlError::Unsupported);
         }
         let components: Vec<&str> = path.split('/').collect();
         let mut url = self.mirror.root();
@@ -4375,18 +4795,31 @@ impl RemoteSync {
             // a junction is a directory reparse point, also refused.
             match std::fs::symlink_metadata(&url) {
                 Ok(metadata) => {
-                    if !metadata.is_dir() || is_reparse_point(&metadata) {
-                        return None;
+                    if is_reparse_point(&metadata) || metadata.file_type().is_symlink() {
+                        return Err(ContainedUrlError::Redirected);
+                    }
+                    if !metadata.is_dir() {
+                        return Err(ContainedUrlError::BlockedByFile);
                     }
                 }
-                Err(_) => {
-                    if !create || std::fs::create_dir(&url).is_err() {
-                        return None;
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if !create {
+                        return Err(ContainedUrlError::NotFound);
                     }
+                    std::fs::create_dir(&url).map_err(ContainedUrlError::Io)?;
                 }
+                Err(error) => return Err(ContainedUrlError::Io(error)),
             }
         }
-        Some(url.join(components[components.len() - 1]))
+        Ok(url.join(components[components.len() - 1]))
+    }
+
+    /// The mirror URL for `path`, or None when an existing component on the
+    /// way is anything but a real directory — a symlink there (made by an
+    /// agent or tool) would send a write or delete outside the mirror.
+    /// `create` makes missing directories; otherwise a missing one is None.
+    fn contained_url(&self, path: &str, create: bool) -> Option<PathBuf> {
+        self.contained_url_checked(path, create).ok()
     }
 
     fn local_hash(&self, path: &str) -> Option<String> {
@@ -4527,12 +4960,33 @@ impl RemoteSync {
     /// If an untouched empty directory tree sits at `path` (e.g. a remote
     /// folder replaced by a file), it is cleared first; a directory containing
     /// any file or symlink is never removed.
-    fn place(&self, staged: &Path, path: &str) -> Result<(), SshError> {
-        let Some(destination) = self.contained_url(path, true) else {
-            return Err(SshError::Remote {
-                status: -1,
-                message: format!("{path} is not inside the project folder."),
-            });
+    fn place_checked(&self, staged: &Path, path: &str) -> Result<(), PlaceError> {
+        let destination = match self.contained_url_checked(path, true) {
+            Ok(dest) => dest,
+            Err(ContainedUrlError::Redirected | ContainedUrlError::Unsupported) => {
+                return Err(PlaceError::Redirected(SshError::Remote {
+                    status: -1,
+                    message: format!("{path} is not inside the project folder."),
+                }));
+            }
+            Err(ContainedUrlError::BlockedByFile) => {
+                return Err(PlaceError::File(SshError::Remote {
+                    status: -1,
+                    message: format!("Could not update {path}: a file is in the way."),
+                }));
+            }
+            Err(ContainedUrlError::Io(error)) => {
+                return Err(PlaceError::File(SshError::Remote {
+                    status: -1,
+                    message: format!("Could not update {path}: {error}"),
+                }));
+            }
+            Err(ContainedUrlError::NotFound) => {
+                return Err(PlaceError::File(SshError::Remote {
+                    status: -1,
+                    message: format!("Could not update {path}: parent directory missing."),
+                }));
+            }
         };
         if let Ok(meta) = std::fs::symlink_metadata(&destination) {
             if meta.is_dir() && !is_reparse_point(&meta) {
@@ -4543,14 +4997,20 @@ impl RemoteSync {
         // is replaced itself, not followed; a non-empty directory fails);
         // staging sits beside the mirror on the same volume.
         if let Err(error) = std::fs::rename(staged, &destination) {
-            return Err(SshError::Remote {
+            return Err(PlaceError::File(SshError::Remote {
                 status: -1,
                 message: format!("Could not update {path}: {error}"),
-            });
+            }));
         }
         lock(&self.local_cache).remove(path);
         lock(&self.replaced_outputs).remove(path);
         Ok(())
+    }
+
+    fn place(&self, staged: &Path, path: &str) -> Result<(), SshError> {
+        self.place_checked(staged, path).map_err(|error| match error {
+            PlaceError::Redirected(err) | PlaceError::File(err) => err,
+        })
     }
 
     /// Records `hash` as the content of the file just placed at `path`, so
@@ -4576,13 +5036,49 @@ impl RemoteSync {
     fn save_manifest(&self, inner: &mut SyncInner) -> Result<(), SshError> {
         let mut outputs = lock(&self.replaced_outputs);
         outputs.retain(|path, (_, placed)| inner.manifest.get(path) == Some(placed));
-        let path = self.mirror.replaced_outputs_path();
-        if !outputs.is_empty() || path.try_exists().map_err(remote_io)? {
-            write_atomic(&path, &serde_json::to_vec(&*outputs).map_err(remote_io_json)?)?;
+        let outputs_path = self.mirror.replaced_outputs_path();
+        let manifest_bytes = serde_json::to_vec(&inner.manifest).map_err(remote_io_json)?;
+        if !outputs.is_empty() {
+            write_atomic(&outputs_path, &serde_json::to_vec(&*outputs).map_err(remote_io_json)?)?;
+            write_atomic(&self.mirror.manifest_path(), &manifest_bytes)?;
+        } else {
+            write_atomic(&self.mirror.manifest_path(), &manifest_bytes)?;
+            if outputs_path.try_exists().map_err(remote_io)? {
+                write_atomic(&outputs_path, &serde_json::to_vec(&*outputs).map_err(remote_io_json)?)?;
+            }
         }
-        let bytes = serde_json::to_vec(&inner.manifest).map_err(remote_io_json)?;
-        write_atomic(&self.mirror.manifest_path(), &bytes)
+        Ok(())
     }
+}
+
+enum ContainedUrlError {
+    Unsupported,
+    Redirected,
+    BlockedByFile,
+    NotFound,
+    Io(std::io::Error),
+}
+
+enum PlaceError {
+    Redirected(SshError),
+    File(SshError),
+}
+
+#[cfg(unix)]
+fn ensure_dir_writable(dir: &Path) -> Result<(), SshError> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| SshError::Remote { status: -1, message: "Invalid directory path.".into() })?;
+    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) };
+    if rc != 0 {
+        return Err(remote_io(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_dir_writable(_dir: &Path) -> Result<(), SshError> {
+    Ok(())
 }
 
 /// A remote build stopped by a cancel: it placed nothing here, so nothing
@@ -4607,7 +5103,7 @@ fn remote_io_json(error: serde_json::Error) -> SshError {
 /// Candidate for a case-only move. File identity decides whether the
 /// destination is the same entry.
 fn names_fold_together(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    fold_case_bmp(a) == fold_case_bmp(b)
 }
 
 fn item_exists(url: &Path) -> bool {
@@ -4616,6 +5112,45 @@ fn item_exists(url: &Path) -> bool {
 
 fn is_same_file(first: &Path, second: &Path) -> bool {
     matches!((file_identity(first), file_identity(second)), (Ok(Some(a)), Ok(Some(b))) if a == b)
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noreplace_fallback(from: &std::ffi::CStr, to: &std::ffi::CStr) -> std::io::Result<()> {
+    let mut from_stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(from.as_ptr(), &mut from_stat) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let is_dir = (from_stat.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+    if !is_dir {
+        if unsafe { libc::linkat(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), 0) } == 0 {
+            if unsafe { libc::unlinkat(libc::AT_FDCWD, from.as_ptr(), 0) } == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            let _ = unsafe { libc::unlinkat(libc::AT_FDCWD, to.as_ptr(), 0) };
+            return Err(err);
+        }
+        let link_err = std::io::Error::last_os_error();
+        // Filesystems without hard links (vfat/exFAT) return EPERM/EOPNOTSUPP/ENOSYS;
+        // fall through to the lstat+rename check. Any other error (including EEXIST)
+        // is returned directly without clobbering `to`.
+        if !matches!(link_err.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS)) {
+            return Err(link_err);
+        }
+    }
+    let mut to_stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(to.as_ptr(), &mut to_stat) } == 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+    }
+    let stat_err = std::io::Error::last_os_error();
+    if stat_err.raw_os_error() != Some(libc::ENOENT) {
+        return Err(stat_err);
+    }
+    if unsafe { libc::rename(from.as_ptr(), to.as_ptr()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Moves an entry only if the destination is still vacant at the rename.
@@ -4631,7 +5166,11 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
         if result == 0 {
             return Ok(());
         }
-        Err(std::io::Error::last_os_error())
+        let error = std::io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) {
+            return rename_noreplace_fallback(&from, &to);
+        }
+        Err(error)
     }
     #[cfg(windows)]
     {
@@ -4682,10 +5221,10 @@ fn rename_case(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// `base` + a `/`-separated mirror-relative path, component by component —
-/// never by string splicing.
-fn join_relative(base: &Path, path: &str) -> PathBuf {
+/// never by string splicing (critical on Windows verbatim `\\?\` paths).
+pub fn join_relative(base: &Path, path: &str) -> PathBuf {
     let mut out = base.to_path_buf();
-    for component in path.split('/') {
+    for component in path.split('/').filter(|c| !c.is_empty()) {
         out.push(component);
     }
     out
@@ -4756,6 +5295,10 @@ pub struct RemoteBuildExecutor {
     /// builds writing beside the sources.
     output_directory: Mutex<Option<String>>,
     running: Mutex<HashMap<String, Arc<CancelScope>>>,
+    /// Pre-build output hashes captured on `stage_index == 0` for the current
+    /// `build_id` so multi-stage remote builds preserve the original PDF
+    /// rollback baseline across later stages.
+    build_baselines: Mutex<Option<(String, HashMap<String, Option<String>>)>>,
 }
 
 impl RemoteBuildExecutor {
@@ -4766,6 +5309,7 @@ impl RemoteBuildExecutor {
             required_output: Mutex::new(None),
             output_directory: Mutex::new(None),
             running: Mutex::new(HashMap::new()),
+            build_baselines: Mutex::new(None),
         }
     }
 
@@ -4970,11 +5514,26 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
             return Ok(cancelled_remote_build());
         }
         let client = self.sync.client.clone();
-        // Snapshot the mirror's pre-build state for expected outputs so an
+        // Snapshot the mirror's pre-stage state for expected outputs so an
         // independent local edit made while the device compiles is never
-        // overwritten when outputs are fetched.
+        // overwritten when outputs are fetched. Capture the rollback baseline
+        // once on stage 0 per build_id so multi-stage failures preserve the
+        // pre-build PDF hash.
         let outputs_snapshot = lock(&self.outputs).clone();
         let output_baseline = self.sync.snapshot_mirror_baseline(&outputs_snapshot);
+        let rollback_baseline: Option<HashMap<String, Option<String>>> = if request.stage_index == 0 {
+            let hashes: HashMap<String, Option<String>> = output_baseline
+                .iter()
+                .map(|(path, state)| (path.clone(), state.as_ref().and_then(|(_, hash)| hash.clone())))
+                .collect();
+            *lock(&self.build_baselines) = Some((request.build_id.raw_value.clone(), hashes.clone()));
+            Some(hashes)
+        } else {
+            lock(&self.build_baselines)
+                .as_ref()
+                .filter(|(id, _)| id == &request.build_id.raw_value)
+                .map(|(_, hashes)| hashes.clone())
+        };
         // The isolated output tree (never files) is created on the device
         // under this build's cancel scope, so a cancel during setup never
         // reaches the compiler. A refused path — a symlink redirecting
@@ -5061,7 +5620,10 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
         // shortcut: when fetch fails after placing the PDF its identity is
         // not reported; a failed build then keeps it beside the previous one
         // as another program's file and never deletes it.
-        match self.sync.fetch_checked(&outputs, Some(&output_baseline)) {
+        match self
+            .sync
+            .fetch_checked(&outputs, Some(&output_baseline), rollback_baseline.as_ref())
+        {
             Ok((done, files, conflicts)) => {
                 fetched = done;
                 placed = files;
@@ -5332,10 +5894,10 @@ mod windows_tests {
         inner.manifest.insert("strasse.tex".into(), sha256_hex(b"chapter"));
         let remote = HashMap::from([("STRASSE.tex".into(), sha256_hex(b"chapter"))]);
         let report = sync.apply_listing(&mut inner, remote, Vec::new()).unwrap();
-        assert!(report.renamed.is_empty());
-        assert!(report.is_partial());
+        assert_eq!(report.renamed, [("strasse.tex".to_string(), "STRASSE.tex".to_string())]);
+        assert!(!report.is_partial(), "{report:?}");
         assert_eq!(std::fs::read(root.join("straße.tex")).unwrap(), b"draft");
-        assert_eq!(std::fs::read(root.join("strasse.tex")).unwrap(), b"chapter");
+        assert_eq!(std::fs::read(root.join("STRASSE.tex")).unwrap(), b"chapter");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
         assert_eq!(manifest_key(&root, "straße.tex", &inner.manifest), "straße.tex");
     }
@@ -5348,7 +5910,7 @@ mod windows_tests {
         let device = ["strasse.tex".to_owned()];
         let (renamed, held) = take_device_case(&root, &spellings(device.iter()));
         assert!(renamed.is_empty());
-        assert_eq!(held, ["strasse.tex"]);
+        assert!(held.is_empty(), "unrelated ß draft must not poison held: {held:?}");
         assert_eq!(std::fs::read(root.join("straße.tex")).unwrap(), b"draft");
     }
 
@@ -5533,6 +6095,22 @@ pub enum LocalShell {
     Posix,
     Cmd,
     PowerShell,
+    Wsl,
+}
+
+/// Escapes `arg` as a PowerShell single-quoted string literal, doubling all
+/// five single-quote characters recognized by PowerShell (`CharTraits.IsSingleQuote`).
+pub fn quote_powershell(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for c in arg.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 /// The device command that opens a login shell in `target`. It holds no
@@ -5547,16 +6125,18 @@ fn remote_login_command(target: &str) -> String {
 }
 
 fn format_local_shell_command(argv: &[String], shell: LocalShell) -> Result<String, SshError> {
-    // R9W-08 and R9W-09: neither Windows shell can pass a `"` inside an
+    // R9W-08 and R9W-09: neither native Windows shell can pass a `"` inside an
     // argument through to `ssh.exe` safely; only user data can hold one.
-    if shell != LocalShell::Posix && argv.iter().skip(1).any(|a| a.contains('"')) {
+    if matches!(shell, LocalShell::Cmd | LocalShell::PowerShell)
+        && argv.iter().skip(1).any(|a| a.contains('"'))
+    {
         return Err(SshError::Remote {
             status: -1,
             message: "The SSH terminal command cannot pass '\"' through the Windows shell; rename the folder or connection field that holds it.".into(),
         });
     }
     match shell {
-        LocalShell::Posix => Ok(argv
+        LocalShell::Posix | LocalShell::Wsl => Ok(argv
             .iter()
             .enumerate()
             .map(|(i, a)| if i == 0 { a.clone() } else { SshClient::quote(a) })
@@ -5568,7 +6148,7 @@ fn format_local_shell_command(argv: &[String], shell: LocalShell) -> Result<Stri
                 if i == 0 {
                     parts.push(a.clone());
                 } else {
-                    parts.push(format!("'{}'", a.replace('\'', "''")));
+                    parts.push(quote_powershell(a));
                 }
             }
             Ok(parts.join(" "))
@@ -5629,8 +6209,8 @@ fn remap_map_prefix<V>(map: &mut HashMap<String, V>, from: &str, to: &str) {
     }
 }
 
-fn copy_manifest_prefix(map: &mut HashMap<String, String>, from: &str, to: &str) {
-    let entries: Vec<(String, String)> = map
+fn copy_map_prefix<V: Clone>(map: &mut HashMap<String, V>, from: &str, to: &str) {
+    let entries: Vec<(String, V)> = map
         .iter()
         .filter_map(|(k, v)| remap_path_prefix(k, from, to).map(|next| (next, v.clone())))
         .collect();
@@ -5740,18 +6320,29 @@ fn unique_remote_build_copy_path(dest: &Path) -> PathBuf {
 
 fn copy_mirror_recursive(from: &Path, to: &Path) -> Result<(), SshError> {
     let meta = std::fs::symlink_metadata(from).map_err(remote_io)?;
-    if meta.file_type().is_dir() {
-        std::fs::create_dir_all(to).map_err(remote_io)?;
+    if meta.file_type().is_dir() && !is_reparse_point(&meta) {
+        std::fs::create_dir(to).map_err(remote_io)?;
         for entry in std::fs::read_dir(from).map_err(remote_io)? {
             let entry = entry.map_err(remote_io)?;
             copy_mirror_recursive(&entry.path(), &to.join(entry.file_name()))?;
         }
         Ok(())
-    } else if meta.file_type().is_file() {
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent).map_err(remote_io)?;
+    } else if meta.file_type().is_file() && !is_reparse_point(&meta) {
+        let mut src = std::fs::File::open(from).map_err(remote_io)?;
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)
+            .map_err(remote_io)?;
+        if let Err(err) = std::io::copy(&mut src, &mut dst) {
+            drop(dst);
+            let _ = std::fs::remove_file(to);
+            return Err(remote_io(err));
         }
-        std::fs::copy(from, to).map_err(remote_io)?;
+        #[cfg(unix)]
+        {
+            let _ = dst.set_permissions(meta.permissions());
+        }
         Ok(())
     } else {
         Ok(())
@@ -5820,12 +6411,14 @@ mod git_tests {
         let manifest: HashMap<String, String> = [("sub/b.tex".to_string(), "h1".to_string())].into();
         let local: HashMap<String, String> =
             [("Sub/b.tex".to_string(), "h2".to_string()), ("new.tex".to_string(), "h3".to_string())].into();
-        let mut spelled: Vec<(String, String)> = manifest_spelling(Path::new("absent"), local, &manifest).into_iter().collect();
+        let folded = |a: &str, b: &str| fold_case_bmp(a) == fold_case_bmp(b);
+        let mut spelled: Vec<(String, String)> =
+            manifest_spelling_with(local, &manifest, folded).into_iter().collect();
         spelled.sort();
         assert_eq!(spelled, [("new.tex".to_string(), "h3".to_string()), ("sub/b.tex".to_string(), "h2".to_string())]);
         // R10W-03: Save's check and a one-file push look the path up the same way.
-        assert_eq!(manifest_key(Path::new("absent"), "Sub/b.tex", &manifest), "sub/b.tex");
-        assert_eq!(manifest_key(Path::new("absent"), "new.tex", &manifest), "new.tex");
+        assert_eq!(respelled_with("Sub/b.tex", &spellings(manifest.keys()), folded), "sub/b.tex");
+        assert_eq!(respelled_with("new.tex", &spellings(manifest.keys()), folded), "new.tex");
     }
 
     #[test]
@@ -5878,7 +6471,8 @@ mod git_tests {
             ("Both.tex", "mine"),
         ]);
         let mut conflicts = BTreeSet::from(["Both.tex".to_string()]);
-        adopt_case_renames(Path::new("absent"), &remote, &spellings(remote.keys()), &mut manifest, &mut conflicts, &mut local);
+        let folded = |a: &str, b: &str| fold_case_bmp(a) == fold_case_bmp(b);
+        adopt_case_renames_with(&remote, &spellings(remote.keys()), &mut manifest, &mut conflicts, &mut local, folded);
         assert_eq!(
             manifest,
             hashes(&[
@@ -6000,11 +6594,12 @@ mod git_tests {
     #[test]
     fn a_new_file_uploads_into_the_devices_folder() {
         let manifest = hashes(&[("figures/a.tex", "a")]);
+        let folded = |a: &str, b: &str| fold_case_bmp(a) == fold_case_bmp(b);
         assert_eq!(
-            manifest_spelling(Path::new("absent"), hashes(&[("Figures/new.tex", "n")]), &manifest),
+            manifest_spelling_with(hashes(&[("Figures/new.tex", "n")]), &manifest, folded),
             hashes(&[("figures/new.tex", "n")])
         );
-        assert_eq!(manifest_key(Path::new("absent"), "Figures/new.tex", &manifest), "figures/new.tex");
+        assert_eq!(respelled_with("Figures/new.tex", &spellings(manifest.keys()), folded), "figures/new.tex");
     }
 
     /// R12W-15: names Windows trims or refuses get one it can hold.
@@ -6547,5 +7142,253 @@ mod regular_file_script_tests {
                 assert_eq!(script.as_bytes(), expected.as_slice(), "{name}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod r14_unit_tests {
+    use super::*;
+
+    #[test]
+    fn case_clashing_groups_uses_bmp_1_to_1_folding_without_unicode_expansion() {
+        let paths = vec!["straße.tex".to_string(), "strasse.tex".to_string()];
+        assert!(RemoteSyncRules::case_clashing_groups(paths.iter()).is_empty());
+        let ligature = vec!["ﬁle.tex".to_string(), "file.tex".to_string()];
+        assert!(RemoteSyncRules::case_clashing_groups(ligature.iter()).is_empty());
+        let greek = vec!["ΑΣ1.tex".to_string(), "ασ1.tex".to_string()];
+        assert_eq!(
+            RemoteSyncRules::case_clashing_groups(greek.iter()),
+            vec![vec!["ΑΣ1.tex".to_string(), "ασ1.tex".to_string()]]
+        );
+    }
+
+    #[test]
+    fn names_fold_together_matches_greek_and_micro_case_variants_without_expansion() {
+        for (a, b) in [("ΑΣ1.tex", "ασ1.tex"), ("ς.tex", "σ.tex"), ("µ.tex", "Μ.tex")] {
+            assert!(names_fold_together(a, b), "({a:?}, {b:?})");
+        }
+        assert!(!names_fold_together("straße.tex", "strasse.tex"));
+        assert!(!names_fold_together("ﬁle.tex", "file.tex"));
+    }
+
+    #[test]
+    fn respelled_never_matches_two_absent_paths_and_clashing_groups_respect_case_sensitive_dirs() {
+        let dir = std::env::temp_dir().join(format!("pitex-r14-respelled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let absent = dir.join("absent");
+        let known_paths = ["STRASSE.tex".to_string()];
+        let known = spellings(known_paths.iter());
+        assert_eq!(respelled(&absent, "straße.tex", &known), "straße.tex");
+        let main_paths = ["main.tex".to_string()];
+        let main_known = spellings(main_paths.iter());
+        assert_eq!(respelled(&absent, "Main.tex", &main_known), "Main.tex");
+
+        // On a case-sensitive directory where `Main.tex` exists and `main.tex`
+        // does not, `manifest_key`/`manifest_spelling` keep distinct spellings
+        // and a manifest-only `Main.tex` does NOT clash with device `main.tex`.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Main.tex"), "v1").unwrap();
+        let manifest = HashMap::from([("Main.tex".to_string(), "h1".to_string())]);
+        assert_eq!(manifest_key(&absent, "main.tex", &manifest), "main.tex");
+        assert_eq!(
+            manifest_spelling(&absent, HashMap::from([("main.tex".to_string(), "h2".to_string())]), &manifest),
+            HashMap::from([("main.tex".to_string(), "h2".to_string())])
+        );
+        #[cfg(unix)]
+        {
+            // When two names actually share file identity on disk, manifest_key adopts it.
+            let linked = dir.join("linked");
+            std::fs::create_dir_all(&linked).unwrap();
+            std::fs::write(linked.join("Main.tex"), "v1").unwrap();
+            if !is_same_file(&linked.join("Main.tex"), &linked.join("main.tex")) {
+                std::fs::hard_link(linked.join("Main.tex"), linked.join("main.tex")).unwrap();
+            }
+            assert_eq!(manifest_key(&linked, "main.tex", &manifest), "Main.tex");
+        }
+        let groups = clashing_groups_for_pull(&dir, &["main.tex".to_string()], manifest.keys(), std::iter::empty());
+        if !is_same_file(&dir.join("Main.tex"), &dir.join("main.tex")) {
+            assert!(groups.is_empty(), "case-sensitive dir must not deadlock: {groups:?}");
+        }
+        // Two distinct device paths still clash unconditionally.
+        let device_clash = clashing_groups_for_pull(
+            &dir,
+            &["Main.tex".to_string(), "main.tex".to_string()],
+            std::iter::empty(),
+            std::iter::empty(),
+        );
+        assert_eq!(device_clash, vec![vec!["Main.tex".to_string(), "main.tex".to_string()]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mirror_prepare_avoids_reserved_dos_slug() {
+        let base = std::env::temp_dir().join(format!("pitex-r14-dos-slug-{}", std::process::id()));
+        for alias in ["aux.lab.edu", "con.dev", "com1.cluster", "com\u{00b9}.srv", "nul.host", "prn.box"] {
+            let conn = SshConnection::new(alias, "host.test", None, None, None);
+            let mirror = RemoteMirror::prepare(
+                RemoteProject::new(conn, "/remote/paper"),
+                &base,
+            )
+            .unwrap();
+            let slug = mirror
+                .directory
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let _ = std::fs::remove_dir_all(&base);
+            assert!(
+                !RemoteSyncRules::is_reserved_windows_name(&slug),
+                "reserved DOS slug {slug:?} for alias {alias:?}"
+            );
+            assert!(slug.starts_with('_'), "{slug:?}");
+        }
+    }
+
+    #[test]
+    fn powershell_quoting_doubles_all_five_single_quote_delimiters_and_wsl_uses_ssh_exe() {
+        let conn = SshConnection::new(
+            "lab",
+            "gpu.example.edu",
+            Some("alice".into()),
+            None,
+            Some(r"C:\Users\O'Brien\id_ed25519".into()),
+        );
+        let mirror = RemoteMirror {
+            project: RemoteProject::new(conn, "/srv/paper\u{2019} ; whoami ; \u{2018}\u{201A}\u{201B}"),
+            directory: PathBuf::from("/tmp/m"),
+        };
+        let sync = RemoteSync::new(mirror, SshClient::new(SshConnection::new("lab", "gpu.example.edu", None, None, None)), None);
+
+        let pwsh = sync.interactive_shell_command(None, LocalShell::PowerShell).unwrap();
+        for q in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let doubled = format!("{q}{q}");
+            assert!(pwsh.contains(&doubled), "missing doubled U+{:04X} in {pwsh}", q as u32);
+        }
+        assert_eq!(
+            quote_powershell("a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f"),
+            "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f'"
+        );
+
+        let wsl = sync.interactive_shell_command(Some("chapters/sec 1"), LocalShell::Wsl).unwrap();
+        assert!(wsl.starts_with("ssh.exe "), "WSL must invoke ssh.exe: {wsl}");
+        assert!(wsl.contains(r"'-i' 'C:\Users\O'\''Brien\id_ed25519'"), "WSL must POSIX-quote Windows -i path: {wsl}");
+    }
+
+    #[test]
+    fn restorable_output_is_case_insensitive_and_save_manifest_orders_empty_replaced_outputs() {
+        for path in ["main.pdf", "MAIN.PDF", "paper.SyncTeX", "paper.SYNCTEX.GZ", "sub/Fig.Pdf"] {
+            assert!(restorable_output(path), "{path}");
+        }
+        assert!(!restorable_output("main.tex"));
+
+        // Corrupt replaced-outputs.json must strip uppercase MAIN.PDF on load.
+        let dir = std::env::temp_dir().join(format!("pitex-r14-case-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let conn = SshConnection::new("lab", "host.test", None, None, None);
+        let mirror = RemoteMirror::prepare(RemoteProject::new(conn.clone(), "/remote/paper"), &dir).unwrap();
+        let manifest = HashMap::from([
+            ("MAIN.PDF".to_string(), "h_pdf".to_string()),
+            ("main.tex".to_string(), "h_tex".to_string()),
+        ]);
+        std::fs::write(mirror.manifest_path(), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::write(mirror.replaced_outputs_path(), b"{corrupt").unwrap();
+        let sync = RemoteSync::new(mirror.clone(), SshClient::new(conn), None);
+        {
+            let mut inner = lock(&sync.inner);
+            assert!(!inner.manifest.contains_key("MAIN.PDF"));
+            assert_eq!(inner.manifest.get("main.tex").map(String::as_str), Some("h_tex"));
+            // If writing manifest.json fails during empty-outputs recovery,
+            // replaced-outputs.json must remain corrupt rather than being emptied first.
+            std::fs::remove_file(mirror.manifest_path()).unwrap();
+            std::fs::create_dir(mirror.manifest_path()).unwrap();
+            assert!(sync.save_manifest(&mut inner).is_err());
+            assert_eq!(std::fs::read(mirror.replaced_outputs_path()).unwrap(), b"{corrupt");
+            // Once manifest.json is writable again, both files update cleanly.
+            std::fs::remove_dir(mirror.manifest_path()).unwrap();
+            sync.save_manifest(&mut inner).unwrap();
+            assert_eq!(std::fs::read(mirror.replaced_outputs_path()).unwrap(), b"{}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_remote_scripts_are_valid_single_line_sh() {
+        for script in [
+            remote_scripts::stat_tree_with_dirs(),
+            RemoteSync::verified_move_replace_script(),
+            RemoteSync::verified_trash_script(),
+        ] {
+            assert!(!script.contains('\n'), "csh login shells need single-line scripts");
+            let status = Command::new("/bin/sh")
+                .args(["-n", "-c", &script])
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(0), "{script}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rename_noreplace_fallback_preserves_atomic_no_clobber_for_files_symlinks_and_dirs() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("pitex-r14-rename-fb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+
+        // Regular file move succeeds and refuses to overwrite existing file.
+        let src = dir.join("src.tex");
+        let dst = dir.join("dst.tex");
+        let existing = dir.join("existing.tex");
+        std::fs::write(&src, "from").unwrap();
+        std::fs::write(&existing, "keep").unwrap();
+        let err = rename_noreplace_fallback(&c(&src), &c(&existing)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "from");
+        rename_noreplace_fallback(&c(&src), &c(&dst)).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "from");
+
+        // Dangling symlink moves without following and refuses to clobber existing dangling symlink.
+        let lsrc = dir.join("lsrc");
+        let ldst = dir.join("ldst");
+        let lexist = dir.join("lexist");
+        std::os::unix::fs::symlink("/nonexistent/a", &lsrc).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/b", &lexist).unwrap();
+        let err = rename_noreplace_fallback(&c(&lsrc), &c(&lexist)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        rename_noreplace_fallback(&c(&lsrc), &c(&ldst)).unwrap();
+        assert!(std::fs::symlink_metadata(&lsrc).is_err());
+        assert_eq!(std::fs::read_link(&ldst).unwrap(), PathBuf::from("/nonexistent/a"));
+
+        // Directory moves cleanly and refuses to overwrite existing dir or file.
+        let dsrc = dir.join("dsrc");
+        let ddst = dir.join("ddst");
+        let dexist = dir.join("dexist");
+        std::fs::create_dir_all(&dsrc).unwrap();
+        std::fs::create_dir_all(&dexist).unwrap();
+        std::fs::write(dsrc.join("in.tex"), "inside").unwrap();
+        assert_eq!(
+            rename_noreplace_fallback(&c(&dsrc), &c(&dexist)).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            rename_noreplace_fallback(&c(&dsrc), &c(&existing)).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        rename_noreplace_fallback(&c(&dsrc), &c(&ddst)).unwrap();
+        assert!(!dsrc.exists());
+        assert_eq!(std::fs::read_to_string(ddst.join("in.tex")).unwrap(), "inside");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_relative_splits_components_cleanly() {
+        let joined = join_relative(Path::new("/root"), "a/b/c.tex");
+        assert_eq!(joined, Path::new("/root").join("a").join("b").join("c.tex"));
     }
 }

@@ -214,3 +214,50 @@ fn one_shell_exit_is_one_exited_event_with_its_code() {
     }));
     assert_eq!(exits, vec![Some(3)]);
 }
+
+/// R14W-08: sending 0 bytes (empty clipboard paste without bracketed paste or
+/// empty IME commit) must not wedge the PTY event loop.
+#[test]
+fn empty_write_does_not_wedge_terminal_input() {
+    let mut session = Session::new(80, 24, 1000);
+    #[cfg(unix)]
+    let shell = Shell::new("sh".into(), Vec::new());
+    #[cfg(windows)]
+    let shell = Shell::new("cmd.exe".into(), Vec::new());
+    session
+        .spawn(SpawnOptions {
+            shell: Some(shell),
+            working_directory: None,
+            env: vec![("TERM".into(), "xterm-256color".into())],
+            cols: 80,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        })
+        .unwrap();
+
+    session.write(b"".as_slice());
+    #[cfg(unix)]
+    session.write(b"echo after-empty-42\n".as_slice());
+    #[cfg(windows)]
+    session.write(b"echo after-empty-42\r\n".as_slice());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_marker = false;
+    while Instant::now() < deadline {
+        {
+            let term = session.term.lock();
+            let text = term.bounds_to_string(
+                terminal_core::alacritty_terminal::index::Point::new(Line(0), Column(0)),
+                terminal_core::alacritty_terminal::index::Point::new(Line(23), Column(79)),
+            );
+            if text.contains("after-empty-42") {
+                saw_marker = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(session);
+    assert!(saw_marker, "0-byte Session::write wedged subsequent terminal input");
+}

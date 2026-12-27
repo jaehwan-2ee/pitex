@@ -116,15 +116,22 @@ pub unsafe extern "C" fn ibus_input_context_process_key_event(
     keycode: u32,
     state: u32,
 ) -> glib::gboolean {
+    if context.is_null() {
+        return 0;
+    }
     let Some(original) = original() else {
         return 0;
     };
     if original.modern {
         return (original.call)(context, keyval, keycode, state);
     }
-    object::g_object_ref(context.cast());
     let connection = gio::g_dbus_proxy_get_connection(context);
-    let path = CStr::from_ptr(gio::g_dbus_proxy_get_object_path(context)).to_owned();
+    let raw_path = gio::g_dbus_proxy_get_object_path(context);
+    if connection.is_null() || raw_path.is_null() {
+        return (original.call)(context, keyval, keycode, state);
+    }
+    object::g_object_ref(context.cast());
+    let path = CStr::from_ptr(raw_path).to_owned();
     let owner = gio::g_dbus_proxy_get_name_owner(context);
     let sender = if owner.is_null() {
         None
@@ -236,6 +243,12 @@ mod tests {
                 message
             );
             object::g_object_unref(message.cast());
+        }
+    }
+    #[test]
+    fn null_context_returns_zero_without_crashing() {
+        unsafe {
+            assert_eq!(ibus_input_context_process_key_event(ptr::null_mut(), 65, 38, 0), 0);
         }
     }
 }

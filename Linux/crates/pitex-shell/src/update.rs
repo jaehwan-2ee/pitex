@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(any(unix, test))]
 use std::time::Duration;
 
 const USER_AGENT: &str = "pitex-update";
@@ -22,6 +23,8 @@ pub struct UpdateInfo {
     pub asset_name: String,
     /// Direct download URL for the chosen asset.
     pub asset_url: String,
+    /// Direct download URL for the release's `SHA256SUMS` asset.
+    pub checksums_url: String,
 }
 
 /// What `install` decided to do — the UI maps each variant to a toast.
@@ -64,18 +67,293 @@ pub(crate) fn curl(arguments: &[impl AsRef<std::ffi::OsStr>], timeout_secs: u64)
     Ok(output.stdout)
 }
 
+#[cfg(test)]
+thread_local! {
+    static ALLOW_FILE_URLS_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct AllowFileUrlsGuard(bool);
+
+#[cfg(test)]
+impl Drop for AllowFileUrlsGuard {
+    fn drop(&mut self) {
+        ALLOW_FILE_URLS_FOR_TEST.with(|flag| flag.set(self.0));
+    }
+}
+
+#[cfg(test)]
+fn allow_file_urls_for_test() -> AllowFileUrlsGuard {
+    let prev = ALLOW_FILE_URLS_FOR_TEST.with(|flag| flag.replace(true));
+    AllowFileUrlsGuard(prev)
+}
+
+/// Enforces `https://` for every updater network call (R14L-60). In unit tests
+/// only, an explicit RAII guard permits `file://` fixture URLs without ever
+/// allowing `http://` or other schemes.
+fn validate_update_url(url: &str) -> Result<&'static str, String> {
+    if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
+        return Err(format!("Refusing invalid update URL: {url}"));
+    }
+    if url.starts_with("https://") {
+        if url.chars().any(char::is_whitespace) {
+            return Err(format!("Refusing invalid update URL: {url}"));
+        }
+        return Ok("=https");
+    }
+    #[cfg(test)]
+    if ALLOW_FILE_URLS_FOR_TEST.with(|flag| flag.get()) && url.starts_with("file://") {
+        return Ok("=file");
+    }
+    Err(format!("Refusing non-HTTPS update URL: {url}"))
+}
+
+fn curl_https(
+    url: &str,
+    headers: &[&str],
+    output: Option<&Path>,
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    let proto = validate_update_url(url)?;
+    let mut arguments: Vec<std::ffi::OsString> = vec![
+        "-fsSL".into(),
+        "--proto".into(),
+        proto.into(),
+        "--proto-redir".into(),
+        proto.into(),
+    ];
+    for header in headers {
+        arguments.push("-H".into());
+        arguments.push((*header).into());
+    }
+    if let Some(path) = output {
+        arguments.push("-o".into());
+        arguments.push(path.as_os_str().to_os_string());
+    }
+    arguments.push("--".into());
+    arguments.push(url.into());
+    curl(&arguments, timeout_secs)
+}
+
+/// Ensures `name` is a single safe path component (no `/`, `\`, `:`, `..`,
+/// NUL, or control characters) so `request.join(&name)` can never escape the
+/// download directory (R14L-60).
+fn is_safe_asset_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
+fn matches_release_asset(name: &str, tag: &str, nightly: bool, suffix: &str) -> bool {
+    if !is_safe_asset_name(name) {
+        return false;
+    }
+    if nightly {
+        name == format!("Pitex-Nightly-{tag}-{suffix}")
+    } else {
+        let without_v = tag.strip_prefix('v').unwrap_or(tag);
+        name == format!("Pitex-{tag}-{suffix}")
+            || (without_v != tag && name == format!("Pitex-{without_v}-{suffix}"))
+    }
+}
+
+/// Minimal streaming FIPS 180-4 SHA-256 so `update.rs` stays dependency-free
+/// for both `pitex-shell` and `Tools/Native/src/bin/check-updates.rs`.
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                Self::compress(&mut self.state, &block);
+                self.buffer_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(64);
+        for chunk in &mut chunks {
+            let block: &[u8; 64] = chunk.try_into().expect("64-byte chunk");
+            Self::compress(&mut self.state, block);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buffer[..rem.len()].copy_from_slice(rem);
+            self.buffer_len = rem.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buffer[self.buffer_len] = 0x80;
+        self.buffer_len += 1;
+        if self.buffer_len > 56 {
+            self.buffer[self.buffer_len..].fill(0);
+            let block = self.buffer;
+            Self::compress(&mut self.state, &block);
+            self.buffer_len = 0;
+        }
+        self.buffer[self.buffer_len..56].fill(0);
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffer;
+        Self::compress(&mut self.state, &block);
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{word:08x}");
+        }
+        hex
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Could not read downloaded update: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|e| format!("Could not hash downloaded update: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+fn expected_sha256_from_sums(sums: &str, asset_name: &str) -> Result<String, String> {
+    let mut found: Option<String> = None;
+    for raw_line in sums.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let bytes = line.as_bytes();
+        // GNU sha256sum / BSD shasum format: "<64-hex>  <name>" or "<64-hex> *<name>"
+        if bytes.len() < 67 || !bytes[..64].iter().all(u8::is_ascii_hexdigit) {
+            continue;
+        }
+        let (digest, rest) = line.split_at(64);
+        let Some(after_space) = rest.strip_prefix(' ') else {
+            continue;
+        };
+        let Some(file_field) = after_space
+            .strip_prefix(' ')
+            .or_else(|| after_space.strip_prefix('*'))
+        else {
+            continue;
+        };
+        let entry_name = file_field.strip_prefix("./").unwrap_or(file_field);
+        if entry_name == asset_name {
+            let normalized = digest.to_ascii_lowercase();
+            if let Some(prev) = &found {
+                if prev != &normalized {
+                    return Err(format!("Conflicting SHA256SUMS entries for {asset_name}."));
+                }
+            } else {
+                found = Some(normalized);
+            }
+        }
+    }
+    found.ok_or_else(|| format!("SHA256SUMS does not contain a checksum for {asset_name}."))
+}
+
 /// `GET` the latest release and pick this platform's asset. Runs the same
 /// `releases/latest` lookup on every OS; only the asset filter differs.
 fn latest_release() -> Result<UpdateInfo, String> {
-    let body = curl(
-        &[
-            "-fsSL",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            &format!("User-Agent: {USER_AGENT}"),
-            crate::identity::current().release_api,
-        ],
+    let user_agent = format!("User-Agent: {USER_AGENT}");
+    let body = curl_https(
+        crate::identity::current().release_api,
+        &["Accept: application/vnd.github+json", &user_agent],
+        None,
         20,
     )?;
     let json: serde_json::Value =
@@ -96,15 +374,10 @@ fn latest_release() -> Result<UpdateInfo, String> {
                 asset.get("browser_download_url")?.as_str().map(String::from)
             })
             .ok_or_else(|| "No nightly manifest in the release.".to_string())?;
-        let manifest = curl(
-            &[
-                "-fsSL",
-                "-H",
-                "Accept: application/json",
-                "-H",
-                &format!("User-Agent: {USER_AGENT}"),
-                &manifest_url,
-            ],
+        let manifest = curl_https(
+            &manifest_url,
+            &["Accept: application/json", &user_agent],
+            None,
             20,
         )?;
         let manifest_json: serde_json::Value =
@@ -129,6 +402,18 @@ fn select_asset(
     nightly: bool,
     suffixes: &[&str],
 ) -> Result<UpdateInfo, String> {
+    let checksums_url = assets
+        .iter()
+        .find_map(|asset| {
+            let name = asset.get("name")?.as_str()?;
+            if name != "SHA256SUMS" {
+                return None;
+            }
+            let url = asset.get("browser_download_url")?.as_str()?;
+            validate_update_url(url).ok()?;
+            Some(url.to_string())
+        })
+        .ok_or_else(|| format!("No valid SHA256SUMS asset in release {tag}."))?;
     // Preferred asset first — e.g. Windows favors the setup.exe installer
     // and only falls back to the portable zip if a release lacks one.
     let asset = suffixes
@@ -136,10 +421,11 @@ fn select_asset(
         .find_map(|suffix| {
             assets.iter().find_map(|asset| {
                 let name = asset.get("name")?.as_str()?;
-                if !name.ends_with(suffix) || nightly && name != format!("Pitex-Nightly-{tag}-{suffix}") {
+                if !matches_release_asset(name, &tag, nightly, suffix) {
                     return None;
                 }
                 let url = asset.get("browser_download_url")?.as_str()?;
+                validate_update_url(url).ok()?;
                 Some((name.to_string(), url.to_string()))
             })
         })
@@ -148,6 +434,7 @@ fn select_asset(
         tag,
         asset_name: asset.0,
         asset_url: asset.1,
+        checksums_url,
     })
 }
 
@@ -273,7 +560,13 @@ fn claim_install(root: &Path) -> Result<(), String> {
 }
 
 fn release_install() {
-    CLAIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(file) = CLAIM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        document_session_core::unlock_file(file);
+    }
 }
 
 /// Set while an install command waits or runs in a terminal window.
@@ -286,16 +579,17 @@ const IN_TERMINAL_MESSAGE: &str = "The update is already being installed in a te
 /// therefore does not release the shared claim while the terminal is still
 /// running or waiting at `sudo` (R6B-35).
 #[cfg(all(unix, not(target_os = "macos")))]
-fn terminal_command_holding(ready_lock: &Path, shared_lock: &Path, command: &str) -> String {
+fn terminal_command_holding(ready_lock: &Path, shared_lock: &Path, staging: &Path, command: &str) -> String {
     let inner = format!(
         "flock {} sh -c {}",
         shell_quote(&shared_lock.to_string_lossy()),
         shell_quote(command),
     );
     format!(
-        "flock {} sh -c {}",
+        "flock {} sh -c {} || rm -rf -- {}",
         shell_quote(&ready_lock.to_string_lossy()),
         shell_quote(&inner),
+        shell_quote(&staging.to_string_lossy()),
     )
 }
 
@@ -303,21 +597,49 @@ fn terminal_command_holding(ready_lock: &Path, shared_lock: &Path, command: &str
 /// hand off `CLAIM` by releasing this process's fd so the terminal's inner
 /// `flock` immediately owns `updates/install.lock` independently of this
 /// window. Keep `IN_TERMINAL` set until the terminal exits and drops
-/// `ready_lock` (R6B-35).
+/// `ready_lock` (R6B-35). If `ready_lock` is never acquired before `start`
+/// expires, remove `staging` so `/tmp/pitex-update-*` is not leaked (R14L-64).
 #[cfg(all(unix, not(target_os = "macos")))]
-fn hold_claim_for_terminal(ready_lock: PathBuf, start: Duration, poll: Duration) {
+fn hold_claim_for_terminal(ready_lock: PathBuf, staging: PathBuf, start: Duration, poll: Duration) {
     IN_TERMINAL.store(true, std::sync::atomic::Ordering::Release);
     std::thread::spawn(move || {
         let held = || matches!(document_session_core::try_lock_file(&ready_lock, true), Ok(None));
         let deadline = std::time::Instant::now() + start;
-        while !held() && std::time::Instant::now() < deadline {
+        let mut acquired = false;
+        while std::time::Instant::now() < deadline {
+            if !staging.exists() {
+                acquired = true;
+                break;
+            }
+            if held() {
+                acquired = true;
+                break;
+            }
             std::thread::sleep(poll);
+        }
+        if !acquired && staging.exists() {
+            match document_session_core::try_lock_file(&ready_lock, true) {
+                Ok(Some(_guard)) => {
+                    let _ = std::fs::remove_dir_all(&staging);
+                }
+                Ok(None) => {
+                    acquired = true;
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_dir_all(&staging);
+                }
+            }
         }
         // Transfer the shared `install.lock` to the terminal (or release it if
         // the terminal never started within `start`).
         release_install();
-        while held() {
-            std::thread::sleep(poll);
+        if acquired {
+            while staging.exists() && held() {
+                std::thread::sleep(poll);
+            }
+            if staging.exists() {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
         }
         IN_TERMINAL.store(false, std::sync::atomic::Ordering::Release);
     });
@@ -363,19 +685,42 @@ fn keeps_download(outcome: &Result<InstallOutcome, String>) -> bool {
 }
 
 /// Download into a fresh `<root>/<uuid>/` directory; the file name is kept
-/// so installers see the versioned name. A failed download removes its
-/// own directory and nothing else.
+/// so installers see the versioned name. Verifies the downloaded file's
+/// SHA-256 digest against the release's `SHA256SUMS` before returning (R14L-60).
+/// A failed download or checksum mismatch removes its own directory and nothing else.
 fn download_into(root: &Path, info: &UpdateInfo) -> Result<PathBuf, String> {
+    if !is_safe_asset_name(&info.asset_name) {
+        return Err(format!("Refusing unsafe update asset name: {}", info.asset_name));
+    }
+    validate_update_url(&info.asset_url)?;
+    validate_update_url(&info.checksums_url)?;
+    let user_agent = format!("User-Agent: {USER_AGENT}");
+    let sums_bytes = curl_https(&info.checksums_url, &[&user_agent], None, 20)?;
+    let sums_text = std::str::from_utf8(&sums_bytes)
+        .map_err(|_| "SHA256SUMS is not valid UTF-8.".to_string())?;
+    let expected = expected_sha256_from_sums(sums_text, &info.asset_name)?;
     let request = root.join(crate::model::uuid_v4());
     std::fs::create_dir_all(&request).map_err(|e| e.to_string())?;
     let path = request.join(&info.asset_name);
     // The native path: a lossy one would write somewhere `install` never reads.
-    let arguments: [&std::ffi::OsStr; 4] = ["-fSL".as_ref(), "-o".as_ref(), path.as_os_str(), info.asset_url.as_ref()];
-    if let Err(error) = curl(&arguments, 600) {
+    if let Err(error) = curl_https(&info.asset_url, &[&user_agent], Some(&path), 600) {
         let _ = std::fs::remove_dir_all(&request);
         return Err(error);
     }
-    Ok(path)
+    match sha256_file_hex(&path) {
+        Ok(actual) if actual == expected => Ok(path),
+        Ok(actual) => {
+            let _ = std::fs::remove_dir_all(&request);
+            Err(format!(
+                "Update checksum mismatch for {}: expected {expected}, got {actual}.",
+                info.asset_name
+            ))
+        }
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&request);
+            Err(error)
+        }
+    }
 }
 
 fn download_directory() -> Result<PathBuf, String> {
@@ -446,8 +791,8 @@ fn install_impl(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, 
         .map(|root| root.join("install.lock"))
         .unwrap_or_else(|_| staging.join("install.lock"));
     let command = format!("sudo apt install -y {}; rm -rf -- {}", shell_quote(&deb), shell_quote(&staging.to_string_lossy()));
-    if crate::compat::run_in_external_terminal(&terminal_command_holding(&ready_lock, &shared_lock, &command), None) {
-        hold_claim_for_terminal(ready_lock, Duration::from_secs(60), Duration::from_millis(50));
+    if crate::compat::run_in_external_terminal(&terminal_command_holding(&ready_lock, &shared_lock, &staging, &command), None) {
+        hold_claim_for_terminal(ready_lock, staging, Duration::from_secs(60), Duration::from_millis(50));
         return Ok(InstallOutcome::HandedToTerminal);
     }
     reveal(&staged);
@@ -489,11 +834,25 @@ fn other_pids_from_tasklist_csv(csv: &str, exe_name: &str, self_pid: u32) -> Vec
     others
 }
 
+#[cfg(any(windows, test))]
+fn resolve_windows_system32_tool_from(system_root: Option<&std::ffi::OsStr>, tool: &str) -> PathBuf {
+    let root = system_root
+        .filter(|r| !r.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(tool)
+}
+
+#[cfg(windows)]
+fn resolve_windows_system32_tool(tool: &str) -> PathBuf {
+    resolve_windows_system32_tool_from(std::env::var_os("SystemRoot").as_deref(), tool)
+}
+
 #[cfg(windows)]
 fn ensure_no_other_windows_open() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let exe_name = crate::identity::current().windows_exe_name;
-    let output = Command::new("tasklist")
+    let output = Command::new(resolve_windows_system32_tool("tasklist.exe"))
         .args(["/FI", &format!("IMAGENAME eq {exe_name}"), "/FO", "CSV", "/NH"])
         .stdin(std::process::Stdio::null())
         .creation_flags(0x0800_0000)
@@ -509,17 +868,12 @@ fn ensure_no_other_windows_open() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn resolve_windows_powershell() -> Option<PathBuf> {
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join("powershell.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Some(root) = std::env::var_os("SystemRoot") {
+#[cfg(any(windows, test))]
+fn resolve_windows_powershell_from(
+    system_root: Option<&std::ffi::OsStr>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(root) = system_root.filter(|r| !r.is_empty()) {
         let candidate = PathBuf::from(root)
             .join("System32")
             .join("WindowsPowerShell")
@@ -529,7 +883,23 @@ fn resolve_windows_powershell() -> Option<PathBuf> {
             return Some(candidate);
         }
     }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths).filter(|dir| dir.is_absolute()) {
+            let candidate = dir.join("powershell.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
     None
+}
+
+#[cfg(windows)]
+fn resolve_windows_powershell() -> Option<PathBuf> {
+    resolve_windows_powershell_from(
+        std::env::var_os("SystemRoot").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
 }
 
 #[cfg(windows)]
@@ -604,31 +974,33 @@ fn install_zip(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, S
         .ok_or_else(|| "The download path is invalid.".to_string())?;
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
     // bsdtar (System32, Win10 1803+) reads zips natively; Expand-Archive is
-    // the guaranteed fallback. Both are console tools — no window.
-    let mut untar = Command::new("tar");
+    // the guaranteed fallback. Both are resolved explicitly from System32 so
+    // GNU tar on PATH or missing WindowsPowerShell on PATH cannot break extraction (R14W-31).
+    let mut untar = Command::new(resolve_windows_system32_tool("tar.exe"));
     untar
         .args(["-xf", &downloaded.to_string_lossy()])
         .current_dir(&staging)
-        .stdin(std::process::Stdio::null())
-        .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut expand = Command::new("powershell");
-    expand
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                "Expand-Archive -Force -LiteralPath {} -DestinationPath {}",
-                powershell_quote(&downloaded.to_string_lossy()),
-                powershell_quote(&staging.to_string_lossy())
-            ),
-        ])
         .stdin(std::process::Stdio::null())
         .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let extracted = untar
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
-        || expand.status().map(|s| s.success()).unwrap_or(false);
+        || resolve_windows_powershell().is_some_and(|powershell| {
+            Command::new(powershell)
+                .env("PITEX_UPDATE_ZIP", downloaded)
+                .env("PITEX_UPDATE_DEST", &staging)
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "Expand-Archive -Force -LiteralPath $env:PITEX_UPDATE_ZIP -DestinationPath $env:PITEX_UPDATE_DEST",
+                ])
+                .stdin(std::process::Stdio::null())
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        });
     if !extracted || !staging.join(crate::identity::current().windows_zip_root).is_dir() {
         return Err(format!("Could not extract {}", info.asset_name));
     }
@@ -692,9 +1064,22 @@ fn windows_bundle_script(install_root: &Path, bundle: &Path) -> String {
     )
 }
 
+/// Escapes `value` as a PowerShell single-quoted string literal, doubling all
+/// five single-quote characters recognized by PowerShell (`CharTraits.IsSingleQuote`, R14W-10).
+/// Kept self-contained so `Tools/Native/src/bin/check-updates.rs` can compile
+/// `update.rs` without pulling in `remote-core`.
 #[cfg(any(windows, test))]
 fn powershell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for c in value.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 /// `request` is the download's own directory; the helper removes it once
@@ -724,7 +1109,7 @@ try {{
     }}
     exit 1
 }}
-Remove-Item -LiteralPath $PSCommandPath
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath {request} -Recurse -Force -ErrorAction SilentlyContinue
 "#,
         executable = powershell_quote(&executable.to_string_lossy()),
@@ -970,12 +1355,23 @@ mod tests {
 
     #[test]
     fn nightly_download_uses_the_manifest_version_during_publication() {
-        let assets = ["old", "new"].map(|tag| serde_json::json!({
-            "name": format!("Pitex-Nightly-{tag}-windows-amd64.zip"), "browser_download_url": tag
+        let mut assets: Vec<serde_json::Value> = ["old", "new"]
+            .into_iter()
+            .map(|tag| {
+                serde_json::json!({
+                    "name": format!("Pitex-Nightly-{tag}-windows-amd64.zip"),
+                    "browser_download_url": format!("https://example.invalid/{tag}.zip")
+                })
+            })
+            .collect();
+        assets.push(serde_json::json!({
+            "name": "SHA256SUMS",
+            "browser_download_url": "https://example.invalid/SHA256SUMS"
         }));
         for tag in ["new", "old"] {
             let selected = select_asset(&assets, tag.into(), true, &["windows-amd64.zip"]).unwrap();
-            assert_eq!(selected.asset_url, tag);
+            assert_eq!(selected.asset_url, format!("https://example.invalid/{tag}.zip"));
+            assert_eq!(selected.checksums_url, "https://example.invalid/SHA256SUMS");
         }
         assert!(select_asset(&assets, "other".into(), true, &["windows-amd64.zip"]).is_err());
     }
@@ -1084,7 +1480,12 @@ mod tests {
         std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::env::set_var("PATH", &root);
         std::env::set_var("TMPDIR", &root);
-        let info = UpdateInfo { tag: "v1.1.4".into(), asset_name: "update.deb".into(), asset_url: String::new() };
+        let info = UpdateInfo {
+            tag: "v1.1.4".into(),
+            asset_name: "Pitex-v1.1.4-ubuntu24.04-amd64.deb".into(),
+            asset_url: String::new(),
+            checksums_url: String::new(),
+        };
         for (version, succeeds) in [("install ok installed 1.1.3-1", false), ("install ok installed 1.1.4-1", true), ("deinstall ok config-files 1.1.4-1", false)] {
             write_script(&query, &format!("#!/bin/sh\nprintf '%s' '{version}'\n"));
             let result = install(&package, &info);
@@ -1138,8 +1539,21 @@ mod tests {
         stand_in("sudo", &format!("touch {}; while [ ! -e {} ]; do sleep 0.05; done", shell_quote(&started.to_string_lossy()), shell_quote(&go.to_string_lossy())));
         std::env::set_var("PATH", std::env::join_paths(std::iter::once(root.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap());
         std::env::set_var("XDG_CACHE_HOME", root.join("cache"));
-        std::fs::write(root.join("asset.deb"), "package").unwrap();
-        let info = UpdateInfo { tag: "v9.0.0".into(), asset_name: "update.deb".into(), asset_url: format!("file://{}", root.join("asset.deb").display()) };
+        let asset_path = root.join("asset.deb");
+        std::fs::write(&asset_path, "package").unwrap();
+        let sums_path = root.join("SHA256SUMS");
+        std::fs::write(
+            &sums_path,
+            format!("{}  Pitex-v9.0.0-ubuntu24.04-amd64.deb\n", sha256_file_hex(&asset_path).unwrap()),
+        )
+        .unwrap();
+        let _allow_file = allow_file_urls_for_test();
+        let info = UpdateInfo {
+            tag: "v9.0.0".into(),
+            asset_name: "Pitex-v9.0.0-ubuntu24.04-amd64.deb".into(),
+            asset_url: format!("file://{}", asset_path.display()),
+            checksums_url: format!("file://{}", sums_path.display()),
+        };
         let wait = |label: &str, done: &dyn Fn() -> bool| {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while !done() {
@@ -1273,14 +1687,22 @@ mod tests {
     /// directory, removes only that, and leaves the first file intact.
     #[test]
     fn downloads_of_one_asset_never_share_a_path() {
+        let _allow_file = allow_file_urls_for_test();
         let root = scratch("download");
         let source = root.join("asset.bin");
         std::fs::write(&source, "COMPLETE").unwrap();
+        let sums = root.join("SHA256SUMS");
+        std::fs::write(
+            &sums,
+            format!("{}  Pitex-v9.0.0-ubuntu24.04-amd64.deb\n", sha256_file_hex(&source).unwrap()),
+        )
+        .unwrap();
         let updates = root.join("updates");
         let good = UpdateInfo {
             tag: "v9.0.0".into(),
             asset_name: "Pitex-v9.0.0-ubuntu24.04-amd64.deb".into(),
             asset_url: format!("file://{}", source.display()),
+            checksums_url: format!("file://{}", sums.display()),
         };
         let first = download_into(&updates, &good).unwrap();
         let broken = UpdateInfo { asset_url: format!("file://{}", root.join("missing").display()), ..good.clone() };
@@ -1304,7 +1726,12 @@ mod tests {
     fn concurrent_install_is_refused() {
         let _serial = test_serial();
         let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let info = UpdateInfo { tag: "v9.0.0".into(), asset_name: "x.deb".into(), asset_url: "file:///nonexistent".into() };
+        let info = UpdateInfo {
+            tag: "v9.0.0".into(),
+            asset_name: "Pitex-v9.0.0-ubuntu24.04-amd64.deb".into(),
+            asset_url: "https://example.invalid/x.deb".into(),
+            checksums_url: "https://example.invalid/SHA256SUMS".into(),
+        };
         assert!(download_and_install(&info).unwrap_err().contains("already"));
     }
 
@@ -1409,7 +1836,12 @@ mod tests {
     fn an_automatic_update_is_tried_once_per_release() {
         let root = scratch("once");
         let marker = marker_for_install(&root, &root, "stable").unwrap();
-        let release = |tag: &str| UpdateInfo { tag: tag.into(), asset_name: "x.zip".into(), asset_url: String::new() };
+        let release = |tag: &str| UpdateInfo {
+            tag: tag.into(),
+            asset_name: format!("Pitex-{tag}-windows-amd64.zip"),
+            asset_url: String::new(),
+            checksums_url: String::new(),
+        };
         assert!(install_once(release("v9.0.0"), &marker, |_| Err("offline".into())).is_err());
         let revealed = install_once(release("v9.0.0"), &marker, |_| Ok(InstallOutcome::ManualFallback)).unwrap();
         assert_eq!(revealed.unwrap().1, InstallOutcome::ManualFallback);
@@ -1544,11 +1976,14 @@ mod tests {
             return;
         }
         if std::env::var("PITEX_R6B35_CHILD").as_deref() == Ok("1") {
+            let _allow_file = allow_file_urls_for_test();
             let asset = PathBuf::from(std::env::var("PITEX_R6B35_ASSET").unwrap());
+            let sums = PathBuf::from(std::env::var("PITEX_R6B35_SUMS").unwrap());
             let info = UpdateInfo {
                 tag: "v9.0.0".into(),
-                asset_name: "update.deb".into(),
+                asset_name: "Pitex-v9.0.0-ubuntu24.04-amd64.deb".into(),
                 asset_url: format!("file://{}", asset.display()),
+                checksums_url: format!("file://{}", sums.display()),
             };
             assert!(matches!(download_and_install(&info), Ok(InstallOutcome::HandedToTerminal)));
             let started = PathBuf::from(std::env::var("PITEX_R6B35_STARTED").unwrap());
@@ -1587,6 +2022,12 @@ mod tests {
         );
         let asset = root.join("asset.deb");
         std::fs::write(&asset, "package").unwrap();
+        let sums = root.join("SHA256SUMS");
+        std::fs::write(
+            &sums,
+            format!("{}  Pitex-v9.0.0-ubuntu24.04-amd64.deb\n", sha256_file_hex(&asset).unwrap()),
+        )
+        .unwrap();
         let cache = root.join("cache");
         let new_path = std::env::join_paths(
             std::iter::once(root.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -1598,6 +2039,7 @@ mod tests {
             .args(["--exact", "update::tests::closing_first_window_keeps_terminal_install_claim", "--nocapture"])
             .env("PITEX_R6B35_CHILD", "1")
             .env("PITEX_R6B35_ASSET", &asset)
+            .env("PITEX_R6B35_SUMS", &sums)
             .env("PITEX_R6B35_STARTED", &started)
             .env("PATH", &new_path)
             .env("XDG_CACHE_HOME", &cache)
@@ -1639,5 +2081,445 @@ mod tests {
         assert!(version_newer("1.0.1-nightly.202610061800", "1.0.0"));
         assert!(version_newer("1.0.1-nightly.202610061800", "1.0.1"));
         assert!(!version_newer("1.0.0-nightly.202610061800", "1.0.1"));
+    }
+
+    #[test]
+    fn r14_sha256_matches_fips_vectors() {
+        let hash = |data: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(data);
+            h.finalize_hex()
+        };
+        assert_eq!(
+            hash(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hash(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hash(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        let million = vec![b'a'; 1_000_000];
+        assert_eq!(
+            hash(&million),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn r14_select_asset_validates_name_https_and_sha256sums() {
+        let sums = serde_json::json!({
+            "name": "SHA256SUMS",
+            "browser_download_url": "https://github.com/org/repo/releases/download/v1.2.18/SHA256SUMS"
+        });
+        // Stable accepts Pitex-<tag>-<suffix> and Pitex-<tag_without_v>-<suffix>.
+        let stable_v = [
+            serde_json::json!({
+                "name": "Pitex-v1.2.18-ubuntu24.04-amd64.deb",
+                "browser_download_url": "https://github.com/org/repo/releases/download/v1.2.18/Pitex-v1.2.18-ubuntu24.04-amd64.deb"
+            }),
+            sums.clone(),
+        ];
+        assert_eq!(
+            select_asset(&stable_v, "v1.2.18".into(), false, &["ubuntu24.04-amd64.deb"])
+                .unwrap()
+                .asset_name,
+            "Pitex-v1.2.18-ubuntu24.04-amd64.deb"
+        );
+        let stable_no_v = [
+            serde_json::json!({
+                "name": "Pitex-1.2.18-windows-amd64.zip",
+                "browser_download_url": "https://github.com/org/repo/releases/download/v1.2.18/Pitex-1.2.18-windows-amd64.zip"
+            }),
+            sums.clone(),
+        ];
+        assert_eq!(
+            select_asset(&stable_no_v, "v1.2.18".into(), false, &["windows-amd64.zip"])
+                .unwrap()
+                .asset_name,
+            "Pitex-1.2.18-windows-amd64.zip"
+        );
+        // Missing SHA256SUMS is rejected.
+        assert!(select_asset(&stable_v[..1], "v1.2.18".into(), false, &["ubuntu24.04-amd64.deb"]).is_err());
+        // Non-HTTPS URLs are rejected.
+        let http_asset = [
+            serde_json::json!({
+                "name": "Pitex-v1.2.18-ubuntu24.04-amd64.deb",
+                "browser_download_url": "http://example.invalid/Pitex-v1.2.18-ubuntu24.04-amd64.deb"
+            }),
+            sums.clone(),
+        ];
+        assert!(select_asset(&http_asset, "v1.2.18".into(), false, &["ubuntu24.04-amd64.deb"]).is_err());
+        // Path traversal / wrong prefix / control characters in asset_name are rejected.
+        for bad_name in [
+            "../Pitex-v1.2.18-ubuntu24.04-amd64.deb",
+            "sub/Pitex-v1.2.18-ubuntu24.04-amd64.deb",
+            r"sub\Pitex-v1.2.18-ubuntu24.04-amd64.deb",
+            "Evil-v1.2.18-ubuntu24.04-amd64.deb",
+            "Pitex-v1.2.18-ubuntu24.04-amd64.deb\n",
+            "Pitex-v1.2.18-ubuntu24.04-amd64.deb\0",
+        ] {
+            let bad = [
+                serde_json::json!({
+                    "name": bad_name,
+                    "browser_download_url": "https://example.invalid/pkg.deb"
+                }),
+                sums.clone(),
+            ];
+            assert!(
+                select_asset(&bad, "v1.2.18".into(), false, &["ubuntu24.04-amd64.deb"]).is_err(),
+                "must reject asset_name={bad_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r14_download_into_rejects_bad_urls_traversal_and_checksum_mismatch() {
+        let root = scratch("r14-sec");
+        let updates = root.join("updates");
+
+        // Without the test-only file:// override, file:// and http:// and flag-like URLs are refused.
+        for bad_url in [
+            "http://example.invalid/pkg.deb",
+            "file:///etc/passwd",
+            "-K/tmp/evil.cfg",
+            "https://example.invalid/has space.deb",
+        ] {
+            let info = UpdateInfo {
+                tag: "v9.0.0".into(),
+                asset_name: "Pitex-v9.0.0-ubuntu24.04-amd64.deb".into(),
+                asset_url: bad_url.into(),
+                checksums_url: "https://example.invalid/SHA256SUMS".into(),
+            };
+            assert!(download_into(&updates, &info).is_err(), "must reject url={bad_url:?}");
+        }
+
+        // Unsafe asset_name (including absolute path escape) is rejected before downloading.
+        let escaped = root.join("ESCAPED.deb");
+        for bad_name in [
+            escaped.to_string_lossy().into_owned(),
+            "../escape.deb".into(),
+            r"C:\escape.deb".into(),
+            "bad\x07.deb".into(),
+        ] {
+            let info = UpdateInfo {
+                tag: "v9.0.0".into(),
+                asset_name: bad_name.clone(),
+                asset_url: "https://example.invalid/pkg.deb".into(),
+                checksums_url: "https://example.invalid/SHA256SUMS".into(),
+            };
+            assert!(download_into(&updates, &info).is_err(), "must reject asset_name={bad_name:?}");
+        }
+        assert!(!escaped.exists());
+
+        // Checksum verification rejects tampered bytes, missing entries, and conflicting sums,
+        // and cleans up the request directory on failure.
+        let _allow_file = allow_file_urls_for_test();
+        let payload = root.join("payload.deb");
+        std::fs::write(&payload, b"real package payload").unwrap();
+        let good_hash = sha256_file_hex(&payload).unwrap();
+        let wrong_hash = "0".repeat(64);
+
+        let bad_sums = root.join("SHA256SUMS.bad");
+        std::fs::write(&bad_sums, format!("{wrong_hash}  Pitex-v9.0.0-ubuntu24.04-amd64.deb\n")).unwrap();
+        let info_mismatch = UpdateInfo {
+            tag: "v9.0.0".into(),
+            asset_name: "Pitex-v9.0.0-ubuntu24.04-amd64.deb".into(),
+            asset_url: format!("file://{}", payload.display()),
+            checksums_url: format!("file://{}", bad_sums.display()),
+        };
+        let err = download_into(&updates, &info_mismatch).unwrap_err();
+        assert!(err.contains("checksum mismatch"), "{err}");
+        assert_eq!(std::fs::read_dir(&updates).unwrap().count(), 0, "tampered download must be deleted");
+
+        let missing_sums = root.join("SHA256SUMS.missing");
+        std::fs::write(&missing_sums, format!("{good_hash}  Pitex-v9.0.0-other.deb\n")).unwrap();
+        let info_missing = UpdateInfo {
+            checksums_url: format!("file://{}", missing_sums.display()),
+            ..info_mismatch.clone()
+        };
+        assert!(download_into(&updates, &info_missing).unwrap_err().contains("SHA256SUMS"));
+
+        // Conflicting duplicate hashes are rejected; binary-mode `*` + `./` prefix succeeds.
+        assert!(expected_sha256_from_sums(
+            &format!("{good_hash}  a.deb\n{wrong_hash}  a.deb\n"),
+            "a.deb"
+        ).is_err());
+        assert_eq!(
+            expected_sha256_from_sums(&format!("{good_hash} *./a.deb\r\n"), "a.deb").unwrap(),
+            good_hash
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14_curl_https_passes_proto_flags_and_double_dash() {
+        // Isolate PATH mutation in a child process so sibling test threads keep real `curl`.
+        if std::env::var("PITEX_R14_CURL_ARGV_CHILD").as_deref() != Ok("1") {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update::tests::r14_curl_https_passes_proto_flags_and_double_dash",
+                    "--nocapture",
+                ])
+                .env("PITEX_R14_CURL_ARGV_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "isolated curl argv test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("r14-curl-argv");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.join("argv.txt");
+        let fake_curl = bin.join("curl");
+        let tmp = bin.join("curl.tmp");
+        std::fs::write(
+            &tmp,
+            format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > {}\nexit 0\n", shell_quote(&log.to_string_lossy())),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, &fake_curl).unwrap();
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        std::env::set_var("PATH", &bin);
+
+        curl_https("https://example.invalid/release.deb", &["User-Agent: test"], None, 15).unwrap();
+        let argv: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        let proto = argv.windows(2).any(|w| w[0] == "--proto" && w[1] == "=https");
+        let redir = argv.windows(2).any(|w| w[0] == "--proto-redir" && w[1] == "=https");
+        let end_of_opts = argv.windows(2).any(|w| w[0] == "--" && w[1] == "https://example.invalid/release.deb");
+        assert!(proto && redir && end_of_opts, "missing HTTPS/-- flags in curl argv: {argv:?}");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn r14_fast_failing_terminal_does_not_hold_claim_or_in_terminal() {
+        if env!("CARGO_PKG_NAME") != "pitex-shell" {
+            return;
+        }
+        if std::env::var("PITEX_R14_FAIL_TERM_CHILD").as_deref() != Ok("1") {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update::tests::r14_fast_failing_terminal_does_not_hold_claim_or_in_terminal",
+                    "--nocapture",
+                ])
+                .env("PITEX_R14_FAIL_TERM_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "isolated failing terminal test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("r14-fail-term");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stand_in = |name: &str, body: &str| {
+            let path = bin.join(name);
+            let tmp = bin.join(format!("{name}.tmp"));
+            std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+        };
+        let revealed = root.join("revealed");
+        stand_in("pkexec", "exit 1");
+        stand_in("kgx", "exit 1");
+        stand_in("gnome-terminal", "exit 1");
+        stand_in("konsole", "exit 1");
+        stand_in("xterm", "exit 1");
+        stand_in("xdg-open", &format!("printf '%s' \"$1\" > {}", shell_quote(&revealed.to_string_lossy())));
+        // Keep real curl accessible via symlink in `bin` so PATH can be isolated to `bin` only.
+        let real_curl = std::env::var_os("PATH")
+            .and_then(|p| std::env::split_paths(&p).map(|d| d.join("curl")).find(|f| f.is_file()));
+        let Some(real_curl) = real_curl else {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+        std::os::unix::fs::symlink(real_curl, bin.join("curl")).unwrap();
+        std::env::set_var("PATH", &bin);
+        std::env::set_var("XDG_CACHE_HOME", root.join("cache"));
+
+        let asset = root.join("asset.deb");
+        std::fs::write(&asset, b"deb-bytes").unwrap();
+        let sums = root.join("SHA256SUMS");
+        std::fs::write(
+            &sums,
+            format!("{}  Pitex-v9.0.0-ubuntu24.04-amd64.deb\n", sha256_file_hex(&asset).unwrap()),
+        )
+        .unwrap();
+        let _allow = allow_file_urls_for_test();
+        let info = UpdateInfo {
+            tag: "v9.0.0".into(),
+            asset_name: "Pitex-v9.0.0-ubuntu24.04-amd64.deb".into(),
+            asset_url: format!("file://{}", asset.display()),
+            checksums_url: format!("file://{}", sums.display()),
+        };
+        let outcome = download_and_install(&info).unwrap();
+        assert_eq!(outcome, InstallOutcome::ManualFallback);
+        assert!(!IN_TERMINAL.load(std::sync::atomic::Ordering::Acquire));
+        let lock = download_directory().unwrap().join("install.lock");
+        assert!(document_session_core::try_lock_file(&lock, true).unwrap().is_some());
+        // Clean up the staged manual-fallback dir revealed to xdg-open.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !revealed.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Ok(staged_dir) = std::fs::read_to_string(&revealed) {
+            let p = PathBuf::from(staged_dir.trim());
+            if p.starts_with("/tmp") {
+                let _ = std::fs::remove_dir_all(p);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn r14_hold_claim_for_terminal_cleans_staging_and_releases_claim_on_timeout() {
+        let _serial = test_serial();
+        let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = scratch("r14-term-timeout");
+        let staging = root.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("pitex.deb"), b"staged deb").unwrap();
+        let ready_lock = staging.join("terminal.lock");
+
+        claim_install(&root).unwrap();
+        hold_claim_for_terminal(
+            ready_lock,
+            staging.clone(),
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while IN_TERMINAL.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "IN_TERMINAL stayed set after timeout");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!staging.exists(), "timed-out terminal staging dir was leaked: {}", staging.display());
+        assert!(
+            document_session_core::try_lock_file(&root.join("install.lock"), true)
+                .unwrap()
+                .is_some(),
+            "CLAIM must be released after terminal timeout"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn r14_win_powershell_quote_handles_smart_quotes_and_script_silences_self_remove() {
+        let quoted = powershell_quote("C:\\O'Brien\u{2018}\u{2019}\u{201A}\u{201B}\\pitex.exe");
+        assert_eq!(
+            quoted,
+            "'C:\\O''Brien\u{2018}\u{2018}\u{2019}\u{2019}\u{201A}\u{201A}\u{201B}\u{201B}\\pitex.exe'"
+        );
+        let script = windows_update_script(
+            42,
+            Path::new("C:\\O\u{2019}Brien\\bin\\pitex.exe"),
+            Path::new("C:\\Old\\bin\\pitex.exe"),
+            Path::new("C:\\cache\\req"),
+            "ACTION",
+        );
+        assert!(script.contains("'C:\\O\u{2019}\u{2019}Brien\\bin\\pitex.exe'"), "{script}");
+        assert!(
+            script.contains("Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue"),
+            "self-cleanup Remove-Item must silence transient locks:\n{script}"
+        );
+    }
+
+    #[test]
+    fn r14_win_resolves_system32_tools_and_prefers_system32_powershell() {
+        let root = scratch("r14-win-tools");
+        let sysroot = root.join("Windows");
+        let ps_dir = sysroot.join("System32").join("WindowsPowerShell").join("v1.0");
+        let planted_dir = root.join("Downloads");
+        std::fs::create_dir_all(&ps_dir).unwrap();
+        std::fs::create_dir_all(&planted_dir).unwrap();
+        let sys_ps = ps_dir.join("powershell.exe");
+        std::fs::write(&sys_ps, b"").unwrap();
+        std::fs::write(planted_dir.join("powershell.exe"), b"").unwrap();
+
+        assert_eq!(
+            resolve_windows_system32_tool_from(Some(sysroot.as_os_str()), "tar.exe"),
+            sysroot.join("System32").join("tar.exe")
+        );
+        assert_eq!(
+            resolve_windows_system32_tool_from(Some(sysroot.as_os_str()), "tasklist.exe"),
+            sysroot.join("System32").join("tasklist.exe")
+        );
+        let path_env = std::env::join_paths([PathBuf::from("."), planted_dir.clone()]).unwrap();
+        assert_eq!(
+            resolve_windows_powershell_from(Some(sysroot.as_os_str()), Some(path_env.as_os_str())),
+            Some(sys_ps.clone()),
+            "System32 WindowsPowerShell must win over PATH entries"
+        );
+        // If System32 lacks powershell.exe, ignore relative PATH entries and use absolute ones.
+        std::fs::remove_file(&sys_ps).unwrap();
+        assert_eq!(
+            resolve_windows_powershell_from(Some(sysroot.as_os_str()), Some(path_env.as_os_str())),
+            Some(planted_dir.join("powershell.exe"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14_win_try_exit_for_update_runs_before_exit_teardown_before_exiting() {
+        if std::env::var("PITEX_R14W30_CHILD").as_deref() == Ok("1") {
+            let marker = PathBuf::from(std::env::var("PITEX_R14W30_MARKER").unwrap());
+            let request = PathBuf::from(std::env::var("PITEX_R14W30_REQ").unwrap());
+            let mut helper = Command::new("/bin/sh");
+            helper.args(["-c", "exit 0"]);
+            arm(helper, request, "v9.9.9");
+            let _ = try_exit_for_update(|| {
+                std::fs::write(&marker, b"teardown-ran").unwrap();
+            });
+            panic!("try_exit_for_update should have exited with 0");
+        }
+        let root = scratch("r14w30");
+        let marker = root.join("teardown.marker");
+        let request = root.join("req");
+        std::fs::create_dir_all(&request).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "update::tests::r14_win_try_exit_for_update_runs_before_exit_teardown_before_exiting", "--nocapture"])
+            .env("PITEX_R14W30_CHILD", "1")
+            .env("PITEX_R14W30_MARKER", &marker)
+            .env("PITEX_R14W30_REQ", &request)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "child failed: {:?}", output);
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "teardown-ran");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

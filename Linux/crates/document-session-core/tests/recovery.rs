@@ -208,3 +208,24 @@ fn a_draft_recorded_again_over_a_newer_baseline_is_rewritten() {
     drop(orphans);
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn recovered_buffer_url_joins_relative_components_with_native_separator() {
+    let root = PathBuf::from(if cfg!(windows) {
+        r"\\?\Volume{1234-5678}\"
+    } else {
+        "/projects/paper"
+    });
+    let file = ProjectFile {
+        document_id: StableDocumentID::new("intro").unwrap(),
+        path: NormalizedRelativePath::new("sections/intro.tex").unwrap(),
+    };
+    let nested = DocumentSession::new(&file, "saved".to_string(), None);
+    edit(&nested, "draft");
+    let buffer = RecoveredBuffer::of(&root, &nested.snapshot()).unwrap();
+    let expected = root.join("sections").join("intro.tex");
+    assert_eq!(buffer.url(), expected);
+    if cfg!(windows) {
+        assert!(!buffer.url().to_string_lossy().contains('/'));
+    }
+}

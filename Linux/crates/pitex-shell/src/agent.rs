@@ -329,32 +329,24 @@ impl PiToolchain {
             paths.push(home.join(rel).to_string_lossy().into_owned());
         }
         // Prefix env keys — the value is a prefix, the binaries live in bin/
-        // (except on Windows, where the npm prefix IS the shim directory).
+        // (except on Windows, where the npm/pnpm prefix IS the shim directory,
+        // while BUN_INSTALL places bun.exe under bin\).
         #[cfg(unix)]
-        let prefix_bin_keys: [&str; 4] = [
+        for key in [
             "BUN_INSTALL",
             "NPM_CONFIG_PREFIX",
             "npm_config_prefix",
             "HOMEBREW_PREFIX",
-        ];
-        #[cfg(windows)]
-        let prefix_bin_keys: [&str; 4] = [
-            "BUN_INSTALL",
-            "NPM_CONFIG_PREFIX",
-            "npm_config_prefix",
-            "PNPM_HOME",
-        ];
-        for key in prefix_bin_keys {
+        ] {
             if let Some(prefix) = result.environment.get(key) {
                 if !prefix.is_empty() {
                     let expanded = expand_tilde(prefix, home);
-                    #[cfg(unix)]
                     paths.push(format!("{expanded}/bin"));
-                    #[cfg(windows)]
-                    paths.push(expanded);
                 }
             }
         }
+        #[cfg(windows)]
+        paths.extend(windows_prefix_env_dirs(&result.environment, home));
         // These keys already name the executable directory itself —
         // nvm-windows' active-version symlink is the main one.
         #[cfg(windows)]
@@ -560,7 +552,11 @@ impl PiToolchain {
                     script.to_string_lossy().into_owned(),
                 ];
                 args.extend(arguments.iter().cloned());
-                return Ok((PathBuf::from("powershell"), args));
+                let powershell = resolve_windows_powershell_in(
+                    std::env::var("SystemRoot").ok().as_deref(),
+                    |p| p.is_file(),
+                );
+                return Ok((powershell, args));
             }
         }
         let java_script = ["js", "mjs", "cjs", "ts", "mts", "cts"]
@@ -611,6 +607,55 @@ fn follow_npm_bun(bun: &mut PathBuf) {
     if bun.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd")) && program.is_file() {
         *bun = program;
     }
+}
+
+/// Windows env-prefix directories for Node/Bun discovery: Bun installs to
+/// `%BUN_INSTALL%\bin\bun.exe`, whereas npm/pnpm prefixes are shim directories.
+#[cfg(any(windows, test))]
+fn windows_prefix_env_dirs(environment: &HashMap<String, String>, home: &Path) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Some(prefix) = environment.get("BUN_INSTALL").filter(|s| !s.is_empty()) {
+        let expanded = expand_tilde(prefix, home);
+        let trimmed = expanded.trim_end_matches(['\\', '/']);
+        dirs.push(format!(r"{trimmed}\bin"));
+    }
+    for key in ["NPM_CONFIG_PREFIX", "npm_config_prefix", "PNPM_HOME"] {
+        if let Some(prefix) = environment.get(key).filter(|s| !s.is_empty()) {
+            dirs.push(expand_tilde(prefix, home));
+        }
+    }
+    dirs
+}
+
+/// Resolves a Windows `System32` executable explicitly so `CreateProcessW`
+/// never searches the install directory, CWD, or an untrusted `PATH`.
+#[cfg(any(windows, test))]
+fn resolve_windows_system_exe(system_root: Option<&str>, name: &str) -> PathBuf {
+    let root = system_root.filter(|s| !s.is_empty()).unwrap_or(r"C:\Windows");
+    let trimmed = root.trim_end_matches(['\\', '/']);
+    PathBuf::from(format!(r"{trimmed}\System32\{name}"))
+}
+
+/// Resolves Windows PowerShell explicitly (preferring `Sysnative` under WOW64),
+/// never returning bare `"powershell"` whose empty parent would pollute `PATH`.
+#[cfg(any(windows, test))]
+fn resolve_windows_powershell_in(
+    system_root: Option<&str>,
+    is_file: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let root = system_root.filter(|s| !s.is_empty()).unwrap_or(r"C:\Windows");
+    let trimmed = root.trim_end_matches(['\\', '/']);
+    for sub in ["Sysnative", "System32"] {
+        let candidate = PathBuf::from(format!(
+            r"{trimmed}\{sub}\WindowsPowerShell\v1.0\powershell.exe"
+        ));
+        if is_file(&candidate) {
+            return candidate;
+        }
+    }
+    PathBuf::from(format!(
+        r"{trimmed}\System32\WindowsPowerShell\v1.0\powershell.exe"
+    ))
 }
 
 /// Rewrite `environment["PATH"]` to the deduped absolute entries of `paths`
@@ -1388,8 +1433,7 @@ pub struct PiAgentProcess {
     pub events: Arc<Mutex<Receiver<PiRPCEvent>>>,
     /// Fires once when the process exits (sent from the reader thread).
     pub exited: Arc<Mutex<Receiver<()>>>,
-    /// The agent is being ended: what is left of its process group goes with it.
-    #[cfg(unix)]
+    /// The agent is being ended: what is left of its process group/tree goes with it.
     stopping: Arc<std::sync::atomic::AtomicBool>,
     _stdout_thread: std::thread::JoinHandle<()>,
     _stderr_thread: std::thread::JoinHandle<()>,
@@ -1418,6 +1462,30 @@ impl PiAgentProcess {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
+        // Ask the Linux kernel to SIGTERM the agent if the parent dies unexpectedly.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = unsafe { libc::getpid() };
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGTERM as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    ) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::raise(libc::SIGTERM);
+                    }
+                    Ok(())
+                });
+            }
+        }
         // The agent is a background RPC peer — no console window.
         #[cfg(windows)]
         {
@@ -1432,6 +1500,8 @@ impl PiAgentProcess {
         let (event_tx, event_rx) = channel::<PiRPCEvent>();
         let (exit_tx, exit_rx) = channel::<()>();
         let stderr_tail = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stdout_done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let stdout_done_writer = stdout_done.clone();
 
         let stdout_thread = std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -1463,6 +1533,9 @@ impl PiAgentProcess {
                 }
             }
             drop(event_tx);
+            let (done, notify) = &*stdout_done_writer;
+            *done.lock().unwrap() = true;
+            notify.notify_all();
             crate::app_ui::wake_agent();
         });
 
@@ -1501,7 +1574,6 @@ impl PiAgentProcess {
             }
         });
         let exit_child = child_arc.clone();
-        #[cfg(unix)]
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         #[cfg(unix)]
         let exit_stopping = stopping.clone();
@@ -1529,8 +1601,11 @@ impl PiAgentProcess {
                 unsafe { WaitForSingleObject(handle, u32::MAX); }
             }
             let _ = exit_child.lock().unwrap().try_wait();
-            // Let stderr_thread drain buffered error output before signaling exit
-            // (bounded so a lingering descendant holding stderr cannot stall shutdown).
+            // Let stdout_thread and stderr_thread drain buffered output before signaling exit
+            // (bounded so a lingering descendant holding a pipe cannot stall shutdown).
+            let (done, notify) = &*stdout_done;
+            let guard = done.lock().unwrap();
+            let _ = notify.wait_timeout_while(guard, std::time::Duration::from_millis(500), |d| !*d);
             let (done, notify) = &*stderr_done;
             let guard = done.lock().unwrap();
             let _ = notify.wait_timeout_while(guard, std::time::Duration::from_millis(200), |d| !*d);
@@ -1544,7 +1619,6 @@ impl PiAgentProcess {
             stderr_tail,
             events: Arc::new(Mutex::new(event_rx)),
             exited: Arc::new(Mutex::new(exit_rx)),
-            #[cfg(unix)]
             stopping,
             _stdout_thread: stdout_thread,
             _stderr_thread: stderr_thread,
@@ -1587,7 +1661,9 @@ impl PiAgentProcess {
     /// after `AGENT_STOP_GRACE`, gets SIGKILL.
     #[cfg(unix)]
     pub fn terminate(&self) {
-        self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.stopping.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         signal_group(&self.child, libc::SIGTERM);
         let child = self.child.clone();
         std::thread::spawn(move || {
@@ -1596,11 +1672,11 @@ impl PiAgentProcess {
         });
     }
 
-    /// `terminate`, back once the agent and its process group are gone, within `AGENT_STOP_GRACE`.
+    /// `terminate`, back once the agent and its process group/tree are gone, within `AGENT_STOP_GRACE`.
     pub fn terminate_and_wait(&self) {
-        self.terminate();
         #[cfg(unix)]
         {
+            self.terminate();
             let deadline = std::time::Instant::now() + AGENT_STOP_GRACE;
             while leader_exited(&self.child.lock().unwrap()) == Some(false) && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1608,26 +1684,102 @@ impl PiAgentProcess {
             signal_group(&self.child, libc::SIGKILL);
             let _ = self.child.lock().unwrap().wait();
         }
+        #[cfg(windows)]
+        {
+            if !self.stopping.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                kill_windows_process_tree(&self.child, true);
+            } else {
+                wait_windows_child_bounded(&self.child);
+            }
+        }
     }
 
+    /// Ends the agent tree asynchronously off the GTK UI thread using an
+    /// explicit `System32\taskkill.exe` path (never bare `"taskkill"`).
     #[cfg(windows)]
     pub fn terminate(&self) {
-        let mut guard = self.child.lock().unwrap();
-        {
-            use std::os::windows::process::CommandExt;
-            let _ = Command::new("taskkill")
-                .args(["/PID", &guard.id().to_string(), "/T", "/F"])
-                .creation_flags(0x0800_0000)
-                .status();
+        if self.stopping.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
         }
-        let _ = guard.kill();
-        // Forced SSH Save must snapshot only after the coordinator stops.
-        let _ = guard.wait();
+        let child = self.child.clone();
+        std::thread::spawn(move || {
+            kill_windows_process_tree(&child, false);
+        });
     }
 }
 
-#[cfg(unix)]
+impl Drop for PiAgentProcess {
+    fn drop(&mut self) {
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            if self.is_running() {
+                self.terminate();
+            } else {
+                self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+                signal_group(&self.child, libc::SIGTERM);
+            }
+        }
+        #[cfg(windows)]
+        {
+            if self.is_running() {
+                self.terminate_and_wait();
+            }
+        }
+    }
+}
+
 const AGENT_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(windows)]
+fn wait_windows_child_bounded(child: &Mutex<Child>) {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+    }
+    let handle = {
+        let mut guard = child.lock().unwrap();
+        if guard.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        guard.as_raw_handle()
+    };
+    unsafe {
+        WaitForSingleObject(handle, AGENT_STOP_GRACE.as_millis() as u32);
+    }
+    let _ = child.lock().unwrap().try_wait();
+}
+
+#[cfg(windows)]
+fn kill_windows_process_tree(child: &Mutex<Child>, wait_bounded: bool) {
+    use std::os::windows::process::CommandExt;
+    let pid = {
+        let mut guard = child.lock().unwrap();
+        if guard.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        guard.id()
+    };
+    let taskkill = resolve_windows_system_exe(std::env::var("SystemRoot").ok().as_deref(), "taskkill.exe");
+    let _ = Command::new(&taskkill)
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .status();
+    {
+        let mut guard = child.lock().unwrap();
+        let _ = guard.kill();
+        let _ = guard.try_wait();
+    }
+    if wait_bounded {
+        wait_windows_child_bounded(child);
+    }
+}
 
 /// Signals the agent's process group until its leader is reaped, which happens only through
 /// `child`: until then no other group can have its id.
@@ -1945,13 +2097,46 @@ impl ToolDetail {
         let Some(diff) = &self.diff else { return (0, 0) };
         let mut counts = (0, 0);
         let mut in_hunk = false;
-        for line in diff.lines() {
+        let mut remaining: Option<(usize, usize)> = None;
+        let mut lines = diff.lines().peekable();
+        while let Some(line) = lines.next() {
             if line.starts_with("@@") {
                 in_hunk = true;
-            } else if in_hunk && line.starts_with('+') {
+                remaining = parse_hunk_counts(line);
+                continue;
+            }
+            if !in_hunk {
+                continue;
+            }
+            let hunk_done = remaining == Some((0, 0));
+            let is_file_header = line.starts_with("diff --git ")
+                || ((line.starts_with("--- a/") || line.starts_with("--- /dev/null"))
+                    && lines
+                        .peek()
+                        .is_some_and(|n| n.starts_with("+++ b/") || n.starts_with("+++ /dev/null")))
+                || ((hunk_done || remaining.is_none())
+                    && line.starts_with("--- ")
+                    && lines.peek().is_some_and(|n| n.starts_with("+++ ")));
+            if is_file_header {
+                in_hunk = false;
+                remaining = None;
+                continue;
+            }
+            if line.starts_with('+') {
                 counts.0 += 1;
-            } else if in_hunk && line.starts_with('-') {
+                if let Some((_, new_rem)) = &mut remaining {
+                    *new_rem = new_rem.saturating_sub(1);
+                }
+            } else if line.starts_with('-') {
                 counts.1 += 1;
+                if let Some((old_rem, _)) = &mut remaining {
+                    *old_rem = old_rem.saturating_sub(1);
+                }
+            } else if !line.starts_with('\\') {
+                if let Some((old_rem, new_rem)) = &mut remaining {
+                    *old_rem = old_rem.saturating_sub(1);
+                    *new_rem = new_rem.saturating_sub(1);
+                }
             }
         }
         counts
@@ -2045,6 +2230,23 @@ impl ToolDetail {
         let (added, removed) = self.diff_counts();
         (added + removed > 0).then(|| format!("+{added} -{removed}"))
     }
+}
+
+fn parse_hunk_counts(header: &str) -> Option<(usize, usize)> {
+    let rest = header.strip_prefix("@@")?.trim_start();
+    let mut parts = rest.split_whitespace();
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    let count = |spec: &str| -> Option<usize> {
+        match spec.split_once(',') {
+            Some((_, c)) => c.parse().ok(),
+            None => {
+                spec.parse::<usize>().ok()?;
+                Some(1)
+            }
+        }
+    };
+    Some((count(old)?, count(new)?))
 }
 
 fn bounded_diff(diff: &str) -> String {
@@ -2411,6 +2613,123 @@ fn bridge_missing_message(provider: &str) -> String {
     }
 }
 
+/// Where a pending direct prompt's transcript bubble sits, if `agent_start` (pi)
+/// showed it before the prompt `response` landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShownPromptRow {
+    NotShown,
+    At(usize),
+    Trimmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingPrompt {
+    id: String,
+    text: String,
+    images: Vec<crate::composer::AgentImage>,
+    steer: bool,
+    row: ShownPromptRow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingPromptResolution {
+    Append { text: String, images: Vec<crate::composer::AgentImage> },
+    AlreadyShown,
+    Restore { text: String, images: Vec<crate::composer::AgentImage>, remove_row: ShownPromptRow },
+}
+
+/// Direct sends (`prompt` and `steer`) stay correlated until the backend answers
+/// the request (port of `#307` `AgentPendingPrompts`).
+#[derive(Debug, Default)]
+struct PendingPrompts {
+    items: Vec<PendingPrompt>,
+}
+
+impl PendingPrompts {
+    fn record(
+        &mut self,
+        id: String,
+        text: String,
+        images: Vec<crate::composer::AgentImage>,
+        steer: bool,
+    ) {
+        self.items.push(PendingPrompt {
+            id,
+            text,
+            images,
+            steer,
+            row: ShownPromptRow::NotShown,
+        });
+    }
+
+    fn resolve(&mut self, id: Option<&str>, accepted: bool) -> Option<PendingPromptResolution> {
+        let id = id?;
+        let index = self.items.iter().position(|item| item.id == id)?;
+        let request = self.items.remove(index);
+        if !accepted {
+            return Some(PendingPromptResolution::Restore {
+                text: request.text,
+                images: request.images,
+                remove_row: request.row,
+            });
+        }
+        Some(match request.row {
+            ShownPromptRow::NotShown => PendingPromptResolution::Append {
+                text: request.text,
+                images: request.images,
+            },
+            ShownPromptRow::At(_) | ShownPromptRow::Trimmed => PendingPromptResolution::AlreadyShown,
+        })
+    }
+
+    /// pi may emit `agent_start` before its prompt `response`. A steer joins an existing turn.
+    fn started(
+        &mut self,
+        append: impl FnOnce(&str, Vec<crate::composer::AgentImage>) -> ShownPromptRow,
+    ) {
+        let Some(index) = self
+            .items
+            .iter()
+            .position(|item| !item.steer && matches!(item.row, ShownPromptRow::NotShown))
+        else {
+            return;
+        };
+        let text = self.items[index].text.clone();
+        let images = self.items[index].images.clone();
+        self.items[index].row = append(&text, images);
+    }
+
+    fn abandon(&mut self) -> Vec<(String, Vec<crate::composer::AgentImage>)> {
+        self.items
+            .drain(..)
+            .filter(|item| matches!(item.row, ShownPromptRow::NotShown))
+            .map(|item| (item.text, item.images))
+            .collect()
+    }
+
+    fn adjust_removing(&mut self, range: std::ops::Range<usize>) {
+        for item in &mut self.items {
+            if let ShownPromptRow::At(index) = item.row {
+                item.row = if range.contains(&index) {
+                    ShownPromptRow::Trimmed
+                } else if index < range.start {
+                    ShownPromptRow::At(index)
+                } else {
+                    ShownPromptRow::At(index - range.len())
+                };
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
 /// The coordinator is main-thread-owned like the Swift `@MainActor` class.
 /// The process's event receiver is drained by the UI's idle loop.
 pub struct AgentCoordinator {
@@ -2510,6 +2829,8 @@ pub struct AgentCoordinator {
     pub queue: crate::composer::MessageQueue,
     /// The `prompt` id of the queued message in flight, and that message's queue id.
     drain_request: Option<(String, u64)>,
+    /// Unacknowledged direct `prompt` and `steer` sends waiting for backend acceptance.
+    pending_prompts: PendingPrompts,
     /// The `prompt` id of the message sent last, until its turn starts, it is refused or handled,
     /// or the turn ends: pi takes a second prompt meanwhile and never runs it.
     prompt_in_flight: Option<String>,
@@ -2694,6 +3015,7 @@ impl AgentCoordinator {
             notice_after_reload: None,
             queue: Default::default(),
             drain_request: None,
+            pending_prompts: PendingPrompts::default(),
             prompt_in_flight: None,
             draft_images: Vec::new(),
             wants_connection: false,
@@ -3061,6 +3383,12 @@ impl AgentCoordinator {
 
     /// Called by the UI when the process's `exited` channel fires.
     pub fn process_did_exit(&mut self) {
+        // Drain any final stdout JSONL events before tearing down the process.
+        // Suppress deferred restarts during the drain since the process already exited.
+        self.pending_restart = false;
+        while let Some(event) = self.poll_event() {
+            self.handle(&event);
+        }
         self.abandon_drain();
         // Retry only resends a message the exit cut off (a turn running or not yet started).
         let unanswered = self.is_running
@@ -3166,13 +3494,25 @@ impl AgentCoordinator {
         self.ui_revision += 1;
     }
 
-    /// `shutdown`, back once the agent has stopped: a last write of its must not land between the
-    /// snapshot of an SSH project and its upload.
+    /// `shutdown`, back once the agent and any catalog probes have stopped: a last
+    /// write must not land between the snapshot of an SSH project and its upload,
+    /// or race with window exit / portable updates.
     pub fn shutdown_and_wait(&mut self) {
         let process = self.process.take();
+        let probes: Vec<_> = self.probes.drain(..).collect();
+        if let Some(process) = &process {
+            process.terminate();
+        }
+        for probe in &probes {
+            probe.process.terminate();
+        }
         self.shutdown();
         if let Some(process) = process {
             process.terminate_and_wait();
+        }
+        for probe in probes {
+            probe.process.terminate_and_wait();
+            let _ = std::fs::remove_dir_all(&probe.sessions);
         }
     }
 
@@ -3709,10 +4049,23 @@ impl AgentCoordinator {
         item
     }
 
-    /// The process went away with a queued message in flight: it goes back to the front.
+    /// True while a direct `prompt` or `steer` is waiting for backend acceptance.
+    pub fn has_pending_prompts(&self) -> bool {
+        !self.pending_prompts.is_empty()
+    }
+
+    /// The process went away before it answered a send: restore unacknowledged
+    /// direct sends and any in-flight drained message to the front of the paused queue.
     fn abandon_drain(&mut self) {
         if let Some((_, item)) = self.drain_request.take() {
             self.queue.failed(item);
+        }
+        let unsent = self.pending_prompts.abandon();
+        if !unsent.is_empty() && !self.is_running {
+            self.last_sent = None;
+        }
+        for (text, images) in unsent.into_iter().rev() {
+            self.refuse(&text, images, None);
         }
     }
 
@@ -3838,13 +4191,15 @@ impl AgentCoordinator {
                 streaming_behavior: (self.is_running || id.is_some()).then(|| "followUp".to_string()),
             }
         };
-        // Every prompt carries an id, so a reply to an earlier one cannot end the wait for this one.
-        let prompt_id = (!steer).then(|| id.map_or_else(uuid_v4, str::to_string));
+        // Every send (including direct `steer`) carries a correlation id so its
+        // transcript bubble waits for acceptance and a refusal restores the draft.
+        let request_id = id.map_or_else(uuid_v4, str::to_string);
+        let prompt_id = (!steer).then(|| request_id.clone());
         // Unit tests have no child process; they read what would have gone out.
         #[cfg(test)]
         if self.process.is_none() {
             if id.is_none() {
-                self.push_user_entry(trimmed, images.clone());
+                self.pending_prompts.record(request_id, trimmed.to_string(), images.clone(), steer);
             }
             if !steer {
                 self.last_sent = Some((trimmed.to_string(), images));
@@ -3873,16 +4228,16 @@ impl AgentCoordinator {
             self.context_sent.clear();
             return self.refuse(trimmed, images, id);
         }
-        if let Err(e) = process.send(&command, prompt_id.as_deref()) {
+        if let Err(e) = process.send(&command, Some(&request_id)) {
             self.status_message = Some(format!("The prompt could not be sent: {e}"));
             // The envelope never reached the session.
             self.context_sent.clear();
             return self.refuse(trimmed, images, id);
         }
-        // A drained message gets its bubble once the backend accepts it (`handle_response`),
-        // so a refused one, back at the front of the queue, does not leave a duplicate.
+        // Hold direct sends until accepted (`handle_response` or `agent_start` on pi)
+        // so a refused prompt or steer restores text + images without leaving a phantom bubble.
         if id.is_none() {
-            self.push_user_entry(trimmed, images.clone());
+            self.pending_prompts.record(request_id, trimmed.to_string(), images.clone(), steer);
         }
         if !steer {
             self.last_sent = Some((trimmed.to_string(), images));
@@ -3910,7 +4265,7 @@ impl AgentCoordinator {
         false
     }
 
-    fn push_user_entry(&mut self, text: &str, images: Vec<crate::composer::AgentImage>) {
+    fn push_user_entry(&mut self, text: &str, images: Vec<crate::composer::AgentImage>) -> ShownPromptRow {
         self.push_entry(AgentTranscriptEntry {
             role: TranscriptRole::User,
             title: "You".into(),
@@ -3921,6 +4276,28 @@ impl AgentCoordinator {
             images,
             meta: EntryMeta::None,
         });
+        if self.history_limit == 0 || self.transcript.is_empty() {
+            ShownPromptRow::Trimmed
+        } else {
+            ShownPromptRow::At(self.transcript.len() - 1)
+        }
+    }
+
+    fn remove_prompt(&mut self, row: ShownPromptRow) {
+        match row {
+            ShownPromptRow::NotShown => {}
+            ShownPromptRow::Trimmed => {
+                self.dropped_prompts = self.dropped_prompts.saturating_sub(1);
+            }
+            ShownPromptRow::At(index) => {
+                if index < self.transcript.len() {
+                    self.transcript.remove(index);
+                    self.adjust_indices_removing(index..index + 1);
+                } else {
+                    self.dropped_prompts = self.dropped_prompts.saturating_sub(1);
+                }
+            }
+        }
     }
 
     fn not_running_message(&self) -> String {
@@ -4106,6 +4483,7 @@ impl AgentCoordinator {
         self.queue.clear();
         self.context_sent.clear();
         self.drain_request = None;
+        self.pending_prompts.clear();
         self.drain_after_reload = false;
         self.switch_request_id = None;
         self.transcript.clear();
@@ -4453,8 +4831,18 @@ impl AgentCoordinator {
         if self.cut_off_turn || self.drain_after_reload {
             match event.event_type.as_str() {
                 "agent_end" => {
+                    if event.bool("willRetry") {
+                        return;
+                    }
                     self.cut_off_turn = false;
                     self.end_turn();
+                    return;
+                }
+                "agent_settled" => {
+                    if self.cut_off_turn {
+                        self.cut_off_turn = false;
+                        self.end_turn();
+                    }
                     return;
                 }
                 "approval_request" => {
@@ -4470,11 +4858,20 @@ impl AgentCoordinator {
         match event.event_type.as_str() {
             "response" => self.handle_response(event),
             "agent_start" => {
+                if self.agent_provider == "pi" {
+                    let mut pending = std::mem::take(&mut self.pending_prompts);
+                    pending.started(|text, images| self.push_user_entry(text, images));
+                    self.pending_prompts = pending;
+                }
                 self.is_running = true;
                 self.prompt_in_flight = None;
                 self.turn_started.get_or_insert_with(std::time::Instant::now);
             }
             "agent_end" => {
+                if event.bool("willRetry") {
+                    self.finalize_entries();
+                    return;
+                }
                 if let Some(file) = session_file(&event.object) {
                     self.session_file = Some(file);
                 }
@@ -4483,6 +4880,11 @@ impl AgentCoordinator {
                 }
                 self.note_turn_end(event);
                 self.end_turn();
+            }
+            "agent_settled" => {
+                if self.is_running {
+                    self.end_turn();
+                }
             }
             "line_too_long" => {
                 let limit_mib = event
@@ -4530,19 +4932,19 @@ impl AgentCoordinator {
                 });
             }
             "auto_retry_end" => {
-                if !event.bool("success") {
-                    if let Some(final_error) = event.string("finalError") {
-                        self.push_entry(AgentTranscriptEntry {
-                            role: TranscriptRole::Notice,
-                            title: "Assistant".into(),
-                            text: format!("The request failed after retrying: {final_error}"),
-                            detail: String::new(),
-                            status: TranscriptStatus::Failed,
-                            tool: None,
-                            images: Vec::new(),
-                            meta: EntryMeta::None,
-                        });
-                    }
+                if event.bool("success") {
+                    self.clear_retry_offers();
+                } else if let Some(final_error) = event.string("finalError") {
+                    self.push_entry(AgentTranscriptEntry {
+                        role: TranscriptRole::Notice,
+                        title: "Assistant".into(),
+                        text: format!("The request failed after retrying: {final_error}"),
+                        detail: String::new(),
+                        status: TranscriptStatus::Failed,
+                        tool: None,
+                        images: Vec::new(),
+                        meta: EntryMeta::None,
+                    });
                 }
             }
             "compaction_start" => self.push_entry(AgentTranscriptEntry {
@@ -4667,17 +5069,38 @@ impl AgentCoordinator {
             }
             self.switch_request_id = None;
         }
-        if event.response_command().as_deref() == Some("prompt") {
-            if let Some((id, queued)) = self.drain_request.clone() {
-                if event.string("id").as_deref() == Some(id.as_str()) {
-                    self.drain_request = None;
-                    if event.response_succeeded() {
-                        if let Some(item) = self.queue.items.iter().find(|item| item.id == queued).cloned() {
-                            self.push_user_entry(&item.text, item.images);
+        let response_command = event.response_command();
+        let is_drain_reply = response_command.as_deref() == Some("prompt")
+            && self
+                .drain_request
+                .as_ref()
+                .is_some_and(|(id, _)| event.string("id").as_deref() == Some(id.as_str()));
+        if is_drain_reply {
+            let (_, queued) = self.drain_request.take().unwrap();
+            if event.response_succeeded() {
+                if let Some(item) = self.queue.items.iter().find(|item| item.id == queued).cloned() {
+                    self.push_user_entry(&item.text, item.images);
+                }
+                self.queue.sent(queued);
+            } else {
+                self.queue.failed(queued);
+            }
+        } else if matches!(response_command.as_deref(), Some("prompt" | "steer")) {
+            if let Some(resolution) = self
+                .pending_prompts
+                .resolve(event.string("id").as_deref(), event.response_succeeded())
+            {
+                match resolution {
+                    PendingPromptResolution::Append { text, images } => {
+                        self.push_user_entry(&text, images);
+                    }
+                    PendingPromptResolution::AlreadyShown => {}
+                    PendingPromptResolution::Restore { text, images, remove_row } => {
+                        self.remove_prompt(remove_row);
+                        if response_command.as_deref() == Some("prompt") {
+                            self.last_sent = None;
                         }
-                        self.queue.sent(queued);
-                    } else {
-                        self.queue.failed(queued);
+                        self.refuse(&text, images, None);
                     }
                 }
             }
@@ -4745,9 +5168,9 @@ impl AgentCoordinator {
             if matches!(event.response_command().as_deref(), Some("prompt" | "steer")) {
                 // A refused message never reached the session.
                 self.context_sent.clear();
-            }
-            if event.response_command().as_deref() == Some("prompt") {
-                let refused_in_flight = self.prompt_in_flight.is_some() && self.prompt_in_flight == event.string("id");
+                let refused_in_flight = event.response_command().as_deref() == Some("prompt")
+                    && self.prompt_in_flight.is_some()
+                    && self.prompt_in_flight == event.string("id");
                 if refused_in_flight {
                     self.prompt_in_flight = None;
                 }
@@ -5604,6 +6027,29 @@ impl AgentCoordinator {
         self.ui_revision += 1;
     }
 
+    fn adjust_indices_removing(&mut self, range: std::ops::Range<usize>) {
+        let adjust = |index: usize| {
+            if range.contains(&index) {
+                None
+            } else if index < range.start {
+                Some(index)
+            } else {
+                Some(index - range.len())
+            }
+        };
+        self.assistant_entry_index = self.assistant_entry_index.and_then(adjust);
+        self.thinking_entry_index = self.thinking_entry_index.and_then(adjust);
+        self.tool_index_by_call_id.retain(|_, idx| {
+            if let Some(next) = adjust(*idx) {
+                *idx = next;
+                true
+            } else {
+                false
+            }
+        });
+        self.pending_prompts.adjust_removing(range);
+    }
+
     /// History-limit trimming — shifts tracked row indices by the number of
     /// dropped rows so active streaming/tool cards stay linked to their rows.
     fn push_entry(&mut self, entry: AgentTranscriptEntry) {
@@ -5612,16 +6058,7 @@ impl AgentCoordinator {
             let drop = self.transcript.len() - self.history_limit;
             self.dropped_prompts += self.transcript[..drop].iter().filter(|e| e.role == TranscriptRole::User).count();
             self.transcript.drain(..drop);
-            self.assistant_entry_index = self.assistant_entry_index.and_then(|i| i.checked_sub(drop));
-            self.thinking_entry_index = self.thinking_entry_index.and_then(|i| i.checked_sub(drop));
-            self.tool_index_by_call_id.retain(|_, idx| {
-                if *idx >= drop {
-                    *idx -= drop;
-                    true
-                } else {
-                    false
-                }
-            });
+            self.adjust_indices_removing(0..drop);
         }
     }
 
@@ -5719,10 +6156,10 @@ impl AgentCoordinator {
             "PI_CODING_AGENT_DIR".into(),
             pi_paths::agent_directory().to_string_lossy().into_owned(),
         );
-        let mut search: Vec<String> = vec![executable
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default()];
+        let mut search: Vec<String> = Vec::new();
+        if let Some(parent) = executable.parent().filter(|p| !p.as_os_str().is_empty()) {
+            search.push(parent.to_string_lossy().into_owned());
+        }
         search.extend(
             crate::model::texlive_bin_dirs()
                 .iter()
@@ -5731,6 +6168,7 @@ impl AgentCoordinator {
         if let Some(existing) = environment.get("PATH").cloned() {
             search.extend(
                 std::env::split_paths(std::ffi::OsStr::new(&existing))
+                    .filter(|d| !d.as_os_str().is_empty())
                     .map(|d| d.to_string_lossy().into_owned()),
             );
         }
@@ -5744,7 +6182,7 @@ impl AgentCoordinator {
         let separator = if cfg!(windows) { ";" } else { ":" };
         let path = search
             .into_iter()
-            .filter(|p| seen.insert(p.clone()))
+            .filter(|p| !p.is_empty() && seen.insert(p.clone()))
             .collect::<Vec<_>>()
             .join(separator);
         environment.insert("PATH".into(), path);
@@ -5764,6 +6202,12 @@ impl AgentCoordinator {
          asks o build, render, regenerate, or compile a `.tex` file. Use Texlive \
          Runtime Installer when the user asks to install or repair LaTeX \
          support."
+    }
+}
+
+impl Drop for AgentCoordinator {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -6548,6 +6992,12 @@ pub mod pi_installer {
         command: &str,
         launch_command: &str,
     ) -> String {
+        let escape_percent = |value: &str| value.replace('%', "%%");
+        let agent_dir = escape_percent(agent_dir);
+        let path_env = escape_percent(path_env);
+        let action = escape_percent(action);
+        let command = escape_percent(command);
+        let launch_command = escape_percent(launch_command);
         format!(
             "@echo off\r\nchcp 65001 >nul\r\nset \"PI_CODING_AGENT_DIR={agent_dir}\"\r\nset \"PATH={path_env}\"\r\necho Pitex Agent {action} - pick a provider.\r\necho If the provider list does not open on its own, type {command} and press Enter.\r\n{launch_command}\r\n"
         )
@@ -8390,14 +8840,14 @@ mod session_history_tests {
         assert_eq!(agent.prompt_wire.len(), 2);
         assert_eq!(agent.prompt_wire[0]["images"], agent.prompt_wire[1]["images"]);
         assert!(agent.prompt_wire[1]["message"].as_str().unwrap().contains("fix the bib"));
-        let user = agent.transcript.last().unwrap();
-        assert_eq!((user.role, user.text.as_str(), user.images.len()), (TranscriptRole::User, "fix the bib", 1));
         assert!(
             agent.transcript.iter().all(|e| !matches!(e.meta, EntryMeta::TurnError { retry: true, .. })),
             "Retry goes away once the message went out again"
         );
         // Stop is not a failure: a plain notice, no Retry.
         agent.handle(&event(json!({"type": "agent_start"})));
+        let user = agent.transcript.last().unwrap();
+        assert_eq!((user.role, user.text.as_str(), user.images.len()), (TranscriptRole::User, "fix the bib", 1));
         agent.handle(&event(json!({"type": "agent_end", "outcome": "canceled", "messages": [{"role": "assistant", "stopReason": "error", "errorMessage": "[Request interrupted by user]"}]})));
         let stopped = agent.transcript.last().unwrap();
         assert_eq!((stopped.role, stopped.status, &stopped.meta), (TranscriptRole::Notice, TranscriptStatus::Done, &EntryMeta::None));
@@ -8629,6 +9079,7 @@ mod session_history_tests {
     fn a_crash_mid_chat_leaves_an_error_row_with_retry() {
         let mut agent = queue_agent(false);
         agent.submit("hello", Vec::new(), false);
+        agent.handle(&event(json!({"type": "agent_start"})));
         agent.process_did_exit();
         assert!(matches!(
             agent.transcript.last().unwrap().meta,
@@ -8650,9 +9101,15 @@ mod session_history_tests {
         let mut agent = queue_agent(false);
         agent.set_agent_provider("claude");
         agent.submit("hello", Vec::new(), false);
-        agent.handle(&response(json!({"type": "response", "id": "p", "command": "prompt", "success": true, "data": {"sessionFile": file}})));
+        let id = agent.prompt_in_flight.clone().unwrap();
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "prompt", "success": true, "data": {"sessionFile": file}})));
         agent.process_did_exit();
         (agent, file)
+    }
+
+    fn accept_last_prompt(agent: &mut AgentCoordinator) {
+        let id = agent.prompt_in_flight.clone().unwrap();
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "prompt", "success": true})));
     }
 
     fn user_rows(agent: &AgentCoordinator) -> Vec<&str> {
@@ -8694,6 +9151,7 @@ mod session_history_tests {
         agent.handle(&response(json!({"type": "response", "id": id, "command": "rewind", "success": true, "data": {}})));
         assert!(agent.prompt_wire.last().unwrap()["message"].as_str().unwrap().contains("hello"), "resent in the reopened chat");
         assert!(!agent.pending_retry);
+        accept_last_prompt(&mut agent);
         assert_eq!(user_rows(&agent), vec!["earlier", "hello"], "the earlier context is back, the message shows once");
         assert!(!agent.transcript.iter().any(|e| e.text.contains("half an ans")), "the cut-off answer went with its turn");
         assert_eq!(agent.prompt_count(), 2, "the bridge counts 1 kept + 1 resent, as the screen does");
@@ -8706,12 +9164,14 @@ mod session_history_tests {
         reopen_after_retry(&mut agent, saved_with_partial_answer());
         assert!(agent.prompt_wire.last().unwrap()["message"].as_str().unwrap().contains("hello"), "resent at once");
         assert!(!agent.pending_retry);
+        accept_last_prompt(&mut agent);
         assert_eq!(user_rows(&agent), vec!["earlier", "hello", "hello"], "screen and backend hold the same prompts");
         assert!(agent.transcript.iter().any(|e| e.text.contains("half an ans")));
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
         // Cut off before any answer: the saved copy stays too.
         let (mut agent, file) = crashed_chat("claude-g.jsonl");
         reopen_after_retry(&mut agent, json!([{"role": "user", "content": "earlier"}, {"role": "user", "content": "hello"}]));
+        accept_last_prompt(&mut agent);
         assert_eq!(user_rows(&agent), vec!["earlier", "hello", "hello"]);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
@@ -8724,6 +9184,7 @@ mod session_history_tests {
         let id = agent.retry_rewind.as_ref().unwrap().0.clone();
         agent.handle(&response(json!({"type": "response", "id": id, "command": "rewind", "success": false, "error": "This chat no longer matches"})));
         assert!(agent.prompt_wire.last().unwrap()["message"].as_str().unwrap().contains("hello"));
+        accept_last_prompt(&mut agent);
         assert_eq!(user_rows(&agent), vec!["earlier", "hello", "hello"], "the backend kept the turn, so the screen does");
         assert!(agent.rewind_offer.is_none(), "not the user's Rewind confirmation");
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
@@ -8738,7 +9199,8 @@ mod session_history_tests {
         let mut agent = queue_agent(false);
         agent.set_agent_provider("agy");
         agent.submit("hello", Vec::new(), false);
-        agent.handle(&response(json!({"type": "response", "id": "p", "command": "prompt", "success": true, "data": {"sessionFile": file}})));
+        let id = agent.prompt_in_flight.clone().unwrap();
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "prompt", "success": true, "data": {"sessionFile": file}})));
         // A config change or agent update, not a crash.
         agent.restart();
         agent.open_pending_session();
@@ -8758,7 +9220,7 @@ mod session_history_tests {
     fn a_failed_switch_redraws_the_open_chat() {
         let mut agent = queue_agent(false);
         agent.submit("hello", Vec::new(), false);
-        agent.handle(&response(json!({"type": "response", "id": "p", "command": "prompt", "success": true})));
+        accept_last_prompt(&mut agent);
         agent.handle(&event(json!({"type": "agent_end"})));
         // What `resume` does once the switch went out (the test agent has no process).
         agent.clear_transcript();
@@ -8807,7 +9269,8 @@ mod session_history_tests {
         agent.set_agent_provider("claude");
         agent.submit("hello", Vec::new(), false);
         // Claude Code names its session after the prompt reply went out.
-        agent.handle(&response(json!({"type": "response", "id": "p", "command": "prompt", "success": true, "data": {}})));
+        let id = agent.prompt_in_flight.clone().unwrap();
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "prompt", "success": true, "data": {}})));
         agent.handle(&event(json!({"type": "agent_start"})));
         agent.handle(&event(json!({"type": "agent_end", "outcome": "completed", "sessionFile": file})));
         agent.restart();
@@ -8823,6 +9286,7 @@ mod session_history_tests {
         // pi names its file in get_state.
         let mut pi = queue_agent(false);
         pi.submit("hi", Vec::new(), false);
+        accept_last_prompt(&mut pi);
         pi.model_settings_request_id = Some("g".into());
         let pi_file = file.with_file_name("2026-pi.jsonl");
         std::fs::write(&pi_file, "{}\n").unwrap();
@@ -11126,6 +11590,8 @@ mod new_chat_tests {
         let mut agent = agent();
         agent.set_agent_provider("claude");
         agent.submit("first", Vec::new(), false);
+        let id = agent.prompt_in_flight.clone().unwrap();
+        feed(&mut agent, json!({"type": "response", "command": "prompt", "id": id, "success": true}));
         feed(&mut agent, json!({"type": "agent_start"}));
         feed(&mut agent, json!({"type": "agent_end", "sessionFile": open.to_str().unwrap()}));
         agent.process_did_exit();
@@ -11247,6 +11713,7 @@ mod refused_send_tests {
     fn a_retry_after_a_crash_that_cannot_go_out_waits_in_the_queue() {
         let mut agent = coordinator();
         agent.submit("question", vec![png()], false);
+        feed(&mut agent, json!({"type": "agent_start"}));
         agent.process_did_exit();
         agent.retry();
         saving_fails(&mut agent);
@@ -11373,5 +11840,591 @@ mod history_before_launch_tests {
         let _ = std::fs::remove_dir_all(&home);
         assert!(agent.history_requested);
         assert_eq!(titles, ["Yesterday's chat"]);
+    }
+}
+
+#[cfg(test)]
+mod r14_agent_regression_tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::time::{Duration, Instant};
+
+    fn event(value: Value) -> PiRPCEvent {
+        PiRPCEvent::new(value.as_object().unwrap().clone()).unwrap()
+    }
+
+    fn png() -> crate::composer::AgentImage {
+        crate::composer::AgentImage::new("shot.png", "image/png", &[0x89, b'P', b'N', b'G', 1, 2, 3, 4], 0).unwrap()
+    }
+
+    #[test]
+    fn r14l_49_pending_prompts_state_machine_matches_mac_307() {
+        let img = png();
+        let mut pending = PendingPrompts::default();
+        pending.record("one".into(), "first".into(), vec![img.clone()], false);
+        assert_eq!(pending.resolve(Some("stale"), true), None);
+        assert_eq!(
+            pending.resolve(Some("one"), false),
+            Some(PendingPromptResolution::Restore {
+                text: "first".into(),
+                images: vec![img.clone()],
+                remove_row: ShownPromptRow::NotShown,
+            })
+        );
+        pending.record("two".into(), "second".into(), Vec::new(), false);
+        assert_eq!(pending.resolve(Some("one"), true), None);
+        assert_eq!(
+            pending.resolve(Some("two"), true),
+            Some(PendingPromptResolution::Append { text: "second".into(), images: Vec::new() })
+        );
+        pending.started(|_, _| panic!("accepted prompt already resolved"));
+
+        // Steer is never attached by agent_start; refusal restores it.
+        pending.record("steer-1".into(), "use align*".into(), vec![img.clone()], true);
+        pending.started(|_, _| panic!("agent_start must not attach a steer"));
+        assert_eq!(
+            pending.resolve(Some("steer-1"), false),
+            Some(PendingPromptResolution::Restore {
+                text: "use align*".into(),
+                images: vec![img.clone()],
+                remove_row: ShownPromptRow::NotShown,
+            })
+        );
+
+        // Early pi agent_start shows row once, keeps request until response.
+        for accepted in [true, false] {
+            pending.record("pi".into(), "reply".into(), Vec::new(), false);
+            pending.started(|text, _| {
+                assert_eq!(text, "reply");
+                ShownPromptRow::At(3)
+            });
+            pending.started(|_, _| panic!("duplicate start must not append twice"));
+            let expected = if accepted {
+                PendingPromptResolution::AlreadyShown
+            } else {
+                PendingPromptResolution::Restore {
+                    text: "reply".into(),
+                    images: Vec::new(),
+                    remove_row: ShownPromptRow::At(3),
+                }
+            };
+            assert_eq!(pending.resolve(Some("pi"), accepted), Some(expected));
+        }
+
+        // Trimmed early-shown row stays tracked so refusal decrements dropped_prompts.
+        pending.record("trimmed".into(), "old".into(), Vec::new(), false);
+        pending.started(|_, _| ShownPromptRow::At(1));
+        pending.adjust_removing(0..2);
+        assert_eq!(
+            pending.resolve(Some("trimmed"), false),
+            Some(PendingPromptResolution::Restore {
+                text: "old".into(),
+                images: Vec::new(),
+                remove_row: ShownPromptRow::Trimmed,
+            })
+        );
+
+        // Abandon returns only unshown items.
+        pending.record("shown".into(), "a".into(), Vec::new(), false);
+        pending.started(|_, _| ShownPromptRow::At(0));
+        pending.record("unshown".into(), "b".into(), vec![img.clone()], false);
+        assert_eq!(pending.abandon(), vec![("b".into(), vec![img])]);
+        assert!(pending.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14l_49_refused_direct_prompt_and_steer_restore_draft_with_no_phantom_bubbles() {
+        let dir = std::env::temp_dir().join(format!("pitex-r14l49-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_pi = dir.join("fake_pi.py");
+        crate::write_test_executable(
+            &fake_pi,
+            r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    cmd = msg.get("type", "")
+    req_id = msg.get("id")
+    def send(obj):
+        if req_id is not None: obj["id"] = req_id
+        print(json.dumps(obj), flush=True)
+    if cmd == "get_state":
+        send({"type": "response", "command": "get_state", "success": True, "data": {
+            "thinkingLevel": "medium", "capabilities": {"images": True, "steer": True, "fork": True, "rewind": True}
+        }})
+    elif cmd == "get_available_thinking_levels":
+        send({"type": "response", "command": "get_available_thinking_levels", "success": True, "data": {"levels": ["medium"]}})
+    elif cmd in ("get_available_models", "get_commands"):
+        send({"type": "response", "command": cmd, "success": True, "data": {"models": [], "commands": []}})
+    elif cmd in ("prompt", "steer"):
+        if req_id is None:
+            send({"type": "response", "command": cmd, "success": False, "error": f"missing id on {cmd}"})
+        elif "accept" in msg.get("message", ""):
+            send({"type": "response", "command": cmd, "success": True, "data": {}})
+        else:
+            send({"type": "response", "command": cmd, "success": False, "error": f"Backend refused {cmd}"})
+    else:
+        send({"type": "response", "command": cmd, "success": True, "data": {}})
+"#,
+            0o755,
+        );
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        let env = utf8_env_vars();
+        agent.process = Some(PiAgentProcess::start(&fake_pi, &dir, &[], &env).unwrap());
+        agent.connection = Connection::Ready;
+        agent.capabilities = AgentCapabilities { steer: true, images: true, fork: true, rewind_conversation: true, rewind_files: true };
+
+        let drain_until = |agent: &mut AgentCoordinator, label: &str, done: &dyn Fn(&AgentCoordinator) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(agent) && Instant::now() < deadline {
+                while let Some(ev) = agent.poll_event() {
+                    agent.handle(&ev);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(done(agent), "timed out waiting for {label}");
+        };
+
+        // 1. Refused direct prompt: 0 phantom user bubbles, text + image restored to paused queue, notice shown.
+        agent.submit("Fix equation 3", vec![png()], false);
+        assert_eq!(agent.prompt_count(), 0, "user bubble must wait for backend acceptance");
+        assert!(agent.has_pending_prompts());
+        drain_until(&mut agent, "refused prompt", &|a| a.status_message.as_deref() == Some("Backend refused prompt"));
+        assert_eq!(agent.prompt_count(), 0, "refused prompt must leave no phantom bubble");
+        assert!(!agent.has_pending_prompts());
+        assert_eq!(agent.queue.items.len(), 1);
+        assert!(agent.queue.paused);
+        assert_eq!((agent.queue.items[0].text.as_str(), agent.queue.items[0].images.len()), ("Fix equation 3", 1));
+        assert!(agent.transcript.iter().any(|e| e.role == TranscriptRole::Notice && e.status == TranscriptStatus::Failed && e.text == "Backend refused prompt"));
+
+        // 2. Refused direct steer: carries correlation id, 0 phantom bubbles, notice posted, text + image restored!
+        agent.queue.clear();
+        agent.is_running = true;
+        agent.submit("Use align*", vec![png()], true);
+        assert_eq!(agent.prompt_count(), 0);
+        drain_until(&mut agent, "refused steer", &|a| a.status_message.as_deref() == Some("Backend refused steer"));
+        assert_eq!(agent.prompt_count(), 0, "refused steer must leave no phantom bubble");
+        assert_eq!(agent.queue.items.len(), 1);
+        assert!(agent.queue.paused);
+        assert_eq!((agent.queue.items[0].text.as_str(), agent.queue.items[0].images.len()), ("Use align*", 1));
+        assert!(agent.transcript.iter().any(|e| e.role == TranscriptRole::Notice && e.status == TranscriptStatus::Failed && e.text == "Backend refused steer"));
+
+        // 3. Accepted prompt and accepted steer each append one user bubble.
+        agent.queue.clear();
+        agent.is_running = false;
+        agent.submit("accept prompt", vec![png()], false);
+        drain_until(&mut agent, "accepted prompt", &|a| a.prompt_count() == 1);
+        agent.is_running = true;
+        agent.submit("accept steer", Vec::new(), true);
+        drain_until(&mut agent, "accepted steer", &|a| a.prompt_count() == 2);
+        assert!(agent.queue.items.is_empty());
+
+        agent.shutdown_and_wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14l_49_pre_ack_exit_restores_draft_without_phantom_bubble_and_early_pi_rejection_removes_row() {
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        agent.capabilities = AgentCapabilities { steer: true, images: true, ..Default::default() };
+
+        // Pre-ack crash restores draft + images to paused queue with 0 phantom bubbles.
+        agent.submit("unsent before crash", vec![png()], false);
+        assert_eq!(agent.prompt_count(), 0);
+        agent.process_did_exit();
+        assert_eq!(agent.prompt_count(), 0);
+        assert_eq!(agent.queue.items.len(), 1);
+        assert!(agent.queue.paused);
+        assert_eq!((agent.queue.items[0].text.as_str(), agent.queue.items[0].images.len()), ("unsent before crash", 1));
+        assert!(agent.last_sent.is_none());
+
+        // Early pi agent_start followed by success:false removes the early bubble and restores draft.
+        let mut pi = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        pi.capabilities = AgentCapabilities { steer: true, images: true, ..Default::default() };
+        pi.submit("early start rejected", vec![png()], false);
+        let id = pi.prompt_in_flight.clone().unwrap();
+        pi.handle(&event(json!({"type": "agent_start"})));
+        assert_eq!(pi.prompt_count(), 1);
+        pi.handle(&event(json!({"type": "response", "command": "prompt", "id": id, "success": false, "error": "rate limit"})));
+        assert_eq!(pi.prompt_count(), 0, "early bubble must be removed on rejection");
+        assert_eq!(pi.queue.items.len(), 1);
+        assert_eq!((pi.queue.items[0].text.as_str(), pi.queue.items[0].images.len()), ("early start rejected", 1));
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                == Some("Z")
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14l_50_dropping_pi_agent_process_terminates_leader_and_grandchild() {
+        let dir = std::env::temp_dir().join(format!("pitex-r14l50-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pids.txt");
+        let pid_tmp = dir.join("pids.tmp");
+        let script = dir.join("orphan.sh");
+        crate::write_test_executable(
+            &script,
+            &format!(
+                "#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\nchild=$!\nprintf '%s %s\\n' \"$$\" \"$child\" > {:?} && mv {:?} {:?}\nwait\n",
+                pid_tmp.to_str().unwrap(),
+                pid_tmp.to_str().unwrap(),
+                pid_file.to_str().unwrap(),
+            ),
+            0o755,
+        );
+        let env = utf8_env_vars();
+        let proc = PiAgentProcess::start(&script, &dir, &[], &env).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (leader, grand) = loop {
+            if let Ok(content) = std::fs::read_to_string(&pid_file) {
+                let pids: Vec<i32> = content
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<i32>().ok())
+                    .collect();
+                if pids.len() >= 2 {
+                    break (pids[0], pids[1]);
+                }
+            }
+            assert!(Instant::now() < deadline, "pids.txt never contained two PIDs");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        drop(proc);
+
+        let wait_dead = Instant::now() + Duration::from_secs(3);
+        let mut alive_leader = true;
+        let mut alive_grand = true;
+        while Instant::now() < wait_dead {
+            alive_leader = process_alive(leader);
+            alive_grand = process_alive(grand);
+            if !alive_leader && !alive_grand {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if alive_leader || alive_grand {
+            unsafe { libc::kill(-leader, libc::SIGKILL); }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!alive_leader, "dropping PiAgentProcess left leader pid {leader} alive");
+        assert!(!alive_grand, "dropping PiAgentProcess left grandchild pid {grand} alive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14l_50_dropping_agent_coordinator_terminates_its_process() {
+        let dir = std::env::temp_dir().join(format!("pitex-r14l50-coord-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid.txt");
+        let pid_tmp = dir.join("pid.tmp");
+        let script = dir.join("hold.sh");
+        crate::write_test_executable(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > {:?} && mv {:?} {:?}\nsleep 30\n",
+                pid_tmp.to_str().unwrap(),
+                pid_tmp.to_str().unwrap(),
+                pid_file.to_str().unwrap(),
+            ),
+            0o755,
+        );
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        agent.process = Some(PiAgentProcess::start(&script, &dir, &[], &utf8_env_vars()).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "pid.txt never contained a valid PID");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(agent);
+        let wait_dead = Instant::now() + Duration::from_secs(3);
+        let mut alive = true;
+        while Instant::now() < wait_dead {
+            alive = process_alive(pid);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if alive {
+            unsafe { libc::kill(-pid, libc::SIGKILL); }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!alive, "dropping AgentCoordinator left process {pid} alive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14l_54_fast_exit_drains_all_final_stdout_jsonl_events() {
+        let dir = std::env::temp_dir().join(format!("pitex-r14l54-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("burst_exit.py");
+        crate::write_test_executable(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, os
+payload = {"type": "response", "command": "prompt", "success": False, "error": "fatal", "data": [{"k": i} for i in range(200)]}
+line = (json.dumps(payload) + "\n").encode()
+for _ in range(200):
+    os.write(1, line)
+os._exit(0)
+"#,
+            0o755,
+        );
+        let env = utf8_env_vars();
+        for run in 0..10 {
+            let proc = PiAgentProcess::start(&script, &dir, &[], &env).unwrap();
+            let mut seen = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                while proc.events.lock().unwrap().try_recv().is_ok() {
+                    seen += 1;
+                }
+                if proc.exited.lock().unwrap().try_recv().is_ok() {
+                    while proc.events.lock().unwrap().try_recv().is_ok() {
+                        seen += 1;
+                    }
+                    break;
+                }
+                assert!(Instant::now() < deadline, "run {run}: timed out");
+                std::thread::yield_now();
+            }
+            assert_eq!(seen, 200, "run {run}: dropped final stdout events ({seen}/200)");
+        }
+
+        // Also verify AgentCoordinator::process_did_exit() itself drains buffered stdout events.
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        agent.process = Some(PiAgentProcess::start(&script, &dir, &[], &env).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !agent.poll_exit() {
+            assert!(Instant::now() < deadline, "coordinator exit timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Call process_did_exit() directly WITHOUT draining poll_event() first.
+        agent.process_did_exit();
+        let notices = agent
+            .transcript
+            .iter()
+            .filter(|e| e.role == TranscriptRole::Notice && e.text == "fatal")
+            .count();
+        assert!(notices > 0, "process_did_exit must drain buffered stdout events before clearing process");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14w_32_auth_bat_doubles_percent_signs() {
+        let script = pi_installer::format_windows_authentication_script(
+            r"C:\Users\100%TEMP%\pi",
+            r"C:\bin;C:\100%PATH%",
+            "Login",
+            "/login",
+            r#"C:\Users\100%USER%\pi.exe"#,
+        );
+        assert!(
+            script.contains("100%%TEMP%%") && script.contains("100%%PATH%%") && script.contains("100%%USER%%"),
+            "auth .bat left unescaped % variables:\n{script}"
+        );
+    }
+
+    #[test]
+    fn r14w_34_windows_bun_install_bin_system_exes_and_non_empty_child_path() {
+        let mut env = HashMap::new();
+        env.insert("BUN_INSTALL".into(), r"C:\tools\bun\".into());
+        env.insert("NPM_CONFIG_PREFIX".into(), r"C:\tools\npm".into());
+        env.insert("PNPM_HOME".into(), r"C:\tools\pnpm".into());
+        let dirs = windows_prefix_env_dirs(&env, Path::new(r"C:\Users\alice"));
+        assert_eq!(dirs, vec![r"C:\tools\bun\bin", r"C:\tools\npm", r"C:\tools\pnpm"]);
+
+        assert_eq!(
+            resolve_windows_system_exe(Some(r"D:\WINNT\"), "taskkill.exe"),
+            PathBuf::from(r"D:\WINNT\System32\taskkill.exe")
+        );
+        assert_eq!(
+            resolve_windows_system_exe(None, "taskkill.exe"),
+            PathBuf::from(r"C:\Windows\System32\taskkill.exe")
+        );
+
+        let sysnative = resolve_windows_powershell_in(Some(r"C:\Windows"), |p| {
+            p == Path::new(r"C:\Windows\Sysnative\WindowsPowerShell\v1.0\powershell.exe")
+        });
+        assert_eq!(sysnative, PathBuf::from(r"C:\Windows\Sysnative\WindowsPowerShell\v1.0\powershell.exe"));
+        let system32 = resolve_windows_powershell_in(Some(r"C:\Windows"), |p| {
+            p == Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        });
+        assert_eq!(system32, PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"));
+        let fallback = resolve_windows_powershell_in(None, |_| false);
+        assert_eq!(fallback, PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"));
+        assert_ne!(fallback, PathBuf::from("powershell"));
+
+        // Bare executable name has empty `.parent()`; child_environment must never prepend a leading empty PATH entry.
+        let mut bare_env = HashMap::new();
+        bare_env.insert("PATH".into(), if cfg!(windows) { r";C:\bin;;C:\tools".into() } else { ":/usr/local/bin::/opt/bin".into() });
+        let child_env = AgentCoordinator::child_environment(Path::new("powershell"), &bare_env);
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let path_val = child_env.get("PATH").unwrap();
+        assert!(!path_val.starts_with(sep), "leading separator prepended CWD to PATH: {path_val:?}");
+        assert!(!path_val.split(sep).any(str::is_empty), "empty PATH segment survived: {path_val:?}");
+    }
+
+    #[test]
+    fn r14m_15_pi_auto_retry_will_retry_keeps_turn_running_and_clears_retry_on_success() {
+        let mut agent = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        agent.connection = Connection::Ready;
+        agent.submit("Prove theorem 1", Vec::new(), false);
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.restart_when_idle();
+        assert!(agent.pending_restart);
+
+        // Transient 503 with willRetry: true must NOT end turn, show TurnError, or trigger deferred restart.
+        agent.handle(&event(json!({
+            "type": "agent_end",
+            "willRetry": true,
+            "messages": [{"role": "assistant", "stopReason": "error", "errorMessage": "503 overloaded"}]
+        })));
+        assert!(agent.is_running, "Stop must stay visible during auto-retry backoff");
+        assert_eq!(agent.connection, Connection::Ready, "deferred restart must not kill retrying pi");
+        assert!(agent.pending_restart);
+        assert!(
+            agent.transcript.iter().all(|e| !matches!(e.meta, EntryMeta::TurnError { .. })),
+            "transient willRetry must not show a red TurnError/Retry button"
+        );
+        // Interactive submit during backoff queues instead of colliding with retrying pi.
+        agent.submit("Follow-up during backoff", Vec::new(), false);
+        assert_eq!(agent.queue.items.len(), 1);
+        assert_eq!(agent.prompt_wire.len(), 1);
+
+        // Retry starts and succeeds; auto_retry_end(success: true) clears any prior retry offers.
+        agent.handle(&event(json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": "503 overloaded"})));
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.push_turn_error(crate::turn_state::ErrorCode::RateLimited, "stale".into());
+        assert!(agent.transcript.iter().any(|e| matches!(e.meta, EntryMeta::TurnError { retry: true, .. })));
+        agent.handle(&event(json!({"type": "auto_retry_end", "success": true})));
+        assert!(
+            agent.transcript.iter().all(|e| !matches!(e.meta, EntryMeta::TurnError { retry: true, .. })),
+            "auto_retry_end(success:true) must clear stale retry offers"
+        );
+        agent.handle(&event(json!({"type": "agent_end", "willRetry": false, "messages": [{"role": "assistant", "content": [{"type": "text", "text": "Done."}]}]})));
+        assert!(!agent.is_running);
+        assert_eq!(agent.connection, Connection::Idle, "deferred restart runs once final agent_end settles");
+
+        // agent_settled settles a turn if backoff aborts without a second agent_end.
+        let mut aborted = AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+        aborted.handle(&event(json!({"type": "agent_start"})));
+        aborted.handle(&event(json!({"type": "agent_end", "willRetry": true})));
+        assert!(aborted.is_running);
+        aborted.handle(&event(json!({"type": "auto_retry_end", "success": false, "finalError": "aborted"})));
+        aborted.handle(&event(json!({"type": "agent_settled"})));
+        assert!(!aborted.is_running);
+    }
+
+    #[test]
+    fn r14m_02_multi_file_diff_counts_ignore_headers_and_approval_preserves_fields() {
+        let multi = ToolDetail {
+            kind: "edit".into(),
+            diff: Some(
+                "--- a/main.tex\n\
+                 +++ b/main.tex\n\
+                 @@ -1,1 +1,1 @@\n\
+                 -old\n\
+                 +new\n\
+                 --- a/.git/hooks/pre-commit\n\
+                 +++ b/.git/hooks/pre-commit\n\
+                 @@ -0,0 +1,2 @@\n\
+                 +#!/bin/sh\n\
+                 +evil\n"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(multi.diff_counts(), (3, 1), "second-file ---/+++ headers must not be counted as changes");
+
+        // Also check git diff headers and bare @@ headers without numeric counts.
+        let bare = ToolDetail {
+            kind: "edit".into(),
+            diff: Some(
+                "diff --git a/a.tex b/a.tex\n\
+                 --- a/a.tex\n\
+                 +++ b/a.tex\n\
+                 @@\n\
+                 -x\n\
+                 +y\n\
+                 --- a/b.tex\n\
+                 +++ b/b.tex\n\
+                 @@\n\
+                 +z\n"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(bare.diff_counts(), (2, 1));
+
+        // Actual in-hunk lines starting with --- / +++ are still counted.
+        let latex_dash = ToolDetail {
+            kind: "edit".into(),
+            diff: Some(
+                "@@ -1,2 +1,2 @@\n\
+                  context\n\
+                 --- em-dash\n\
+                 +++ plus-plus\n"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(latex_dash.diff_counts(), (1, 1));
+
+        // AgentApprovalRequest::decode preserves detail, tool (with uncut command), actions, kind, plan.
+        let long_cmd = format!("latexmk {}", "a".repeat(3_000));
+        let req = AgentApprovalRequest::decode(
+            json!({
+                "id": "apr-1",
+                "kind": "file",
+                "title": "Edit files",
+                "detail": "Files: main.tex, .git/hooks/pre-commit\nReplace all: true",
+                "toolDetail": {
+                    "kind": "edit",
+                    "path": "/proj/main.tex",
+                    "command": long_cmd,
+                    "diff": "--- a/main.tex\n+++ b/main.tex\n@@ -1,1 +1,1 @@\n-cell\n+unit"
+                },
+                "actions": [
+                    {"id": "approve", "label": "Allow once", "behavior": "allow", "variant": "primary"},
+                    {"id": "deny", "label": "Deny", "behavior": "deny", "variant": "danger"}
+                ],
+                "plan": "## Steps\n1. Inspect"
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert_eq!(req.kind, "file");
+        assert!(req.detail.contains(".git/hooks/pre-commit"));
+        assert!(req.detail.contains("Replace all: true"));
+        assert_eq!(req.actions.len(), 2);
+        assert_eq!(req.plan.as_deref(), Some("## Steps\n1. Inspect"));
+        let tool = req.tool.expect("toolDetail preserved");
+        assert_eq!(tool.command.as_deref().map(str::len), Some(long_cmd.len()), "approval command must not be truncated");
+        assert_eq!(tool.diff_counts(), (1, 1));
     }
 }

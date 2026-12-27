@@ -1071,3 +1071,62 @@ fn rename_label_reaches_inactive_text() {
     assert_eq!(count, 5);
     assert_eq!(renamed, source.replace("{q}", "{z}"));
 }
+
+/// R14L-47: declarations inside `\iffalse ... \fi` must never leak
+/// `defines_hidden_labels`, `bibliography_resources`, `custom_verbatim`, or
+/// `custom_lists` into live indexing and diagnostics, while keeping `includes`
+/// and recording `inactive_branches`.
+#[test]
+fn iffalse_declarations_do_not_leak_into_live_analysis() {
+    let parse = |source: &str| {
+        LanguageFileSnapshot::parse_structure("main.tex", 1, source, TeXDialect::Latex).unwrap()
+    };
+
+    // 1. \newcommand making a label inside \iffalse must not suppress missing-label diagnostics.
+    let s1 = parse(
+        "\\documentclass{article}\n\\iffalse\n\\newcommand{\\tagit}[1]{\\label{#1}}\n\\fi\n\
+         \\begin{document}\nSee \\ref{missing}.\n\\end{document}\n",
+    );
+    assert!(!s1.defines_hidden_labels);
+    assert_eq!(s1.inactive_branches.len(), 1);
+    let d1 = ProjectLanguageIndex::new(vec![s1]).unwrap().diagnostics();
+    assert!(
+        d1.iter().any(|d| matches!(d, LanguageDiagnostic::MissingLabel { key, .. } if key == "missing")),
+        "{d1:?}"
+    );
+
+    // 2. \externaldocument inside \iffalse must not set defines_hidden_labels.
+    let s2 = parse("\\iffalse\n\\externaldocument{other}\n\\fi\n\\ref{missing}\n");
+    assert!(!s2.defines_hidden_labels);
+
+    // 3. \bibliography inside \iffalse must not populate bibliography_resources.
+    let s3 = parse(
+        "\\documentclass{article}\n\\iffalse\n\\bibliography{draft}\n\\fi\n\
+         \\begin{document}\nCite \\cite{missing}.\n\\end{document}\n",
+    );
+    assert!(s3.bibliography_resources.is_empty(), "{:?}", s3.bibliography_resources);
+
+    // 4. \lstnewenvironment inside \iffalse must not make live \begin{code} verbatim.
+    let s4 = parse(
+        "\\documentclass{article}\n\\iffalse\n\\lstnewenvironment{code}{}{}\n\\fi\n\
+         \\begin{document}\n\\begin{code}\n\\section{S}\n\\label{l}\n\\end{code}\n\\end{document}\n",
+    );
+    assert_eq!(s4.outline.len(), 1);
+    assert_eq!(s4.outline[0].title, "S");
+    assert_eq!(s4.references.len(), 1);
+    assert_eq!(s4.references[0].key, "l");
+
+    // 5. \newlist inside \iffalse must not suppress label= on live environments.
+    let s5 = parse(
+        "\\documentclass{article}\n\\iffalse\n\\newlist{problems}{enumerate}{1}\n\\fi\n\
+         \\begin{document}\n\\begin{problems}[label=prob:1]\n\\end{problems}\n\\end{document}\n",
+    );
+    assert_eq!(s5.references.len(), 1);
+    assert_eq!(s5.references[0].key, "prob:1");
+
+    // 6. \iffalse ... \fi reaching EOF still keeps includes and does not panic.
+    let s6 = parse("\\iffalse\\input{archived}\\fi");
+    assert_eq!(s6.includes.len(), 1);
+    assert_eq!(s6.includes[0].target, "archived");
+    assert_eq!(s6.inactive_branches.len(), 1);
+}

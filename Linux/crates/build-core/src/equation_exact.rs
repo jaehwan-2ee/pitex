@@ -122,8 +122,12 @@ impl ExactEquationProfile {
         if tokens.iter().any(|t| t.contains('"') || t.contains('\'')) {
             return None;
         }
-        let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
-        let program = program.strip_suffix(".exe").unwrap_or(program);
+        let program = first
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(first)
+            .to_ascii_lowercase();
+        let program = program.strip_suffix(".exe").unwrap_or(&program);
         let flags: Vec<&str> = tokens
             .iter()
             // Drop ONE dash from `--` spellings: `--no-x` → `-no-x`.
@@ -152,7 +156,9 @@ impl ExactEquationProfile {
                         }
                         _ => {
                             if let Some(value) = flag.strip_prefix("-pdflatex=") {
-                                match value.trim() {
+                                let value = value.trim().to_ascii_lowercase();
+                                let value = value.strip_suffix(".exe").unwrap_or(&value);
+                                match value {
                                     "pdflatex" => Some(ExactEquationEngine::PdfLaTeX),
                                     "xelatex" => Some(ExactEquationEngine::XeLaTeX),
                                     "lualatex" => Some(ExactEquationEngine::LuaLaTeX),
