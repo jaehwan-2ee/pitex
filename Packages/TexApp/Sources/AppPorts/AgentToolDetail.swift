@@ -190,10 +190,11 @@ public struct AgentToolDetail: Equatable, Sendable {
     }
 
     /// Cuts a long diff at a line boundary; a leading backslash is a meta
-    /// line for `GitSupport.parseFileDiff`.
+    /// line for `GitSupport.parseFileDiff`. Counts UTF-16 code units to match
+    /// the bridge's JavaScript `string.length` cap.
     static func boundedDiff(_ diff: String) -> String {
-        guard diff.utf8.count > diffCap else { return diff }
-        let prefix = String(decoding: diff.utf8.prefix(diffCap), as: UTF8.self)
+        guard diff.utf16.count > diffCap else { return diff }
+        let prefix = String(decoding: diff.utf16.prefix(diffCap), as: UTF16.self)
         let cut = prefix.lastIndex(of: "\n").map { String(prefix[..<$0]) } ?? prefix
         return cut + "\n\\ diff truncated"
     }

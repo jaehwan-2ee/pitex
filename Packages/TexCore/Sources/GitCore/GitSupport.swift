@@ -224,6 +224,10 @@ public struct GitStatus: Sendable, Equatable {
     /// Raw UTF-8 path bytes -> staged mode/OID/status digest for committable
     /// staged entries (excluding non-conflicted `.pitex-live` paths).
     public var stagedHashes: [Data: String]
+    /// Resolved OIDs of in-progress sequencer refs (`MERGE_HEAD`, etc.).
+    public var inProgressHeads: [String: String]
+    /// Content fingerprint of tracked worktree modifications when committing with `commit -am`.
+    public var worktreeFingerprint: String?
 
     public init(
         root: String,
@@ -235,7 +239,9 @@ public struct GitStatus: Sendable, Equatable {
         behind: Int,
         staged: [GitChange],
         unstaged: [GitChange],
-        stagedHashes: [Data: String] = [:]
+        stagedHashes: [Data: String] = [:],
+        inProgressHeads: [String: String] = [:],
+        worktreeFingerprint: String? = nil
     ) {
         self.root = root
         self.repoName = repoName
@@ -247,6 +253,8 @@ public struct GitStatus: Sendable, Equatable {
         self.staged = staged
         self.unstaged = unstaged
         self.stagedHashes = stagedHashes
+        self.inProgressHeads = inProgressHeads
+        self.worktreeFingerprint = worktreeFingerprint
     }
 
     public static func == (lhs: GitStatus, rhs: GitStatus) -> Bool {
@@ -260,7 +268,15 @@ public struct GitStatus: Sendable, Equatable {
             && lhs.staged == rhs.staged
             && lhs.unstaged == rhs.unstaged
             && lhs.stagedHashes == rhs.stagedHashes
+            && lhs.inProgressHeads == rhs.inProgressHeads
+            && lhs.worktreeFingerprint == rhs.worktreeFingerprint
     }
+}
+
+/// Outcome of a Git read helper that returns a value or a user-facing error message.
+public enum GitReadOutcome<Value: Sendable>: Sendable {
+    case ok(Value)
+    case failed(String)
 }
 
 /// Outcome of capturing a Changes row snapshot before Discard confirmation.
@@ -506,6 +522,200 @@ public enum GitSupport {
     /// Pseudo-refs present while a merge, cherry-pick, revert, or rebase is in progress.
     public static let inProgressHeadRefs = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"]
     public static func verifyRefArgs(_ ref: String) -> [String] { ["rev-parse", "-q", "--verify", ref] }
+    public static let inProgressHeadsArgs: [String] = {
+        let refs = inProgressHeadRefs.joined(separator: " ")
+        let alias = "alias.pitex-in-progress-heads=!f() { for r in \(refs); do o=$(git rev-parse -q --verify \"$r\" 2>/dev/null || true); printf '%s=%s\\n' \"$r\" \"$o\"; done; }; f"
+        return ["-c", alias, "pitex-in-progress-heads"]
+    }()
+
+    public static func parseInProgressHeads(_ raw: String) -> [String: String] {
+        var heads: [String: String] = [:]
+        for line in splitLF(raw) {
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let ref = String(line[..<eq])
+            let oid = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if inProgressHeadRefs.contains(ref), !oid.isEmpty {
+                heads[ref] = oid
+            }
+        }
+        return heads
+    }
+
+    /// Reads in-progress head refs directly from `.git` for standard local repos
+    /// without spawning a subprocess. Returns `nil` for non-standard layouts.
+    public static func readLocalInProgressHeads(in root: String) -> [String: String]? {
+        guard ProcessInfo.processInfo.environment["GIT_DIR"] == nil else { return nil }
+        let dotGit = (root as NSString).appendingPathComponent(".git")
+        var info = stat()
+        guard lstat(dotGit, &info) == 0 else { return nil }
+        let gitDir: String
+        if info.st_mode & S_IFMT == S_IFDIR {
+            gitDir = dotGit
+        } else if info.st_mode & S_IFMT == S_IFREG,
+                  let text = try? String(contentsOfFile: dotGit, encoding: .utf8),
+                  let firstLine = text.split(whereSeparator: \.isNewline).first,
+                  firstLine.hasPrefix("gitdir:") {
+            let raw = firstLine.dropFirst(7).trimmingCharacters(in: .whitespaces)
+            guard !raw.isEmpty else { return nil }
+            gitDir = raw.hasPrefix("/") ? raw : (root as NSString).appendingPathComponent(raw)
+        } else {
+            return nil
+        }
+        var heads: [String: String] = [:]
+        for ref in inProgressHeadRefs {
+            let refPath = (gitDir as NSString).appendingPathComponent(ref)
+            var refInfo = stat()
+            if lstat(refPath, &refInfo) != 0 {
+                if errno == ENOENT { continue }
+                return nil
+            }
+            guard let raw = try? String(contentsOfFile: refPath, encoding: .utf8) else { return nil }
+            let oid = (raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? "")
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased()
+            guard (oid.count == 40 || oid.count == 64),
+                  oid.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) else {
+                return nil
+            }
+            heads[ref] = oid
+        }
+        return heads
+    }
+
+    public static func readInProgressHeads(
+        in root: String,
+        isRemote: Bool,
+        run: @Sendable (_ arguments: [String]) async -> GitCommandResult
+    ) async -> GitReadOutcome<[String: String]> {
+        if !isRemote, let local = readLocalInProgressHeads(in: root) {
+            return .ok(local)
+        }
+        let result = await run(inProgressHeadsArgs)
+        guard result.code == 0 else { return .failed(result.errorText) }
+        return .ok(parseInProgressHeads(result.stdout))
+    }
+
+    /// Tracked worktree files whose bytes `commit -am` would commit.
+    public static func commitWorktreeFiles(_ status: GitStatus) -> [String] {
+        guard !status.hasCommittableStagedChanges else { return [] }
+        var seen = Set<Data>()
+        var files: [String] = []
+        for change in status.unstaged {
+            switch change.kind {
+            case .untracked, .deleted, .conflicted: continue
+            default: if isLiveOutputPath(change.path) { continue }
+            }
+            if seen.insert(Data(change.path.utf8)).inserted {
+                files.append(change.path)
+            }
+        }
+        return files.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+    }
+
+    /// Local content fingerprint of `commitWorktreeFiles(status)` without spawning git.
+    public static func localWorktreeFingerprint(for status: GitStatus, in root: String) -> String? {
+        guard !status.hasCommittableStagedChanges, status.hasCommittableChanges else { return nil }
+        let files = commitWorktreeFiles(status)
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        var h1: UInt64 = 14_695_981_039_346_656_037
+        var h2: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func mix(_ bytes: UnsafeRawBufferPointer) {
+            for b in bytes {
+                h1 ^= UInt64(b)
+                h1 &*= 1_099_511_628_211
+                h2 = (h2 &* 0x517C_C1B7_2722_0A95) ^ UInt64(b) &+ 0x9E37_79B9_7F4A_7C15
+            }
+        }
+        func mixString(_ s: String) {
+            s.utf8.withContiguousStorageIfAvailable { buf in
+                mix(UnsafeRawBufferPointer(buf))
+            } ?? Array(s.utf8).withUnsafeBytes { mix($0) }
+        }
+        for file in files {
+            mixString(file)
+            mixString("\0")
+            let fullPath = prefix + file
+            var info = stat()
+            if lstat(fullPath, &info) != 0 {
+                if errno == ENOENT {
+                    mixString("X\0")
+                    continue
+                }
+                return nil
+            }
+            switch info.st_mode & S_IFMT {
+            case S_IFLNK:
+                guard let target = readlinkBytes(atPath: fullPath) else { return nil }
+                mixString("L:")
+                target.withUnsafeBytes { mix($0) }
+                mixString("\0")
+            case S_IFREG:
+                let fd = open(fullPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else { return nil }
+                defer { _ = close(fd) }
+                var openInfo = stat()
+                guard fstat(fd, &openInfo) == 0 else { return nil }
+                if openInfo.st_mode & S_IFMT != S_IFREG {
+                    mixString("S:changed\0")
+                    continue
+                }
+                mixString("F:\(openInfo.st_size):")
+                var chunk = [UInt8](repeating: 0, count: 65_536)
+                while true {
+                    let count = chunk.withUnsafeMutableBytes { buf in
+                        read(fd, buf.baseAddress, buf.count)
+                    }
+                    if count < 0 {
+                        if errno == EINTR { continue }
+                        return nil
+                    }
+                    if count == 0 { break }
+                    chunk.withUnsafeBytes { buf in
+                        mix(UnsafeRawBufferPointer(rebasing: buf[0..<count]))
+                    }
+                }
+                mixString("\0")
+            case S_IFDIR:
+                mixString("D\0")
+            default:
+                mixString("S:\(info.st_mode & S_IFMT):\(info.st_dev):\(info.st_ino)\0")
+            }
+        }
+        return String(format: "worktree:%016llx%016llx", h1, h2)
+    }
+
+    /// Computes the `commit -am` worktree content fingerprint locally or over SSH.
+    public static func commitWorktreeFingerprint(
+        for status: GitStatus,
+        in root: URL,
+        isRemote: Bool,
+        run: @Sendable (_ arguments: [String]) async -> GitCommandResult
+    ) async -> GitReadOutcome<String?> {
+        guard !status.hasCommittableStagedChanges, status.hasCommittableChanges else { return .ok(nil) }
+        if !isRemote {
+            guard let fp = localWorktreeFingerprint(for: status, in: root.path) else {
+                return .failed("Could not read modified files in the working tree.")
+            }
+            return .ok(fp)
+        }
+        let files = commitWorktreeFiles(status)
+        var raw = "worktree:"
+        var offset = 0
+        while offset < files.count {
+            guard !Task.isCancelled else { return .failed("Git request cancelled") }
+            let end = min(offset + 200, files.count)
+            let chunk = Array(files[offset ..< end])
+            let hashed = await run(remoteSnapshotArgs(chunk))
+            guard hashed.code == 0 else {
+                let detail = hashed.errorText
+                return .failed(detail.isEmpty ? "Remote commit fingerprint failed with status \(hashed.code)" : detail)
+            }
+            raw += chunk.joined(separator: "\0") + "\0\0" + hashed.stdout + "\0\0"
+            offset = end
+        }
+        return .ok(raw)
+    }
+
     public static let unstageAllInProgressError = "Cannot unstage all changes while a merge, rebase, cherry-pick, or revert is in progress."
     /// `commit -a` stages tracked files only; untracked rows need an
     /// explicit `add` first (same as VSCode's "Commit All").
@@ -530,6 +740,7 @@ public enum GitSupport {
         }
         guard shown.branch.utf8.elementsEqual(now.branch.utf8),
               shown.headOid == now.headOid,
+              shown.inProgressHeads == now.inProgressHeads,
               shown.hasCommittableStagedChanges == now.hasCommittableStagedChanges,
               scope(shown) == scope(now) else {
             return true
@@ -537,7 +748,7 @@ public enum GitSupport {
         if shown.hasCommittableStagedChanges {
             return shown.stagedHashes != now.stagedHashes
         }
-        return false
+        return shown.worktreeFingerprint != now.worktreeFingerprint
     }
     public static let commitScopeChangedMessage =
         "Cannot commit: the pending changes changed after the list was shown. Review the list and try again."
@@ -976,7 +1187,8 @@ public enum GitSupport {
     /// when the file differs, so callers treat codes 0 and 1 as success there.
     public static func workingFileDiffArgs(_ change: GitChange) -> [String] {
         if change.kind == .untracked {
-            return ["diff", "--no-color", "--no-ext-diff", "--no-index", "--unified=\(diffContextLines)", "--", "/dev/null", change.path]
+            let target = change.path == "-" ? "./-" : change.path
+            return ["diff", "--no-color", "--no-ext-diff", "--no-index", "--unified=\(diffContextLines)", "--", "/dev/null", target]
         }
         if change.kind == .conflicted {
             return ["diff", "--no-color", "--no-ext-diff", "--ours", "--unified=\(diffContextLines)", "--", literalPathspec(change.path)]

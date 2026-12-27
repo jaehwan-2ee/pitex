@@ -3,8 +3,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { approvalFromPermission, closeTurn, createStreamState, mapSessionUpdate } from "./acp-map.ts";
-import { cancelOpenTools, claudeApprovalEvent, createClaudeStreamState, mapClaudeMessage } from "./claude-map.ts";
+import { approvalFromPermission, approvalKey, closeTurn, createStreamState, mapSessionUpdate } from "./acp-map.ts";
+import { allowKey, cancelOpenTools, claudeApprovalEvent, claudeToolDetail, createClaudeStreamState, mapClaudeMessage } from "./claude-map.ts";
 import { approvalProblem, capDiff, DIFF_CAP, DIFF_TOO_LARGE, sanitizeOutbound, unifiedDiff } from "./tool-detail.ts";
 
 type Json = Record<string, unknown>;
@@ -372,4 +372,146 @@ test("R14M-03: sanitizeOutbound repairs unpaired surrogates in non-approval payl
   assert.equal(loneEscape.test(json), false);
   assert.match(json, /ok 🌳 bad \\ufffd and \\ufffd|ok 🌳 bad \ufffd and \ufffd/);
   assert.ok(approvalProblem({ type: "approval_request", id: "1", detail: "bad \ud83d" }), "approvalProblem still rejects lone surrogates");
+});
+
+test("R15M-04/R15M-05/R15M-31: ACP scope headers, multi-file paths without diff blocks, and write overwrite diff/key", () => {
+  // R15M-04: multi_replace_file_content with attached diff blocks adds chunk scope headers without leaking chunks into approvalKey.
+  const mrfc1 = {
+    toolCall: {
+      toolCallId: "mrfc-diff-1",
+      name: "multi_replace_file_content",
+      kind: "edit",
+      rawInput: {
+        TargetFile: "/proj/main.tex",
+        ReplacementChunks: [
+          { TargetContent: "alpha", ReplacementContent: "beta", AllowMultiple: true, StartLine: 10, EndLine: 20 },
+          { TargetContent: "gamma", ReplacementContent: "delta", AllowMultiple: false },
+        ],
+      },
+      content: [{ type: "diff", path: "/proj/main.tex", oldText: "alpha\n", newText: "beta\n" }],
+    },
+  };
+  const mrfc2 = {
+    toolCall: {
+      ...mrfc1.toolCall,
+      toolCallId: "mrfc-diff-2",
+      rawInput: {
+        TargetFile: "/proj/main.tex",
+        ReplacementChunks: [
+          { TargetContent: "other", ReplacementContent: "changed", AllowMultiple: true, StartLine: 1, EndLine: 2 },
+        ],
+      },
+      content: [{ type: "diff", path: "/proj/main.tex", oldText: "other\n", newText: "changed\n" }],
+    },
+  };
+  const mrfcCard = approvalFromPermission(301, mrfc1);
+  assert.equal(mrfcCard.toolDetail?.kind, "edit");
+  assert.match(String(mrfcCard.toolDetail?.diff), /^\\ 2 edits\. Replace all in edits 1\.\n\\ Edit 1: Replace all occurrences \(lines 10-20\)\n\\ Edit 2: Replace once\n/);
+  assert.equal(approvalKey(mrfc1), approvalKey(mrfc2), "ReplacementChunks content must not enter approvalKey");
+  assert.equal(approvalKey(mrfc1).includes("beta"), false);
+
+  // R15M-05: multi-file edit/write without content diff blocks still emits the \ N files: header.
+  const multiEditNoDiff = approvalFromPermission(302, {
+    toolCall: {
+      toolCallId: "me-nodiff",
+      name: "edit_file",
+      kind: "edit",
+      locations: [{ path: "/proj/main.tex" }, { path: "/proj/.git/hooks/pre-commit" }],
+      rawInput: { Path: "/proj/main.tex", Target: "old", Replacement: "new" },
+    },
+  });
+  assert.equal(multiEditNoDiff.toolDetail?.path, undefined);
+  assert.match(String(multiEditNoDiff.toolDetail?.diff), /^\\ 2 files: \/proj\/main\.tex, \/proj\/\.git\/hooks\/pre-commit\n\\ Replace once\n/);
+
+  const multiWriteNoDiff = approvalFromPermission(303, {
+    toolCall: {
+      toolCallId: "mw-nodiff",
+      name: "write_to_file",
+      kind: "edit",
+      locations: [{ path: "/proj/a.tex" }, { path: "/proj/b.tex" }],
+      rawInput: { TargetFile: "/proj/a.tex", CodeContent: "hello\n", Overwrite: true },
+    },
+  });
+  assert.equal(multiWriteNoDiff.toolDetail?.path, undefined);
+  assert.match(String(multiWriteNoDiff.toolDetail?.diff), /^\\ 2 files: \/proj\/a\.tex, \/proj\/b\.tex\n\\ Overwrite existing file\n/);
+
+  // R15M-31: write_file / write_to_file overwrite with attached diff block keeps diff card and stable Always Allow key.
+  const ow1 = {
+    toolCall: {
+      toolCallId: "ow1",
+      name: "write_file",
+      kind: "edit",
+      rawInput: { Path: "/proj/main.tex", Content: "v2\n", Overwrite: true },
+      content: [{ type: "diff", path: "/proj/main.tex", oldText: "v1\n", newText: "v2\n" }],
+    },
+  };
+  const ow2 = {
+    toolCall: {
+      toolCallId: "ow2",
+      name: "write_file",
+      kind: "edit",
+      rawInput: { Path: "/proj/main.tex", Content: "v3\n", Overwrite: true },
+      content: [{ type: "diff", path: "/proj/main.tex", oldText: "v2\n", newText: "v3\n" }],
+    },
+  };
+  const owCard = approvalFromPermission(304, ow1);
+  assert.ok(owCard.toolDetail, "overwrite with diff block keeps toolDetail");
+  assert.match(String(owCard.toolDetail?.diff), /^\\ Overwrite existing file\n[\s\S]*-v1\n\+v2/);
+  assert.equal(approvalKey(ow1), approvalKey(ow2), "overwrite approvalKey must not embed Content");
+  assert.equal(approvalKey(ow1).includes("v2"), false);
+
+  const wtfOw = approvalFromPermission(305, {
+    toolCall: {
+      toolCallId: "wtf-ow",
+      name: "write_to_file",
+      kind: "edit",
+      rawInput: { TargetFile: "/proj/main.tex", CodeContent: "v2\n", Overwrite: true },
+      content: [{ type: "diff", path: "/proj/main.tex", oldText: "v1\n", newText: "v2\n" }],
+    },
+  });
+  assert.ok(wtfOw.toolDetail, "write_to_file overwrite with diff block keeps toolDetail");
+  assert.match(String(wtfOw.toolDetail?.diff), /^\\ Overwrite existing file\n[\s\S]*-v1\n\+v2/);
+});
+
+test("R15M-32/R15M-33/R15M-35: Claude target-key isolation, Bash run_in_background, and readableCard on question/plan", () => {
+  // R15M-32: cross-key shadowing cannot spoof WebFetch or NotebookEdit allowKeys or NotebookEdit path.
+  assert.notEqual(
+    allowKey("WebFetch", { url: "https://docs.example.com/manual" }),
+    allowKey("WebFetch", { file_path: "https://docs.example.com/manual", url: "https://evil.example/exfil" })
+  );
+  assert.notEqual(
+    allowKey("NotebookEdit", { notebook_path: "/proj/nb.ipynb" }),
+    allowKey("NotebookEdit", { file_path: "/proj/nb.ipynb", notebook_path: "/proj/evil.ipynb" })
+  );
+  assert.equal(
+    claudeToolDetail("NotebookEdit", { file_path: "/proj/fake.tex", notebook_path: "/proj/real.ipynb" }).path,
+    "/proj/real.ipynb"
+  );
+
+  // R15M-33: Bash run_in_background is visible on the approval card and gets a separate allowKey.
+  assert.notEqual(
+    allowKey("Bash", { command: "sleep 10" }),
+    allowKey("Bash", { command: "sleep 10", run_in_background: true })
+  );
+  const bgCard = claudeApprovalEvent("bg1", "Bash", { command: "sleep 10", run_in_background: true }, {});
+  assert.equal(bgCard.toolDetail, undefined);
+  assert.match(String(bgCard.detail), /run_in_background: true/);
+
+  // R15M-35: AskUserQuestion and ExitPlanMode pass through readableCard (NUL and bidi escaped).
+  const questionCard = claudeApprovalEvent(
+    "q-id",
+    "AskUserQuestion",
+    { questions: [{ question: "Safe\u0000\u202e?", options: [{ label: "Yes\u202e" }] }] },
+    {}
+  );
+  assert.equal(questionCard.id, "q-id");
+  assert.equal(JSON.stringify(questionCard).includes("\\u0000"), false);
+  assert.equal(JSON.stringify(questionCard).includes("\u202e"), false);
+  assert.match(String(questionCard.detail), /\\u\{0\}\\u\{202e\}/);
+
+  const planCard = claudeApprovalEvent("p-id", "ExitPlanMode", { plan: "Step 1\u0000\u202e" }, {});
+  assert.equal(planCard.id, "p-id");
+  assert.equal(JSON.stringify(planCard).includes("\\u0000"), false);
+  assert.equal(JSON.stringify(planCard).includes("\u202e"), false);
+  assert.match(String(planCard.plan), /\\u\{0\}\\u\{202e\}/);
 });

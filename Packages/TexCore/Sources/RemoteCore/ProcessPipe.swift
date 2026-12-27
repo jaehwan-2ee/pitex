@@ -36,6 +36,7 @@ enum ProcessPipe {
         var timedOut = false
         var cut = false
         var preMarkerOverflow = false
+        var exited = false
         var finished = false
         var lastActivity = DispatchTime.now()
         var filePositions: [Int64] = []
@@ -128,6 +129,11 @@ enum ProcessPipe {
                     let group = DispatchGroup()
                     group.enter()
                     process.terminationHandler = { _ in
+                        box.withLock { box in
+                            box.exited = true
+                            box.watchdog?.cancel()
+                            box.watchdog = nil
+                        }
                         stopReading(box.readers)
                         group.leave()
                     }
@@ -150,6 +156,7 @@ enum ProcessPipe {
                         // itself: their shared offsets are its progress.
                         let files = [inputHandle, outputHandle].compactMap { $0?.fileDescriptor }
                         box.withLock { box in
+                            guard !box.exited, !box.finished, !box.cancelled else { return }
                             box.filePositions = files.map { Int64(lseek($0, 0, SEEK_CUR)) }
                             box.lastActivity = .now()
                             armWatchdog(box, timeout: timeout, files: files, after: timeout)
@@ -389,7 +396,7 @@ enum ProcessPipe {
     private static func armWatchdog(_ box: Box, timeout: TimeInterval, files: [Int32], after delay: TimeInterval) {
         let item = DispatchWorkItem {
             let expired: Bool = box.withLock { box in
-                guard !box.finished, !box.cancelled else { return false }
+                guard !box.exited, !box.finished, !box.cancelled, !box.cut, !box.preMarkerOverflow else { return false }
                 let positions = files.map { Int64(lseek($0, 0, SEEK_CUR)) }
                 if positions != box.filePositions {
                     box.filePositions = positions

@@ -11,6 +11,7 @@ enum SyncTeXSupportError: LocalizedError {
     case staleResult
     case ambiguousResult
     case missingMetadata
+    case budgetExceeded
 
     var errorDescription: String? {
         switch self {
@@ -20,6 +21,7 @@ enum SyncTeXSupportError: LocalizedError {
         case .staleResult: "SyncTeX results no longer match the current PDF or source."
         case .ambiguousResult: "SyncTeX returned more than one exact match."
         case .missingMetadata: "The build did not produce a .synctex file next to the PDF."
+        case .budgetExceeded: "SyncTeX metadata exceeded the safety limit."
         }
     }
 }
@@ -107,13 +109,12 @@ private enum SyncTeXVerifiedPairs {
     }
 }
 
-/// The single companion file upstream `synctex` (both the bundled C parser and
-/// the CLI) actually opens: plain `.synctex` when present, else `.synctex.gz`.
-/// Using one selector for validation, fingerprinting and parsing ensures a
-/// stale plain file can never win after its compressed sibling passed.
+/// The companion file to use for `pdfURL`: skips empty or older plain
+/// `.synctex` files so they cannot mask a valid `.synctex.gz`. Using one
+/// selector for validation, fingerprinting and parsing keeps every path
+/// aligned.
 func synctexCompanionURL(for pdfURL: URL) -> URL {
-    let plain = pdfURL.deletingPathExtension().appendingPathExtension("synctex")
-    return FileManager.default.fileExists(atPath: plain.path) ? plain : plain.appendingPathExtension("gz")
+    SyncTeXIndex.companionURL(for: pdfURL)
 }
 
 func synctexCompanionUsable(pdfURL: URL) -> Bool {
@@ -131,38 +132,7 @@ private func synctexCompanionFileUsable(_ url: URL, pdfURL: URL, pdfDate: Date?)
             return false
         }
     }
-    return synctexCompanionHasInput(url)
-}
-
-private func synctexCompanionHasInput(_ url: URL) -> Bool {
-    let limit = 262_144
-    let data: Data
-    if url.pathExtension == "gz" {
-        guard let decompressed = try? SyncTeXGzip.decompress(at: url, maxBytes: limit) else {
-            return false
-        }
-        data = decompressed
-    } else {
-        guard let mapped = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return false }
-        data = mapped.prefix(limit)
-    }
-    // When capped at `limit`, trim to the last newline so we never split a
-    // multi-byte UTF-8 path or partial `Input:` line.
-    let slice: Data
-    if data.count == limit, let lastNewline = data.lastIndex(of: 0x0A) {
-        slice = data[..<lastNewline]
-    } else {
-        slice = data
-    }
-    guard let text = String(data: slice, encoding: .utf8) else { return false }
-    for line in text.split(separator: "\n", omittingEmptySubsequences: false) where line.hasPrefix("Input:") {
-        let body = line.dropFirst("Input:".count)
-        guard let separator = body.firstIndex(of: ":"),
-              Int(body[..<separator].trimmingCharacters(in: .whitespaces)) != nil else { continue }
-        let recorded = body[body.index(after: separator)...].trimmingCharacters(in: .whitespaces)
-        if !recorded.isEmpty { return true }
-    }
-    return false
+    return SyncTeXIndex.companionHasInput(url)
 }
 
 /// Runs the `synctex` command-line tool and normalizes its raw output into the
@@ -219,10 +189,19 @@ actor SyncTeXRunner {
         if let displayedPDF, Self.hexDigest(displayedPDF) != outputHash { throw SyncTeXQueryError.staleResult }
         let fingerprint = try syncTeXFingerprint(pdfURL: pdf)
         // Parse once per build. A failed parse, or a .synctex rewritten
-        // during it, keeps no index: queries then run the CLI. Held in a
+        // during it, keeps no index: queries then run the CLI — except when
+        // CSyncTeX refused the file for exceeding its safety budget, which
+        // fails closed without falling back to the unbounded CLI. Held in a
         // local: another refresh may replace `parsed` while this one awaits.
-        let index = SyncTeXIndex(outputURL: pdf).flatMap {
-            (try? syncTeXFingerprint(pdfURL: pdf)) == fingerprint ? $0 : nil
+        let index: SyncTeXIndex?
+        switch SyncTeXIndex.open(outputURL: pdf) {
+        case .opened(let opened):
+            index = (try? syncTeXFingerprint(pdfURL: pdf)) == fingerprint ? opened : nil
+        case .budgetExceeded:
+            parsed = nil
+            throw SyncTeXSupportError.budgetExceeded
+        case .failed:
+            index = nil
         }
         parsed = index.map { (pdf, fingerprint, $0) }
         if index == nil { _ = try await resolvedTool() }
@@ -230,7 +209,7 @@ actor SyncTeXRunner {
         // on the build device minus the known project-relative main
         // reveals the remote project root; a relative recording means the
         // build ran here and inputs are already local anchors.
-        let inputs = try SyncTeXTextParser.parse(index?.inputLines ?? Self.inputLines(of: pdf)).inputs
+        let inputs = try Self.parseValidInputs(index?.inputLines ?? Self.inputLines(of: pdf))
         let recordedRoot = (inputs.first { $0.tag == 1 }?.path.value).flatMap {
             SyncTeXSourceMapper.recordedProjectRoot(originalMain: $0, mainRelative: mainRelativePath)
         }
@@ -403,16 +382,60 @@ actor SyncTeXRunner {
         return String(decoding: result.standardOutput, as: UTF8.self)
     }
 
+    /// Maximum decompressed SyncTeX metadata size accepted when reading from
+    /// disk (matches CSyncTeX `READ_BUDGET_MAX` and Rust `MAX_SYNCTEX_BYTES`).
+    private static let maxMetadataBytes = 64 * 1024 * 1024
+
     /// The `Input:` lines of the .synctex(.gz) next to `pdf`, read from disk —
     /// only when the in-process parse failed and left no index to ask.
     private static func inputLines(of pdf: URL) throws -> String {
         let metadata = metadataURL(pdf)
-        guard metadata.pathExtension == "gz" else { return inputLines(try Data(contentsOf: metadata)) }
-        do {
-            return inputLines(try SyncTeXGzip.decompress(at: metadata))
-        } catch {
-            throw SyncTeXSupportError.missingMetadata
+        if metadata.pathExtension == "gz" {
+            let data: Data
+            do {
+                data = try SyncTeXGzip.decompress(at: metadata, maxBytes: Self.maxMetadataBytes + 1)
+            } catch {
+                throw SyncTeXSupportError.missingMetadata
+            }
+            guard data.count <= Self.maxMetadataBytes else {
+                throw SyncTeXSupportError.budgetExceeded
+            }
+            return inputLines(data)
         }
+        if let size = (try? metadata.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+           size > Self.maxMetadataBytes {
+            throw SyncTeXSupportError.budgetExceeded
+        }
+        var data = Data()
+        try FileChunks.read(metadata) { chunk in
+            guard data.count + chunk.count <= Self.maxMetadataBytes else {
+                throw SyncTeXSupportError.budgetExceeded
+            }
+            data.append(chunk)
+        }
+        return inputLines(data)
+    }
+
+    /// Parses `Input:` lines tolerantly for `refreshBinding`: a single empty,
+    /// duplicate, or malformed `Input:` record is skipped instead of disabling
+    /// SyncTeX for the whole document, while zero valid inputs fails closed.
+    private static func parseValidInputs(_ text: String) throws -> [SyncTeXInput] {
+        var inputs: [SyncTeXInput] = []
+        var seenTags: Set<Int> = []
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) where rawLine.hasPrefix("Input:") {
+            let body = rawLine.dropFirst("Input:".count)
+            guard let separator = body.firstIndex(of: ":"),
+                  let tag = Int(body[..<separator]),
+                  tag >= 0,
+                  !seenTags.contains(tag) else { continue }
+            let rawPath = String(body[body.index(after: separator)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let normalized = try? NormalizedSourcePath(preservingRelativeParents: rawPath),
+                  let input = try? SyncTeXInput(tag: tag, path: normalized, recordedPath: rawPath) else { continue }
+            seenTags.insert(tag)
+            inputs.append(input)
+        }
+        guard !inputs.isEmpty else { throw SyncTeXSupportError.missingMetadata }
+        return inputs.sorted { $0.tag < $1.tag }
     }
 
     /// The file synctex itself reads: the plain .synctex when present, else

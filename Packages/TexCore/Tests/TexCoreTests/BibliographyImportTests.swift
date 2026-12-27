@@ -500,7 +500,7 @@ final class BibliographyImportTests: XCTestCase {
 
     func testImportedEntryKeepsOnlyWellFormedFieldsOfAClosedEntry() {
         let id = ReferenceIdentifier.doi("10.1/x1234")
-        let response = #"@misc{k, title = {T}, bad name = {x}, 9lives = {y}, ok_1:x-y = {z}, note = "a{b", abstract = "c}d", year = 2020}"#
+        let response = #"@misc{k, title = {T}, bad name = {x}, 9lives = {y}, ok_1:x-y = {z}, note = "a}b", year = 2020}"#
         XCTAssertEqual(
             BibliographyImport.importedEntry(response: response, for: id, existingKeys: [])?.bibtex,
             "@misc{2020t,\n  title = {T},\n  ok_1:x-y = {z},\n  year = 2020\n}"

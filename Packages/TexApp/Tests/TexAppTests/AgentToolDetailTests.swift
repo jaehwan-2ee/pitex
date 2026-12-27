@@ -102,8 +102,20 @@ final class AgentToolDetailTests: XCTestCase {
         XCTAssertNil(AgentToolDetail.status(nil))
         let huge = "@@ -1,1 +1,9000 @@\n" + String(repeating: "+line\n", count: 9_000)
         let capped = try XCTUnwrap(AgentToolDetail(["kind": "write", "diff": huge])?.diff)
-        XCTAssertLessThanOrEqual(capped.utf8.count, AgentToolDetail.diffCap + 20)
+        XCTAssertLessThanOrEqual(capped.utf16.count, AgentToolDetail.diffCap + 20)
         XCTAssertTrue(capped.hasSuffix("\\ diff truncated"))
+
+        // R15M-40: CJK diff under 12,000 UTF-16 units (>12,000 UTF-8 bytes) stays intact.
+        let cjkLine = "+" + String(repeating: "한", count: 80) + "\n"
+        let cjkWithinCap = "@@ -1,1 +1,100 @@\n" + String(repeating: cjkLine, count: 100)
+        XCTAssertGreaterThan(cjkWithinCap.utf8.count, AgentToolDetail.diffCap)
+        XCTAssertLessThanOrEqual(cjkWithinCap.utf16.count, AgentToolDetail.diffCap)
+        XCTAssertEqual(AgentToolDetail(["kind": "edit", "diff": cjkWithinCap])?.diff, cjkWithinCap)
+
+        let cjkOverCap = "@@ -1,1 +1,200 @@\n" + String(repeating: cjkLine, count: 200)
+        let cjkCapped = try XCTUnwrap(AgentToolDetail(["kind": "edit", "diff": cjkOverCap])?.diff)
+        XCTAssertTrue(cjkCapped.hasSuffix("\\ diff truncated"))
+        XCTAssertLessThanOrEqual(cjkCapped.utf16.count, AgentToolDetail.diffCap + 20)
     }
 
     /// Only edit and write calls name a changed file: a read-only turn

@@ -133,7 +133,7 @@ public struct VimState: Sendable, Equatable {
 
     // MARK: - Dispatch
 
-    private var totalCount: Int { (operatorCount ?? 1) * (count ?? 1) }
+    private var totalCount: Int { min((operatorCount ?? 1) * (count ?? 1), 99_999) }
     private var hasCount: Bool { count != nil || operatorCount != nil }
 
     private mutating func dispatch(_ c: Character, t: VimText, cursor: Int) -> VimOutcome {
@@ -288,7 +288,10 @@ public struct VimState: Sendable, Equatable {
             let start = t.lineStart(p)
             guard p > start else { return nil }
             var q = p
-            for _ in 0..<n where q > start { q = t.prev(q) }
+            for _ in 0..<n {
+                guard q > start else { break }
+                q = t.prev(q)
+            }
             return Motion(target: q)
         case "l":
             guard !t.atLineEnd(p) else { return nil }
@@ -616,7 +619,10 @@ struct VimText {
 
     func forward(_ i: Int, _ n: Int, limit: Int) -> Int {
         var j = i
-        for _ in 0..<n where j < limit { j = next(j) }
+        for _ in 0..<n {
+            guard j < limit else { break }
+            j = next(j)
+        }
         return min(j, max(limit, i))
     }
 
@@ -741,7 +747,10 @@ struct VimText {
     func lineUp(from i: Int, _ n: Int) -> Int? {
         var start = lineStart(i)
         if n > 0, start == 0 { return nil }
-        for _ in 0..<max(n, 0) where start > 0 { start = lineStart(start - 1) }
+        for _ in 0..<max(n, 0) {
+            guard start > 0 else { break }
+            start = lineStart(start - 1)
+        }
         return start
     }
 

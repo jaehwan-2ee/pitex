@@ -22,6 +22,10 @@ public enum ProjectContainment {
         if let resolved = resolve(path) {
             target = resolved
         } else {
+            var info = stat()
+            if lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFLNK {
+                return nil
+            }
             guard let folder = resolve((path as NSString).deletingLastPathComponent) else { return nil }
             target = (folder as NSString).appendingPathComponent((path as NSString).lastPathComponent)
         }

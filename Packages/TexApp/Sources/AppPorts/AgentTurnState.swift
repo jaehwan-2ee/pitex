@@ -258,10 +258,11 @@ public enum AgentLeftTurn {
     }
 
     /// `newChat`: `new_session` is under way, not the opening of a History row.
-    public static func step(eventType: String, newChat: Bool) -> Step {
+    public static func step(eventType: String, newChat: Bool, willRetry: Bool = false) -> Step {
         switch eventType {
         case "agent_start": .started
-        case "agent_end", "agent_settled": .ended
+        case "agent_end": willRetry ? .drop : .ended
+        case "agent_settled": .ended
         case "approval_request": .deny
         case "tool_execution_start", "tool_execution_end": .tool
         case "message_start", "message_update", "message_end", "turn_end", "tool_execution_update",

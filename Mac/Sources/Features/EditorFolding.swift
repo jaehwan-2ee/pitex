@@ -125,15 +125,16 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         recomputeTask = nil
         if let textView {
             // Disk and agent changes reach a background tab unseen: its offsets mean nothing then.
-            let folded = regions.filter(\.folded).map { region in
-                var region = region
-                region.headerStart = nil
-                return region
-            }
-            if folded.isEmpty {
-                Self.parkedFolds.removeObject(forKey: textView)
+            // Keep all regions (not just folded ones) so carryFoldState sees the true command counts.
+            if regions.contains(where: \.folded) {
+                let parked = regions.map { region in
+                    var region = region
+                    region.headerStart = nil
+                    return region
+                }
+                Self.parkedFolds.setObject(ParkedFolds(parked), forKey: textView)
             } else {
-                Self.parkedFolds.setObject(ParkedFolds(folded), forKey: textView)
+                Self.parkedFolds.removeObject(forKey: textView)
             }
         }
         if let observer { NotificationCenter.default.removeObserver(observer) }
@@ -194,6 +195,14 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     ) {
         let foldedCommands = Set(previous.filter(\.folded).map(\.command))
         guard !foldedCommands.isEmpty else { return }
+        var oldCountByCommand: [String: Int] = [:]
+        for region in previous where foldedCommands.contains(region.command) {
+            oldCountByCommand[region.command, default: 0] += 1
+        }
+        var newCountByCommand: [String: Int] = [:]
+        for region in next where foldedCommands.contains(region.command) {
+            newCountByCommand[region.command, default: 0] += 1
+        }
         var oldBySig: [String: [FoldRegion]] = [:]
         for region in previous where foldedCommands.contains(region.command) && !region.signature.isEmpty {
             oldBySig[region.signature, default: []].append(region)
@@ -211,6 +220,8 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
                 let match: Int?
                 if oldRegion.headerStart != nil {
                     match = newIndices.first { next[$0].headerLine == oldRegion.headerLine }
+                } else if oldCountByCommand[oldRegion.command] != newCountByCommand[oldRegion.command] {
+                    match = nil
                 } else if oldList.count == newIndices.count {
                     match = newIndices[occurrence]
                 } else {

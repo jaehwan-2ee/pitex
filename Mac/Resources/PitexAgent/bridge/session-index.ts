@@ -8,6 +8,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { storedTodos, type TodoItem } from "./todos.ts";
+import { sanitizeOutbound } from "./tool-detail.ts";
 
 // Name kept from the first bridge backend: renaming it would orphan every saved Claude and agy mapping.
 export const INDEX_NAME = "codex-session-index.json";
@@ -89,7 +90,7 @@ export function saveIndex(
   mkdirSync(sessionDir, { recursive: true });
   const target = indexPath(sessionDir);
   const tmp = `${target}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(index, null, 2)}\n`, "utf8");
+  writeFileSync(tmp, `${JSON.stringify(sanitizeOutbound(index), null, 2)}\n`, "utf8");
   try {
     retryTransientFs(() => rename(tmp, target));
   } catch (error) {
@@ -253,12 +254,12 @@ export function writeSessionPrelude(sessionPath: string, userText: string, cwd: 
     ...(source ? { source } : {}),
   };
   const message = { type: "message", message: userMessage(userText, images) };
-  writeFileSync(sessionPath, `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`, "utf8");
+  writeFileSync(sessionPath, `${JSON.stringify(sanitizeOutbound(header))}\n${JSON.stringify(sanitizeOutbound(message))}\n`, "utf8");
 }
 
 export function appendSessionMessage(sessionPath: string, message: Record<string, unknown>): void {
   const line = { type: "message", message };
-  writeFileSync(sessionPath, `${JSON.stringify(line)}\n`, { encoding: "utf8", flag: "a" });
+  writeFileSync(sessionPath, `${JSON.stringify(sanitizeOutbound(line))}\n`, { encoding: "utf8", flag: "a" });
 }
 
 export function appendUserMessage(sessionPath: string, userText: string, images: readonly { mimeType: string }[] = []): void {

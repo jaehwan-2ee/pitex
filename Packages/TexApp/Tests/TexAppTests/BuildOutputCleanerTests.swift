@@ -333,4 +333,27 @@ final class BuildOutputCleanerTests: XCTestCase {
         try writeFdb(tool: "bibtex", bibPath: "../shared/missing.bib", bblDigest: "900150983cd24fb0d6963f7d28e17f72", bblText: "abc")
         XCTAssertFalse(BuildOutputCleaner.isGeneratedBibliography("paper/main.bbl", in: root))
     }
+
+    /// R15M-17: SSH Clean (`remote: true`) must exclude `.ind` alongside `.bbl`
+    /// so hand-authored `stem.ind` is never deleted remotely, while local
+    /// `targets(remote: false)` stays unchanged.
+    func testRemoteCleanExcludesIndexFiles() {
+        let localTargets = BuildOutputCleaner.targets(
+            stem: "main",
+            extensions: ["aux", "bbl", "ind", "idx", "ilg"],
+            sources: ["main.tex"],
+            remote: false
+        )
+        XCTAssertTrue(localTargets.contains("main.ind"))
+
+        let remoteTargets = BuildOutputCleaner.targets(
+            stem: "main",
+            extensions: ["aux", "bbl", "ind", "idx", "ilg"],
+            sources: ["main.tex"],
+            remote: true
+        )
+        XCTAssertFalse(remoteTargets.contains("main.ind"))
+        XCTAssertFalse(remoteTargets.contains("main.bbl"))
+        XCTAssertTrue(remoteTargets.contains("main.aux"))
+    }
 }

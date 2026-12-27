@@ -480,97 +480,125 @@ struct TeXProjectResolver {
         var graphicsPaths: [[String]] = [[]]
         var declaredVerbatim = Set<String>()
 
-        while let (file, directories) = queue.popLast() {
-            // The folder the file really lies in: a linked folder cannot nest names without end.
-            let lookup = directories + [canonical(file).deletingLastPathComponent()]
-            let original = sourceInfo(file)
-            // Navigation keeps all links. Run every export scan (including
-            // graphics, imports and bibliography) on just the active text.
-            var parsed = original
-            if let snapshot = original?.snapshot, !snapshot.inactiveBranches.isEmpty || !declaredVerbatim.isEmpty {
-                var bytes = Array(snapshot.source.utf8)
-                for range in snapshot.inactiveBranches.reversed() { bytes.removeSubrange(range) }
-                var activeText = String(decoding: bytes, as: UTF8.self)
-                if !declaredVerbatim.isEmpty {
-                    activeText = SubmissionBundle.blankingLiteralsAndVerbatim(
-                        SubmissionBundle.stripComments(activeText, verbatimEnvironments: declaredVerbatim),
+        for _ in 0..<4 {
+            seen = [Visit(file: main, path: base)]
+            queue = [(main, [base])]
+            sources = []
+            bibStyles = []
+            tested = []
+            listings = []
+            absent = []
+            graphicsPaths = [[]]
+            var nextDeclaredVerbatim = declaredVerbatim
+            var cursor = 0
+
+            while cursor < queue.count {
+                let (file, directories) = queue[cursor]
+                cursor += 1
+                // The folder the file really lies in: a linked folder cannot nest names without end.
+                let lookup = directories + [canonical(file).deletingLastPathComponent()]
+                let original = sourceInfo(file)
+                // Blank custom verbatim blocks before computing inactiveBranches
+                // so `\iffalse` inside custom verbatim never drops active chapters,
+                // and links inside custom verbatim never trigger missing warnings.
+                let baseText: String
+                let baseInfo: FileInfo?
+                if let snapshot = original?.snapshot, !declaredVerbatim.isEmpty {
+                    let blanked = SubmissionBundle.blankingLiteralsAndVerbatim(
+                        SubmissionBundle.stripComments(snapshot.source, verbatimEnvironments: declaredVerbatim),
                         verbatimEnvironments: declaredVerbatim
                     )
-                }
-                parsed = Self.parseFileInfo(file: file, text: activeText, verbatimEnvironments: declaredVerbatim)
-            }
-            sources.append((file, lookup, parsed))
-            guard let info = parsed else { continue }
-            let declaredInFile = SubmissionBundle.declaredVerbatimEnvironments(
-                in: SubmissionBundle.blankingLiteralsAndVerbatim(
-                    SubmissionBundle.stripComments(info.snapshot.source, verbatimEnvironments: declaredVerbatim),
-                    verbatimEnvironments: declaredVerbatim
-                )
-            )
-            declaredVerbatim.formUnion(declaredInFile)
-            for gp in info.graphicsPaths where !graphicsPaths.contains(gp) {
-                graphicsPaths.append(gp)
-            }
-            func push(_ target: URL, _ directories: [URL]) {
-                if seen.insert(Visit(file: target, path: directories[0])).inserted { queue.append((target, directories)) }
-            }
-            // The text just parsed: the file may have changed on disk since.
-            let references = SubmissionBundle.references(in: info.snapshot.source, verbatimEnvironments: declaredVerbatim)
-            // `\IfFileExists{x}{\input{x}}{...}` reads `x` only when it exists.
-            func stem(_ name: String) -> String { name.lowercased().hasSuffix(".tex") ? String(name.dropLast(4)) : name }
-            let optional = Set(references.conditionals.map(stem))
-            let activeInputs = Set(info.rawLinks.filter { $0.ext == "tex" }.map(\.name))
-            // Keep missing-name warnings for skipped links, without adding
-            // existing files from those branches to the bundle.
-            for link in original?.rawLinks ?? [] where link.ext == "tex" {
-                if let target = namedTarget(link.name, ext: "tex", in: lookup) {
-                    if activeInputs.contains(link.name) { push(target, directories) }
-                } else if !optional.contains(stem(link.name)) {
-                    require(link.name, in: directories[0])
-                }
-            }
-            for imported in references.imports {
-                let path = (imported.isRelative ? directories[0] : base).appendingPathComponent(imported.path, isDirectory: true)
-                guard let target = namedTarget(imported.name, ext: "tex", in: lookup) else {
-                    if !optional.contains(stem(imported.name)) { require(imported.name, in: imported.isRelative ? directories[0] : base) }
-                    continue
-                }
-                // TeX itself stops at 15 nested files.
-                if directories.count < 15 {
-                    push(target, [canonical(path)] + directories)
-                }
-            }
-            for name in references.conditionals {
-                guard let target = namedTarget(name, ext: "tex", in: lookup) else { continue }
-                if BuildInputs.contains(target.path) || Self.texSuffixes.contains(target.pathExtension.lowercased()) {
-                    push(target, directories)
+                    baseText = blanked
+                    baseInfo = Self.parseFileInfo(file: file, text: blanked, verbatimEnvironments: declaredVerbatim)
                 } else {
-                    tested.append(target)
+                    baseText = original?.snapshot.source ?? ""
+                    baseInfo = original
+                }
+                var parsed = baseInfo
+                if let snapshot = baseInfo?.snapshot, !snapshot.inactiveBranches.isEmpty {
+                    var bytes = Array(baseText.utf8)
+                    for range in snapshot.inactiveBranches.reversed() { bytes.removeSubrange(range) }
+                    let activeText = String(decoding: bytes, as: UTF8.self)
+                    parsed = Self.parseFileInfo(file: file, text: activeText, verbatimEnvironments: declaredVerbatim)
+                }
+                sources.append((file, lookup, parsed))
+                guard let info = parsed else { continue }
+                let declaredInFile = SubmissionBundle.declaredVerbatimEnvironments(
+                    in: SubmissionBundle.blankingLiteralsAndVerbatim(
+                        SubmissionBundle.stripComments(info.snapshot.source, verbatimEnvironments: declaredVerbatim),
+                        verbatimEnvironments: declaredVerbatim
+                    )
+                )
+                nextDeclaredVerbatim.formUnion(declaredInFile)
+                for gp in info.graphicsPaths where !graphicsPaths.contains(gp) {
+                    graphicsPaths.append(gp)
+                }
+                func push(_ target: URL, _ directories: [URL]) {
+                    if seen.insert(Visit(file: target, path: directories[0])).inserted { queue.append((target, directories)) }
+                }
+                // The text just parsed: the file may have changed on disk since.
+                let references = SubmissionBundle.references(in: info.snapshot.source, verbatimEnvironments: declaredVerbatim)
+                // `\IfFileExists{x}{\input{x}}{...}` reads `x` only when it exists.
+                func stem(_ name: String) -> String { name.lowercased().hasSuffix(".tex") ? String(name.dropLast(4)) : name }
+                let optional = Set(references.conditionals.map(stem))
+                let activeInputs = Set(info.rawLinks.filter { $0.ext == "tex" }.map(\.name))
+                // Keep missing-name warnings for skipped links, without adding
+                // existing files from those branches to the bundle.
+                for link in baseInfo?.rawLinks ?? [] where link.ext == "tex" {
+                    if let target = namedTarget(link.name, ext: "tex", in: lookup) {
+                        if activeInputs.contains(link.name) { push(target, directories) }
+                    } else if !optional.contains(stem(link.name)) {
+                        require(link.name, in: directories[0])
+                    }
+                }
+                for imported in references.imports {
+                    let path = (imported.isRelative ? directories[0] : base).appendingPathComponent(imported.path, isDirectory: true)
+                    guard let target = namedTarget(imported.name, ext: "tex", in: lookup) else {
+                        if !optional.contains(stem(imported.name)) { require(imported.name, in: imported.isRelative ? directories[0] : base) }
+                        continue
+                    }
+                    // TeX itself stops at 15 nested files.
+                    if directories.count < 15 {
+                        push(target, [canonical(path)] + directories)
+                    }
+                }
+                for name in references.conditionals {
+                    guard let target = namedTarget(name, ext: "tex", in: lookup) else { continue }
+                    if BuildInputs.contains(target.path) || Self.texSuffixes.contains(target.pathExtension.lowercased()) {
+                        push(target, directories)
+                    } else {
+                        tested.append(target)
+                    }
+                }
+                for style in references.styles {
+                    guard let target = namedTarget(style.name, ext: style.ext, in: lookup) else { continue }
+                    if style.ext == "bst" { bibStyles.append(target) } else { push(target, directories) }
+                }
+                // R11M-06, R11M-08: what the build prints as written, glossary sources and data files.
+                for name in references.listings {
+                    if let target = namedTarget(name, ext: "tex", in: lookup) {
+                        listings.append(target)
+                        tested.append(target)
+                    } else if !optional.contains(stem(name)) {
+                        require(name, in: directories[0])
+                    }
+                }
+                for name in references.glossaries {
+                    if let target = namedTarget(name, ext: "tex", in: lookup) {
+                        push(target, directories)
+                    } else if !optional.contains(stem(name)) {
+                        require(name, in: directories[0])
+                    }
+                }
+                for name in references.data {
+                    if let target = namedTarget(name, ext: (name as NSString).pathExtension, in: lookup) { tested.append(target) }
                 }
             }
-            for style in references.styles {
-                guard let target = namedTarget(style.name, ext: style.ext, in: lookup) else { continue }
-                if style.ext == "bst" { bibStyles.append(target) } else { push(target, directories) }
+
+            if nextDeclaredVerbatim.isSubset(of: declaredVerbatim) {
+                break
             }
-            // R11M-06, R11M-08: what the build prints as written, glossary sources and data files.
-            for name in references.listings {
-                if let target = namedTarget(name, ext: "tex", in: lookup) {
-                    listings.append(target)
-                    tested.append(target)
-                } else if !optional.contains(stem(name)) {
-                    require(name, in: directories[0])
-                }
-            }
-            for name in references.glossaries {
-                if let target = namedTarget(name, ext: "tex", in: lookup) {
-                    push(target, directories)
-                } else if !optional.contains(stem(name)) {
-                    require(name, in: directories[0])
-                }
-            }
-            for name in references.data {
-                if let target = namedTarget(name, ext: (name as NSString).pathExtension, in: lookup) { tested.append(target) }
-            }
+            declaredVerbatim = nextDeclaredVerbatim
         }
 
         var files: [URL] = []
@@ -644,7 +672,7 @@ struct TeXProjectResolver {
             }
         }
         if let url = recorder.recorder {
-            let unusable = SubmissionBundle.unusableToolOutputs(recorded, recorder: url, files: files)
+            let unusable = SubmissionBundle.unusableToolOutputs(recorded, recorder: url, files: files, root: root)
             // Only separately generated tool outputs can be rebuilt from
             // the bundle. A missing recorder-only input must fail export.
             recorded.missing.filter { !unusable.absent.contains($0) }.forEach(push)

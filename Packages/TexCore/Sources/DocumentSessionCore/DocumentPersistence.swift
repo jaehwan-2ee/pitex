@@ -190,13 +190,13 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         let temporaryName = ".pitex-\(UUID().uuidString).tmp"
         var existing = stat()
         let exists = fstatat(folder, name, &existing, AT_SYMLINK_NOFOLLOW) == 0
+        // A pipe, device, folder, or symlink put in the file's place is not a document to replace.
+        if exists, existing.st_mode & S_IFMT != S_IFREG {
+            return .interruptedWrite(path: reportedPath)
+        }
         // The rename below needs only the folder's write permission; never replace a file the user cannot write.
         if exists, faccessat(folder, name, W_OK, 0) != 0 {
             return .permissionFailure(path: reportedPath)
-        }
-        // A pipe, device or folder put in the file's place is not a document to replace.
-        if exists, existing.st_mode & S_IFMT != S_IFREG {
-            return .interruptedWrite(path: reportedPath)
         }
         // Preserve inode identity for hard-linked files so sibling links stay in sync.
         if exists, existing.st_nlink > 1 {

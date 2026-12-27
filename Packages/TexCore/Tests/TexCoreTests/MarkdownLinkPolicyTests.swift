@@ -63,8 +63,10 @@ final class MarkdownLinkPolicyTests: XCTestCase {
 
     func testMacOSFlatLaunchablesAndRedirectorsAreRefused() throws {
         let extensions = [
-            "inetloc", "fileloc", "webloc", "ftploc", "mailloc",
+            "inetloc", "fileloc", "webloc", "ftploc", "mailloc", "afploc", "vncloc", "url", "shortcut",
             "pkg", "mpkg", "mobileconfig", "dmg", "sparseimage", "sparsebundle",
+            "iso", "cdr", "img", "udif", "smi",
+            "scptd", "prefpane", "saver", "qlgenerator", "plugin", "xpc", "osax", "bundle", "appex", "kext", "service",
             "term", "action",
         ]
         for ext in extensions {
@@ -157,6 +159,22 @@ final class MarkdownLinkPolicyTests: XCTestCase {
         let url = URL(string: "\(pdf.absoluteString)?v=2#frag")!
         XCTAssertEqual(
             MarkdownLinkPolicy.action(for: url),
+            .openFile(pdf.resolvingSymlinksInPath())
+        )
+    }
+
+    func testEmptyFilePathAndRemoteFileHostAreIgnored() throws {
+        let pdf = try make("notes.pdf")
+        for raw in ["file://", "file:", "file://attacker.example.com\(pdf.path(percentEncoded: true))"] {
+            XCTAssertEqual(
+                MarkdownLinkPolicy.action(for: URL(string: raw)!),
+                .ignore,
+                "Expected \(raw) to be ignored"
+            )
+        }
+        let localhostURL = URL(string: "file://localhost\(pdf.path(percentEncoded: true))")!
+        XCTAssertEqual(
+            MarkdownLinkPolicy.action(for: localhostURL),
             .openFile(pdf.resolvingSymlinksInPath())
         )
     }

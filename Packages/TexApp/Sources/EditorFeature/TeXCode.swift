@@ -39,18 +39,20 @@ public enum TeXCode {
                 }
                 i = nameEnd
                 let word = String(decoding: b[nameStart..<nameEnd], as: UTF8.self)
-                guard word == "begin" || word == "end", nameEnd < b.count, b[nameEnd] == 123 else { continue }
-                var close = nameEnd + 1
+                guard word == "begin" || word == "end" else { continue }
+                var brace = nameEnd
+                while brace < b.count, b[brace] == 32 || b[brace] == 9 { brace += 1 }
+                guard brace < b.count, b[brace] == 123 else { continue }
+                var close = brace + 1
                 while close < b.count, b[close] != 125, TeXSourceScan.lineBreakLength(b, at: close) == 0 { close += 1 }
                 guard close < b.count, b[close] == 125 else { continue }
-                let name = String(decoding: b[(nameEnd + 1)..<close], as: UTF8.self)
+                let name = String(decoding: b[(brace + 1)..<close], as: UTF8.self)
                 if word == "begin" {
                     open.append(name)
                     if verbatimNames.contains(name) {
-                        let marker = Array(("\\end{" + name + "}").utf8)
-                        if let end = find(marker, in: b, from: close + 1) {
+                        if let end = TeXSourceScan.verbatimEnd(b, name: name, from: close + 1) {
                             open.removeLast()
-                            i = end + marker.count
+                            i = end.upperBound
                         } else {
                             i = b.count
                         }
@@ -65,19 +67,5 @@ public enum TeXCode {
             }
         }
         return open.last
-    }
-
-    private static func find(_ needle: [UInt8], in bytes: [UInt8], from start: Int) -> Int? {
-        guard !needle.isEmpty, start + needle.count <= bytes.count else { return nil }
-        let last = bytes.count - needle.count
-        for index in start...last {
-            var matched = true
-            for offset in 0..<needle.count where bytes[index + offset] != needle[offset] {
-                matched = false
-                break
-            }
-            if matched { return index }
-        }
-        return nil
     }
 }

@@ -276,7 +276,7 @@ public actor DocumentSession {
                 expectedRevision: revision
             )
         }
-        if let existing = self.conflict, existing != conflict {
+        if let existing = self.conflict, existing != conflict, existing.observedDisk != writtenDiskHash {
             return makeSnapshot()
         }
         guard revision < UInt64.max else {

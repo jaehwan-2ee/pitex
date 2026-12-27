@@ -135,7 +135,7 @@ struct AgentPanel: View {
         .onChange(of: settings.disabledBackends) { _, _ in
             coordinator.reconcileEnablement(settings: settings)
         }
-        .onChange(of: coordinator.pendingComposerInsertion) { _, insertion in
+        .onChange(of: coordinator.pendingComposerInsertion, initial: true) { _, insertion in
             if let insertion {
                 draft += insertion
                 draftSelection = nil
@@ -150,7 +150,7 @@ struct AgentPanel: View {
                 coordinator.returnedDraft = nil
             }
         }
-        .onChange(of: coordinator.composerReplacement) { _, replacement in
+        .onChange(of: coordinator.composerReplacement, initial: true) { _, replacement in
             // A forked or rewound prompt, or a quoted chat, replaces the draft.
             if let replacement {
                 draft = replacement

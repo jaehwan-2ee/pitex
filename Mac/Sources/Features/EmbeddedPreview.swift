@@ -463,6 +463,7 @@ extension WorkspaceModel {
     /// the final-build floor (workspace close, build target change).
     func stopEmbeddedPreview(resetContext: Bool) {
         synctexRecoveryArmed = false
+        if resetContext { synctexRecoveryAttempted = false }
         let state = embeddedPreview
         state.timer?.cancel()
         state.timer = nil
@@ -645,6 +646,7 @@ extension WorkspaceModel {
         embeddedPreview.forceNextFlush = false
         let context = projectGeneration
         guard let main = buildSourceRelativePath() else {
+            synctexRecoveryArmed = false
             setEmbeddedPreviewStatus(.unavailable(
                 buildTargetMessage ?? WorkspaceBuildError.noActiveDocument.localizedDescription
             ))
@@ -666,6 +668,7 @@ extension WorkspaceModel {
             do {
                 try startEmbeddedPreviewSession(root: root, main: main, program: program)
             } catch {
+                synctexRecoveryArmed = false
                 setEmbeddedPreviewStatus(.unavailable(error.localizedDescription))
                 return
             }
@@ -739,9 +742,11 @@ extension WorkspaceModel {
             state.lastFailureMessage = nil
         case let .published(publication):
             state.lastFailureMessage = nil
+            if synctexRecoveryArmed && publication.complete { synctexRecoveryArmed = false }
             displayEmbeddedPublication(publication, session: session)
         case let .draft(generation):
             state.lastFailureMessage = nil
+            synctexRecoveryArmed = false
             if generation >= state.ledger.generation {
                 state.draftGeneration = generation
                 invalidateSyncTeX(reason: "SyncTeX is unavailable while PDF output is disabled by \\pdfdraftmode.")
@@ -749,8 +754,10 @@ extension WorkspaceModel {
             }
         case let .failed(generation, message):
             state.lastFailureMessage = message
+            synctexRecoveryArmed = false
             if generation >= state.ledger.generation { setEmbeddedPreviewStatus(.failed(message)) }
         case let .idle(generation, seq):
+            synctexRecoveryArmed = false
             guard state.draftGeneration == nil else {
                 if generation >= state.ledger.generation { setEmbeddedPreviewStatus(.warnings("PDF output is disabled by \\pdfdraftmode.")) }
                 return
@@ -776,6 +783,7 @@ extension WorkspaceModel {
             }
         case let .error(code, message):
             state.lastFlushKey = nil
+            synctexRecoveryArmed = false
             if ["no_tex", "no_engine", "usage"].contains(code) {
                 stopEmbeddedPreview(resetContext: false)
                 setEmbeddedPreviewStatus(.unavailable(message))
@@ -918,6 +926,8 @@ extension WorkspaceModel {
     /// screen; false when the final PDF replaces it (its artifacts are
     /// released after the binding moved off them).
     func keepEmbeddedPreviewOverFinalBuild() -> Bool {
+        synctexRecoveryArmed = false
+        synctexRecoveryAttempted = true
         let state = embeddedPreview
         switch state.ledger.noteFinalBuildPublished() {
         case .keepPreview:

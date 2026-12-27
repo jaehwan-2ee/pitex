@@ -88,14 +88,28 @@ public actor GitRepositoryReader {
             parsedStatus = cached
             parsedStatus.headOid = headOid
             parsedStatus.stagedHashes = [:]
+            parsedStatus.inProgressHeads = [:]
+            parsedStatus.worktreeFingerprint = nil
         } else {
             parsedStatus = GitSupport.parseStatus(statusOutput.stdout, root: detectedRoot, headOid: headOid)
+        }
+        if readRepository == nil {
+            if let localHeads = GitSupport.readLocalInProgressHeads(in: detectedRoot) {
+                parsedStatus.inProgressHeads = localHeads
+            } else {
+                let heads = await runner(GitSupport.inProgressHeadsArgs, detectedRoot)
+                guard !Task.isCancelled else { return .cancelled }
+                guard heads.code == 0 else { return .failure(heads, detectingRepository: false) }
+                parsedStatus.inProgressHeads = GitSupport.parseInProgressHeads(heads.stdout)
+            }
         }
         if parsedStatus.hasCommittableStagedChanges {
             let staged = await runner(GitSupport.stagedHashesArgs, detectedRoot)
             guard !Task.isCancelled else { return .cancelled }
             guard staged.code == 0 else { return .failure(staged, detectingRepository: false) }
             parsedStatus.stagedHashes = GitSupport.parseStagedHashes(staged.stdout)
+        } else if readRepository == nil, parsedStatus.hasCommittableChanges {
+            parsedStatus.worktreeFingerprint = GitSupport.localWorktreeFingerprint(for: parsedStatus, in: detectedRoot)
         }
         let refs = GitSupport.parseReferences(refsOutput.stdout)
         // The branch distinguishes switching between branches at the same HEAD.

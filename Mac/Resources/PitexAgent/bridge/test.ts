@@ -337,3 +337,29 @@ test("the bridge refuses to start without PITEX_CLI_ADAPTER instead of picking a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("R15M-06: session index and jsonl writes repair lone UTF-16 surrogates", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-r15m06-"));
+  const loneEscape = /\\ud[89ab][0-9a-f]{2}(?!\\ud[c-f][0-9a-f]{2})|(?<!\\ud[89ab][0-9a-f]{2})\\ud[c-f][0-9a-f]{2}/i;
+  try {
+    saveIndex(dir, {
+      version: 1,
+      sessions: { "claude-1.jsonl": { threadId: "t1", model: "model-\ud83d", updatedAt: "2026-12-27T00:00:00Z" } },
+    });
+    const indexRaw = readFileSync(join(dir, "codex-session-index.json"), "utf8");
+    assert.equal(loneEscape.test(indexRaw), false, "codex-session-index.json must not contain lone surrogates");
+    assert.equal(JSON.parse(indexRaw).sessions["claude-1.jsonl"].model, "model-\ufffd");
+
+    const sessionPath = join(dir, "claude-1.jsonl");
+    writeSessionPrelude(sessionPath, "Fix figure \ud83d", dir);
+    appendUserMessage(sessionPath, "Follow up \ude00");
+    const lines = readFileSync(sessionPath, "utf8").trim().split("\n");
+    assert.equal(lines.length, 3);
+    for (const line of lines) {
+      assert.equal(loneEscape.test(line), false, "session jsonl must not contain lone surrogates");
+      assert.doesNotThrow(() => JSON.parse(line));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -268,6 +268,13 @@ final class ProjectContainmentTests: XCTestCase {
         XCTAssertNotNil(ProjectContainment.openParent(of: "\(deep)/x.tex", in: root))
     }
 
+    /// R15M-63: A dangling symlink pointing outside the project must return nil.
+    func testResolvedRelativePathRejectsDanglingSymlink() throws {
+        let link = url("escape.tex")
+        try fm.createSymbolicLink(at: link, withDestinationURL: outside.appendingPathComponent("missing.tex"))
+        XCTAssertNil(ProjectContainment.resolvedRelativePath(of: link, in: root))
+    }
+
     // MARK: - Contained save
 
     func testContainedSaveWritesAFileInside() throws {

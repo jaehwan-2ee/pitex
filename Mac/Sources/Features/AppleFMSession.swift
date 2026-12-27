@@ -85,6 +85,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
         case .newSession:
             cancelTurn()
             forgetGrants()
+            resetUsage()
             models.reset()
             emit(AppleFMEvents.response(command: "new_session", id: id, success: true))
         case .switchSession:
@@ -153,8 +154,10 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
         lock.lock()
         generation += 1
         let token = generation
+        let previous = turn
         turnToken = token
         turn = Task { [weak self] in
+            await previous?.value
             await self?.runTurn(text, token: token)
         }
         lock.unlock()
@@ -162,6 +165,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
 
     private func runTurn(_ text: String, token: Int) async {
         defer { clearTurn(token) }
+        guard owns(token) else { return }
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *) {
             await AppleFMGeneration.run(
@@ -260,6 +264,13 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
         lock.unlock()
     }
 
+    private func resetUsage() {
+        lock.lock()
+        estimatedTokens = 0
+        latestSnapshotBytes = 0
+        lock.unlock()
+    }
+
     fileprivate func requestApproval(
         id: String,
         kind: String,
@@ -330,7 +341,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
     private func turnIsActive() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return turn != nil
+        return turn != nil && generation == turnToken
     }
 
     private func clearTurn(_ token: Int) {

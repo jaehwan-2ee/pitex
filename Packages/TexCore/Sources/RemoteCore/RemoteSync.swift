@@ -196,15 +196,17 @@ public enum RemoteSyncRules {
                 .first { (folderSpellings[$0]?.count ?? 0) > 1 || fileFolders.contains($0) }
             members[clash.map { $0 + "/" } ?? fold, default: []].insert(Array(path.utf8))
         }
-        return Set(members.filter { $0.value.count > 1 }.map { $0.key.lowercased() })
+        return Set(members.filter { $0.value.count > 1 }.map { $0.key })
     }
 
     /// `path` (any spelling) is one of `clashes` or lies in a clashing folder.
-    public static func isCaseClash(_ path: String, _ clashes: Set<String>) -> Bool {
+    public static func isCaseClash(_ path: String, _ clashes: Set<String>, foldsCase: Bool = true) -> Bool {
         guard !clashes.isEmpty else { return false }
-        let fold = path.lowercased()
+        let fold = foldsCase ? path.lowercased() : path
         return clashes.contains(fold) || clashes.contains(fold + "/")
-            || path.indices.contains { path[$0] == "/" && clashes.contains(String(path[..<$0]).lowercased() + "/") }
+            || path.indices.contains {
+                path[$0] == "/" && clashes.contains((foldsCase ? String(path[..<$0]).lowercased() : String(path[..<$0])) + "/")
+            }
     }
 
     /// A relative path from the remote is only ever used inside the mirror:
@@ -452,10 +454,23 @@ enum RemoteScripts {
         #"cd -- "$1" || exit 3; tar -cf - --null -T -"#
     }
 
+    /// A tar of the newline-separated relative paths on stdin that exist on the
+    /// device (`allowMissing` / `fetch`), so absent optional files never mask a
+    /// real `tar` error (e.g. Permission denied) on an existing file (R15M-55).
+    static var tarExistingOut: String {
+        #"cd -- "$1" || exit 3; t=$(mktemp) || exit 4; trap 'rm -f -- "$t"' EXIT; any=0; while IFS= read -r p; do [ -n "$p" ] || continue; if [ -e "$p" ] || [ -L "$p" ]; then printf '%s\000' "$p" >> "$t"; any=1; fi; done; [ "$any" = 1 ] || exit 0; tar -cf - --null -T - < "$t""#
+    }
+
     /// `pwd -P`, then `D/name` / `F/name` for each visible entry of $1
     /// (empty = home).
     static var listDirectory: String {
         #"if [ -n "$1" ]; then cd -- "$1" || exit 3; else cd || exit 3; fi; pwd -P; for f in *; do [ -e "$f" ] || continue; if [ -d "$f" ]; then printf 'D/%s\n' "$f"; else printf 'F/%s\n' "$f"; fi; done"#
+    }
+
+    /// Like `listDirectory`, but includes dotfiles and broken symlinks so Save As
+    /// case/Unicode collision checks see every entry in a remote folder (R15M-52).
+    static var listAllDirectoryEntries: String {
+        #"if [ -n "$1" ]; then cd -- "$1" || exit 3; else cd || exit 3; fi; pwd -P; for f in * .*; do [ "$f" = . ] || [ "$f" = .. ] && continue; [ -e "$f" ] || [ -L "$f" ] || continue; if [ -d "$f" ] && [ ! -L "$f" ]; then printf 'D/%s\n' "$f"; else printf 'F/%s\n' "$f"; fi; done"#
     }
 
     /// Runs "$2" "$3"… in $1 through the user's login shell, so PATH comes
@@ -987,16 +1002,17 @@ public actor RemoteSync {
         // A push or a build can have made folders there since the last listing.
         for path in manifest.keys { recordDevicePath(path) }
         let previousDirectories = Array(knownDeviceDirs.values)
-        let (remote, listed, remoteDirectories) = try await remoteHashes()
-        caseClashes = RemoteSyncRules.caseClashes(listed, foldsCase: foldsCase)
-        conflicts = conflicts.filter { !RemoteSyncRules.isCaseClash($0.key, caseClashes) }
+        let (remote, listed, remoteDirectories, deviceDirs, nextStats) = try await remoteHashes()
+        let folds = foldsCase
+        caseClashes = RemoteSyncRules.caseClashes(listed + remoteDirectories.map { $0 + "/" }, foldsCase: folds)
+        conflicts = conflicts.filter { !RemoteSyncRules.isCaseClash($0.key, caseClashes, foldsCase: folds) }
         // A name that changed only its Unicode form on the device is the same
         // key, and a Dictionary keeps the bytes it has: take the device's (R12M-14).
         let names = Set(listed)
         func respelled<Value>(_ map: [String: Value]) -> [String: Value] {
             Dictionary(map.map { path, value in
-                guard !path.utf8.allSatisfy({ $0 < 0x80 }), !RemoteSyncRules.isCaseClash(path, caseClashes) else { return (path, value) }
-                return (names.firstIndex(of: path).map { names[$0] } ?? Self.spelling(of: path, directories: knownDeviceDirs), value)
+                guard !path.utf8.allSatisfy({ $0 < 0x80 }), !RemoteSyncRules.isCaseClash(path, caseClashes, foldsCase: folds) else { return (path, value) }
+                return (names.firstIndex(of: path).map { names[$0] } ?? Self.spelling(of: path, directories: deviceDirs), value)
             }, uniquingKeysWith: { first, _ in first })
         }
         manifest = respelled(manifest)
@@ -1008,15 +1024,26 @@ public actor RemoteSync {
         // R14M-33: on a case-folding volume, reconcile single-file case-only
         // device renames as one logical file before planning.
         let caseRenames = Self.detectCaseRenames(
-            remote: remote, manifest: manifest, caseClashes: caseClashes, foldsCase: foldsCase
+            remote: remote, manifest: manifest, caseClashes: caseClashes, foldsCase: folds
         ) { old, new in
             guard let oldURL = self.containedURL(old, create: false),
                   let newURL = self.containedURL(new, create: false) else { return false }
             return self.isRegularFile(oldURL) && self.isSameFile(oldURL, newURL)
         }
+        // R15M-27: folder-only case renames (where no file kept its name).
+        let folderCaseRenames = Self.detectFolderCaseRenames(
+            previousDirectories: previousDirectories,
+            remoteDirectories: Array(deviceDirs.values),
+            caseClashes: caseClashes,
+            foldsCase: folds
+        )
         var plannedManifest = manifest
         for (old, new) in caseRenames {
             plannedManifest[new] = plannedManifest.removeValue(forKey: old)
+            // R15M-51: inherit `local[old]` (which reflects `replacedOutputs[old]`)
+            // before planning so a rolled-back output renamed on the device does
+            // not look locally edited.
+            if let oldLocal = local[old] { local[new] = oldLocal }
         }
         var plan = SyncPlanner.pull(remote: remote, manifest: plannedManifest, local: local)
         keptDeletions = keptDeletions.filter { local[$0.key] == nil && plannedManifest[$0.key] == $0.value }
@@ -1029,7 +1056,7 @@ public actor RemoteSync {
         // R11M-11: neither of two device paths that share one local name is
         // written here or deleted.
         let clashes = caseClashes
-        let clashing: (String) -> Bool = { RemoteSyncRules.isCaseClash($0, clashes) }
+        let clashing: (String) -> Bool = { RemoteSyncRules.isCaseClash($0, clashes, foldsCase: folds) }
         plan.download.removeAll(where: clashing)
         plan.delete.removeAll(where: clashing)
         plan.conflicts.removeAll(where: clashing)
@@ -1040,7 +1067,12 @@ public actor RemoteSync {
         for path in plan.conflicts where remote[path] != nil {
             conflicts[path] = remote[path].map(RemoteFileState.file)
         }
-        report.caseClashes = remote.keys.filter(clashing).sorted()
+        let clashingEmptyDirs = remoteDirectories.filter { dir in
+            guard clashing(dir) else { return false }
+            let prefix = Array((dir + "/").utf8)
+            return !remote.keys.contains { $0.utf8.starts(with: prefix) }
+        }
+        report.caseClashes = Array(Set(remote.keys.filter(clashing) + clashingEmptyDirs)).sorted()
         defer { try? FileManager.default.removeItem(at: mirror.stagingURL) }
         let staged = plan.download.isEmpty ? [:] : try await download(plan.download)
         // Missing from the listing is not proof of deletion (too large,
@@ -1049,9 +1081,9 @@ public actor RemoteSync {
         let missingConflicts = plan.conflicts.filter { remote[$0] == nil }
         // R12M-36: a folder the device had that its listing lacks now goes
         // here too, once the device confirms that it is gone.
-        let listedDirectories = Set(knownDeviceDirs.values.map { Array($0.utf8) })
+        let listedDirectories = Set(deviceDirs.values.map { Array($0.utf8) })
         let missingDirectories = previousDirectories.filter { path in
-            !listedDirectories.contains(Array(path.utf8)) && !RemoteSyncRules.isCaseClash(path, clashes)
+            !listedDirectories.contains(Array(path.utf8)) && !RemoteSyncRules.isCaseClash(path, clashes, foldsCase: folds)
                 && containedURL(path, create: false).map { Self.entryType($0) == S_IFDIR } ?? false
         }
         let toProbe = Array(Set(plan.delete + missingConflicts + missingDirectories)).sorted()
@@ -1067,14 +1099,31 @@ public actor RemoteSync {
                 break
             }
         }
-        for path in missingDirectories where probed[path] != .absent { knownDeviceDirs[path] = path }
+        var updatedDeviceDirs = deviceDirs
+        for path in missingDirectories where probed[path] != .absent { updatedDeviceDirs[path] = path }
         let deviceNamed = checksNames
-            ? (Array(remote.keys) + remoteDirectories).filter { !RemoteSyncRules.isCaseClash($0, clashes) } : []
+            ? (Array(remote.keys) + remoteDirectories).filter { !RemoteSyncRules.isCaseClash($0, clashes, foldsCase: folds) } : []
         var failed: [String] = []
         try await commitLocally {
+            // R15M-59: commit remote directory & stat caches only once the
+            // pull reaches local commit, so a failed download/probe never
+            // drops deleted empty directories from `knownDeviceDirs`.
+            let statsUnchanged = nextStats.count == remoteStats.count && nextStats.allSatisfy { path, entry in
+                guard let index = remoteStats.index(forKey: path) else { return false }
+                let known = remoteStats[index]
+                return known.key.utf8.elementsEqual(path.utf8) && known.value.key == entry.key && known.value.hash == entry.hash
+            }
+            if !statsUnchanged { remoteStats = nextStats }
+            if updatedDeviceDirs != knownDeviceDirs { cachesChanged = true }
+            knownDeviceDirs = updatedDeviceDirs
             takeDeviceSpelling(of: deviceNamed)
             var failedCaseRenames: Set<String> = []
             var renamedFolders: Set<String> = []
+            for (old, new) in folderCaseRenames {
+                if !renameFoldersToDeviceCase(from: old + "/.", to: new + "/.", renamed: &renamedFolders) {
+                    failed.append(new)
+                }
+            }
             for (old, new) in caseRenames {
                 guard renameFoldersToDeviceCase(from: old, to: new, renamed: &renamedFolders) else {
                     failed.append(new)
@@ -1109,6 +1158,7 @@ public actor RemoteSync {
                 manifest[path] = hash
                 conflicts[path] = nil
             }
+            var placedFolded: Set<String> = []
             for path in plan.download {
                 guard !failedCaseRenames.contains(path) else { continue }
                 // R14M-31: a missing or torn staged file must fail the pull and
@@ -1134,30 +1184,19 @@ public actor RemoteSync {
                 // R6M-43: a file on the device replaced by a folder of the same
                 // name leaves a stale local regular file blocking its parent.
                 // Remove it only when the manifest proves it is untouched here.
-                let components = path.split(separator: "/")
-                if components.count > 1 {
-                    var prefix = ""
-                    for component in components.dropLast() {
-                        prefix = prefix.isEmpty ? String(component) : prefix + "/" + String(component)
-                        if let ancestorURL = containedURL(prefix, create: false), isRegularFile(ancestorURL),
-                           let base = manifest[prefix] {
-                            localCache[prefix] = nil
-                            if localHash(prefix) == base, unlink(ancestorURL.path) == 0 {
-                                manifest[prefix] = nil
-                                localCache[prefix] = nil
-                                conflicts[prefix] = nil
-                                report.deleted.append(prefix)
-                            }
-                        }
-                    }
-                }
+                removeUntouchedBlockingAncestors(of: path, report: &report)
                 do { try place(file.url, at: path, hash: file.hash) } catch { failed.append(path); continue }
+                if folds { placedFolded.insert(path.lowercased()) }
                 manifest[path] = file.hash
                 conflicts[path] = nil
                 report.downloaded.append(path)
             }
             for path in gone {
-                if let url = containedURL(path, create: false), itemExists(url) {
+                // R15M-26: if `plan.download` just placed a file at the same
+                // folded path on a case-folding volume, skip touching disk and
+                // drop only the stale manifest key.
+                if !(folds && placedFolded.contains(path.lowercased())),
+                   let url = containedURL(path, create: false), itemExists(url) {
                     localCache[path] = nil
                     guard isRegularFile(url), localHash(path) == manifest[path] else { conflicts[path] = .absent; continue }
                     // A case-only rename on the device: on a case-insensitive
@@ -1177,21 +1216,29 @@ public actor RemoteSync {
             }
             // Deepest first, before the listed ones are made (a case-only
             // rename); rmdir(2) leaves one that holds anything here.
-            for directory in missingDirectories.sorted().reversed() where probed[directory] == .absent {
+            for directory in missingDirectories.sorted().reversed()
+                where probed[directory] == .absent && !(folds && renamedFolders.contains(directory.lowercased())) {
                 if let url = containedURL(directory, create: false), rmdir(url.path) == 0 {
                     report.removedDirectories.append(directory)
                 }
             }
-            // R11M-32 / R14M-31: an empty device folder shows in the workspace
-            // too; one blocked by a local non-directory fails the pull.
-            for directory in remoteDirectories where !RemoteSyncRules.isCaseClash(directory, clashes) {
+            // R11M-32 / R14M-31 / R15M-53: an empty device folder shows in the
+            // workspace too; a local untouched synced file at that path is
+            // replaced just like R6M-43, while any other non-directory fails.
+            for directory in remoteDirectories where !RemoteSyncRules.isCaseClash(directory, clashes, foldsCase: folds) {
+                removeUntouchedBlockingAncestors(of: directory, report: &report)
                 guard let url = containedURL(directory, create: true) else {
                     failed.append(directory)
                     continue
                 }
                 if let type = Self.entryType(url) {
-                    if type != S_IFDIR { failed.append(directory) }
-                    continue
+                    if type == S_IFDIR { continue }
+                    if type == S_IFREG, removeUntouchedSyncedFile(directory, at: url, report: &report) {
+                        // Fall through to create the directory.
+                    } else {
+                        failed.append(directory)
+                        continue
+                    }
                 }
                 if Self.makeFolder(directory, in: url.deletingLastPathComponent()) {
                     report.createdDirectories.append(directory)
@@ -1222,8 +1269,8 @@ public actor RemoteSync {
         let filterPaths = paths.map { Set($0.map(devicePath(for:))) }
         let current = filterPaths.map(localHashes(only:)) ?? localHashes()
         let edited = current.filter { manifest[$0.key] != $0.value }.keys.sorted()
-        let changed = edited.filter { !RemoteSyncRules.isCaseClash($0, caseClashes) }
-        let clashed = edited.filter { RemoteSyncRules.isCaseClash($0, caseClashes) }
+        let changed = edited.filter { !RemoteSyncRules.isCaseClash($0, caseClashes, foldsCase: foldsCase) }
+        let clashed = edited.filter { RemoteSyncRules.isCaseClash($0, caseClashes, foldsCase: foldsCase) }
         var report = SyncReport()
         report.conflicts = conflicts.keys.sorted()
         guard !changed.isEmpty else {
@@ -1290,13 +1337,11 @@ public actor RemoteSync {
         defer { release() }
         let target = devicePath(for: path)
         try refuseCaseClash(target)
-        if foldsCase {
-            let known = Array(manifest.keys) + Array(conflicts.keys) + knownDeviceDirs.values.map { $0 + "/" }
-            if RemoteSyncRules.isCaseClash(target, RemoteSyncRules.caseClashes(known + [target], foldsCase: true)) {
-                throw caseClashError(target)
-            }
-            try await refuseRemoteCaseClash(target)
+        let known = Array(manifest.keys) + Array(conflicts.keys) + knownDeviceDirs.values.map { $0 + "/" }
+        if RemoteSyncRules.isCaseClash(target, RemoteSyncRules.caseClashes(known + [target], foldsCase: foldsCase), foldsCase: foldsCase) {
+            throw caseClashError(target)
         }
+        try await refuseRemoteCaseClash(target)
         guard conflicts[target] == nil else {
             throw SSHError.remote(status: 2, message: "\(target) changed on \(deviceName). Resolve the conflict before saving.")
         }
@@ -1912,10 +1957,21 @@ public actor RemoteSync {
         try fileManager.createDirectory(at: mirror.workURL, withIntermediateDirectories: true)
         let archive = mirror.workURL.appendingPathComponent("download.tar")
         defer { try? fileManager.removeItem(at: archive) }
-        let list = Data(uniquePaths.joined(separator: "\u{0}").utf8)
-        let result = try await client.run(RemoteScripts.tarOut, arguments: [remoteRoot], input: list, outputFile: archive)
+        let result: SSHCommandResult
+        if allowMissing {
+            let list = Data((uniquePaths.joined(separator: "\n") + "\n").utf8)
+            result = try await client.run(RemoteScripts.tarExistingOut, arguments: [remoteRoot], input: list, outputFile: archive)
+        } else {
+            let list = Data(uniquePaths.joined(separator: "\u{0}").utf8)
+            result = try await client.run(RemoteScripts.tarOut, arguments: [remoteRoot], input: list, outputFile: archive)
+        }
+        if result.status != 0 {
+            for path in uniquePaths { remoteStats[path] = nil }
+            throw SSHError.remote(status: result.status, message: SSHClient.reason(result.stderrText) ?? "Download failed.")
+        }
         let size = (try? fileManager.attributesOfItem(atPath: archive.path)[.size] as? Int) ?? 0
-        guard size > 0 else {
+        if size == 0 {
+            if allowMissing { return [:] }
             for path in uniquePaths { remoteStats[path] = nil }
             throw SSHError.remote(status: result.status, message: SSHClient.reason(result.stderrText) ?? "Download failed.")
         }
@@ -1938,17 +1994,6 @@ public actor RemoteSync {
             guard url.resolvingSymlinksInPath().standardizedFileURL.path == url.standardizedFileURL.path,
                   isRegularFile(url), let hash = SHA256.hex(ofFile: url) else { continue }
             staged[path] = StagedFile(url: url, hash: hash)
-        }
-        // R14M-31: a non-zero remote tar exit is a failure whenever required
-        // files could not be archived cleanly (or for fetch, when nothing
-        // arrived or every entry arrived despite the error).
-        if result.status != 0 {
-            if !allowMissing || staged.isEmpty || staged.count == uniquePaths.count {
-                for path in uniquePaths where !allowMissing || staged[path] == nil {
-                    remoteStats[path] = nil
-                }
-                throw SSHError.remote(status: result.status, message: SSHClient.reason(result.stderrText) ?? "Download failed.")
-            }
         }
         return staged
     }
@@ -2026,7 +2071,13 @@ public actor RemoteSync {
     /// Path → hash of every mirrored device file, those paths as listed, and
     /// the device's mirrored folders. Only files whose stat moved since the
     /// last pull are read again on the device.
-    private func remoteHashes() async throws -> (files: [String: String], paths: [String], directories: [String]) {
+    private func remoteHashes() async throws -> (
+        files: [String: String],
+        paths: [String],
+        directories: [String],
+        deviceDirs: [String: String],
+        nextStats: [String: (key: String, hash: String)]
+    ) {
         let listing: SSHCommandResult
         do {
             listing = try await client.runChecked(RemoteScripts.statTreeWithDirs, arguments: [remoteRoot])
@@ -2080,16 +2131,8 @@ public actor RemoteSync {
                 next[path] = (stat.key, hash)
             }
         }
-        let unchanged = next.count == remoteStats.count && next.allSatisfy { path, entry in
-            guard let index = remoteStats.index(forKey: path) else { return false }
-            let known = remoteStats[index]
-            return known.key.utf8.elementsEqual(path.utf8) && known.value.key == entry.key && known.value.hash == entry.hash
-        }
-        if !unchanged { remoteStats = next }
         for directory in directories { Self.recordDeviceDirs(of: directory + "/.", into: &deviceDirs) }
-        if deviceDirs != knownDeviceDirs { cachesChanged = true }
-        knownDeviceDirs = deviceDirs
-        return (remote, paths, directories)
+        return (remote, paths, directories, deviceDirs, next)
     }
 
     /// Streams `source` to `destination` in 64 KiB chunks while computing
@@ -2131,7 +2174,7 @@ public actor RemoteSync {
     /// R11M-11: picking a side would write one device path's file over the
     /// other's, which this mirror holds as one.
     private func refuseCaseClash(_ path: String) throws {
-        if RemoteSyncRules.isCaseClash(path, caseClashes) { throw caseClashError(path) }
+        if RemoteSyncRules.isCaseClash(path, caseClashes, foldsCase: foldsCase) { throw caseClashError(path) }
     }
 
     private func caseClashError(_ path: String) -> SSHError {
@@ -2147,17 +2190,22 @@ public actor RemoteSync {
             && lower.st_dev == upper.st_dev && lower.st_ino == upper.st_ino
     }
 
-    /// R14M-08: checks existing ancestor directories on the device for an
-    /// unpulled entry differing only in letter case (or Unicode form) from a
-    /// component of `target`.
+    /// R14M-08 / R15M-52: checks existing ancestor directories on the device for an
+    /// unpulled entry (including dotfiles and broken symlinks) differing only in
+    /// letter case (when `foldsCase`) or Unicode form from a component of `target`.
     private func refuseRemoteCaseClash(_ target: String) async throws {
         let components = target.split(separator: "/").map(String.init)
         var current = remoteRoot
         for (index, component) in components.enumerated() {
-            let listing = try await client.listDirectory(current)
-            let folded = component.lowercased()
+            let result = try await client.run(RemoteScripts.listAllDirectoryEntries, arguments: [current])
+            guard result.status == 0, let listing = RemoteDirectoryListing.parse(result.stdoutText) else {
+                throw SSHError.remote(status: result.status, message: "\(current) is not a readable folder on \(deviceName).")
+            }
+            let folded = foldsCase ? component.lowercased() : component
             let entries = listing.folders + listing.files
-            if entries.contains(where: { !$0.utf8.elementsEqual(component.utf8) && $0.lowercased() == folded }) {
+            if entries.contains(where: {
+                !$0.utf8.elementsEqual(component.utf8) && (foldsCase ? $0.lowercased() : $0) == folded
+            }) {
                 throw caseClashError(target)
             }
             guard index + 1 < components.count,
@@ -2165,6 +2213,41 @@ public actor RemoteSync {
                 break
             }
             current = (current as NSString).appendingPathComponent(component)
+        }
+    }
+
+    /// R15M-27: on a case-folding mirror (APFS), detects folder-level case-only
+    /// renames (`old` in `previousDirectories` only, `new` in `remoteDirectories`
+    /// only), ordered shallowest-first so parents rename before children.
+    static func detectFolderCaseRenames(
+        previousDirectories: [String],
+        remoteDirectories: [String],
+        caseClashes: Set<String>,
+        foldsCase: Bool
+    ) -> [(old: String, new: String)] {
+        guard foldsCase else { return [] }
+        let remoteBytes = Set(remoteDirectories.map { Array($0.utf8) })
+        let previousBytes = Set(previousDirectories.map { Array($0.utf8) })
+        let oldOnly = previousDirectories.filter {
+            !remoteBytes.contains(Array($0.utf8)) && !RemoteSyncRules.isCaseClash($0, caseClashes, foldsCase: foldsCase)
+        }
+        let newOnly = remoteDirectories.filter {
+            !previousBytes.contains(Array($0.utf8)) && !RemoteSyncRules.isCaseClash($0, caseClashes, foldsCase: foldsCase)
+        }
+        guard !oldOnly.isEmpty, !newOnly.isEmpty else { return [] }
+        let oldByFold = Dictionary(grouping: oldOnly) { $0.lowercased() }
+        let newByFold = Dictionary(grouping: newOnly) { $0.lowercased() }
+        var pairs: [(old: String, new: String)] = []
+        for (folded, olds) in oldByFold {
+            guard olds.count == 1, let news = newByFold[folded], news.count == 1 else { continue }
+            let old = olds[0], new = news[0]
+            guard !old.utf8.elementsEqual(new.utf8) else { continue }
+            pairs.append((old, new))
+        }
+        return pairs.sorted { lhs, rhs in
+            let ld = lhs.old.filter { $0 == "/" }.count
+            let rd = rhs.old.filter { $0 == "/" }.count
+            return ld != rd ? ld < rd : lhs.old < rhs.old
         }
     }
 
@@ -2179,8 +2262,8 @@ public actor RemoteSync {
         sameLocalFile: (String, String) -> Bool
     ) -> [(old: String, new: String)] {
         guard foldsCase else { return [] }
-        let oldOnly = manifest.keys.filter { remote[$0] == nil && !RemoteSyncRules.isCaseClash($0, caseClashes) }
-        let newOnly = remote.keys.filter { manifest[$0] == nil && !RemoteSyncRules.isCaseClash($0, caseClashes) }
+        let oldOnly = manifest.keys.filter { remote[$0] == nil && !RemoteSyncRules.isCaseClash($0, caseClashes, foldsCase: foldsCase) }
+        let newOnly = remote.keys.filter { manifest[$0] == nil && !RemoteSyncRules.isCaseClash($0, caseClashes, foldsCase: foldsCase) }
         guard !oldOnly.isEmpty, !newOnly.isEmpty else { return [] }
         let oldByFold = Dictionary(grouping: oldOnly) { $0.lowercased() }
         let newByFold = Dictionary(grouping: newOnly) { $0.lowercased() }
@@ -2227,13 +2310,40 @@ public actor RemoteSync {
             foldedPrefix = foldedPrefix.isEmpty ? newComponent.lowercased() : foldedPrefix + "/" + newComponent.lowercased()
             let from = folder.appendingPathComponent(oldComponent, isDirectory: true)
             let to = folder.appendingPathComponent(newComponent, isDirectory: true)
-            if oldComponent != newComponent, !renamed.contains(foldedPrefix), isSameFile(from, to) {
+            if oldComponent != newComponent, !renamed.contains(foldedPrefix),
+               Self.entryType(from) == S_IFDIR, isSameFile(from, to) {
                 guard Self.renameCase(from: from, to: to) else { return false }
                 renamed.insert(foldedPrefix)
             }
             folder = to
         }
         return true
+    }
+
+    /// R6M-43 / R15M-53: removes a local regular file blocking a directory
+    /// only when the manifest proves it has not been edited locally.
+    @discardableResult
+    private func removeUntouchedSyncedFile(_ path: String, at url: URL, report: inout SyncReport) -> Bool {
+        guard let base = manifest[path] else { return false }
+        localCache[path] = nil
+        guard localHash(path) == base, unlink(url.path) == 0 else { return false }
+        manifest[path] = nil
+        localCache[path] = nil
+        conflicts[path] = nil
+        report.deleted.append(path)
+        return true
+    }
+
+    private func removeUntouchedBlockingAncestors(of path: String, report: inout SyncReport) {
+        let components = path.split(separator: "/")
+        guard components.count > 1 else { return }
+        var prefix = ""
+        for component in components.dropLast() {
+            prefix = prefix.isEmpty ? String(component) : prefix + "/" + String(component)
+            if let ancestorURL = containedURL(prefix, create: false), isRegularFile(ancestorURL) {
+                _ = removeUntouchedSyncedFile(prefix, at: ancestorURL, report: &report)
+            }
+        }
     }
 
     /// What the device held when `path`'s conflict was last reported, or

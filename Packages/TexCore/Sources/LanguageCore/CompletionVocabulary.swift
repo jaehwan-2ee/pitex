@@ -39,6 +39,7 @@ public struct CompletionVocabulary: Hashable, Codable, Sendable {
     public static func scan(_ source: String) -> CompletionVocabulary {
         let bytes = Array(source.utf8)
         var result = CompletionVocabulary()
+        var verbatimNames = Self.verbatimNames
         var index = 0
         while index < bytes.count {
             if bytes[index] == 37 {
@@ -50,6 +51,8 @@ public struct CompletionVocabulary: Hashable, Codable, Sendable {
             let nameStart = index
             while index < bytes.count, isLetter(bytes[index]) { index += 1 }
             if index == nameStart { index += 1; continue }
+            let declared = TeXSourceScan.verbatimDeclaration(bytes, name: nameStart..<index)
+            if !declared.isEmpty { verbatimNames.formUnion(declared) }
             let command = text(bytes, nameStart, index)
             if let end = TeXSourceScan.literalEnd(bytes, name: nameStart..<index) {
                 index = end
@@ -95,8 +98,7 @@ public struct CompletionVocabulary: Hashable, Codable, Sendable {
             guard !name.isEmpty, !name.contains("\\") else { continue }
             result.environments.insert(name)
             if command == "begin", verbatimNames.contains(name) {
-                let marker = Array(("\\end{" + name + "}").utf8)
-                index = find(marker, in: bytes, from: index).map { $0 + marker.count } ?? bytes.count
+                index = TeXSourceScan.verbatimEnd(bytes, name: name, from: index)?.upperBound ?? bytes.count
             }
         }
         return result

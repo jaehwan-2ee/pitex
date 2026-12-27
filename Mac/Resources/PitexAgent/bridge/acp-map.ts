@@ -429,6 +429,21 @@ function chunkedDiff(chunks: unknown): { diff: string; complete: boolean } | nul
   return { diff: lines.join("\n"), complete };
 }
 
+/** Scope headers for `ReplacementChunks` when attached `content` diff blocks already supply the hunks. */
+function chunkScopeHeaders(chunks: unknown): string[] {
+  if (!Array.isArray(chunks) || chunks.length === 0) return [];
+  const rows = chunks.map(asObject).filter((row): row is Json => row !== null);
+  if (rows.length === 0) return [];
+  const all = rows.flatMap((row, index) => (isReplaceAll(row) ? [index + 1] : []));
+  const summary = all.length ? `Replace all in edits ${all.join(", ")}` : "All edits replace once";
+  const lines = [`\\ ${rows.length} edits. ${summary}.`];
+  for (const [index, row] of rows.entries()) {
+    const scope = isReplaceAll(row) ? "Replace all occurrences" : "Replace once";
+    lines.push(`\\ Edit ${index + 1}: ${scope}${lineRange(row)}`);
+  }
+  return lines;
+}
+
 /** Typed detail for one ACP tool_call / tool_call_update (Paseo's ACP kind mapping plus agy names). */
 export function acpToolDetail(update: Json): ToolDetail {
   const raw = asObject(update.rawInput) ?? asObject(update.args);
@@ -524,6 +539,9 @@ export function acpToolDetail(update: Json): ToolDetail {
       detail.diff = unifiedDiff("", content);
     }
   }
+  if (diffBlocks.length === 0 && paths.length > 1 && detail.diff) {
+    detail.diff = `\\ ${paths.length} files: ${paths.join(", ")}\n${detail.diff}`;
+  }
   return cleanDetail(detail);
 }
 
@@ -577,7 +595,8 @@ function extraFileInput(tool: Json, detail: ToolDetail): Json {
   for (const key of ACP_PATH_KEYS) {
     if (asString(raw[key])) rendered.add(key);
   }
-  if (detail.kind === "write") {
+  const name = asString(tool.name) ?? "";
+  if (detail.kind === "write" || ACP_WRITE_TOOLS.has(name)) {
     if (typeof raw.Content === "string") rendered.add("Content");
     else if (typeof raw.CodeContent === "string") rendered.add("CodeContent");
     if (typeof raw.Overwrite === "boolean") rendered.add("Overwrite");
@@ -797,16 +816,26 @@ export function approvalFromPermission(id: string | number, params: Json, agentN
   const foreign = foreignInput(tool);
   const builtinShell = isBuiltinShell(tool);
   const builtinFile = isBuiltinFileEdit(tool);
+  const diffBlocks = diffBlocksOf(tool);
 
   // Enrich edit/write approval diffs with explicit scope or overwrite headers (mirroring Claude R13M-15).
   if (builtinFile && toolDetail.diff) {
     const headers: string[] = [];
-    const hasChunkHeaders = Boolean(raw && Array.isArray(raw.ReplacementChunks) && chunkedDiff(raw.ReplacementChunks));
-    if (toolDetail.kind === "edit" && !hasChunkHeaders) {
-      const scope = isReplaceAll(raw) ? "Replace all occurrences" : "Replace once";
-      headers.push(`\\ ${scope}${lineRange(raw)}`);
-    } else if (toolDetail.kind === "write" && typeof raw?.Overwrite === "boolean") {
-      headers.push(raw.Overwrite ? "\\ Overwrite existing file" : "\\ Create new file");
+    const isWrite = toolDetail.kind === "write" || (name !== null && ACP_WRITE_TOOLS.has(name));
+    const hasChunkHeaders =
+      diffBlocks.length === 0 && Boolean(raw && Array.isArray(raw.ReplacementChunks) && chunkedDiff(raw.ReplacementChunks));
+    if (isWrite) {
+      if (typeof raw?.Overwrite === "boolean") {
+        headers.push(raw.Overwrite ? "\\ Overwrite existing file" : "\\ Create new file");
+      }
+    } else if (toolDetail.kind === "edit" && !hasChunkHeaders) {
+      const chunkHeaders = diffBlocks.length > 0 ? chunkScopeHeaders(raw?.ReplacementChunks) : [];
+      if (chunkHeaders.length > 0) {
+        headers.push(...chunkHeaders);
+      } else {
+        const scope = isReplaceAll(raw) ? "Replace all occurrences" : "Replace once";
+        headers.push(`\\ ${scope}${lineRange(raw)}`);
+      }
     }
     if (headers.length > 0) {
       const lines = toolDetail.diff.split("\n");
@@ -837,7 +866,7 @@ export function approvalFromPermission(id: string | number, params: Json, agentN
     given = [];
   }
 
-  const paths = touchedPaths(tool, diffBlocksOf(tool));
+  const paths = touchedPaths(tool, diffBlocks);
   const pathText = locationText(tool) || (shape.kind === "file" ? paths.join("\n") : "");
   const detail = [
     command,

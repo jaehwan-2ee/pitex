@@ -1410,6 +1410,9 @@ private struct MarkdownPreviewView: NSViewRepresentable {
                 return .allow
             }
             if navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url {
+                if Self.isInPageFragmentLink(url, documentURL: renderedURL) {
+                    return .cancel
+                }
                 switch MarkdownLinkPolicy.action(for: url) {
                 case .openExternal(let url), .openFile(let url):
                     NSWorkspace.shared.open(url)
@@ -1420,6 +1423,15 @@ private struct MarkdownPreviewView: NSViewRepresentable {
                 }
             }
             return .cancel
+        }
+
+        static func isInPageFragmentLink(_ url: URL, documentURL: URL?) -> Bool {
+            guard url.isFileURL,
+                  url.fragment != nil,
+                  let documentURL else { return false }
+            let baseDir = documentURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            let target = URL(fileURLWithPath: url.path(percentEncoded: false)).resolvingSymlinksInPath().standardizedFileURL
+            return target.path == baseDir.path
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
