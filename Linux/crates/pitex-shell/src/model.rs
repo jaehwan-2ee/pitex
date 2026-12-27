@@ -1323,15 +1323,15 @@ pub struct SubmissionInputs {
     pub unreadable_sources: Vec<PathBuf>,
 }
 
-/// An optional `[…]` whose values may hold braces and brackets.
+/// An optional `[…]` whose values may hold escaped characters, three levels
+/// of braces and one of brackets.
 macro_rules! plot_options {
     () => {
-        r"(?:\s*\[(?:[^\[\]{}]|\{(?:[^{}]|\{[^{}]*\})*\}|\[[^\[\]]*\])*\])?"
+        r"(?:\s*\[(?:\\(?s:.)|[^\[\]{}\\]|\{(?:\\(?s:.)|[^{}\\]|\{(?:\\(?s:.)|[^{}\\]|\{(?:\\(?s:.)|[^{}\\])*\})*\})*\}|\[[^\[\]]*\])*\])?"
     };
 }
 
-/// `plot_options!`, or up to the first `]` where its nesting is too deep
-/// (`caption={\texttt{\textbf{x}}}`) or a brace is escaped (`\{`).
+/// `plot_options!`, or up to the first `]` where its nesting is too deep.
 macro_rules! listing_options {
     () => {
         concat!(r"(?:", plot_options!(), r"|\s*\[[^\]]*\])")
@@ -1498,7 +1498,9 @@ impl TeXProjectResolver {
         blanked[prefix.len()..].to_string()
     }
 
-    fn custom_verbatim_envs(stripped: &str) -> Vec<String> {
+    /// The environments `stripped` declares that print their body; those that
+    /// may also run it are added to `examples`.
+    fn custom_verbatim_envs(stripped: &str, examples: &mut Vec<String>) -> Vec<String> {
         let mut envs = Vec::new();
         for env in Self::captures(
             r"\\(?:lstnewenvironment|DefineVerbatimEnvironment|RecustomVerbatimEnvironment)\s*\{([^}]+)\}",
@@ -1508,12 +1510,18 @@ impl TeXProjectResolver {
                 envs.push(env);
             }
         }
-        for env in Self::captures(
+        for (at, env) in Self::captures_at(
             concat!(r"\\(?:(?:re)?newtcblisting|(?:New|Renew|Provide|Declare)TCBListing)", plot_options!(), r"\s*\{([^}]+)\}"),
             stripped,
         ) {
-            if !env.is_empty() && !env.contains(['{', '}', '\n', '\r']) && !envs.contains(&env) {
-                envs.push(env);
+            if !env.is_empty()
+                && !env.contains(['{', '}', '\n', '\r'])
+                && !envs.contains(&env)
+            {
+                let kind = if Self::tcb_only_prints(stripped, at, &env) { &mut envs } else { &mut *examples };
+                if !kind.contains(&env) {
+                    kind.push(env);
+                }
             }
         }
         thread_local! {
@@ -1540,6 +1548,32 @@ impl TeXProjectResolver {
             }
         });
         envs
+    }
+
+    /// Whether the tcolorbox listing `env` declared at `at` says `listing only`:
+    /// the default, `listing and text`, also runs the body (R17L-08).
+    fn tcb_only_prints(stripped: &str, at: usize, env: &str) -> bool {
+        let name = format!("{{{env}}}");
+        let mut next = stripped[at..].find(&name).map_or(stripped.len(), |n| at + n + name.len());
+        loop {
+            // `[number][default]`, then `{arguments}` and `{options}`.
+            let open = stripped.len() - stripped[next..].trim_start().len();
+            if stripped[open..].starts_with('[') {
+                let mut depth = 0i32;
+                let end = stripped[open..].find(|c| {
+                    depth += (c == '{') as i32 - (c == '}') as i32;
+                    c == ']' && depth <= 0
+                });
+                next = end.map_or(stripped.len(), |n| open + n + 1);
+            } else if let Some((inner, after)) = Self::group_at(stripped, open) {
+                if stripped[inner].contains("listing only") {
+                    return true;
+                }
+                next = after;
+            } else {
+                return false;
+            }
+        }
     }
 
     fn build_snapshot_scan_with(source: &str, extra_verbatim: &[String]) -> SnapshotScan {
@@ -1865,21 +1899,30 @@ impl TeXProjectResolver {
     /// their own dependencies are followed. Each file is named the way the
     /// build reads it, so a link keeps its own name.
     pub fn submission_inputs(&mut self, main: &Path) -> SubmissionInputs {
-        let (first, discovered) = self.submission_inputs_pass(main, &[]);
-        if discovered.is_empty() {
+        self.submission_inputs_in(main.parent().unwrap_or(Path::new(".")), main)
+    }
+
+    /// `submission_inputs` for the project folder `root`: a file outside it
+    /// does not ship.
+    pub fn submission_inputs_in(&mut self, root: &Path, main: &Path) -> SubmissionInputs {
+        let root = &Self::canonical(root);
+        let (first, discovered) = self.submission_inputs_pass(root, main, &[], &[]);
+        if discovered.0.is_empty() && discovered.1.is_empty() {
             return first;
         }
         // R15L-12: re-scan with all custom verbatim declarations collected
         // across main, styles, and chapters so no file leaks from a custom
         // verbatim environment declared in another file.
-        self.submission_inputs_pass(main, &discovered).0
+        self.submission_inputs_pass(root, main, &discovered.0, &discovered.1).0
     }
 
     fn submission_inputs_pass(
         &mut self,
+        root: &Path,
         main: &Path,
         seeded_verbatim: &[String],
-    ) -> (SubmissionInputs, Vec<String>) {
+        seeded_examples: &[String],
+    ) -> (SubmissionInputs, (Vec<String>, Vec<String>)) {
         let main = Self::canonical(main);
         let base = main.parent().unwrap_or(Path::new(".")).to_path_buf();
         let import = regex::Regex::new(
@@ -1909,6 +1952,8 @@ impl TeXProjectResolver {
         let mut includeonly: Option<Vec<String>> = None;
         let mut unreadable_sources: Vec<PathBuf> = Vec::new();
         let mut custom_verbatim: Vec<String> = seeded_verbatim.to_vec();
+        let mut examples: Vec<String> = seeded_examples.to_vec();
+        let mut example_bodies = String::new();
         // Pages `\includepdf`/`\includesvg` and `overpic` environments read,
         // looked up like figures: (index into `sources`, name, graphics scope,
         // optional extension — `None` uses `find_graphic`).
@@ -1936,6 +1981,8 @@ impl TeXProjectResolver {
                     seeded_verbatim,
                 ),
                 &dirs,
+                &lookup,
+                root,
                 file == main,
             ));
             let active_source = Self::blank_inactive(&parsed.source, &inactive);
@@ -1964,7 +2011,7 @@ impl TeXProjectResolver {
             // verbatim body, inline literal argument, or inactive `\iffalse`
             // branch names an exported file.
             let stripped = Self::blank_inert_with_custom_verbatim(&active_source, seeded_verbatim);
-            for env in Self::custom_verbatim_envs(&stripped) {
+            for env in Self::custom_verbatim_envs(&stripped, &mut examples) {
                 if !custom_verbatim.contains(&env) {
                     custom_verbatim.push(env);
                 }
@@ -1975,7 +2022,16 @@ impl TeXProjectResolver {
                 });
             }
             // Where a use may not run, so the file it names may be absent.
-            let unsure = Self::conditional_ranges(&stripped, &lookup);
+            let mut unsure = Self::conditional_ranges(&stripped, &lookup);
+            // A tcolorbox style or `\tcbset` may still make an example only print.
+            for env in seeded_examples {
+                let end = format!("\\end{{{env}}}");
+                for (at, _) in stripped.match_indices(&format!("\\begin{{{env}}}")) {
+                    let body = at..stripped[at..].find(&end).map_or(stripped.len(), |n| at + n);
+                    example_bodies.push_str(&stripped[body.clone()]);
+                    unsure.push(body);
+                }
+            }
             let runs = |at: usize| !unsure.iter().any(|r| r.contains(&at));
             let in_inactive = |at: usize| {
                 inactive.iter().any(|r| {
@@ -2213,6 +2269,7 @@ impl TeXProjectResolver {
                 }
                 if !found
                     && !missing_figures.contains(name)
+                    && !example_bodies.contains(&format!("{{{name}}}"))
                     && !(is_style && name.contains(['#', '\\']))
                 {
                     missing_figures.push(name.clone());
@@ -2230,7 +2287,7 @@ impl TeXProjectResolver {
                 missing_inputs,
                 unreadable_sources,
             },
-            custom_verbatim,
+            (custom_verbatim, examples),
         )
     }
 
@@ -2397,19 +2454,24 @@ impl TeXProjectResolver {
     /// The ranges of the blanked `source` the build of this project never
     /// reads: the `no` branch of `\IfFileExists{f}{yes}{no}` when TeX finds
     /// `f` in `dirs`, the folders it searches (never the including file's own
-    /// one), and in the main file all after the `\end{document}` that ends it.
-    fn unread_ranges(source: &str, dirs: &[PathBuf], is_main: bool) -> Vec<language_core::SourceRange> {
+    /// one), the `yes` branch when `f` is a `./` or `../` name absent from
+    /// `lookup`, those folders and the file's own one, where `\subfile` looks,
+    /// and in the main file all after the `\end{document}` that ends it.
+    fn unread_ranges(source: &str, dirs: &[PathBuf], lookup: &[PathBuf], root: &Path, is_main: bool) -> Vec<language_core::SourceRange> {
         let mut ranges = Vec::new();
         for (at, name) in Self::captures_at(r"\\(?:Input)?IfFileExists\s*\{([^}]*)\}", source) {
             // A link may lead out of the project; then the file does not ship.
-            let ships = Self::find_named_with_origin(dirs, &name, "tex")
-                .is_some_and(|(dir, found)| Self::canonical(&found).starts_with(Self::canonical(&dir)));
-            if !ships {
+            let found = Self::find_named(dirs, &name, "tex");
+            let ships = found.as_ref().is_some_and(|found| Self::canonical(found).starts_with(root));
+            let absent = Self::find_named(lookup, &name, "tex").is_none()
+                && (name.starts_with("./") || name.starts_with("../"))
+                && !name.contains(['#', '\\']);
+            if !ships && !absent {
                 continue;
             }
             let after = source[at..].find('}').map_or(source.len(), |n| at + n + 1);
-            let Some((_, after)) = Self::group_at(source, after) else { continue };
-            ranges.extend(Self::group_at(source, after).map(|(no, _)| no));
+            let Some((yes, after)) = Self::group_at(source, after) else { continue };
+            ranges.extend(if absent { Some(yes) } else { Self::group_at(source, after).map(|(no, _)| no) });
         }
         if is_main {
             ranges.extend(Self::document_end(source).map(|end| end..source.len()));
@@ -2421,23 +2483,53 @@ impl TeXProjectResolver {
             .collect()
     }
 
-    /// The offset after the last `\end{document}` of the blanked `source`
-    /// outside braces and after a `\begin{document}`. The last one, so that
-    /// an early end inside a conditional hides nothing; none when the braces
-    /// do not balance, as after printed text the scan does not know.
+    /// The offset after the `\end{document}` that ends the blanked `source`.
+    /// The first that surely runs: outside braces, conditionals and other
+    /// environments, with nothing after it on its line. Else the last one
+    /// outside braces, so that an early end inside a conditional hides
+    /// nothing; none when the braces do not balance, as after printed text
+    /// the scan does not know.
     fn document_end(source: &str) -> Option<usize> {
-        let mark = regex::Regex::new(r"^\\(begin|end)\s*\{document\}").unwrap();
+        let mark =
+            regex::Regex::new(r"^\\(?:(begin|end)\s*\{([^{}]*)\}|newif\s*\\[A-Za-z@]+|([A-Za-z@]+))").unwrap();
         let bytes = source.as_bytes();
         let (mut depth, mut begun, mut end, mut at) = (0usize, false, None, 0);
+        // Conditionals open here, and the environments outside them.
+        let (mut ifs, mut open) = (0usize, Vec::new());
         while at < bytes.len() {
             match bytes[at] {
                 b'\\' => {
                     if let Some(found) = mark.captures(&source[at..]).filter(|_| depth == 0) {
                         at += found[0].len();
-                        if &found[1] == "begin" {
-                            begun = true;
-                        } else if begun {
-                            end = Some(at);
+                        let name = found.get(2).map_or("", |name| name.as_str());
+                        match found.get(1).map(|word| word.as_str()) {
+                            Some("begin") => {
+                                begun |= name == "document";
+                                if ifs == 0 {
+                                    open.push(name);
+                                }
+                            }
+                            Some(_) => {
+                                if name == "document" && begun {
+                                    end = Some(at);
+                                    let rest = source[at..].split(['\n', '\r']).next().unwrap_or("");
+                                    if ifs == 0 && open == ["document"] && rest.trim().is_empty() {
+                                        return end;
+                                    }
+                                }
+                                // The paper itself stays open: this end was printed or may not run.
+                                if ifs == 0 && open != ["document"] && open.last() == Some(&name) {
+                                    open.pop();
+                                }
+                            }
+                            None => match found.get(3).map_or("", |word| word.as_str()) {
+                                "fi" => ifs = ifs.saturating_sub(1),
+                                // `\iff` is a symbol, `\ifthenelse{…}{…}{…}` has no `\fi`.
+                                word @ ("iff" | "ifthenelse" | "iftoggle" | "ifbool" | "ifblank" | "ifstrempty" | "ifstrequal")
+                                    if !source.contains(&format!("\\newif\\{word}")) => {}
+                                word if word.starts_with("if") => ifs += 1,
+                                _ => {}
+                            },
                         }
                         continue;
                     }
@@ -12839,6 +12931,30 @@ mod wave2a_fixes {
         assert_eq!(end("\\end{document}\\begin{document}a"), None);
         assert_eq!(end("\\begin{document}|\\end{document}| and |{|\\input{late}\\end{document}"), None, "printed by a short verb");
         assert_eq!(end("\\begin{document}\\\\end{document}a"), None, "a line break, then text");
+    }
+
+    /// R17W-03, R17L-05: the first end that surely runs, whatever follows it.
+    #[test]
+    fn r17w03_document_end_is_the_first_one_that_surely_runs() {
+        let end = |source: &str| TeXProjectResolver::document_end(source).map(|at| source[..at].matches("\\end{document}").count());
+        let old = "\n\\documentclass{article}\\begin{document}\\input{notes}\\end{document}\n";
+        for (paper, first) in [
+            ("\\begin{document}Public\\end{document}", 1),
+            ("\\newif\\ifdraft\\ifdraft x\\fi\\begin{document}$a \\iff b$\\ifthenelse{a}{b}{c}\\end{document}", 1),
+            // An end that may not run, or is printed, hides nothing after it.
+            ("\\begin{document}\\ifshort\\ifdraft{\\bf D}\\fi\n\\end{document}\n\\fi rest\\end{document}", 2),
+            ("\\begin{document}\\begin{code}\n\\end{document}\n\\end{code} rest\\end{document}", 2),
+            ("\\begin{document}|\\end{document}| rest\\end{document}", 2),
+            // A paper shown in the preamble, or a flag with a known command's name.
+            ("\\begin{scontents}\n\\begin{document}\nx\n\\end{document}\n\\end{scontents}\n\\begin{document}rest\\end{document}", 2),
+            ("\\newif\\ifblank\\begin{document}\\ifblank\n\\end{document}\n\\fi rest\\end{document}", 2),
+            // A control word ends at a digit.
+            ("\\begin{document}\\ifnum1=2\n\\end{document}\n\\fi rest\\end{document}", 2),
+            ("\\begin{document}\\ifdraft\\if0 a\\else b\\fi\n\\end{document}\n\\fi rest\\end{document}", 2),
+        ] {
+            assert_eq!(end(&format!("{paper}{old}")), Some(first), "{paper}");
+        }
+        assert_eq!(end("\\begin{document}Public\\end{document}\n\\section{Unfinished"), Some(1));
     }
 
     #[cfg(unix)]

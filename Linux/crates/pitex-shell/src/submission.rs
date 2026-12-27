@@ -338,7 +338,8 @@ fn live_directory(root: &Path, main: &Path) -> PathBuf {
 /// kept it corrected by hand, and is rebuilt otherwise: its references would
 /// silently replace the edited ones, and latexmk keeps it when only the
 /// `.bib`'s time changed. The project's own `.bbl` is never written.
-/// Beside the bytes: the cited keys a rebuild found in no database.
+/// Beside the bytes: the cited keys no database has, as a rebuild or Biber's
+/// own `.bbl` names them.
 pub fn bbl_bytes(
     main: &Path,
     root: &Path,
@@ -367,7 +368,11 @@ pub fn bbl_bytes(
         .filter_map(modified)
         .max();
     let newest_input = newest_tex.max(newest_bib);
-    let read = |p: &Path| read_file(p).map(|bytes| Some((bytes, Vec::new()))).map_err(|e| ExportError::Failed(format!("{}: {e}", p.display())));
+    let read = |p: &Path| {
+        let bytes = read_file(p).map_err(|e| ExportError::Failed(format!("{}: {e}", p.display())))?;
+        let missing = missing_entry_keys(&String::from_utf8_lossy(&bytes));
+        Ok(Some((bytes, missing)))
+    };
     let Some(newest) = candidates.into_iter().next() else { return Ok(None) };
     let fresh = modified(&newest) >= newest_input;
     if can_ship_bbl_checked(&newest, newest_tex, newest_bib, newest_input, fresh) {
@@ -377,6 +382,18 @@ pub fn bbl_bytes(
         Some(rebuilt) => Ok(Some(rebuilt)),
         None => Err(ExportError::StaleBibliography(name)),
     }
+}
+
+/// The keys Biber found no entry for: it writes `\missing{key}` for each.
+fn missing_entry_keys(bbl: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for line in bbl.lines() {
+        let key = line.trim().strip_prefix("\\missing{").and_then(|rest| rest.strip_suffix('}'));
+        if let Some(key) = key.filter(|key| !keys.iter().any(|known| known == key)) {
+            keys.push(key.to_string());
+        }
+    }
+    keys
 }
 
 /// Decodes XML character and named entities inside a `<bcf:citekey>` value.
@@ -2000,6 +2017,28 @@ fn fls_extra_inputs(
     RecorderInputs { files: extras, stale: stale || outdated, orphaned, absent }
 }
 
+/// Whether BibTeX ran by hand in the folder of `bbl`, where it reads that
+/// folder's databases first: its log names the `.aux` without a folder.
+/// latexmk changes there too, but puts `main_dir` first on `BIBINPUTS`; its
+/// `.fdb_latexmk` then has a rule for the file (R17L-07).
+fn ran_beside_aux(bbl: &Path, main_dir: &Path) -> bool {
+    let Ok(log) = read_file(&bbl.with_extension("blg")) else { return false };
+    let log = String::from_utf8_lossy(&log);
+    let Some(aux) = log.lines().find_map(|line| line.strip_prefix("The top-level auxiliary file:")) else {
+        return false;
+    };
+    if aux.contains(['/', '\\']) {
+        return false;
+    }
+    let Ok(relative) = bbl.strip_prefix(main_dir) else { return true };
+    let rule = format!("[\"bibtex {}\"]", relative.with_extension("").to_string_lossy().replace('\\', "/"));
+    let by_latexmk = std::fs::read_dir(main_dir).into_iter().flatten().flatten().any(|entry| {
+        has_extension(&entry.path(), &["fdb_latexmk"])
+            && read_file(&entry.path()).is_ok_and(|text| String::from_utf8_lossy(&text).contains(&rule))
+    });
+    !by_latexmk
+}
+
 /// Port of `SubmissionBundle.isSecondaryBBLOutdated` (with the 0.5 s same-batch
 /// jitter guard): flags a secondary `.bbl` (`multibib`/`chapterbib`) when a
 /// `.bib`/`.bst` its companion `.aux` names changed after the `.bbl` was
@@ -2033,12 +2072,16 @@ fn is_secondary_bbl_outdated(
             .collect()
     };
 
+    let mut folders = [Some(main_dir), bbl.parent()];
+    if ran_beside_aux(bbl, main_dir) {
+        folders.reverse();
+    }
     let named = |pattern: &str, ext: &str, text: &str| -> Vec<PathBuf> {
         capture_lists(pattern, text)
             .into_iter()
             .map(|name| if name.ends_with(&format!(".{ext}")) { name } else { format!("{name}.{ext}") })
             .filter_map(|name| {
-                [Some(main_dir), bbl.parent()]
+                folders
                     .into_iter()
                     .flatten()
                     .filter_map(|folder| std::fs::canonicalize(folder.join(&name)).map(standardize).ok())
@@ -2098,7 +2141,7 @@ fn is_secondary_bbl_outdated(
 /// Fails before writing when an input the sources read cannot ship.
 pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportReport, ExportError> {
     let mut resolver = TeXProjectResolver::new();
-    let mut inputs = resolver.submission_inputs(main);
+    let mut inputs = resolver.submission_inputs_in(root, main);
     let recorded = fls_extra_inputs(main, root, &inputs.sources, &inputs.files);
     // Only the recorder knows an input built from a macro (`\input{\dir/x}`).
     // One older than the sources may name a file the paper no longer reads,
