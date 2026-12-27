@@ -1263,6 +1263,10 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertEqual(plan(preamble("shared/figs/plot.pdf"), "shared/figs/plot.pdf", "shared/figs/new.pdf").updates, [:])
         let own = project("\\graphicspath{{figs/}}\\includegraphics{plot}", ["figs/plot.pdf": "", "shared/plot.pdf": ""])
         XCTAssertEqual(plan(own, "shared/plot.pdf", "shared/new.pdf").updates, [:])
+        let deeper = project("\\graphicspath{{figs/}}\\input{b}", [
+            "shared/b.tex": "\\input{c}\\includegraphics{plot}", "shared/c.tex": "", "figs/plot.pdf": "", "shared/plot.pdf": "",
+        ])
+        XCTAssertEqual(plan(deeper, "shared/plot.pdf", "shared/new.pdf").updates, [:])
         XCTAssertEqual(plan(own, "figs/plot.pdf", "figs/new.pdf").updates,
                        ["shared/ch.tex": "\\graphicspath{{figs/}}\\includegraphics{new}"])
 
@@ -1279,6 +1283,11 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         let taken = plan(project("\\input{other}", ["other.tex": "", "shared/detail.tex": ""]), "other.tex", "detail.tex")
         XCTAssertEqual(taken.updates, [:])
         XCTAssertNotNil(taken.notice)
+
+        // The same when the chapter moves beside a file of that name.
+        let captured = plan(project("\\input{other}", ["other.tex": "", "elsewhere/other.tex": ""]), "shared/ch.tex", "elsewhere/ch.tex")
+        XCTAssertNil(captured.updates["shared/ch.tex"])
+        XCTAssertNotNil(captured.notice)
 
         // `\subimport` starts at the import folder, also in a chapter below it.
         let nested = project("\\subimport{inner/}{d}", ["shared/inner/d.tex": "\\input{e}", "shared/inner/e.tex": ""])
@@ -1311,6 +1320,36 @@ final class WorkspaceFileOperationsTests: XCTestCase {
             }
             XCTAssertEqual(updates("body.tex", "new.tex"), [source(expected)], env)
             XCTAssertEqual(updates("inner.tex", "new.tex"), ["\\input{new}\n"], env)
+        }
+    }
+
+    /// A name read beside the main source may lead to the moved file itself from the import folder too.
+    /// That is no other file taking the name, so the reference is updated without a notice.
+    func testReferenceUpdaterMovesAFileThatTheImportFolderAlsoReaches() {
+        for dir in ["paper/", ""] {
+            let up = dir.isEmpty ? "" : "../"
+            func main(_ body: String, _ preamble: String = "") -> String {
+                "\\documentclass{article}\(preamble)\n\\begin{document}\n\(body)\n\\end{document}\n"
+            }
+            func check(_ files: [String: String], _ from: String, _ to: String, _ expected: [String: String], line: UInt = #line) {
+                let plan = TeXReferencePlan(files: files, moves: [(from, to, false)], existingPaths: Set(files.keys),
+                                            buildRootDirectory: WorkspacePathRules.parentDirectory(of: dir + "main.tex"),
+                                            buildSourcePath: dir + "main.tex")
+                XCTAssertEqual(Dictionary(uniqueKeysWithValues: plan.updates.map { ($0.fileRelativePath, $0.updatedText) }), expected, line: line)
+                XCTAssertNil(plan.unwritableNotice, line: line)
+            }
+            let files = [dir + "main.tex": main("\\import{\(up)shared/}{ch}"), "shared/ch.tex": "\\input{detail}\n", dir + "detail.tex": ""]
+            for folder in ["other", "shared"] {
+                check(files, dir + "detail.tex", folder + "/new.tex", ["shared/ch.tex": "\\input{\(up)\(folder)/new}\n"])
+            }
+            // The main source moves beside the chapter, and the chapter beside the main source.
+            check(files, dir + "main.tex", "shared/main.tex",
+                  [dir + "main.tex": main("\\import{}{ch}"), "shared/ch.tex": "\\input{../\(dir)detail}\n"])
+            check(files, "shared/ch.tex", dir + "ch.tex", [dir + "main.tex": main("\\import{}{ch}")])
+
+            let figures = [dir + "main.tex": main("\\import{\(up)shared/}{ch}", "\\graphicspath{{\(up)figs/}}"),
+                           "shared/ch.tex": "\\includegraphics{plot}\n", "figs/plot.pdf": ""]
+            check(figures, "figs/plot.pdf", "other/plot.pdf", ["shared/ch.tex": "\\includegraphics{../other/plot}\n"])
         }
     }
 

@@ -897,7 +897,9 @@ public enum TeXReferenceUpdater {
                             case .inherited:
                                 paths = reader.inherited.map { [$0] } ?? lists[reader.root] ?? [[]]
                                 followsImport = reader.figures
-                            case .unknown: paths = lists[reader.root] ?? [[]]
+                            case .unknown:
+                                paths = lists[reader.root] ?? [[]]
+                                followsImport = reader.figures
                             }
                         }
                         guard followsImport, let folders = reader.importFolders else {
@@ -909,8 +911,11 @@ public enum TeXReferenceUpdater {
                         }
                         let next = rewrite(target, kind, baseDirs: reader.mainDirs, paths: paths)
                         // Read beside the main source: another file must not take the name in the import folder.
-                        if !reads(next ?? target, kind, before: moves.count, baseDir: folders[moves.count], paths: [[]]).isEmpty,
-                           !reads(target, kind, before: 0, baseDir: reader.mainDirs[0], paths: paths).isEmpty {
+                        let expected = reads(target, kind, before: 0, baseDir: reader.mainDirs[0], paths: paths).map { file in
+                            folded(moves.reduce(file) { moved($0, by: $1, folding: caseInsensitive) ?? $0 })
+                        }
+                        let taken = reads(next ?? target, kind, before: moves.count, baseDir: folders[moves.count], paths: [[]])
+                        if !expected.isEmpty, taken.contains(where: { !expected.contains(folded($0)) }) {
                             foundUnwritable = true
                             return nil
                         }
