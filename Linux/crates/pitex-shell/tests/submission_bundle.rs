@@ -2829,3 +2829,46 @@ fn export_keeps_what_the_paper_reads_after_an_end_in_a_real_conditional() {
         }
     }
 }
+
+/// R18L-15: tcolorbox runs the body of its own `tcblisting` unless that says
+/// `listing only`; the body is still printed, so its comments stay.
+#[test]
+fn export_ships_what_a_built_in_tcblisting_runs() {
+    for (options, runs) in [
+        ("", true),
+        ("listing and text", true),
+        ("colback=red", true),
+        ("listing side text,\n  title={A \\% [b]}", true),
+        ("listing only", false),
+        ("colback=red,\n  listing only", false),
+    ] {
+        let body = format!("% \\begin{{tcblisting}}{{}}\n\\begin{{tcblisting}}{{{options}}}\n\\input{{answer}} % shown\n\\end{{tcblisting}}\n\\input{{after}}");
+        let (dir, main) = project("built-in-tcb", &[
+            ("main.tex", &paper("\\usepackage[listings]{tcolorbox}\n", &body)),
+            ("answer.tex", "\\includegraphics{plot}\n"),
+            ("plot.png", "x"),
+            ("after.tex", "After\n"),
+        ]);
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        assert_eq!(read.contains_key("answer.tex") && read.contains_key("plot.png"), runs, "{options}: {:?}", read.keys());
+        let main_text = String::from_utf8_lossy(&read["main.tex"]);
+        assert!(main_text.contains("\\input{answer} % shown"), "{options}: {main_text}");
+        assert!(read.contains_key("after.tex") || main_text.contains("After"), "{options}: {:?}", read.keys());
+    }
+    // Printed in another listing, or by an undefined starred form, it runs nothing.
+    for body in [
+        "\\begin{verbatim}\n\\begin{tcblisting}{}\n\\input{answer}\n\\end{tcblisting}\n\\end{verbatim}",
+        "\\begin{tcblisting*}{}\n\\input{answer}\n\\end{tcblisting*}",
+        "% \\begin{tcblisting}{}\n% \\input{answer}\n% \\end{tcblisting}",
+    ] {
+        let (dir, main) = project("printed-tcb", &[("main.tex", &paper("", body)), ("answer.tex", "Answer\n")]);
+        let files = relative(&dir.0, &TeXProjectResolver::new().submission_inputs(&main).files);
+        assert_eq!(files, ["main.tex"], "{body}");
+    }
+    // The option may come from a style, so a name it shows need not exist.
+    let (dir, main) = project("tcb-absent", &[("main.tex", &paper("", "\\begin{tcblisting}{codebox}\n\\input{sub/gone}\n\\includegraphics{photo}\n\\end{tcblisting}"))]);
+    let report = export(&dir.0, &main, &dir.0.join("out.zip")).unwrap();
+    assert!(report.missing_figures.is_empty(), "{report:?}");
+}

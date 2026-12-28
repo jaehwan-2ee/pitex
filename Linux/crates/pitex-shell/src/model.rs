@@ -1366,6 +1366,10 @@ const ETOOLBOX_TESTS: &[&str] = &[
     "ifpatchable", "ifrmnum", "ifstrempty", "ifstrequal", "iftoggle", "ifundef",
 ];
 
+/// The name a `tcblisting` that runs its body gets in the export's own view of
+/// a source, as long as the real one, so that the lexer reads that body.
+const RUNNING_LISTING: &str = "tcbl!sting";
+
 #[derive(Clone)]
 pub struct TeXProjectResolver {
     /// Parsed files with the disk stamp taken before the read (`None` for
@@ -1998,7 +2002,9 @@ impl TeXProjectResolver {
                 file == main,
             ));
             let active_source = Self::blank_inactive(&parsed.source, &inactive);
-            let active_scan = if inactive.is_empty() && seeded_verbatim.is_empty() {
+            let active_source = Self::name_running_listings(active_source);
+            let runs_listing = active_source.contains(RUNNING_LISTING);
+            let active_scan = if inactive.is_empty() && seeded_verbatim.is_empty() && !runs_listing {
                 scan
             } else {
                 std::sync::Arc::new(Self::build_snapshot_scan_with(&active_source, seeded_verbatim))
@@ -2036,11 +2042,18 @@ impl TeXProjectResolver {
             // Where a use may not run, so the file it names may be absent.
             let mut unsure = Self::conditional_ranges(&stripped, &lookup);
             // A tcolorbox style or `\tcbset` may still make an example only print.
-            for env in seeded_examples {
-                let end = format!("\\end{{{env}}}");
-                for (at, _) in stripped.match_indices(&format!("\\begin{{{env}}}")) {
+            let mut listing_bodies = Vec::new();
+            for env in seeded_examples.iter().map(String::as_str).chain([RUNNING_LISTING]) {
+                let end = format!("\\end{{{}}}", if env == RUNNING_LISTING { "tcblisting" } else { env });
+                for (at, _) in stripped.match_indices(&format!("{{{env}}}")) {
+                    if !stripped[..at].trim_end_matches([' ', '\t']).ends_with("\\begin") {
+                        continue;
+                    }
                     let body = at..stripped[at..].find(&end).map_or(stripped.len(), |n| at + n);
                     example_bodies.push_str(&stripped[body.clone()]);
+                    if env == RUNNING_LISTING {
+                        listing_bodies.push(body.clone());
+                    }
                     unsure.push(body);
                 }
             }
@@ -2083,6 +2096,15 @@ impl TeXProjectResolver {
                     Some((inc.target.clone(), dirs.clone(), runs(at) && !skipped))
                 })
                 .collect();
+            // The parser takes the body of a `tcblisting` as printed only.
+            if !listing_bodies.is_empty() {
+                required.extend(
+                    Self::captures_at(r"\\(?:input|include)\s*\{([^}]+)\}", &stripped)
+                        .into_iter()
+                        .filter(|(at, _)| listing_bodies.iter().any(|body| body.contains(at)))
+                        .map(|(_, name)| (name, dirs.clone(), false)),
+                );
+            }
             let subfiles = Self::captures_at(r"\\subfile\s*\{([^}]+)\}", &stripped);
             let glsentries = Self::captures_at(r"\\loadglsentries(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", &stripped);
             let plain = plain_input
@@ -2493,6 +2515,23 @@ impl TeXProjectResolver {
             .filter_map(|r| language_core::SourceRange::new(r.start as i64, r.len() as i64).ok())
             .filter(|r| r.utf8_length > 0)
             .collect()
+    }
+
+    /// `source` with each `tcblisting` that also runs its body renamed to
+    /// `RUNNING_LISTING`. Only `listing only` just prints it.
+    fn name_running_listings(source: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+        if !source.contains("{tcblisting}") {
+            return source;
+        }
+        let begin = regex::Regex::new(r"\\begin[ \t]*\{tcblisting\}").unwrap();
+        let mut named = source.to_string();
+        for found in begin.find_iter(&source) {
+            let options = Self::group_at(&source, found.end()).map(|(inner, _)| inner);
+            if options.is_some_and(|inner| !language_core::blank_inert(&source[inner]).contains("listing only")) {
+                named.replace_range(found.end() - 1 - RUNNING_LISTING.len()..found.end() - 1, RUNNING_LISTING);
+            }
+        }
+        std::borrow::Cow::Owned(named)
     }
 
     /// The offset after the `\end{document}` that ends the blanked `source`.
