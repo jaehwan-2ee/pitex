@@ -210,7 +210,7 @@ final class BuildCommandPlaceholdersTests: XCTestCase {
     /// R18M-13: a command line in double quotes for another shell needs the
     /// value quoted for that shell, as before.
     func testCommandStringsKeepTheValuesOwnQuotes() throws {
-        for command in ["sh -c", "/bin/bash -lc", "eval"] {
+        for command in ["sh -c", "/bin/bash -lc", "eval", "script -qec", "nix-shell --run", "nix develop --command"] {
             XCTAssertEqual(
                 BuildCommandPlaceholders.expand("\(command) \"latexmk -outdir={outdir} {file}\" && ls \"{outdir}/x\"",
                                                 file: "a b.tex", filename: "a b", outdir: "o dir"),

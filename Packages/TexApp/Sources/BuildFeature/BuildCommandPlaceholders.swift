@@ -97,7 +97,7 @@ public enum BuildCommandPlaceholders {
 
     /// Whether a double quote after `before` holds a command line for another
     /// shell, which needs the value's quotes as they are: `bash -lc "…"`,
-    /// `eval "…"` or latexmk's `-pdflatex="…"`. Ported from `opens_command_string`
+    /// `script -qec "…"`, `nix-shell --run "…"`, `eval "…"` or latexmk's `-pdflatex="…"`. Ported from `opens_command_string`
     /// in `Linux/crates/pitex-shell/src/model.rs`.
     private static func opensCommandString(_ before: ArraySlice<UInt8>) -> Bool {
         let text = String(decoding: before, as: UTF8.self).lowercased()
@@ -105,11 +105,11 @@ public enum BuildCommandPlaceholders {
         guard let last = words.last else { return false }
         if text.hasSuffix("latex=") { return last.hasPrefix("-") }
         guard text.last?.isWhitespace == true else { return false }
-        if last == "eval" { return true }
+        if ["eval", "--run", "--command"].contains(last) { return true }
         let isFlag = last.hasPrefix("-") && last.hasSuffix("c") && last.utf8.count <= 5
             && last.dropFirst().utf8.allSatisfy { (UInt8(ascii: "a")...UInt8(ascii: "z")).contains($0) }
         return isFlag && words.dropLast().contains { word in
-            ["sh", "bash", "dash", "zsh", "ksh", "fish"].contains(word.split(separator: "/").last ?? "")
+            ["sh", "bash", "dash", "zsh", "ksh", "fish", "script", "su"].contains(word.split(separator: "/").last ?? "")
         }
     }
 }
