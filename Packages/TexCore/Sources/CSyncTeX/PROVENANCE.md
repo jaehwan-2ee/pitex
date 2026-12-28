@@ -45,7 +45,7 @@ pitex's own files:
 - Allocation budget: `synctex_parser_local.h` routes the parser's
   `_synctex_malloc` through `pitex_synctex_malloc`, which charges each node to a
   per-call budget (16 MiB + 16 bytes per byte of `.synctex` text capped at
-  128 MiB for a parse, with gzip ISIZE trailers bounded to 128x the compressed
+  192 MiB for a parse, with gzip ISIZE trailers bounded to 128x the compressed
   file size; 16 MiB + the parse's own use per query), and routes `gzread`
   through `pitex_synctex_gzread` to cap decompressed input bytes (max of 1 MiB
   and 128x the compressed size, up to 64 MiB). A corrupt file with cyclic form refs once grew the parser

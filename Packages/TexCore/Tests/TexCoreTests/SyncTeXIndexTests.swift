@@ -377,6 +377,55 @@ final class SyncTeXIndexTests: XCTestCase {
         XCTAssertTrue(index.inputLines.contains("./main.tex"))
     }
 
+    /// R18M-08: a long document with dense math needs more than 128 MiB of
+    /// parser nodes (a 579-page one 138 MB). It opens, while a cyclic file of
+    /// the same size still spends the whole budget and is refused.
+    func testDenseMetadataOpensWhileARunawayOfThatSizeIsRefused() throws {
+        var repository = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { repository.deleteLastPathComponent() }
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("synctex-dense-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dense = tempDir.appendingPathComponent("dense.synctex")
+        try Data("""
+            SyncTeX Version:1
+            Input:1:./main.tex
+            Output:pdf
+            Magnification:1000
+            Unit:1
+            X Offset:0
+            Y Offset:0
+            Content:
+            !100
+            {1
+            [1,1:4736286,4736286:26607616,39321600,0
+
+            """.utf8).write(to: dense)
+        let handle = try FileHandle(forWritingTo: dense)
+        try handle.seekToEnd()
+        let row = "(1,7:4736286,5736286:26607616,655360,0\nx1,7:4736286,5736286\n)\n"
+        let rows = Data(String(repeating: row, count: 10_000).utf8)
+        for _ in 0..<28 { try handle.write(contentsOf: rows) }
+        try handle.write(contentsOf: Data((row.replacingOccurrences(of: "1,7:", with: "1,9:") + "]\n}1\n!10\nPostamble:\nCount:1\n!10\nPost scriptum:\n").utf8))
+        try handle.close()
+        guard case .opened(let index) = SyncTeXIndex.open(outputURL: tempDir.appendingPathComponent("dense.pdf")) else {
+            return XCTFail("Expected dense metadata to open in process")
+        }
+        XCTAssertTrue(index.view(input: "./main.tex", line: 9, column: 0, outputLabel: "dense.pdf")?.contains("Page:1") == true)
+
+        let runaway = tempDir.appendingPathComponent("runaway.synctex")
+        try FileManager.default.copyItem(
+            at: repository.appendingPathComponent("Fixtures/synctex/corrupt/cyclic-form-ref/main.synctex"), to: runaway)
+        let padding = try FileHandle(forWritingTo: runaway)
+        try padding.seekToEnd()
+        try padding.write(contentsOf: Data(repeating: 0x0A, count: 24 << 20))
+        try padding.close()
+        guard case .budgetExceeded = SyncTeXIndex.open(outputURL: tempDir.appendingPathComponent("runaway.pdf")) else {
+            return XCTFail("Expected .budgetExceeded for the runaway")
+        }
+    }
+
     /// R15M-01: Deeply nested boxes must not overflow the stack during inverse queries.
     func testDeeplyNestedBoxesDoNotOverflowStackOnInverseQuery() throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("synctex-depth-\(UUID().uuidString)")

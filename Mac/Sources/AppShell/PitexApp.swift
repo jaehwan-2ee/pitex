@@ -619,6 +619,7 @@ final class WorkspaceModel: ObservableObject {
     /// The retained PDF's stamp when a restore found it unchanged and still
     /// could not bind SyncTeX to it.
     private var unboundRetainedPDFStamp: (path: String, stamp: FileStamp)?
+    private var syncTeXBindingFailure: (epoch: UUID, reason: String)?
     /// Symlink-resolved URLs the resolver computed, kept across
     /// refreshBuildTarget calls; dropped whenever the inventory changes.
     private var resolverCanonicalCache: [URL: URL] = [:]
@@ -3399,14 +3400,24 @@ final class WorkspaceModel: ObservableObject {
                   projectGeneration == context,
                   projectURL == root else { return }
             syncTeXBinding = binding
+            syncTeXBindingFailure = nil
             syncTeXState = .current
         } catch {
             guard syncTeXEpoch == epoch,
                   projectGeneration == context,
                   projectURL == root else { return }
             syncTeXBinding = nil
-            syncTeXState = .unavailable("SyncTeX metadata could not be loaded for this build.")
+            let reason = (error as? SyncTeXSupportError) == .budgetExceeded
+                ? error.localizedDescription : "SyncTeX metadata could not be loaded for this build."
+            syncTeXBindingFailure = (epoch, reason)
+            syncTeXState = .unavailable(reason)
         }
+    }
+
+    /// Why the current build's metadata did not bind, so that a click which
+    /// finds no binding can say it again.
+    private var currentSyncTeXBindingFailure: String? {
+        syncTeXBindingFailure.flatMap { $0.epoch == syncTeXEpoch ? $0.reason : nil }
     }
 
     /// Lazily binds SyncTeX to the PDF on disk so Cmd-click navigation works
@@ -3623,7 +3634,7 @@ final class WorkspaceModel: ObservableObject {
         guard activeDocumentURL == requested else { return }
         guard let binding = syncTeXBinding,
               let url = requested else {
-            syncTeXState = .unavailable("SyncTeX requires a completed build.")
+            syncTeXState = .unavailable(currentSyncTeXBindingFailure ?? "SyncTeX requires a completed build.")
             return
         }
         let epoch = syncTeXEpoch
@@ -3691,6 +3702,7 @@ final class WorkspaceModel: ObservableObject {
         }
         guard let binding = syncTeXBinding, let root = projectURL else {
             NSLog("[SyncTeX] inverse dropped: no binding/root")
+            if let reason = currentSyncTeXBindingFailure { syncTeXState = .unavailable(reason) }
             return
         }
         let epoch = syncTeXEpoch
