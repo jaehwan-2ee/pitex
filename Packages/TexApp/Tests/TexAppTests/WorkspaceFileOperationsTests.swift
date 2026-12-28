@@ -1434,6 +1434,12 @@ final class WorkspaceFileOperationsTests: XCTestCase {
             XCTAssertNil(plan(project(definition, "\\includegraphics{plot}\n"), "chapters/intro/unused.pdf", "chapters/intro/new.pdf").notice, definition)
             XCTAssertNil(plan(project(definition, ""), "notes.tex", "ideas.tex").notice, definition)
         }
+        // A chapter that a written import reads is changed for that one, and named.
+        let both = ["main.tex": "\\documentclass{article}\n\\newcommand{\\chap}[1]{\\import{ch/}{#1}}\n\\begin{document}\n\\import{ch/}{methods/body}\n\\end{document}\n",
+                    "ch/methods/body.tex": "\\includegraphics{figs/plot}\n"]
+        let traced = plan(both, "ch/figs/plot.pdf", "ch/figs/new.pdf")
+        XCTAssertEqual(traced.updates, ["ch/methods/body.tex": "\\includegraphics{figs/new}\n"])
+        XCTAssertEqual(traced.notice?.hasPrefix("Check the references in ch/methods/body.tex."), true)
         // `{#1}{#2}` fits every file, so one that the main source reads itself is not suspected.
         let open = project("\\newcommand{\\chap}[2]{\\subimport{#1/}{#2}}", "")
         let plain = plan(open, "plain.tex", "text.tex")

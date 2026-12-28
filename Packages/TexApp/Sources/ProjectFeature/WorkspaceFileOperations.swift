@@ -638,7 +638,7 @@ public enum TeXReferenceUpdater {
         var foundUnwritable = false
         let hasGraphicsPaths = files.values.contains { $0.contains("\\graphicspath") }
         let graphics = hasGraphicsPaths ? files.mapValues(FigurePaths.init) : [:]
-        let (ownerMap, guessedMap, unresolvedImports) = computeOwningRoots(
+        let (ownerMap, guessedMap, unresolvedImports, tracedFiles) = computeOwningRoots(
             files: files,
             graphics: graphics,
             existing: existing,
@@ -985,7 +985,9 @@ public enum TeXReferenceUpdater {
             foundUnwritable = false
             var foundAmbiguity = false
             var foundUnresolved = false
-            /// Whether every reader proposes what the first one does. Those after `certain` only may read the file.
+            let isTraced = tracedFiles.contains(filePath)
+            /// Whether every reader proposes what the first one does. Those after `certain` only may read the
+            /// file: one that differs is named in the notice, and stops the edit only when no traced input reads the file.
             func agree(_ matchesFirst: (Reader) -> Bool) -> Bool {
                 for (index, reader) in readers.enumerated().dropFirst() {
                     let unwritableBefore = foundUnwritable
@@ -998,7 +1000,7 @@ public enum TeXReferenceUpdater {
                     if same, foundUnwritable == unwritableBefore { continue }
                     foundUnwritable = unwritableBefore
                     foundUnresolved = true
-                    return false
+                    if !isTraced { return false }
                 }
                 return true
             }
@@ -1170,7 +1172,7 @@ public enum TeXReferenceUpdater {
 
     /// A shared chapter may inherit a different graphics path in each paper.
     /// `guessed` holds the papers that may read a file through an import whose path
-    /// has a macro or a parameter in it.
+    /// has a macro or a parameter in it; `traced` the files a paper reads by their written names.
     private static func computeOwningRoots(
         files: [String: String],
         graphics: [String: FigurePaths],
@@ -1178,7 +1180,7 @@ public enum TeXReferenceUpdater {
         spellings: [String: String],
         defaultBuildRoot: String,
         buildSourcePath: String?
-    ) -> (owners: [String: [Paper]], guessed: [String: [Paper]], unresolved: [UnresolvedImport]) {
+    ) -> (owners: [String: [Paper]], guessed: [String: [Paper]], unresolved: [UnresolvedImport], traced: Set<String>) {
         /// `path` spelled as its file is, on a volume that folds case.
         func spelled(_ path: String) -> String { spellings[path.lowercased()] ?? path }
         var standaloneRoots: Set<String> = []
@@ -1323,7 +1325,7 @@ public enum TeXReferenceUpdater {
                 result[path] = [Paper(root: buildSourcePath, inherited: nil)]
             }
         }
-        return (result, guessed, unresolved)
+        return (result, guessed, unresolved, Set(reachableFrom.keys))
     }
 
     private static let inputRegex = try? NSRegularExpression(

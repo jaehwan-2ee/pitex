@@ -57,7 +57,7 @@ public struct TeXReferencePlan: Sendable {
             notices.append("Check the references in \(ambiguous.joined(separator: ", ")). The papers that include them need different paths, so those references were left unchanged.")
         }
         if !unresolved.isEmpty {
-            notices.append("Check the references in \(unresolved.joined(separator: ", ")). An \\import or \\subfile with a macro or a parameter in its path may read these files, so those references were left unchanged.")
+            notices.append("Check the references in \(unresolved.joined(separator: ", ")). An \\import or \\subfile with a macro or a parameter in its path may read these files from another folder, where those references may not lead to the moved files.")
         }
         return notices.isEmpty ? nil : notices.joined(separator: " ")
     }
