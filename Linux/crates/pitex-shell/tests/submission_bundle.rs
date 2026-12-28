@@ -2990,7 +2990,7 @@ fn export_reads_the_paper_around_a_tcblisting_as_written() {
         let files = relative(&dir.0, &TeXProjectResolver::new().submission_inputs(&main).files);
         assert_eq!(files, ["code.c", "main.tex", "plot.png"], "{text}");
     }
-    for (text, read) in [("\\iffalse", "\\input{gone}"), ("\\includeonly{x}", "\\include{gone}"), ("\\begin{comment}", "\\input{gone}")] {
+    for (text, read) in [("\\iffalse", "\\input{sub/gone}"), ("\\includeonly{x}", "\\include{sub/gone}"), ("\\begin{comment}", "\\input{sub/gone}")] {
         let (dir, main) = project("tcb-gone", &[("main.tex", &paper(preamble, &format!("{}{read}", shown(text))))]);
         assert!(
             matches!(export(&dir.0, &main, &dir.0.join("out.zip")), Err(ExportError::Failed(detail)) if detail.contains("gone")),
