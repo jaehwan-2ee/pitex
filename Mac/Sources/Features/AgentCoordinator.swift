@@ -2945,9 +2945,11 @@ final class AgentCoordinator: ObservableObject {
         thinkingContentIndex = nil
     }
 
-    /// The turn is over (it ended, or the agent went away): a tool card that never heard its end was cut off.
+    /// The turn is over (it ended, or the agent went away): a tool card that never heard its end was cut off,
+    /// and the next turn is timed from its own start.
     private func finishTurnRows() {
         finalizeEntries()
+        turnStarted = nil
         for index in transcript.indices where transcript[index].role == .tool && transcript[index].status == .running {
             transcript[index].status = .canceled
         }

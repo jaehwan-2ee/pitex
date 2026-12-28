@@ -31,6 +31,21 @@ final class AgentCoordinatorWiringTests: XCTestCase {
         XCTAssertEqual(AgentComposer.returned("", to: draft), draft, "an image-only message brings no text")
     }
 
+    /// R18M-25: after a crash or a restart the next turn also counted the time the agent was down.
+    func testATurnCutOffByAnExitOrARestartLeavesNoStartTime() throws {
+        let coordinator = try source("AgentCoordinator.swift")
+        XCTAssertTrue(try function("finishTurnRows", in: coordinator).contains("turnStarted = nil"))
+        for name in ["shutdown", "processDidExit"] {
+            XCTAssertTrue(try function(name, in: coordinator).contains("finishTurnRows()"), name)
+        }
+        // pi's own retry goes on with the same turn, so its agent_end must not end the timing.
+        let handle = try function("handle", in: coordinator)
+        let retry = try XCTUnwrap(handle.range(of: "if AgentTurnError.willRetry(agentEnd: event.object) {"))
+        let left = try XCTUnwrap(handle.range(of: "return", range: retry.upperBound..<handle.endIndex))
+        XCTAssertFalse(handle[retry.upperBound..<left.lowerBound].contains("finishTurnRows"))
+        XCTAssertTrue(handle.contains("if turnStarted == nil { turnStarted = Date() }"))
+    }
+
     private func assertOrder(_ text: String, _ parts: [String], file: StaticString = #filePath, line: UInt = #line) throws {
         var rest = text[...]
         for part in parts {
