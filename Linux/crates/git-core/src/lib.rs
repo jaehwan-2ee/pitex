@@ -105,6 +105,9 @@ pub struct GitStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCommitFile {
     pub path: String,
+    /// The old name of a rename, from `parse_commit_files`. A copy leaves its
+    /// source alone, so it carries none.
+    pub original_path: Option<String>,
     pub kind: GitChangeKind,
 }
 
@@ -1088,6 +1091,14 @@ pub fn file_diff_args(hash: &str, path: &str) -> Vec<String> {
     args
 }
 
+/// `file_diff_args` for a row of the commit's file list. A rename names both
+/// paths, since git pairs only files the pathspecs select.
+pub fn commit_file_diff_args(hash: &str, file: &GitCommitFile) -> Vec<String> {
+    let mut args = file_diff_args(hash, &file.path);
+    args.extend(file.original_path.as_deref().map(literal_pathspec));
+    args
+}
+
 /// Every file's patch inside a commit — the "Open Changes" payload.
 pub fn commit_diff_args(hash: &str) -> Vec<String> {
     let mut args = patch_command("show");
@@ -1129,7 +1140,7 @@ pub fn working_file_diff_args(change: &GitChange) -> Vec<String> {
 }
 
 /// `commit_files_args` output → badge + path rows. Rename/copy rows end
-/// with the new path — the diff targets that name.
+/// with the new path; a rename keeps the old one as well.
 pub fn parse_commit_files(raw: &str) -> Vec<GitCommitFile> {
     if raw.contains('\0') {
         let mut fields = raw.split('\0');
@@ -1137,11 +1148,13 @@ pub fn parse_commit_files(raw: &str) -> Vec<GitCommitFile> {
         while let Some(status) = fields.next() {
             let Some(code) = status.trim_start_matches('\n').chars().next() else { continue };
             let Some(mut path) = fields.next() else { break };
+            let mut original_path = None;
             if matches!(code, 'R' | 'C') {
                 let Some(destination) = fields.next() else { break };
+                original_path = (code == 'R').then(|| path.to_string());
                 path = destination;
             }
-            files.push(GitCommitFile { path: path.into(), kind: kind_from(code) });
+            files.push(GitCommitFile { path: path.into(), original_path, kind: kind_from(code) });
         }
         return files;
     }
@@ -1149,9 +1162,15 @@ pub fn parse_commit_files(raw: &str) -> Vec<GitCommitFile> {
         .filter_map(|line| {
             let mut fields = line.split('\t');
             let code = fields.next().and_then(|c| c.chars().next())?;
-            let path = fields.last()?;
+            let mut path = fields.next()?;
+            let mut original_path = None;
+            if let Some(destination) = fields.next() {
+                original_path = (code == 'R').then(|| unquote_git_path(path));
+                path = destination;
+            }
             Some(GitCommitFile {
                 path: unquote_git_path(path),
+                original_path,
                 kind: kind_from(code),
             })
         })
@@ -1455,6 +1474,7 @@ pub fn parse_commit_diff(raw: &str) -> Vec<(String, bool, Vec<GitDiffRow>)> {
 pub fn parse_commit_diff_sections(raw: &str) -> Vec<GitDiffFileSection> {
     parse_commit_diff(raw).into_iter().map(|(mut path, binary, rows)| {
         let mut kind = GitChangeKind::Modified;
+        let mut original_path = None;
         for row in &rows {
             if matches!(row, GitDiffRow::Hunk(_)) {
                 break;
@@ -1462,6 +1482,7 @@ pub fn parse_commit_diff_sections(raw: &str) -> Vec<GitDiffFileSection> {
             let GitDiffRow::Meta(line) = row else { continue };
             if line.starts_with("new file mode ") { kind = GitChangeKind::Added; }
             else if line.starts_with("deleted file mode ") { kind = GitChangeKind::Deleted; }
+            else if let Some(name) = line.strip_prefix("rename from ") { original_path = Some(unquote_git_path(name)); }
             else if let Some(name) = line.strip_prefix("rename to ") {
                 kind = GitChangeKind::Renamed;
                 path = unquote_git_path(name);
@@ -1476,7 +1497,7 @@ pub fn parse_commit_diff_sections(raw: &str) -> Vec<GitDiffFileSection> {
                 }
             }
         }
-        GitDiffFileSection { file: GitCommitFile { path, kind }, binary, rows }
+        GitDiffFileSection { file: GitCommitFile { path, original_path, kind }, binary, rows }
     }).collect()
 }
 
@@ -2473,9 +2494,9 @@ mod tests {
     fn nul_commit_files_preserve_control_paths_and_rename_destinations() {
         let files = parse_commit_files("A\0한글\tname\n.tex\0R100\0old name.tex\0new\nname.tex\0D\0gone.tex\0");
         assert_eq!(files, [
-            GitCommitFile { path: "한글\tname\n.tex".into(), kind: GitChangeKind::Added },
-            GitCommitFile { path: "new\nname.tex".into(), kind: GitChangeKind::Renamed },
-            GitCommitFile { path: "gone.tex".into(), kind: GitChangeKind::Deleted },
+            GitCommitFile { path: "한글\tname\n.tex".into(), original_path: None, kind: GitChangeKind::Added },
+            GitCommitFile { path: "new\nname.tex".into(), original_path: Some("old name.tex".into()), kind: GitChangeKind::Renamed },
+            GitCommitFile { path: "gone.tex".into(), original_path: None, kind: GitChangeKind::Deleted },
         ]);
     }
 
@@ -2522,7 +2543,7 @@ mod tests {
                  @@ -0,0 +1 @@{newline}+first\r\n",
             );
             let sections = parse_commit_diff_sections(&patch);
-            assert_eq!(sections[0].file, GitCommitFile { path: "한글 name.tex".into(), kind: GitChangeKind::Added });
+            assert_eq!(sections[0].file, GitCommitFile { path: "한글 name.tex".into(), original_path: None, kind: GitChangeKind::Added });
             let right = sections[0].rows.iter().find_map(|row| match row {
                 GitDiffRow::Pair { right, .. } => right.as_ref(), _ => None,
             }).unwrap();
@@ -2546,7 +2567,7 @@ mod tests {
             assert!(sections[0].binary);
             let mode = format!("{header}\r\nold mode 100644\r\nnew mode 100755\r\n");
             assert_eq!(parse_commit_diff_sections(&mode)[0].file,
-                GitCommitFile { path: expected.into(), kind: GitChangeKind::TypeChanged });
+                GitCommitFile { path: expected.into(), original_path: None, kind: GitChangeKind::TypeChanged });
         }
     }
 
@@ -2681,10 +2702,10 @@ mod tests {
         assert_eq!(
             files,
             vec![
-                GitCommitFile { path: "main.tex".into(), kind: GitChangeKind::Modified },
-                GitCommitFile { path: "refs.bib".into(), kind: GitChangeKind::Added },
+                GitCommitFile { path: "main.tex".into(), original_path: None, kind: GitChangeKind::Modified },
+                GitCommitFile { path: "refs.bib".into(), original_path: None, kind: GitChangeKind::Added },
                 // Rename rows carry the new path last — the diff targets it.
-                GitCommitFile { path: "new.tex".into(), kind: GitChangeKind::Renamed },
+                GitCommitFile { path: "new.tex".into(), original_path: Some("old.tex".into()), kind: GitChangeKind::Renamed },
             ]
         );
         assert!(parse_commit_files("").is_empty());
@@ -2761,7 +2782,7 @@ mod tests {
         assert!(!sections[0].1);
         // One removal+one addition aligned into a single pair row.
         let section0 = GitDiffFileSection {
-            file: GitCommitFile { path: "a.tex".into(), kind: GitChangeKind::Modified },
+            file: GitCommitFile { path: "a.tex".into(), original_path: None, kind: GitChangeKind::Modified },
             binary: sections[0].1,
             rows: sections[0].2.clone(),
         };
@@ -3394,7 +3415,7 @@ mod tests {
         repo.write("main.tex", "one\nTWO\nthree\n");
         repo.write("new.tex", "new\n");
         let counts = |raw: &str| {
-            let file = GitCommitFile { path: String::new(), kind: GitChangeKind::Modified };
+            let file = GitCommitFile { path: String::new(), original_path: None, kind: GitChangeKind::Modified };
             let section = GitDiffFileSection { file, binary: false, rows: parse_file_diff(raw) };
             (section.additions(), section.deletions())
         };
@@ -3444,7 +3465,7 @@ mod tests {
         assert!(hash.starts_with(&commits[0].hash), "{:?}", commits[0].hash);
         assert!(validate_latexdiff_inputs(&commits[0].hash, "main.tex").is_ok());
         let files = parse_commit_files(&repo.git(&on, &commit_files_args(&hash)));
-        assert_eq!(files, [GitCommitFile { path: "main.tex".into(), kind: GitChangeKind::Added }]);
+        assert_eq!(files, [GitCommitFile { path: "main.tex".into(), original_path: None, kind: GitChangeKind::Added }]);
         for args in [commit_diff_args(&hash), file_diff_args(&hash, "main.tex")] {
             assert_eq!(repo.git(&on, &args), repo.git(&[], &args));
         }
@@ -3728,6 +3749,32 @@ mod tests {
         assert_eq!(orphan_head, None);
         assert_eq!(orphan_state.symbolic_head.as_deref(), Some("refs/heads/orphan"));
         assert!(!orphan_state.detached_head);
+    }
+
+    #[test]
+    fn a_renamed_file_in_a_commit_shows_only_its_change() {
+        let repo = TempRepo::new("rename-diff");
+        repo.write("old[1].tex", "l1\nl2\nl3\nl4\nl5\n");
+        repo.write("source.tex", "s1\ns2\ns3\ns4\ns5\n");
+        repo.git(&[], &["add", "."]);
+        repo.git(&[], &["commit", "-qm", "add"]);
+        repo.git(&[], &["mv", "old[1].tex", "new.tex"]);
+        repo.write("new.tex", "l1\nl2\nl3\nl4\nl5\nl6\n");
+        repo.write("copy.tex", "s1\ns2\ns3\ns4\ns5\n");
+        repo.write("source.tex", "S1\ns2\ns3\ns4\ns5\n");
+        repo.git(&[], &["add", "."]);
+        repo.git(&[], &["commit", "-qm", "rename and copy"]);
+        let copies = ["diff.renames=copies"];
+        let files = parse_commit_files(&repo.git(&copies, &commit_files_args("HEAD")));
+        let of = |path: &str| files.iter().find(|file| file.path == path).unwrap();
+        assert_eq!((of("new.tex").kind, of("new.tex").original_path.as_deref()), (GitChangeKind::Renamed, Some("old[1].tex")));
+        let sections = parse_commit_diff_sections(&repo.git(&copies, &commit_file_diff_args("HEAD", of("new.tex"))));
+        assert_eq!(sections.len(), 1);
+        assert_eq!(&sections[0].file, of("new.tex"));
+        assert_eq!((sections[0].additions(), sections[0].deletions()), (1, 0));
+        // The source of a copy has a change of its own, which is not the copy's.
+        assert_eq!((of("copy.tex").kind, of("copy.tex").original_path.as_deref()), (GitChangeKind::Copied, None));
+        assert_eq!(commit_file_diff_args("HEAD", of("copy.tex")), file_diff_args("HEAD", "copy.tex"));
     }
 
     #[test]

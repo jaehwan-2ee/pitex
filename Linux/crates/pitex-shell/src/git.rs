@@ -614,10 +614,14 @@ fn collect_commit_diff(
         }
     }
     let sections = if let Some(file) = file {
-        let raw = runner.read_diff(root, &git_core::file_diff_args(hash, &file.path), &[0], cancel)?;
-        vec![git_core::GitDiffFileSection {
+        let raw = runner.read_diff(root, &git_core::commit_file_diff_args(hash, &file), &[0], cancel)?;
+        // The old name's pathspec also selects a folder that took its place.
+        let renamed = file.original_path.as_ref().and_then(|_| {
+            git_core::parse_commit_diff_sections(&raw).into_iter().find(|section| section.file.path == file.path)
+        });
+        vec![renamed.unwrap_or_else(|| git_core::GitDiffFileSection {
             binary: is_binary_diff(&raw), rows: git_core::parse_file_diff(&raw), file,
-        }]
+        })]
     } else {
         let raw = runner.read_diff(root, &git_core::commit_diff_args(hash), &[0], cancel)?;
         git_core::parse_commit_diff_sections(&raw)
@@ -719,6 +723,7 @@ fn collect_working_diff(
                             )],
                             file: GitCommitFile {
                                 path: display,
+                                original_path: None,
                                 kind: GitChangeKind::Untracked,
                             },
                         });
@@ -744,6 +749,7 @@ fn collect_working_diff(
                     rows: git_core::parse_file_diff(&stdout),
                     file: GitCommitFile {
                         path,
+                        original_path: None,
                         kind: GitChangeKind::Untracked,
                     },
                 });
@@ -763,6 +769,7 @@ fn collect_working_diff(
                         )],
                         file: GitCommitFile {
                             path: display_path,
+                            original_path: None,
                             kind: GitChangeKind::Untracked,
                         },
                     });
@@ -800,6 +807,7 @@ fn collect_working_diff(
                                     )],
                                     file: GitCommitFile {
                                         path: display_path,
+                                        original_path: None,
                                         kind: GitChangeKind::Untracked,
                                     },
                                 });
@@ -813,6 +821,7 @@ fn collect_working_diff(
                     rows: git_core::parse_file_diff(&stdout),
                     file: GitCommitFile {
                         path: display_path,
+                        original_path: None,
                         kind: GitChangeKind::Untracked,
                     },
                 });
@@ -834,6 +843,7 @@ fn collect_working_diff(
             rows: git_core::parse_file_diff(&stdout),
             file: GitCommitFile {
                 path: change.path.clone(),
+                original_path: None,
                 kind: change.kind,
             },
         },
@@ -2483,6 +2493,7 @@ impl WorkspaceModel {
             change.kind == GitChangeKind::Untracked && change.path.ends_with('/');
         let file = (!is_untracked_dir).then(|| GitCommitFile {
             path: change.path.clone(),
+            original_path: None,
             kind: change.kind,
         });
         let id = self.next_git_diff_id();
@@ -4936,7 +4947,7 @@ mod tests {
         load(&mut model);
         assert_eq!(
             model.git_commit_files.get(&commit.full_hash).map(Vec::as_slice),
-            Some(&[GitCommitFile { path: "main.tex".into(), kind: GitChangeKind::Added }][..])
+            Some(&[GitCommitFile { path: "main.tex".into(), original_path: None, kind: GitChangeKind::Added }][..])
         );
     }
 
@@ -5044,8 +5055,8 @@ mod tests {
         let cancel = build_core::CancellationToken::new();
         let root = project.0.to_string_lossy();
         let first = collect_commit_diff(&runner, &root, &context, &cache, &hash, None, &cancel).unwrap();
-        assert!(first.sections.iter().any(|section| section.file == GitCommitFile { path: path.into(), kind: GitChangeKind::Added }));
-        assert!(first.sections.iter().any(|section| section.file == GitCommitFile { path: spaced_path.into(), kind: GitChangeKind::Added }));
+        assert!(first.sections.iter().any(|section| section.file == GitCommitFile { path: path.into(), original_path: None, kind: GitChangeKind::Added }));
+        assert!(first.sections.iter().any(|section| section.file == GitCommitFile { path: spaced_path.into(), original_path: None, kind: GitChangeKind::Added }));
         assert_eq!(calls.lock().unwrap().len(), 1);
         let next = collect_commit_diff(&runner, &root, &context, &cache, &hash, None, &cancel).unwrap();
         assert!(Arc::ptr_eq(&first, &next)); assert_eq!(calls.lock().unwrap().len(), 1);
@@ -5113,7 +5124,7 @@ mod tests {
             left: Some(context_line.clone()), right: Some(context_line.clone()),
         }).collect();
         let large = Arc::new(git_core::GitDiffContent::new(vec![git_core::GitDiffFileSection {
-            file: GitCommitFile { path: "empty-lines.tex".into(), kind: GitChangeKind::Modified },
+            file: GitCommitFile { path: "empty-lines.tex".into(), original_path: None, kind: GitChangeKind::Modified },
             binary: false, rows,
         }]));
         assert_eq!(large.text_bytes, 0);
@@ -5122,7 +5133,7 @@ mod tests {
         assert!(cache.diffs.is_empty()); assert_eq!(cache.diff_bytes, 0);
 
         let payload = || Arc::new(git_core::GitDiffContent::new(vec![git_core::GitDiffFileSection {
-            file: GitCommitFile { path: "large-metadata.tex".into(), kind: GitChangeKind::Modified },
+            file: GitCommitFile { path: "large-metadata.tex".into(), original_path: None, kind: GitChangeKind::Modified },
             binary: false, rows: vec![git_core::GitDiffRow::Meta("x".repeat(9 * 1024 * 1024))],
         }]));
         cache.remember_diff(("first".into(), None), payload());
@@ -5537,6 +5548,7 @@ mod tests {
             &hash,
             Some(GitCommitFile {
                 path: "notes.tex".into(),
+                original_path: None,
                 kind: GitChangeKind::Added,
             }),
             &cancel,
@@ -5553,6 +5565,7 @@ mod tests {
             &hash,
             Some(GitCommitFile {
                 path: "img.bin".into(),
+                original_path: None,
                 kind: GitChangeKind::Added,
             }),
             &cancel,
@@ -6727,5 +6740,27 @@ mod tests {
             marked.contains("\\DIFdel{OldMacro") && marked.contains("\\DIFadd{NewMacro"),
             "expected diff across ../shared/macros.tex despite unrelated docs/README.md symlink:\n{marked}"
         );
+    }
+
+    #[test]
+    fn a_renamed_file_opened_from_the_history_shows_its_change() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("chapter"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        project.commit("add");
+        // The old name comes back as a folder, which its pathspec also selects.
+        run_git(&project.0, ["mv", "chapter", "new.tex"]).unwrap();
+        std::fs::write(project.0.join("new.tex"), "l1\nl2\nl3\nl4\nl5\nl6\n").unwrap();
+        std::fs::create_dir(project.0.join("chapter")).unwrap();
+        std::fs::write(project.0.join("chapter/other.tex"), "one\ntwo\n").unwrap();
+        let hash = project.commit("rename");
+        let files = git_core::parse_commit_files(&run_git(&project.0, git_core::commit_files_args(&hash)).unwrap());
+        let file = files.into_iter().find(|file| file.path == "new.tex").unwrap();
+        let content = collect_commit_diff(
+            &GitRunner::Local, project.0.to_str().unwrap(), &context(&project.0), &Mutex::new(GitCache::default()),
+            &hash, Some(file.clone()), &build_core::CancellationToken::new(),
+        ).unwrap();
+        assert_eq!((content.sections.len(), &content.sections[0].file), (1, &file));
+        assert_eq!(content.stats, [(1, 0)]);
     }
 }

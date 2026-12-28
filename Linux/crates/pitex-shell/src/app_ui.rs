@@ -16835,6 +16835,7 @@ for line in sys.stdin:
         let section = git_core::GitDiffFileSection {
             file: git_core::GitCommitFile {
                 path: "main.tex".into(),
+                original_path: None,
                 kind: git_core::GitChangeKind::Modified,
             },
             binary: false,
