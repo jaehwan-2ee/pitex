@@ -3585,6 +3585,77 @@ impl RemoteSync {
         baseline
     }
 
+    /// A synced `Main.pdf` that the device has since dropped still holds the
+    /// name of a build's first `main.pdf` in a mirror that ignores letter
+    /// case, and `fetch_checked` refuses to land on it. Called after a build:
+    /// where the device lists only the new spelling and the old copy here is
+    /// as last synced, its record takes that spelling. Says why `required`
+    /// could not; `None` when nothing holds its name or the build made none.
+    #[cfg(any(windows, test))]
+    fn adopt_output_case(&self, outputs: &[String], required: &str) -> Result<Option<String>, SshError> {
+        let mut inner = lock(&self.inner);
+        let root = self.mirror.root();
+        let device = self.device_name();
+        #[cfg(windows)]
+        let clashing = is_clashing_path(&inner.clashing, required);
+        #[cfg(not(windows))]
+        let clashing = false;
+        let held = manifest_key(&root, required, &inner.manifest);
+        if held == required && !clashing {
+            return Ok(None);
+        }
+        if self.probe(&[required.to_string()])?.get(required) == Some(&RemoteFileState::Absent) {
+            return Ok(None);
+        }
+        if clashing {
+            return Ok(Some(format!(
+                "{required} was not downloaded: {device} has another file whose name differs only in letter case, and Windows can't hold both. Rename or delete one of them on {device}, then sync."
+            )));
+        }
+        let (remote, dirs, _) = self.remote_hashes_and_dirs(&mut inner)?;
+        let names: Vec<String> = remote.keys().cloned().chain(dirs.iter().map(|dir| format!("{dir}/"))).collect();
+        let known = spellings(names.iter());
+        for path in outputs {
+            let old = manifest_key(&root, path, &inner.manifest);
+            let listed_alone = remote.contains_key(path)
+                && path
+                    .match_indices('/')
+                    .map(|(slash, _)| slash + 1)
+                    .chain([path.len()])
+                    .all(|end| known.get(&fold_case_bmp(&path[..end])) == Some(&Some(&path[..end])));
+            if old == *path || !listed_alone || inner.conflicts.contains(&old) {
+                continue;
+            }
+            let Some(base) = inner.manifest.get(&old).cloned() else { continue };
+            if self.local_hash(&old).as_ref() != Some(&base) {
+                continue;
+            }
+            inner.manifest.remove(&old);
+            inner.manifest.insert(path.clone(), base);
+            lock(&self.local_cache).remove(&old);
+            let mut replaced = lock(&self.replaced_outputs);
+            if let Some(record) = replaced.remove(&old) {
+                replaced.insert(path.clone(), record);
+            }
+        }
+        self.save_manifest(&mut inner)?;
+        if inner.manifest.contains_key(required) {
+            return Ok(None);
+        }
+        let reason = match (remote.contains_key(&held), remote.contains_key(required)) {
+            (true, true) => format!(
+                "{device} also has {held}, which differs only in letter case, and Windows can't hold both. Rename or delete one of them on {device}, then sync."
+            ),
+            (true, false) => format!(
+                "{device} lists it as {held}, which differs only in letter case. Delete {held} on {device}, then build again."
+            ),
+            _ => format!(
+                "the local copy still has {held}, which differs only in letter case. Sync the project, then build again."
+            ),
+        };
+        Ok(Some(format!("{required} was not downloaded: {reason}")))
+    }
+
     /// Downloads `paths` into the mirror. When `baseline` is provided, any
     /// path whose local mirror file changed since `baseline` is NOT
     /// overwritten: the external local edit stays intact and the downloaded
@@ -6020,6 +6091,15 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
         let mut placed = BTreeSet::new();
         let mut preserved: Vec<String> = Vec::new();
         let mut failure: Option<String> = None;
+        let required = lock(&self.required_output).clone();
+        #[cfg(any(windows, test))]
+        let refused = required.as_ref().and_then(|required| {
+            self.sync
+                .adopt_output_case(&outputs, required)
+                .unwrap_or_else(|error| Some(format!("Could not check {required} on {device}: {error}")))
+        });
+        #[cfg(not(any(windows, test)))]
+        let refused: Option<String> = None;
         // shortcut: when fetch fails after placing the PDF its identity is
         // not reported; a failed build then keeps it beside the previous one
         // as another program's file and never deletes it.
@@ -6036,7 +6116,6 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
                 failure = Some(format!("Could not download the build outputs: {error}"));
             }
         }
-        let required = lock(&self.required_output).clone();
         if failure.is_none() {
             if let Some(required) = &required {
                 if preserved.contains(required) {
@@ -6044,8 +6123,9 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
                         "{required} changed locally during the build; kept the local copy and saved the remote output beside it."
                     ));
                 } else if !fetched.contains(required) {
-                    failure =
-                        Some(format!("The build on {device} did not produce {required}."));
+                    failure = Some(refused.unwrap_or_else(|| {
+                        format!("The build on {device} did not produce {required}.")
+                    }));
                 }
             }
         }
@@ -7603,6 +7683,72 @@ mod r14_unit_tests {
         let kept = std::fs::read_to_string(&figure).unwrap();
         std::fs::remove_dir_all(&store).unwrap();
         assert_eq!((fetched.ok(), kept.as_str()), (Some(Vec::new()), "figure"));
+    }
+
+    /// A build's `main.pdf` where `Main.pdf` was synced: a hard link stands
+    /// for the one entry a mirror that ignores letter case finds by both names.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_record_takes_the_only_spelling_the_device_lists() {
+        // (device files, local copy, conflict) and what the refusal names.
+        let cases: [(&[&str], &str, bool, Option<&str>); 6] = [
+            (&["sub/main.pdf"], "old", false, None),
+            (&["sub/Main.pdf", "sub/main.pdf"], "old", false, Some("also has sub/Main.pdf")),
+            (&["sub/main.pdf", "Sub/other.tex"], "old", false, Some("Sync the project")),
+            (&["sub/main.pdf"], "my edit", false, Some("Sync the project")),
+            (&["sub/main.pdf"], "old", true, Some("Sync the project")),
+            // The build made none.
+            (&["sub/other.tex"], "old", false, None),
+        ];
+        for (index, (device, local, conflict, refusal)) in cases.into_iter().enumerate() {
+            let base = std::env::temp_dir().join(format!("pitex-output-case-{}", uuid::Uuid::new_v4()));
+            let remote = base.join("remote");
+            for path in device {
+                std::fs::create_dir_all(remote.join(path).parent().unwrap()).unwrap();
+                std::fs::write(remote.join(path), "new").unwrap();
+            }
+            if remote.join("SUB").exists() {
+                let _ = std::fs::remove_dir_all(&base);
+                return;
+            }
+            // `ssh` is the shell itself: its last argument is the command.
+            let project = RemoteProject::new(SshConnection::new("lab", "host.test", None, None, None), remote.to_str().unwrap());
+            let mirror = RemoteMirror::prepare(project, &base.join("store")).unwrap();
+            let mut client = SshClient::new(mirror.project.connection.clone());
+            client.ssh_executable = base.join("ssh");
+            client.control_directory = None;
+            let script = "#!/bin/sh\nfor argument do command=$argument; done\nexec /bin/sh -c \"$command\"\n";
+            let written = std::process::Command::new("/bin/sh")
+                .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 700 \"$1\"", "sh"])
+                .arg(&client.ssh_executable)
+                .arg(script)
+                .status()
+                .unwrap();
+            assert!(written.success());
+            let sync = RemoteSync::new(mirror, client, None);
+            let folder = sync.mirror.root().join("sub");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("Main.pdf"), local).unwrap();
+            std::fs::hard_link(folder.join("Main.pdf"), folder.join("main.pdf")).unwrap();
+            let base_hash = sha256_hex(b"old");
+            {
+                let mut inner = lock(&sync.inner);
+                inner.manifest.insert("sub/Main.pdf".into(), base_hash.clone());
+                if conflict {
+                    inner.conflicts.insert("sub/Main.pdf".into());
+                }
+            }
+            let outputs = ["sub/main.pdf".to_string(), "sub/main.log".to_string()];
+            let answer = sync.adopt_output_case(&outputs, "sub/main.pdf").unwrap();
+            assert_eq!(answer.is_some(), refusal.is_some(), "case {index}: {answer:?}");
+            if let (Some(answer), Some(refusal)) = (&answer, refusal) {
+                assert!(answer.contains("letter case") && answer.contains(refusal), "case {index}: {answer}");
+            }
+            let key = if index == 0 { "sub/main.pdf" } else { "sub/Main.pdf" };
+            assert_eq!(lock(&sync.inner).manifest, HashMap::from([(key.to_string(), base_hash)]), "case {index}");
+            assert_eq!(std::fs::read_to_string(folder.join("Main.pdf")).unwrap(), local, "case {index}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     #[test]

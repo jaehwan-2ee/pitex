@@ -256,3 +256,50 @@ fn lifecycle(
     }
     assert_eq!(servers(probe), baseline, "closing leaves no session running on the device");
 }
+
+/// Only a mirror that ignores letter case can show it: `Main.pdf` was synced,
+/// and a build makes `main.pdf`.
+#[cfg(windows)]
+#[test]
+fn a_build_after_a_case_only_rename_downloads_its_pdf_or_names_the_clash() {
+    let Some(base) = base_client() else {
+        eprintln!("skipped: PITEX_TEST_SSH_DESTINATION not set");
+        return;
+    };
+    let root = base.run_checked("mktemp -d", &[], None, None).unwrap().stdout_text().trim().to_string();
+    let shell = |script: &str| base.run_checked(&format!("cd -- \"$1\" && {script}"), &[root.clone()], None, None).unwrap();
+    shell("printf text > Main.tex; printf figure > Main.pdf; printf other > notes.pdf");
+    let store = LocalDir(std::env::temp_dir().join(format!("pitex-case-live-{}", std::process::id())));
+    let mirror = RemoteMirror::prepare(RemoteProject::new(base.connection.clone(), root.clone()), &store.0).unwrap();
+    let sync = Arc::new(RemoteSync::new(mirror.clone(), base.clone(), None));
+    sync.pull().unwrap();
+    sync.move_entry("Main.tex", "main.tex", None).unwrap();
+    let executor = RemoteBuildExecutor::new(sync.clone());
+    executor.set_outputs(vec!["main.pdf".to_string()], Some("main.pdf".to_string()));
+    let run = |id: &str, script: &str| {
+        executor.execute(&build_request(&mirror, id, script), &mut |_| {}).map(|done| done.exit_code).map_err(|error| error.to_string())
+    };
+    let local = || std::fs::read_to_string(mirror.root().join("main.pdf")).unwrap();
+
+    // The device holds both: neither is lost, and the message says why.
+    let error = run("twins", "printf built > main.pdf").unwrap_err();
+    assert!(error.contains("Main.pdf") && error.contains("letter case"), "{error}");
+    assert_eq!(local(), "figure");
+    // Only the old spelling is left there: it may be another file.
+    let error = run("none", "rm main.pdf").unwrap_err();
+    assert!(error.contains("did not produce main.pdf"), "{error}");
+    assert_eq!(local(), "figure");
+    // Only the new one is left: the stale record follows it.
+    assert_eq!(run("single", "rm Main.pdf; printf built > main.pdf"), Ok(0));
+    assert_eq!(local(), "built");
+    let report = sync.pull().unwrap();
+    assert!(report.conflicts.is_empty() && !report.is_partial(), "{report:?}");
+    assert!(sync.push().unwrap().uploaded.is_empty());
+    assert_eq!(shell("cat main.pdf notes.pdf").stdout_text(), "builtother");
+    // Replace finds the synced entry behind another spelling; the device may
+    // have no Trash tool.
+    if let Err(error) = sync.trash_replaced_entry("NOTES.pdf", &|urls| Err(format!("unexpected local Trash: {urls:?}"))) {
+        assert!(error.to_string().contains("Move to Trash is unavailable"), "{error}");
+    }
+    shell("rm -rf -- \"$1\"");
+}
