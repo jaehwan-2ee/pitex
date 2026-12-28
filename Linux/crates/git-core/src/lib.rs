@@ -1200,6 +1200,7 @@ pub fn parse_file_diff(raw: &str) -> Vec<GitDiffRow> {
     let mut added: Vec<GitDiffLine> = Vec::new();
     let mut old_line = 0u32;
     let mut new_line = 0u32;
+    let mut old_end = 0u32;
     let mut in_hunk = false;
 
     fn flush(rows: &mut Vec<GitDiffRow>, removed: &mut Vec<GitDiffLine>, added: &mut Vec<GitDiffLine>) {
@@ -1214,10 +1215,13 @@ pub fn parse_file_diff(raw: &str) -> Vec<GitDiffRow> {
         }
     }
 
-    for line in raw.split('\n') {
+    // Without the empty piece after the last line break: while the hunk still
+    // has lines to come, an empty line is one (`diff.suppressBlankEmpty`).
+    for line in raw.strip_suffix('\n').unwrap_or(raw).split('\n') {
         if line.starts_with("@@") {
             flush(&mut rows, &mut removed, &mut added);
             (old_line, new_line) = hunk_starts(line);
+            old_end = old_line.saturating_add(hunk_old_count(line));
             rows.push(GitDiffRow::Hunk(line.strip_suffix('\r').unwrap_or(line).to_string()));
             in_hunk = true;
         } else if in_hunk && line.starts_with('-') {
@@ -1234,9 +1238,9 @@ pub fn parse_file_diff(raw: &str) -> Vec<GitDiffRow> {
                 kind: GitDiffLineKind::Added,
             });
             new_line += 1;
-        } else if in_hunk && line.starts_with(' ') {
+        } else if in_hunk && (line.starts_with(' ') || (line.is_empty() && old_line < old_end)) {
             flush(&mut rows, &mut removed, &mut added);
-            let text = line[1..].to_string();
+            let text = line.get(1..).unwrap_or_default().to_string();
             rows.push(GitDiffRow::Pair {
                 left: Some(GitDiffLine {
                     number: old_line,
@@ -1720,6 +1724,12 @@ fn hunk_starts(header: &str) -> (u32, u32) {
     let old = first_digits(inner);
     let new = inner.find('+').map(|i| first_digits(&inner[i..])).unwrap_or(0);
     (old, new)
+}
+
+/// How many old lines the hunk covers; `-old` alone means one.
+fn hunk_old_count(header: &str) -> u32 {
+    let old = header.split_whitespace().nth(1).and_then(|range| range.strip_prefix('-'));
+    old.map_or(0, |range| range.split_once(',').map_or(1, |(_, count)| count.parse().unwrap_or(0)))
 }
 
 fn kind_from(code: char) -> GitChangeKind {
@@ -3718,5 +3728,30 @@ mod tests {
         assert_eq!(orphan_head, None);
         assert_eq!(orphan_state.symbolic_head.as_deref(), Some("refs/heads/orphan"));
         assert!(!orphan_state.detached_head);
+    }
+
+    #[test]
+    fn suppressed_blank_context_lines_keep_the_line_numbers() {
+        let repo = TempRepo::new("blank-empty");
+        repo.write("main.tex", "a\n\n\nb\r\nc");
+        repo.write("second.tex", "x\n\ny\n\n");
+        repo.git(&[], &["config", "core.autocrlf", "false"]);
+        repo.git(&[], &["add", "."]);
+        repo.git(&[], &["commit", "-qm", "base"]);
+        repo.write("main.tex", "a\n\n\nb\r\nC");
+        repo.write("second.tex", "X\n\ny\n\n");
+        let raw = repo.git(&["diff.suppressBlankEmpty=true"], &diff_args(false));
+        assert!(raw.contains("\n\n"), "git leaves the space out here: {raw:?}");
+        let plain = parse_commit_diff_sections(&repo.git(&[], &diff_args(false)));
+        assert_eq!(parse_commit_diff_sections(&raw), plain);
+        assert_eq!(parse_file_diff(&raw), parse_file_diff(&repo.git(&[], &diff_args(false))));
+        let left: Vec<_> = plain[0].rows.iter().filter_map(|row| match row {
+            GitDiffRow::Pair { left: Some(line), .. } => Some((line.number, line.text.as_str())),
+            _ => None,
+        }).collect();
+        assert_eq!(left, [(2, ""), (3, ""), (4, "b\r"), (5, "c")]);
+        // An empty line after the last line of a hunk is no part of it.
+        let tool = "@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(parse_file_diff(&format!("{tool}\n\n")), parse_file_diff(tool));
     }
 }
