@@ -23,6 +23,10 @@ pub fn message_continuation(log:&[u8])->String {
 pub fn names_bibliography(aux:&[u8])->bool {
     aux.split(|&byte|byte==b'\n').any(|line|line.starts_with(b"\\bibdata{"))
 }
+/// Whether a BBL file that TeX wrote itself has entries.
+pub fn holds_references(bbl:&[u8])->bool {
+    bbl.windows(8).any(|text|text==b"\\bibitem")
+}
 /// The warning for bibliographies that need a BibTeX run the preview does not make.
 pub fn unserved_bibliographies(mut jobs:Vec<String>)->Option<String> {
     if jobs.is_empty(){return None;}
@@ -34,6 +38,8 @@ pub fn unserved_bibliographies(mut jobs:Vec<String>)->Option<String> {
     #[test]fn unserved_bibliographies_are_named_in_one_warning(){
         assert!(names_bibliography(b"\\relax \n\\citation{c}\n\\bibdata{refs}\n"));
         assert!(!names_bibliography(b"\\relax \n\\citation{c}\n"));
+        assert!(holds_references(b"\\begin{thebibliography}{1}\n\\bibitem{c} C.\n"));
+        assert!(!holds_references(b"% written by bibtopic\n"));
         assert_eq!(unserved_bibliographies(Vec::new()),None);
         let warning=unserved_bibliographies(vec!["two".into(),"ch/one".into()]).unwrap();
         assert!(warning.contains("from ch/one.bbl, two.bbl stay empty"),"{warning}");

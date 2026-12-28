@@ -21,6 +21,8 @@ const PASS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Nothing in a project has this name; no leading dot, `openout_any=p` refuses it.
 const BIBLIOGRAPHY_JOB: &str = "pitex-bibliography";
 const MAX_PASSES: u8 = 3;
+/// What a pass makes for the reader; the next pass starts from the rest.
+const FINISHED: [&str; 3] = ["pdf", "synctex", "synctex.gz"];
 // An update lets the running generation finish and publish unless it has
 // one pass that has taken this many times the last finished generation's time.
 const SUPERSEDE_FACTOR: u32 = 3;
@@ -134,6 +136,19 @@ fn remove_written_inputs(directory: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The `.tex` files TeX wrote under `directory`, by their path below it with `/`.
+fn written_inputs(directory: &Path, below: &str, found: &mut BTreeMap<String, Vec<u8>>) {
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let name = format!("{below}{}", entry.file_name().to_string_lossy());
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            written_inputs(&path, &format!("{name}/"), found);
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) {
+            found.insert(name, fs::read(&path).unwrap_or_default());
+        }
+    }
 }
 
 fn canonical(path: &Path) -> io::Result<PathBuf> {
@@ -293,6 +308,8 @@ struct Running {
     bibliography: bool,
     /// The contents lists as this run found them.
     lists: [Vec<u8>; 3],
+    /// The `.tex` files the paper wrote before this run.
+    inputs: BTreeMap<String, Vec<u8>>,
     started: Instant,
     total_started: Instant,
 }
@@ -712,6 +729,7 @@ impl Session {
             pass,
             bibliography,
             lists: self.contents_lists(),
+            inputs: self.written_inputs(),
             started: Instant::now(),
             total_started,
         });
@@ -848,6 +866,9 @@ impl Session {
     }
 
     fn start_pass(&mut self, generation: u64, pass: u8, total_started: Instant) -> io::Result<()> {
+        if pass > 1 {
+            self.set_finished_aside()?;
+        }
         let capture = File::create(self.build.join("compiler-output.log"))?;
         let mut command = Command::new(self.engine());
         let main_name = self.cfg.main.file_name().unwrap();
@@ -879,6 +900,50 @@ impl Session {
     /// has printed the old ones. A missing list prints like an empty one.
     fn contents_lists(&self) -> [Vec<u8>; 3] {
         ["toc", "lof", "lot"].map(|extension| fs::read(self.artifact(extension)).unwrap_or_default())
+    }
+
+    fn written_inputs(&self) -> BTreeMap<String, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        written_inputs(&self.build, "", &mut found);
+        found
+    }
+
+    /// Whether a pass wrote an input anew that its log does not show it read: the
+    /// paper may have looked for it earlier. TeX breaks long log lines.
+    fn missed_input(&self, before: &BTreeMap<String, Vec<u8>>, log: &str) -> bool {
+        let log = log.replace(['\r', '\n'], "");
+        self.written_inputs()
+            .iter()
+            .any(|(name, bytes)| before.get(name) != Some(bytes) && !log.contains(&format!("build/{name}")))
+    }
+
+    /// Keeps what a finished pass made while the next one runs, for a paper
+    /// whose `.aux` or `.toc` breaks that one.
+    fn set_finished_aside(&self) -> io::Result<()> {
+        for extension in FINISHED {
+            let kept = self.finished(extension);
+            remove_file_if_present(&kept)?;
+            match fs::rename(self.artifact(extension), kept) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_finished(&self) -> io::Result<bool> {
+        for extension in FINISHED {
+            remove_file_if_present(&self.artifact(extension))?;
+            match fs::rename(self.finished(extension), self.artifact(extension)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(self.artifact("pdf").is_file())
+    }
+
+    fn finished(&self, extension: &str) -> PathBuf {
+        self.cfg.out.join(format!("finished-pass.{extension}"))
     }
 
     /// TeX prints a badly broken line in the font's own encoding, so the
@@ -979,6 +1044,12 @@ impl Session {
                 // errors (exit 1). Publish that PDF with error status, as the
                 // Unix backend does. Crashes/fatal aborts keep the last PDF.
                 if !status.success() && !log.contains("Output written on") {
+                    // The pass before was fine by itself: show it with this error.
+                    if run.pass > 1 && self.restore_finished().unwrap_or(false) {
+                        self.warm = None;
+                        self.completed = Some((run.generation, run.total_started));
+                        return;
+                    }
                     let message = log
                         .lines()
                         .find(|l| l.starts_with('!'))
@@ -1003,6 +1074,7 @@ impl Session {
                 }
                 let rerun = run.pass < MAX_PASSES
                     && (run.lists != self.contents_lists()
+                        || self.missed_input(&run.inputs, &log)
                         || log.contains("Rerun to get")
                         || log.contains("Please rerun")
                         || log.contains("Label(s) may have changed")

@@ -1417,6 +1417,41 @@ fn real_tex_generated_inputs_follow_their_writer() {
     }
 }
 
+/// R18W-08: a paper may read at the start what it writes at the end.
+#[test]
+#[ignore = "requires an installed pdfLaTeX"]
+fn real_tex_input_written_after_it_is_read_shows_the_newest_text() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let mut peer = Peer::from_path(&root, &temp.0.join("preview"), Path::new(""), Some("pdflatex"));
+    for (generation, total) in [(1, "1"), (2, "2"), (3, "2"), (4, "3")] {
+        let text = pdflatex(&format!("% edit {generation}"), &format!("\\InputIfFileExists{{points.tex}}{{}}{{\\typeout{{TOTAL none}}}}x\\newwrite\\w\\immediate\\openout\\w=points.tex \\immediate\\write\\w{{\\string\\typeout{{TOTAL {total}}}}}\\immediate\\closeout\\w"));
+        let (event, log) = real_pass(&mut peer, generation, &main, &text);
+        assert_eq!(event["errors"], 0, "{event}");
+        assert!(log.contains(&format!("\nTOTAL {total}")), "{generation}: {log}");
+    }
+    peer.quit();
+}
+
+/// R18W-02, R18W-07: a heading that breaks the pass reading its `.toc` leaves
+/// the pass before to show, with the error.
+#[test]
+#[ignore = "requires an installed pdfLaTeX"]
+fn real_tex_a_fatal_later_pass_keeps_the_finished_one() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let mut peer = Peer::from_path(&root, &temp.0.join("preview"), Path::new(""), Some("pdflatex"));
+    for (generation, heading, broken) in [(1, "Fine", false), (2, "The \\string\\end\\ command", true), (3, "The \\string\\end\\ command", true), (4, "Fine", false)] {
+        let (event, log) = real_pass(&mut peer, generation, &main, &pdflatex("", &format!("\\tableofcontents\\section{{{heading}}}text {generation}")));
+        assert_eq!(event["event"], "published", "{event}");
+        assert_eq!(event["errors"] != 0, broken, "{event}: {log}");
+        assert!(Path::new(event["synctex"].as_str().unwrap()).is_file());
+    }
+    peer.quit();
+}
+
 /// R18W-09: the snapshot holds only the opened folder, and the error says so.
 #[test]
 #[ignore = "requires an installed pdfLaTeX"]

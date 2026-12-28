@@ -31,9 +31,11 @@ after 60 seconds. Shell escape is disabled for editing previews.
 
 Windows publishes coherent full-pass PDF snapshots after up to three passes
 for cross-reference convergence: another pass runs when the log asks for one or
-the `.toc`, `.lof` or `.lot` changed. Recoverable TeX errors with a finished PDF
-publish the error-marked PDF after the same passes; fatal errors retain the last
-preview.
+the `.toc`, `.lof` or `.lot` changed, or the paper wrote a `.tex` file that the
+pass did not read afterwards. Recoverable TeX errors with a finished PDF
+publish the error-marked PDF after the same passes. When a later pass ends in a
+fatal error, the PDF of the pass before it is published with that error; a fatal
+first pass retains the last preview.
 
 The helper rewrites uncompressed (or gzip-compressed) SyncTeX `Input:` records back to
 original project paths, including known Windows ANSI and mixed-encoding

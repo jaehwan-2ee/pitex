@@ -1006,6 +1006,9 @@ struct BibParser<'a> {
     i: usize,
     strings: BTreeMap<String, String>,
     warnings: Vec<String>,
+    /// Strings nothing defines, with the key of the entry that names them.
+    undefined: Vec<(String, String)>,
+    entry: String,
     preamble: String,
 }
 impl<'a> BibParser<'a> {
@@ -1073,11 +1076,8 @@ impl<'a> BibParser<'a> {
                     output.push_str(&token);
                 } else if let Some(value) = self.strings.get(&token.to_lowercase()) {
                     output.push_str(value);
-                } else {
-                    let warning = format!("Undefined BibTeX string '{token}'");
-                    if !self.warnings.contains(&warning) {
-                        self.warnings.push(warning);
-                    }
+                } else if !token.is_empty() {
+                    self.undefined.push((self.entry.clone(), token));
                 }
             }
             self.skip();
@@ -1112,6 +1112,7 @@ impl<'a> BibParser<'a> {
             };
             self.i += p + 1;
             let kind = self.token().to_lowercase();
+            self.entry.clear();
             self.skip();
             let Some(open) = self.s.as_bytes().get(self.i).copied() else {
                 break;
@@ -1152,6 +1153,7 @@ impl<'a> BibParser<'a> {
                 continue;
             }
             let key = self.key(close);
+            self.entry = key.clone();
             self.skip();
             if self.s.as_bytes().get(self.i) == Some(&b',') {
                 self.i += 1;
@@ -1197,14 +1199,14 @@ impl<'a> BibParser<'a> {
 }
 #[cfg(test)]
 fn parse_bib(s: &str) -> (Vec<Entry>, Vec<String>) {
-    let (entries, warnings, _) = parse_bib_with_macros(s, &BTreeMap::new(), false);
+    let (entries, warnings, _, _) = parse_bib_with_macros(s, &BTreeMap::new(), false);
     (entries, warnings)
 }
 fn parse_bib_with_macros(
     s: &str,
     style_macros: &BTreeMap<String, String>,
     biber: bool,
-) -> (Vec<Entry>, Vec<String>, String) {
+) -> (Vec<Entry>, Vec<String>, Vec<(String, String)>, String) {
     let months = [
         "January",
         "February",
@@ -1230,10 +1232,12 @@ fn parse_bib_with_macros(
         i: 0,
         strings,
         warnings: Vec::new(),
+        undefined: Vec::new(),
+        entry: String::new(),
         preamble: String::new(),
     };
     let entries = parser.parse();
-    (entries, parser.warnings, parser.preamble)
+    (entries, parser.warnings, parser.undefined, parser.preamble)
 }
 /// biblatex's name lists.
 const NAME_FIELDS: [&str; 19] = [
@@ -1683,7 +1687,7 @@ fn bibliography(
         // Latin encoding in bibencoding.
         database = database.chars().map(|c| raw_byte(c).map_or(c, char::from)).collect();
     }
-    let (parsed, warnings, preamble) = parse_bib_with_macros(&database, &style_macros, biblatex);
+    let (parsed, warnings, undefined, preamble) = parse_bib_with_macros(&database, &style_macros, biblatex);
     result.warnings.extend(warnings);
     // BibTeX matches keys without regard to case, Biber exactly. Both keep
     // the first entry of a repeated key.
@@ -1901,6 +1905,16 @@ fn bibliography(
             result
                 .warnings
                 .push(format!("Citation '{key}' has no bibliography entry"));
+        }
+    }
+    // Biber names every undefined string of a database, BibTeX those it reads:
+    // of the listed entries, and outside entries.
+    for (key, name) in undefined {
+        let warning = format!("Undefined BibTeX string '{name}'");
+        if (biblatex || key.is_empty() || entries.iter().any(|entry| lookup(&entry.key) == lookup(&key)))
+            && !result.warnings.contains(&warning)
+        {
+            result.warnings.push(warning);
         }
     }
     let empty = bibliography_control::Xml::default();
@@ -4824,8 +4838,9 @@ mod tests {
         assert!(!bbl.contains(r"\field{note}"), "{bbl}");
         assert!(warnings.is_empty(), "{warnings:?}");
 
-        let (bbl, warnings) = biber(&[], &maps(r#"<bcf:map map_foreach="usera,userb"><bcf:map_step map_field_set="$MAPLOOP" map_field_value="loop"/></bcf:map>
-            <bcf:map><bcf:map_step map_entrytarget="other" map_field_set="note" map_field_value="target"/></bcf:map>"#), bib);
+        let (bbl, warnings) = biber(&[], &(maps(r#"<bcf:map map_foreach="names"><bcf:map_step map_field_set="$MAPLOOP" map_field_value="loop"/></bcf:map>
+            <bcf:map><bcf:map_step map_entrytarget="other" map_field_set="note" map_field_value="target"/></bcf:map>"#)
+            + r#"<bcf:datafieldset name="names"><bcf:member field="usera"/></bcf:datafieldset>"#), bib);
         assert!(!bbl.contains("loop") && !bbl.contains("target"), "{bbl}");
         for name in ["map_foreach", "map_entrytarget"] {
             assert!(warnings.iter().any(|warning| warning.contains(name)), "{name} in {warnings:?}");
@@ -4833,17 +4848,44 @@ mod tests {
     }
 
     #[test]
+    #[cfg(pitex_native_icu)]
+    fn sourcemap_loops_and_fields_that_exist() {
+        let bib = "@article{a, author={Doe, Ann}, title={A & B}, note={C & D}, keywords={ai}, usera={note, title}} @article{b, author={Doe, Ann}, title={B}}";
+        let (bbl, warnings) = biber(&[], r#"<bcf:sourcemap><bcf:maps datatype="bibtex">
+            <bcf:map map_overwrite="1" map_foreach="title, note"><bcf:map_step map_field_source="$MAPLOOP" map_match="&amp;" map_replace="and"/></bcf:map>
+            <bcf:map map_foreach="usera"><bcf:map_step map_field_set="userb" map_field_value="$MAPLOOP"/><bcf:map_step map_field_set="user$MAPLOOP" map_field_value="x"/></bcf:map>
+            <bcf:map><bcf:map_step map_field_set="keywords" map_field_value=",own" map_append="1"/><bcf:map_step map_field_set="userc" map_field_value="on"/></bcf:map>
+            <bcf:map><bcf:map_step map_field_set="note" map_field_value="new" map_final="1"/><bcf:map_step map_field_set="addendum" map_field_value="reached"/></bcf:map>
+        </bcf:maps></bcf:sourcemap>"#, bib);
+        let (a, b) = (entry_text(&bbl, "a"), entry_text(&bbl, "b"));
+        for text in ["{title}{A and B}", "{note}{C and D}", "{userb}{note}", "{userc}{on}"] {
+            assert!(a.contains(text), "{text} in {a}");
+        }
+        assert!(!a.contains("own") && !a.contains("reached"), "{a}");
+        assert!(b.contains("own") && b.contains("{note}{new}") && b.contains("{addendum}{reached}"), "{b}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
     fn undefined_bib_strings_are_empty() {
         let macros = BTreeMap::from([("acmcs".to_string(), "Surveys".to_string())]);
         let bib = r#"@article{a, month=July, journal=physrev, note="A" # unknown # 42, year=2020, volume=ACMCS, title={July}, number=jul, publisher=July, date=2020-05}"#;
-        let (entries, warnings, _) = parse_bib_with_macros(bib, &macros, false);
+        let (entries, _, undefined, _) = parse_bib_with_macros(bib, &macros, false);
         for (name, value) in [("month", ""), ("journal", ""), ("note", "A42"), ("year", "2020"), ("volume", "Surveys"), ("title", "July"), ("number", "July"), ("publisher", ""), ("date", "2020-05")] {
             assert_eq!(field(&entries[0], name), value, "{name}");
         }
-        assert_eq!(
-            warnings,
-            ["July", "physrev", "unknown"].map(|name| format!("Undefined BibTeX string '{name}'"))
-        );
+        assert_eq!(undefined, ["July", "physrev", "unknown", "July"].map(|name| ("a".to_string(), name.to_string())));
+        // BibTeX reads no string of an entry that is not cited; Biber does.
+        let bib = "@article{a, title={A}, month=sept, note=} @article{b, title={B}, month=uncited}";
+        let data = BTreeMap::from([
+            ("main.aux", r"\citation{A}\bibdata{refs}\bibstyle{keys}"),
+            ("refs.bib", bib),
+            ("keys.bst", KEYS_BST),
+        ]);
+        let p = prepare_from_controls("main.tex", |path| data.get(path).map(|s| s.to_string()));
+        assert_eq!(p.warnings, ["Undefined BibTeX string 'sept'"]);
+        let p = biber_section("", "<bcf:citekey>a</bcf:citekey>", "", bib);
+        assert_eq!(p.warnings, ["Undefined BibTeX string 'sept'", "Undefined BibTeX string 'uncited'"]);
     }
 
     #[test]

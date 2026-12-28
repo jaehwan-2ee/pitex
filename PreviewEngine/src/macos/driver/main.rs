@@ -2266,7 +2266,7 @@ unsafe fn aux_load_after_pass(path: &str) -> Option<String> {
     aux_load_original(path)
 }
 /// Bibliographies beside the main one that this pass wrote an AUX for and whose
-/// BBL TeX asked for in vain (multibib, chapterbib, bibunits). A chapter's
+/// BBL TeX asked for in vain (multibib, chapterbib, bibunits, bibtopic). A chapter's
 /// \bibdata without such a request belongs to the main bibliography.
 unsafe fn unserved_bibliographies() -> Option<String> {
     let main = std::ffi::CStr::from_ptr(cfg.tex_name.as_ptr()).to_string_lossy();
@@ -2284,7 +2284,13 @@ unsafe fn unserved_bibliographies() -> Option<String> {
         if !crate::preview_diagnostics::names_bibliography(std::slice::from_raw_parts((*data).data, (*data).len)) { continue; }
         let Ok(bbl) = std::ffi::CString::new(format!("{job}.bbl")) else { continue; };
         let bbl = filesystem_lookup(fs, bbl.as_ptr());
-        if !bbl.is_null() && (*bbl).seen >= 0 && (*bbl).edit_data.is_null() && (*bbl).fs_data.is_null() && (*bbl).saved.data.is_null() {
+        if bbl.is_null() || (*bbl).seen < 0 { continue; }
+        // A BBL of the project serves, a stub that TeX wrote (bibtopic) does not.
+        let written = if !(*bbl).saved.data.is_null() { (*bbl).saved.data }
+            else if !(*bbl).edit_data.is_null() { if (*bbl).edit_data_from_convergence { (*bbl).edit_data } else { continue } }
+            else if !(*bbl).fs_data.is_null() { continue }
+            else { ::core::ptr::null_mut() };
+        if written.is_null() || !crate::preview_diagnostics::holds_references(std::slice::from_raw_parts((*written).data, (*written).len)) {
             jobs.push(job.to_string());
         }
     }

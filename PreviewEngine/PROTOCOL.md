@@ -50,7 +50,7 @@ databases and cached inputs in the project remain unchanged. Updates to open
 `.bib` and code buffers participate in the same generation as TeX edits.
 An existing project BBL or frozen minted cache retains its existing behavior.
 Only the main bibliography is generated: one with a BBL of its own (`multibib`,
-`chapterbib`, `bibunits`) is named in `warnings` while the project has no BBL for it.
+`chapterbib`, `bibunits`, `bibtopic`) is named in `warnings` while the project has no BBL for it.
 See [COMPATIBILITY.md](COMPATIBILITY.md) for the tested language interfaces.
 
 ## Requests (client → helper)

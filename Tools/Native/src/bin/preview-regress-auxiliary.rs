@@ -98,6 +98,8 @@ fn separate_bibliographies(bin: &Path, work: &Path) -> Result<(), Box<dyn Error>
     for (name, preamble, body, chapter, missing) in [
         ("bibunits", unit, r"\begin{bibunit}[plain]\cite{key}\putbib[refs]\end{bibunit}", "", Some("bu1.bbl")),
         ("chapterbib", r"\usepackage{chapterbib}", r"\include{part/one}", LISTED, Some("part/one.bbl")),
+        // bibtopic writes a stub for the BBL it misses.
+        ("bibtopic", r"\usepackage{bibtopic}", r"\bibliographystyle{plain}\cite{key}\begin{btSect}{refs}\btPrintCited\end{btSect}", "", Some("main1.bbl")),
         ("include", "", r"\include{part/one}", LISTED, None),
     ] {
         let root = work.join(format!("separate-{name}"));
