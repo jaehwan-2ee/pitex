@@ -3298,6 +3298,97 @@ fn code_page_text(bytes: &[u8], code_page: u32) -> String {
     String::from_utf16_lossy(&wide[..written as usize])
 }
 
+/// `bytes` a Windows program such as pdfTeX, makeindex or kpsewhich wrote in
+/// the system's ANSI code page. `None` unless they are that text exactly: a
+/// best-fit or replacement character would name another file.
+pub fn ansi_text(bytes: &[u8]) -> Option<String> {
+    #[cfg(windows)]
+    return exact_code_page_text(bytes, system_ansi_code_page()?);
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+/// The one path `bytes` from such a program stand for, read as UTF-8 or with
+/// `ansi`. Bytes that are both are the reading that `exists`; `None` when that
+/// leaves both or neither.
+pub fn recorded_path(
+    bytes: &[u8],
+    ansi: impl Fn(&[u8]) -> Option<String>,
+    exists: impl Fn(&str) -> bool,
+) -> Option<String> {
+    match (std::str::from_utf8(bytes).ok().map(str::to_owned), ansi(bytes)) {
+        (Some(utf8), Some(ansi)) if utf8 != ansi => match (exists(&utf8), exists(&ansi)) {
+            (true, false) => Some(utf8),
+            (false, true) => Some(ansi),
+            _ => None,
+        },
+        (utf8, ansi) => utf8.or(ansi),
+    }
+}
+
+/// The code page of programs without a manifest. `GetACP` says UTF-8 here:
+/// pitex.exe asks for that in its own manifest.
+#[cfg(windows)]
+fn system_ansi_code_page() -> Option<u32> {
+    use windows_sys::Win32::Globalization::{
+        GetLocaleInfoW, LOCALE_IDEFAULTANSICODEPAGE, LOCALE_RETURN_NUMBER, LOCALE_SYSTEM_DEFAULT,
+    };
+    let mut code_page = 0u32;
+    // As a number, the answer fills two UTF-16 units.
+    let written = unsafe {
+        GetLocaleInfoW(
+            LOCALE_SYSTEM_DEFAULT,
+            LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+            (&mut code_page as *mut u32).cast(),
+            2,
+        )
+    };
+    // 0 is a locale without an ANSI code page.
+    (written > 0 && code_page != 0).then_some(code_page)
+}
+
+/// `bytes` in `code_page`, when encoding the text again gives them back.
+#[cfg(windows)]
+fn exact_code_page_text(bytes: &[u8], code_page: u32) -> Option<String> {
+    use windows_sys::Win32::Globalization::{
+        MultiByteToWideChar, WideCharToMultiByte, MB_ERR_INVALID_CHARS, WC_NO_BEST_FIT_CHARS,
+    };
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let size = i32::try_from(bytes.len()).ok()?;
+    // No code page needs more UTF-16 units than bytes.
+    let mut wide = vec![0u16; bytes.len()];
+    let written = unsafe {
+        MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes.as_ptr(), size, wide.as_mut_ptr(), size)
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    let mut again = vec![0u8; bytes.len()];
+    let mut replaced = 0;
+    let encoded = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            WC_NO_BEST_FIT_CHARS,
+            wide.as_ptr(),
+            written,
+            again.as_mut_ptr(),
+            size,
+            std::ptr::null(),
+            &mut replaced,
+        )
+    };
+    if encoded != size || replaced != 0 || again != bytes {
+        return None;
+    }
+    String::from_utf16(&wide).ok()
+}
+
 struct OrchestratorState {
     target: Option<BuildTarget>,
     pipeline: Option<BuildPipeline>,
@@ -5935,6 +6026,61 @@ mod windows_command_tests {
     fn console_output_is_read_in_its_code_page() {
         let korean = b"'latexmkk'\xc0\xba(\xb4\xc2) \xb3\xbb\xba\xce \xb6\xc7\xb4\xc2 \xbf\xdc\xba\xce \xb8\xed\xb7\xc9\r\n";
         assert_eq!(code_page_text(korean, 949), "'latexmkk'은(는) 내부 또는 외부 명령\r\n");
+    }
+
+    /// Stands in for a code page: "논문" as CP949 writes it, and
+    /// "홍", whose CP949 bytes are also UTF-8.
+    fn table(entries: &'static [(&'static [u8], &'static str)]) -> impl Fn(&[u8]) -> Option<String> {
+        move |bytes| {
+            let mut text = String::new();
+            let mut rest = bytes;
+            while let Some(&first) = rest.first() {
+                let (code, read) = match entries.iter().find(|(code, _)| rest.starts_with(code)) {
+                    Some((code, read)) => (code.len(), read.to_string()),
+                    None if first.is_ascii() => (1, (first as char).to_string()),
+                    None => return None,
+                };
+                text.push_str(&read);
+                rest = &rest[code..];
+            }
+            Some(text)
+        }
+    }
+    const CP949: &[(&[u8], &str)] = &[(b"\xb3\xed", "논"), (b"\xb9\xae", "문"), (b"\xc8\xab", "홍")];
+
+    #[test]
+    fn a_recorded_path_that_reads_two_ways_is_the_one_that_exists() {
+        let read = |bytes: &[u8], files: &[&str]| recorded_path(bytes, table(CP949), |path| files.contains(&path));
+        assert_eq!(read(b"a/main.tex", &[]).as_deref(), Some("a/main.tex"));
+        assert_eq!(read(b"\xb3\xed\xb9\xae.tex", &[]).as_deref(), Some("논문.tex"));
+        assert_eq!(read(b"\xc8\xab.tex", &["홍.tex"]).as_deref(), Some("홍.tex"));
+        assert_eq!(read(b"\xc8\xab.tex", &["ȫ.tex"]).as_deref(), Some("ȫ.tex"));
+        assert_eq!(read(b"\xc8\xab.tex", &["ȫ.tex", "홍.tex"]), None);
+        assert_eq!(read(b"\xc8\xab.tex", &[]), None);
+        assert_eq!(read(b"\xff.tex", &["\u{fffd}.tex"]), None);
+        assert_eq!(recorded_path("논문.tex".as_bytes(), |_| None, |_| false).as_deref(), Some("논문.tex"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn code_page_bytes_are_read_only_when_they_come_back_unchanged() {
+        assert_eq!(exact_code_page_text(b"C:/\xb3\xed\xb9\xae/main.tex", 949).as_deref(), Some("C:/논문/main.tex"));
+        assert_eq!(exact_code_page_text(b"r\xe9sum\xe9.tex", 1252).as_deref(), Some("résumé.tex"));
+        assert_eq!(exact_code_page_text(b"\x93\xfa\x96\x7b.tex", 932).as_deref(), Some("日本.tex"));
+        assert_eq!(exact_code_page_text(b"", 949).as_deref(), Some(""));
+        // A lone lead byte, a byte that is not a character, a UTF-8 code page.
+        assert_eq!(exact_code_page_text(b"\xb3", 949), None);
+        assert_eq!(exact_code_page_text(b"a\xff.tex", 949), None);
+        assert_eq!(exact_code_page_text(b"\xe9", 65001), None);
+    }
+
+    /// The test program has no manifest, so its own code page is the system's.
+    #[cfg(windows)]
+    #[test]
+    fn the_system_code_page_is_the_one_of_programs_without_a_manifest() {
+        let own = unsafe { windows_sys::Win32::Globalization::GetACP() };
+        // The system-wide UTF-8 setting leaves the locale's code page as it is.
+        assert!(own == 65001 || system_ansi_code_page() == Some(own), "{own} {:?}", system_ansi_code_page());
     }
 
     /// R9W-02: `Path` (Explorer's spelling) is found as `PATH`.

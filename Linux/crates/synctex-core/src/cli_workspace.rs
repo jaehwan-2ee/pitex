@@ -140,16 +140,46 @@ impl CliWorkspace {
         // Lossy decoding could collapse distinct source identities into the
         // same replacement characters. Published previews are UTF-8; refuse
         // unknown encodings rather than guessing another source's location.
-        let source =
-            String::from_utf8(bytes).map_err(|_| invalid("SyncTeX metadata is not UTF-8"))?;
-        let mut staged = String::with_capacity(source.len());
+        std::str::from_utf8(&bytes).map_err(|_| invalid("SyncTeX metadata is not UTF-8"))?;
+        Self::stage(pdf, source_root, query_parent, &bytes, |path| {
+            std::str::from_utf8(path).ok().map(str::to_owned)
+        })
+    }
+
+    /// For metadata whose Input paths are not UTF-8: `names` gives the text the
+    /// caller settled on for the recorded bytes. A path it leaves out keeps
+    /// its alias but no identity, so a query that ends in it fails.
+    pub fn prepare_named(
+        pdf: &Path,
+        source_root: &Path,
+        names: &HashMap<Vec<u8>, String>,
+    ) -> io::Result<Self> {
+        let bytes = read_metadata(pdf)?;
+        Self::stage(pdf, source_root, &std::env::temp_dir(), &bytes, |path| {
+            names.get(path).cloned()
+        })
+    }
+
+    fn stage(
+        pdf: &Path,
+        source_root: &Path,
+        query_parent: &Path,
+        bytes: &[u8],
+        name: impl Fn(&[u8]) -> Option<String>,
+    ) -> io::Result<Self> {
+        let mut staged = String::with_capacity(bytes.len());
         let mut inputs = HashMap::new();
         let mut tags = HashSet::new();
-        for line in source.lines() {
-            if let Some(record) = line.strip_prefix("Input:") {
-                let (tag, path) = record
-                    .split_once(':')
+        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let line = line.strip_suffix(b"\n").map_or(line, |line| line.strip_suffix(b"\r").unwrap_or(line));
+            if let Some(record) = line.strip_prefix(b"Input:") {
+                let separator = record
+                    .iter()
+                    .position(|byte| *byte == b':')
                     .ok_or_else(|| invalid("Malformed SyncTeX input record"))?;
+                let path = &record[separator + 1..];
+                let tag = std::str::from_utf8(&record[..separator])
+                    .map_err(|_| invalid("Malformed SyncTeX input tag"))?;
                 let number = tag
                     .parse::<u64>()
                     .ok()
@@ -158,14 +188,19 @@ impl CliWorkspace {
                 if !tags.insert(number) {
                     return Err(invalid("Duplicate SyncTeX input tag"));
                 }
-                if path.is_empty() || path.contains('\0') {
+                if path.is_empty() || path.contains(&0) {
                     return Err(invalid("Malformed SyncTeX source path"));
                 }
                 let alias = format!("input-{number}.tex");
                 staged.push_str(&format!("Input:{tag}:{alias}"));
-                inputs.insert(alias, path.to_owned());
+                if let Some(path) = name(path) {
+                    inputs.insert(alias, path);
+                }
             } else {
-                staged.push_str(line);
+                staged.push_str(
+                    std::str::from_utf8(line)
+                        .map_err(|_| invalid("SyncTeX metadata is not UTF-8"))?,
+                );
             }
             staged.push('\n');
         }
@@ -429,6 +464,44 @@ mod tests {
         )
         .unwrap();
         assert!(CliWorkspace::prepare(&pdf, &root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn named_paths_are_staged_under_ascii_aliases_and_unnamed_ones_stay_unknown() {
+        let (root, pdf) = fixture();
+        // CP949 "논문", a path the caller could not settle, and a plain one.
+        std::fs::write(
+            pdf.with_extension("synctex"),
+            b"SyncTeX Version:1\nInput:1:C:/\xb3\xed\xb9\xae/./main.tex\r\nInput:2:C:/\xc8\xab.tex\nInput:3:C:/b.tex\nContent:\n!99\n",
+        )
+        .unwrap();
+        assert!(CliWorkspace::prepare(&pdf, &root).is_err(), "the default stays strict");
+        let names = HashMap::from([
+            (b"C:/\xb3\xed\xb9\xae/./main.tex".to_vec(), "C:/논문/./main.tex".to_string()),
+            (b"C:/b.tex".to_vec(), "C:/b.tex".to_string()),
+        ]);
+        let workspace = CliWorkspace::prepare_named(&pdf, &root, &names).unwrap();
+        let staged = std::fs::read_to_string(workspace.directory().join("document.synctex")).unwrap();
+        let header = "SyncTeX Version:1\nInput:1:input-1.tex\nInput:2:input-2.tex\nInput:3:input-3.tex\nContent:\n";
+        assert_eq!(staged, format!("{header}!{}\n", header.len()));
+        assert_eq!(workspace.input_alias("C:/논문/main.tex").unwrap(), "input-1.tex");
+        for unknown in ["C:/홍.tex", "C:/\u{22b}.tex", "C:/\u{fffd}.tex"] {
+            assert!(workspace.input_alias(unknown).is_err(), "{unknown}");
+        }
+        let result = |alias: &str| workspace.restore(&format!("SyncTeX result begin\nInput:{alias}\nSyncTeX result end\n"));
+        assert!(result("input-1.tex").unwrap().contains("Input:C:/논문/./main.tex\n"));
+        assert!(result("input-2.tex").is_err());
+        // Two tags of one source stay ambiguous, whatever bytes named them.
+        let names = HashMap::from([
+            (b"C:/\xb3\xed\xb9\xae/./main.tex".to_vec(), "C:/b.tex".to_string()),
+            (b"C:/b.tex".to_vec(), "C:/b.tex".to_string()),
+        ]);
+        let workspace = CliWorkspace::prepare_named(&pdf, &root, &names).unwrap();
+        assert!(workspace.input_alias("C:/b.tex").is_err());
+        // Only Input paths may be in another encoding.
+        std::fs::write(pdf.with_extension("synctex"), b"Input:1:C:/b.tex\nx\xff\n").unwrap();
+        assert!(CliWorkspace::prepare_named(&pdf, &root, &names).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

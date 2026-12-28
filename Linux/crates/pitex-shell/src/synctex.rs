@@ -113,6 +113,10 @@ pub struct SyncTeXBinding {
     /// Normalized `Input:` path → the spelling the engine recorded. The
     /// SyncTeX parser does not resolve `..`, so queries pass this one.
     pub recorded_inputs: HashMap<String, String>,
+    /// The recorded bytes of the `Input:` paths and the path each stands for,
+    /// when a Windows engine wrote them in the ANSI code page. Settled once
+    /// here, so the CLI queries mean the same files as `source_paths`.
+    pub ansi_inputs: Option<HashMap<Vec<u8>, String>>,
     /// The `.synctex` parsed once for this build; queries answer from it.
     /// `None` when the in-process parse failed: queries run the CLI.
     pub index: Option<Arc<SyncTeXIndex>>,
@@ -169,6 +173,31 @@ fn refuse_unsafe_cli_fallback(pdf: &Path, metadata: &[u8]) -> Result<(), SyncTeX
         }
     }
     Ok(())
+}
+
+/// The tag and path bytes of every `Input:` line in `metadata`.
+fn input_records(metadata: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    metadata.split(|byte| *byte == b'\n').filter_map(|line| {
+        let body = line.strip_suffix(b"\r").unwrap_or(line).strip_prefix(b"Input:")?;
+        let separator = body.iter().position(|byte| *byte == b':')?;
+        Some((&body[..separator], &body[separator + 1..]))
+    })
+}
+
+/// The path each recorded `Input:` stands for in metadata that is not all
+/// UTF-8. One that `ansi` cannot read exactly, or that reads as two files, is
+/// left out.
+fn ansi_input_paths(
+    metadata: &[u8],
+    source_root: &Path,
+    ansi: impl Fn(&[u8]) -> Option<String>,
+) -> HashMap<Vec<u8>, String> {
+    input_records(metadata)
+        .filter_map(|(_, path)| {
+            let exists = |path: &str| source_root.join(path.trim()).is_file();
+            Some((path.to_vec(), build_core::recorded_path(path, &ansi, exists)?))
+        })
+        .collect()
 }
 
 /// Detects cyclic SyncTeX form references (`<tag` transitively referencing
@@ -285,8 +314,8 @@ impl SyncTeXRunner {
         let fingerprint_unchanged = self.synctex_fingerprint(&pdf).ok() == Some(fingerprint);
         let mut index = raw_index.filter(|_| fingerprint_unchanged);
         let mut metadata = index.as_ref().and_then(SyncTeXIndex::input_lines);
-        // Windows' CLI path refuses non-UTF-8 metadata (ANSI-code-page Input
-        // paths), so the index must not answer differently there.
+        // The index takes and returns UTF-8 paths. Windows engines may record
+        // them in the ANSI code page; the CLI then answers through aliases.
         if cfg!(windows) && metadata.as_deref().is_some_and(|m| std::str::from_utf8(m).is_err()) {
             (index, metadata) = (None, None);
         }
@@ -303,21 +332,32 @@ impl SyncTeXRunner {
         if open_failed && fingerprint_unchanged {
             refuse_unsafe_cli_fallback(&pdf, &metadata)?;
         }
-        let text = String::from_utf8_lossy(&metadata);
+        // The directory the engine was invoked in — `.` components
+        // normalized, `..` kept only where they can't escape the root.
+        let source_root = standardize(root.join(
+            Path::new(main_relative)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ));
+        let ansi_inputs = (cfg!(windows) && std::str::from_utf8(&metadata).is_err())
+            .then(|| ansi_input_paths(&metadata, &source_root, build_core::ansi_text));
         // Parse inputs line by line — one malformed or unresolvable entry
         // (a relative path with a leading `..`, an empty path) is skipped
         // rather than discarding the whole metadata file.
         let mut inputs: Vec<SyncTeXInput> = Vec::new();
         let mut seen_tags = std::collections::HashSet::new();
         let mut recorded_inputs = HashMap::new();
-        for line in text.lines().filter(|l| l.starts_with("Input:")) {
-            let body = &line["Input:".len()..];
-            let parsed = body.find(':').and_then(|separator| {
-                let tag = body[..separator].trim().parse::<i64>().ok()?;
-                let raw = body[separator + 1..].trim();
-                let path = NormalizedSourcePath::new(raw).ok()?;
-                seen_tags.insert(tag).then(|| (SyncTeXInput { tag, path }, raw.to_string()))
-            });
+        for (tag, path) in input_records(&metadata) {
+            let parsed = (|| {
+                let tag = std::str::from_utf8(tag).ok()?.trim().parse::<i64>().ok()?;
+                let raw = match &ansi_inputs {
+                    Some(paths) => paths.get(path)?.trim().to_string(),
+                    None => String::from_utf8_lossy(path).trim().to_string(),
+                };
+                let path = NormalizedSourcePath::new(&raw).ok()?;
+                seen_tags.insert(tag).then_some((SyncTeXInput { tag, path }, raw))
+            })();
             if let Some((input, raw)) = parsed {
                 recorded_inputs.entry(input.path.value.clone()).or_insert(raw);
                 inputs.push(input);
@@ -327,14 +367,6 @@ impl SyncTeXRunner {
             return Err(SyncTeXSupportError::MissingMetadata);
         }
         inputs.sort_by_key(|i| i.tag);
-        // The directory the engine was invoked in — `.` components
-        // normalized, `..` kept only where they can't escape the root.
-        let source_root = standardize(root.join(
-            Path::new(main_relative)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        ));
         let original_root = derive_original_root(main_relative, &inputs);
         let source_paths =
             map_source_paths(&root, &source_root, original_root.as_deref(), &inputs);
@@ -348,6 +380,7 @@ impl SyncTeXRunner {
             source_root,
             source_paths,
             recorded_inputs,
+            ansi_inputs,
             index,
         })
     }
@@ -388,6 +421,16 @@ impl SyncTeXRunner {
         )
     }
 
+    /// The bound PDF and its metadata staged under ASCII names for the CLI.
+    #[cfg(windows)]
+    fn query_workspace(binding: &SyncTeXBinding) -> Result<CliWorkspace, SyncTeXSupportError> {
+        match &binding.ansi_inputs {
+            Some(paths) => CliWorkspace::prepare_named(&binding.pdf_url, &binding.source_root, paths),
+            None => CliWorkspace::prepare(&binding.pdf_url, &binding.source_root),
+        }
+        .map_err(|e| SyncTeXSupportError::Query(e.to_string()))
+    }
+
     /// Fallback when the in-process parse failed: the `synctex view` CLI.
     fn cli_view(
         &self,
@@ -404,8 +447,7 @@ impl SyncTeXRunner {
         let synctex = self.resolved_tool()?;
         self.validate(binding)?;
         #[cfg(windows)]
-        let workspace = CliWorkspace::prepare(&binding.pdf_url, &binding.source_root)
-            .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?;
+        let workspace = Self::query_workspace(binding)?;
         #[cfg(windows)]
         let (input_path, output_path, query_directory) = (
             workspace.input_alias(input_path).map_err(|e| SyncTeXSupportError::Query(e.to_string()))?,
@@ -587,8 +629,7 @@ impl SyncTeXRunner {
         let synctex = self.resolved_tool()?;
         self.validate(binding)?;
         #[cfg(windows)]
-        let workspace = CliWorkspace::prepare(&binding.pdf_url, &binding.source_root)
-            .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?;
+        let workspace = Self::query_workspace(binding)?;
         #[cfg(windows)]
         let (output_path, query_directory) = (
             PDF_FILE.to_owned(), workspace.directory().to_string_lossy().into_owned(),
@@ -1205,6 +1246,7 @@ mod binding_tests {
             source_root: root.clone(),
             source_paths: HashMap::new(),
             recorded_inputs: HashMap::new(),
+            ansi_inputs: None,
             index: None,
         };
         let runner = SyncTeXRunner::new();
@@ -1233,6 +1275,33 @@ mod binding_tests {
         )));
     }
 
+    /// R18W-01: pdfTeX and XeTeX on Windows record paths in the ANSI code page.
+    #[test]
+    fn ansi_inputs_are_read_exactly_and_the_ones_with_two_files_are_left_out() {
+        let dir = Dir::new("ansi");
+        for file in ["논문/main.tex", "홍.tex", "박.tex", "ȫ.tex"] {
+            dir.write(file, "x");
+        }
+        // CP949 for the paths below; "\xc8\xab" and "\xc8\xac" are UTF-8 too.
+        let cp949 = |bytes: &[u8]| match bytes {
+            b"\xb3\xed\xb9\xae/./main.tex" => Some("논문/./main.tex".to_string()),
+            b"\xc8\xab.tex" => Some("홍.tex".to_string()),
+            b"\xc8\xac.tex" => Some("박.tex".to_string()),
+            _ => std::str::from_utf8(bytes).ok().filter(|text| text.is_ascii()).map(str::to_string),
+        };
+        let metadata = b"SyncTeX Version:1\nInput:1:\xb3\xed\xb9\xae/./main.tex\r\nInput:2:\xc8\xab.tex\nInput:3:\xc8\xac.tex\nInput:4:\xff.tex\nInput:5:plain.tex\nContent:\n";
+        let paths = ansi_input_paths(metadata, &dir.0, cp949);
+        assert_eq!(
+            paths,
+            HashMap::from([
+                (b"\xb3\xed\xb9\xae/./main.tex".to_vec(), "논문/./main.tex".to_string()),
+                // Only 박.tex exists; 홍.tex and ȫ.tex both do, so tag 2 is unknown.
+                (b"\xc8\xac.tex".to_vec(), "박.tex".to_string()),
+                (b"plain.tex".to_vec(), "plain.tex".to_string()),
+            ])
+        );
+    }
+
     /// An editing preview's PDF lives in the helper's session directory,
     /// outside the project. Its forward results must still parse and
     /// select (the strict parser accepts only project-relative outputs);
@@ -1251,6 +1320,7 @@ mod binding_tests {
             source_root: root,
             source_paths: HashMap::from([(main.to_string_lossy().into_owned(), main.clone())]),
             recorded_inputs: HashMap::new(),
+            ansi_inputs: None,
             index: None,
         };
         let stdout = format!(
@@ -1295,6 +1365,7 @@ mod binding_tests {
             source_root: root,
             source_paths: HashMap::from([("main.tex".to_string(), main.clone())]),
             recorded_inputs: HashMap::new(),
+            ansi_inputs: None,
             index: None,
         };
         let point = PDFPoint::new(10.0, 10.0).unwrap();

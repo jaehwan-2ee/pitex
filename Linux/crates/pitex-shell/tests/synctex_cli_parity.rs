@@ -41,7 +41,8 @@ fn build(dir: &Path, engine: &str) -> bool {
     })
 }
 
-/// Returns (forward, inverse, hits) query counts.
+/// Returns (forward, inverse, hits) query counts. Without an index both
+/// sides are the CLI, so its answers are only counted.
 fn compare(runner: &SyncTeXRunner, dir: &Path, binding: &SyncTeXBinding) -> (usize, usize, usize) {
     let cli = SyncTeXBinding { index: None, ..binding.clone() };
     let mut sources = Vec::new();
@@ -51,8 +52,10 @@ fn compare(runner: &SyncTeXRunner, dir: &Path, binding: &SyncTeXBinding) -> (usi
         let lines = std::fs::read_to_string(source).unwrap().lines().count() as i64;
         for line in 1..=lines + 2 {
             let ours = runner.forward(binding, source, line, 0);
-            let theirs = runner.forward(&cli, source, line, 0);
-            assert_eq!(format!("{ours:?}"), format!("{theirs:?}"), "{} line {line}", source.display());
+            if binding.index.is_some() {
+                let theirs = runner.forward(&cli, source, line, 0);
+                assert_eq!(format!("{ours:?}"), format!("{theirs:?}"), "{} line {line}", source.display());
+            }
             if let Ok(hit) = ours {
                 pages = pages.max(hit.pdf.page);
                 hits += 1;
@@ -65,6 +68,11 @@ fn compare(runner: &SyncTeXRunner, dir: &Path, binding: &SyncTeXBinding) -> (usi
             for y in (0..=850).step_by(50) {
                 let point = PDFPoint::new(x as f64 + 0.25, y as f64 + 0.5).unwrap();
                 let ours = runner.inverse(binding, page, &point);
+                hits += usize::from(ours.is_ok());
+                inverse += 1;
+                if binding.index.is_none() {
+                    continue;
+                }
                 let theirs = runner.inverse(&cli, page, &point);
                 // Windows' synctex.exe computes box areas in a 32-bit `long`
                 // and overflows on line boxes, so inverse lookups there may
@@ -77,8 +85,6 @@ fn compare(runner: &SyncTeXRunner, dir: &Path, binding: &SyncTeXBinding) -> (usi
                 } else {
                     assert_eq!(format!("{ours:?}"), format!("{theirs:?}"), "page {page} at {x},{y}");
                 }
-                hits += usize::from(ours.is_ok());
-                inverse += 1;
             }
         }
     }
@@ -90,7 +96,8 @@ fn compare(runner: &SyncTeXRunner, dir: &Path, binding: &SyncTeXBinding) -> (usi
 fn in_process_lookups_match_the_cli_on_real_documents() {
     let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Fixtures/synctex/corpus");
     // Windows engines record a non-ASCII directory in the ANSI code page, which
-    // both paths refuse, so Windows builds in an ASCII directory.
+    // the index does not take, so Windows compares in an ASCII directory. One
+    // document is built again below, in a directory of this code page.
     let base = std::env::temp_dir().join(format!(
         "pitex-synctex-{}-{}",
         if cfg!(windows) { "parity" } else { "parité" },
@@ -99,11 +106,19 @@ fn in_process_lookups_match_the_cli_on_real_documents() {
     let _ = std::fs::remove_dir_all(&base);
     let runner = SyncTeXRunner::new();
     let mut built = Vec::new();
-    let mut docs: Vec<PathBuf> = std::fs::read_dir(&corpus).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut docs: Vec<(PathBuf, PathBuf)> = std::fs::read_dir(&corpus)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|doc| (doc.clone(), base.join(doc.file_name().unwrap())))
+        .collect();
     docs.sort();
-    for doc in docs {
-        let name = doc.file_name().unwrap().to_string_lossy().into_owned();
-        let dir = base.join(&name);
+    let legacy = [(&b"r\xe9sum\xe9"[..], "résumé"), (b"\xb3\xed\xb9\xae", "논문")]
+        .into_iter()
+        .find(|(bytes, name)| build_core::ansi_text(bytes).as_deref() == Some(*name))
+        .map(|(_, name)| base.join(name));
+    docs.extend(legacy.iter().map(|dir| (corpus.join("inputs"), dir.clone())));
+    for (doc, dir) in docs {
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
         copy_tree(&doc, &dir);
         let engine = if name == "xelatex-unicode" { "xelatex" } else { "pdflatex" };
         if !build(&dir, engine) {
@@ -113,8 +128,8 @@ fn in_process_lookups_match_the_cli_on_real_documents() {
         let binding = runner
             .refresh_binding(&dir, &dir.join("main.pdf"), None, "parity", "main.tex")
             .unwrap();
-        // Windows engines record non-ASCII names in the ANSI code page; both
-        // paths then refuse the metadata (the app answers through the CLI).
+        // Windows engines record non-ASCII names in the ANSI code page; the
+        // app then answers through the CLI alone.
         let mut text = Vec::new();
         std::io::Read::read_to_end(
             &mut flate2::read::MultiGzDecoder::new(std::fs::File::open(dir.join("main.synctex.gz")).unwrap()),
@@ -123,12 +138,16 @@ fn in_process_lookups_match_the_cli_on_real_documents() {
         .unwrap();
         let ansi = cfg!(windows) && std::str::from_utf8(&text).is_err();
         assert_eq!(binding.index.is_some(), !ansi, "{name}: in-process parse (ANSI metadata: {ansi})");
+        assert!(ansi || legacy.as_ref() != Some(&dir), "{name}: the code page fixture must record its bytes");
         let (forward, inverse, hits) = compare(&runner, &dir, &binding);
-        eprintln!("{name}: {forward} forward and {inverse} inverse lookups identical, {hits} found a location");
-        assert!(ansi || hits * 2 > forward + inverse, "{name}: too few lookups found anything");
+        eprintln!("{name}: {forward} forward and {inverse} inverse lookups{}, {hits} found a location", if ansi { "" } else { " identical" });
+        assert!(hits * 2 > forward + inverse, "{name}: too few lookups found anything");
         built.push(name);
     }
     let _ = std::fs::remove_dir_all(&base);
     assert!(built.iter().any(|name| name == "inputs"), "the \\input/\\include document must build");
     assert!(built.len() >= 2, "only {built:?} built");
+    if let Some(dir) = &legacy {
+        assert!(built.iter().any(|name| dir.ends_with(name)), "the code page fixture must build");
+    }
 }
