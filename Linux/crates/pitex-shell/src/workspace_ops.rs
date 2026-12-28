@@ -3037,7 +3037,7 @@ pub fn plan_reference_updates(
             }
             let replaced = if old_file_dir != file_dir && !Path::new(core).is_absolute() {
                 let names = reference_names(core, &["tex"]);
-                let resolved_target = names
+                let found = names
                     .iter()
                     .find_map(|(name, ext)| {
                         let before = lexical_normalize(&old_file_dir.join(name));
@@ -3050,8 +3050,12 @@ pub fn plan_reference_updates(
                             }
                         }
                         before.is_file().then_some((before, *ext))
-                    })
-                    .unwrap_or_else(|| (lexical_normalize(&old_file_dir.join(core)), None));
+                    });
+                // TeX finds such an option its own way, as from the folder of the build.
+                if option && found.is_none() {
+                    continue;
+                }
+                let resolved_target = found.unwrap_or_else(|| (lexical_normalize(&old_file_dir.join(core)), None));
                 relative_path_between(file_dir, &resolved_target.0).and_then(|rel| {
                     let candidate = match resolved_target.1 {
                         Some(ext) => strip_extension_ci(&rel, ext).to_string(),
@@ -5317,6 +5321,8 @@ mod tests {
             ("../main", ("chapters/one.tex", "parts/deep/one.tex"), "parts/deep/one.tex", "../../main"),
             ("../main.tex", ("chapters", "parts"), "parts/one.tex", "../main.tex"),
             ("\\mainfile", ("main.tex", "thesis.tex"), "chapters/one.tex", "\\mainfile"),
+            // Read from the project folder, where the build may start.
+            ("main", ("chapters/one.tex", "parts/deep/one.tex"), "parts/deep/one.tex", "main"),
         ] {
             let text = chapter(option);
             let (after, told) = after_move(&[("main.tex", &main), ("chapters/one.tex", &text)], step);
