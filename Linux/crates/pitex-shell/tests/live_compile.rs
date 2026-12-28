@@ -1423,6 +1423,25 @@ fn blank_build_command_runs_fallback() {
     assert!(!marker.exists());
 }
 
+/// TeX cuts its messages at column 79 without `max_print_line`, and with them
+/// the source line of a warning. A width the user set stays.
+#[test]
+fn a_custom_command_runs_with_the_line_width_of_the_built_in_ones() {
+    let width = |command: &str| {
+        let mut f = Fixture::open("line-width", "main.tex", command);
+        f.model.start_build(&f.store, "en");
+        let _ = f.finish_next();
+        std::fs::read_to_string(f._dir.join("width")).unwrap().trim().to_string()
+    };
+    std::env::remove_var("max_print_line");
+    assert_eq!(width("echo $max_print_line > width"), "10000");
+    assert_eq!(width("max_print_line=200 sh -c 'echo $max_print_line' > width"), "200");
+    std::env::set_var("max_print_line", "120");
+    let inherited = width("echo $max_print_line > width");
+    std::env::remove_var("max_print_line");
+    assert_eq!(inherited, "120");
+}
+
 /// Owner report: in an SSH project, Save on notes.md uploaded it and then
 /// started the LaTeX compiler. An explicit Save builds only when it commits
 /// a TeX build input — the active document or any other dirty session.

@@ -9034,6 +9034,14 @@ impl WorkspaceModel {
         })
     }
 
+    /// Keeps TeX from cutting its messages at column 79, as for the built-in
+    /// commands, unless the user set a width where the build runs.
+    fn custom_build_environment(&self) -> std::collections::HashMap<String, String> {
+        const WIDTH: &str = "max_print_line";
+        let is_set = self.remote.is_none() && std::env::var_os(WIDTH).is_some();
+        (!is_set).then(|| (WIDTH.to_string(), "10000".to_string())).into_iter().collect()
+    }
+
     /// `value` for a place inside the template's own `quote`, which stays open around it.
     fn shell_quote_inside(shell: &str, quote: char, value: &str) -> String {
         match crate::compat::windows_shell(Some(shell)) {
@@ -9812,9 +9820,7 @@ impl WorkspaceModel {
                 shell,
                 command,
                 WorkingDirectoryPolicy::ProjectRoot,
-                build_core::EnvironmentPolicy::Inherit {
-                    overrides: std::collections::HashMap::new(),
-                },
+                build_core::EnvironmentPolicy::Inherit { overrides: self.custom_build_environment() },
                 authority,
             ) {
                 Ok(plan) => BuildPipeline::Custom(plan),
