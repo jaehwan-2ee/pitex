@@ -181,6 +181,10 @@ extern "C" {
         fs: *mut filesystem_t,
         path: *const ::core::ffi::c_char,
     ) -> *mut fileentry_t;
+    fn filesystem_scan(
+        fs: *mut filesystem_t,
+        index: *mut ::core::ffi::c_int,
+    ) -> *mut fileentry_t;
     fn tbuf_new(cap: size_t) -> *mut tbuf;
     fn tbuf_from_copy(data: *const ::core::ffi::c_void, len: size_t) -> *mut tbuf;
     fn tbuf_read_file(path: *const ::core::ffi::c_char) -> *mut tbuf;
@@ -1105,9 +1109,9 @@ unsafe extern "C" fn snapshot_take(mut s: *mut snapshot) {
     (*s).xdv = copy_or_empty(txp_engine_document(engine));
     (*s).synctex = copy_or_empty(txp_engine_synctex(engine));
     (*s).log = copy_or_empty(txp_engine_log(engine));
-    if !AUX_WARNINGS.is_empty() {
+    if !AUX_WARNINGS.is_empty() || AUX_UNSERVED_WARNING.is_some() {
         let mut bytes = std::slice::from_raw_parts((*(*s).log).data, (*(*s).log).len).to_vec();
-        for warning in &AUX_WARNINGS { bytes.extend_from_slice(format!("\nPitex embedded auxiliary warning: {warning}\n").as_bytes()); }
+        for warning in AUX_WARNINGS.iter().chain(&AUX_UNSERVED_WARNING) { bytes.extend_from_slice(format!("\nPitex embedded auxiliary warning: {warning}\n").as_bytes()); }
         tbuf_drop((*s).log);
         (*s).log = tbuf_from_copy(bytes.as_ptr().cast(), bytes.len());
     }
@@ -2159,6 +2163,8 @@ static mut AUX_ORIGINAL_BUFFERS: std::collections::BTreeMap<String, String> = st
 static mut AUX_GENERATED_FILES: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 static mut AUX_WARNINGS: Vec<String> = Vec::new();
 static mut AUX_SOURCE_WARNINGS: Vec<String> = Vec::new();
+// Of the last finished pass; the snapshots of the next one still carry it.
+static mut AUX_UNSERVED_WARNING: Option<String> = None;
 /// The editor's text for the file `path` names, in any spelling.
 unsafe fn aux_editor_buffer(path: &str) -> Option<String> {
     AUX_ORIGINAL_BUFFERS.get(&crate::embedded_aux::canonical_vfs_key_for_engine(path)).cloned()
@@ -2264,6 +2270,37 @@ unsafe fn aux_load_after_pass(path: &str) -> Option<String> {
         }
     }
     aux_load_original(path)
+}
+/// Bibliographies beside the main one that this pass wrote an AUX for and whose
+/// BBL TeX asked for in vain (multibib, chapterbib, bibunits, bibtopic). A chapter's
+/// \bibdata without such a request belongs to the main bibliography.
+unsafe fn unserved_bibliographies() -> Option<String> {
+    let main = std::ffi::CStr::from_ptr(cfg.tex_name.as_ptr()).to_string_lossy();
+    let main = std::path::Path::new(main.as_ref()).file_stem().unwrap_or_default();
+    let fs = txp_engine_fs(engine);
+    let mut jobs = Vec::new();
+    let mut index = 0;
+    loop {
+        let entry = filesystem_scan(fs, &raw mut index);
+        if entry.is_null() { break; }
+        let path = std::ffi::CStr::from_ptr((*entry).path).to_string_lossy();
+        let Some(job) = path.strip_suffix(".aux").filter(|job| std::ffi::OsStr::new(job) != main) else { continue; };
+        if (*entry).seen < 0 || (*entry).saved.level != FILE_WRITE || (*entry).saved.data.is_null() { continue; }
+        let data = (*entry).saved.data;
+        if !crate::preview_diagnostics::names_bibliography(std::slice::from_raw_parts((*data).data, (*data).len)) { continue; }
+        let Ok(bbl) = std::ffi::CString::new(format!("{job}.bbl")) else { continue; };
+        let bbl = filesystem_lookup(fs, bbl.as_ptr());
+        if bbl.is_null() || (*bbl).seen < 0 { continue; }
+        // A BBL of the project serves, a stub that TeX wrote (bibtopic) does not.
+        let written = if !(*bbl).saved.data.is_null() { (*bbl).saved.data }
+            else if !(*bbl).edit_data.is_null() { if (*bbl).edit_data_from_convergence { (*bbl).edit_data } else { continue } }
+            else if !(*bbl).fs_data.is_null() { continue }
+            else { ::core::ptr::null_mut() };
+        if written.is_null() || !crate::preview_diagnostics::holds_references(std::slice::from_raw_parts((*written).data, (*written).len)) {
+            jobs.push(job.to_string());
+        }
+    }
+    crate::preview_diagnostics::unserved_bibliographies(jobs)
 }
 unsafe fn refresh_embedded_bibliography() -> bool {
     let main=std::ffi::CStr::from_ptr(cfg.tex_name.as_ptr()).to_string_lossy().into_owned();
@@ -2806,6 +2843,7 @@ unsafe extern "C" fn on_pass_end() {
         log: ::core::ptr::null_mut::<tbuf>(),
         index: ::core::ptr::null_mut::<xdv_index>(),
     };
+    AUX_UNSERVED_WARNING = unserved_bibliographies();
     snapshot_take(&raw mut s);
     let mut rerun: bool = false_0 != 0;
     if rerun_count < MAX_RERUNS && refresh_embedded_bibliography() {

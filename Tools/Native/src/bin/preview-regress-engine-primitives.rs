@@ -490,7 +490,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         .filter_map(Result::ok)
         .any(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            name.starts_with("texlive-pitex-37-") && name.ends_with("xelatex.ini.fmt")
+            name.starts_with("texlive-pitex-38-") && name.ends_with("xelatex.ini.fmt")
         })
     {
         return Err("new engine format was not generated".into());

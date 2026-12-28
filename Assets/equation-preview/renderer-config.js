@@ -9,7 +9,7 @@
   // Renderer identity — part of every cache key. Bump PAGE_REVISION when
   // renderer.js output changes; FONT tracks Assets/equation-preview/vendor/VERSIONS.
   window.PITEX_EQUATION_IDENTITY = {
-    pageRevision: 2,
+    pageRevision: 3,
     font: 'mathjax-tex@4.1.3',
   };
 
@@ -28,6 +28,9 @@
       formatError: (jax, error) => { throw error; },
       maxMacros: 2000,
       maxBuffer: 64 * 1024,
+      // MathJax without equation numbers keeps the label of a finished row and
+      // fails at the next one. The preview shows no numbers, so labels do nothing.
+      macros: { label: ['', 1] },
       protectedMacros: ['begingroupSandbox', 'begingroupReset', 'begingroup', 'endgroup'],
     },
     output: { font: 'mathjax-tex' },

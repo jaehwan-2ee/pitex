@@ -62,7 +62,12 @@ fn main() {
             .or_else(|| fs::read_to_string(format!("{name}.bib")).ok())
             .filter(|_| tool == "biber" || name.starts_with("./"));
         let bib = if let Some(bib) = local { bib } else {
-            inputs.split(separator).find_map(|dir| fs::read_to_string(PathBuf::from(dir.trim_end_matches('/')).join(format!("{name}.bib"))).ok()).unwrap()
+            inputs.split(separator).find_map(|dir| fs::read_to_string(PathBuf::from(dir.trim_end_matches('/')).join(format!("{name}.bib"))).ok()).unwrap_or_else(|| {
+                // Biber 2.19 without a database: a 0-byte .bbl and exit status 2.
+                println!("ERROR - Cannot find '{name}.bib'!");
+                fs::write(format!("{stem}.bbl"), "").unwrap();
+                std::process::exit(2);
+            })
         };
         fs::write(format!("{stem}.bbl"), format!("{tool}:{}", bib.trim())).unwrap();
         return;
@@ -124,7 +129,9 @@ fn main() {
     if text.contains("BIBLATEX") {
         fs::write(out.join(stem).with_extension("bcf"), format!("BIB={refs}\n")).unwrap();
     }
-    let bbl = fs::read_to_string(out.join(stem).with_extension("bbl")).unwrap_or_default();
+    // TeX looks in the output directory, then beside the paper.
+    let bbl = PathBuf::from(stem).with_extension("bbl");
+    let bbl = fs::read_to_string(out.join(&bbl)).or_else(|_| fs::read_to_string(&bbl)).unwrap_or_default();
     let body = format!("engine={tool} {} {} {} {bbl}", text, chapter.unwrap_or_default(), parent_preamble);
     fs::write(out.join(stem).with_extension("pdf"), format!("%PDF-1.4\n/Type /Page\n{body}\n%%EOF\n")).unwrap();
     let cwd = env::current_dir().unwrap();
@@ -689,6 +696,40 @@ fn unchanged_references_reuse_auxiliaries() {
 }
 
 /// R11W-05: one line that is not UTF-8 does not empty the log.
+/// R18W-02: a command being typed must not turn every reference into `??`.
+#[test]
+fn a_recoverable_error_does_not_stop_the_reruns() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    fs::write(root.join("main.tex"), "LABELS ERROR_PDF").unwrap();
+    let mut peer = Peer::new(&root, &temp.0.join("preview"), compiler());
+    peer.update(1, json!([]), json!([]));
+    assert_eq!(peer.published(1)["errors"], 1);
+    assert_eq!(compiler_runs(&peer.out), 2);
+    peer.quit();
+}
+
+/// R18W-03, with Biber's output; CI has no Biber.
+#[test]
+fn a_supplied_bbl_is_used_while_biber_finds_no_database() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    fs::write(root.join("main.tex"), "BIBLATEX").unwrap();
+    fs::write(root.join("main.bbl"), "supplied").unwrap();
+    let mut peer = Peer::from_path(&root, &temp.0.join("preview"), &tex_tools(&temp), Some("pdflatex"));
+    let mut generation = 0;
+    for database in [None, Some("entry"), None] {
+        match database {
+            Some(text) => fs::write(root.join("refs.bib"), text).unwrap(),
+            None => drop(fs::remove_file(root.join("refs.bib"))),
+        }
+        generation += 1;
+        let body = published_body(&mut peer, generation, json!([]), json!([]));
+        assert!(body.contains(if database.is_some() { "biber:entry" } else { "supplied" }), "{database:?}: {body}");
+    }
+    peer.quit();
+}
+
 #[test]
 fn a_log_that_is_not_utf8_still_reruns_and_reports_errors() {
     let temp = Temp::new();
@@ -1204,6 +1245,239 @@ fn real_tex_bibliography_moved_out_of_the_paper_comes_from_the_project() {
     let made = real_bibliographies(&root, &temp.0.join("preview"), "main.tex",
         &[&embedded("First"), &embedded("Second"), &format!("% !TEX program = pdflatex\n{paper}")]);
     assert!(made[0].contains("First") && made[1].contains("Second") && made[2].contains("Project"), "{made:?}");
+}
+
+/// The event for `text` in `main`, and the log of its last pass.
+fn real_pass(peer: &mut Peer, generation: u64, main: &Path, text: &str) -> (Value, String) {
+    peer.update(generation, json!([{ "path":main, "text":text }]), json!([]));
+    let event = peer.event();
+    if event["event"] == "failed" {
+        let log = event["log_tail"].as_str().unwrap().to_owned();
+        return (event, log);
+    }
+    assert_eq!(event["generation"], generation, "{event}");
+    peer.release(&event);
+    let log = fs::read_to_string(peer.out.join("build").join(main.file_name().unwrap()).with_extension("log")).unwrap();
+    (event, log)
+}
+
+fn pdflatex(preamble: &str, body: &str) -> String {
+    format!("% !TEX program = pdflatex\n{preamble}\n\\documentclass{{article}}\n\\begin{{document}}\nText.\n{body}\n\\end{{document}}\n")
+}
+
+/// R18W-02: numbers and citations stay while a command is only half typed.
+#[test]
+#[ignore = "requires an installed pdfLaTeX and BibTeX"]
+fn real_tex_recoverable_error_keeps_references_and_citations() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    fs::write(root.join("refs.bib"), cited("TeXbook")).unwrap();
+    let text = |typed: &str| pdflatex("", &format!("\\section{{S}}\\label{{s}} \\ref{{s}} \\cite{{knuth}} {typed}\\bibliographystyle{{plain}}\\bibliography{{refs}}"));
+    let mut peer = Peer::spawn_main(&root, "main.tex", &temp.0.join("preview"), Command::new(env!("CARGO_BIN_EXE_pitex-preview")));
+    for (generation, typed) in (1..).zip(["", "\\bogus ", "\\bogus more ", ""]) {
+        let (event, log) = real_pass(&mut peer, generation, &main, &text(typed));
+        assert_eq!(event["errors"], u64::from(!typed.is_empty()), "{event}");
+        assert!(!log.contains("undefined on"), "{typed}: {log}");
+    }
+    peer.quit();
+}
+
+/// R18W-03: a paper sent with its `.bbl` and no database, as arXiv sources are.
+#[test]
+#[ignore = "requires an installed pdfLaTeX and BibTeX"]
+fn real_tex_bibliography_supplied_with_the_paper_is_used_without_its_database() {
+    let cite = "\\bibliographystyle{plain}\\bibliography{refs}";
+    let plain = pdflatex("", &format!("\\cite{{knuth}} {cite}"));
+    let chapter = pdflatex("", "\\include{chapters/references}");
+    // REVTeX's own database is always there and holds no reference.
+    let notes = plain.replace("{refs}", "{mainNotes,refs}").replace("\\begin{document}", "\\newwrite\\n\\immediate\\openout\\n=\\jobname Notes.bib\\immediate\\write\\n{@book{note, title={Note}}}\\immediate\\closeout\\n\\begin{document}");
+    let other = plain.replace("{refs}", "{other,refs}");
+    for (folder, text, supplied) in [("", &plain, true), ("tex", &plain, true), ("", &chapter, true), ("", &notes, true), ("", &other, false)] {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let paper = root.join(folder);
+        fs::create_dir_all(paper.join("chapters")).unwrap();
+        fs::write(paper.join("chapters/references.tex"), format!("\\cite{{knuth}} {cite}\n")).unwrap();
+        fs::write(paper.join("other.bib"), cited("Other")).unwrap();
+        fs::write(paper.join("main.bbl"), "\\begin{thebibliography}{1}\n\\bibitem{knuth} \\typeout{SUPPLIED}Handmade.\n\\end{thebibliography}\n").unwrap();
+        fs::write(paper.join("main.tex"), text).unwrap();
+        let main = Path::new(folder).join("main.tex");
+        let mut peer = Peer::spawn_main(&root, main.to_str().unwrap(), &temp.0.join("preview"), Command::new(env!("CARGO_BIN_EXE_pitex-preview")));
+        for (generation, database) in (1..).zip([false, false, true, false]) {
+            if database {
+                fs::write(paper.join("refs.bib"), cited("Database")).unwrap();
+            } else {
+                let _ = fs::remove_file(paper.join("refs.bib"));
+            }
+            let (event, log) = real_pass(&mut peer, generation, &paper.join("main.tex"), text);
+            assert_eq!(event["errors"], 0, "{event}");
+            assert_eq!(log.contains("SUPPLIED"), supplied && !database, "{folder} {generation} {text}: {log}");
+            assert!(!log.contains("undefined on"), "{folder} {generation} {text}: {log}");
+            let build = peer.out.join("build");
+            assert_eq!(fs::read_to_string(build.join("bibliography-output.log")).unwrap().contains("couldn't open database file"), !database);
+            if database {
+                let bbl = fs::read_to_string(build.join("main.bbl")).unwrap();
+                assert!(bbl.contains(if supplied { "Database" } else { "Other" }), "{bbl}");
+            }
+        }
+        peer.quit();
+    }
+}
+
+/// R18W-06: an old copy of an installed file in another folder is not the paper's.
+#[test]
+#[ignore = "requires an installed pdfLaTeX"]
+fn real_tex_installed_packages_win_over_copies_in_other_folders() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    fs::create_dir_all(root.join("old/deep")).unwrap();
+    fs::create_dir_all(root.join("tex")).unwrap();
+    // An environment variable reaches Windows TeX in the ANSI code page.
+    let user = Temp(std::env::temp_dir().join(format!("pitex-preview-user-{}", std::process::id())));
+    fs::create_dir_all(&user.0).unwrap();
+    let mark = |name: &str| format!("\\typeout{{READ {name}}}\n");
+    fs::write(root.join("old/article.cls"), format!("\\ProvidesClass{{article}}\\LoadClass{{report}}{}", mark("old class"))).unwrap();
+    fs::write(root.join("old/ifthen.sty"), mark("old package")).unwrap();
+    fs::write(root.join("old/deep/buriedonly.sty"), mark("buried")).unwrap();
+    fs::write(root.join("rootonly.sty"), mark("root")).unwrap();
+    fs::write(user.0.join("inherited.sty"), mark("inherited")).unwrap();
+    for main in ["main.tex", "tex/main.tex"] {
+        let folder = root.join(main).parent().unwrap().to_owned();
+        fs::write(folder.join("alltt.sty"), mark("beside")).unwrap();
+        let text = pdflatex("", "Text.").replace("\\begin{document}", "\\usepackage{ifthen,buriedonly,rootonly,inherited,alltt}\\begin{document}");
+        fs::write(root.join(main), &text).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pitex-preview"));
+        command.env("TEXINPUTS", &user.0);
+        let mut peer = Peer::spawn_main(&root, main, &temp.0.join(main.replace('/', "-")), command);
+        let (event, log) = real_pass(&mut peer, 1, &root.join(main), &text);
+        assert_eq!(event["errors"], 0, "{event}");
+        let read: Vec<_> = log.lines().filter_map(|line| line.strip_prefix("READ ")).collect();
+        assert_eq!(read, ["buried", "root", "inherited", "beside"], "{main}: {log}");
+        peer.quit();
+    }
+}
+
+/// R18W-07: LaTeX does not say that a contents list changed.
+#[test]
+#[ignore = "requires an installed pdfLaTeX"]
+fn real_tex_contents_and_lists_show_the_newest_text() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let list = |name: &str| format!("\\let\\old{name}\\l@{name}\\def\\l@{name}#1#2{{\\typeout{{LISTED \\detokenize{{#1}}}}\\old{name}{{#1}}{{#2}}}}");
+    let text = |body: &str| pdflatex("", &format!("\\makeatletter {}{}{}\\makeatother\n{body}", list("section"), list("figure"), list("table")));
+    let mut peer = Peer::spawn_main(&root, "main.tex", &temp.0.join("preview"), Command::new(env!("CARGO_BIN_EXE_pitex-preview")));
+    let mut generation = 0;
+    for (body, listed) in [
+        ("\\tableofcontents\\section{Alpha}", vec!["Alpha"]),
+        ("\\tableofcontents\\section{Alpha}\\section{Beta}", vec!["Alpha", "Beta"]),
+        ("\\tableofcontents\\section{Beta}", vec!["Beta"]),
+        ("\\tableofcontents", vec![]),
+        ("\\listoffigures\\begin{figure}x\\caption{Gamma}\\end{figure}", vec!["Gamma"]),
+        ("\\listoftables\\begin{table}x\\caption{Delta}\\end{table}", vec!["Delta"]),
+    ] {
+        generation += 1;
+        let (event, log) = real_pass(&mut peer, generation, &main, &text(body));
+        assert_eq!(event["errors"], 0, "{event}");
+        let shown: Vec<_> = log.lines().filter(|line| line.starts_with("LISTED ")).collect();
+        assert_eq!(shown.len(), listed.len(), "{body}: {shown:?}");
+        assert!(shown.iter().zip(&listed).all(|(shown, name)| shown.contains(name)), "{body}: {shown:?}");
+    }
+    peer.quit();
+}
+
+/// R18W-08: `\input{gen}` reads what this paper writes, and only while it writes it.
+#[test]
+#[ignore = "requires an installed pdfLaTeX"]
+fn real_tex_generated_inputs_follow_their_writer() {
+    for (main, name) in [("main.tex", "gen"), ("tex/main.tex", "gen"), ("tex/main.tex", "chapters/gen")] {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        fs::create_dir_all(root.join(main).parent().unwrap().join("chapters")).unwrap();
+        fs::write(root.join(main), "").unwrap();
+        let mut peer = Peer::spawn_main(&root, main, &temp.0.join("preview"), Command::new(env!("CARGO_BIN_EXE_pitex-preview")));
+        let newwrite = |text: &str| pdflatex("", &format!("\\newwrite\\w\\immediate\\openout\\w={name}.tex \\immediate\\write\\w{{\\string\\typeout{{GEN {text}}}}}\\immediate\\closeout\\w\\input{{{name}}}"));
+        let filecontents = |text: &str| pdflatex(&format!("\\begin{{filecontents*}}{{{name}.tex}}\n\\typeout{{GEN {text}}}\n\\end{{filecontents*}}"), &format!("\\input{{{name}}}"));
+        // The writer is gone; an extension finds the output directory by itself.
+        let gone = |input: &str| pdflatex("", &format!("\\InputIfFileExists{{{input}}}{{}}{{\\typeout{{GEN none}}}}"));
+        let dotted = format!("{name}.tex");
+        let mut generation = 0;
+        for (text, expected) in [
+            (newwrite("one"), "one"), (newwrite("two"), "two"), (gone(name), "none"),
+            (filecontents("three"), "three"), (filecontents("four"), "four"), (gone(&dotted), "none"),
+        ] {
+            generation += 1;
+            let (event, log) = real_pass(&mut peer, generation, &root.join(main), &text);
+            assert_eq!(event["errors"], 0, "{event}");
+            let read: Vec<_> = log.lines().filter_map(|line| line.strip_prefix("GEN ")).collect();
+            assert_eq!(read, [expected], "{main} {name} {generation}: {log}");
+        }
+        peer.quit();
+    }
+}
+
+/// R18W-08: a paper may read at the start what it writes at the end.
+#[test]
+#[ignore = "requires an installed pdfLaTeX"]
+fn real_tex_input_written_after_it_is_read_shows_the_newest_text() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let mut peer = Peer::from_path(&root, &temp.0.join("preview"), Path::new(""), Some("pdflatex"));
+    for (generation, total) in [(1, "1"), (2, "2"), (3, "2"), (4, "3")] {
+        let text = pdflatex(&format!("% edit {generation}"), &format!("\\InputIfFileExists{{points.tex}}{{}}{{\\typeout{{TOTAL none}}}}x\\newwrite\\w\\immediate\\openout\\w=points.tex \\immediate\\write\\w{{\\string\\typeout{{TOTAL {total}}}}}\\immediate\\closeout\\w"));
+        let (event, log) = real_pass(&mut peer, generation, &main, &text);
+        assert_eq!(event["errors"], 0, "{event}");
+        assert!(log.contains(&format!("\nTOTAL {total}")), "{generation}: {log}");
+    }
+    peer.quit();
+}
+
+/// R18W-02, R18W-07: a heading that breaks the pass reading its `.toc` leaves
+/// the pass before to show, with the error.
+#[test]
+#[ignore = "requires an installed pdfLaTeX"]
+fn real_tex_a_fatal_later_pass_keeps_the_finished_one() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let mut peer = Peer::from_path(&root, &temp.0.join("preview"), Path::new(""), Some("pdflatex"));
+    for (generation, heading, broken) in [(1, "Fine", false), (2, "The \\string\\end\\ command", true), (3, "The \\string\\end\\ command", true), (4, "Fine", false)] {
+        let (event, log) = real_pass(&mut peer, generation, &main, &pdflatex("", &format!("\\tableofcontents\\section{{{heading}}}text {generation}")));
+        assert_eq!(event["event"], "published", "{event}");
+        assert_eq!(event["errors"] != 0, broken, "{event}: {log}");
+        assert!(Path::new(event["synctex"].as_str().unwrap()).is_file());
+    }
+    peer.quit();
+}
+
+/// R18W-09: the snapshot holds only the opened folder, and the error says so.
+#[test]
+#[ignore = "requires an installed pdfLaTeX"]
+fn real_tex_input_above_the_opened_folder_is_explained() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    fs::create_dir_all(root.join("paper")).unwrap();
+    fs::create_dir_all(root.join("shared")).unwrap();
+    fs::write(root.join("shared/m.tex"), "\\typeout{SHARED}\n").unwrap();
+    let main = root.join("paper/main.tex");
+    let text = pdflatex("", "\\input{../shared/m}");
+    fs::write(&main, &text).unwrap();
+    let helper = || Command::new(env!("CARGO_BIN_EXE_pitex-preview"));
+
+    let mut peer = Peer::spawn_main(&root.join("paper"), "main.tex", &temp.0.join("folder"), helper());
+    let (event, _) = real_pass(&mut peer, 1, &main, &text);
+    assert_eq!(event["event"], "failed", "{event}");
+    assert!(event["message"].as_str().unwrap().contains("Open the parent folder"), "{event}");
+    let (event, _) = real_pass(&mut peer, 2, &main, &pdflatex("", "\\input{missing}"));
+    assert!(!event["message"].as_str().unwrap().contains("parent folder"), "{event}");
+    peer.quit();
+
+    let mut peer = Peer::spawn_main(&root, "paper/main.tex", &temp.0.join("parent"), helper());
+    let (event, log) = real_pass(&mut peer, 1, &main, &text);
+    assert!(event["errors"] == 0 && log.contains("SHARED"), "{event}: {log}");
+    peer.quit();
 }
 
 /// Query the published bytes through the installed native CLI. Metadata

@@ -1251,6 +1251,11 @@ pub unsafe extern "C" fn channel_reset(mut t: *mut channel_t) {
     (*t).input.len = 0 as ::core::ffi::c_int;
     (*t).input.pos = (*t).input.len;
     (*t).output.pos = 0 as ::core::ffi::c_int;
+    // The descriptor of a dropped checkpoint message goes with it.
+    if (*t).passed_fd != -(1 as ::core::ffi::c_int) {
+        libc::close((*t).passed_fd);
+        (*t).passed_fd = -(1 as ::core::ffi::c_int);
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn channel_get_buffer(
@@ -1266,6 +1271,64 @@ pub unsafe extern "C" fn channel_get_buffer(
 #[cfg(test)]
 mod sprotocol_tests {
     use super::*;
+
+    /// R18L-03: input that a rollback drops takes along the checkpoint
+    /// descriptor that came with it, and the next checkpoint still arrives.
+    #[test]
+    fn reset_closes_a_buffered_checkpoint_descriptor() {
+        unsafe fn send_checkpoint(socket: libc::c_int, fd: libc::c_int) {
+            // As send_child_fd in xetex/main/fork.rs sends it: tag, time, pid.
+            let mut bytes = *b"CHLD\x01\0\0\0\x02\0\0\0";
+            let mut iov = libc::iovec {
+                iov_base: bytes.as_mut_ptr().cast(),
+                iov_len: bytes.len(),
+            };
+            let mut control = [0u64; 8];
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(4) as _;
+            let cm = libc::CMSG_FIRSTHDR(&msg);
+            (*cm).cmsg_level = libc::SOL_SOCKET;
+            (*cm).cmsg_type = libc::SCM_RIGHTS;
+            (*cm).cmsg_len = libc::CMSG_LEN(4) as _;
+            *(libc::CMSG_DATA(cm) as *mut libc::c_int) = fd;
+            assert_eq!(libc::sendmsg(socket, &msg, 0), 12);
+        }
+        unsafe {
+            let mut fds: [::core::ffi::c_int; 2] = [-1, -1];
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()),
+                0
+            );
+            let mut pipe: [::core::ffi::c_int; 2] = [-1, -1];
+            assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
+            let c = channel_new();
+            send_checkpoint(fds[1], pipe[1]);
+            assert_eq!(channel_peek_query(c, fds[0]) as u32, Q_CHLD as u32);
+            assert_ne!((*c).passed_fd, -1);
+            channel_reset(c);
+            assert_eq!((*c).passed_fd, -1);
+            // The dropped descriptor was the last other writer of the pipe.
+            libc::close(pipe[1]);
+            let mut byte = 0u8;
+            assert_eq!(libc::fcntl(pipe[0], libc::F_SETFL, libc::O_NONBLOCK), 0);
+            assert_eq!(libc::read(pipe[0], (&raw mut byte).cast(), 1), 0);
+
+            send_checkpoint(fds[1], pipe[0]);
+            let mut q: query_t = std::mem::zeroed();
+            assert!(channel_read_query(c, fds[0], &raw mut q));
+            let handed_over = q.c2rust_unnamed.chld.fd;
+            assert_ne!(handed_over, -1);
+            channel_reset(c);
+            assert_ne!(libc::fcntl(handed_over, libc::F_GETFD), -1);
+            channel_free(c);
+            for fd in [handed_over, pipe[0], fds[0], fds[1]] {
+                libc::close(fd);
+            }
+        }
+    }
 
     #[test]
     fn write_all_and_handshake_handle_epipe_without_aborting() {

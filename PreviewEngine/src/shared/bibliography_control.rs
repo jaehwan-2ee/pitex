@@ -199,6 +199,12 @@ pub(super) struct List {
     pub unique_template: String,
     pub section: String,
 }
+impl List {
+    /// The list of \printbiblist{shorthand}. biblatex 3 names it in a list of type "list".
+    pub fn shorthands(&self) -> bool {
+        self.kind == "shorthand" || self.kind == "list" && self.name.starts_with("shorthand:")
+    }
+}
 #[derive(Clone, Default, Debug)]
 pub(super) struct Control {
     pub biblatex: bool,
@@ -400,6 +406,10 @@ fn number(root: &Xml, name: &str, entry: &Entry, default: usize) -> usize {
 }
 fn flag(root: &Xml, name: &str, entry: &Entry, default: bool) -> bool {
     boolean(option(root, "biblatex", name, Some(entry)), default)
+}
+/// How many cited children bring an uncited parent into the bibliography.
+pub(super) fn minimum_references(root: &Xml, name: &str) -> Option<usize> {
+    option(root, "biber", name, None)?.parse().ok()
 }
 fn entry_scope<'a>(root: &'a Xml, name: &str) -> Option<&'a Xml> {
     root.children("optionscope")
@@ -1298,6 +1308,7 @@ pub(super) fn sort(
         .map(|entry| {
             let label = labels.get_mut(&entry.key).expect("every entry has a label");
             let mut result = Vec::new();
+            let mut master = None;
             for (group, collator) in groups.iter().zip(&collators) {
                 let mut items = group.children("sortitem").collect::<Vec<_>>();
                 items.sort_by_key(|n| n.attr("order").parse::<usize>().unwrap_or(0));
@@ -1346,7 +1357,7 @@ pub(super) fn sort(
                     };
                     if !candidate.is_empty() {
                         value = sort_item(&candidate, item);
-                        if field != "presort" && label.sort_init.is_none() {
+                        if field != "presort" && master.is_none() && label.sort_init.is_none() {
                             label.sort_init = compose(&value)
                                 .as_deref()
                                 .unwrap_or(&value)
@@ -1356,7 +1367,16 @@ pub(super) fn sort(
                         break;
                     }
                 }
-                let present = !value.is_empty();
+                // The value of a "final" column is the key of its entry in every
+                // later column. Its own column is blank, so entries without
+                // that value do not all sort before or after this one.
+                let found = master.is_some();
+                if !value.is_empty() && ["1", "true"].contains(&group.attr("final")) {
+                    master = Some(value.clone());
+                }
+                if let Some(master) = &master {
+                    value = if found { master.clone() } else { String::new() };
+                }
                 let desc = group.attr("direction") == "descending"
                     || group.attr("sort_direction") == "descending";
                 result.push((
@@ -1368,9 +1388,6 @@ pub(super) fn sort(
                         collator.key(&value)
                     },
                 ));
-                if present && ["1", "true"].contains(&group.attr("final")) {
-                    break;
-                }
             }
             (entry.key.clone(), result)
         })
@@ -1422,25 +1439,70 @@ mod tests {
     }
 }
 
+fn warn_once(warnings: &mut Vec<String>, message: String) {
+    if !warnings.contains(&message) {
+        warnings.push(message);
+    }
+}
+/// Text of a map step with $1 and on from the last match of its map.
+fn with_captures(text: &str, digits: usize, captures: &[String]) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(position) = rest.find('$') {
+        let (before, after) = (&rest[..position], &rest[position + 1..]);
+        let length = after.bytes().take(digits).take_while(u8::is_ascii_digit).count();
+        out.push_str(before);
+        if length == 0 || before.ends_with('\\') {
+            out.push('$');
+            rest = after;
+        } else {
+            let index = after[..length].parse::<usize>().unwrap_or(0).wrapping_sub(1);
+            out.push_str(captures.get(index).map_or("", String::as_str));
+            rest = &after[length..];
+        }
+    }
+    out + rest
+}
+
 // Apply the maps actually emitted by biblatex. This includes installed driver
 // maps (legacy entry/field names) and document-declared field/type/regex maps.
 pub(super) fn sourcemap(
     entries: &mut BTreeMap<String, Entry>,
     root: &Xml,
+    section: &str,
     warnings: &mut Vec<String>,
 ) {
     let Some(sourcemap) = root.child("sourcemap") else {
         return;
     };
+    let section = if section.is_empty() { "0" } else { section };
+    let citekeys = |nocite: bool| {
+        root.children("section")
+            .filter(|node| node.attr("number") == section)
+            .flat_map(|node| node.children("citekey"))
+            .filter(|node| (node.attr("nocite") == "1") == nocite)
+            .map(|node| node.text.trim())
+            .collect::<BTreeSet<_>>()
+    };
+    let (cited_keys, nocited_keys) = (citekeys(false), citekeys(true));
+    let all_nocited = nocited_keys.contains("*");
+    let databases = root
+        .children("bibdata")
+        .filter(|node| node.attr("section") == section)
+        .flat_map(|node| node.children("datasource"))
+        .map(|node| node.text.trim())
+        .collect::<Vec<_>>();
     let mut removed = Vec::new();
     for (key, entry) in entries.iter_mut() {
+        let cited = cited_keys.contains(key.as_str());
+        let nocited = nocited_keys.contains(key.as_str());
         for maps in sourcemap.children("maps") {
             if maps.attr("datatype") != "bibtex" && !maps.attr("datatype").is_empty() {
                 continue;
             }
             for map in maps.children("map") {
                 for child in &map.children {
-                    if !["map_step", "per_type", "per_nottype"].contains(&child.name.as_str()) {
+                    if !["map_step", "per_type", "per_nottype", "per_datasource"].contains(&child.name.as_str()) {
                         let warning = format!(
                             "Bibliography sourcemap element '{}' is not yet implemented",
                             child.name
@@ -1448,6 +1510,37 @@ pub(super) fn sourcemap(
                         if !warnings.contains(&warning) {
                             warnings.push(warning);
                         }
+                    }
+                }
+                if !["", section].contains(&map.attr("refsection")) {
+                    continue;
+                }
+                let foreach = map.attr("map_foreach");
+                if root.children("datafieldset").any(|set| set.attr("name") == foreach) {
+                    warn_once(
+                        warnings,
+                        "Bibliography sourcemap attribute 'map_foreach' is not yet implemented for data field sets".into(),
+                    );
+                    continue;
+                }
+                if map.child("per_datasource").is_some() {
+                    // Which database an entry comes from is not kept, so only
+                    // a map for all of them or for none can be decided.
+                    let matching = databases
+                        .iter()
+                        .filter(|path| {
+                            let name = if path.starts_with('/') { path.rsplit('/').next().unwrap() } else { path };
+                            map.children("per_datasource").any(|node| node.text.trim() == name)
+                        })
+                        .count();
+                    if matching != databases.len() {
+                        if matching > 0 {
+                            warn_once(
+                                warnings,
+                                "Bibliography sourcemap element 'per_datasource' is not yet implemented".into(),
+                            );
+                        }
+                        continue;
                     }
                 }
                 let allowed = map
@@ -1468,158 +1561,255 @@ pub(super) fn sourcemap(
                 let original_type = entry.kind.clone();
                 let mut last_field = String::new();
                 let mut last_value = String::new();
-                for step in map.children("map_step") {
-                    if step.attr("map_entry_null") == "1" {
-                        removed.push(key.clone());
-                        break;
-                    }
-                    let type_source = step.attr("map_type_source");
-                    if !type_source.is_empty() {
-                        if entry.kind != type_source {
-                            if step.attr("map_final") == "1" {
-                                break;
-                            } else {
-                                continue;
+                let mut captures = Vec::new();
+                // $MAPLOOP stands for each item of a list, or of the field it names.
+                let loops = entry.fields.get(&foreach.to_lowercase()).filter(|value| !value.is_empty()).map_or(foreach, String::as_str);
+                let mut loops = loops.split(',').map(|item| item.trim().to_string()).collect::<Vec<_>>();
+                // Perl's split drops empty items at the end.
+                while !foreach.is_empty() && loops.last().is_some_and(String::is_empty) {
+                    loops.pop();
+                }
+                for item in &loops {
+                    let steps = map.children("map_step").cloned().map(|mut step| {
+                        if !item.is_empty() {
+                            step.attrs.values_mut().for_each(|value| *value = value.replace("$MAPLOOP", item));
+                        }
+                        // Field names are in lower case here, as Biber folds them.
+                        for name in ["map_field_source", "map_field_target", "map_field_set", "map_notfield"] {
+                            if let Some(value) = step.attrs.get_mut(name) {
+                                *value = value.to_lowercase();
                             }
                         }
-                        let target = step.attr("map_type_target");
-                        if !target.is_empty() {
-                            entry.kind = target.into();
+                        step
+                    });
+                    for step in steps {
+                        if step.attr("map_entry_null") == "1" {
+                            removed.push(key.clone());
+                            break;
                         }
-                    }
-                    let source = step.attr("map_field_source");
-                    if !source.is_empty() {
-                        let Some(value) = entry.fields.get(source).cloned() else {
-                            if step.attr("map_final") == "1" {
-                                break;
-                            } else {
-                                continue;
-                            }
-                        };
-                        last_field = source.into();
-                        last_value = value.clone();
-                        let mut transformed = value.clone();
-                        let pattern = if !step.attr("map_matchi").is_empty() {
-                            step.attr("map_matchi")
-                        } else {
-                            step.attr("map_match")
-                        };
-                        let negated = if step.attr("map_notmatchi").is_empty() {
-                            step.attr("map_notmatch")
-                        } else {
-                            step.attr("map_notmatchi")
-                        };
-                        if !pattern.is_empty() || !negated.is_empty() {
-                            let pattern = if !pattern.is_empty() {
-                                pattern
-                            } else {
-                                negated
-                            };
-                            let replacement = step
-                                .attrs
-                                .contains_key("map_replace")
-                                .then(|| step.attr("map_replace"));
-                            match bibliography_icu::regex(
-                                pattern,
-                                &value,
-                                !step.attr("map_matchi").is_empty()
-                                    || !step.attr("map_notmatchi").is_empty(),
-                                replacement,
-                            ) {
-                                Ok((matches, replaced)) => {
-                                    if if negated.is_empty() {
-                                        !matches
-                                    } else {
-                                        matches
-                                    } {
-                                        if step.attr("map_final") == "1" {
-                                            break;
-                                        } else {
-                                            continue;
-                                        }
-                                    }
-                                    if let Some(replaced) = replaced {
-                                        transformed = replaced;
-                                    }
-                                }
-                                Err(error) => {
-                                    let message=format!("Unsupported bibliography sourcemap regex '{pattern}': {error}");
-                                    if !warnings.contains(&message) {
-                                        warnings.push(message);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        if step.attr("map_lowercase") == "1" {
-                            transformed = transformed.to_lowercase();
-                        }
-                        if step.attr("map_uppercase") == "1" {
-                            transformed = transformed.to_uppercase();
-                        }
-                        let target = step.attr("map_field_target");
-                        if !target.is_empty() {
-                            if overwrite || !entry.fields.contains_key(target) {
-                                entry.fields.insert(target.into(), transformed);
-                                entry.fields.remove(source);
-                            }
-                        } else if transformed != value {
-                            entry.fields.insert(source.into(), transformed);
-                        }
-                    }
-                    let target = step.attr("map_field_set");
-                    if !target.is_empty() {
-                        if step.attr("map_null") == "1" {
-                            entry.fields.remove(target);
+                        if step.attrs.contains_key("map_entrytarget") {
+                            warn_once(
+                                warnings,
+                                "Bibliography sourcemap attribute 'map_entrytarget' is not yet implemented".into(),
+                            );
                             continue;
                         }
-                        let value = if step.attr("map_origfieldval") == "1" {
-                            last_value.clone()
-                        } else if step.attr("map_origfield") == "1" {
-                            last_field.clone()
-                        } else if step.attr("map_origentrytype") == "1" {
-                            original_type.clone()
-                        } else {
-                            step.attr("map_field_value").to_string()
-                        };
-                        if step.attr("map_append") == "1" {
-                            entry
-                                .fields
-                                .entry(target.into())
-                                .or_default()
-                                .push_str(&value);
-                        } else if overwrite || !entry.fields.contains_key(target) {
-                            entry.fields.insert(target.into(), value);
+                        let type_source = step.attr("map_type_source");
+                        if !type_source.is_empty() {
+                            if entry.kind != type_source {
+                                if step.attr("map_final") == "1" {
+                                    break;
+                                } else {
+                                    continue;
+                                }
+                            }
+                            let target = step.attr("map_type_target");
+                            if !target.is_empty() {
+                                entry.kind = target.into();
+                            }
                         }
-                    }
-                    for attribute in step.attrs.keys() {
-                        if ![
-                            "map_entry_null",
-                            "map_type_source",
-                            "map_type_target",
-                            "map_field_source",
-                            "map_field_target",
-                            "map_match",
-                            "map_matchi",
-                            "map_notmatch",
-                            "map_notmatchi",
-                            "map_replace",
-                            "map_final",
-                            "map_lowercase",
-                            "map_uppercase",
-                            "map_field_set",
-                            "map_null",
-                            "map_origfieldval",
-                            "map_origfield",
-                            "map_origentrytype",
-                            "map_field_value",
-                            "map_append",
-                        ]
-                        .contains(&attribute.as_str())
+                        let absent = step.attr("map_notfield");
+                        if !absent.is_empty() && entry.fields.contains_key(absent)
+                            || [
+                                ("map_entrykey_citedornocited", cited || nocited),
+                                ("map_entrykey_cited", cited),
+                                ("map_entrykey_nocited", !cited && (nocited || all_nocited)),
+                                ("map_entrykey_allnocited", all_nocited),
+                                ("map_entrykey_starnocited", !(all_nocited && (cited || nocited))),
+                            ]
+                            .into_iter()
+                            .any(|(guard, holds)| step.attr(guard) == "1" && !holds)
                         {
-                            let message=format!("Bibliography sourcemap attribute '{attribute}' is not yet implemented");
-                            if !warnings.contains(&message) {
-                                warnings.push(message);
+                            if step.attr("map_final") == "1" {
+                                break;
+                            } else {
+                                continue;
+                            }
+                        }
+                        if !absent.is_empty() {
+                            last_field.clear();
+                            last_value.clear();
+                        }
+                        let source = step.attr("map_field_source");
+                        if !source.is_empty() {
+                            // The key can be read and matched, but not changed.
+                            let entrykey = source == "entrykey";
+                            let value = if entrykey { Some(key) } else { entry.fields.get(source) };
+                            let Some(value) = value.cloned() else {
+                                if step.attr("map_final") == "1" {
+                                    break;
+                                } else {
+                                    continue;
+                                }
+                            };
+                            last_field = source.into();
+                            last_value = value.clone();
+                            let mut transformed = value.clone();
+                            let pattern = if !step.attr("map_matchi").is_empty() {
+                                step.attr("map_matchi")
+                            } else {
+                                step.attr("map_match")
+                            };
+                            let negated = if step.attr("map_notmatchi").is_empty() {
+                                step.attr("map_notmatch")
+                            } else {
+                                step.attr("map_notmatchi")
+                            };
+                            if !pattern.is_empty() || !negated.is_empty() {
+                                let pattern = if !pattern.is_empty() {
+                                    pattern
+                                } else {
+                                    negated
+                                };
+                                let replacement = step
+                                    .attrs
+                                    .contains_key("map_replace")
+                                    .then(|| step.attr("map_replace"));
+                                if entrykey && replacement.is_some() {
+                                    continue;
+                                }
+                                let insensitive = !step.attr("map_matchi").is_empty()
+                                    || !step.attr("map_notmatchi").is_empty();
+                                let result = if replacement.is_some() {
+                                    bibliography_icu::regex(pattern, &value, insensitive, replacement)
+                                } else {
+                                    let pattern = with_captures(pattern, usize::MAX, &captures);
+                                    if pattern.is_empty() {
+                                        // Biber lets a pattern pass that its captures left empty.
+                                        captures = vec!["0".into()];
+                                        Ok((negated.is_empty(), None))
+                                    } else {
+                                        bibliography_icu::captures(&pattern, &value, insensitive).map(|found| {
+                                            let matches = !found.is_empty();
+                                            // Perl's failed match leaves nothing, and a
+                                            // negated one that holds leaves 1.
+                                            captures = match (negated.is_empty(), matches) {
+                                                (false, false) => vec!["1".into()],
+                                                (false, true) => Vec::new(),
+                                                _ => found,
+                                            };
+                                            (matches, None)
+                                        })
+                                    }
+                                };
+                                match result {
+                                    Ok((matches, replaced)) => {
+                                        if if negated.is_empty() {
+                                            !matches
+                                        } else {
+                                            matches
+                                        } {
+                                            if step.attr("map_final") == "1" {
+                                                break;
+                                            } else {
+                                                continue;
+                                            }
+                                        }
+                                        if let Some(replaced) = replaced {
+                                            transformed = replaced;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        let message=format!("Unsupported bibliography sourcemap regex '{pattern}': {error}");
+                                        if !warnings.contains(&message) {
+                                            warnings.push(message);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            if step.attr("map_lowercase") == "1" {
+                                transformed = transformed.to_lowercase();
+                            }
+                            if step.attr("map_uppercase") == "1" {
+                                transformed = transformed.to_uppercase();
+                            }
+                            let target = step.attr("map_field_target");
+                            if entrykey {
+                                if !target.is_empty() {
+                                    continue;
+                                }
+                            } else if !target.is_empty() {
+                                if overwrite || !entry.fields.contains_key(target) {
+                                    entry.fields.insert(target.into(), transformed);
+                                    entry.fields.remove(source);
+                                }
+                            } else if transformed != value {
+                                entry.fields.insert(source.into(), transformed);
+                            }
+                        }
+                        let target = step.attr("map_field_set");
+                        if !target.is_empty() {
+                            if step.attr("map_null") == "1" {
+                                entry.fields.remove(target);
+                                continue;
+                            }
+                            if !overwrite && entry.fields.contains_key(target) {
+                                if step.attr("map_final") == "1" {
+                                    break;
+                                } else {
+                                    continue;
+                                }
+                            }
+                            let value = if step.attr("map_origfieldval") == "1" {
+                                last_value.clone()
+                            } else if step.attr("map_origfield") == "1" {
+                                last_field.clone()
+                            } else if step.attr("map_origentrytype") == "1" {
+                                original_type.clone()
+                            } else {
+                                with_captures(step.attr("map_field_value"), 1, &captures)
+                            };
+                            if value.is_empty()
+                                && (step.attr("map_origfieldval") == "1" || step.attr("map_origfield") == "1")
+                            {
+                                continue;
+                            }
+                            if step.attr("map_append") == "1" {
+                                entry
+                                    .fields
+                                    .entry(target.into())
+                                    .or_default()
+                                    .push_str(&value);
+                            } else {
+                                entry.fields.insert(target.into(), value);
+                            }
+                        }
+                        for attribute in step.attrs.keys() {
+                            if ![
+                                "map_entry_null",
+                                "map_type_source",
+                                "map_type_target",
+                                "map_field_source",
+                                "map_notfield",
+                                "map_entrykey_citedornocited",
+                                "map_entrykey_cited",
+                                "map_entrykey_nocited",
+                                "map_entrykey_allnocited",
+                                "map_entrykey_starnocited",
+                                "map_field_target",
+                                "map_match",
+                                "map_matchi",
+                                "map_notmatch",
+                                "map_notmatchi",
+                                "map_replace",
+                                "map_final",
+                                "map_lowercase",
+                                "map_uppercase",
+                                "map_field_set",
+                                "map_null",
+                                "map_origfieldval",
+                                "map_origfield",
+                                "map_origentrytype",
+                                "map_field_value",
+                                "map_append",
+                            ]
+                            .contains(&attribute.as_str())
+                            {
+                                let message=format!("Bibliography sourcemap attribute '{attribute}' is not yet implemented");
+                                if !warnings.contains(&message) {
+                                    warnings.push(message);
+                                }
                             }
                         }
                     }

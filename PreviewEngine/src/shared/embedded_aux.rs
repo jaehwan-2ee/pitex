@@ -964,8 +964,8 @@ fn prepare_from_controls_uncached(
                         if let (Some(open), Some(close)) = (block.find('{'), block.find('}')) {
                             block.replace_range(open + 1..close, &list.name);
                         }
-                        if list.kind == "shorthand" {
-                            block = block.replacen("\\datalist[entry]", "\\datalist[shorthand]", 1);
+                        if list.shorthands() {
+                            block = block.replacen("\\datalist[entry]", &format!("\\datalist[{}]", list.kind), 1);
                         }
                         blocks.push(block);
                     }
@@ -1001,9 +1001,14 @@ struct Entry {
 }
 struct BibParser<'a> {
     s: &'a str,
+    /// Biber takes the last of two equal fields, BibTeX the first.
+    biber: bool,
     i: usize,
     strings: BTreeMap<String, String>,
     warnings: Vec<String>,
+    /// Strings nothing defines, with the key of the entry that names them.
+    undefined: Vec<(String, String)>,
+    entry: String,
     preamble: String,
 }
 impl<'a> BibParser<'a> {
@@ -1066,12 +1071,14 @@ impl<'a> BibParser<'a> {
                 }
             } else {
                 let token = self.token();
-                output.push_str(
-                    self.strings
-                        .get(&token.to_lowercase())
-                        .map(String::as_str)
-                        .unwrap_or(&token),
-                );
+                if token.starts_with(|c: char| c.is_ascii_digit()) {
+                    // A number, or a slip such as 2020-05: no string name starts with a digit.
+                    output.push_str(&token);
+                } else if let Some(value) = self.strings.get(&token.to_lowercase()) {
+                    output.push_str(value);
+                } else if !token.is_empty() {
+                    self.undefined.push((self.entry.clone(), token));
+                }
             }
             self.skip();
             if self.s.as_bytes().get(self.i) != Some(&b'#') {
@@ -1105,6 +1112,7 @@ impl<'a> BibParser<'a> {
             };
             self.i += p + 1;
             let kind = self.token().to_lowercase();
+            self.entry.clear();
             self.skip();
             let Some(open) = self.s.as_bytes().get(self.i).copied() else {
                 break;
@@ -1145,6 +1153,7 @@ impl<'a> BibParser<'a> {
                 continue;
             }
             let key = self.key(close);
+            self.entry = key.clone();
             self.skip();
             if self.s.as_bytes().get(self.i) == Some(&b',') {
                 self.i += 1;
@@ -1179,7 +1188,9 @@ impl<'a> BibParser<'a> {
                 }
                 self.i += 1;
                 let v = self.value();
-                fields.insert(name, v);
+                if self.biber || !fields.contains_key(&name) {
+                    fields.insert(name, v);
+                }
             }
             entries.push(Entry { kind, key, fields });
         }
@@ -1188,13 +1199,14 @@ impl<'a> BibParser<'a> {
 }
 #[cfg(test)]
 fn parse_bib(s: &str) -> (Vec<Entry>, Vec<String>) {
-    let (entries, warnings, _) = parse_bib_with_macros(s, &BTreeMap::new());
+    let (entries, warnings, _, _) = parse_bib_with_macros(s, &BTreeMap::new(), false);
     (entries, warnings)
 }
 fn parse_bib_with_macros(
     s: &str,
     style_macros: &BTreeMap<String, String>,
-) -> (Vec<Entry>, Vec<String>, String) {
+    biber: bool,
+) -> (Vec<Entry>, Vec<String>, Vec<(String, String)>, String) {
     let months = [
         "January",
         "February",
@@ -1216,13 +1228,16 @@ fn parse_bib_with_macros(
     strings.extend(style_macros.clone());
     let mut parser = BibParser {
         s,
+        biber,
         i: 0,
         strings,
         warnings: Vec::new(),
+        undefined: Vec::new(),
+        entry: String::new(),
         preamble: String::new(),
     };
     let entries = parser.parse();
-    (entries, parser.warnings, parser.preamble)
+    (entries, parser.warnings, parser.undefined, parser.preamble)
 }
 /// biblatex's name lists.
 const NAME_FIELDS: [&str; 19] = [
@@ -1672,7 +1687,7 @@ fn bibliography(
         // Latin encoding in bibencoding.
         database = database.chars().map(|c| raw_byte(c).map_or(c, char::from)).collect();
     }
-    let (parsed, warnings, preamble) = parse_bib_with_macros(&database, &style_macros);
+    let (parsed, warnings, undefined, preamble) = parse_bib_with_macros(&database, &style_macros, biblatex);
     result.warnings.extend(warnings);
     // BibTeX matches keys without regard to case, Biber exactly. Both keep
     // the first entry of a repeated key.
@@ -1689,7 +1704,7 @@ fn bibliography(
             slot.insert(entry);
         }
     }
-    if let Some((document, _)) = control {
+    if let Some((document, list)) = control {
         if bibliography_control::writes_utf8(document) {
             for entry in all.values_mut() {
                 for (name, value) in &mut entry.fields {
@@ -1699,7 +1714,7 @@ fn bibliography(
                 }
             }
         }
-        bibliography_control::sourcemap(&mut all, document, &mut result.warnings);
+        bibliography_control::sourcemap(&mut all, document, &list.section, &mut result.warnings);
     }
     if biblatex {
         for entry in all.values_mut() {
@@ -1808,7 +1823,32 @@ fn bibliography(
             }
         }
     }
-    if !biblatex {
+    if biblatex {
+        let mut parents = Vec::new();
+        for (field_name, option) in [("crossref", "mincrossrefs"), ("xref", "minxrefs")] {
+            let mut counts = Vec::<(&str, usize)>::new();
+            for entry in cited.iter().filter_map(|key| all.get(key)) {
+                let parent = field(entry, field_name);
+                let parent = aliases.get(parent).map_or(parent, String::as_str);
+                match counts.iter_mut().find(|(key, _)| *key == parent) {
+                    Some((_, count)) => *count += 1,
+                    None if all.contains_key(parent) => counts.push((parent, 1)),
+                    None => {}
+                }
+            }
+            let minimum = match control {
+                Some((document, _)) => bibliography_control::minimum_references(document, option),
+                None => option_value(source, option).and_then(|value| value.parse().ok()),
+            }
+            .unwrap_or(2);
+            parents.extend(counts.into_iter().filter(|(_, count)| *count >= minimum).map(|(key, _)| key.to_string()));
+        }
+        for parent in parents {
+            if seen.insert(parent.clone()) {
+                cited.push(parent);
+            }
+        }
+    } else {
         let mut referenced = BTreeMap::<String, (String, usize)>::new();
         for key in &cited {
             if let Some(entry) = all.get(&lookup(key)) {
@@ -1854,11 +1894,27 @@ fn bibliography(
                     *parent = spelled.clone();
                 }
             }
+            if biblatex && e.kind == "set" {
+                result.warnings.push(format!(
+                    "Bibliography set '{}' is shown without its members; the preview does not support @set yet",
+                    e.key
+                ));
+            }
             entries.push(e);
         } else {
             result
                 .warnings
                 .push(format!("Citation '{key}' has no bibliography entry"));
+        }
+    }
+    // Biber names every undefined string of a database, BibTeX those it reads:
+    // of the listed entries, and outside entries.
+    for (key, name) in undefined {
+        let warning = format!("Undefined BibTeX string '{name}'");
+        if (biblatex || key.is_empty() || entries.iter().any(|entry| lookup(&entry.key) == lookup(&key)))
+            && !result.warnings.contains(&warning)
+        {
+            result.warnings.push(warning);
         }
     }
     let empty = bibliography_control::Xml::default();
@@ -1869,7 +1925,7 @@ fn bibliography(
         BTreeMap::new()
     };
     if let Some((_, list)) = control {
-        if list.kind == "shorthand" {
+        if list.shorthands() {
             entries.retain(|entry| !field(entry, "shorthand").is_empty());
         }
     }
@@ -4680,6 +4736,200 @@ mod tests {
         assert!(bbl.contains(r"\field{title}{Deep Things}"), "{bbl}");
         assert!(!bbl.contains(r"\field{note}"), "{bbl}");
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn a_final_sort_value_stands_for_every_later_column() {
+        let template = r#"<bcf:sortingtemplate name="keyed"><bcf:sort order="1"><bcf:sortitem order="1">presort</bcf:sortitem></bcf:sort><bcf:sort order="2" final="1"><bcf:sortitem order="1">sortkey</bcf:sortitem></bcf:sort><bcf:sort order="3" sort_direction="descending"><bcf:sortitem order="1">author</bcf:sortitem></bcf:sort><bcf:sort order="4"><bcf:sortitem order="1">year</bcf:sortitem></bcf:sort></bcf:sortingtemplate>"#;
+        let (bbl, _) = biber(&[("sorting", "keyed")], template, "@article{a, author={Adams, Ann}, title={One}, year=2020}
+            @article{b, author={Zimmer, Zoe}, title={Two}, sortkey={Baker}, year=2020}
+            @article{b2, author={Baker}, title={Two}, year=2019}
+            @article{c, author={Clark, Cid}, title={Three}, year=2020}
+            @article{p, author={Clark, Cid}, title={Four}, year=2020, sortkey={Aa}, presort={zz}}");
+        // "Baker" is no year, so it follows the years of an equal author.
+        assert_eq!(entry_keys(&bbl), ["c", "b2", "b", "a", "p"]);
+    }
+
+    fn biber_section(options: &str, citekeys: &str, lists: &str, bib: &str) -> Prepared {
+        let bcf = format!(
+            r#"<bcf:controlfile>{options}<bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata><bcf:section number="0">{citekeys}</bcf:section>{lists}</bcf:controlfile>"#
+        );
+        prepare_from_controls("main.tex", |path| match path {
+            "main.bcf" => Some(bcf.clone()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn biber_adds_parents_that_enough_cited_children_name() {
+        let cite = |keys: &[&str]| {
+            keys.iter()
+                .enumerate()
+                .map(|(order, key)| format!(r#"<bcf:citekey order="{order}">{key}</bcf:citekey>"#))
+                .collect::<String>()
+        };
+        let options = |crossrefs: usize, xrefs: usize| {
+            format!(
+                r#"<bcf:options component="biber" type="global"><bcf:option type="singlevalued"><bcf:key>mincrossrefs</bcf:key><bcf:value>{crossrefs}</bcf:value></bcf:option><bcf:option type="singlevalued"><bcf:key>minxrefs</bcf:key><bcf:value>{xrefs}</bcf:value></bcf:option></bcf:options>"#
+            )
+        };
+        let bib = "@inproceedings{p, title={P}, crossref={v}} @inproceedings{q, title={Q}, crossref={v}} @inproceedings{r, title={R}, crossref={v}}
+            @inbook{x, title={X}, xref={w}} @inbook{y, title={Y}, xref={w}} @inbook{z, title={Z}, xref={missing}}
+            @proceedings{v, title={Volume}, year=2007} @book{w, title={Work}, year=2008}";
+        let cited = |options: &str, keys: &[&str]| {
+            let bbl = biber_section(options, &cite(keys), "", bib).files["main.bbl"].clone();
+            let mut keys = bbl
+                .split("\\entry{")
+                .skip(1)
+                .map(|entry| entry.split('}').next().unwrap().to_string())
+                .collect::<Vec<_>>();
+            keys.sort();
+            (keys.concat(), bbl)
+        };
+        let (keys, bbl) = cited("", &["p", "q", "x", "y", "z"]);
+        assert_eq!(keys, "pqvwxyz");
+        assert!(bbl.contains("\\field{booktitle}{Volume}"), "{bbl}");
+        // Only cited children count, each once, and no parent comes twice.
+        assert_eq!(cited("", &["p", "p", "x"]).0, "px");
+        assert_eq!(cited("", &["v", "p", "q"]).0, "pqv");
+        assert_eq!(cited(&options(3, 1), &["p", "q", "x"]).0, "pqwx");
+        assert_eq!(cited(&options(3, 3), &["p", "q", "r", "x", "y"]).0, "pqrvxy");
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn sourcemap_captures_and_the_entry_key_reach_later_steps() {
+        let maps = |maps: &str| format!(r#"<bcf:sourcemap><bcf:maps datatype="bibtex">{maps}</bcf:maps></bcf:sourcemap>"#);
+        let bib = "@article{a, author={Doe, Ann}, title={Alpha}, year={in press}} @article{b, author={Doe, Ann}, title={Beta}, year=2020}";
+        let (bbl, warnings) = biber(&[], &maps(r#"<bcf:map map_overwrite="1"><bcf:map_step map_field_source="year" map_match="[a-z]" map_final="1"/><bcf:map_step map_field_source="year" map_match="(\w+) (\w+)" map_final="1"/><bcf:map_step map_field_set="addendum" map_field_value="$2, $1$3"/><bcf:map_step map_field_set="year" map_null="1"/></bcf:map>
+            <bcf:map><bcf:map_step map_field_set="titleaddon" map_field_value="[$1]"/></bcf:map>
+            <bcf:map><bcf:map_step map_field_source="entrykey" map_match="^(a)$" map_final="1"/><bcf:map_step map_field_set="note" map_field_value="starred $1"/><bcf:map_step map_field_source="entrykey" map_match="a" map_replace="z"/><bcf:map_step map_field_source="entrykey" map_field_target="usera"/></bcf:map>"#), bib);
+        let (a, b) = (entry_text(&bbl, "a"), entry_text(&bbl, "b"));
+        assert!(a.contains(r"\field{addendum}{press, in}"), "{a}");
+        assert!(a.contains(r"\field{note}{starred a}"), "{a}");
+        // Another map does not see the captures, and the key cannot be changed.
+        assert!(a.contains(r"\field{titleaddon}{[]}"), "{a}");
+        assert!(!a.contains("usera"), "{a}");
+        assert!(!b.contains("addendum") && !b.contains("starred"), "{b}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn sourcemap_guards_stop_the_steps_they_guard() {
+        let maps = |maps: &str| format!(r#"<bcf:sourcemap><bcf:maps datatype="bibtex">{maps}</bcf:maps></bcf:sourcemap>"#);
+        let bib = "@inproceedings{a, author={Doe, Ann}, editor={Miller, Max}, title={A}} @inproceedings{b, author={Doe, Ann}, title={B}}";
+        let (bbl, warnings) = biber(&[], &maps(r#"<bcf:map><bcf:map_step map_notfield="editor" map_final="1"/><bcf:map_step map_type_source="inproceedings" map_type_target="article"/></bcf:map>
+            <bcf:map><bcf:map_step map_notfield="editor" map_field_set="usera" map_field_value="no editor"/><bcf:map_step map_field_set="userb" map_field_value="all"/></bcf:map>
+            <bcf:map><bcf:map_step map_entrykey_cited="1" map_final="1"/><bcf:map_step map_field_set="note" map_field_value="cited"/></bcf:map>
+            <bcf:map><bcf:map_step map_entrykey_nocited="1" map_final="1"/><bcf:map_step map_field_set="addendum" map_field_value="nocited"/></bcf:map>
+            <bcf:map refsection="1"><bcf:map_step map_field_set="note" map_field_value="section"/></bcf:map>
+            <bcf:map><bcf:per_datasource>other.bib</bcf:per_datasource><bcf:map_step map_field_set="note" map_field_value="other"/></bcf:map>
+            <bcf:map><bcf:per_datasource>refs.bib</bcf:per_datasource><bcf:map_step map_field_set="userc" map_field_value="refs"/></bcf:map>"#), bib);
+        assert!(bbl.contains(r"\entry{a}{inproceedings}"), "{bbl}");
+        assert!(bbl.contains(r"\entry{b}{article}"), "{bbl}");
+        assert!(!entry_text(&bbl, "a").contains("no editor"), "{bbl}");
+        assert!(entry_text(&bbl, "b").contains(r"\field{usera}{no editor}"), "{bbl}");
+        for text in ["{userb}{all}", "{addendum}{nocited}", "{userc}{refs}"] {
+            assert_eq!(bbl.matches(text).count(), 2, "{text} in {bbl}");
+        }
+        assert!(!bbl.contains(r"\field{note}"), "{bbl}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let (bbl, warnings) = biber(&[], &(maps(r#"<bcf:map map_foreach="names"><bcf:map_step map_field_set="$MAPLOOP" map_field_value="loop"/></bcf:map>
+            <bcf:map><bcf:map_step map_entrytarget="other" map_field_set="note" map_field_value="target"/></bcf:map>"#)
+            + r#"<bcf:datafieldset name="names"><bcf:member field="usera"/></bcf:datafieldset>"#), bib);
+        assert!(!bbl.contains("loop") && !bbl.contains("target"), "{bbl}");
+        for name in ["map_foreach", "map_entrytarget"] {
+            assert!(warnings.iter().any(|warning| warning.contains(name)), "{name} in {warnings:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn sourcemap_loops_and_fields_that_exist() {
+        let bib = "@article{a, author={Doe, Ann}, title={A & B}, note={C & D}, keywords={ai}, usera={note, title, }, userd={}} @article{b, author={Doe, Ann}, title={B}}";
+        let (bbl, warnings) = biber(&[], r#"<bcf:sourcemap><bcf:maps datatype="bibtex">
+            <bcf:map map_overwrite="1" map_foreach="TITLE, note,"><bcf:map_step map_field_source="$MAPLOOP" map_match="&amp;" map_replace="and"/></bcf:map>
+            <bcf:map map_foreach="usera"><bcf:map_step map_field_set="userb" map_field_value="$MAPLOOP"/><bcf:map_step map_field_set="user$MAPLOOP" map_field_value="x"/></bcf:map>
+            <bcf:map map_foreach="userd"><bcf:map_step map_field_set="usere" map_field_value="$MAPLOOP"/></bcf:map>
+            <bcf:map><bcf:map_step map_field_set="keywords" map_field_value=",own" map_append="1"/><bcf:map_step map_field_set="userc" map_field_value="on"/></bcf:map>
+            <bcf:map><bcf:map_step map_field_set="note" map_field_value="new" map_final="1"/><bcf:map_step map_field_set="addendum" map_field_value="reached"/></bcf:map>
+        </bcf:maps></bcf:sourcemap>"#, bib);
+        let (a, b) = (entry_text(&bbl, "a"), entry_text(&bbl, "b"));
+        for text in ["{title}{A and B}", "{note}{C and D}", "{userb}{note}", "{usere}{userd}", "{userc}{on}"] {
+            assert!(a.contains(text), "{text} in {a}");
+        }
+        assert!(!bbl.contains("MAPLOOP") && !a.contains("own") && !a.contains("reached"), "{a}");
+        assert!(b.contains("own") && b.contains("{note}{new}") && b.contains("{addendum}{reached}"), "{b}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn undefined_bib_strings_are_empty() {
+        let macros = BTreeMap::from([("acmcs".to_string(), "Surveys".to_string())]);
+        let bib = r#"@article{a, month=July, journal=physrev, note="A" # unknown # 42, year=2020, volume=ACMCS, title={July}, number=jul, publisher=July, date=2020-05}"#;
+        let (entries, _, undefined, _) = parse_bib_with_macros(bib, &macros, false);
+        for (name, value) in [("month", ""), ("journal", ""), ("note", "A42"), ("year", "2020"), ("volume", "Surveys"), ("title", "July"), ("number", "July"), ("publisher", ""), ("date", "2020-05")] {
+            assert_eq!(field(&entries[0], name), value, "{name}");
+        }
+        assert_eq!(undefined, ["July", "physrev", "unknown", "July"].map(|name| ("a".to_string(), name.to_string())));
+        // BibTeX reads no string of an entry that is not cited; Biber does.
+        let bib = "@article{a, title={A}, month=sept, note=} @article{b, title={B}, month=uncited}";
+        let data = BTreeMap::from([
+            ("main.aux", r"\citation{A}\bibdata{refs}\bibstyle{keys}"),
+            ("refs.bib", bib),
+            ("keys.bst", KEYS_BST),
+        ]);
+        let p = prepare_from_controls("main.tex", |path| data.get(path).map(|s| s.to_string()));
+        assert_eq!(p.warnings, ["Undefined BibTeX string 'sept'"]);
+        let p = biber_section("", "<bcf:citekey>a</bcf:citekey>", "", bib);
+        assert_eq!(p.warnings, ["Undefined BibTeX string 'sept'", "Undefined BibTeX string 'uncited'"]);
+    }
+
+    #[test]
+    fn a_repeated_field_is_the_first_for_bibtex_and_the_last_for_biber() {
+        let bib = "@article{a, title={First}, Title={Second}}";
+        let data = BTreeMap::from([
+            ("main.aux", r"\citation{a}\bibdata{refs}\bibstyle{keys}"),
+            ("refs.bib", bib),
+            ("keys.bst", KEYS_BST),
+        ]);
+        let p = prepare_from_controls("main.tex", |path| data.get(path).map(|s| s.to_string()));
+        assert_eq!(p.files["main.bbl"], "a First\n");
+        let p = biber_section("", "<bcf:citekey>a</bcf:citekey>", "", bib);
+        assert!(p.files["main.bbl"].contains("\\field{title}{Second}"), "{}", p.files["main.bbl"]);
+    }
+
+    #[test]
+    fn a_cited_set_is_reported() {
+        let bib = "@article{a, title={A}} @article{c, title={C}} @set{s, entryset={a,c}}";
+        let warnings = |key: &str| biber_section("", &format!("<bcf:citekey>{key}</bcf:citekey>"), "", bib).warnings;
+        assert!(warnings("s").iter().any(|warning| warning.contains("set 's'")), "{:?}", warnings("s"));
+        assert!(warnings("a").is_empty(), "{:?}", warnings("a"));
+    }
+
+    #[test]
+    fn the_shorthand_list_holds_only_entries_with_a_shorthand() {
+        let bib = "@article{a, title={A}, shorthand={SH}} @article{c, title={C}}";
+        let list = |kind: &str, name: &str| {
+            format!(r#"<bcf:datalist section="0" name="{name}/global//global/global" type="{kind}" sortingtemplatename="nty"/>"#)
+        };
+        let lists = list("list", "shorthand:shorthand") + &list("shorthand", "old") + &list("entry", "nty");
+        let p = biber_section("", r#"<bcf:citekey order="1">a</bcf:citekey><bcf:citekey order="2">c</bcf:citekey>"#, &lists, bib);
+        let blocks = p.files["main.bbl"].split("\\datalist[").skip(1).collect::<Vec<_>>();
+        assert_eq!(blocks.len(), 3);
+        for (block, start, entries) in [
+            (blocks[0], "list]{shorthand:shorthand/global//global/global}", 1),
+            (blocks[1], "shorthand]{old/global//global/global}", 1),
+            (blocks[2], "entry]{nty/global//global/global}", 2),
+        ] {
+            assert!(block.starts_with(start), "{block}");
+            assert!(block.contains("\\entry{a}"), "{block}");
+            assert_eq!(block.matches("\\entry{").count(), entries, "{block}");
+        }
     }
 
     #[test]

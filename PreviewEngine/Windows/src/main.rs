@@ -21,8 +21,10 @@ const PASS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Nothing in a project has this name; no leading dot, `openout_any=p` refuses it.
 const BIBLIOGRAPHY_JOB: &str = "pitex-bibliography";
 const MAX_PASSES: u8 = 3;
+/// What a pass makes for the reader; the next pass starts from the rest.
+const FINISHED: [&str; 3] = ["pdf", "synctex", "synctex.gz"];
 // An update lets the running generation finish and publish unless it has
-// already taken this many times the last finished generation's time.
+// one pass that has taken this many times the last finished generation's time.
 const SUPERSEDE_FACTOR: u32 = 3;
 // The generation time assumed before one has succeeded, so the first and
 // slowest compile is not given up at the next keystroke.
@@ -121,18 +123,32 @@ fn remove_file_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Removes the BibTeX databases and styles an earlier generation's TeX wrote.
-fn remove_written_databases(directory: &Path) -> io::Result<()> {
+/// Removes the TeX inputs and the BibTeX databases and styles an earlier
+/// generation's TeX wrote.
+fn remove_written_inputs(directory: &Path) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
         if entry.file_type()?.is_dir() {
-            remove_written_databases(&path)?;
-        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib") || e.eq_ignore_ascii_case("bst")) {
+            remove_written_inputs(&path)?;
+        } else if path.extension().is_some_and(|e| ["tex", "bib", "bst"].iter().any(|written| e.eq_ignore_ascii_case(written))) {
             remove_file_if_present(&path)?;
         }
     }
     Ok(())
+}
+
+/// The `.tex` files TeX wrote under `directory`, by their path below it with `/`.
+fn written_inputs(directory: &Path, below: &str, found: &mut BTreeMap<String, Vec<u8>>) {
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let name = format!("{below}{}", entry.file_name().to_string_lossy());
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            written_inputs(&path, &format!("{name}/"), found);
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) {
+            found.insert(name, fs::read(&path).unwrap_or_default());
+        }
+    }
 }
 
 fn canonical(path: &Path) -> io::Result<PathBuf> {
@@ -290,6 +306,10 @@ struct Running {
     /// The TeX pass this run is, or precedes when it is the bibliography tool.
     pass: u8,
     bibliography: bool,
+    /// The contents lists as this run found them.
+    lists: [Vec<u8>; 3],
+    /// The `.tex` files the paper wrote before this run.
+    inputs: BTreeMap<String, Vec<u8>>,
     started: Instant,
     total_started: Instant,
 }
@@ -321,6 +341,10 @@ struct Session {
     warm_start: bool,
     /// How long the last successful generation took, from its first pass.
     last_duration: Option<Duration>,
+    /// The pages of the pass set aside, and of a restored one: the log of the
+    /// fatal pass after it does not tell.
+    finished_pages: usize,
+    restored_pages: Option<usize>,
 }
 
 impl Session {
@@ -331,6 +355,8 @@ impl Session {
             warm: None,
             warm_start: false,
             last_duration: None,
+            finished_pages: 0,
+            restored_pages: None,
             cfg,
             overrides: BTreeMap::new(),
             materialized: HashMap::new(),
@@ -439,9 +465,11 @@ impl Session {
     /// output directory can be reset or sources can be changed. A run that
     /// is on time finishes and publishes first; one far over the last
     /// generation's time is likely stuck, so a newer generation replaces it.
+    /// Each pass is timed by itself: a document with an error is redone cold in
+    /// several passes, and typing on must not keep it from ever publishing.
     fn cancel_if_superseded(&mut self) {
         let Some(run) = &self.running else { return };
-        if superseded(run.total_started.elapsed(), self.last_duration) {
+        if superseded(run.started.elapsed(), self.last_duration) {
             self.running = None;
         }
     }
@@ -622,9 +650,9 @@ impl Session {
                 remove_file_if_present(&self.artifact(extension))?;
             }
             fs::create_dir_all(&self.build)?;
-            // TeX writes the databases it still needs again; one the paper no
-            // longer writes must not hide the project's.
-            remove_written_databases(&self.build)?;
+            // TeX writes the inputs and databases it still needs again; one the
+            // paper no longer writes must not be read or hide the project's.
+            remove_written_inputs(&self.build)?;
             self.mirror_build_directories()
         } else {
             self.clear_build()
@@ -706,6 +734,8 @@ impl Session {
             generation,
             pass,
             bibliography,
+            lists: self.contents_lists(),
+            inputs: self.written_inputs(),
             started: Instant::now(),
             total_started,
         });
@@ -801,8 +831,37 @@ impl Session {
         self.spawn(command, generation, 2, true, total_started)
     }
 
-    fn collect_bibliography(&self) -> io::Result<()> {
+    /// Whether the bibliography tool failed because it could read none of the
+    /// paper's databases. Both tools stop at the first one they cannot open.
+    fn databases_missing(&self) -> bool {
+        let output = fs::read(self.build.join("bibliography-output.log")).unwrap_or_default();
+        let output = String::from_utf8_lossy(&output);
+        if output.contains("ERROR - Cannot find '") {
+            return !output.contains("Found BibTeX data source '");
+        }
+        if !output.contains("I couldn't open database file ") {
+            return false;
+        }
+        // BibTeX read the names before that one. Those REVTeX, biblatex and
+        // achemso write themselves hold settings and footnotes, no references.
+        let read = output.lines().filter(|line| line.starts_with("Database file #")).count();
+        let aux = self.bibliography_aux();
+        let aux = String::from_utf8_lossy(&aux);
+        let names = aux.lines().find_map(|line| line.strip_prefix("\\bibdata{")).unwrap_or_default();
+        let stem = self.cfg.main.file_stem().unwrap().to_string_lossy();
+        let own = [format!("{stem}Notes"), format!("{stem}-blx"), format!("acs-{stem}")];
+        names.split(',').take(read).all(|name| own.iter().any(|own| own == name))
+    }
+
+    fn collect_bibliography(&self, succeeded: bool) -> io::Result<()> {
         let job = self.main_dir().join(BIBLIOGRAPHY_JOB);
+        // A paper sent with its `.bbl` and no database keeps that one. TeX
+        // reads it from the snapshot once none in `build` hides it.
+        let supplied = self.main_dir().join(self.artifact("bbl").file_name().unwrap());
+        if !succeeded && supplied.is_file() && self.databases_missing() {
+            remove_file_if_present(&job.with_extension("bbl"))?;
+            remove_file_if_present(&self.artifact("bbl"))?;
+        }
         for extension in ["bbl", "blg"] {
             match fs::rename(job.with_extension(extension), self.artifact(extension)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -813,6 +872,10 @@ impl Session {
     }
 
     fn start_pass(&mut self, generation: u64, pass: u8, total_started: Instant) -> io::Result<()> {
+        self.restored_pages = None;
+        if pass > 1 {
+            self.set_finished_aside()?;
+        }
         let capture = File::create(self.build.join("compiler-output.log"))?;
         let mut command = Command::new(self.engine());
         let main_name = self.cfg.main.file_name().unwrap();
@@ -838,6 +901,61 @@ impl Session {
         name.push(".");
         name.push(extension);
         self.build.join(name)
+    }
+
+    /// LaTeX does not say when these changed, so a pass that wrote them anew
+    /// has printed the old ones. A missing list prints like an empty one.
+    fn contents_lists(&self) -> [Vec<u8>; 3] {
+        ["toc", "lof", "lot"].map(|extension| fs::read(self.artifact(extension)).unwrap_or_default())
+    }
+
+    fn written_inputs(&self) -> BTreeMap<String, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        written_inputs(&self.build, "", &mut found);
+        found
+    }
+
+    /// Whether a pass wrote an input anew that its log does not show it read: the
+    /// paper may have looked for it earlier. TeX breaks long log lines,
+    /// inside a character too, and MiKTeX may write `\`.
+    fn missed_input(&self, before: &BTreeMap<String, Vec<u8>>) -> bool {
+        let mut log = fs::read(self.artifact("log")).unwrap_or_default();
+        log.retain(|byte| !b"\r\n".contains(byte));
+        let log = String::from_utf8_lossy(&log).replace('\\', "/");
+        self.written_inputs()
+            .iter()
+            .any(|(name, bytes)| before.get(name) != Some(bytes) && !log.contains(&format!("build/{name}")))
+    }
+
+    /// Keeps what a finished pass made while the next one runs, for a paper
+    /// whose `.aux` or `.toc` breaks that one.
+    fn set_finished_aside(&mut self) -> io::Result<()> {
+        self.finished_pages = page_count(&fs::read(self.artifact("pdf")).unwrap_or_default(), &self.log());
+        for extension in FINISHED {
+            let kept = self.finished(extension);
+            remove_file_if_present(&kept)?;
+            match fs::rename(self.artifact(extension), kept) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_finished(&mut self) -> io::Result<bool> {
+        for extension in FINISHED {
+            remove_file_if_present(&self.artifact(extension))?;
+            match fs::rename(self.finished(extension), self.artifact(extension)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        self.restored_pages = Some(self.finished_pages);
+        Ok(self.artifact("pdf").is_file())
+    }
+
+    fn finished(&self, extension: &str) -> PathBuf {
+        self.cfg.out.join(format!("finished-pass.{extension}"))
     }
 
     /// TeX prints a badly broken line in the font's own encoding, so the
@@ -918,7 +1036,7 @@ impl Session {
                     // Its warnings and errors still leave TeX to report what
                     // is missing; the database log lands in the .blg file.
                     if let Err(e) = self
-                        .collect_bibliography()
+                        .collect_bibliography(status.success())
                         .and_then(|()| self.start_pass(run.generation, run.pass, run.total_started))
                     {
                         self.failed(run.generation, "io", e);
@@ -938,10 +1056,17 @@ impl Session {
                 // errors (exit 1). Publish that PDF with error status, as the
                 // Unix backend does. Crashes/fatal aborts keep the last PDF.
                 if !status.success() && !log.contains("Output written on") {
+                    // The pass before was fine by itself: show it with this error.
+                    if run.pass > 1 && self.restore_finished().unwrap_or(false) {
+                        self.warm = None;
+                        self.completed = Some((run.generation, run.total_started));
+                        return;
+                    }
                     let message = log
                         .lines()
                         .find(|l| l.starts_with('!'))
                         .unwrap_or("Preview compiler stopped without producing a document");
+                    let message = message.to_owned() + &input_above_root(&self.cfg.main, &log);
                     self.failed(run.generation, "crashed", message);
                     return;
                 }
@@ -959,9 +1084,10 @@ impl Session {
                         }
                     }
                 }
-                let rerun = status.success()
-                    && run.pass < MAX_PASSES
-                    && (log.contains("Rerun to get")
+                let rerun = run.pass < MAX_PASSES
+                    && (run.lists != self.contents_lists()
+                        || self.missed_input(&run.inputs)
+                        || log.contains("Rerun to get")
                         || log.contains("Please rerun")
                         || log.contains("Label(s) may have changed")
                         || log.contains("rerunfilecheck Warning"));
@@ -1013,11 +1139,14 @@ impl Session {
         fs::rename(&temp, &dir)?;
         self.publications.insert(self.seq, dir.clone());
         let errors: Vec<_> = log.lines().filter(|l| l.starts_with('!')).collect();
-        let pages = page_count(&bytes, &log);
+        let first_error = errors
+            .first()
+            .map(|line| line.trim_start_matches("! ").to_owned() + &input_above_root(&self.cfg.main, &log));
+        let pages = self.restored_pages.unwrap_or_else(|| page_count(&bytes, &log));
         emit(
             json!({"event":"published", "seq":self.seq, "generation":generation,
             "complete":true, "coherent":true, "pages":pages, "current_pages":pages,
-            "errors":errors.len(), "first_error":errors.first().map(|line| line.trim_start_matches("! ")),
+            "errors":errors.len(), "first_error":first_error,
             "elapsed_ms":started.elapsed().as_millis() as u64, "dir":dir,
             "pdf":dir.join("main.pdf"), "log":dir.join("main.log"),
             "synctex":sync.map(|_| dir.join("main.synctex"))}),
@@ -1073,13 +1202,58 @@ fn work_relative_from_main(main: &Path) -> String {
 }
 
 /// Formats `TEXINPUTS`, `BIBINPUTS` or `BSTINPUTS` for a tool running in the
-/// main file's folder. `.` comes before recursing from the snapshot root so
-/// sibling files next to a nested `main.tex` are not shadowed by other folders.
-/// `build` holds the databases TeX itself writes (REVTeX, biblatex, filecontents).
+/// main file's folder. `.` comes before the snapshot root so sibling files next
+/// to a nested `main.tex` are not shadowed by other folders. `build` holds what
+/// TeX itself writes (`\input` files, REVTeX, biblatex and filecontents databases).
+/// TeX searches the root's other folders last, after the distribution (the empty
+/// element): the paper's own build does not search them, so an old copy of a
+/// package there must not replace the installed one.
 fn format_search_path(main: &Path, bibliography: bool, existing: &str, separator: &str) -> String {
     let root = work_relative_from_main(main);
-    let written = if bibliography { format!("{root}/../build{separator}") } else { String::new() };
-    format!("{written}.{separator}{root}//{separator}{existing}{separator}")
+    let written = format!("{root}/../build");
+    if bibliography {
+        [&written, ".", &format!("{root}//"), existing, ""].join(separator)
+    } else {
+        let user = if existing.is_empty() { String::new() } else { format!("{existing}{separator}") };
+        [".", &written, &root, &format!("{user}{separator}{root}//")].join(separator)
+    }
+}
+
+/// The files the errors in `log` say are missing, with the line breaks TeX puts
+/// into long log lines taken out.
+fn missing_files(log: &str) -> Vec<String> {
+    let log = log.replace('\r', "");
+    let errors = log.split("\n!").skip(1);
+    errors
+        .filter_map(|error| {
+            let error = error.split("\n\n").next()?.replace('\n', "");
+            let (_, name) = error.split_once("File `").or_else(|| error.split_once("can't find file `"))?;
+            let end = name.find("' not found").or_else(|| name.find("'."))?;
+            Some(name[..end].to_owned())
+        })
+        .collect()
+}
+
+/// What to add to an error when TeX missed an input above the opened folder,
+/// which the snapshot does not hold.
+fn input_above_root(main: &Path, log: &str) -> String {
+    let above = missing_files(log).into_iter().find(|name| {
+        let mut depth = main.components().count() - 1;
+        for component in Path::new(name).components() {
+            match component {
+                Component::Normal(_) => depth += 1,
+                Component::ParentDir if depth == 0 => return true,
+                Component::ParentDir => depth -= 1,
+                Component::CurDir => {}
+                _ => return false,
+            }
+        }
+        false
+    });
+    match above {
+        Some(name) => format!(" (The preview reads only the opened folder, and {name} is above it. Open the parent folder that holds both.)"),
+        None => String::new(),
+    }
 }
 
 /// `name` as an argument that names a file: TeX, BibTeX and Biber read one
@@ -1194,6 +1368,49 @@ mod tests {
         assert!(super::superseded(Duration::from_secs(31), None));
     }
 
+    /// R18W-02: an error costs a cold restart and more passes. Typing on must
+    /// not cancel them all while each one is on time.
+    #[test]
+    fn a_generation_of_many_passes_on_time_is_not_stuck() {
+        let (base, _, mut session) = test_session("r18w02-passes");
+        session.last_duration = Some(Duration::from_secs(1));
+        let (now, earlier) = (super::Instant::now(), super::Instant::now() - Duration::from_secs(4));
+        for (started, kept) in [(now, true), (earlier, false)] {
+            let mut command = super::Command::new(std::env::current_exe().unwrap());
+            command.arg("--list").stdout(super::Stdio::null());
+            session.spawn(command, 1, 3, false, earlier).unwrap();
+            session.running.as_mut().unwrap().started = started;
+            session.cancel_if_superseded();
+            assert_eq!(session.running.is_some(), kept);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The fatal log of a later pass has no page count, and a long log line may
+    /// break inside a character of an input's name.
+    #[test]
+    fn a_finished_pass_keeps_its_pages_and_a_logged_input_is_read() {
+        let (base, _, mut session) = test_session("r18w-finished");
+        std::fs::create_dir_all(&session.build).unwrap();
+        std::fs::write(session.artifact("pdf"), "%PDF").unwrap();
+        std::fs::write(session.artifact("log"), "Output written on main.pdf (4 pages, 9 bytes).\n").unwrap();
+        session.set_finished_aside().unwrap();
+        assert!(!session.artifact("pdf").exists());
+        std::fs::write(session.artifact("log"), "! Missing \\endcsname inserted.\n").unwrap();
+        assert!(session.restore_finished().unwrap());
+        assert_eq!(session.restored_pages, Some(4));
+
+        let before = session.written_inputs();
+        std::fs::write(session.build.join("논문.tex"), "x").unwrap();
+        assert!(session.missed_input(&before));
+        let name = "논문.tex".as_bytes();
+        for folder in ["(../build/", "(C:\\p\\build\\"] {
+            std::fs::write(session.artifact("log"), [folder.as_bytes(), &name[..1], b"\r\n", &name[1..], b")"].concat()).unwrap();
+            assert!(!session.missed_input(&before), "{folder}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn walk_caps_match_the_app() {
         let swift = include_str!("../../../Mac/Sources/AppShell/FolderScanLimits.swift");
@@ -1227,15 +1444,19 @@ mod tests {
         use std::path::Path;
         assert_eq!(
             super::format_search_path(Path::new("main.tex"), false, "", ";"),
-            ".;.//;;"
+            ".;./../build;.;;.//"
         );
         assert_eq!(
             super::format_search_path(Path::new("tex/main.tex"), false, "", ";"),
-            ".;..//;;"
+            ".;../../build;..;;..//"
         );
         assert_eq!(
             super::format_search_path(Path::new("논문/2026/main.tex"), false, "/extra", ":"),
-            ".:../..//:/extra:"
+            ".:../../../build:../..:/extra::../..//"
+        );
+        assert_eq!(
+            super::format_search_path(Path::new("main.tex"), false, "/user;", ";"),
+            ".;./../build;.;/user;;;.//"
         );
         assert_eq!(
             super::format_search_path(Path::new("main.tex"), true, "", ";"),
@@ -1257,6 +1478,27 @@ mod tests {
             super::format_search_path(Path::new("a;b/main.tex"), true, "", ";"),
             "../../build;.;..//;;"
         );
+    }
+
+    /// R18W-09, with the line breaks TeX puts into a long log line.
+    #[test]
+    fn only_a_missing_file_above_the_opened_folder_is_explained() {
+        use std::path::Path;
+        let latex = |name: &str| format!("This is pdfTeX\n! LaTeX Error: File `{name}' not found.\n\nType X to quit\n");
+        for (main, log, above) in [
+            ("main.tex", latex("../shared/m.tex"), true),
+            ("main.tex", latex("../shared/m.tex").replace('\n', "\r\n"), true),
+            ("main.tex", latex("./sub/../../sha\nred/m.tex"), true),
+            ("main.tex", "x\n! Undefined control sequence.\nl.3 \\bogus\n".to_owned() + &latex("../m.tex"), true),
+            ("main.tex", "x\n! I can't find file `../shared/m'.\nl.3 \\input ../shared/m\n".into(), true),
+            ("main.tex", latex("sub/../m.tex"), false),
+            ("main.tex", latex("/shared/../m.tex"), false),
+            ("main.tex", "x\nFile `../m.tex' not found.\n".into(), false),
+            ("tex/main.tex", latex("../shared/m.tex"), false),
+            ("tex/main.tex", latex("../../shared/m.tex"), true),
+        ] {
+            assert_eq!(!super::input_above_root(Path::new(main), &log).is_empty(), above, "{main}: {log}");
+        }
     }
 
     fn test_session(name: &str) -> (std::path::PathBuf, std::path::PathBuf, super::Session) {
@@ -1436,12 +1678,12 @@ mod tests {
     fn leftover_databases_go_whatever_the_case_of_their_extension() {
         let build = std::env::temp_dir().join(format!("pitex-r17w08-{}", std::process::id()));
         std::fs::create_dir_all(build.join("sub")).unwrap();
-        for name in ["refs.bib", "sub/written.BIB", "local.Bst", "main.bbl"] {
+        for name in ["refs.bib", "sub/written.BIB", "local.Bst", "main.bbl", "sub/gen.TeX", "main.aux"] {
             std::fs::write(build.join(name), "x").unwrap();
         }
-        super::remove_written_databases(&build).unwrap();
-        let left = ["refs.bib", "sub/written.BIB", "local.Bst", "main.bbl"].map(|name| build.join(name).exists());
+        super::remove_written_inputs(&build).unwrap();
+        let left = ["refs.bib", "sub/written.BIB", "local.Bst", "main.bbl", "sub/gen.TeX", "main.aux"].map(|name| build.join(name).exists());
         std::fs::remove_dir_all(&build).unwrap();
-        assert_eq!(left, [false, false, false, true]);
+        assert_eq!(left, [false, false, false, true, false, true]);
     }
 }

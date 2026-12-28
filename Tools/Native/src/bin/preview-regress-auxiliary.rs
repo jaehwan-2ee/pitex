@@ -88,6 +88,78 @@ fn unsaved_databases(bin: &Path, work: &Path) -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+/// R18L-11: a bibliography beside the main one needs a BibTeX run of its own.
+/// The preview names it instead of leaving `[?]` unexplained, for as long as
+/// its BBL is missing. A chapter of the main bibliography is none of these.
+fn separate_bibliographies(bin: &Path, work: &Path) -> Result<(), Box<dyn Error>> {
+    const LISTED: &str = r"\bibliographystyle{plain}\bibliography{refs}";
+    let unit = r"\usepackage{bibunits}";
+    // name, preamble, body, chapter, BBL the warning names
+    for (name, preamble, body, chapter, missing) in [
+        ("bibunits", unit, r"\begin{bibunit}[plain]\cite{key}\putbib[refs]\end{bibunit}", "", Some("bu1.bbl")),
+        ("chapterbib", r"\usepackage{chapterbib}", r"\include{part/one}", LISTED, Some("part/one.bbl")),
+        // bibtopic writes a stub for the BBL it misses.
+        ("bibtopic", r"\usepackage{bibtopic}", r"\bibliographystyle{plain}\cite{key}\begin{btSect}{refs}\btPrintCited\end{btSect}", "", Some("main1.bbl")),
+        ("include", "", r"\include{part/one}", LISTED, None),
+    ] {
+        let root = work.join(format!("separate-{name}"));
+        let out = root.join("preview");
+        fs::create_dir_all(&out)?;
+        fs::create_dir(root.join("part"))?;
+        let source = format!("\\documentclass{{article}}{preamble}\\begin{{document}}Edit1. {body}\\end{{document}}");
+        fs::write(root.join("main.tex"), &source)?;
+        fs::write(root.join("part/one.tex"), format!("\\cite{{key}}{chapter}"))?;
+        fs::write(root.join("refs.bib"), "@misc{key,author={Doe, Ann},title={Listedtitle}}")?;
+        let mut session = Session::spawn(
+            Command::new(bin.join("pitex-preview")).arg("--root").arg(&root).args(["--main", "main.tex"])
+                .arg("--out").arg(&out).arg("--cache").arg(work.join("cache")).stderr(Stdio::null()),
+            &out,
+        )?;
+        // The stub hides a BBL that arrives during the session.
+        let last = if name == "bibtopic" { 2 } else { 3 };
+        for generation in 1..=last {
+            if let (3, Some(bbl)) = (generation, missing) {
+                fs::write(root.join(bbl), r"\begin{thebibliography}{1}\bibitem{key} Listedtitle.\end{thebibliography}")?;
+            }
+            let edited = source.replace("Edit1", &format!("Edit{generation}"));
+            session.send(&json!({"op":"update","generation":generation,"files":[{"path":root.join("main.tex"),"text":edited}],"closed":[]}))?;
+            let event = session.wait_published(generation, TIMEOUT)?;
+            let rendered = text(&event)?;
+            let warning = event["warnings"].as_str().unwrap_or("");
+            let served = missing.is_none() || generation == 3;
+            if rendered.contains("Listedtitle") != served || rendered.contains("[?]") == served {
+                return Err(format!("{name} {generation}: unexpected bibliography: {rendered}").into());
+            }
+            if served != warning.is_empty() || !missing.map_or(true, |bbl| served || warning.contains(bbl)) {
+                return Err(format!("{name} {generation}: unexpected warning: {warning}").into());
+            }
+        }
+        println!("PASS: separate bibliography {name}: {}", missing.unwrap_or("no warning"));
+    }
+    Ok(())
+}
+/// R18L-04: the format knows the syntax of the current folder, which LaTeX
+/// learns from texsys.aux while the format is made.
+fn current_folder(bin: &Path, work: &Path) -> Result<(), Box<dyn Error>> {
+    for program in ["xelatex", "pdflatex"] {
+        let root = work.join(format!("folder-{program}"));
+        let out = root.join("preview");
+        fs::create_dir_all(&out)?;
+        fs::write(root.join("main.tex"), r"\documentclass{article}\begin{document}\ttfamily\makeatletter\filename@parse{sub/a.b.tex}\@currdir|\filename@area|\filename@base|\filename@ext\end{document}")?;
+        let mut session = Session::spawn(
+            Command::new(bin.join("pitex-preview")).arg("--root").arg(&root).args(["--main", "main.tex"])
+                .arg("--out").arg(&out).arg("--cache").arg(work.join("cache")).env("PITEX_PREVIEW_PROGRAM", program).stderr(Stdio::null()),
+            &out,
+        )?;
+        session.send(&json!({"op":"update","generation":1,"files":[],"closed":[]}))?;
+        let rendered = text(&session.wait_published(1, TIMEOUT)?)?;
+        if !rendered.contains("./|sub/|a.b|tex") {
+            return Err(format!("{program}: file name parts differ from LaTeX: {rendered}").into());
+        }
+        println!("PASS: current folder in the {program} format");
+    }
+    Ok(())
+}
 fn run() -> Result<(), Box<dyn Error>> {
     preview_regression::watch_interrupt();
     let bin = fs::canonicalize(PathBuf::from(
@@ -188,7 +260,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         if sentinel.exists(){return Err("external generator executed".into());}
         println!("PASS: {name}: two unsaved generations, removal, diagnostics, no project writes or external generators");
     }
-    unsaved_databases(&bin, &work)
+    unsaved_databases(&bin, &work)?;
+    separate_bibliographies(&bin, &work)?;
+    current_folder(&bin, &work)
 }
 fn main() {
     if let Err(error) = run() {

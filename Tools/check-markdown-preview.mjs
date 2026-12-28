@@ -141,6 +141,12 @@ for (const [open, close] of [['\\[', '\\]'], ['$$', '$$']]) {
   const x = `${open}x${close}`, y = `${open}y${close}`;
   check(`${x} keeps the text after it`, reads(`${x} tail here`) === '<x> tail here');
   check(`${x} (1) keeps its number`, reads(`${x} (1)`) === '<x>(1)' && render(`${x} (1)`).includes('class="eqno"'));
+  check(`${x} takes a number after spaces and tabs`, reads(`${x} \t(1)`) === '<x>(1)');
+  // R18L-21: a paragraph or line in parentheses below a display is not its number.
+  for (const gap of ['\n', '\n\n', '\r\n\r\n', ' \n \n'])
+    check(`${x} takes no number across ${JSON.stringify(gap)}`,
+      !render(`${x}${gap}(a)`).includes('class="eqno"') && reads(`${x}${gap}(a)`) === '<x>(a)');
+  check(`${x} leaves the Markdown of a paragraph in parentheses`, render(`${x}\n\n(by **Lemma 2**)`).includes('<p data-line="2">(by <strong>Lemma 2</strong>)</p>'));
   check(`${x} (1) keeps the text after it`, reads(`${x} (1) tail here`) === '<x> (1) tail here');
   check(`${x} and ${y} on one line both render`, reads(`${x} and ${y}`) === '<x> and <y>');
   check(`${x} and ${y} on one line keep the text after them`, reads(`${x} and ${y} tail here`) === '<x> and <y> tail here');

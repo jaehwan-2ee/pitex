@@ -16,10 +16,11 @@ const pitexMd = markdownit({ html: true, linkify: true });
 {
     const { inline: [round], block: [numbered, plain] } = texmath.rules.brackets;
     round.rex = /\\\((?!\\\))([^\\\n]*(?:\\[^)\n][^\\\n]*)*)\\\)/gy;
-    numbered.rex = /\\\[(?!\\\])([^\\]*(?:\\[^\]][^\\]*)*)\\\]\s*?\(([^)$\r\n]+?)\)(?=[ \t]*$)/gmy;
+    numbered.rex = /\\\[(?!\\\])([^\\]*(?:\\[^\]][^\\]*)*)\\\][ \t]*?\(([^)$\r\n]+?)\)(?=[ \t]*$)/gmy;
     plain.rex = /\\\[(?!\\\])([^\\]*(?:\\[^\]][^\\]*)*)\\\](?=[ \t]*$)/gmy;
+    // An equation number stands on the display's last line: `(…)` further down is text.
     for (const rule of texmath.rules.dollars.block)
-        rule.rex = new RegExp(rule.rex.source + '(?=[ \\t]*$)', 'gmy');
+        rule.rex = new RegExp(rule.rex.source.replace('\\s*?\\(', '[ \\t]*?\\(') + '(?=[ \\t]*$)', 'gmy');
 }
 
 pitexMd.use(texmath, {

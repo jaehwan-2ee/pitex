@@ -418,7 +418,7 @@ unsafe fn format_source() -> *const ::core::ffi::c_char {
     path.into_raw()
 }
 
-pub const TECTONIC_FORMAT_VERSION: ::core::ffi::c_int = 37 as ::core::ffi::c_int;
+pub const TECTONIC_FORMAT_VERSION: ::core::ffi::c_int = 38 as ::core::ffi::c_int;
 pub const LOG: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
 #[no_mangle]
 pub static mut primary_document: *const ::core::ffi::c_char =
@@ -731,6 +731,14 @@ pub unsafe extern "C" fn ttstub_input_open(
             (*input_0).c2rust_unnamed.c2rust_unnamed.generation =
                 txp_generation(texpresso) as ::core::ffi::c_int;
             return txp_as_input(input_0) as rust_input_handle_t;
+        }
+    }
+    // latex.ltx reads its texsys.aux back this way to learn the syntax of the
+    // current folder; ttstub_output_open keeps that file in the cache.
+    if in_initex_mode && strcmp(path, c"./texsys.aux".as_ptr()) == 0 {
+        path = format_path(c"texsys.aux".as_ptr());
+        if path.is_null() {
+            return ::core::ptr::null_mut::<ttbc_input_handle_t>();
         }
     }
     let mut f_0: *mut FILE =
