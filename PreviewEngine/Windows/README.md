@@ -18,6 +18,9 @@ project past the app's folder-walk caps (50,000 names, 2,000 directories) or
 over 1 GiB of sources fails the generation instead of being copied.
 Absolute `\input` paths and source dependencies outside the workspace cannot
 receive unsaved overrides. Relative project inputs receive overrides normally.
+A relative path that leads above the opened folder (`../shared/macros`) cannot
+be read at all, since the snapshot holds only that folder; the error says so.
+Open the common parent folder instead.
 
 New generations cancel an active compiler process tree immediately. Windows
 Job Objects own compiler children, and the app owns the helper's whole process
@@ -27,9 +30,12 @@ paths containing spaces and non-ASCII characters. A stuck pass is stopped
 after 60 seconds. Shell escape is disabled for editing previews.
 
 Windows publishes coherent full-pass PDF snapshots after up to three passes
-for cross-reference convergence. Recoverable TeX errors with a finished PDF
-publish the error-marked PDF; fatal errors retain the last preview. The helper
-rewrites uncompressed (or gzip-compressed) SyncTeX `Input:` records back to
+for cross-reference convergence: another pass runs when the log asks for one or
+the `.toc`, `.lof` or `.lot` changed. Recoverable TeX errors with a finished PDF
+publish the error-marked PDF after the same passes; fatal errors retain the last
+preview.
+
+The helper rewrites uncompressed (or gzip-compressed) SyncTeX `Input:` records back to
 original project paths, including known Windows ANSI and mixed-encoding
 snapshot aliases. Ambiguous aliases disable SyncTeX rather than select a
 different source file. Rewritten metadata recalculates its byte anchors.
@@ -66,7 +72,12 @@ The engine follows the app: `PITEX_PREVIEW_PROGRAM` (`pdflatex` or `xelatex`,
 the build command's engine), else the main file's `% !TEX program` line, else
 XeLaTeX. `PITEX_PREVIEW_TEX_ENGINE` or `--engine` names an explicit executable
 instead. Citations run BibTeX (`\bibdata`) or Biber (a biblatex `.bcf`) between
-the first and second pass, searching the unsaved snapshot first. `--cache` is accepted for protocol compatibility; the
+the first and second pass, searching the unsaved snapshot first. When the tool
+can read none of the databases and the paper comes with its own `.bbl`, that one
+is used. TeX inputs come from the main file's folder, the files the paper itself
+writes, the opened folder, `TEXINPUTS` and the distribution, and only then from
+the opened folder's other subfolders. `.tex`, `.bib` and `.bst` files the paper
+writes last for one generation. `--cache` is accepted for protocol compatibility; the
 installed TeX distribution owns its formats and package cache.
 
 ## Notices

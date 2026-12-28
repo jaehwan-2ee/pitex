@@ -731,6 +731,14 @@ pub unsafe extern "C" fn ttstub_input_open(
             return txp_as_input(input_0) as rust_input_handle_t;
         }
     }
+    // latex.ltx reads its texsys.aux back this way to learn the syntax of the
+    // current folder; ttstub_output_open keeps that file in the cache.
+    if in_initex_mode && strcmp(path, c"./texsys.aux".as_ptr()) == 0 {
+        path = format_path(c"texsys.aux".as_ptr());
+        if path.is_null() {
+            return ::core::ptr::null_mut::<ttbc_input_handle_t>();
+        }
+    }
     let mut f_0: *mut FILE = fopen(
         path,
         b"rb\0" as *const u8 as *const ::core::ffi::c_char,
@@ -2129,7 +2137,7 @@ unsafe fn format_source() -> *const ::core::ffi::c_char {
     path.into_raw()
 }
 
-pub const TECTONIC_FORMAT_VERSION: ::core::ffi::c_int = 37 as ::core::ffi::c_int;
+pub const TECTONIC_FORMAT_VERSION: ::core::ffi::c_int = 38 as ::core::ffi::c_int;
 pub const O_RDWR: ::core::ffi::c_int = 0o2 as ::core::ffi::c_int;
 pub const O_CREAT: ::core::ffi::c_int = 0o100 as ::core::ffi::c_int;
 pub const true_0: ::core::ffi::c_int = 1 as ::core::ffi::c_int;

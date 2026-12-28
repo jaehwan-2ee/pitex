@@ -399,24 +399,18 @@ mod native {
         }
         Ok(out)
     }
-    pub(crate) fn regex(
+    fn expression(
         pattern: &str,
         text: &str,
         insensitive: bool,
-        replace: Option<&str>,
-    ) -> Result<(bool, Option<String>), String> {
+    ) -> Result<(Expression, Vec<u16>), String> {
         if pattern.len() > 65_536 || text.len() > 16 * 1024 * 1024 {
             return Err("Bibliography regex input limit exceeded".into());
         }
         let pattern = normalize(&pattern_spelling(pattern)?, false)?
             .encode_utf16()
             .collect::<Vec<_>>();
-        let text = normalize(text, false)?;
-        let replacement_text = replace
-            .map(|replacement| normalize(replacement, false))
-            .transpose()?;
-        let replace = replacement_text.as_deref();
-        let source = text.encode_utf16().collect::<Vec<_>>();
+        let source = normalize(text, false)?.encode_utf16().collect::<Vec<_>>();
         let mut status = 0;
         let pointer = unsafe {
             re_open(
@@ -438,6 +432,38 @@ mod native {
             re_text(pointer, source.as_ptr(), source.len() as i32, &mut status);
         }
         check(status)?;
+        Ok((expression, source))
+    }
+    /// What Perl's `m//g` returns in list context: the groups of every match,
+    /// or the matches themselves for a pattern without groups. Empty without a
+    /// match. Maps name them by $1 to $99, so more are not collected.
+    pub(crate) fn captures(pattern: &str, text: &str, insensitive: bool) -> Result<Vec<String>, String> {
+        let (expression, source) = expression(pattern, text, insensitive)?;
+        let mut status = 0;
+        let count = unsafe { re_count(expression.0, &mut status) };
+        check(status)?;
+        let mut found = Vec::new();
+        while found.len() < 99 && unsafe { re_next(expression.0, &mut status) } != 0 {
+            for group in count.min(1)..=count {
+                found.push(normalize(&capture(&expression, &source, group)?, true)?);
+            }
+        }
+        check(status)?;
+        Ok(found)
+    }
+    pub(crate) fn regex(
+        pattern: &str,
+        text: &str,
+        insensitive: bool,
+        replace: Option<&str>,
+    ) -> Result<(bool, Option<String>), String> {
+        let (expression, source) = expression(pattern, text, insensitive)?;
+        let pointer = expression.0;
+        let replacement_text = replace
+            .map(|replacement| normalize(replacement, false))
+            .transpose()?;
+        let replace = replacement_text.as_deref();
+        let mut status = 0;
         let mut found = false;
         let mut result = String::new();
         let mut last = 0usize;
@@ -491,6 +517,13 @@ mod native {
             );
         }
         #[test]
+        fn captures_follow_perl_list_matches() {
+            assert_eq!(captures("(a)(x)?|b", "ab", false).unwrap(), ["a", "", "", ""]);
+            assert_eq!(captures("[a-c]", "abd", false).unwrap(), ["a", "b"]);
+            assert_eq!(captures("(É)", "é", true).unwrap(), ["é"]);
+            assert!(captures("(z)", "ab", false).unwrap().is_empty());
+        }
+        #[test]
         fn unsupported_perl_is_reported() {
             for pattern in [r"\g{1", r"\g{-1}", "(?R)", "(?{system('false')})"] {
                 assert!(regex(pattern, "text", false, None).is_err(), "{pattern}");
@@ -512,7 +545,7 @@ mod native {
     }
 }
 #[cfg(pitex_native_icu)]
-pub(super) use native::{normalize, regex, Collator};
+pub(super) use native::{captures, normalize, regex, Collator};
 
 #[cfg(not(pitex_native_icu))]
 pub(super) struct Collator;
@@ -536,5 +569,9 @@ pub(super) fn regex(
     _: bool,
     _: Option<&str>,
 ) -> Result<(bool, Option<String>), String> {
+    Err("System ICU is unavailable for bibliography sourcemaps".into())
+}
+#[cfg(not(pitex_native_icu))]
+pub(super) fn captures(_: &str, _: &str, _: bool) -> Result<Vec<String>, String> {
     Err("System ICU is unavailable for bibliography sourcemaps".into())
 }

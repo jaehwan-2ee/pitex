@@ -19,7 +19,26 @@ pub fn message_continuation(log:&[u8])->String {
     }
     message
 }
+/// Whether an AUX file names a BibTeX database of its own.
+pub fn names_bibliography(aux:&[u8])->bool {
+    aux.split(|&byte|byte==b'\n').any(|line|line.starts_with(b"\\bibdata{"))
+}
+/// The warning for bibliographies that need a BibTeX run the preview does not make.
+pub fn unserved_bibliographies(mut jobs:Vec<String>)->Option<String> {
+    if jobs.is_empty(){return None;}
+    jobs.sort();
+    let files=jobs.iter().map(|job|format!("{job}.bbl")).collect::<Vec<_>>().join(", ");
+    Some(format!("The preview builds only the main bibliography; citations and lists from {files} stay empty until a full build has written these files"))
+}
 #[cfg(test)]mod tests {use super::*;
+    #[test]fn unserved_bibliographies_are_named_in_one_warning(){
+        assert!(names_bibliography(b"\\relax \n\\citation{c}\n\\bibdata{refs}\n"));
+        assert!(!names_bibliography(b"\\relax \n\\citation{c}\n"));
+        assert_eq!(unserved_bibliographies(Vec::new()),None);
+        let warning=unserved_bibliographies(vec!["two".into(),"ch/one".into()]).unwrap();
+        assert!(warning.contains("from ch/one.bbl, two.bbl stay empty"),"{warning}");
+        assert!(!warning.contains('\n'));
+    }
     #[test]fn a_wrapped_package_error_keeps_its_whole_reason(){
         assert_eq!(message_continuation(b"\n(fontspec)                      LuaTeX.\n(fontspec)                      \n(fontspec)                      You must change\n")," LuaTeX.");
         assert_eq!(message_continuation(b"\n\nSee the LaTeX manual\n"),"");
