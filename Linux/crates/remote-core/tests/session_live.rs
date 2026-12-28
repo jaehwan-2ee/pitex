@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 const SAVES: usize = 10;
 const BUILDS: usize = 5;
 
+/// One test at a time: the budget counts every login in the device's log.
+static DEVICE: Mutex<()> = Mutex::new(());
+
 fn sessions_enabled() -> bool {
     std::env::var("PITEX_TEST_SSH_SESSION").map_or(true, |value| value != "0")
 }
@@ -95,6 +98,7 @@ fn per(total: Duration, count: usize) -> f64 {
 
 #[test]
 fn live_handshakes_and_latency_per_save_and_build() {
+    let _device = DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(base) = base_client() else {
         eprintln!("skipped: PITEX_TEST_SSH_DESTINATION not set");
         return;
@@ -262,6 +266,7 @@ fn lifecycle(
 #[cfg(windows)]
 #[test]
 fn a_build_after_a_case_only_rename_downloads_its_pdf_or_names_the_clash() {
+    let _device = DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(base) = base_client() else {
         eprintln!("skipped: PITEX_TEST_SSH_DESTINATION not set");
         return;
