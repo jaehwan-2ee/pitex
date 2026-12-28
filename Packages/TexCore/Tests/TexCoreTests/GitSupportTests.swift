@@ -1199,6 +1199,13 @@ final class GitSupportTests: XCTestCase {
             XCTAssertEqual(invocation(folder + "/main.tex", repository: repository), [repository.appendingPathComponent(folder).standardizedFileURL.path, "main.tex"])
         }
         XCTAssertEqual(invocation("main.tex", repository: base.appendingPathComponent("other")), [repository.standardizedFileURL.path, "main.tex"])
+        // latexdiff would take the repository's own `sections/` for the one an `\\import` names.
+        let paper = repository.appendingPathComponent("my paper", isDirectory: true)
+        try Data("\\import{sections/}{intro}\n".utf8).write(to: paper.appendingPathComponent("chapter.tex"))
+        XCTAssertEqual(invocation("my paper/main.tex", repository: repository), [repository.standardizedFileURL.path, "my paper/main.tex"])
+        try FileManager.default.createDirectory(at: repository.appendingPathComponent("sections"), withIntermediateDirectories: true)
+        XCTAssertEqual(invocation("my paper/main.tex", repository: repository), [paper.standardizedFileURL.path, "main.tex"])
+        XCTAssertEqual(invocation("main.tex", repository: repository), [repository.standardizedFileURL.path, "main.tex"])
 
         // The comment latexdiff puts after an `\import` it did not expand hides the text behind it.
         let source = "\u{e9} \\import{ch/}{x.tex} % Processed trailing\n\\import{ch/}{y.tex} % Processed\nkept % Processed\n"

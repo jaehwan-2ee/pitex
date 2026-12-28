@@ -447,6 +447,8 @@ public enum GitSupport {
     /// is missing and the whole input counts as added.
     /// shortcut: a folder name the tool's shell commands cannot take keeps the
     /// main file's folder; run git archive and latexdiff directly if that matters.
+    /// So does a paper with an `\import` whose folder the repository has too:
+    /// latexdiff looks for that one from its working directory only.
     public static func latexdiffInvocation(main: URL, repository: URL) -> (directory: URL, main: String) {
         let directory = main.deletingLastPathComponent()
         let root = repository.resolvingSymlinksInPath().pathComponents
@@ -455,7 +457,30 @@ public enum GitSupport {
         guard folders.starts(with: root), below.allSatisfy({ validateLatexdiffInputs(rev: "HEAD", main: $0) == nil }) else {
             return (directory, main.lastPathComponent)
         }
+        if !below.isEmpty, importedFolders(below: directory).contains(where: { folder in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: repository.appendingPathComponent(folder).path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }) {
+            return (directory, main.lastPathComponent)
+        }
         return (repository, (below + [main.lastPathComponent]).joined(separator: "/"))
+    }
+
+    private static let importFolderRegex = try? NSRegularExpression(pattern: #"\\(?:import|inputfrom|includefrom)\*?\s*\{([^}]*)\}"#)
+
+    /// The folders that `\import` and its kin name in the .tex files of `directory` and below.
+    private static func importedFolders(below directory: URL) -> Set<String> {
+        var folders: Set<String> = []
+        let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey], options: .skipsHiddenFiles)
+        while let file = files?.nextObject() as? URL {
+            guard file.pathExtension.lowercased() == "tex", (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+                  let data = try? Data(contentsOf: file), data.range(of: Data("from".utf8)) != nil || data.range(of: Data("import".utf8)) != nil else { continue }
+            let text = String(decoding: data, as: UTF8.self)
+            for match in importFolderRegex?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? [] {
+                if let range = Range(match.range(at: 1), in: text) { folders.insert(String(text[range])) }
+            }
+        }
+        return folders
     }
 
     /// latexdiff keeps an `\import` it cannot find and ends it with a comment, which
