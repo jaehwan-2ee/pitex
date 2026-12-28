@@ -94,6 +94,7 @@ fn large_document_memory_stays_bounded_and_colors_follow_the_view() {
     let overlay = gtk4::Overlay::new();
     overlay.set_child(Some(&scroller));
     let minimap = sourceview5::Map::new();
+    crate::fold::withhold_primary(minimap.upcast_ref());
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     row.append(&overlay);
     row.append(&minimap);

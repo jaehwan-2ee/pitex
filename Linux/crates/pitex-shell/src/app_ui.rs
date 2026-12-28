@@ -1948,7 +1948,7 @@ impl AppState {
             let current = highlight.as_ref().unwrap();
             if let Some(fold) = &self.fold {
                 match &update {
-                    Some(update) if !update.fold_touched => fold.cancel_scheduled_recompute(),
+                    Some(update) if !update.fold_touched && fold.keep_index_regions() => {}
                     _ => fold.recompute_from_index(&current.index.borrow(), &snapshot.text),
                 }
             }
@@ -2463,7 +2463,7 @@ impl AppState {
                 }
             }
             if let Some(map) = &map {
-                map.set_view(editor.view());
+                crate::fold::set_map_view(map, editor.view());
                 editor.track_view(map);
             }
             if let Some(overlay) = ui.editor_overlay.borrow().as_ref() {
@@ -15524,6 +15524,7 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     editor_row.append(&editor_overlay);
     let minimap = sourceview5::Map::new();
     minimap.set_visible(state.borrow().store.minimap());
+    crate::fold::withhold_primary(minimap.upcast_ref());
     a11y(&minimap, "pitex.minimap", "editor.title");
     ui.minimap.replace(Some(minimap.clone()));
     editor_row.append(&minimap);
@@ -18516,6 +18517,7 @@ mod symbol_insert_tests {
         format_result_skips_a_hidden_editor();
         what_the_editor_inserts_breaks_lines_as_the_document_does();
         what_is_pasted_on_windows_breaks_lines_as_the_document_does();
+        folded_text_is_pasted_whole_on_windows();
         a_paste_on_windows_scrolls_to_the_caret();
         alt_and_a_letter_stay_out_of_every_text_field_on_windows();
     }
@@ -18584,6 +18586,32 @@ mod symbol_insert_tests {
         view.settings().set_gtk_enable_primary_paste(true);
         middle.emit_by_name::<()>("pressed", &[&1i32, &0f64, &0f64]);
         shows("middle click past the end of a line", "onex\r\ny\r\ntwo");
+    }
+
+    /// That paste reads plain text, where GTK leaves out what a fold hides.
+    fn folded_text_is_pasted_whole_on_windows() {
+        let source = "\\section{A}\nBody of A.\n\\section{B}\nBody of B.\n";
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_text(source);
+        let view = sourceview5::View::with_buffer(&buffer);
+        install_paste_line_break(&view);
+        let fold = crate::fold::FoldEngine::attach(&view, TeXDialect::Latex, true);
+        let window = gtk4::Window::builder().child(&view).build();
+        window.present();
+        let shown = || buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+        for cut in [true, false] {
+            fold.set_all_folded(true);
+            buffer.select_range(&buffer.start_iter(), &buffer.iter_at_line(2).unwrap());
+            if cut { view.emit_cut_clipboard() } else { view.emit_copy_clipboard() }
+            buffer.place_cursor(&buffer.end_iter());
+            let before = shown();
+            view.emit_by_name::<()>("paste-clipboard", &[]);
+            drive_until("the paste arrives", || shown() != before);
+            assert_eq!(shown(), format!("{before}\\section{{A}}\nBody of A.\n"), "cut: {cut}");
+            buffer.set_text(source);
+            fold.recompute();
+        }
+        window.destroy();
     }
 
     /// The caret at the end of a long paste is in sight, as after GTK's own.
@@ -22415,6 +22443,8 @@ mod fold_multi_cursor_tests {
         a_document_opened_again_has_no_undo_history();
         jumps_and_find_open_the_fold_they_land_in();
         undo_and_redo_open_the_fold_they_change();
+        selected_folded_text_is_offered_whole();
+        a_quick_undo_below_a_fold_keeps_the_triangles();
         a_removed_file_leaves_the_editor();
         the_other_pane_follows_its_file();
         replace_all_reaches_folded_text();
@@ -22806,6 +22836,57 @@ mod fold_multi_cursor_tests {
             state.borrow_mut().rehighlight();
             assert!(!text_shown(&buffer).contains("first line"), "Undo at {at}");
         }
+        close(state, root);
+    }
+
+    /// The minimap shows the same buffer, and a tab switch changes both.
+    fn selected_folded_text_is_offered_whole() {
+        let source = "\\section{A}\nhidden\n\\section{B}\nhidden\n";
+        let (state, root) = open("PrimaryInFold", source);
+        std::fs::write(root.join("other.tex"), "other\n").unwrap();
+        state.borrow_mut().model.rescan_project();
+        for turn in 0..3 {
+            let map = UI.with(|ui| ui.minimap.borrow().clone().unwrap());
+            map.set_visible(turn != 1);
+            settled_top(&state);
+            let fold = state.borrow().fold.clone().unwrap();
+            fold.set_all_folded(true);
+            let buffer = editor(&state).buffer().clone();
+            buffer.select_range(&buffer.start_iter(), &buffer.iter_at_line(2).unwrap());
+            buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+            assert_eq!(buffer.selection_bounds().map(|(start, end)| (start.offset(), end.offset())), Some((0, buffer.char_count())));
+            let pasted = Rc::new(RefCell::new(None));
+            editor(&state).view().primary_clipboard().read_text_async(gio::Cancellable::NONE, {
+                let pasted = pasted.clone();
+                move |text| *pasted.borrow_mut() = Some(text.unwrap().unwrap_or_default().to_string())
+            });
+            drive_until("the primary selection is read", || pasted.borrow().is_some());
+            assert_eq!(pasted.take().unwrap(), source, "turn {turn}");
+            assert!(fold.is_line_hidden(1), "selecting opens no fold");
+            buffer.place_cursor(&buffer.start_iter());
+            activate(&state, &root, "other.tex");
+            activate(&state, &root, "main.tex");
+        }
+        close(state, root);
+    }
+
+    fn a_quick_undo_below_a_fold_keeps_the_triangles() {
+        let source = "\\begin{itemize}\n\\item a\n\\end{itemize}\nText.\n\\section{One}\nBody.\n\\section{Two}\nBody.\n";
+        let (state, root) = open("QuickUndo", source);
+        let fold = state.borrow().fold.clone().unwrap();
+        let headers = || fold.regions().iter().map(|region| region.header_line).collect::<Vec<_>>();
+        state.borrow().rehighlight();
+        assert_eq!(headers(), [0, 4, 6]);
+        fold.toggle(0);
+        let buffer = editor(&state).buffer().clone();
+        let mut below = buffer.iter_at_line(3).unwrap();
+        buffer.place_cursor(&below);
+        buffer.backspace(&mut below, true, true);
+        assert_eq!(headers(), [0, 3, 5], "the fold that opens reads the text again");
+        buffer.undo();
+        state.borrow().rehighlight();
+        assert_eq!(text(&buffer), source);
+        assert_eq!(headers(), [0, 4, 6]);
         close(state, root);
     }
 

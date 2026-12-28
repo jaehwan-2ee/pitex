@@ -87,6 +87,7 @@ fn incremental_highlight_matches_a_full_one_under_random_edits() {
     let overlay = gtk4::Overlay::new();
     overlay.set_child(Some(&scroller));
     let minimap = sourceview5::Map::new();
+    crate::fold::withhold_primary(minimap.upcast_ref());
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     row.append(&overlay);
     row.append(&minimap);
