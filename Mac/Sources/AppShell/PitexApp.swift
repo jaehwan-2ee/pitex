@@ -924,12 +924,12 @@ final class WorkspaceModel: ObservableObject {
         var seen: Set<String> = []
         // Newest first: older copies of a file stay on disk for later.
         for buffer in buffers where seen.insert(buffer.path).inserted {
-            guard let url = projectFiles.first(where: {
-                (try? Self.relativePath(for: $0, root: root))?.rawValue == buffer.path
-            }) else { continue }
+            // By the file itself: a copy made below a mirror's root names it from its own folder.
+            guard let url = matchingProjectFile(for: buffer.url),
+                  let path = try? Self.relativePath(for: url, root: root) else { continue }
             if url != activeDocumentURL { await activateDocument(url) }
             guard activeDocumentURL == url, projectURL == root,
-                  let session = registeredSessions.first(where: { $0.path.rawValue == buffer.path }) else { continue }
+                  let session = registeredSessions.first(where: { $0.path == path }) else { continue }
             let current = await session.snapshot()
             // Bytes, not `==`: a draft that only changed Unicode normalization is still unsaved.
             guard !current.text.sameUTF8(buffer.text) else {
