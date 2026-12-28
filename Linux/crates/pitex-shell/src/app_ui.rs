@@ -4550,11 +4550,20 @@ impl AppState {
     /// do: without a linked .bib it shows files the build never reads.
     fn linked_key_for(&mut self, id: &ReferenceIdentifier, target: &Path) -> Option<String> {
         let doi = id.doi()?;
+        let in_target = self.import_target_text(target);
+        if let Some(key) = BibliographyImport::key_for_doi(&in_target, &doi) {
+            return Some(key);
+        }
         let mut linked = self.model.bibliography_import_inputs().map(|(_, linked, _)| linked).unwrap_or_default();
         linked.sort();
-        std::iter::once(target.to_path_buf())
-            .chain(linked)
-            .find_map(|file| BibliographyImport::key_for_doi(&self.import_target_text(&file), &doi))
+        linked.retain(|file| file != target);
+        let texts: Vec<String> = std::iter::once(in_target).chain(linked.iter().map(|file| self.import_target_text(file))).collect();
+        // A key that two files use may cite the other work.
+        let is_unique = |key: &String| {
+            let has_key = |text: &&String| LanguageIndex::bibliography_entries(text).iter().any(|entry| entry.key.eq_ignore_ascii_case(key));
+            texts.iter().filter(has_key).count() == 1
+        };
+        texts[1..].iter().filter_map(|text| BibliographyImport::key_for_doi(text, &doi)).find(is_unique)
     }
 
     /// Keys an imported entry must not reuse: the project's citation keys
@@ -18425,6 +18434,12 @@ mod reference_import_tests {
         project.fetched(&id, &target, Ok(DATACITE.into()));
         assert!(project.file("refs.bib").contains("@misc{vaswani2017attention,"), "{}", project.file("refs.bib"));
         assert_eq!(project.file("second.bib"), second);
+
+        // BibTeX reads another work under that key from the first file.
+        let project = Project::new("doi-same-key", "\\bibliography{refs,second}", Some("@misc{Vaswani, title = {Other}}\n"));
+        std::fs::write(project.dir.join("second.bib"), second).unwrap();
+        project.fetched(&id, &(project.dir.join("refs.bib"), true), Ok(DATACITE.into()));
+        assert_eq!(project.editor_tail(), "See \\cite{vaswani2017attention}.");
     }
 
     /// With no linked .bib, the sidebar lists those beside the main file.
