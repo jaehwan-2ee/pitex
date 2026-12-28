@@ -5118,7 +5118,18 @@ pub fn index_tool_wrote(output: &Path, log: &Path) -> bool {
     };
     let Some(name) = output.file_name().and_then(|name| name.to_str()) else { return false };
     time(log).is_some_and(|logged| time(output).is_none_or(|written| logged >= written))
-        && std::fs::read(log).is_ok_and(|text| String::from_utf8_lossy(&text).contains(name))
+        && std::fs::read(log).is_ok_and(|text| log_names(&text, name, ansi_text))
+}
+
+/// Whether `log` has `name`, in UTF-8 or in a line `ansi` reads. A line that
+/// is UTF-8 is only that: Clean deletes what the log names, so bytes that
+/// could mean two names prove nothing.
+fn log_names(log: &[u8], name: &str, ansi: impl Fn(&[u8]) -> Option<String>) -> bool {
+    log.windows(name.len()).any(|bytes| bytes == name.as_bytes())
+        || log
+            .split(|&byte| byte == b'\n')
+            .filter(|line| std::str::from_utf8(line).is_err())
+            .any(|line| ansi(line).is_some_and(|line| line.contains(name)))
 }
 
 fn read_recorder_bytes(
@@ -6028,8 +6039,8 @@ mod windows_command_tests {
         assert_eq!(code_page_text(korean, 949), "'latexmkk'은(는) 내부 또는 외부 명령\r\n");
     }
 
-    /// Stands in for a code page: "논문" as CP949 writes it, and
-    /// "홍", whose CP949 bytes are also UTF-8.
+    /// Stands in for a code page: "é" and "논문" as CP1252 and CP949 write
+    /// them, and "홍", whose CP949 bytes are also UTF-8.
     fn table(entries: &'static [(&'static [u8], &'static str)]) -> impl Fn(&[u8]) -> Option<String> {
         move |bytes| {
             let mut text = String::new();
@@ -6047,6 +6058,23 @@ mod windows_command_tests {
         }
     }
     const CP949: &[(&[u8], &str)] = &[(b"\xb3\xed", "논"), (b"\xb9\xae", "문"), (b"\xc8\xab", "홍")];
+    const CP1252: &[(&[u8], &str)] = &[(b"\xe9", "é"), (b"\xb3", "³"), (b"\xed", "í"), (b"\xb9", "¹"), (b"\xae", "®")];
+
+    /// R18W-10: makeindex names its output in the ANSI code page.
+    #[test]
+    fn an_index_log_names_its_output_in_the_code_page_or_utf8_only_exactly() {
+        let korean = b"Generating output file \xb3\xed\xb9\xae.ind..done.\r\nOutput written in \xb3\xed\xb9\xae.ind.\r\n";
+        assert!(log_names(korean, "논문.ind", table(CP949)));
+        assert!(log_names(b"Output written in r\xe9sum\xe9.gls.\n", "résumé.gls", table(CP1252)));
+        assert!(log_names("Output written in 논문.ind.\n".as_bytes(), "논문.ind", |_| None));
+        // Another extension, code page or no code page at all.
+        assert!(!log_names(korean, "논문.nls", table(CP949)));
+        assert!(!log_names(korean, "논문.ind", table(CP1252)));
+        assert!(!log_names(korean, "논문.ind", |_| None));
+        // A lossy reading, and bytes that are UTF-8 for another name.
+        assert!(!log_names(b"Output written in \xff.ind.\n", "\u{fffd}.ind", |_| None));
+        assert!(!log_names(b"Output written in \xc8\xab.ind.\n", "홍.ind", table(CP949)));
+    }
 
     #[test]
     fn a_recorded_path_that_reads_two_ways_is_the_one_that_exists() {
