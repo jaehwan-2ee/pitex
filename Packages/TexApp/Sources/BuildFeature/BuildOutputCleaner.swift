@@ -14,6 +14,10 @@ public enum BuildOutputCleaner {
     /// the build itself does not declare.
     public static let auxiliaryExtensions = ["glo", "gls", "glg", "glsdefs", "acn", "acr", "alg", "nlo", "nls"]
 
+    /// The log of the tool that writes each index or glossary: the only
+    /// evidence that the file is not one its author wrote or corrected.
+    private static let indexLogs = ["ind": "ilg", "gls": "glg", "acr": "alg", "nls": "ilg"]
+
     /// What Clean removes, relative to the project root: the main document's
     /// `stem.ext` outputs, the `.aux` every TeX source of the project writes
     /// (`\include{chapters/ch1}` leaves `chapters/ch1.aux`), and minted's
@@ -21,6 +25,8 @@ public enum BuildOutputCleaner {
     /// R14M-17: `stem.bbl` is never included on SSH projects (`remote: true`);
     /// locally, passing `in root` checks `.fdb_latexmk`/`.blg`/MD5 provenance
     /// up front, and `clean(_:in:)` re-verifies provenance before unlinking.
+    /// R18M-01: an index or glossary needs its tool's log, which is not read
+    /// on the device, so SSH projects never include one either.
     public static func targets(
         stem: String,
         extensions: [String],
@@ -36,13 +42,13 @@ public enum BuildOutputCleaner {
         } else {
             includeBBL = sources.contains { $0.lowercased().hasSuffix(".bib") }
         }
-        let filteredExtensions = extensions.filter { ext in
+        let filteredExtensions = (extensions + auxiliaryExtensions).filter { ext in
             let lowered = ext.lowercased()
             if lowered == "bbl" && !includeBBL { return false }
-            if lowered == "ind" && remote { return false }
+            if indexLogs[lowered] != nil && remote { return false }
             return true
         }
-        var paths = (filteredExtensions + auxiliaryExtensions).map { "\(stem).\($0)" }
+        var paths = filteredExtensions.map { "\(stem).\($0)" }
         for source in sources where source.lowercased().hasSuffix(".tex") && source.split(separator: "/").last.map({ $0.count > 4 }) == true {
             paths.append(String(source.dropLast(4)) + ".aux")
         }
@@ -72,7 +78,7 @@ public enum BuildOutputCleaner {
         var blgInfo = stat()
         guard fstatat(parent.descriptor, "\(stem).blg", &blgInfo, AT_SYMLINK_NOFOLLOW) == 0,
               (blgInfo.st_mode & S_IFMT) == S_IFREG,
-              modifiedTime(blgInfo) >= bbl.modified else { return false }
+              modifiedTime(blgInfo) >= modifiedTime(bbl.info) else { return false }
         guard let dbFile = readRegularFile("\(stem).fdb_latexmk", in: parent.descriptor, maxBytes: maxProvenanceBytes),
               let db = String(data: dbFile.data, encoding: .utf8) else { return false }
         let folder = root.appendingPathComponent(target).deletingLastPathComponent()
@@ -88,6 +94,61 @@ public enum BuildOutputCleaner {
         }
     }
 
+    /// Whether `log` is the finished log of a makeindex, mendex, upmendex or
+    /// xindy run that wrote `name`, a file beside the log and at `target`
+    /// from the project root. Each run starts its log anew, and one shared
+    /// `.ilg` tells only about the last of them. The whole recorded name must
+    /// match: `other-main.gls` and `main.acr.bak` are other files.
+    private static func indexLog(_ log: Data, named logName: String, records name: String, at target: String, contents: Data) -> Bool {
+        let lines = String(decoding: log, as: UTF8.self)
+            .split(whereSeparator: \.isNewline).map(String.init)
+        guard lines.count >= 3 else { return false }
+        func field(_ line: String, _ start: String, _ end: String) -> String? {
+            guard let from = line.range(of: start), line.hasSuffix(end), from.upperBound <= line.index(line.endIndex, offsetBy: -end.count) else { return nil }
+            return String(line[from.upperBound...].dropLast(end.count))
+        }
+        func plain(_ path: String) -> String { path.hasPrefix("./") ? String(path.dropFirst(2)) : path }
+        if lines[0].hasPrefix(";; This logfile was generated automatically by `xindy'") {
+            // xindy names the output first. A run that fails logs an ERROR,
+            // or stops before the letter groups, and may leave the old file.
+            guard let output = field(lines[2], ", Output: \"", "\"").map(plain), output == name || output == target else { return false }
+            return lines.contains("Forming letter-groups:") && !lines.contains { $0.hasPrefix("ERROR:") }
+        }
+        let count = lines.count
+        let output: String?, transcript: String?
+        if lines[count - 1].hasPrefix("Transcript written in ") {
+            output = lines[count - 2].hasPrefix("Output written in ") ? field(lines[count - 2], "Output written in ", ".") : nil
+            transcript = field(lines[count - 1], "Transcript written in ", ".")
+            // makeindex counts the lines it wrote: a line added within the
+            // clock's resolution, or with its time put back, shows here.
+            guard let written = field(lines[count - 3], "done (", ").")?.split(separator: " ").first.flatMap({ Int($0) }),
+                  contents.count(where: { $0 == 0x0A }) == written else { return false }
+        } else {
+            output = lines[count - 1].hasPrefix("Output written in ") ? field(lines[count - 1], "Output written in ", ".") : nil
+            transcript = field(lines[count - 2], ", written in ", ".")
+        }
+        guard let output = output.map(plain), let transcript = transcript.map(plain) else { return false }
+        // The run's folder is unknown, but both names are relative to it.
+        return (output as NSString).lastPathComponent == name && (transcript as NSString).lastPathComponent == logName
+            && (output as NSString).deletingLastPathComponent == (transcript as NSString).deletingLastPathComponent
+    }
+
+    /// The state of `target` (a project-relative index or glossary) when its
+    /// tool's log, at least as new, proves the tool wrote it as it is; nil for
+    /// one written or corrected by hand and for anything that cannot be told.
+    /// shortcut: a change that keeps both the time and the line count passes.
+    private static func generatedIndex(_ target: String, in root: URL) -> stat? {
+        guard case .success(let parent) = ProjectContainment.lookUpParent(of: target, in: root) else { return nil }
+        let name = parent.name as NSString
+        guard let ext = indexLogs[name.pathExtension.lowercased()] else { return nil }
+        let logName = name.deletingPathExtension + "." + ext
+        guard let output = readRegularFile(parent.name, in: parent.descriptor, maxBytes: maxProvenanceBytes),
+              let log = readRegularFile(logName, in: parent.descriptor, maxBytes: maxProvenanceBytes),
+              modifiedTime(log.info) >= modifiedTime(output.info),
+              indexLog(log.data, named: logName, records: parent.name, at: target, contents: output.data) else { return nil }
+        return output.info
+    }
+
     /// Removes `targets` under `root` and returns the ones whose removal
     /// failed. A file target must be a regular file and a folder target a
     /// real folder: a link or a different kind of entry with an output's name
@@ -99,18 +160,9 @@ public enum BuildOutputCleaner {
         let rootDescriptor = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard rootDescriptor >= 0 else { return errno == ENOENT ? [] : targets }
         close(rootDescriptor)
-        // R6M-18: check whether each `.ind` target has a companion `.idx` or
-        // `.ilg` before the loop unlinks `.idx`; keep standalone `.ind` files.
-        let regenerableIndexes: Set<String> = Set(targets.filter { target in
-            guard !target.hasSuffix("/"), target.lowercased().hasSuffix(".ind") else { return false }
-            guard case .success(let parent) = ProjectContainment.lookUpParent(of: target, in: root) else { return false }
-            let stem = String(parent.name.dropLast(4))
-            return ["idx", "ilg"].contains { ext in
-                var info = stat()
-                return fstatat(parent.descriptor, "\(stem).\(ext)", &info, AT_SYMLINK_NOFOLLOW) == 0
-                    && (info.st_mode & S_IFMT) == S_IFREG
-            }
-        })
+        // R18M-01: read each index and glossary log before the loop unlinks it.
+        var generatedIndexes: [String: stat] = [:]
+        for target in targets where isIndex(target) { generatedIndexes[target] = generatedIndex(target, in: root) }
         // R14M-17: verify `.bbl` provenance before the loop unlinks `.fdb_latexmk`
         // and `.blg`; keep hand-edited or publisher-supplied `.bbl` files.
         let generatedBibliographies: Set<String> = Set(targets.filter { target in
@@ -119,9 +171,7 @@ public enum BuildOutputCleaner {
         var failed: [String] = []
         for target in targets {
             let isFolder = target.hasSuffix("/")
-            if !isFolder, target.lowercased().hasSuffix(".ind"), !regenerableIndexes.contains(target) {
-                continue
-            }
+            if isIndex(target), generatedIndexes[target] == nil { continue }
             if !isFolder, target.lowercased().hasSuffix(".bbl"), !generatedBibliographies.contains(target) {
                 continue
             }
@@ -137,6 +187,9 @@ public enum BuildOutputCleaner {
                 if errno != ENOENT { failed.append(target) }
                 continue
             }
+            // Replaced or changed since its log was read.
+            if let proven = generatedIndexes[target],
+               proven.st_ino != info.st_ino || proven.st_size != info.st_size || modifiedTime(proven) != modifiedTime(info) { continue }
             let kind = info.st_mode & S_IFMT
             if isFolder, kind == S_IFDIR {
                 if !removeFolder(Array(parent.name.utf8CString), in: parent.descriptor) { failed.append(target) }
@@ -147,6 +200,10 @@ public enum BuildOutputCleaner {
         return failed
     }
 
+    private static func isIndex(_ target: String) -> Bool {
+        !target.hasSuffix("/") && indexLogs[(target as NSString).pathExtension.lowercased()] != nil
+    }
+
     private static func modifiedTime(_ info: stat) -> (Int64, Int64) {
         #if canImport(Darwin)
         (Int64(info.st_mtimespec.tv_sec), Int64(info.st_mtimespec.tv_nsec))
@@ -155,7 +212,7 @@ public enum BuildOutputCleaner {
         #endif
     }
 
-    private static func readRegularFile(_ name: String, in parent: Int32, maxBytes: Int) -> (data: Data, modified: (Int64, Int64))? {
+    private static func readRegularFile(_ name: String, in parent: Int32, maxBytes: Int) -> (data: Data, info: stat)? {
         let fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -171,7 +228,7 @@ public enum BuildOutputCleaner {
                 if errno == EINTR { continue }
                 return nil
             }
-            if count == 0 { return (data, modifiedTime(info)) }
+            if count == 0 { return (data, info) }
             guard data.count + count <= maxBytes else { return nil }
             data.append(contentsOf: buffer[0..<count])
         }

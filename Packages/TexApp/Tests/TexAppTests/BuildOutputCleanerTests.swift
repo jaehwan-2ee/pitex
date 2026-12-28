@@ -31,10 +31,10 @@ final class BuildOutputCleanerTests: XCTestCase {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("clean-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: root) }
-        let generated = ["thesis/main.pdf", "thesis/main.aux", "thesis/main.gls", "thesis/main.acn", "thesis/main.nlo",
+        let generated = ["thesis/main.pdf", "thesis/main.aux", "thesis/main.acn", "thesis/main.nlo",
                          "thesis/chapters/ch1.aux", "thesis/_minted-main/x.pygtex", "thesis/_minted/y.pygtex"]
         let kept = ["thesis/main.tex", "thesis/chapters/ch1.tex", "thesis/figures/plot.pdf", "thesis/notes.aux.txt",
-                    "thesis/other.aux", "thesis/main.ist", "thesis/메모.md"]
+                    "thesis/other.aux", "thesis/main.ist", "thesis/main.gls", "thesis/메모.md"]
         for path in generated + kept {
             let url = root.appendingPathComponent(path)
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -191,7 +191,7 @@ final class BuildOutputCleanerTests: XCTestCase {
     /// R6M-18 & R14M-17: Clean preserves main.bbl unless `main.fdb_latexmk`
     /// proves a `bibtex`/`biber` rule produced its exact bytes, `main.blg` is
     /// at least as recent, and every recorded `.bib` exists inside `root`;
-    /// preserves main.ind when no `.idx`/`.ilg` exists.
+    /// preserves main.ind without makeindex's log, `.idx` or not (R18M-01).
     func testCleanPreservesNonRegenerableBblAndInd() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("clean-bbl-\(UUID().uuidString)")
@@ -212,7 +212,7 @@ final class BuildOutputCleanerTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("main.ind").path))
 
         // An unrelated .bib or .blg alone never removes a hand-edited main.bbl,
-        // while main.idx allows main.ind to be cleaned.
+        // nor main.idx a hand-edited main.ind.
         try Data("@book{unrelated,title={T}}\n".utf8).write(to: root.appendingPathComponent("unrelated.bib"))
         try Data("log\n".utf8).write(to: root.appendingPathComponent("main.blg"))
         try Data("x".utf8).write(to: root.appendingPathComponent("main.idx"))
@@ -228,7 +228,154 @@ final class BuildOutputCleanerTests: XCTestCase {
         XCTAssertEqual(BuildOutputCleaner.clean(withUnrelated, in: root), [])
         XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("main.bbl").path))
         XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("main.idx").path))
-        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("main.ind").path))
+        XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("main.ind").path))
+    }
+
+    /// makeindex's log of a run that wrote `lines` lines.
+    private func makeindexLog(_ output: String, _ log: String, lines: Int = 2) -> String {
+        """
+        This is makeindex, version 2.17 [TeX Live 2023] (kpathsea + Thai support).
+        Scanning input file main.idx....done (2 entries accepted, 0 rejected).
+        Sorting entries....done (2 comparisons).
+        Generating output file \(output)....done (\(lines) lines written, 0 warnings).
+        Output written in \(output).
+        Transcript written in \(log).
+
+        """
+    }
+
+    private func mendexLog(_ output: String, _ log: String) -> String {
+        """
+        This is upmendex version 1.07 [ICU 74.2] (TeX Live 2023).
+        Scanning input file main.idx....done (2 entries accepted, 0 rejected).
+        Making index file....done.
+        0 warnings, written in \(log).
+        Output written in \(output).
+
+        """
+    }
+
+    private func xindyLog(_ output: String, end: String = "Forming letter-groups:\nLetter-group: \"t\" -> \"T\"") -> String {
+        """
+        ;; This logfile was generated automatically by `xindy'
+        ;; at 28.12.2026  16:26:10
+        ;; Indexstyle: "/tmp/VJUl6oEZWz", Rawindex: "/tmp/xQbjQbpKbf", Output: "\(output)"
+
+
+        Building indexentry-tree:
+        Hierdepth of index is :TREE
+
+        \(end)
+        """
+    }
+
+    /// Writes `stem.ext` and its log at the given times, cleans, and says
+    /// whether the output is still there.
+    private func outputSurvivesClean(
+        _ target: String, log: String?, text: String = "one\ntwo\n", written: TimeInterval = 0, logged: TimeInterval = 0,
+        prepare: (URL) throws -> Void = { _ in }
+    ) throws -> Bool {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("clean-index-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let output = root.appendingPathComponent(target)
+        try fm.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: output)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        try fm.setAttributes([.modificationDate: start.addingTimeInterval(written)], ofItemAtPath: output.path)
+        let logExtension = ["ind": "ilg", "nls": "ilg", "gls": "glg", "acr": "alg"][output.pathExtension]!
+        let logURL = output.deletingPathExtension().appendingPathExtension(logExtension)
+        if let log {
+            try Data(log.utf8).write(to: logURL)
+            try fm.setAttributes([.modificationDate: start.addingTimeInterval(logged)], ofItemAtPath: logURL.path)
+        }
+        try prepare(root)
+        let stem = (target as NSString).deletingPathExtension
+        let targets = BuildOutputCleaner.targets(stem: stem, extensions: ["idx", "ind", "ilg"], sources: [stem + ".tex"], in: root)
+        XCTAssertTrue(targets.contains(target))
+        XCTAssertEqual(BuildOutputCleaner.clean(targets, in: root), [])
+        XCTAssertNil(try? fm.attributesOfItem(atPath: logURL.path), "the log itself is always an output")
+        return (try? fm.attributesOfItem(atPath: output.path)) != nil
+    }
+
+    /// R18M-01: an index, glossary, acronym list or nomenclature goes when
+    /// the log of the tool that wrote it, in each tool's own words, names it.
+    func testCleanRemovesIndexesTheirToolsWrote() throws {
+        for (ext, log) in [("ind", "ilg"), ("gls", "glg"), ("acr", "alg"), ("nls", "ilg")] {
+            for stem in ["main", "my paper", "논문", "it's v1.2"] {
+                let (name, logName) = ("\(stem).\(ext)", "\(stem).\(log)")
+                // Tools write both files within one tick of a coarse clock.
+                XCTAssertFalse(try outputSurvivesClean(name, log: makeindexLog(name, logName)), name)
+                XCTAssertFalse(try outputSurvivesClean(name, log: makeindexLog("./\(name)", logName), logged: 1), name)
+                XCTAssertFalse(try outputSurvivesClean(name, log: mendexLog(name, logName)), name)
+                XCTAssertFalse(try outputSurvivesClean(name, log: xindyLog(name)), name)
+                // Run beside the document, or from the project root.
+                for folder in ["", "sub dir/"] {
+                    XCTAssertFalse(try outputSurvivesClean("sub dir/\(name)", log: makeindexLog(folder + name, folder + logName)), folder + name)
+                    XCTAssertFalse(try outputSurvivesClean("sub dir/\(name)", log: xindyLog(folder + name)), folder + name)
+                }
+            }
+        }
+        // makeindex breaks the line before the count when it warns.
+        let warned = makeindexLog("main.ind", "main.ilg").replacingOccurrences(
+            of: "main.ind....done", with: "main.ind....\n## Warning (input = main.idx, line = 1; output = main.ind, line = 3):\n   -- Unmatched range opening operator (.\ndone")
+        XCTAssertFalse(try outputSurvivesClean("main.ind", log: warned))
+        // A Mac folder may hold the name decomposed.
+        XCTAssertFalse(try outputSurvivesClean("논문.gls", log: makeindexLog("논문.gls".decomposedStringWithCanonicalMapping, "논문.glg")))
+    }
+
+    /// R18M-01: anything else with such a name may be the author's: written
+    /// by hand, corrected after the run, or named by no log.
+    func testCleanKeepsIndexesNoLogVouchesFor() throws {
+        for (ext, log) in [("ind", "ilg"), ("gls", "glg"), ("acr", "alg"), ("nls", "ilg")] {
+            let (name, logName) = ("main.\(ext)", "main.\(log)")
+            let kept: [(String, String?, TimeInterval)] = [
+                ("no log", nil, 0),
+                ("empty log", "", 0),
+                ("edited after the run", makeindexLog(name, logName), 1),
+                ("edited after the run", xindyLog(name), 1),
+                ("lines added at the same time", makeindexLog(name, logName, lines: 1), 0),
+                ("another file", makeindexLog("other-\(name)", logName), 0),
+                ("another file", makeindexLog("\(name).bak", logName), 0),
+                ("another file", mendexLog("\(name).bak", logName), 0),
+                ("another file", xindyLog("other-\(name)"), 0),
+                ("another folder", makeindexLog("old/\(name)", logName), 0),
+                ("another folder", xindyLog("old/\(name)"), 0),
+                ("another log", makeindexLog(name, "other-\(logName)"), 0),
+                ("named in passing", "Output written in \(name).\nstopped\nhere\n", 0),
+                ("nothing written", "This is makeindex\nScanning\nNothing written in \(name).\nTranscript written in \(logName).\n", 0),
+                ("failed", xindyLog(name, end: "ERROR: Opening file \"\(name)\" failed!"), 0),
+                ("failed", xindyLog(name, end: "Forming letter-groups:\nERROR: Opening file \"\(name)\" failed!"), 0),
+                ("failed", xindyLog(name, end: ""), 0),
+            ]
+            for (why, text, written) in kept {
+                XCTAssertTrue(try outputSurvivesClean(name, log: text, written: written), "\(name): \(why)")
+            }
+        }
+        // An index and a nomenclature share one log: only the last one is named.
+        XCTAssertTrue(try outputSurvivesClean("main.ind", log: makeindexLog("main.nls", "main.ilg")))
+        XCTAssertTrue(try outputSurvivesClean("main.nls", log: makeindexLog("main.ind", "main.ilg")))
+    }
+
+    /// R18M-01: neither a link with the output's name nor a link in place of
+    /// its log counts.
+    func testCleanKeepsLinkedIndexesAndDoesNotTrustALinkedLog() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("clean-index-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        func put(_ text: String, _ name: String) throws { try Data(text.utf8).write(to: root.appendingPathComponent(name)) }
+        try put("one\ntwo\n", "shared.txt")
+        try put("one\ntwo\n", "main.gls")
+        try put(makeindexLog("main.gls", "main.glg"), "real.log")
+        try put(makeindexLog("main.acr", "main.alg"), "main.alg")
+        try fm.createSymbolicLink(at: root.appendingPathComponent("main.glg"), withDestinationURL: root.appendingPathComponent("real.log"))
+        try fm.createSymbolicLink(at: root.appendingPathComponent("main.acr"), withDestinationURL: root.appendingPathComponent("shared.txt"))
+
+        XCTAssertEqual(BuildOutputCleaner.clean(["main.gls", "main.acr"], in: root), [])
+        XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("main.gls").path))
+        XCTAssertNotNil(try? fm.destinationOfSymbolicLink(atPath: root.appendingPathComponent("main.acr").path))
+        XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("shared.txt").path))
     }
 
     /// R14M-17 & R14L-09: verifies bibtex/biber provenance in `.fdb_latexmk`,
@@ -353,6 +500,12 @@ final class BuildOutputCleanerTests: XCTestCase {
             remote: true
         )
         XCTAssertFalse(remoteTargets.contains("main.ind"))
+        // R18M-01: the device's logs are not read, so nothing vouches for these.
+        for name in ["main.gls", "main.acr", "main.nls"] {
+            XCTAssertTrue(localTargets.contains(name))
+            XCTAssertFalse(remoteTargets.contains(name))
+        }
+        XCTAssertTrue(remoteTargets.contains("main.glo"))
         XCTAssertFalse(remoteTargets.contains("main.bbl"))
         XCTAssertTrue(remoteTargets.contains("main.aux"))
     }
