@@ -1661,6 +1661,17 @@ impl AppState {
                         names.join(", ")
                     ));
                 }
+                if !plan.outside_includes.is_empty() {
+                    let names: Vec<String> = plan
+                        .outside_includes
+                        .iter()
+                        .map(|f| workspace_ops::relative_posix_path(f, &root).unwrap_or_else(|| f.display().to_string()))
+                        .collect();
+                    notices.push(format!(
+                        "Check \\include in {}. Its chapters are now outside the main file's folder, where TeX may refuse to write their .aux files. Use \\input or move the chapters too.",
+                        names.join(", ")
+                    ));
+                }
                 if !notices.is_empty() {
                     st.toast(&notices.join(" "));
                 }

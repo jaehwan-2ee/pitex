@@ -2188,6 +2188,11 @@ fn subimport_bases(root: &Folder, from: &[Folder], own: &Folder, traced: bool) -
     }
 }
 
+/// A source's own folder, unless TeX is known to search it.
+fn guessed_folder<'a>(own: &'a Folder, root: &Folder, from: &[Folder]) -> Option<&'a Folder> {
+    (own != root && !from.contains(own)).then_some(own)
+}
+
 /// The name an `\import{dir}{file}` reads from the folder it starts in.
 fn import_name(dir: &str, file: &str) -> String {
     let slash = if dir.is_empty() || dir.ends_with('/') { "" } else { "/" };
@@ -2246,13 +2251,16 @@ fn resolve_reference(token: &str, default_exts: &[&str], search_bases: &[PathBuf
 /// looked up in did, or the move put a namesake earlier in the search.
 /// `fallback` holds folders TeX is not known to search, for a name that reads
 /// nothing in the others. `wanted`, the name another paper needs, is taken
-/// when it reads the same file here too.
+/// when it reads the same file here too. `own` is the source's own folder when
+/// TeX is not known to search it: a file found there that stays is read some
+/// other way (`\input@path`, TEXINPUTS), whatever folder the source moves to.
 fn rewrite_target_for_move(
     raw_token: &str,
     default_exts: &[&str],
     search_bases: &[Folder],
     fallback: &[Folder],
     wanted: Option<&str>,
+    own: Option<&Folder>,
     moves: &[(PathBuf, PathBuf)],
 ) -> Option<String> {
     let trimmed = raw_token.trim();
@@ -2303,6 +2311,9 @@ fn rewrite_target_for_move(
         find(fallback)
     });
     let (base, target, moved, implied_ext) = found?;
+    if !moved && base.0 != base.1 && own == Some(&base) {
+        return None;
+    }
     let after: Vec<PathBuf> = search_bases.iter().map(|(_, new)| new.clone()).collect();
     let is_target = |found: PathBuf| found == target || is_same_filesystem_entry(&found, &target);
     if let Some(wanted) = wanted.filter(|name| resolve_reference(name, default_exts, &after).is_some_and(is_target)) {
@@ -2353,6 +2364,9 @@ pub struct ReferenceUpdatePlan {
     /// Files shared by multiple papers whose active root or `\graphicspath`
     /// contexts disagree on how to rewrite a reference, so it was left unchanged.
     pub ambiguous: Vec<PathBuf>,
+    /// Files with an `\include` that now names a chapter above the main's
+    /// folder, where TeX by default refuses to write the chapter's `.aux`.
+    pub outside_includes: Vec<PathBuf>,
 }
 
 /// Scans `.tex` files for references to any moved/renamed file or directory and
@@ -2487,8 +2501,8 @@ pub fn plan_reference_updates(
         None
     };
     // `\import{dir}{file}` after the move, in the folders it is looked up in.
-    let rewrite_import = |dir: &str, file: &str, bases: &[Folder]| -> Option<(String, String)> {
-        let combined = rewrite_target_for_move(&import_name(dir, file), &["tex"], bases, &[], None, &norm_moves)?;
+    let rewrite_import = |dir: &str, file: &str, bases: &[Folder], own: Option<&Folder>| -> Option<(String, String)> {
+        let combined = rewrite_target_for_move(&import_name(dir, file), &["tex"], bases, &[], None, own, &norm_moves)?;
         // The folder is where the names inside are looked up. Keep it when the
         // file's half is a path, or that half when only the folder moved.
         let stays = file.contains('/')
@@ -2580,8 +2594,12 @@ pub fn plan_reference_updates(
                 // The folder an `\import` found from `base` names. Its text
                 // changes only when one end of it moved.
                 let import = |dir: &str, file: &str, base: &Folder, (before, after): &Folder| {
+                    let guess = guessed_folder(own, root, from);
+                    if before == after && guess == Some(base) {
+                        return joined(&(base.0.clone(), base.0.clone()), dir, dir);
+                    }
                     let moved = base.0 != base.1 || before != after;
-                    let new = moved.then(|| rewrite_import(dir, file, std::slice::from_ref(base))).flatten();
+                    let new = moved.then(|| rewrite_import(dir, file, std::slice::from_ref(base), guess)).flatten();
                     joined(base, dir, new.as_ref().map_or(dir, |(dir, _)| dir))
                 };
                 let ((child, _), folder) = match lookup {
@@ -2844,6 +2862,7 @@ pub fn plan_reference_updates(
             };
             // Where no main is seen to read this file, a macro may read it
             // from its own folder.
+            let guess = Some(file_dir).filter(|own| !bases.contains(own));
             let mut fallback = vec![file_dir.clone()];
             if text[name.at..].starts_with("\\subfile") {
                 // It goes on from the innermost `\import` folder only.
@@ -2862,7 +2881,7 @@ pub fn plan_reference_updates(
             };
             // `wanted` comes as it is written, with its quotes or braces.
             let wanted = wanted.map(|text| text.replace(['"', '{', '}'], ""));
-            let replaced = rewrite_target_for_move(&file, name.exts, &bases, &fallback, wanted.as_deref(), &norm_moves)?;
+            let replaced = rewrite_target_for_move(&file, name.exts, &bases, &fallback, wanted.as_deref(), guess, &norm_moves)?;
             // A space in the old name was read: biblatex's `\bibliography` keeps one.
             let lost = if file.contains(' ') { name.lost.trim_end() } else { name.lost };
             // Without braces a space ends the name, and pdfTeX reads no new accent or Hangul.
@@ -2879,6 +2898,7 @@ pub fn plan_reference_updates(
         };
         // The edits of the `\import`s and the `\graphicspath`s for one owning paper.
         let edits_from = |(root, from, _, subfiles): &Reader| -> Vec<ReferenceEdit> {
+            let guess = guessed_folder(file_dir, root, from);
             let mut edits: Vec<ReferenceEdit> = Vec::new();
             let blanked = blanked_per_file[idx].as_str();
             let scan_import_pair =
@@ -2898,7 +2918,7 @@ pub fn plan_reference_updates(
                             .chunks(1)
                             .find(|base| resolve_included(&name, &["tex"], base).is_some())
                             .unwrap_or(bases);
-                        let Some((new_dir, new_file)) = rewrite_import(dir_core, file_core, bases) else { continue };
+                        let Some((new_dir, new_file)) = rewrite_import(dir_core, file_core, bases, guess) else { continue };
                         // One edit: half a name reads no file. An empty folder
                         // may still hold a comment: insert before it.
                         let lead = if dir_core.is_empty() { 0 } else { dir.as_str().len() - dir.as_str().trim_start().len() };
@@ -2931,7 +2951,10 @@ pub fn plan_reference_updates(
                     // The first folder where the entry was one.
                     let found = graphics_starts(root, from, file_dir, *subfiles)
                         .into_iter()
-                        .find_map(|base| Some((graphics_folder(dir, &base)?.1, base.1)));
+                        .find_map(|base| Some((graphics_folder(dir, &base)?, base)))
+                        // As for names: one only the file's own folder has, and that stays.
+                        .filter(|((before, after), base)| before != after || guess != Some(base))
+                        .map(|((_, after), base)| (after, base.1));
                     let Some((after, base)) = found.filter(|(after, base)| lexical_normalize(&base.join(dir)) != *after) else {
                         continue;
                     };
@@ -2959,6 +2982,8 @@ pub fn plan_reference_updates(
             }
             edits.retain(|edit| other.contains(edit));
         }
+        let text_at = |at: usize| &text[at..];
+        let mut outside = false;
         for name in &names_per_file[idx] {
             let texts: Vec<_> = file_contexts[idx].iter().map(|reader| name_edit(reader, name, None)).collect();
             let text = if texts.iter().all(|text| *text == texts[0]) {
@@ -2971,7 +2996,15 @@ pub fn plan_reference_updates(
                 found_ambiguity |= shared.is_none();
                 shared.cloned().map(Some)
             };
+            let climbs = |name: &str| name.trim_start_matches([' ', '"']).starts_with("../");
+            let include = text_at(name.at).strip_prefix("\\include").is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphabetic()));
+            outside |= include
+                && text.as_ref().is_some_and(|new| new.as_deref().is_some_and(climbs))
+                && !climbs(text_at(name.range.start));
             edits.extend(text.map(|text| (name.range.start, name.range.end, text, 1)));
+        }
+        if outside {
+            plan.outside_includes.push(file_path.clone());
         }
         if found_ambiguity {
             plan.ambiguous.push(file_path.clone());
@@ -3027,7 +3060,7 @@ pub fn plan_reference_updates(
                     (candidate != core).then_some(candidate)
                 })
             } else {
-                rewrite_target_for_move(core, &["tex"], &[(file_dir.clone(), file_dir.clone())], &[], None, &norm_moves)
+                rewrite_target_for_move(core, &["tex"], &[(file_dir.clone(), file_dir.clone())], &[], None, None, &norm_moves)
             };
             if let Some(replaced) = replaced {
                 // LaTeX drops a space from an option, and a comma or `]` ends it.
@@ -5099,7 +5132,7 @@ mod tests {
         let mut after: std::collections::HashMap<String, String> =
             texts.iter().map(|(path, text)| (name(path), text.clone())).collect();
         after.extend(updated(&plan.updates, &root));
-        (after, plan.unwritable.iter().chain(&plan.ambiguous).map(|path| name(path)).collect())
+        (after, plan.unwritable.iter().chain(&plan.ambiguous).chain(&plan.outside_includes).map(|path| name(path)).collect())
     }
 
     fn paper(packages: &str, body: &str) -> String {
@@ -5129,6 +5162,55 @@ mod tests {
             assert_eq!(alone["parts/one/intro.tex"], deeper.replace("{near}", "{../../chapters/near}"), "{reads}");
             assert!(told.is_empty() && told_alone.is_empty(), "{reads}: {told:?} {told_alone:?}");
         }
+    }
+
+    /// `\input@path`, TEXINPUTS or a macro in `\graphicspath` can lead TeX to a
+    /// file beside the source. Moving the source leaves such a name right.
+    #[test]
+    fn a_name_found_only_beside_the_moved_source_stays() {
+        let text = "\\input{near}\n\\subimport{sub/}{part}\n\\graphicspath{{figs/}}\n\\includegraphics{plot}\n\\RequirePackage{helper}\n";
+        let main = paper("graphicx,import", "\\input{chapters/two}");
+        let unseen = paper("graphicx,import", "\\newcommand\\ch[1]{\\input{chapters/#1}}\\ch{two}");
+        for main in [&main, &unseen] {
+            let files = [
+                ("main.tex", main.as_str()),
+                ("chapters/two.tex", text),
+                ("chapters/near.tex", "x"),
+                ("chapters/sub/part.tex", "\\input{deep}\n"),
+                ("chapters/sub/deep.tex", "x"),
+                ("chapters/figs/plot.pdf", "x"),
+                ("chapters/helper.sty", "x"),
+            ];
+            let (after, told) = after_move(&files, ("chapters/two.tex", "parts/deep/two.tex"));
+            assert_eq!(after["parts/deep/two.tex"], text);
+            assert_eq!(after["chapters/sub/part.tex"], files[3].1);
+            assert!(told.is_empty(), "{told:?}");
+            // The file itself is followed.
+            let (after, _) = after_move(&files, ("chapters/near.tex", "chapters/next.tex"));
+            assert_eq!(after["chapters/two.tex"], text.replace("{near}", "{next}"));
+            let (after, _) = after_move(&files, ("chapters/figs", "chapters/img"));
+            assert_eq!(after["chapters/two.tex"], text.replace("{figs/}", "{img/}"));
+        }
+    }
+
+    /// TeX writes a chapter's `.aux` beside it, and by default not above the main file.
+    #[test]
+    fn an_include_that_leaves_the_main_folder_is_reported() {
+        for (reads, told_at) in [("\\include{chapters/two}", vec!["paper/main.tex"]), ("\\input{chapters/two}", vec![])] {
+            let main = paper("graphicx", reads);
+            let files = [("main.tex", main.as_str()), ("chapters/two.tex", "x")];
+            let (after, told) = after_move(&files, ("main.tex", "paper/main.tex"));
+            assert_eq!(after["paper/main.tex"], main.replace("chapters", "../chapters"));
+            assert_eq!(told, told_at, "{reads}");
+            let (_, told) = after_move(&files, ("chapters", "parts"));
+            assert!(told.is_empty(), "{reads}: {told:?}");
+        }
+        // It was there before the move.
+        let main = paper("graphicx", "\\include{../chapters/two}");
+        let files = [("paper/main.tex", main.as_str()), ("chapters/two.tex", "x")];
+        let (after, told) = after_move(&files, ("chapters", "parts"));
+        assert_eq!(after["paper/main.tex"], main.replace("chapters", "parts"));
+        assert!(told.is_empty(), "{told:?}");
     }
 
     /// Plain names are read from the main file's folder: they stay when a
