@@ -568,7 +568,8 @@ struct WorkspaceView: View {
                         await workspace.closeDocument(url)
                     }
                 }
-            }
+            },
+            onVimForceClose: { Task { await workspace.forceQuit(adapter) } }
         )
             .accessibilityIdentifier(focused ? "pitex.editor" : "pitex.editor.secondary")
             .overlay(alignment: .top) {

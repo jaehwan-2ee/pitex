@@ -2910,16 +2910,47 @@ final class WorkspaceModel: ObservableObject {
         return alert.runModal() == .alertSecondButtonReturn
     }
 
-    func closeDocument(_ url: URL) async {
+    /// Vim's `:q!` in `editor`: closes its document without asking, saving or uploading. While the
+    /// other pane shows the same document only this pane ends, and the edits stay in that one.
+    func forceQuit(_ editor: EditorMacAdapter) async {
+        if editor === splitPane?.environment.editor { await focusPassivePane() }
+        guard editor === environment?.editor, !isClosing, let url = activeDocumentURL else { return }
+        guard EditorSplit.forceQuitEndsPaneOnly(active: url, split: splitPane?.split) else {
+            return await closeDocument(url, discardingEdits: true)
+        }
+        await flushEditors()
+        await takePassivePane(leaving: nil)
+        await refreshEditors(showing: url)
+    }
+
+    /// `discardingEdits` drops this document's unsaved text and leaves its file as it is on disk; a
+    /// normal close asks (local) or saves and uploads (SSH).
+    func closeDocument(_ url: URL, discardingEdits: Bool = false) async {
         guard let root = projectURL, !isClosing else { return }
-        guard await resolveConflictsBeforeClose(matching: url), projectURL == root, !isClosing else { return }
-        if remote == nil {
-            guard await confirmLocalClose(matching: url) else { return }
-            guard projectURL == root, !isClosing else { return }
-            retireSession(for: url)
+        var discarded: DocumentSessionCore.DocumentSession?
+        if discardingEdits {
+            // A file a running rename moves stays open under its new name.
+            await waitForFileOperations()
+            guard projectURL == root, !isClosing, openDocuments.contains(url),
+                  let path = try? Self.relativePath(for: url, root: root) else { return }
+            // Out of the list at once: no queued write lands, and a save of the other tabs
+            // already under way neither writes this text nor fails over it.
+            if let index = registeredSessions.firstIndex(where: { $0.path == path }) {
+                let session = registeredSessions.remove(at: index)
+                session.retire()
+                cancelAutosave(for: session)
+                discarded = session
+            }
+        } else {
+            guard await resolveConflictsBeforeClose(matching: url), projectURL == root, !isClosing else { return }
+            if remote == nil {
+                guard await confirmLocalClose(matching: url) else { return }
+                guard projectURL == root, !isClosing else { return }
+                retireSession(for: url)
+            }
         }
         let context = projectGeneration
-        let savingRemote = remote != nil
+        let savingRemote = remote != nil && !discardingEdits
         isClosing = true
         defer { isClosing = false }
         if savingRemote {
@@ -2947,6 +2978,9 @@ final class WorkspaceModel: ObservableObject {
             autosaveTasks.removeValue(forKey: session.instanceID)?.cancel()
             session.retire()
             _ = try? await registry.close(projectRoot: root, session: session)
+            BufferRecovery.record()
+        } else if let discarded {
+            _ = try? await registry.close(projectRoot: root, session: discarded)
             BufferRecovery.record()
         }
         openDocuments.removeAll { $0 == url }

@@ -53,4 +53,10 @@ public struct EditorSplit: Equatable, Sendable {
         if url == split.other { return .dropPassive }
         return url == active ? .promotePassive : .keep
     }
+
+    /// `:q!` in one of two panes on the same document ends that pane only, as
+    /// Vim closes a window: the other still shows the buffer and its edits.
+    public static func forceQuitEndsPaneOnly(active: URL?, split: EditorSplit?) -> Bool {
+        active != nil && split?.other == active
+    }
 }

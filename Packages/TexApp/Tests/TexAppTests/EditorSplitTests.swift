@@ -48,4 +48,14 @@ final class EditorSplitTests: XCTestCase {
         XCTAssertEqual(EditorSplit.closing(a, active: a, split: nil), .keep)
         XCTAssertEqual(EditorSplit.closing(b, active: nil, split: split), .dropPassive)
     }
+
+    /// R18M-15: the edits of a document the other pane still shows are not discarded.
+    func testForceQuitKeepsADocumentTheOtherPaneShows() {
+        for focusRight in [false, true] {
+            XCTAssertTrue(EditorSplit.forceQuitEndsPaneOnly(active: a, split: EditorSplit(other: a, focusRight: focusRight)))
+            XCTAssertFalse(EditorSplit.forceQuitEndsPaneOnly(active: a, split: EditorSplit(other: b, focusRight: focusRight)))
+            XCTAssertFalse(EditorSplit.forceQuitEndsPaneOnly(active: nil, split: EditorSplit(other: a, focusRight: focusRight)))
+        }
+        XCTAssertFalse(EditorSplit.forceQuitEndsPaneOnly(active: a, split: nil))
+    }
 }

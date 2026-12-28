@@ -365,7 +365,7 @@ final class VimEngineTests: XCTestCase {
     func testExCommands() {
         var save = Harness("|a")
         save.type(":w<CR>:q<CR>:wq<CR>:x<CR>:q!<CR>")
-        XCTAssertEqual(save.commands, [.save, .close, .saveAndClose, .saveAndClose, .close])
+        XCTAssertEqual(save.commands, [.save, .close, .saveAndClose, .saveAndClose, .forceClose])
 
         let twenty = (1...20).map { "  line \($0)" }.joined(separator: "\n")
         var jump = Harness("|" + twenty)

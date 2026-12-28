@@ -32,6 +32,8 @@ public enum VimKey: Sendable, Equatable {
 
 public enum VimCommand: Sendable, Equatable {
     case save, close, saveAndClose
+    /// `:q!`: close and discard this buffer's unsaved edits.
+    case forceClose
     case undo(Int), redo(Int)
 }
 
@@ -510,7 +512,8 @@ public struct VimState: Sendable, Equatable {
         let here = NSRange(location: caret, length: 0)
         switch command {
         case "w": return VimOutcome(selection: here, command: .save)
-        case "q", "q!": return VimOutcome(selection: here, command: .close)
+        case "q": return VimOutcome(selection: here, command: .close)
+        case "q!": return VimOutcome(selection: here, command: .forceClose)
         case "wq", "x": return VimOutcome(selection: here, command: .saveAndClose)
         default:
             guard let number = Int(command), number >= 0 else { return VimOutcome(selection: here) }
