@@ -419,6 +419,32 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertNil(RemoteMirror.containing(URL(fileURLWithPath: "/tmp/elsewhere.tex"), store: store))
     }
 
+    /// R18M-16: a folder or file inside a mirror opens the mirror itself, whose root the device's paths start at.
+    func testAMirrorsSubfolderOpensTheWholeMirror() throws {
+        let store = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-mirror-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: store) }
+        let mirror = try RemoteMirror.prepare(
+            for: RemoteProject(connection: SSHConnection(name: "box", destination: "example"), remoteRoot: "/home/u/thesis"), store: store)
+        let paper = mirror.root.appendingPathComponent("paper", isDirectory: true)
+        try FileManager.default.createDirectory(at: paper, withIntermediateDirectories: true)
+        let main = paper.appendingPathComponent("main.tex")
+        try "x".write(to: main, atomically: true, encoding: .utf8)
+        for selected in [mirror.root, paper, main] {
+            let found = try XCTUnwrap(RemoteMirror.containing(selected, store: store))
+            let project = found.project(for: selected)
+            // As spelled in `selected`, so the document's path stays below the root's.
+            XCTAssertEqual(project.root.path, mirror.root.standardizedFileURL.path)
+            XCTAssertEqual(project.selected.path, selected.standardizedFileURL.path)
+        }
+        // A link from elsewhere still opens the mirror, at the file it leads to.
+        let link = store.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: paper)
+        let linked = link.appendingPathComponent("main.tex")
+        let project = try XCTUnwrap(RemoteMirror.containing(linked, store: store)).project(for: linked)
+        XCTAssertEqual(project.selected.path, main.resolvingSymlinksInPath().path)
+        XCTAssertTrue(project.selected.path.hasPrefix(project.root.path + "/paper/"))
+    }
+
     /// R11M-21: a connection removed and added again with another key
     /// reaches the device with the new key at once, not after a relaunch,
     /// and windows on the folder still share one engine.

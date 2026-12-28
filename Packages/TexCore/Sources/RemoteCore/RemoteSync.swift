@@ -88,6 +88,19 @@ public struct RemoteMirror: Sendable, Hashable {
         return mirror
     }
 
+    /// The project to open for `selected`, anywhere inside this mirror: always the whole
+    /// mirror, since every device path starts at its root. Both come back spelled as
+    /// `selected` is, unless a link from elsewhere leads into the mirror.
+    public func project(for selected: URL) -> (root: URL, selected: URL) {
+        let rootPath = root.resolvingSymlinksInPath().path
+        var folder = selected.standardizedFileURL
+        while folder.path != "/" {
+            if folder.resolvingSymlinksInPath().path == rootPath { return (folder, selected.standardizedFileURL) }
+            folder.deleteLastPathComponent()
+        }
+        return (root, selected.standardizedFileURL.resolvingSymlinksInPath())
+    }
+
     private static func sanitized(_ text: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
         let mapped = String(text.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" })

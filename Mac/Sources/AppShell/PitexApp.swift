@@ -1927,6 +1927,8 @@ final class WorkspaceModel: ObservableObject {
         // A remote project's mirror is refreshed from the device before any
         // file is read; an unreachable device with nothing cached fails here.
         guard await beginRemoteSession(for: selectedURL), ownsOpen() else { return }
+        // A file or folder inside a mirror opens the whole mirror: the device's paths start at its root.
+        let mirrored = remote?.sync.mirror.project(for: selectedURL)
         do {
             let (root, files, directories, scanLimited, initialURL, initialText, initialDiskCache) = try await Task.detached(priority: .userInitiated) {
                 let values = try selectedURL.resourceValues(forKeys: [.isDirectoryKey])
@@ -1934,19 +1936,23 @@ final class WorkspaceModel: ObservableObject {
                 // Standardize so symlinked roots (/tmp → /private/tmp) canonicalize
                 // identically to document paths in SyncTeX/path containment checks.
                 var resolver = TeXProjectResolver()
-                let root = isDirectory
+                let root = mirrored?.root ?? (isDirectory
                     ? selectedURL.standardizedFileURL
-                    : Self.clampedProjectRoot(resolved: resolver.projectRoot(for: selectedURL), selectedFile: selectedURL)
-                let scan = try Self.discoverTexFiles(root: root, selected: selectedURL, isDirectory: isDirectory)
+                    : Self.clampedProjectRoot(resolved: resolver.projectRoot(for: selectedURL), selectedFile: selectedURL))
+                let scan = try Self.discoverTexFiles(root: root, selected: mirrored?.selected ?? selectedURL, isDirectory: isDirectory)
                 let files = scan.files
                 let initialURL: URL
                 if isDirectory {
-                    guard let first = resolver.initialDocument(in: files) else {
+                    // The mirror's selected subfolder, when it is not the root, has the document first.
+                    let below = mirrored.map { mirrored in
+                        files.filter { $0.standardizedFileURL.path.hasPrefix(mirrored.selected.path + "/") }
+                    } ?? files
+                    guard let first = resolver.initialDocument(in: below) ?? resolver.initialDocument(in: files) else {
                         throw scan.limited ? WorkspaceOpenError.folderTooLarge : WorkspaceOpenError.noTexSources
                     }
                     initialURL = first
                 } else {
-                    initialURL = selectedURL.standardizedFileURL
+                    initialURL = mirrored?.selected ?? selectedURL.standardizedFileURL
                 }
 
                 // NSOpenPanel grants immediate access. AppShell's broker then owns the durable lease.
