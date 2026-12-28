@@ -18,6 +18,9 @@ pub struct ExportReport {
     /// Figures and other files that are not in the archive, and each
     /// `\cite{key}` the rebuilt bibliography has no entry for.
     pub missing_figures: Vec<String>,
+    /// The message that a build would tell which files the names built from
+    /// macros in `missing_figures` read, when one can.
+    pub build_first: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1079,7 +1082,7 @@ fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path
 /// which only costs the flattening.
 fn includes_any(text: &str, sources: &HashSet<String>) -> bool {
     let directive = regex::Regex::new(
-        r"\\(?:(?:sub)?(?:import|includefrom|inputfrom)\*?\s*\{[^}]*\}|(?:input|include|subfile|InputIfFileExists|IfFileExists)\b)\s*(?:\{([^}]*)\}|([^\s{}%\\]+))",
+        r"\\(?:(?:sub)?(?:import|includefrom|inputfrom)\*?\s*\{[^}]*\}|includestandalone(?:\s*\[(?:[^\[\]{}]|\{[^{}]*\})*\])?|(?:input|include|subfile|subfileinclude|InputIfFileExists|IfFileExists)\b)\s*(?:\{([^}]*)\}|([^\s{}%\\]+))",
     )
     .unwrap();
     let stripped = strip_comments(text);
@@ -1798,6 +1801,8 @@ struct RecorderInputs {
     /// A later build wrote the PDF but not this recorder (a recipe without
     /// one), so building again cannot refresh it.
     orphaned: bool,
+    /// The project has a recorder at all.
+    found: bool,
     /// A bibliography, index or glossary that build read and that is not here:
     /// an SSH live build does not fetch every output.
     absent: Vec<String>,
@@ -1813,7 +1818,7 @@ fn fls_extra_inputs(
     sources: &[PathBuf],
     existing_files: &[PathBuf],
 ) -> RecorderInputs {
-    let none = || RecorderInputs { files: Vec::new(), stale: false, orphaned: false, absent: Vec::new() };
+    let none = || RecorderInputs { files: Vec::new(), stale: false, orphaned: false, found: false, absent: Vec::new() };
     const BUILD_ARTIFACT_EXTS: &[&str] = &[
         "aux", "log", "out", "toc", "lof", "lot", "fls", "fdb_latexmk", "bcf", "blg",
         "synctex", "gz", "nav", "snm", "vrb", "idx", "ilg", "glo", "glg", "acn",
@@ -1841,7 +1846,9 @@ fn fls_extra_inputs(
     candidates.sort_by_key(|p| std::cmp::Reverse(modified(p)));
     let newest_tex = sources.iter().filter_map(modified).max();
     let Some(fls_path) = candidates.into_iter().next() else {
-        return none();
+        let pdf = Path::new(&name).with_extension("pdf");
+        let built = modified(&main_dir.join(&pdf)).max(modified(&live.join(&pdf)));
+        return RecorderInputs { orphaned: built.is_some() && built >= newest_tex, ..none() };
     };
     let stale = newest_tex.is_some_and(|t| modified(&fls_path).is_none_or(|m| m < t));
     let Ok(bytes) = read_file(&fls_path) else {
@@ -2014,7 +2021,7 @@ fn fls_extra_inputs(
     let outdated = extras
         .iter()
         .any(|p| has_extension(p, &["bbl"]) && is_secondary_bbl_outdated(p, built, main_dir, &root_canon, &bib_files, &bst_files));
-    RecorderInputs { files: extras, stale: stale || outdated, orphaned, absent }
+    RecorderInputs { files: extras, stale: stale || outdated, orphaned, found: true, absent }
 }
 
 /// Whether BibTeX ran by hand in the folder of `bbl`, where it reads that
@@ -2211,11 +2218,20 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
     if !recorded.stale {
         missing_figures.extend(recorded.absent);
     }
+    // No recorder of these sources tells which files these read.
+    let mut build_first = None;
+    if (recorded.stale || !recorded.found) && !inputs.unresolved.is_empty() {
+        missing_figures.extend(inputs.unresolved);
+        if !recorded.orphaned {
+            build_first = Some(if recorded.found { "submission.recorder_stale" } else { "submission.recorder_absent" });
+        }
+    }
     missing_figures.extend(uncited.into_iter().flatten().map(|key| format!("\\cite{{{key}}}")));
     Ok(ExportReport {
         files: entries.len(),
         latexpand: flattened.is_some(),
         missing_figures,
+        build_first,
     })
 }
 
@@ -2297,6 +2313,7 @@ mod tests {
             listings: Vec::new(),
             unflattened: Vec::new(),
             missing_inputs: Vec::new(),
+            unresolved: Vec::new(),
             missing_figures: Vec::new(),
             unreadable_sources: Vec::new(),
         };
@@ -2349,6 +2366,7 @@ mod tests {
             listings: Vec::new(),
             unflattened: Vec::new(),
             missing_inputs: Vec::new(),
+            unresolved: Vec::new(),
             missing_figures: Vec::new(),
             unreadable_sources: Vec::new(),
         };
@@ -2407,6 +2425,7 @@ mod tests {
             listings: Vec::new(),
             unflattened: Vec::new(),
             missing_inputs: Vec::new(),
+            unresolved: Vec::new(),
             missing_figures: Vec::new(),
             unreadable_sources: Vec::new(),
         };

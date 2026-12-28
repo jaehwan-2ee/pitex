@@ -9795,6 +9795,10 @@ impl AppState {
                             &report.missing_figures.join(", "),
                         ));
                     }
+                    if let Some(key) = report.build_first {
+                        msg.push(' ');
+                        msg.push_str(&tr(self.language, key));
+                    }
                     self.toast(&msg);
                 }
                 Err(err) => {

@@ -1318,6 +1318,9 @@ pub struct SubmissionInputs {
     /// Inputs no project directory has, as written, except those an
     /// `\IfFileExists` lets be absent; TeX may still find them in its tree.
     pub missing_inputs: Vec<String>,
+    /// Reads whose file the sources alone do not tell (`\input{\dir/x}`), as
+    /// written, and frames of an `\animategraphics` that are not there.
+    pub unresolved: Vec<String>,
     /// Sources that are not text by `decode_text`, unreadable or too large:
     /// what they read is unknown, so no bundle of them is complete.
     pub unreadable_sources: Vec<PathBuf>,
@@ -1972,8 +1975,26 @@ impl TeXProjectResolver {
         let mut example_bodies = String::new();
         // Pages `\includepdf`/`\includesvg` and `overpic` environments read,
         // looked up like figures: (index into `sources`, name, graphics scope,
-        // optional extension — `None` uses `find_graphic`).
-        let mut page_figures: Vec<(usize, String, Option<usize>, Option<&'static str>)> = Vec::new();
+        // optional extension — `None` uses `find_graphic`, and what `unresolved`
+        // says when there is no such file — `None` reports a missing figure).
+        let mut page_figures: Vec<(usize, String, Option<usize>, Option<&'static str>, Option<String>)> = Vec::new();
+        let frames = regex::Regex::new(concat!(
+            r"\\animategraphics", figure_options!(), r"\s*\{[^{}]*\}\s*\{([^{}]*)\}\s*\{([^{}]*)\}\s*\{([^{}]*)\}"
+        ))
+        .unwrap();
+        let frame_step = regex::Regex::new(r"\bevery\s*=\s*\{?(\d+)").unwrap();
+        // `\includestandalone` reads the source, or its built image in these
+        // modes: (index into `sources`, name, graphics scope, source found).
+        let standalone_mode = regex::Regex::new(
+            r"\\(?:(?:usepackage|RequirePackage|includestandalone)\s*\[|standaloneconfig\s*\{|PassOptionsToPackage\s*\{)[^\[\]{}]*\bmode\s*=\s*\{?\s*(?:image|build)",
+        )
+        .unwrap();
+        let mut standalones: Vec<(usize, String, Option<usize>, bool)> = Vec::new();
+        let mut standalone_images = false;
+        // Reads whose file only a build can name, each with the macro that holds
+        // it and whether a style or class has it. The texts have the same mark.
+        let mut dynamic: Vec<(String, Option<String>, bool)> = Vec::new();
+        let mut texts: Vec<(String, bool)> = Vec::new();
 
         while let Some((file, dirs)) = queue.pop() {
             let mut lookup = dirs.clone();
@@ -2009,6 +2030,8 @@ impl TeXProjectResolver {
             } else {
                 std::sync::Arc::new(Self::build_snapshot_scan_with(&active_source, seeded_verbatim))
             };
+            let is_style =
+                file.extension().is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
             sources.push((file.clone(), dirs.clone(), active_scan.clone()));
             let index = sources.len() - 1;
             graphics_scopes.extend(
@@ -2076,6 +2099,8 @@ impl TeXProjectResolver {
                     }
                 }
             }
+            // A name built from a macro is only known after expansion.
+            let is_absent = |name: &str| !name.contains(['#', '\\']);
             // Each use as (name, lookup directories, whether it must exist).
             let source = parsed.source.as_str();
             let mut required: Vec<(String, Vec<PathBuf>, bool)> = parsed
@@ -2105,6 +2130,61 @@ impl TeXProjectResolver {
                         .map(|(_, name)| (name, dirs.clone(), false)),
                 );
             }
+            // `\subfileinclude` runs `\include`, which `\includeonly` can skip.
+            required.extend(
+                Self::captures_at(r"\\subfileinclude\s*\{([^}]+)\}", &stripped)
+                    .into_iter()
+                    .map(|(at, name)| (name, dirs.clone(), runs(at) && includeonly.is_none())),
+            );
+            // standalone reads its files as graphicx does, so on `\graphicspath` too.
+            let graphic_dirs: Vec<PathBuf> = lookup
+                .iter()
+                .cloned()
+                .chain(graphics_scopes.iter().flat_map(|(_, paths)| paths).map(|path| base.join(path)))
+                .collect();
+            standalone_images |= standalone_mode.is_match(&stripped);
+            for (at, name) in
+                Self::balanced_arg_captures_at(concat!(r"\\includestandalone", figure_options!()), &stripped)
+            {
+                let found = Self::find_named(&graphic_dirs, &name, "tex");
+                if found.is_some() || is_absent(&name) {
+                    let scope = Self::scope_at(&active_scan.graphics_path_decls, at);
+                    standalones.push((index, name, scope, found.is_some()));
+                }
+                if let Some(target) = found {
+                    push(target, dirs.clone());
+                }
+            }
+            for found in frames.captures_iter(&stripped) {
+                let at = found.get(0).map_or(0, |m| m.start());
+                let (name, first, last) = (found[1].trim(), found[2].trim(), found[3].trim());
+                let scope = Self::scope_at(&active_scan.graphics_path_decls, at);
+                // One file with a page per frame wins over numbered files.
+                if Self::find_graphic(&graphic_dirs, name).is_some() {
+                    page_figures.push((index, name.to_string(), scope, None, None));
+                    continue;
+                }
+                let label = format!("\\animategraphics{{{name}}}{{{first}}}{{{last}}}");
+                let step = frame_step.captures(&found[0]).and_then(|step| step[1].parse().ok()).unwrap_or(1).max(1);
+                match (first.parse::<usize>(), last.parse::<usize>()) {
+                    (Ok(from), Ok(to)) if is_absent(name) && from.abs_diff(to) < 10_000 => {
+                        // The smaller number gives the leading zeros.
+                        let width = if from > to { last.len() } else { first.len() };
+                        for offset in (0..=from.abs_diff(to)).step_by(step) {
+                            let frame = if from > to { from - offset } else { from + offset };
+                            let label = Some(if runs(at) { label.clone() } else { String::new() });
+                            page_figures.push((index, format!("{name}{frame:0width$}"), scope, None, label));
+                        }
+                    }
+                    _ if runs(at) => dynamic.push((label, Self::enclosing_macro(&stripped, at), is_style)),
+                    _ => {}
+                }
+            }
+            for (at, label) in Self::dynamic_readers(&stripped) {
+                if runs(at) {
+                    dynamic.push((label, Self::enclosing_macro(&stripped, at), is_style));
+                }
+            }
             let subfiles = Self::captures_at(r"\\subfile\s*\{([^}]+)\}", &stripped);
             let glsentries = Self::captures_at(r"\\loadglsentries(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", &stripped);
             let plain = plain_input
@@ -2130,8 +2210,6 @@ impl TeXProjectResolver {
                     required.push((path.join(name).to_string_lossy().into_owned(), dirs, runs(at)));
                 }
             }
-            // A name built from a macro is only known after expansion.
-            let is_absent = |name: &str| !name.contains(['#', '\\']);
             for (name, dirs, must) in required {
                 if let Some(target) = Self::find_named(&lookup, &name, "tex") {
                     push(target, dirs);
@@ -2190,7 +2268,7 @@ impl TeXProjectResolver {
                 (concat!(addplot!(), "graphics", figure_options!()), None),
             ] {
                 page_figures.extend(Self::balanced_arg_captures_at(pattern, &stripped).into_iter().map(|(at, name)| {
-                    (index, name, Self::scope_at(&active_scan.graphics_path_decls, at), ext)
+                    (index, name, Self::scope_at(&active_scan.graphics_path_decls, at), ext, None)
                 }));
             }
             // Data files read by pgfplotstable, csvsimple, pgfplots and
@@ -2226,6 +2304,25 @@ impl TeXProjectResolver {
                         }
                     }
                 }
+            }
+            texts.push((stripped, is_style));
+        }
+        for (index, name, scope, found) in standalones {
+            if !found || standalone_images {
+                page_figures.push((index, name, scope, None, found.then(String::new)));
+            }
+        }
+        // A macro no source uses reads nothing. A package reads its own parts in
+        // TeX's tree this way (`\input{size1\@ptsize.clo}`), so in a style only a
+        // name with a folder, or a macro the paper itself uses, is the project's.
+        let mut unresolved: Vec<String> = Vec::new();
+        for (label, holder, in_style) in dynamic {
+            let own = !in_style || label.contains('/') && !label.contains('@');
+            let used = holder.map_or(own, |name| {
+                texts.iter().any(|(text, is_style)| (own || !is_style) && Self::uses_macro(text, &name))
+            });
+            if used && !unresolved.contains(&label) {
+                unresolved.push(label);
             }
         }
 
@@ -2263,13 +2360,13 @@ impl TeXProjectResolver {
             let is_style = file
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
-            let figures = scan.graphics.iter().map(|(name, scope)| (name, *scope, None)).chain(
+            let figures = scan.graphics.iter().map(|(name, scope)| (name, *scope, None, None)).chain(
                 page_figures
                     .iter()
                     .filter(|(source, ..)| *source == index)
-                    .map(|(_, name, scope, ext)| (name, *scope, *ext)),
+                    .map(|(_, name, scope, ext, label)| (name, *scope, *ext, label.as_ref())),
             );
-            for (name, scope, ext) in figures {
+            for (name, scope, ext, label) in figures {
                 let find = |directories: &[PathBuf]| match ext {
                     Some(ext) => Self::find_named(directories, name, ext),
                     None => Self::find_graphic(directories, name),
@@ -2301,7 +2398,11 @@ impl TeXProjectResolver {
                         found = true;
                     }
                 }
-                if !found
+                if let Some(label) = label {
+                    if !found && !label.is_empty() && !unresolved.contains(label) {
+                        unresolved.push(label.clone());
+                    }
+                } else if !found
                     && !missing_figures.contains(name)
                     && !example_bodies.contains(&format!("{{{name}}}"))
                     && !(is_style && name.contains(['#', '\\']))
@@ -2319,6 +2420,7 @@ impl TeXProjectResolver {
                 unflattened: Vec::new(),
                 missing_figures,
                 missing_inputs,
+                unresolved,
                 unreadable_sources,
             },
             (custom_verbatim, examples),
@@ -2532,6 +2634,110 @@ impl TeXProjectResolver {
             }
         }
         std::borrow::Cow::Owned(named)
+    }
+
+    /// The commands of the blanked `source` that read a file whose name holds a
+    /// macro or an argument, each as (offset, command and names).
+    fn dynamic_readers(source: &str) -> Vec<(usize, String)> {
+        thread_local! {
+            static READERS: Vec<(regex::Regex, usize, bool)> = [
+                (r"\\(?:input|include|subfile|subfileinclude)\b", 1, false),
+                (r"\\(?:sub)?(?:import|includefrom|inputfrom)\b\*?", 2, false),
+                (
+                    concat!(
+                        r"\\(?:loadglsentries|lstinputlisting|includestandalone|(?:verbatiminput|[BL]?VerbatimInput)\*?)",
+                        listing_options!()
+                    ),
+                    1,
+                    false,
+                ),
+                (concat!(r"\\inputminted", listing_options!(), r"\s*\{[^{}]*\}"), 1, false),
+                (r"\\(?:pgfplotstable(?:typeset|read)|csv(?:autotabular|reader))\*?(?:\s*\[[^\]]*\])?", 1, true),
+                (concat!(addplot!(), "(?:table|file)", plot_options!(), r"(?:\s*from)?"), 1, true),
+                (concat!(r"\\DTLload(?:raw)?db", plot_options!(), r"\s*\{[^{}]*\}"), 1, true),
+            ]
+            .into_iter()
+            .map(|(pattern, groups, data)| (regex::Regex::new(pattern).unwrap(), groups, data))
+            .collect();
+            // The primitive: `\input\file`, `\input \dir/a`.
+            static PLAIN: regex::Regex =
+                regex::Regex::new(r#"\\input((?:[ \t]+[^\s{}%"]|[\\#])[^\s{}%"]*)"#).unwrap();
+        }
+        let is_dynamic = |name: &str| name.contains(['#', '\\']);
+        let mut reads = Vec::new();
+        READERS.with(|readers| {
+            for (reader, groups, data) in readers {
+                for found in reader.find_iter(source) {
+                    let word = found.as_str()[1..].find(|c: char| !c.is_ascii_alphabetic()).map_or(found.len(), |n| n + 1);
+                    let mut label = found.as_str()[..word].to_string();
+                    let (mut end, mut names) = (found.end(), String::new());
+                    for _ in 0..*groups {
+                        let Some((inner, after)) = Self::group_at(source, end) else { break };
+                        names.push_str(source[inner.clone()].trim());
+                        label.push_str(&format!("{{{}}}", source[inner].trim()));
+                        end = after;
+                    }
+                    // These also take the data itself, or a table a macro holds.
+                    let is_path = !names.contains("\\\\")
+                        && !names.contains(char::is_whitespace)
+                        && names.contains(['/', '.', '#']);
+                    if is_dynamic(&names) && (!data || is_path) {
+                        reads.push((found.start(), label));
+                    }
+                }
+            }
+        });
+        PLAIN.with(|plain| {
+            for found in plain.captures_iter(source) {
+                let at = found.get(0).map_or(0, |m| m.start());
+                if is_dynamic(&found[1]) && !Self::is_only_named(source, at) {
+                    reads.push((at, format!("\\input {}", found[1].trim())));
+                }
+            }
+        });
+        reads
+    }
+
+    /// Whether the control word at `at` is only defined, copied or compared there.
+    fn is_only_named(source: &str, at: usize) -> bool {
+        thread_local! {
+            static NAMES: regex::Regex = regex::Regex::new(
+                r"\\(?:(?:let|ifx)\s*(?:\\[A-Za-z@]+\s*=?)?|[egx]?def|(?:re)?newcommand\*?|providecommand\*?|DeclareRobustCommand\*?|(?:New|Renew|Provide|Declare)DocumentCommand|string|noexpand)\s*\{?\s*$"
+            ).unwrap();
+        }
+        let line = source[..at].rfind('\n').map_or(0, |n| n + 1);
+        NAMES.with(|names| names.is_match(&source[line..at]))
+    }
+
+    /// The macro whose definition holds the offset `at`.
+    fn enclosing_macro(source: &str, at: usize) -> Option<String> {
+        thread_local! {
+            static DEFINITION: regex::Regex = regex::Regex::new(
+                r"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand|(?:New|Renew|Provide|Declare)DocumentCommand|[egx]?def)\b\*?\s*(?:\{\s*)?\\([A-Za-z@]+)(?:\s*\})?"
+            ).unwrap();
+        }
+        DEFINITION.with(|definition| {
+            let mut holder = None;
+            for found in definition.captures_iter(&source[..at]) {
+                let end = found.get(0).map_or(0, |m| m.end());
+                // The body, after any argument text or `{specification}`.
+                let Some(open) = source[end..].find('{') else { continue };
+                let first = Self::group_at(source, end + open);
+                let second = first.as_ref().and_then(|(_, after)| Self::group_at(source, *after));
+                if [first, second].into_iter().flatten().any(|(inner, _)| inner.contains(&at)) {
+                    holder = Some(found[1].to_string());
+                }
+            }
+            holder
+        })
+    }
+
+    /// Whether `source` runs the macro `name` anywhere.
+    fn uses_macro(source: &str, name: &str) -> bool {
+        source.match_indices(&format!("\\{name}")).any(|(at, word)| {
+            !source[at + word.len()..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '@')
+                && !Self::is_only_named(source, at)
+        })
     }
 
     /// The offset after the `\end{document}` that ends the blanked `source`.

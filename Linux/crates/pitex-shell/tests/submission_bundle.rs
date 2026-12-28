@@ -2872,3 +2872,108 @@ fn export_ships_what_a_built_in_tcblisting_runs() {
     let report = export(&dir.0, &main, &dir.0.join("out.zip")).unwrap();
     assert!(report.missing_figures.is_empty(), "{report:?}");
 }
+
+/// R18L-13: the readers of subfiles, standalone and animate name their files.
+#[test]
+fn export_collects_the_files_of_named_readers_without_a_recorder() {
+    let (pdf, compiled) = text_pdf("Frameword");
+    let standalone = "\\documentclass{standalone}\n\\begin{document}\nChapterword\n\\end{document}\n";
+    for (preamble, body, expected) in [
+        ("\\usepackage{subfiles}\n", "\\subfileinclude{chapters/a}", &["chapters/a.tex"][..]),
+        ("\\usepackage{standalone}\n", "\\includestandalone[width=2cm]{chapters/a}", &["chapters/a.tex"]),
+        ("\\usepackage[mode=image|tex]{standalone}\n", "\\includestandalone{chapters/a}", &["chapters/a.pdf", "chapters/a.tex"]),
+        ("\\usepackage{graphicx,animate}\n", "\\animategraphics[loop]{2}{figs/f-}{1}{3}", &["figs/f-1.pdf", "figs/f-2.pdf", "figs/f-3.pdf"]),
+        ("\\usepackage{graphicx,animate}\n", "\\animategraphics[every=2]{2}{figs/f-}{3}{1}", &["figs/f-1.pdf", "figs/f-3.pdf"]),
+        ("\\usepackage{graphicx,animate}\n\\graphicspath{{figs/}}\n", "\\animategraphics{2}{f-}{08}{10}", &["figs/f-08.pdf", "figs/f-09.pdf", "figs/f-10.pdf"]),
+        ("\\usepackage{graphicx,animate}\n", "\\animategraphics{2}{figs/f-1}{}{}", &["figs/f-1.pdf"]),
+    ] {
+        let (dir, main) = project("named-reader", &[("main.tex", &paper(preamble, body)), ("chapters/a.tex", standalone), ("figs/readme", "")]);
+        std::fs::write(dir.0.join("chapters/a.pdf"), &pdf).unwrap();
+        for frame in ["1", "2", "3", "08", "09", "10"] {
+            std::fs::write(dir.0.join(format!("figs/f-{frame}.pdf")), &pdf).unwrap();
+        }
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap();
+        assert!(report.missing_figures.is_empty() && report.build_first.is_none(), "{body}: {report:?}");
+        let Some(read) = read_zip(&zip) else { return };
+        let shipped: Vec<&str> = read.keys().map(String::as_str).filter(|name| *name != "main.tex").collect();
+        assert_eq!(shipped, expected, "{body}");
+        if compiled {
+            compiled_text(&read);
+        }
+    }
+    // Its file is required like that of any other `\include`.
+    let (dir, main) = project("subfileinclude-gone", &[("main.tex", &paper("", "\\subfileinclude{sub/gone}"))]);
+    assert!(matches!(export(&dir.0, &main, &dir.0.join("out.zip")), Err(ExportError::Failed(detail)) if detail.contains("sub/gone")));
+}
+
+/// R18L-13: without a recorder, a read only a build can follow is named, and a
+/// build is advised unless the recipe has shown that it writes no recorder.
+#[test]
+fn export_names_what_only_a_recorder_can_follow() {
+    for (preamble, body, named) in [
+        ("\\newcommand{\\dir}{chapters}\n", "\\input{\\dir/a}", Some("\\input{\\dir/a}")),
+        ("\\newcommand{\\chap}[1]{\\input{chapters/#1}}\n", "\\chap{a}", Some("\\input{chapters/#1}")),
+        ("\\NewDocumentCommand{\\chap}{m}{\\include{chapters/#1}}\n", "\\chap{a}", Some("\\include{chapters/#1}")),
+        ("", "\\def\\file{chapters/a}\\input\\file", Some("\\input \\file")),
+        ("\\usepackage{import}\n\\def\\dir{chapters/}\n", "\\import{\\dir}{a}", Some("\\import{\\dir}{a}")),
+        ("\\usepackage{pgffor}\n", "\\foreach \\n in {a}{\\input{chapters/\\n}}", Some("\\input{chapters/\\n}")),
+        ("\\usepackage{pgfplots}\n\\def\\dir{data}\n", "\\addplot table {\\dir/x.csv};", Some("\\addplot{\\dir/x.csv}")),
+        ("\\usepackage{animate}\n", "\\animategraphics{2}{figs/f-}{1}{4}", Some("\\animategraphics{figs/f-}{1}{4}")),
+        ("\\usepackage{animate}\n\\def\\dir{figs}\n", "\\animategraphics{2}{\\dir/f-}{1}{4}", Some("\\animategraphics{\\dir/f-}{1}{4}")),
+        // Nothing the build reads is unknown here.
+        ("\\newcommand{\\chap}[1]{\\input{chapters/#1}}\n", "Text", None),
+        ("\\newcommand{\\chap}[1]{\\input{chapters/#1}}\n", "% \\chap{a}\n\\verb|\\input{\\dir/a}|", None),
+        ("\\let\\oldinput\\input\n\\def\\input#1{\\oldinput{#1}}\n", "Text", None),
+        ("", "\\iffalse\\input{\\dir/a}\\fi", None),
+        ("", "\\InputIfFileExists{\\jobname.cfg}{}{}", None),
+        ("", "\\IfFileExists{\\jobname.cfg}{\\input{\\jobname.cfg}}{}", None),
+        ("\\usepackage{pgfplotstable}\n", "\\pgfplotstabletypeset{\\mytable}\\pgfplotstabletypeset{1.5\\\\2.5\\\\}", None),
+    ] {
+        let (dir, main) = project("dynamic", &[
+            ("main.tex", &paper(preamble, body)),
+            ("chapters/a.tex", "A\n"),
+            ("figs/f-1.pdf", "x"),
+        ]);
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        assert_eq!(report.missing_figures, named.into_iter().collect::<Vec<_>>(), "{body}");
+        assert_eq!(report.build_first, named.map(|_| "submission.recorder_absent"), "{body}");
+        // This recipe wrote the PDF and no recorder: another build adds nothing.
+        std::fs::write(dir.0.join("main.pdf"), "%PDF-1.5").unwrap();
+        let report = export(&dir.0, &main, &zip).unwrap();
+        assert_eq!(report.missing_figures, named.into_iter().collect::<Vec<_>>(), "{body}");
+        assert_eq!(report.build_first, None, "{body}");
+        // A recorder of these sources knows every file, so nothing is left to say.
+        std::fs::write(dir.0.join("main.fls"), format!("PWD {}\nINPUT ./main.tex\n", dir.0.display())).unwrap();
+        let report = export(&dir.0, &main, &zip).unwrap();
+        assert!(report.missing_figures.is_empty() && report.build_first.is_none(), "{body}: {report:?}");
+    }
+    // A style: a macro the paper uses, or a name with a folder, but not what a
+    // package reads of its own in TeX's tree.
+    for (style, named) in [
+        ("\\newcommand{\\chap}[1]{\\input{#1}}\n", &["\\input{#1}"][..]),
+        ("\\newcommand{\\chap}[1]{}\n\\def\\cover{\\input{\\dir/a}}\n\\AtEndDocument{\\cover}\n", &["\\input{\\dir/a}"]),
+        ("\\newcommand{\\chap}[1]{\\my@read}\n\\def\\my@read{\\input{size1\\@ptsize.clo}}\n\\input{\\jobname.cfg}\n", &[]),
+    ] {
+        let (dir, main) = project("dynamic-style", &[
+            ("main.tex", &paper("\\usepackage{local}\n", "\\chap{chapters/a}")),
+            ("local.sty", style),
+            ("chapters/a.tex", "A\n"),
+        ]);
+        assert_eq!(export(&dir.0, &main, &dir.0.join("out.zip")).unwrap().missing_figures, named, "{style}");
+    }
+    // A read added after the build is not in its recorder.
+    let (dir, main) = project("dynamic-later", &[("main.tex", &paper("\\def\\dir{chapters}\n", "\\input{\\dir/a}")), ("chapters/a.tex", "A\n")]);
+    let fls = dir.0.join("main.fls");
+    std::fs::write(&fls, format!("PWD {}\nINPUT ./main.tex\n", dir.0.display())).unwrap();
+    let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    std::fs::File::options().write(true).open(&fls).unwrap().set_modified(day_ago).unwrap();
+    let report = export(&dir.0, &main, &dir.0.join("out.zip")).unwrap();
+    assert_eq!((report.missing_figures, report.build_first), (vec!["\\input{\\dir/a}".to_string()], Some("submission.recorder_stale")));
+    for lang in ["en", "ko"] {
+        for key in ["submission.recorder_stale", "submission.recorder_absent"] {
+            assert_ne!(pitex_shell::l10n::tr(lang, key), key);
+        }
+    }
+}
