@@ -4895,15 +4895,16 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// Fetches `id`'s BibTeX, appends it to the project's .bib and cites it.
-    /// An entry already carrying the same DOI is cited without a request.
+    /// An entry already carrying the same DOI in any linked .bib is cited
+    /// without a request.
     func importReference(_ id: ReferenceIdentifier) {
         guard let origin = beginReferenceImport() else { return }
         bibliographyNote = String(localized: "bibimport.fetching")
         Task { @MainActor in
             guard let target = await bibliographyImportTarget(), owns(origin) else { return }
-            let bib = await bibliographyText(target.url)
+            let bibs = [await bibliographyText(target.url)] + (await otherBibliographyTexts(target))
             guard owns(origin) else { return }
-            if let doi = id.doi, let key = BibliographyImport.keyForDOI(bib: bib, doi: doi) {
+            if let doi = id.doi, let key = bibs.lazy.compactMap({ BibliographyImport.keyForDOI(bib: $0, doi: doi) }).first {
                 citeImported([key], note: nil, created: nil, origin: origin)
                 return
             }
@@ -4916,8 +4917,13 @@ final class WorkspaceModel: ObservableObject {
             }
             do {
                 let response = try response.get()
+                // Read again: they may have changed while the request ran.
+                let others = await otherBibliographyTexts(target)
+                guard owns(origin) else { return }
                 let outcome = try await mutateBibliography(at: target.url, origin: origin) { currentBib in
-                    guard let imported = BibliographyImport.importing(response: response, for: id, into: currentBib) else {
+                    guard let imported = BibliographyImport.importing(
+                        response: response, for: id, into: currentBib, others: others
+                    ) else {
                         throw URLError(.cannotParseResponse)
                     }
                     return (updated: imported.bib, result: (key: imported.key, added: imported.added))
@@ -4959,8 +4965,10 @@ final class WorkspaceModel: ObservableObject {
                 guard owns(origin), buildSourceURL() == initialMain else { return }
                 bibliographyNote = nil
                 present()
+                let others = await otherBibliographyTexts(target)
+                guard owns(origin), buildSourceURL() == initialMain else { return }
                 let outcome = try await mutateBibliography(at: target.url, origin: origin) { currentBib in
-                    let merged = BibliographyImport.mergingZotero(bibtex: picked, into: currentBib)
+                    let merged = BibliographyImport.mergingZotero(bibtex: picked, into: currentBib, others: others)
                     return (updated: merged.bib, result: (keys: merged.keys, addedCount: merged.addedCount))
                 }
                 guard owns(origin), buildSourceURL() == initialMain else { return }
@@ -5022,28 +5030,22 @@ final class WorkspaceModel: ObservableObject {
         bibliographyNote = text.isEmpty ? nil : text
     }
 
+    /// The .bib an import into the root document `main` writes to.
+    private struct BibliographyImportTarget {
+        let main: URL
+        let url: URL
+        let declared: Bool
+    }
+
     /// Where imported references go and whether the root document declares
     /// that file (`BibliographyImport.importTarget`): an existing linked
     /// .bib, else the first declared one (where TeX finds it, when the
-    /// project does not have it), else `references.bib` beside it. Unsaved
-    /// text counts, as it does for the sidebar.
-    private func bibliographyImportTarget() async -> (url: URL, declared: Bool)? {
+    /// project does not have it), else `references.bib` beside it.
+    private func bibliographyImportTarget() async -> BibliographyImportTarget? {
         guard let main = buildSourceURL() ?? activeDocumentURL else { return nil }
-        let active = activeDocumentURL.flatMap { url in documentSnapshot.map { (url, $0.text) } }
-        var buffers: [URL: String] = [:]
-        if let root = projectURL {
-            for session in registeredSessions {
-                let open = await session.snapshot()
-                guard open.saveState != .clean, open.documentID != documentSnapshot?.documentID else { continue }
-                buffers[root.appendingPathComponent(open.path.rawValue).resolvingSymlinksInPath().standardizedFileURL] = open.text
-            }
-        }
-        let diskCache = resolverDiskCache
+        let current = await bibliographyResolver()
         return await Task.detached(priority: .userInitiated) {
-            var resolver = TeXProjectResolver()
-            resolver.diskCache = diskCache
-            if let active { resolver.activeText = active }
-            resolver.bufferTexts = buffers
+            var resolver = current
             let linked = resolver.linkedBibliographyFiles(of: main)
             var declared = resolver.firstDeclaredBibliography(of: main)
             // A declared file the project lacks may be one TeX finds on
@@ -5057,15 +5059,51 @@ final class WorkspaceModel: ObservableObject {
                 case .shipped: declared = nil
                 }
             }
-            return BibliographyImport.importTarget(main: main, linked: linked, declared: declared)
+            let target = BibliographyImport.importTarget(main: main, linked: linked, declared: declared)
+            return BibliographyImportTarget(main: main, url: target.url, declared: target.declared)
         }.value
     }
 
-    /// `url`'s current text: the editor or open buffer, else disk ("" when missing).
+    /// The current texts of the other .bib files `target.main` links. BibTeX
+    /// reads them with the target, so an import must not repeat their keys.
+    private func otherBibliographyTexts(_ target: BibliographyImportTarget) async -> [String] {
+        let current = await bibliographyResolver()
+        let linked = await Task.detached(priority: .userInitiated) {
+            var resolver = current
+            return resolver.linkedBibliographyFiles(of: target.main)
+        }.value
+        var texts: [String] = []
+        for url in linked where url.resolvingSymlinksInPath() != target.url.resolvingSymlinksInPath() {
+            texts.append(await bibliographyText(url))
+        }
+        return texts
+    }
+
+    /// A resolver that reads unsaved text, as the sidebar does.
+    private func bibliographyResolver() async -> TeXProjectResolver {
+        let active = activeDocumentURL.flatMap { url in documentSnapshot.map { (url, $0.text) } }
+        var buffers: [URL: String] = [:]
+        if let root = projectURL {
+            for session in registeredSessions {
+                let open = await session.snapshot()
+                guard open.saveState != .clean, open.documentID != documentSnapshot?.documentID else { continue }
+                buffers[root.appendingPathComponent(open.path.rawValue).resolvingSymlinksInPath().standardizedFileURL] = open.text
+            }
+        }
+        var resolver = TeXProjectResolver()
+        resolver.diskCache = resolverDiskCache
+        if let active { resolver.activeText = active }
+        resolver.bufferTexts = buffers
+        return resolver
+    }
+
+    /// `url`'s current text: the editor or unsaved buffer, else disk, as
+    /// `mutateBibliography` reads it ("" when missing). Only keys and DOIs are
+    /// read from it, so a .bib in another encoding counts too.
     private func bibliographyText(_ url: URL) async -> String {
         if isActiveDocument(url), let textView = environment?.editor.textView { return textView.string }
-        if let session = registeredSession(for: url) { return await session.snapshot().text }
-        return (try? Self.readExactUTF8(url)) ?? ""
+        if let open = await registeredSession(for: url)?.snapshot(), open.saveState != .clean { return open.text }
+        return (try? RegularFile.read(url, maxBytes: Self.maxTextBytes)).map { String(decoding: $0, as: UTF8.self) } ?? ""
     }
 
     /// The open session for `url`, by project path or by the file it

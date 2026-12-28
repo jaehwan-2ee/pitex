@@ -130,63 +130,66 @@ public enum BibliographyImport {
     /// distinct entries within the same pick that collide on a key are
     /// disambiguated so BibTeX never receives a repeated entry.
     public static func zoteroEntries(bibtex: String, existingKeys: Set<String>) -> (keys: [String], newEntries: [String]) {
-        let bytes = Array(bibtex.utf8)
-        let entries = LanguageIndex.bibliographyEntries(in: bibtex)
-        let existingByLower = Dictionary(existingKeys.map { (asciiLowercased($0), $0) }, uniquingKeysWith: { first, _ in first })
-        var seenLower = Set(existingByLower.keys)
-        var addedTextsByLower: [String: String] = [:]
+        zoteroEntries(bibtex: bibtex, existing: existingKeys.map { ($0, nil) })
+    }
+
+    /// An entry whose DOI `existing` holds is that work, under any key. One
+    /// whose key belongs to a work with another DOI is a different work and
+    /// gets a new key; without two DOIs to compare, the key is that work.
+    private static func zoteroEntries(
+        bibtex: String, existing: [(key: String, doi: String?)]
+    ) -> (keys: [String], newEntries: [String]) {
+        let byKey = Dictionary(grouping: existing) { asciiLowercased($0.key) }
+        let byDOI = Dictionary(existing.compactMap { entry in entry.doi.map { ($0, entry.key) } }, uniquingKeysWith: { first, _ in first })
+        var seenLower = Set(byKey.keys)
+        var addedTexts = Set<String>()
         var keys: [String] = []
         var newEntries: [String] = []
-        for entry in entries {
-            let raw = entryText(bytes, entry)
-            let lower = asciiLowercased(entry.key)
-            if let existing = existingByLower[lower] {
-                if !keys.contains(existing) { keys.append(existing) }
+        for (entry, raw) in entriesWithText(in: bibtex) {
+            let sameKey = byKey[asciiLowercased(entry.key)] ?? []
+            let doi = fieldDOI(raw)
+            let sameDOI = doi.flatMap { doi in sameKey.first { $0.doi == doi }?.key ?? byDOI[doi] }
+            if let known = sameDOI ?? sameKey.first(where: { doi == nil || $0.doi == nil })?.key {
+                if !keys.contains(known) { keys.append(known) }
                 continue
             }
-            if seenLower.contains(lower) {
-                let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if addedTextsByLower[lower] == trimmedRaw { continue }
-                let unique = disambiguateKey(entry.key, existingLower: seenLower)
-                let rewritten = replacingEntryKey(in: raw, oldKey: entry.key, newKey: unique)
-                let uniqueLower = asciiLowercased(unique)
-                seenLower.insert(uniqueLower)
-                addedTextsByLower[uniqueLower] = rewritten.trimmingCharacters(in: .whitespacesAndNewlines)
-                keys.append(unique)
-                newEntries.append(rewritten)
-            } else {
-                seenLower.insert(lower)
-                addedTextsByLower[lower] = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                keys.append(entry.key)
-                newEntries.append(raw)
-            }
+            guard addedTexts.insert(raw.trimmingCharacters(in: .whitespacesAndNewlines)).inserted else { continue }
+            let unique = disambiguateKey(entry.key, existingLower: seenLower)
+            let added = unique == entry.key ? raw : replacingEntryKey(in: raw, oldKey: entry.key, newKey: unique)
+            seenLower.insert(asciiLowercased(unique))
+            addedTexts.insert(added.trimmingCharacters(in: .whitespacesAndNewlines))
+            keys.append(unique)
+            newEntries.append(added)
         }
         return (keys, newEntries)
     }
 
-    /// Resolves a fetched DOI/arXiv/ISBN response against a single `.bib`
-    /// snapshot: returns the existing key if `id.doi` is already present,
-    /// else assigns a case-insensitively unique key and appends the entry.
+    /// Resolves a fetched DOI/arXiv/ISBN response against the `.bib` it goes
+    /// into and the `others` the document reads with it: returns the existing
+    /// key if `id.doi` is in any of them, else assigns a key that is
+    /// case-insensitively unique across all of them and appends to `bib`.
     public static func importing(
-        response: String, for id: ReferenceIdentifier, into bib: String
+        response: String, for id: ReferenceIdentifier, into bib: String, others: [String] = []
     ) -> (key: String, bib: String, added: Bool)? {
-        if let doi = id.doi, let existing = keyForDOI(bib: bib, doi: doi) {
+        let bibs = [bib] + others
+        if let doi = id.doi, let existing = bibs.lazy.compactMap({ keyForDOI(bib: $0, doi: doi) }).first {
             return (existing, bib, false)
         }
-        let existingKeys = Set(LanguageIndex.bibliographyEntries(in: bib).map(\.key))
+        let existingKeys = Set(bibs.flatMap { LanguageIndex.bibliographyEntries(in: $0) }.map(\.key))
         guard let imported = importedEntry(response: response, for: id, existingKeys: existingKeys) else {
             return nil
         }
         return (imported.key, appending([imported.bibtex], to: bib), true)
     }
 
-    /// Merges a Better BibTeX pick into a single `.bib` snapshot,
-    /// deduplicating and disambiguating against that snapshot's keys.
+    /// Merges a Better BibTeX pick into `bib`, deduplicating and
+    /// disambiguating against its entries and those of the `others` the
+    /// document reads with it.
     public static func mergingZotero(
-        bibtex: String, into bib: String
+        bibtex: String, into bib: String, others: [String] = []
     ) -> (keys: [String], bib: String, addedCount: Int) {
-        let existingKeys = Set(LanguageIndex.bibliographyEntries(in: bib).map(\.key))
-        let picked = zoteroEntries(bibtex: bibtex, existingKeys: existingKeys)
+        let existing = ([bib] + others).flatMap(entriesWithText).map { (key: $0.entry.key, doi: fieldDOI($0.text)) }
+        let picked = zoteroEntries(bibtex: bibtex, existing: existing)
         guard !picked.newEntries.isEmpty else {
             return (picked.keys, bib, 0)
         }
@@ -196,12 +199,7 @@ public enum BibliographyImport {
     /// The key of the first entry in `bib` whose `doi` field is `doi`,
     /// ignoring ASCII case — importing a reference already there just cites it.
     public static func keyForDOI(bib: String, doi: String) -> String? {
-        let bytes = Array(bib.utf8)
-        return LanguageIndex.bibliographyEntries(in: bib).first { entry in
-            bibTeXEntry(entryText(bytes, entry))?.fields.contains {
-                $0.name == "doi" && asciiLowercased(plain($0.value)) == asciiLowercased(doi)
-            } == true
-        }?.key
+        entriesWithText(in: bib).first { fieldDOI($0.text) == asciiLowercased(doi) }?.entry.key
     }
 
     /// `bib` with `entries` appended, one blank line between entries, in
@@ -582,8 +580,21 @@ public enum BibliographyImport {
         value.filter { $0 != "{" && $0 != "}" && $0 != "\"" }
     }
 
-    private static func entryText(_ bytes: [UInt8], _ entry: BibTeXEntry) -> String {
-        String(decoding: bytes[entry.range.utf8Offset..<entry.range.utf8Offset + entry.range.utf8Length], as: UTF8.self)
+    /// The DOI in the `doi` field of an entry's `text`, in ASCII lowercase,
+    /// without a `https://doi.org/` and without the backslashes some
+    /// exporters put before `_`, `%` or `&`.
+    private static func fieldDOI(_ text: String) -> String? {
+        guard let field = bibTeXEntry(text)?.fields.first(where: { $0.name == "doi" }) else { return nil }
+        let value = plain(field.value).replacingOccurrences(of: "\\", with: "")
+        return asciiLowercased(ReferenceIdentifier.parse(value)?.doi ?? value)
+    }
+
+    private static func entriesWithText(in bib: String) -> [(entry: BibTeXEntry, text: String)] {
+        let bytes = Array(bib.utf8)
+        return LanguageIndex.bibliographyEntries(in: bib).map { entry in
+            let start = entry.range.utf8Offset
+            return (entry, String(decoding: bytes[start..<start + entry.range.utf8Length], as: UTF8.self))
+        }
     }
 
     private static func string(_ scalars: ArraySlice<Unicode.Scalar>) -> String {
