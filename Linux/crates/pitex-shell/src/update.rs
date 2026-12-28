@@ -1782,6 +1782,8 @@ mod tests {
             }
             std::process::exit(0);
         }
+        // A child being started shares the install lock another test holds.
+        let _serial = test_serial();
         let root = scratch("abandoned");
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
