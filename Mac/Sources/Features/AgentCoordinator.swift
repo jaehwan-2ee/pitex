@@ -150,6 +150,9 @@ final class AgentCoordinator: ObservableObject {
     @Published private(set) var isRunning = false
     /// `get_state.capabilities`; pi omits it (see `AgentCapabilities(state:)`).
     @Published private(set) var capabilities = AgentCapabilities()
+    /// A backend or model was picked and `get_state` has not answered for it: a message with images waits
+    /// in the queue, since pi drops images its model does not take without a word.
+    private var awaitingCapabilities = false
     /// The rewind confirmation on screen (Rewind to here).
     @Published private(set) var rewindOffer: AgentRewindOffer?
     /// Replaces the composer text once (a forked or rewound prompt, a quoted chat).
@@ -542,7 +545,7 @@ final class AgentCoordinator: ObservableObject {
         currentModel = model.flatMap(Self.descriptor(from:))
         catalogGeneration &+= 1
         sessionBackend = backend
-        capabilities.reported = false
+        forgetCapabilities()
         if !transcript.isEmpty {
             transcript.append(AgentTranscriptEntry(
                 role: .notice,
@@ -1091,6 +1094,8 @@ final class AgentCoordinator: ObservableObject {
         // So does a chat being opened: the message is for that chat, not for the one the agent still holds.
         let busy = isRunning || drainRequest != nil || pendingPromptDispatches > 0 || drainAfterReload
         switch AgentComposer.route(running: busy, approvalPending: pendingApproval != nil, now: now, canSteer: capabilities.steer && isRunning && !drainAfterReload) {
+        case .send where awaitingCapabilities && process != nil && !images.isEmpty:
+            queue.enqueue(trimmed, images: images)
         case .send: dispatch(trimmed, images: images, steer: false)
         case .steer: dispatch(trimmed, images: images, steer: true)
         case .queue: queue.enqueue(trimmed, images: images)
@@ -1186,7 +1191,9 @@ final class AgentCoordinator: ObservableObject {
     /// One queued message per agent_end. A refused send goes back to the front
     /// (`handleResponse`) and the queue waits for the user.
     private func drainQueue() {
-        guard pendingApproval == nil, drainRequest == nil, !drainAfterReload, let item = queue.takeNext() else { return }
+        guard pendingApproval == nil, drainRequest == nil, !drainAfterReload,
+              !awaitingCapabilities || queue.items.first?.images.isEmpty != false,
+              let item = queue.takeNext() else { return }
         let id = UUID().uuidString
         drainRequest = (id, item.id)
         dispatch(item.text, images: item.images, steer: false, id: id)
@@ -2175,7 +2182,22 @@ final class AgentCoordinator: ObservableObject {
 
     func selectModel(_ model: PiModelDescriptor) {
         guard !isUpdatingModelSettings else { return }
+        forgetCapabilities()
         sendModelSettings(.setModel(provider: model.provider, modelID: model.id))
+    }
+
+    /// The last model's answer says nothing about the one just picked.
+    private func forgetCapabilities() {
+        capabilities.reported = false
+        awaitingCapabilities = true
+    }
+
+    /// `get_state` answered or failed: a message held for it goes out, or is refused by `dispatch`.
+    private func capabilitiesSettled() {
+        guard awaitingCapabilities else { return }
+        awaitingCapabilities = false
+        // A running turn's agent_end drains instead.
+        if !isRunning, pendingPromptDispatches == 0, !isBranching { drainQueue() }
     }
 
     func selectThinkingLevel(_ level: String) {
@@ -2519,6 +2541,7 @@ final class AgentCoordinator: ObservableObject {
                 } else {
                     retryCatalogCommit()
                 }
+                if event.responseCommand == "get_state" { capabilitiesSettled() }
             }
             let message = event.responseError ?? "The agent command failed."
             if event.responseCommand == "get_available_models" {
@@ -2563,6 +2586,7 @@ final class AgentCoordinator: ObservableObject {
             capabilities = AgentCapabilities(state: event.responseData ?? [:])
             sessionFile = event.responseData?["sessionFile"] as? String
             sendModelSettings(.getAvailableThinkingLevels, id: modelSettingsRequestID)
+            capabilitiesSettled()
         case "get_available_thinking_levels":
             modelSettingsRequestID = nil
             isUpdatingModelSettings = false

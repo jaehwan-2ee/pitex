@@ -42,7 +42,15 @@ final class AgentCoordinatorWiringTests: XCTestCase {
             "releasePending()", "refuse(trimmed, images: images, id: id)", "return", "process.send(.prompt(",
         ])
         // The last backend's answer says nothing about the next one.
-        try assertOrder(function("beginSwitch", in: coordinator), ["capabilities.reported = false", "restart()"])
+        XCTAssertTrue(try function("forgetCapabilities", in: coordinator).contains("capabilities.reported = false"))
+        try assertOrder(function("beginSwitch", in: coordinator), ["forgetCapabilities()", "restart()"])
+        try assertOrder(function("selectModel", in: coordinator), ["forgetCapabilities()", "sendModelSettings(.setModel("])
+        // Until it answers, an image message waits in the queue; an answer or a failure lets it go.
+        try assertOrder(function("drainQueue", in: coordinator), ["!awaitingCapabilities || queue.items.first?.images.isEmpty != false,", "queue.takeNext()"])
+        XCTAssertTrue(try function("send", in: coordinator).contains("case .send where awaitingCapabilities && process != nil && !images.isEmpty:"))
+        try assertOrder(function("handleResponse", in: coordinator), [
+            "if event.responseCommand == \"get_state\" { capabilitiesSettled() }", "capabilities = AgentCapabilities(state:", "capabilitiesSettled()",
+        ])
         XCTAssertTrue(try source("PiRPC.swift").contains("var refusesImages: Bool { reported && !images }"))
         XCTAssertTrue(try source("AppleFMSession.swift").contains("AppleFMPromptBudget.fit(message, images: images,"))
     }
