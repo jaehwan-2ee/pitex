@@ -8968,7 +8968,7 @@ impl WorkspaceModel {
         const PREFIXES: [&str; 16] =
             ["env", "exec", "command", "nohup", "nice", "time", "timeout", "sudo", "stdbuf", "{", "!", "if", "then", "else", "do", "while"];
         let (quotes, escape) = quote_rules(shell);
-        // The words, and whether each has a quote.
+        // The words, and whether the last part of each path has a quote.
         let mut words: Vec<(String, bool)> = Vec::new();
         // Where the command under way starts in them.
         let mut start = 0;
@@ -8990,11 +8990,13 @@ impl WorkspaceModel {
                 word.get_or_insert_with(Default::default).1 = true;
             } else if open.is_none() && matches!(ch, ' ' | '\t') {
                 words.extend(word.take());
-            } else if open.is_none() && ";|&(\n".contains(ch) {
+            } else if open.is_none() && ";|&(\n".contains(ch) && !(ch == '&' && word.as_ref().is_some_and(|(word, _)| word.ends_with('>'))) {
                 words.extend(word.take());
                 start = words.len();
             } else {
-                word.get_or_insert_with(Default::default).0.push(ch);
+                let word = word.get_or_insert_with(Default::default);
+                word.0.push(ch);
+                word.1 &= open.is_some() || !matches!(ch, '/' | '\\');
             }
         }
         if let Some((word, _)) = word {
@@ -9029,6 +9031,10 @@ impl WorkspaceModel {
             // A quoted word can be any argument: it must stand where a command
             // does. A bare name counts anywhere (`docker run --entrypoint sh
             // image -c "…"`): a shell missed here would run a file name as code.
+            // Before single quotes only in the same command: `sh a.sh && python3 -c '…'`.
+            if quote == '\'' && at < start {
+                return None;
+            }
             if *is_quoted {
                 if escape.is_none() || at < start {
                     return None;
@@ -13137,11 +13143,25 @@ mod wave2a_fixes {
                     "bash 2>&1 -c",
                     "bash \\\n -c",
                     "\"bash\" \\\n -c \\\n",
+                    &format!("X=/bin\ndocker{run}\ndocker run --rm --entrypoint \"$X\"/bash image -c"),
+                    "X=/bin\n\"$X\"/bash 2>&1 -c",
                 ] {
                     let template = format!("{start} \"printf '%s\\n' {{outdir}} {{file}}\"");
                     assert_eq!(live_arguments(shell, &file, &folder, &template), [folder.as_str(), &file], "{shell} {template}");
                 }
             }
+        }
+    }
+
+    /// The single quotes of another program's argument are the outer shell's.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_in_an_earlier_command_leaves_a_single_quoted_argument_alone() {
+        let line = |template: &str| WorkspaceModel::substitute_placeholders_for_source("main.tex", template, "out", "/bin/sh", true);
+        assert_eq!(line(r#"bash pre.sh && python3 -c 'print("{file}")'"#), r#"bash pre.sh && python3 -c 'print("'main.tex'")'"#);
+        for shell in REAL_SHELLS {
+            let template = r#"bash -c true && printf '%s\n' {outdir} && bash 2>&1 -c 'printf "%s\n" {file}'"#;
+            assert_eq!(live_arguments(shell, "my paper.tex", "my dir", template), ["my dir", "my paper.tex"], "{shell}");
         }
     }
 
