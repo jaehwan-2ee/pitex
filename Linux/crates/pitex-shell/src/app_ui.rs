@@ -4371,8 +4371,7 @@ impl AppState {
                 declared.clone(),
                 |_, _| crate::model::TexLibrary::Missing,
             );
-            let bib = self.import_target_text(&target.0);
-            if let Some(key) = id.doi().and_then(|doi| BibliographyImport::key_for_doi(&bib, &doi)) {
+            if let Some(key) = self.linked_key_for(&id, &target.0) {
                 self.cite_imported(&[key], None, None);
                 return;
             }
@@ -4419,8 +4418,7 @@ impl AppState {
             return self.clear_bibliography_note_if(&tr(lang, "bibimport.fetching"));
         }
         // Another import may have added this reference while the request ran.
-        let bib = self.import_target_text(target);
-        if let Some(key) = id.doi().and_then(|doi| BibliographyImport::key_for_doi(&bib, &doi)) {
+        if let Some(key) = self.linked_key_for(id, target) {
             self.cite_imported(&[key], None, None);
             return;
         }
@@ -4503,13 +4501,7 @@ impl AppState {
         }
         let Some((target, declared)) = resolved_target else { return };
         // A picked key may be another work's in any .bib of the project (R17L-10).
-        let mut files = vec![target.as_path()];
-        for item in &self.model.bibliography_items {
-            if !files.contains(&item.url.as_path()) {
-                files.push(&item.url);
-            }
-        }
-        let known: Vec<String> = files.into_iter().map(|file| self.import_target_text(file)).collect();
+        let known = self.linked_bibliography_texts(&target);
         let (keys, new_entries) =
             crate::bib_import::zotero_entries(&picked, &self.import_existing_keys(&target), &known.join("\n"));
         // An empty pick is Zotero's cancel.
@@ -4535,6 +4527,23 @@ impl AppState {
             Some(editor) => editor.text(),
             None => self.model.background_text(target),
         }
+    }
+
+    /// The current text of the import target and of every other linked .bib.
+    fn linked_bibliography_texts(&self, target: &Path) -> Vec<String> {
+        let mut files = vec![target];
+        for item in &self.model.bibliography_items {
+            if !files.contains(&item.url.as_path()) {
+                files.push(&item.url);
+            }
+        }
+        files.into_iter().map(|file| self.import_target_text(file)).collect()
+    }
+
+    /// The key under which a linked .bib already has the work `id` names.
+    fn linked_key_for(&self, id: &ReferenceIdentifier, target: &Path) -> Option<String> {
+        let doi = id.doi()?;
+        self.linked_bibliography_texts(target).iter().find_map(|bib| BibliographyImport::key_for_doi(bib, &doi))
     }
 
     /// Keys an imported entry must not reuse: the project's citation keys
@@ -18185,6 +18194,7 @@ mod reference_import_tests {
         a_zotero_pick_never_cites_another_work_of_a_second_bib();
         a_fetched_reference_is_re_keyed_appended_and_cited();
         a_doi_already_in_the_bib_is_cited_without_a_request();
+        a_doi_of_a_second_bib_is_cited_not_added();
         without_a_linked_bib_references_bib_is_created_and_named();
         a_declared_bib_is_created_without_the_preamble_hint();
         failures_and_a_missing_tex_document_are_reported();
@@ -18360,6 +18370,41 @@ mod reference_import_tests {
         assert_eq!(project.editor_tail(), "See \\cite{vaswani}.");
         assert_eq!(project.file("refs.bib"), bib);
         assert_eq!(note(), "");
+    }
+
+    fn a_doi_of_a_second_bib_is_cited_not_added() {
+        let refs = "@misc{other, title = {Other}}\n";
+        let project = Project::new("doi-second", "\\bibliography{refs,second}", Some(refs));
+        let url = project.dir.join("second.bib");
+        let second = "@misc{vaswani,\n  doi = {10.48550/ARXIV.1706.03762}\n}\n";
+        std::fs::write(&url, second).unwrap();
+        project.state.borrow_mut().model.bibliography_items = LanguageIndex::bibliography_entries(second)
+            .into_iter()
+            .map(|entry| crate::model::BibliographyItem { entry, file: "second.bib".into(), url: url.clone(), line: 1 })
+            .collect();
+        let id = ReferenceIdentifier::Arxiv("1706.03762".into());
+        let target = (project.dir.join("refs.bib"), true);
+        // Known before the request.
+        project.state.borrow_mut().import_reference(id.clone());
+        assert_eq!((project.editor_tail().as_str(), note().as_str()), ("See \\cite{vaswani}.", ""));
+        // Added there while the request ran.
+        project.fetched(&id, &target, Ok(DATACITE.into()));
+        assert_eq!(project.file("refs.bib"), refs);
+        assert!(!project.editor_tail().contains("vaswani2017attention"), "{}", project.editor_tail());
+
+        // The open buffer decides, not the disk: the entry was deleted there and is not saved yet.
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("second").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("second.bib").unwrap(),
+        };
+        {
+            let mut st = project.state.borrow_mut();
+            st.model.project_url = Some(project.dir.clone());
+            st.model.registered_sessions.push(DocumentSession::new(&file, String::new(), None));
+        }
+        project.fetched(&id, &target, Ok(DATACITE.into()));
+        assert!(project.file("refs.bib").contains("@misc{vaswani2017attention,"), "{}", project.file("refs.bib"));
+        assert_eq!(project.file("second.bib"), second);
     }
 
     fn without_a_linked_bib_references_bib_is_created_and_named() {
