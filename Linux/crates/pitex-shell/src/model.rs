@@ -13028,14 +13028,17 @@ mod wave2a_fixes {
     #[cfg(unix)]
     fn live_arguments(shell: &str, source: &str, out_dir: &str, template: &str) -> Vec<String> {
         let command = WorkspaceModel::substitute_placeholders_for_source(source, template, out_dir, shell, true);
-        let folder = temp_dir("live-arguments");
+        // Several tests run this at once: the time alone may name one folder twice.
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let folder = temp_dir(&format!("live-arguments-{call}"));
         let output = std::process::Command::new(shell)
             .args(["-c", &command])
             .current_dir(&folder)
             .output()
             .unwrap();
         assert!(output.status.success() && output.stderr.is_empty(), "{command}: {}", String::from_utf8_lossy(&output.stderr));
-        std::fs::remove_dir(&folder).unwrap_or_else(|_| panic!("a name ran as code: {command}"));
+        std::fs::remove_dir(&folder).unwrap_or_else(|error| panic!("a name ran as code: {command}: {error}"));
         String::from_utf8(output.stdout).unwrap().lines().map(str::to_string).collect()
     }
 
