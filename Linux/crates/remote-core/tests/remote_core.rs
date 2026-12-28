@@ -4582,6 +4582,84 @@ fn names_in(folder: &Path) -> Vec<String> {
     names
 }
 
+/// A device that ignores letter case finds a file under its new name too:
+/// the rename still goes through, and a failure puts the file back.
+#[cfg(unix)]
+#[test]
+fn case_only_rename_works_on_a_device_that_ignores_letter_case() {
+    let directory = TempDir::new("case-device");
+    let Some(remote) = casefold_dir(&directory) else { return };
+    write(&remote.join("main.tex"), "main");
+    write(&remote.join("figs/plot.tex"), "plot");
+    let (client, shims) = client_with_tools(&directory);
+    let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), remote.path().to_str().unwrap()), &directory.join("store")).unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+
+    sync.move_entry("main.tex", "Main.tex", None).unwrap();
+    sync.move_entry("figs/plot.tex", "figs/Plot.tex", None).unwrap();
+    sync.move_entry("figs", "Figs", None).unwrap();
+    assert_eq!((names_in(remote.path()), names_in(&remote.join("Figs"))), (vec!["Figs".into(), "Main.tex".into()], vec!["Plot.tex".to_string()]));
+    assert_eq!(read(&remote.join("Main.tex")).as_deref(), Some("main"));
+    assert_eq!(read(&mirror.root().join("Main.tex")).as_deref(), Some("main"));
+    let report = sync.pull().unwrap();
+    assert!(!report.changed_locally() && !report.is_partial() && report.conflicts.is_empty(), "{report:?}");
+
+    // The move to the new name fails: the file keeps its old one.
+    write_test_executable(&shims.join("ln"), "#!/bin/sh\nexit 1\n", 0o700);
+    write_test_executable(&shims.join("mv"), "#!/bin/sh\ncase $3 in ./MAIN.tex) exit 1 ;; esac\nexec /bin/mv \"$@\"\n", 0o700);
+    assert!(sync.move_entry("Main.tex", "MAIN.tex", None).is_err());
+    assert_eq!(names_in(remote.path()), ["Figs", "Main.tex"]);
+    assert_eq!(read(&remote.join("Main.tex")).as_deref(), Some("main"));
+
+    // Another program takes the name meanwhile: its file stays, and the
+    // message says where the renamed one is.
+    std::fs::remove_file(shims.join("ln")).unwrap();
+    write_test_executable(
+        &shims.join("mv"),
+        "#!/bin/sh\n/bin/mv \"$@\" || exit\ncase $3 in ./.pitex-case-*) printf theirs > ./MAIN.tex ;; esac\n",
+        0o700,
+    );
+    let message = sync.move_entry("Main.tex", "MAIN.tex", None).unwrap_err().to_string();
+    assert_eq!(read(&remote.join("MAIN.tex")).as_deref(), Some("theirs"));
+    let kept = message.split("Recover it at ").nth(1).unwrap_or_else(|| panic!("{message}")).trim().trim_end_matches('.');
+    assert_eq!(read(&remote.join(kept)).as_deref(), Some("main"), "{message}");
+    assert_eq!(read(&mirror.root().join("Main.tex")).as_deref(), Some("main"));
+}
+
+/// Two entries whose names differ only in letter case stay two entries,
+/// also when they are hard links or links to one file.
+#[cfg(unix)]
+#[test]
+fn a_case_only_rename_never_takes_the_name_of_a_twin() {
+    for twin in ["file", "hard link", "link"] {
+        let directory = TempDir::new("case-twin");
+        let remote = directory.join("remote");
+        write(&remote.join("main.tex"), "main");
+        if is_case_insensitive(&remote) {
+            return;
+        }
+        let client = local_shell_client(&directory);
+        let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()), &directory.join("store")).unwrap();
+        let sync = RemoteSync::new(mirror, client, None);
+        sync.pull().unwrap();
+        let other = remote.join("Main.tex");
+        match twin {
+            "file" => write(&other, "other"),
+            "hard link" => std::fs::hard_link(remote.join("main.tex"), &other).unwrap(),
+            _ => std::os::unix::fs::symlink("main.tex", &other).unwrap(),
+        }
+        let held = read(&other);
+        let error = sync.move_entry("main.tex", "Main.tex", None).unwrap_err().to_string();
+        assert!(error.contains("already exists"), "{twin}: {error}");
+        assert_eq!(names_in(&remote), ["Main.tex", "main.tex"], "{twin}");
+        assert_eq!((read(&remote.join("main.tex")).as_deref(), read(&other)), (Some("main"), held), "{twin}");
+        std::fs::remove_file(&other).unwrap();
+        sync.move_entry("main.tex", "Main.tex", None).unwrap();
+        assert_eq!(names_in(&remote), ["Main.tex"]);
+    }
+}
+
 /// In a mirror that ignores letter case `Plot.pdf` replaces the synced
 /// `plot.pdf`: the old entry goes to the Trash under its own name, and the
 /// new one arrives under the name asked for.

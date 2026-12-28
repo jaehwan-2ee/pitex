@@ -4068,6 +4068,13 @@ impl RemoteSync {
                 Some(expected_stdin.as_bytes()),
                 None,
             )?
+        } else if names_fold_together(from, to) && Path::new(from).parent() == Path::new(to).parent() {
+            self.client.run(
+                &Self::case_rename_script(),
+                &[self.remote_root().to_string(), from.to_string(), to.to_string()],
+                None,
+                None,
+            )?
         } else {
             let script = format!(
                 "cd -- \"$1\" || exit 3; {ancestry}; {mv_nx}; f=$2; t=$3; \
@@ -4622,6 +4629,33 @@ impl RemoteSync {
     /// uses atomic `ln` + `-ef` + `rm` for regular files (failing with 17 on
     /// concurrent destination creation), and guards non-file/linkless moves.
     const MV_NX_FN: &'static str = r#"mv_nx() { case $1 in /*|./*) u=$1 ;; *) u=./$1 ;; esac; case $2 in /*|./*) v=$2 ;; *) v=./$2 ;; esac; [ ! -e "$v" ] && [ ! -L "$v" ] || return 17; if [ -f "$u" ] && [ ! -L "$u" ] && ln -- "$u" "$v" 2>/dev/null; then if [ "$v" -ef "$u" ]; then rm -f -- "$u" || { rm -f -- "$v"; return 1; }; return 0; else rm -f -- "$v/${u##*/}"; return 17; fi; fi; [ ! -e "$v" ] && [ ! -L "$v" ] || return 17; mv -- "$u" "$v"; }"#;
+
+    /// Renames `$2` to `$3`, which differs only in letter case. A device
+    /// that ignores case finds the entry under both names, so the folder's
+    /// listing decides: a further entry of the new name (a hard link too) or
+    /// a link is refused. The one entry goes through a fresh folder beside
+    /// it, and back when its new name got taken.
+    fn case_rename_script() -> String {
+        format!(
+            "cd -- \"$1\" || exit 3; {ancestry}; {mv_nx}; f=$2; t=$3; \
+             a \"$f\" || exit 11; [ -e \"./$f\" ] || [ -L \"./$f\" ] || exit 14; \
+             if [ ! -e \"./$t\" ] && [ ! -L \"./$t\" ]; then \
+               mv_nx \"./$f\" \"./$t\" || {{ r=$?; [ \"$r\" = 17 ] && exit 17; exit 13; }}; exit 0; \
+             fi; \
+             [ ! -L \"./$f\" ] && [ ! -L \"./$t\" ] && [ \"./$f\" -ef \"./$t\" ] || exit 17; \
+             case $f in */*) d=./${{f%/*}} ;; *) d=. ;; esac; b=${{f##*/}}; n=${{t##*/}}; sf=; st=; \
+             for e in \"$d\"/* \"$d\"/.*; do case ${{e##*/}} in \"$b\") sf=1 ;; \"$n\") st=1 ;; esac; done; \
+             [ -z \"$st\" ] || exit 17; [ -n \"$sf\" ] || exit 18; \
+             s=$d/.pitex-case-$$.tmp; mkdir -- \"$s\" || exit 13; \
+             mv -- \"./$f\" \"$s/$b\" || {{ rmdir -- \"$s\" 2>/dev/null; exit 13; }}; \
+             mv_nx \"$s/$b\" \"./$t\" || {{ r=$?; \
+               mv_nx \"$s/$b\" \"./$f\" || {{ printf 'Could not rename %s. Recover it at %s.\\n' \"$f\" \"$s/$b\" >&2; exit 13; }}; \
+               rmdir -- \"$s\" 2>/dev/null; [ \"$r\" = 17 ] && exit 17; exit 13; }}; \
+             rmdir -- \"$s\" 2>/dev/null || true",
+            ancestry = remote_scripts::ANCESTRY_FN,
+            mv_nx = Self::MV_NX_FN
+        )
+    }
 
     fn verify_staged_displaced_fragment() -> String {
         format!(
