@@ -106,3 +106,50 @@ fn windows_cmd_login_shell_keeps_quoted_arguments() {
     assert_eq!(result.termination, ProcessTermination::Exited { code: 0 }, "{}", String::from_utf8_lossy(&result.standard_error));
     assert_eq!(String::from_utf8_lossy(&result.standard_output).trim(), "found");
 }
+
+/// An empty PATH entry names no folder on Windows: Format Document must not
+/// run a program that lies beside the document. A `.` still names it.
+#[cfg(windows)]
+#[test]
+fn windows_empty_path_entry_is_not_the_working_directory() {
+    let root = std::env::temp_dir().join(format!("pitex empty path {}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("tex-fmt.bat"), "@echo off\r\necho planted\r\n").unwrap();
+    let system = format!("{}\\System32", std::env::var("SystemRoot").unwrap());
+    let format = |path: String| {
+        let overrides = [("PATH".to_string(), path)].into_iter().collect();
+        writing_tools::format("text\n", &root.join("main.tex"), &EnvironmentPolicy::Inherit { overrides })
+    };
+    let found: Vec<_> = [
+        system.clone(),
+        format!("{system};"),
+        format!(";{system}"),
+        format!("{system};;{system}"),
+        format!("{system};\"\""),
+        format!("{system};."),
+        format!("{system};;\"{}\"", root.display()),
+    ]
+    .map(format)
+    .into();
+    std::fs::remove_dir_all(&root).unwrap();
+    let missing = Err(writing_tools::WritingToolFailure::NotInstalled);
+    assert_eq!(found[..5], vec![missing; 5]);
+    assert_eq!(found[5..], [Ok("planted\n".to_string()), Ok("planted\n".to_string())]);
+}
+
+/// On Unix an empty entry is the working directory, as for execvp.
+#[cfg(unix)]
+#[test]
+fn unix_empty_path_entry_is_the_working_directory() {
+    let plan = DirectCommandPlan::new(
+        "echo",
+        vec!["ok".into()],
+        WorkingDirectoryPolicy::ProjectRoot,
+        EnvironmentPolicy::Replace([("PATH".to_string(), "/nonexistent:".to_string())].into_iter().collect()),
+    )
+    .unwrap();
+    let result = ProcessRunner::default()
+        .run(&plan, std::path::Path::new("/bin"), None, Some(std::time::Duration::from_secs(10)), None, None)
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&result.standard_output).trim(), "ok");
+}

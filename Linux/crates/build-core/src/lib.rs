@@ -2207,10 +2207,10 @@ fn resolved_executable(
     }
     let names = pathext_candidates(executable, environment);
     let path = windows_variable(environment, "PATH").cloned().unwrap_or_default();
-    for entry in std::env::split_paths(&path) {
-        let folder = if entry.as_os_str().is_empty() {
-            directory.to_path_buf()
-        } else if entry.is_absolute() {
+    // An empty entry means the working directory on Unix only: here a trailing
+    // `;` must not run a program that lies in the project.
+    for entry in std::env::split_paths(&path).filter(|entry| !entry.as_os_str().is_empty()) {
+        let folder = if entry.is_absolute() {
             entry
         } else {
             directory.join(entry)
