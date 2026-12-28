@@ -4850,18 +4850,19 @@ mod tests {
     #[test]
     #[cfg(pitex_native_icu)]
     fn sourcemap_loops_and_fields_that_exist() {
-        let bib = "@article{a, author={Doe, Ann}, title={A & B}, note={C & D}, keywords={ai}, usera={note, title}} @article{b, author={Doe, Ann}, title={B}}";
+        let bib = "@article{a, author={Doe, Ann}, title={A & B}, note={C & D}, keywords={ai}, usera={note, title, }, userd={}} @article{b, author={Doe, Ann}, title={B}}";
         let (bbl, warnings) = biber(&[], r#"<bcf:sourcemap><bcf:maps datatype="bibtex">
-            <bcf:map map_overwrite="1" map_foreach="title, note"><bcf:map_step map_field_source="$MAPLOOP" map_match="&amp;" map_replace="and"/></bcf:map>
+            <bcf:map map_overwrite="1" map_foreach="TITLE, note,"><bcf:map_step map_field_source="$MAPLOOP" map_match="&amp;" map_replace="and"/></bcf:map>
             <bcf:map map_foreach="usera"><bcf:map_step map_field_set="userb" map_field_value="$MAPLOOP"/><bcf:map_step map_field_set="user$MAPLOOP" map_field_value="x"/></bcf:map>
+            <bcf:map map_foreach="userd"><bcf:map_step map_field_set="usere" map_field_value="$MAPLOOP"/></bcf:map>
             <bcf:map><bcf:map_step map_field_set="keywords" map_field_value=",own" map_append="1"/><bcf:map_step map_field_set="userc" map_field_value="on"/></bcf:map>
             <bcf:map><bcf:map_step map_field_set="note" map_field_value="new" map_final="1"/><bcf:map_step map_field_set="addendum" map_field_value="reached"/></bcf:map>
         </bcf:maps></bcf:sourcemap>"#, bib);
         let (a, b) = (entry_text(&bbl, "a"), entry_text(&bbl, "b"));
-        for text in ["{title}{A and B}", "{note}{C and D}", "{userb}{note}", "{userc}{on}"] {
+        for text in ["{title}{A and B}", "{note}{C and D}", "{userb}{note}", "{usere}{userd}", "{userc}{on}"] {
             assert!(a.contains(text), "{text} in {a}");
         }
-        assert!(!a.contains("own") && !a.contains("reached"), "{a}");
+        assert!(!bbl.contains("MAPLOOP") && !a.contains("own") && !a.contains("reached"), "{a}");
         assert!(b.contains("own") && b.contains("{note}{new}") && b.contains("{addendum}{reached}"), "{b}");
         assert!(warnings.is_empty(), "{warnings:?}");
     }

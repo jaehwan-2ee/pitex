@@ -341,6 +341,10 @@ struct Session {
     warm_start: bool,
     /// How long the last successful generation took, from its first pass.
     last_duration: Option<Duration>,
+    /// The pages of the pass set aside, and of a restored one: the log of the
+    /// fatal pass after it does not tell.
+    finished_pages: usize,
+    restored_pages: Option<usize>,
 }
 
 impl Session {
@@ -351,6 +355,8 @@ impl Session {
             warm: None,
             warm_start: false,
             last_duration: None,
+            finished_pages: 0,
+            restored_pages: None,
             cfg,
             overrides: BTreeMap::new(),
             materialized: HashMap::new(),
@@ -866,6 +872,7 @@ impl Session {
     }
 
     fn start_pass(&mut self, generation: u64, pass: u8, total_started: Instant) -> io::Result<()> {
+        self.restored_pages = None;
         if pass > 1 {
             self.set_finished_aside()?;
         }
@@ -909,9 +916,12 @@ impl Session {
     }
 
     /// Whether a pass wrote an input anew that its log does not show it read: the
-    /// paper may have looked for it earlier. TeX breaks long log lines.
-    fn missed_input(&self, before: &BTreeMap<String, Vec<u8>>, log: &str) -> bool {
-        let log = log.replace(['\r', '\n'], "");
+    /// paper may have looked for it earlier. TeX breaks long log lines,
+    /// inside a character too, and MiKTeX may write `\`.
+    fn missed_input(&self, before: &BTreeMap<String, Vec<u8>>) -> bool {
+        let mut log = fs::read(self.artifact("log")).unwrap_or_default();
+        log.retain(|byte| !b"\r\n".contains(byte));
+        let log = String::from_utf8_lossy(&log).replace('\\', "/");
         self.written_inputs()
             .iter()
             .any(|(name, bytes)| before.get(name) != Some(bytes) && !log.contains(&format!("build/{name}")))
@@ -919,7 +929,8 @@ impl Session {
 
     /// Keeps what a finished pass made while the next one runs, for a paper
     /// whose `.aux` or `.toc` breaks that one.
-    fn set_finished_aside(&self) -> io::Result<()> {
+    fn set_finished_aside(&mut self) -> io::Result<()> {
+        self.finished_pages = page_count(&fs::read(self.artifact("pdf")).unwrap_or_default(), &self.log());
         for extension in FINISHED {
             let kept = self.finished(extension);
             remove_file_if_present(&kept)?;
@@ -931,7 +942,7 @@ impl Session {
         Ok(())
     }
 
-    fn restore_finished(&self) -> io::Result<bool> {
+    fn restore_finished(&mut self) -> io::Result<bool> {
         for extension in FINISHED {
             remove_file_if_present(&self.artifact(extension))?;
             match fs::rename(self.finished(extension), self.artifact(extension)) {
@@ -939,6 +950,7 @@ impl Session {
                 _ => {}
             }
         }
+        self.restored_pages = Some(self.finished_pages);
         Ok(self.artifact("pdf").is_file())
     }
 
@@ -1074,7 +1086,7 @@ impl Session {
                 }
                 let rerun = run.pass < MAX_PASSES
                     && (run.lists != self.contents_lists()
-                        || self.missed_input(&run.inputs, &log)
+                        || self.missed_input(&run.inputs)
                         || log.contains("Rerun to get")
                         || log.contains("Please rerun")
                         || log.contains("Label(s) may have changed")
@@ -1130,7 +1142,7 @@ impl Session {
         let first_error = errors
             .first()
             .map(|line| line.trim_start_matches("! ").to_owned() + &input_above_root(&self.cfg.main, &log));
-        let pages = page_count(&bytes, &log);
+        let pages = self.restored_pages.unwrap_or_else(|| page_count(&bytes, &log));
         emit(
             json!({"event":"published", "seq":self.seq, "generation":generation,
             "complete":true, "coherent":true, "pages":pages, "current_pages":pages,
@@ -1370,6 +1382,31 @@ mod tests {
             session.running.as_mut().unwrap().started = started;
             session.cancel_if_superseded();
             assert_eq!(session.running.is_some(), kept);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The fatal log of a later pass has no page count, and a long log line may
+    /// break inside a character of an input's name.
+    #[test]
+    fn a_finished_pass_keeps_its_pages_and_a_logged_input_is_read() {
+        let (base, _, mut session) = test_session("r18w-finished");
+        std::fs::create_dir_all(&session.build).unwrap();
+        std::fs::write(session.artifact("pdf"), "%PDF").unwrap();
+        std::fs::write(session.artifact("log"), "Output written on main.pdf (4 pages, 9 bytes).\n").unwrap();
+        session.set_finished_aside().unwrap();
+        assert!(!session.artifact("pdf").exists());
+        std::fs::write(session.artifact("log"), "! Missing \\endcsname inserted.\n").unwrap();
+        assert!(session.restore_finished().unwrap());
+        assert_eq!(session.restored_pages, Some(4));
+
+        let before = session.written_inputs();
+        std::fs::write(session.build.join("논문.tex"), "x").unwrap();
+        assert!(session.missed_input(&before));
+        let name = "논문.tex".as_bytes();
+        for folder in ["(../build/", "(C:\\p\\build\\"] {
+            std::fs::write(session.artifact("log"), [folder.as_bytes(), &name[..1], b"\r\n", &name[1..], b")"].concat()).unwrap();
+            assert!(!session.missed_input(&before), "{folder}");
         }
         let _ = std::fs::remove_dir_all(&base);
     }

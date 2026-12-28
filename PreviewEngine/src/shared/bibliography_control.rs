@@ -1563,12 +1563,22 @@ pub(super) fn sourcemap(
                 let mut last_value = String::new();
                 let mut captures = Vec::new();
                 // $MAPLOOP stands for each item of a list, or of the field it names.
-                let loops = entry.fields.get(&foreach.to_lowercase()).map_or(foreach, String::as_str);
-                let loops = loops.split(',').map(|item| item.trim().to_string()).collect::<Vec<_>>();
+                let loops = entry.fields.get(&foreach.to_lowercase()).filter(|value| !value.is_empty()).map_or(foreach, String::as_str);
+                let mut loops = loops.split(',').map(|item| item.trim().to_string()).collect::<Vec<_>>();
+                // Perl's split drops empty items at the end.
+                while !foreach.is_empty() && loops.last().is_some_and(String::is_empty) {
+                    loops.pop();
+                }
                 for item in &loops {
                     let steps = map.children("map_step").cloned().map(|mut step| {
                         if !item.is_empty() {
                             step.attrs.values_mut().for_each(|value| *value = value.replace("$MAPLOOP", item));
+                        }
+                        // Field names are in lower case here, as Biber folds them.
+                        for name in ["map_field_source", "map_field_target", "map_field_set", "map_notfield"] {
+                            if let Some(value) = step.attrs.get_mut(name) {
+                                *value = value.to_lowercase();
+                            }
                         }
                         step
                     });

@@ -108,7 +108,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "Windows/src/main.rs",
-   "sha256": "0bba41e44d02b7db9fd0d99b641f0bb807c1b812da4ffc3e52b46703e3311b06"
+   "sha256": "2680a827fed909e6680542a85b45535e31cb7a6f6d8ad8827cd27b4b276e28a7"
   },
   {
    "license_in_file": "none-in-file",
@@ -1664,7 +1664,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/bibliography_control.rs",
-   "sha256": "c834fe5f03a5d6b20dde03ac56eae80824dab51f4bad792854cd63ee0fd40805"
+   "sha256": "e21d3b14e49414c0c4ba9511e5cf585cb0ee1c2848be5a7cbcdea0b968a262ed"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
@@ -1694,7 +1694,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/embedded_aux.rs",
-   "sha256": "dccc955e7b7b5f1d137d618040feb07b7939553483e0a8e4f4a0b4bc678c11d7"
+   "sha256": "c50533e18547814cb47895be73904ac6b4de4b990594577d4205706fea9b2256"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
