@@ -868,6 +868,22 @@ fn guard_refusal(
     }
 }
 
+/// The steps of Accept Ours/Theirs from the row's unmerged entries now. A read
+/// that failed or no longer lists the conflict is an error, never a deletion.
+fn conflict_steps(
+    runner: &GitRunner,
+    root: &str,
+    guard: &git_core::RowGuard,
+    path: &str,
+    ours: bool,
+) -> Result<Vec<Vec<String>>, String> {
+    let output = runner.output(root, &git_core::unmerged_args(path))?;
+    if output.code != 0 {
+        return Err(output.error_text());
+    }
+    git_core::resolve_conflict_steps(path, ours, &output.stdout).ok_or_else(|| guard.changed_message())
+}
+
 /// The row's content captured before its confirmation prompt can be answered (`git_row_snapshot`).
 pub struct GitRowSnapshot {
     root: String,
@@ -1772,7 +1788,7 @@ impl WorkspaceModel {
     }
 
     pub fn git_stage(&mut self, change: &GitChange) {
-        let stage = vec![git_core::stage_args(&change.path).to_vec()];
+        let stage = vec![git_core::stage_change_args(change)];
         let guard = self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown));
         self.git_operation_with_rollback(stage, None, guard, None, None, false);
     }
@@ -1900,14 +1916,31 @@ impl WorkspaceModel {
     }
 
     pub fn git_resolve_conflict(&mut self, change: &GitChange, ours: bool) {
-        let checkout = if ours {
-            git_core::checkout_ours_args(&change.path).to_vec()
-        } else {
-            git_core::checkout_theirs_args(&change.path).to_vec()
-        };
-        let stage = git_core::stage_args(&change.path).map(String::from).to_vec();
-        let guard = self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown));
-        self.git_operation_with_rollback(vec![checkout, stage], None, guard, None, None, false);
+        if self.git_busy { return; }
+        let Some(shown) = self.git_status.as_deref() else { return };
+        let Some(tx) = self.sink() else { return };
+        let (root, guard) = (shown.root.clone(), git_core::row_guard(change, shown));
+        self.git_busy = true;
+        self.git_error = None;
+        self.invalidate_git_refresh();
+        let context = self.git_context();
+        let runner = GitRunner::for_workspace(self.remote.as_ref());
+        let path = change.path.clone();
+        std::thread::spawn(move || {
+            let steps = match guard_refusal(&runner, &root, Some(&guard)) {
+                Some(error) => Err(error),
+                None => conflict_steps(&runner, &root, &guard, &path, ours),
+            };
+            let error = match steps {
+                Ok(steps) => {
+                    let error = steps.iter().find_map(|args| runner.run(&root, args).err());
+                    report_pull(&tx, &runner);
+                    error
+                }
+                Err(error) => Some(error),
+            };
+            let _ = tx.send(WorkspaceMessage::GitOpFinished { context, error, clear_commit: false });
+        });
     }
 
     pub fn blame_line(&mut self, line_1based: usize) {
@@ -6740,6 +6773,81 @@ mod tests {
             marked.contains("\\DIFdel{OldMacro") && marked.contains("\\DIFadd{NewMacro"),
             "expected diff across ../shared/macros.tex despite unrelated docs/README.md symlink:\n{marked}"
         );
+    }
+
+    /// `main` and `incoming` both changed `main.tex` and wait for the merge.
+    /// `theirs_deletes` has `incoming` delete the file instead.
+    fn conflicted_project(theirs_deletes: bool) -> TestProject {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
+        std::fs::write(project.0.join("notes.tex"), "notes\n").unwrap();
+        project.commit("base");
+        run_git(&project.0, ["switch", "-qc", "incoming"]).unwrap();
+        if theirs_deletes {
+            std::fs::remove_file(project.0.join("main.tex")).unwrap();
+        } else {
+            std::fs::write(project.0.join("main.tex"), "theirs\n").unwrap();
+        }
+        project.commit("incoming");
+        run_git(&project.0, ["switch", "-q", "main"]).unwrap();
+        std::fs::write(project.0.join("main.tex"), "ours\n").unwrap();
+        project.commit("ours");
+        run_git(&project.0, ["merge", "incoming"]).unwrap_err();
+        project
+    }
+
+    #[test]
+    fn accepting_the_side_that_deleted_the_file_stages_the_deletion() {
+        for (ours, left) in [(false, "D  main.tex\n"), (true, "")] {
+            let project = conflicted_project(true);
+            let accept: fn(&mut WorkspaceModel, &GitChange) =
+                if ours { |model, change| model.git_resolve_conflict(change, true) } else { |model, change| model.git_resolve_conflict(change, false) };
+            assert_eq!(changes_row(&project, "main.tex", false, accept), None);
+            assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), left);
+            assert_eq!(project.0.join("main.tex").exists(), ours);
+        }
+    }
+
+    #[test]
+    fn a_conflict_that_cannot_be_read_or_is_gone_removes_nothing() {
+        let project = conflicted_project(true);
+        let (status, change) = listed_row(&project, "main.tex", false);
+        let guard = git_core::row_guard(&change, &status);
+        let steps = |root: &Path| conflict_steps(&GitRunner::Local, root.to_str().unwrap(), &guard, "main.tex", false);
+        assert_eq!(steps(&project.0).unwrap()[0][0], "rm");
+        let elsewhere = TestProject::new();
+        assert!(steps(&elsewhere.0).is_err(), "a failed read is an error");
+        run_git(&project.0, ["add", "main.tex"]).unwrap();
+        assert_eq!(steps(&project.0).unwrap_err(), guard.changed_message());
+        assert!(act_on_row(&project, (status, change), |model, change| model.git_resolve_conflict(change, false)).is_some());
+        assert_eq!(std::fs::read_to_string(project.0.join("main.tex")).unwrap(), "ours\n");
+    }
+
+    #[test]
+    fn a_tracked_file_in_an_ignored_folder_stages_and_resolves_without_an_error() {
+        let project = TestProject::new();
+        project.init();
+        let kept = project.0.join("build/kept.tex");
+        std::fs::create_dir(project.0.join("build")).unwrap();
+        std::fs::write(project.0.join(".gitignore"), "build/\n").unwrap();
+        std::fs::write(&kept, "base\n").unwrap();
+        run_git(&project.0, ["add", "-f", "build/kept.tex"]).unwrap();
+        project.commit("base");
+        run_git(&project.0, ["switch", "-qc", "incoming"]).unwrap();
+        std::fs::write(&kept, "theirs\n").unwrap();
+        run_git(&project.0, ["commit", "-qam", "incoming"]).unwrap();
+        run_git(&project.0, ["switch", "-q", "main"]).unwrap();
+        std::fs::write(&kept, "ours\n").unwrap();
+        assert_eq!(changes_row(&project, "build/kept.tex", false, |model, change| model.git_stage(change)), None);
+        run_git(&project.0, ["commit", "-qm", "ours"]).unwrap();
+        run_git(&project.0, ["merge", "incoming"]).unwrap_err();
+        assert_eq!(changes_row(&project, "build/kept.tex", false, |model, change| model.git_resolve_conflict(change, false)), None);
+        assert_eq!(run_git(&project.0, ["show", ":build/kept.tex"]).unwrap(), "theirs\n");
+        // A new file still takes the plain add.
+        std::fs::write(project.0.join("new.tex"), "new\n").unwrap();
+        assert_eq!(changes_row(&project, "new.tex", false, |model, change| model.git_stage(change)), None);
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "M  build/kept.tex\nA  new.tex\n");
     }
 
     #[test]

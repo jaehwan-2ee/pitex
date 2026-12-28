@@ -315,6 +315,19 @@ pub fn literal_pathspec(path: &str) -> String {
 pub fn stage_args(path: &str) -> [String; 3] {
     ["add".into(), "--".into(), literal_pathspec(path)]
 }
+/// `stage_args` for a path the index holds: a plain `add` stages a tracked
+/// file in an ignored folder but still fails over the ignored folder.
+pub fn stage_tracked_args(path: &str) -> [String; 4] {
+    ["add".into(), "-u".into(), "--".into(), literal_pathspec(path)]
+}
+/// Stage for one Changes row; every kind but untracked is in the index.
+pub fn stage_change_args(change: &GitChange) -> Vec<String> {
+    if change.kind == GitChangeKind::Untracked {
+        stage_args(&change.path).to_vec()
+    } else {
+        stage_tracked_args(&change.path).to_vec()
+    }
+}
 /// `restore --staged` fails on repositories with no commits — callers
 /// retry with `reset HEAD --` (see `unstage_fallback_args`).
 pub fn unstage_args(change: &GitChange) -> Vec<String> {
@@ -2226,6 +2239,33 @@ pub fn checkout_theirs_args(path: &str) -> [String; 4] {
     ["checkout".into(), "--theirs".into(), "--".into(), literal_pathspec(path)]
 }
 
+/// The conflict's versions of `path`, for `resolve_conflict_steps`.
+pub fn unmerged_args(path: &str) -> [String; 5] {
+    ["ls-files".into(), "-u".into(), "-z".into(), "--".into(), literal_pathspec(path)]
+}
+
+/// Accept Ours/Theirs: checks the chosen version out and stages it, or removes
+/// the file when that side deleted it. `raw` is what `unmerged_args` printed;
+/// `None` when it does not show `path` in conflict, so an empty listing never
+/// reads as a deletion.
+pub fn resolve_conflict_steps(path: &str, ours: bool, raw: &[u8]) -> Option<Vec<Vec<String>>> {
+    let mut stages = Vec::new();
+    for entry in raw.split(|&byte| byte == 0).filter(|entry| !entry.is_empty()) {
+        let tab = entry.iter().position(|&byte| byte == b'\t')?;
+        if &entry[tab + 1..] == path.as_bytes() {
+            stages.push(*entry[..tab].last().filter(|stage| matches!(stage, b'1'..=b'3'))?);
+        }
+    }
+    if stages.is_empty() {
+        return None;
+    }
+    if !stages.contains(if ours { &b'2' } else { &b'3' }) {
+        return Some(vec![vec!["rm".into(), "--".into(), literal_pathspec(path)]]);
+    }
+    let checkout = if ours { checkout_ours_args(path) } else { checkout_theirs_args(path) };
+    Some(vec![checkout.to_vec(), stage_tracked_args(path).to_vec()])
+}
+
 /// One Git merge-conflict marker block (`<<<<<<<` ... `=======` ... `>>>>>>>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitConflictBlock {
@@ -3775,6 +3815,49 @@ mod tests {
         // The source of a copy has a change of its own, which is not the copy's.
         assert_eq!((of("copy.tex").kind, of("copy.tex").original_path.as_deref()), (GitChangeKind::Copied, None));
         assert_eq!(commit_file_diff_args("HEAD", of("copy.tex")), file_diff_args("HEAD", "copy.tex"));
+    }
+
+    #[test]
+    fn accept_removes_a_file_only_when_the_listing_shows_that_side_deleted_it() {
+        let entry = |stage: u32, path: &str| format!("100644 {} {stage}\t{path}\0", "a".repeat(40));
+        let remove = Some(vec![vec!["rm".to_string(), "--".into(), ":(literal)s.tex".into()]]);
+        let stage = stage_tracked_args("s.tex").to_vec();
+        let ours = Some(vec![checkout_ours_args("s.tex").to_vec(), stage.clone()]);
+        let theirs = Some(vec![checkout_theirs_args("s.tex").to_vec(), stage]);
+        let steps = |ours, raw: &str| resolve_conflict_steps("s.tex", ours, raw.as_bytes());
+        let they_deleted = entry(1, "s.tex") + &entry(2, "s.tex");
+        assert_eq!((steps(true, &they_deleted), steps(false, &they_deleted)), (ours.clone(), remove.clone()));
+        let we_deleted = entry(1, "s.tex") + &entry(3, "s.tex");
+        assert_eq!((steps(true, &we_deleted), steps(false, &we_deleted)), (remove.clone(), theirs));
+        assert_eq!(steps(true, &entry(1, "s.tex")), remove, "both sides deleted it");
+        // No evidence of a conflict on this very path.
+        for raw in ["", "garbage\0", &entry(0, "s.tex"), &entry(3, "s.tex/inner"), &entry(3, "other.tex")] {
+            assert_eq!((steps(true, raw), steps(false, raw)), (None, None), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn stage_updates_a_tracked_file_in_an_ignored_folder() {
+        let row = |path: &str, kind| GitChange { path: path.into(), original_path: None, kind, staged: false };
+        assert_eq!(stage_change_args(&row("a.tex", GitChangeKind::Untracked)), stage_args("a.tex"));
+        assert_eq!(stage_change_args(&row("a.tex", GitChangeKind::Deleted)), ["add", "-u", "--", ":(literal)a.tex"]);
+        let repo = TempRepo::new("ignored-folder");
+        std::fs::create_dir(repo.0.join("build")).unwrap();
+        repo.write("build/kept.tex", "x\n");
+        repo.write("gone.tex", "x\n");
+        repo.write(".gitignore", "build/\n");
+        repo.git(&[], &["add", "-f", "build/kept.tex", "gone.tex", ".gitignore"]);
+        repo.git(&[], &["commit", "-qm", "base"]);
+        repo.write("build/kept.tex", "y\n");
+        repo.write("build/other.tex", "ignored\n");
+        repo.write("later.tex", "new\n");
+        repo.git(&[], &["add", "-N", "later.tex"]);
+        std::fs::remove_file(repo.0.join("gone.tex")).unwrap();
+        for change in parse_status(repo.git(&[], &status_args()), "").unstaged {
+            let done = std::process::Command::new("git").args(stage_change_args(&change)).current_dir(&repo.0).output().unwrap();
+            assert!(done.status.success(), "{change:?}: {}", String::from_utf8_lossy(&done.stderr));
+        }
+        assert_eq!(repo.git(&[], &["status", "--porcelain"]), "M  build/kept.tex\nD  gone.tex\nA  later.tex\n");
     }
 
     #[test]
