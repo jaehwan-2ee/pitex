@@ -442,6 +442,8 @@ struct TeXProjectResolver {
     /// found neither in the project nor by TeX's own search fails the export
     /// by name when a build's `recorders` (`.fls`) show TeX read it there; one
     /// only the text names (`\iffalse`, a false `\ifdraft`) is reported missing.
+    /// What the build surely never reads, as after `\end{document}`, names no
+    /// file of the bundle (R18M-05); one its recorder lists ships all the same.
     /// Only the newest recorder counts, and none older than a source (R11M-05);
     /// `recorder` says which, and is `.stale` too when a `.bib` changed after a
     /// second bibliography was made. `listings` are the files the build prints.
@@ -465,7 +467,8 @@ struct TeXProjectResolver {
         var listings: [URL] = []
         var absent: [URL] = []
         // The export ships the build's own `.bbl` beside main.
-        let bbl = main.deletingPathExtension().lastPathComponent + ".bbl"
+        let jobName = main.deletingPathExtension().lastPathComponent
+        let bbl = jobName + ".bbl"
         func require(_ name: String, in directory: URL) {
             let name = Self.fileName(name)
             guard !name.isEmpty, !name.contains("#"), !name.contains("\\") else { return }
@@ -480,6 +483,9 @@ struct TeXProjectResolver {
         // not tell, any of them may be the one set last.
         var graphicsPaths: [[String]] = [[]]
         var declaredVerbatim = Set<String>()
+        // A source may make a file, or name more folders, for `\IfFileExists`.
+        var makesFiles = false
+        let rootPath = root.path == "/" ? "/" : root.path + "/"
 
         for _ in 0..<4 {
             seen = [Visit(file: main, path: base)]
@@ -491,6 +497,7 @@ struct TeXProjectResolver {
             absent = []
             graphicsPaths = [[]]
             var nextDeclaredVerbatim = declaredVerbatim
+            let knewFiles = makesFiles
             var cursor = 0
 
             while cursor < queue.count {
@@ -515,12 +522,30 @@ struct TeXProjectResolver {
                     baseText = original?.snapshot.source ?? ""
                     baseInfo = original
                 }
+                if let source = original?.snapshot.source, SubmissionBundle.mayMakeTestedFiles(source) { makesFiles = true }
                 var parsed = baseInfo
-                if let snapshot = baseInfo?.snapshot, !snapshot.inactiveBranches.isEmpty {
+                if let snapshot = baseInfo?.snapshot {
                     var bytes = Array(baseText.utf8)
                     for range in snapshot.inactiveBranches.reversed() { bytes.removeSubrange(range) }
-                    let activeText = String(decoding: bytes, as: UTF8.self)
-                    parsed = Self.parseFileInfo(file: file, text: activeText, verbatimEnvironments: declaredVerbatim)
+                    // R18M-05: nor does what TeX never reads name a file.
+                    let unread = SubmissionBundle.unreadRanges(
+                        in: String(decoding: bytes, as: UTF8.self), isMain: file == main, verbatimEnvironments: declaredVerbatim
+                    ) { name in
+                        // The build makes the files of its own name.
+                        guard ((name as NSString).lastPathComponent as NSString).deletingPathExtension != jobName else { return .unknown }
+                        if let found = namedTarget(name, ext: "tex", in: directories) {
+                            // A link out of the project ships under no name.
+                            return canonical(found).path.hasPrefix(rootPath) ? .found : .unknown
+                        }
+                        // TeX's own tree may hold any other name, and the last build or an SSH device this one.
+                        guard name.hasPrefix("./") || name.hasPrefix("../"), !makesFiles, !onDevice,
+                              namedTarget(name, ext: "tex", in: lookup) == nil else { return .unknown }
+                        return .absent
+                    }
+                    for range in unread.reversed() { bytes.removeSubrange(range) }
+                    if !snapshot.inactiveBranches.isEmpty || !unread.isEmpty {
+                        parsed = Self.parseFileInfo(file: file, text: String(decoding: bytes, as: UTF8.self), verbatimEnvironments: declaredVerbatim)
+                    }
                 }
                 sources.append((file, lookup, parsed))
                 guard let info = parsed else { continue }
@@ -596,7 +621,7 @@ struct TeXProjectResolver {
                 }
             }
 
-            if nextDeclaredVerbatim.isSubset(of: declaredVerbatim) {
+            if nextDeclaredVerbatim.isSubset(of: declaredVerbatim), makesFiles == knewFiles {
                 break
             }
             declaredVerbatim = nextDeclaredVerbatim

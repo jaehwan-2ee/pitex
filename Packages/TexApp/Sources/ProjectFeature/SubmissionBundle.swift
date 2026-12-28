@@ -564,6 +564,145 @@ public enum SubmissionBundle {
         return String(decoding: bytes, as: UTF8.self)
     }
 
+    /// What the export knows of a file that `\IfFileExists{name}` tests.
+    public enum TestedFile: Equatable, Sendable {
+        /// TeX finds it, and the bundle ships it.
+        case found
+        /// TeX looks for it nowhere else, and no source makes it.
+        case absent
+        case unknown
+    }
+
+    /// Whether `source` may write a file its paper then tests, or have
+    /// `\IfFileExists` look in more folders: an absent file proves nothing then.
+    public static func mayMakeTestedFiles(_ source: String) -> Bool {
+        ["filecontents", "\\openout", "\\newwrite", "\\write18", "\\newoutputstream", "ShellEscape", "VerbatimOut", "verbatimwrite", "input@path"]
+            .contains { source.contains($0) }
+    }
+
+    private static let fileTestRegex = try? NSRegularExpression(pattern: #"\\(?:Input)?IfFileExists\*?\s*\{([^{}]*)\}"#)
+
+    /// The UTF-8 ranges of `source`, in order and apart, that the build surely
+    /// never reads (R18M-05): the branch of `\IfFileExists{name}{yes}{no}`
+    /// that `tested` rules out, and in the main file all after the
+    /// `\end{document}` that ends it.
+    public static func unreadRanges(
+        in source: String, isMain: Bool, verbatimEnvironments: Set<String> = [], tested: (String) -> TestedFile
+    ) -> [Range<Int>] {
+        guard source.contains("IfFileExists") || isMain else { return [] }
+        var code = Array(blankingLiteralsAndVerbatim(source, verbatimEnvironments: verbatimEnvironments).utf8)
+        var at = 0
+        while at < code.count {
+            if code[at] == 0x25 { // '%'
+                let end = TeXSourceScan.contentEnd(code, from: at)
+                for i in at..<end where code[i] < 0x80 { code[i] = 0x20 }
+                at = end
+            } else {
+                at += code[at] == 0x5C ? 2 : 1 // '\'
+            }
+        }
+        var ranges: [Range<Int>] = []
+        let text = String(decoding: code, as: UTF8.self)
+        for match in fileTestRegex?.matches(in: text, range: NSRange(location: 0, length: text.utf16.count)) ?? [] {
+            guard let range = Range(match.range, in: text), let name = Range(match.range(at: 1), in: text) else { continue }
+            let file = text[name].trimmingCharacters(in: .whitespacesAndNewlines)
+            // A build makes such a file: `\IfFileExists{main.bbl}{…}{\bibliography{refs}}` reads both.
+            let ext = (file as NSString).pathExtension.lowercased()
+            guard !file.isEmpty, !file.contains("#"), !file.contains("\\"),
+                  !generatedRecorderExtensions.contains(ext), !toolOutputExtensions.contains(ext) else { continue }
+            let answer = tested(file)
+            guard answer != .unknown,
+                  let yes = bracedGroup(code, from: text.utf8.distance(from: text.startIndex, to: range.upperBound)) else { continue }
+            if answer == .absent {
+                ranges.append(yes)
+            } else if let no = bracedGroup(code, from: yes.upperBound + 1) {
+                ranges.append(no)
+            }
+        }
+        if isMain, let end = documentEnd(code) { ranges.append(end..<code.count) }
+        // A test inside a branch that is not read either lies in its range.
+        var apart: [Range<Int>] = []
+        for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) where !range.isEmpty {
+            if let last = apart.last, range.lowerBound < last.upperBound {
+                apart[apart.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else {
+                apart.append(range)
+            }
+        }
+        return apart
+    }
+
+    /// What the `{…}` after `start`, past blanks but no empty line, holds.
+    private static func bracedGroup(_ code: [UInt8], from start: Int) -> Range<Int>? {
+        var open = start
+        var breaks = 0
+        while open < code.count, breaks < 2, [0x20, 0x09, 0x0A, 0x0D].contains(code[open]) {
+            let lineBreak = TeXSourceScan.lineBreakLength(code, at: open)
+            breaks += lineBreak > 0 ? 1 : 0
+            open += max(lineBreak, 1)
+        }
+        guard breaks < 2, open < code.count, code[open] == 0x7B else { return nil } // '{'
+        var depth = 0
+        var at = open
+        while at < code.count {
+            switch code[at] {
+            case 0x5C: at += 1 // '\'
+            case 0x7B: depth += 1
+            case 0x7D: // '}'
+                depth -= 1
+                if depth == 0 { return open + 1..<at }
+            default: break
+            }
+            at += 1
+        }
+        return nil
+    }
+
+    private static let documentMarkRegex = try? NSRegularExpression(
+        pattern: #"\\(?:(begin|end)[ \t]*\{([^{}\r\n]*)\}([ \t]*(?=[\r\n]|\z))?"#
+            // Names of conditionals that do not run here.
+            + #"|(?:newif|string|noexpand)\s*\\[A-Za-z@]+|let\s*\\[A-Za-z@]+\s*=?\s*(?:\\[A-Za-z@]+)?"#
+            // `\ifthenelse{…}{…}{…}` and its like have no `\fi`; `\iff` is a symbol.
+            + #"|(fi(?![A-Za-z@])|(?!iff(?![A-Za-z@]))if[A-Za-z@]*+(?!\s*\{))|.)|([{}])"#,
+        options: .dotMatchesLineSeparators
+    )
+
+    /// The offset after the `\end{document}` that surely ends the comment-free
+    /// `code`: outside braces, conditionals and every other environment, with
+    /// nothing after it on its line and no `\fi` later that closes a
+    /// conditional around it. Nil when in doubt, as after printed text this
+    /// scan does not know.
+    private static func documentEnd(_ code: [UInt8]) -> Int? {
+        let text = String(decoding: code, as: UTF8.self)
+        let ns = text as NSString
+        var depth = 0, conditionals = 0
+        var open: [String] = []
+        var end: Int?
+        for match in documentMarkRegex?.matches(in: text, range: NSRange(location: 0, length: ns.length)) ?? [] {
+            func group(_ index: Int) -> String? {
+                match.range(at: index).location == NSNotFound ? nil : ns.substring(with: match.range(at: index))
+            }
+            if let brace = group(5) {
+                depth = max(depth + (brace == "{" ? 1 : -1), 0)
+            } else if let word = group(4), depth == 0 || end != nil {
+                conditionals += word == "fi" ? -1 : 1
+                if conditionals < 0 {
+                    if end != nil { return nil }
+                    conditionals = 0
+                }
+            } else if end == nil, depth == 0, let name = group(2) {
+                if group(1) == "begin" {
+                    open.append(name)
+                } else if name != "document" {
+                    if let last = open.lastIndex(of: name) { open.removeSubrange(last...) }
+                } else if open == ["document"], conditionals == 0, group(3) != nil {
+                    end = ns.substring(to: NSMaxRange(match.range(at: 2)) + 1).utf8.count
+                }
+            }
+        }
+        return end
+    }
+
     /// `text` with the printed text of inline literal commands blanked, so
     /// a command shown there names no file. Lengths and line breaks stay.
     static func blankingLiterals(_ text: String) -> String {

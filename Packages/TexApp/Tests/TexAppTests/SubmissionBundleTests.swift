@@ -1804,4 +1804,50 @@ final class SubmissionBundleTests: XCTestCase {
             XCTAssertEqual(flattened, flattens ? "Flat\n" : nil, body)
         }
     }
+
+    /// R18M-05: what TeX surely never reads names no file, with the source's
+    /// offsets; a doubtful range counts as read.
+    func testUnreadRangesCoverOnlyWhatTheBuildNeverReads() {
+        func unread(_ source: String, isMain: Bool = true, _ files: [String: SubmissionBundle.TestedFile] = [:]) -> [String] {
+            let bytes = Array(source.utf8)
+            return SubmissionBundle.unreadRanges(in: source, isMain: isMain, verbatimEnvironments: ["code"]) { files[$0] ?? .unknown }
+                .map { String(decoding: bytes[$0], as: UTF8.self) }
+        }
+        func paper(_ body: String) -> String { "\\documentclass{article}\n\\begin{document}\n\(body)\n\\end{document}" }
+
+        // After the document.
+        XCTAssertEqual(unread(paper("é") + "\n\\input{notes}\n"), ["\n\\input{notes}\n"])
+        XCTAssertEqual(unread(paper("x") + " % end\r\n\\input{notes}"), [" % end\r\n\\input{notes}"])
+        XCTAssertEqual(unread(paper("x") + "\n\\iffalse a \\fi\n{\n" + paper("old")), ["\n\\iffalse a \\fi\n{\n" + paper("old")])
+        XCTAssertEqual(unread(paper("\\newif\\ifdraft \\let\\ifa=\\iftrue \\ifdraft a\\else b\\fi $a \\iff b$ \\ifthenelse{a}{b}{c}")
+                              + "\n\\input{notes}"), ["\n\\input{notes}"])
+        XCTAssertEqual(unread(paper("x"), isMain: true), [])
+        XCTAssertEqual(unread(paper("x") + "\n\\input{notes}\n", isMain: false), [], "only the main file ends the document")
+        // An end that is printed, defined, or may not run ends nothing.
+        for body in ["% \\end{document}\n", "\\begin{verbatim}\n\\end{document}\n\\end{verbatim}\n", "\\begin{code}\n\\end{document}\n\\end{code}\n",
+                     "\\verb|\\end{document}|\n", "\\newcommand\\finish{\n\\end{document}\n}\n", "\\ifshort\n\\end{document}\n\\fi\n",
+                     "\\csname ifshort\\endcsname\n\\end{document}\n\\fi\n", "\\begin{unknown}\n\\end{document}\n\\end{unknown}\n",
+                     "|\\end{document}|\n", "\\string\\end{document} ends it.\n"] {
+            XCTAssertEqual(unread(paper(body + "\\input{chapter}")), [], body)
+        }
+        XCTAssertEqual(unread("\\input{preamble}\n\\end{document}\n\\input{chapter}\n"), [], "no \\begin{document} here")
+
+        // The branch a file test does not take.
+        let test = "\\IfFileExists{final.tex}{\\input{final}} {\\input{draft}} \\input{both}\n"
+        XCTAssertEqual(unread(test, isMain: false, ["final.tex": .found]), ["\\input{draft}"])
+        XCTAssertEqual(unread(test, isMain: false, ["final.tex": .absent]), ["\\input{final}"])
+        XCTAssertEqual(unread(test, isMain: false), [])
+        let nested = "\\InputIfFileExists{a}{\\{ % }\n\\IfFileExists{b}{B}{C}}{D}"
+        XCTAssertEqual(unread(nested, isMain: false, ["a": .absent, "b": .found]), ["\\{ % }\n\\IfFileExists{b}{B}{C}"])
+        XCTAssertEqual(unread(nested, isMain: false, ["a": .found, "b": .absent]), ["B", "D"])
+        // Printed or commented tests, names only TeX knows, and files the build makes.
+        for source in ["\\verb|\\IfFileExists{a}{b}{c}|", "% \\IfFileExists{a}{b}{c}\n", "\\IfFileExists{a}\\yes{c}", "\\IfFileExists{a}{b}\n\n{c}",
+                       "\\IfFileExists{#1}{b}{c}", "\\IfFileExists{\\jobname.x}{b}{c}", "\\IfFileExists{main.bbl}{b}{c}"] {
+            XCTAssertEqual(unread(source, isMain: false, ["a": .found, "#1": .found, "\\jobname.x": .found, "main.bbl": .found]), [], source)
+        }
+        for source in ["\\begin{filecontents}{./a}\n", "\\newwrite\\w", "\\immediate\\write18{touch a}", "\\def\\input@path{{ch/}}"] {
+            XCTAssertTrue(SubmissionBundle.mayMakeTestedFiles(source), source)
+        }
+        XCTAssertFalse(SubmissionBundle.mayMakeTestedFiles(paper("\\input{a}")))
+    }
 }
