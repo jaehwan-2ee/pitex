@@ -67,6 +67,8 @@ struct EditorContainerView: NSViewRepresentable {
     /// Modal Vim keybindings (`EditorFeature.VimState`), off by default.
     var vimMode: Bool = false
     var isFocusedPane: Bool = true
+    /// The workspace's unnamed register: a yank in one document is put in another.
+    var vimRegister = VimRegister()
     var onVimStatusChange: (@MainActor (String?) -> Void)?
     var onVimSave: (@MainActor () -> Void)?
     var onVimClose: (@MainActor () -> Void)?
@@ -251,6 +253,7 @@ struct EditorContainerView: NSViewRepresentable {
         context.coordinator.onVimSave = onVimSave
         context.coordinator.onVimClose = onVimClose
         context.coordinator.onVimSaveAndClose = onVimSaveAndClose
+        context.coordinator.vimRegister = vimRegister
         context.coordinator.vimMonitor = NSEvent.addLocalMonitorForEvents(
             matching: .keyDown
         ) { [weak coordinator = context.coordinator] event in
@@ -443,6 +446,7 @@ struct EditorContainerView: NSViewRepresentable {
         var vimEnabled = false
         var wasFocusedPane = true
         var vimState = VimState()
+        var vimRegister = VimRegister()
         var onVimStatusChange: (@MainActor (String?) -> Void)?
         var onVimSave: (@MainActor () -> Void)?
         var onVimClose: (@MainActor () -> Void)?
@@ -600,7 +604,8 @@ struct EditorContainerView: NSViewRepresentable {
                     }
                 }
             }
-            let outcome = vimState.handle(key, text: textView.string as NSString, selection: textView.selectedRange())
+            let outcome = vimState.handle(key, text: textView.string as NSString, selection: textView.selectedRange(),
+                                          register: vimRegister)
             if outcome.passThrough {
                 onVimStatusChange?(vimState.status)
                 return false

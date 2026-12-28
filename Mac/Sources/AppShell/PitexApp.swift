@@ -313,6 +313,8 @@ final class WorkspaceModel: ObservableObject {
     @Published var workspaceOperationNotice: String?
     /// Current Vim mode / command-line status when Vim mode is enabled.
     @Published var vimStatus: String?
+    /// The Vim register this project's editors share.
+    private(set) var vimRegister = VimRegister()
     /// Progress or result of a reference import, shown in the BibTeX pane.
     @Published var bibliographyNote: String?
     @Published var showingAddReference = false
@@ -3109,6 +3111,7 @@ final class WorkspaceModel: ObservableObject {
         unsavedPaths = []
         closedDocuments = []
         editorViewStates.removeAll()
+        vimRegister = VimRegister()
         activeDocumentURL = nil
         paneLayout.reset()
         documentSnapshot = nil

@@ -51,6 +51,14 @@ public struct VimOutcome: Sendable, Equatable {
     public var refused = false
 }
 
+/// The unnamed register the editors of one workspace share.
+public final class VimRegister {
+    fileprivate var text = ""
+    fileprivate var isLinewise = false
+
+    public init() {}
+}
+
 public struct VimState: Sendable, Equatable {
     public private(set) var mode: VimMode = .normal
     /// The ex command typed after `:`; nil while the command line is closed.
@@ -85,6 +93,17 @@ public struct VimState: Sendable, Equatable {
     /// Where a normal-mode caret may sit: on a character, not past a non-empty line's end.
     public static func normalCaret(in text: NSString, at offset: Int) -> Int {
         VimText(text).normal(offset)
+    }
+
+    /// Handles `key` with the register shared by the workspace's editors in place of this one's own.
+    public mutating func handle(_ key: VimKey, text: NSString, selection: NSRange, register shared: VimRegister) -> VimOutcome {
+        register = shared.text
+        registerIsLinewise = shared.isLinewise
+        defer {
+            shared.text = register
+            shared.isLinewise = registerIsLinewise
+        }
+        return handle(key, text: text, selection: selection)
     }
 
     public mutating func handle(_ key: VimKey, text: NSString, selection: NSRange) -> VimOutcome {
@@ -408,6 +427,8 @@ public struct VimState: Sendable, Equatable {
 
     private mutating func put(after: Bool, count: Int, t: VimText, cursor: Int) -> VimOutcome {
         guard !register.isEmpty else { return finish(t, caret: cursor) }
+        // A yank in another file may carry other line breaks; Vim puts this file's own.
+        let register = t.withOwnLineBreaks(register)
         let (added, overflow) = register.utf8.count.multipliedReportingOverflow(by: count)
         guard !overflow, fits(t, adding: added) else { return refuse(t, caret: cursor) }
         let text = String(repeating: register, count: count)
@@ -571,6 +592,13 @@ struct VimText {
         guard end < length else { return "\n" }
         if isCRLF(end) { return "\r\n" }
         return s.character(at: end) == 0x0D ? "\r" : "\n"
+    }
+
+    /// A one-line file has no breaks of its own and takes `text` as it is.
+    func withOwnLineBreaks(_ text: String) -> String {
+        guard lineEnd(0) < length else { return text }
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        return lineBreak == "\n" ? lines : lines.replacingOccurrences(of: "\n", with: lineBreak)
     }
 
     func lineStart(_ i: Int) -> Int {

@@ -549,6 +549,7 @@ struct WorkspaceView: View {
             },
             vimMode: settingsStore.vimMode,
             isFocusedPane: focused,
+            vimRegister: workspace.vimRegister,
             onVimStatusChange: { [weak workspace] status in
                 if adapter === workspace?.environment?.editor, workspace?.vimStatus != status {
                     workspace?.vimStatus = status
