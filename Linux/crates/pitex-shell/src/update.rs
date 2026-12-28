@@ -9,7 +9,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(any(unix, test))]
 use std::time::Duration;
 
 const USER_AGENT: &str = "pitex-update";
@@ -662,6 +661,7 @@ pub fn download_and_install(info: &UpdateInfo) -> Result<InstallOutcome, String>
     ensure_no_other_windows_open()?;
     let root = download_directory()?;
     claim_install(&root)?;
+    reclaim_partial_downloads(&root);
     let downloaded = download_into(&root, info);
     let outcome = downloaded.as_ref().map_err(String::clone).and_then(|downloaded| install(downloaded, info));
     // A terminal install keeps the claim until its command ends (`hold_claim_for_terminal`).
@@ -684,8 +684,45 @@ fn keeps_download(outcome: &Result<InstallOutcome, String>) -> bool {
     cfg!(windows) && outcome.is_ok()
 }
 
+/// Ends the name of a download until it is complete and verified.
+const PARTIAL_SUFFIX: &str = ".partial";
+
+/// Removes the downloads that ended with their window: the thread that would
+/// have cleaned up is gone. For the holder of the claim, so no other window is
+/// downloading. A curl that outlived its window stops after ten minutes, so an
+/// hour without a write means nobody is writing. A request directory with a
+/// finished asset, a helper or its log has no partial file and is not touched.
+fn reclaim_partial_downloads(root: &Path) {
+    let is_request = |name: &str| {
+        name.len() == 36
+            && name.bytes().enumerate().all(|(at, byte)| match at {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            })
+    };
+    let entries = |directory: &Path| std::fs::read_dir(directory).into_iter().flatten().flatten();
+    for request in entries(root) {
+        if !request.file_name().to_str().is_some_and(is_request) || !request.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        for file in entries(&request.path()) {
+            let abandoned = file.file_name().to_string_lossy().ends_with(PARTIAL_SUFFIX)
+                && std::fs::symlink_metadata(file.path()).is_ok_and(|meta| {
+                    meta.is_file()
+                        && meta.modified().is_ok_and(|written| {
+                            written.elapsed().is_ok_and(|age| age > Duration::from_secs(60 * 60))
+                        })
+                });
+            if abandoned && std::fs::remove_file(file.path()).is_ok() {
+                // Only an empty one goes.
+                let _ = std::fs::remove_dir(request.path());
+            }
+        }
+    }
+}
+
 /// Download into a fresh `<root>/<uuid>/` directory; the file name is kept
-/// so installers see the versioned name. Verifies the downloaded file's
+/// so installers see the versioned name, and marked partial until then. Verifies the downloaded file's
 /// SHA-256 digest against the release's `SHA256SUMS` before returning (R14L-60).
 /// A failed download or checksum mismatch removes its own directory and nothing else.
 fn download_into(root: &Path, info: &UpdateInfo) -> Result<PathBuf, String> {
@@ -702,13 +739,20 @@ fn download_into(root: &Path, info: &UpdateInfo) -> Result<PathBuf, String> {
     let request = root.join(crate::model::uuid_v4());
     std::fs::create_dir_all(&request).map_err(|e| e.to_string())?;
     let path = request.join(&info.asset_name);
+    let partial = request.join(format!("{}{PARTIAL_SUFFIX}", info.asset_name));
     // The native path: a lossy one would write somewhere `install` never reads.
-    if let Err(error) = curl_https(&info.asset_url, &[&user_agent], Some(&path), 600) {
+    if let Err(error) = curl_https(&info.asset_url, &[&user_agent], Some(&partial), 600) {
         let _ = std::fs::remove_dir_all(&request);
         return Err(error);
     }
-    match sha256_file_hex(&path) {
-        Ok(actual) if actual == expected => Ok(path),
+    match sha256_file_hex(&partial) {
+        Ok(actual) if actual == expected => match std::fs::rename(&partial, &path) {
+            Ok(()) => Ok(path),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&request);
+                Err(error.to_string())
+            }
+        },
         Ok(actual) => {
             let _ = std::fs::remove_dir_all(&request);
             Err(format!(
@@ -1712,6 +1756,125 @@ mod tests {
         let second = download_into(&updates, &good).unwrap();
         assert_ne!(first.parent(), second.parent());
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "COMPLETE");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// R18W-16: closing the window ends the download thread but not its curl.
+    /// The file it leaves is marked, and a later update removes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_its_window_left_is_partial_and_is_reclaimed() {
+        const CHILD: &str = "PITEX_ABANDONED_DOWNLOAD_ROOT";
+        const ASSET: &str = "Pitex-v9.0.0-ubuntu24.04-amd64.deb";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let updates = root.join("updates");
+            let info = UpdateInfo {
+                tag: "v9.0.0".into(),
+                asset_name: ASSET.into(),
+                asset_url: "https://example.invalid/asset".into(),
+                checksums_url: "https://example.invalid/sums".into(),
+            };
+            std::thread::spawn(move || download_into(&updates, &info));
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !root.join("started").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::process::exit(0);
+        }
+        let root = scratch("abandoned");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // The body after the sums keeps the transfer open when the window ends.
+        let curl = format!(
+            "#!/bin/sh\nout=\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+             if [ -z \"$out\" ]; then echo '{}  {ASSET}'; exit 0; fi\n\
+             echo part > \"$out\"\n: > {}\nexec sleep 1\n",
+            "0".repeat(64),
+            shell_quote(&root.join("started").to_string_lossy()),
+        );
+        // Written by a child: a descriptor of ours could leak into another
+        // test's fork and make the script "busy".
+        let written = Command::new("/bin/sh")
+            .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(bin.join("curl"))
+            .arg(curl)
+            .status()
+            .unwrap();
+        assert!(written.success());
+        let path = std::env::join_paths(
+            std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let window = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "update::tests::a_download_its_window_left_is_partial_and_is_reclaimed"])
+            .env(CHILD, &root)
+            .env("PATH", path)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(window.success());
+        let updates = root.join("updates");
+        let mut request = std::fs::read_dir(&updates).unwrap().next().unwrap().unwrap().path();
+        // The update check compiles this file alone, with ids that are no UUIDs.
+        if env!("CARGO_PKG_NAME") != "pitex-shell" {
+            let named = updates.join("00000000-0000-4000-8000-000000000000");
+            std::fs::rename(&request, &named).unwrap();
+            request = named;
+        }
+        let partial = request.join(format!("{ASSET}{PARTIAL_SUFFIX}"));
+        assert!(partial.is_file() && !request.join(ASSET).exists());
+        // Its curl may still be writing.
+        reclaim_partial_downloads(&updates);
+        assert!(partial.is_file());
+        age(&partial);
+        reclaim_partial_downloads(&updates);
+        assert!(!request.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn age(file: &Path) {
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+    }
+
+    #[test]
+    fn reclaiming_leaves_everything_but_old_partial_downloads() {
+        let root = scratch("reclaim");
+        let request = |digit: &str| format!("{0}-{1}-{1}-{1}-{2}", digit.repeat(8), digit.repeat(4), digit.repeat(12));
+        let put = |directory: &str, name: &str| {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            let file = root.join(directory).join(name);
+            std::fs::write(&file, "x").unwrap();
+            age(&file);
+            file
+        };
+        let abandoned = put(&request("a"), "Pitex.zip.partial");
+        let kept = [
+            // Finished: handed over by hand, armed, or failed with its log.
+            put(&request("b"), "Pitex.zip"),
+            put(&request("c"), "pitex-update.ps1"),
+            put(&request("d"), "pitex-update.ps1.log"),
+            // Not a request directory of the updater.
+            put("backup", "Pitex.zip.partial"),
+            put(".", "install.lock"),
+            put(".", "x.partial"),
+        ];
+        let beside = put(&request("e"), "Pitex.zip.partial");
+        let unknown = put(&request("e"), "notes.txt");
+        let running = put(&request("f"), "Pitex.zip.partial");
+        std::fs::write(&running, "more").unwrap();
+        std::fs::create_dir_all(root.join(request("0")).join("folder.partial")).unwrap();
+
+        reclaim_partial_downloads(&root);
+        assert!(!abandoned.parent().unwrap().exists());
+        assert!(!beside.exists() && unknown.is_file());
+        assert!(running.is_file());
+        assert!(root.join(request("0")).join("folder.partial").is_dir());
+        for file in kept {
+            assert!(file.is_file(), "{}", file.display());
+        }
+        reclaim_partial_downloads(&root.join("absent"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
