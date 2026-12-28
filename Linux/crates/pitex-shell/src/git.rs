@@ -1470,6 +1470,25 @@ fn collect_git_for_request(
     cache: &Mutex<GitCache>,
     request: u64,
 ) -> Result<Option<GitRefresh>, String> {
+    let result = read_git_for_request(project_root, runner, context, cache, request);
+    // The pane drops its history over a local error, so the next refresh has
+    // to send it again. Over a device error the pane keeps it.
+    if result.is_err() && !runner.is_remote() {
+        let mut cache = cache.lock().unwrap();
+        if request >= cache.min_valid_request {
+            cache.refs = None;
+        }
+    }
+    result
+}
+
+fn read_git_for_request(
+    project_root: &Path,
+    runner: &GitRunner,
+    context: &GitWorkspaceContext,
+    cache: &Mutex<GitCache>,
+    request: u64,
+) -> Result<Option<GitRefresh>, String> {
     // An unreachable device is `Err`, never "not a repo".
     let RepositoryRead {
         top,
@@ -6944,5 +6963,60 @@ mod tests {
         ).unwrap();
         assert_eq!((content.sections.len(), &content.sections[0].file), (1, &file));
         assert_eq!(content.stats, [(1, 0)]);
+    }
+
+    #[test]
+    fn the_history_returns_after_a_failed_local_refresh() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "a\n").unwrap();
+        project.commit("first");
+        let cache = Mutex::new(GitCache::default());
+        let context = context(&project.0);
+        let mut model = WorkspaceModel::new();
+        let mut poll = || {
+            let result = collect_git(&project.0, &GitRunner::Local, &context, &cache);
+            model.apply_git_refreshed(&result);
+            (model.git_commits.len(), model.git_branches.clone())
+        };
+        let before = poll();
+        assert_eq!(before, (1, vec!["main".to_string()]));
+        let config = project.0.join(".git/config");
+        let saved = std::fs::read(&config).unwrap();
+        std::fs::write(&config, b"[broken\n").unwrap();
+        assert_eq!(poll(), (0, vec![]));
+        // A superseded request may not touch what a newer one recorded.
+        let refs = || cache.lock().unwrap().refs.clone();
+        cache.lock().unwrap().refs = Some("newer".into());
+        cache.lock().unwrap().min_valid_request = 5;
+        assert!(collect_git_for_request(&project.0, &GitRunner::Local, &context, &cache, 4).is_err());
+        assert_eq!(refs().as_deref(), Some("newer"));
+        assert!(collect_git_for_request(&project.0, &GitRunner::Local, &context, &cache, 5).is_err());
+        assert_eq!(refs(), None);
+        std::fs::write(&config, saved).unwrap();
+        assert_eq!([poll(), poll()], [before.clone(), before]);
+    }
+
+    /// The pane keeps its history while the device is away, so the refresh
+    /// after that has nothing to send again.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_error_keeps_the_known_history() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "a\n").unwrap();
+        project.commit("first");
+        let (remote, mirror, _calls) = local_shell_remote(&project.0, "");
+        let cache = Mutex::new(GitCache::default());
+        let context = context(&mirror.root());
+        assert!(collect_git(&mirror.root(), &remote, &context, &cache).unwrap().unwrap().commits.is_some());
+        let away = project.0.with_extension("away");
+        std::fs::rename(&project.0, &away).unwrap();
+        let failed = collect_git(&mirror.root(), &remote, &context, &cache);
+        std::fs::rename(&away, &project.0).unwrap();
+        assert!(failed.is_err());
+        let back = collect_git(&mirror.root(), &remote, &context, &cache).unwrap().unwrap();
+        assert!(back.commits.is_none() && back.branches.is_none());
+        let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
     }
 }
