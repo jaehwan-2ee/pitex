@@ -3702,6 +3702,24 @@ impl AppState {
         self.arm_embedded_timer();
     }
 
+    /// Closes the documents under files that went to the Trash or were
+    /// replaced, except those edited after the user `agreed`.
+    pub(crate) fn close_removed_documents(&mut self, removed: &[PathBuf], agreed: &[(PathBuf, u64)]) {
+        self.model.close_documents_under(removed, agreed);
+        // Opened again, a file starts afresh, as after closing its tab.
+        let open: HashSet<PathBuf> =
+            self.model.open_documents.iter().map(|url| crate::model::standardize(url.clone())).collect();
+        self.kept_editors.retain(|path, _| open.contains(path));
+        if self.editor_path.as_ref().is_some_and(|path| !open.contains(path)) {
+            self.editor_path = None;
+        }
+        // Bind the editor to the next tab now, or typing goes into that file
+        // from the text of the closed one.
+        self.drain_side_effects();
+        self.drop_split_under(removed);
+        self.refresh_after_document_change();
+    }
+
     pub fn reload_active(&mut self) {
         self.model.reload_active_document_from_disk();
         self.refresh_editor_from_session();
@@ -22393,6 +22411,7 @@ mod fold_multi_cursor_tests {
         a_document_opened_again_has_no_undo_history();
         jumps_and_find_open_the_fold_they_land_in();
         undo_and_redo_open_the_fold_they_change();
+        a_removed_file_leaves_the_editor();
         replace_all_reaches_folded_text();
         a_block_typed_above_takes_no_fold_over();
         a_diff_over_the_editor_blocks_edits_to_the_document_behind_it();
@@ -22783,6 +22802,111 @@ mod fold_multi_cursor_tests {
             assert!(!text_shown(&buffer).contains("first line"), "Undo at {at}");
         }
         close(state, root);
+    }
+
+    /// The editor of a file that went to the Trash or was replaced shows the
+    /// next tab at once: text typed later goes into that file.
+    fn a_removed_file_leaves_the_editor() {
+        use crate::workspace_ops::{plan_copy_in, plan_move, ConflictChoice};
+        let base = std::env::temp_dir().join(format!("pitex-removed-{}", crate::model::uuid_v4()));
+        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+        let (state, _) = open_in(base.join("paper"), "Removed", "MAIN\n", None);
+        let root = std::fs::canonicalize(base.join("paper")).unwrap();
+        let (old, main) = (root.join("old.tex"), root.join("main.tex"));
+        let shown = || text(editor(&state).buffer());
+        let finished = |what: &str| {
+            // Checked as soon as the operation ends, before any later refresh.
+            while state.borrow().file_op_running() {
+                glib::MainContext::default().iteration(true);
+            }
+            let st = state.borrow();
+            let session = st.active_session.as_ref().map(|session| session.path().raw_value().to_string());
+            let tab = st.model.active_document_url.as_ref().map(|url| url.file_name().unwrap().to_string_lossy().into_owned());
+            assert_eq!(session, tab, "{what}: the editor holds the tab's document");
+        };
+        let show = |content: &str| {
+            std::fs::write(&old, content).unwrap();
+            state.borrow_mut().model.rescan_project();
+            activate(&state, &root, "old.tex");
+            assert_eq!(shown(), content);
+            assert!(!editor(&state).buffer().can_undo(), "a file opened again starts afresh");
+        };
+        let show_old = || show("OLD\n");
+        let trash = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            state.borrow_mut().workspace_trash_entries(&names).unwrap();
+        };
+
+        show_old();
+        trash(&["old.tex"]);
+        finished("Trash");
+        assert_eq!(shown(), "MAIN\n");
+        editor(&state).buffer().insert_interactive_at_cursor("hello", true);
+        drain();
+        let text_of_main = || state.borrow().model.session_for_url(&main).unwrap().snapshot().text.to_string();
+        assert!(text_of_main().contains("hello") && text_of_main().contains("MAIN"), "{:?}", text_of_main());
+        editor(&state).buffer().undo();
+        drain();
+
+        // One of two items fails.
+        show_old();
+        trash(&["old.tex", "missing.tex"]);
+        finished("a partly failed Trash");
+        assert!(!old.exists());
+        assert_eq!(shown(), "MAIN\n");
+
+        // A tab in the background: the open document keeps its editor.
+        show_old();
+        editor(&state).buffer().insert_interactive_at_cursor("EDIT ", true);
+        drain();
+        let edited = shown();
+        activate(&state, &root, "main.tex");
+        let kept = editor(&state);
+        trash(&["old.tex"]);
+        finished("Trash of a background tab");
+        assert!(Rc::ptr_eq(&kept, &editor(&state)));
+        drop(kept);
+        // The same text under that name is still another file.
+        show(&edited);
+        trash(&["old.tex"]);
+        finished("Trash of the new file");
+
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        show_old();
+        std::fs::write(base.join("outside/old.tex"), "NEW\n").unwrap();
+        let ops = plan_copy_in(&[base.join("outside/old.tex")], &root, &root).unwrap();
+        state.borrow_mut().apply_workspace_copy_in(&ops, ConflictChoice::Replace).unwrap();
+        finished("Replace with a copy");
+        assert_eq!((shown().as_str(), std::fs::read_to_string(&old).unwrap().as_str()), ("MAIN\n", "NEW\n"));
+
+        show_old();
+        std::fs::write(root.join("sub/old.tex"), "MOVED\n").unwrap();
+        let ops = plan_move(&[root.join("sub/old.tex")], &root, &root).unwrap();
+        state.borrow_mut().apply_workspace_move(&ops, ConflictChoice::Replace, false).unwrap();
+        finished("Replace with a move");
+        assert_eq!((shown().as_str(), std::fs::read_to_string(&old).unwrap().as_str()), ("MAIN\n", "MOVED\n"));
+
+        // Edited after the Trash was confirmed: it stays, with its editor.
+        show_old();
+        let kept = editor(&state);
+        trash(&["old.tex"]);
+        kept.buffer().insert_interactive_at_cursor("LATER ", true);
+        finished("an edit during the Trash");
+        assert!(Rc::ptr_eq(&kept, &editor(&state)));
+        drop(kept);
+        assert!(shown().contains("LATER"));
+        assert!(state.borrow().active_session.as_ref().unwrap().snapshot().conflict.is_some());
+        state.borrow_mut().model.close_document(&old);
+        state.borrow_mut().drain_side_effects();
+
+        // The last tab.
+        show_old();
+        trash(&["old.tex", "main.tex"]);
+        finished("Trash of every open file");
+        assert!(state.borrow().active_session.is_none());
+        show_old();
+        close(state, base);
     }
 
     fn replace_all_reaches_folded_text() {

@@ -1975,8 +1975,7 @@ impl AppState {
             },
             move |st, (trashed, error)| {
                 if !trashed.is_empty() {
-                    st.model.close_documents_under(&trashed, &agreed);
-                    st.drop_split_under(&trashed);
+                    st.close_removed_documents(&trashed, &agreed);
                     st.model.rescan_project();
                     st.restart_embedded_preview();
                     st.refresh_after_document_change();
@@ -2332,8 +2331,7 @@ impl AppState {
                     .cloned()
                     .collect();
                 if !replaced.is_empty() {
-                    st.model.close_documents_under(&replaced, &agreed);
-                    st.drop_split_under(&replaced);
+                    st.close_removed_documents(&replaced, &agreed);
                 }
                 if !created.is_empty() {
                     st.model.rescan_project();
@@ -2409,8 +2407,7 @@ impl AppState {
                     .cloned()
                     .collect();
                 if !replaced.is_empty() {
-                    st.model.close_documents_under(&replaced, &agreed);
-                    st.drop_split_under(&replaced);
+                    st.close_removed_documents(&replaced, &agreed);
                 }
                 if !moved.is_empty() {
                     st.finish_after_moves(&moved, offer_ref_update);
