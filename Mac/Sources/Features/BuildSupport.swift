@@ -48,7 +48,8 @@ actor StreamingBuildExecutor: BuildProcessExecuting {
                     LoginShellCommandPlan(
                         shellExecutable: plan.shellExecutable, command: plan.command,
                         workingDirectory: plan.workingDirectory,
-                        environment: await Self.buildEnvironment(plan.environment),
+                        environment: await Self.buildEnvironment(
+                            plan.environment.defaultingTeXPrintLine(environment: ProcessInfo.processInfo.environment)),
                         authority: plan.authority
                     ),
                     projectRoot: request.projectRoot,

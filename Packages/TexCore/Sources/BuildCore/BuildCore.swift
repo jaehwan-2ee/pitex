@@ -43,6 +43,19 @@ public enum EnvironmentPolicy: Hashable, Codable, Sendable {
         }
         return self
     }
+
+    /// The width that keeps TeX from wrapping its log at 79 columns, which cuts
+    /// a long `file:line:` error or "on input line N" in two (R11M-25).
+    public static let texPrintLine = (name: "max_print_line", width: "10000")
+
+    /// For the user's own build command: the wide log unless `environment`, this
+    /// policy or, running later, a shell profile or the command itself sets one (R18M-19).
+    public func defaultingTeXPrintLine(environment: [String: String]) -> Self {
+        let name = Self.texPrintLine.name
+        guard case var .inherit(overrides) = self, overrides[name] == nil, environment[name] == nil else { return self }
+        overrides[name] = Self.texPrintLine.width
+        return .inherit(overrides: overrides)
+    }
 }
 
 public struct DirectCommandPlan: Hashable, Codable, Sendable {

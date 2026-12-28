@@ -1156,8 +1156,7 @@ public actor BuildOrchestrator {
     private func commandPlan(for tool: BuildToolStage, options: EngineOptions, target: BuildTarget) throws -> DirectCommandPlan {
         let engineFlags = (options.haltOnError ? ["-halt-on-error"] : []) + (options.shellEscape ? ["-shell-escape"] : [])
         let source = Self.pathArgument(target.sourcePath)
-        // TeX wraps its log at 79 columns, cutting a long `file:line:` error in two (R11M-25).
-        let texEnvironment = EnvironmentPolicy.inherit(overrides: ["max_print_line": "10000"])
+        let texEnvironment = EnvironmentPolicy.inherit(overrides: [EnvironmentPolicy.texPrintLine.name: EnvironmentPolicy.texPrintLine.width])
         switch tool {
         case .xelatex:
             return try DirectCommandPlan(executable: "xelatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source], environment: texEnvironment)
