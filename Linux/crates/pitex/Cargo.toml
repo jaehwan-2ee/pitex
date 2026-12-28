@@ -1,6 +1,6 @@
 [package]
 name = "pitex"
-version = "1.2.22"
+version = "1.2.23"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
