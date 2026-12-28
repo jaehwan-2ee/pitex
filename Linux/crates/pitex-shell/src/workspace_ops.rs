@@ -2395,6 +2395,7 @@ pub fn plan_reference_updates(
             .unwrap();
     // R10L-05: CRLF or lone-CR line ends, and a leading BOM, as `model.rs` reads them.
     let re_root_magic = Regex::new(r"(?imR)^(\x{FEFF}?\s*%\s*!\s*tex\s+root\s*=\s*)([^\r\n]+)$").unwrap();
+    let re_subfiles_main = Regex::new(r"\\documentclass\s*\[([^\]]+)\]\s*\{\s*subfiles\s*\}").unwrap();
     let re_graphicspath = Regex::new(r"\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}").unwrap();
     let re_graphicspath_entry = Regex::new(r"\{([^}]*)\}").unwrap();
 
@@ -2981,12 +2982,14 @@ pub fn plan_reference_updates(
         let mut edits: Vec<(usize, usize, String, usize)> =
             edits.into_iter().filter_map(|(s, e, written, changed)| Some((s, e, written?, changed))).collect();
 
-        // `% !TeX root = ...` resolves relative to the file's own directory.
+        // `% !TeX root = ...` and the main a subfiles chapter names in its
+        // class option resolve relative to the file's own directory.
         // If this file itself moved to a different directory, rebase its
         // relative root line from its old directory to its new directory.
         let (old_file_dir, file_dir) = file_dir;
-        for cap in re_root_magic.captures_iter(text) {
-            let target = cap.get(2).unwrap();
+        let hints = re_root_magic.captures_iter(text).map(|cap| (cap.get(2).unwrap(), false));
+        let options = re_subfiles_main.captures_iter(&blanked_per_file[idx]).map(|cap| (cap.get(1).unwrap(), true));
+        for (target, option) in hints.chain(options) {
             let raw = target.as_str();
             let trimmed = raw.trim();
             let quoted = trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
@@ -2995,6 +2998,10 @@ pub fn plan_reference_updates(
             } else {
                 trimmed
             };
+            // A name with a macro in it is only known after expansion.
+            if option && core.contains('\\') {
+                continue;
+            }
             let replaced = if old_file_dir != file_dir && !Path::new(core).is_absolute() {
                 let names = reference_names(core, &["tex"]);
                 let resolved_target = names
@@ -3023,6 +3030,14 @@ pub fn plan_reference_updates(
                 rewrite_target_for_move(core, &["tex"], &[(file_dir.clone(), file_dir.clone())], &[], None, &norm_moves)
             };
             if let Some(replaced) = replaced {
+                // LaTeX drops a space from an option, and a comma or `]` ends it.
+                let lost = if core.contains(' ') { ",]" } else { ",] " };
+                if option && !is_tex_argument(&replaced, lost) {
+                    if plan.unwritable.last() != Some(file_path) {
+                        plan.unwritable.push(file_path.clone());
+                    }
+                    continue;
+                }
                 let formatted = if quoted {
                     format!("\"{replaced}\"")
                 } else {
@@ -5204,5 +5219,37 @@ mod tests {
             assert_eq!(after["main.tex"], paper("import", expected));
             assert!(told.is_empty() && after.values().filter(|text| *text == "\\input{near}\n").count() == 1, "{expected}");
         }
+    }
+
+    /// A subfiles chapter names its main file in the class option.
+    #[test]
+    fn a_subfiles_chapter_follows_its_main_file() {
+        let main = paper("subfiles", "\\subfile{chapters/one}");
+        let chapter = |option: &str| format!("% \\documentclass[../main.tex]{{subfiles}}\n\\documentclass[{option}]{{subfiles}}\n\\begin{{document}}\nOne\n\\end{{document}}\n");
+        for (option, step, at, expected) in [
+            ("../main.tex", ("main.tex", "thesis.tex"), "chapters/one.tex", "../thesis.tex"),
+            ("../main", ("main.tex", "thesis.tex"), "chapters/one.tex", "../thesis"),
+            ("\"../main.tex\"", ("main.tex", "thesis.tex"), "chapters/one.tex", "\"../thesis.tex\""),
+            (" ../main.tex ", ("main.tex", "논문.tex"), "chapters/one.tex", " ../논문.tex "),
+            ("../main.tex", ("main.tex", "paper/main.tex"), "chapters/one.tex", "../paper/main.tex"),
+            ("../main", ("chapters/one.tex", "parts/deep/one.tex"), "parts/deep/one.tex", "../../main"),
+            ("../main.tex", ("chapters", "parts"), "parts/one.tex", "../main.tex"),
+            ("\\mainfile", ("main.tex", "thesis.tex"), "chapters/one.tex", "\\mainfile"),
+        ] {
+            let text = chapter(option);
+            let (after, told) = after_move(&[("main.tex", &main), ("chapters/one.tex", &text)], step);
+            assert_eq!(after[at], chapter(expected), "{option} {step:?}");
+            assert!(told.is_empty(), "{option} {step:?}: {told:?}");
+        }
+        // LaTeX splits options at a comma and drops their spaces.
+        for name in ["a,b.tex", "my thesis.tex", "a]b.tex"] {
+            let text = chapter("../main.tex");
+            let (after, told) = after_move(&[("main.tex", &main), ("chapters/one.tex", &text)], ("main.tex", name));
+            assert_eq!((&after["chapters/one.tex"], told), (&text, vec!["chapters/one.tex".to_string()]), "{name}");
+        }
+        // Another class's options name no file.
+        let text = "\\documentclass[main]{article}\n";
+        let (after, _) = after_move(&[("main.tex", "x"), ("one.tex", text)], ("main.tex", "thesis.tex"));
+        assert_eq!(after["one.tex"], text);
     }
 }
