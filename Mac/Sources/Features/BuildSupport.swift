@@ -448,7 +448,9 @@ struct TeXProjectResolver {
     /// `recorder` says which, and is `.stale` too when a `.bib` changed after a
     /// second bibliography was made. `listings` are the files the build prints.
     /// `onDevice` says that the builds run on an SSH project's device (R12M-24).
-    mutating func submissionInputs(for main: URL, projectRoot: URL? = nil, recorders: [URL] = [], onDevice: Bool = false) -> (
+    /// `examples` follows the listings that also run their body (R18M-07); once a current
+    /// recorder tells what they read, their text names nothing.
+    mutating func submissionInputs(for main: URL, projectRoot: URL? = nil, recorders: [URL] = [], onDevice: Bool = false, examples followsExamples: Bool = true) -> (
         files: [URL], missingFigures: [String], listings: [URL], recorder: SubmissionBundle.RecorderState
     ) {
         struct Visit: Hashable { let file: URL, path: URL }
@@ -554,9 +556,11 @@ struct TeXProjectResolver {
                         bytes.removeSubrange(range)
                         printed.removeSubrange(range)
                     }
-                    for body in SubmissionBundle.exampleBodies(
-                        in: String(decoding: printed, as: UTF8.self), verbatimEnvironments: declaredVerbatim, examples: examples
-                    ) { queue.append((file, directories, body)) }
+                    if followsExamples {
+                        for body in SubmissionBundle.exampleBodies(
+                            in: String(decoding: printed, as: UTF8.self), verbatimEnvironments: declaredVerbatim, examples: examples
+                        ) { queue.append((file, directories, body)) }
+                    }
                     if !snapshot.inactiveBranches.isEmpty || !unread.isEmpty {
                         parsed = Self.parseFileInfo(file: file, text: String(decoding: bytes, as: UTF8.self), verbatimEnvironments: declaredVerbatim)
                     }
@@ -675,6 +679,9 @@ struct TeXProjectResolver {
                 recorded.inputs.removeAll { fileSet.contains($0) }
                 recorded.inputs.forEach(push)
             }
+        }
+        if followsExamples, recorder.state == .used, sources.contains(where: { $0.isExample }) {
+            return submissionInputs(for: main, projectRoot: projectRoot, recorders: recorders, onDevice: onDevice, examples: false)
         }
         for file in absent {
             if read.contains(file.path) {
