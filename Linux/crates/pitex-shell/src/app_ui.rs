@@ -4501,7 +4501,13 @@ impl AppState {
         }
         let Some((target, declared)) = resolved_target else { return };
         // A picked key may be another work's in any .bib of the project (R17L-10).
-        let known = self.linked_bibliography_texts(&target);
+        let mut files = vec![target.as_path()];
+        for item in &self.model.bibliography_items {
+            if !files.contains(&item.url.as_path()) {
+                files.push(&item.url);
+            }
+        }
+        let known: Vec<String> = files.into_iter().map(|file| self.import_target_text(file)).collect();
         let (keys, new_entries) =
             crate::bib_import::zotero_entries(&picked, &self.import_existing_keys(&target), &known.join("\n"));
         // An empty pick is Zotero's cancel.
@@ -4529,21 +4535,16 @@ impl AppState {
         }
     }
 
-    /// The current text of the import target and of every other linked .bib.
-    fn linked_bibliography_texts(&self, target: &Path) -> Vec<String> {
-        let mut files = vec![target];
-        for item in &self.model.bibliography_items {
-            if !files.contains(&item.url.as_path()) {
-                files.push(&item.url);
-            }
-        }
-        files.into_iter().map(|file| self.import_target_text(file)).collect()
-    }
-
-    /// The key under which a linked .bib already has the work `id` names.
-    fn linked_key_for(&self, id: &ReferenceIdentifier, target: &Path) -> Option<String> {
+    /// The key under which the import target or another .bib the document
+    /// links already has the work `id` names. The sidebar's list will not
+    /// do: without a linked .bib it shows files the build never reads.
+    fn linked_key_for(&mut self, id: &ReferenceIdentifier, target: &Path) -> Option<String> {
         let doi = id.doi()?;
-        self.linked_bibliography_texts(target).iter().find_map(|bib| BibliographyImport::key_for_doi(bib, &doi))
+        let mut linked = self.model.bibliography_import_inputs().map(|(_, linked, _)| linked).unwrap_or_default();
+        linked.sort();
+        std::iter::once(target.to_path_buf())
+            .chain(linked)
+            .find_map(|file| BibliographyImport::key_for_doi(&self.import_target_text(&file), &doi))
     }
 
     /// Keys an imported entry must not reuse: the project's citation keys
@@ -18195,6 +18196,7 @@ mod reference_import_tests {
         a_fetched_reference_is_re_keyed_appended_and_cited();
         a_doi_already_in_the_bib_is_cited_without_a_request();
         a_doi_of_a_second_bib_is_cited_not_added();
+        a_doi_of_an_unlinked_bib_is_added_not_cited();
         without_a_linked_bib_references_bib_is_created_and_named();
         a_declared_bib_is_created_without_the_preamble_hint();
         failures_and_a_missing_tex_document_are_reported();
@@ -18405,6 +18407,30 @@ mod reference_import_tests {
         project.fetched(&id, &target, Ok(DATACITE.into()));
         assert!(project.file("refs.bib").contains("@misc{vaswani2017attention,"), "{}", project.file("refs.bib"));
         assert_eq!(project.file("second.bib"), second);
+    }
+
+    /// With no linked .bib, the sidebar lists those beside the main file.
+    /// The build reads none of them.
+    fn a_doi_of_an_unlinked_bib_is_added_not_cited() {
+        let old = "@misc{vaswani, doi = {10.48550/ARXIV.1706.03762}}\n";
+        for (tag, preamble, created) in [
+            ("unlinked-declared", "\\bibliography{refs}", "refs.bib"),
+            ("unlinked-none", "\\documentclass{article}", "references.bib"),
+        ] {
+            let project = Project::new(tag, preamble, None);
+            std::fs::write(project.dir.join("old.bib"), old).unwrap();
+            let target = {
+                let mut st = project.state.borrow_mut();
+                st.model.project_url = Some(project.dir.clone());
+                st.model.rescan_project();
+                assert!(st.model.bibliography_items.iter().any(|item| item.entry.key == "vaswani"));
+                st.model.bibliography_import_target(|_, _| crate::model::TexLibrary::Missing).unwrap()
+            };
+            project.fetched(&ReferenceIdentifier::Arxiv("1706.03762".into()), &target, Ok(DATACITE.into()));
+            assert_eq!(project.editor_tail(), "See \\cite{vaswani2017attention}.", "{tag}");
+            assert!(project.file(created).starts_with("@misc{vaswani2017attention,\n"), "{tag}");
+            assert_eq!(project.file("old.bib"), old);
+        }
     }
 
     fn without_a_linked_bib_references_bib_is_created_and_named() {
