@@ -1722,8 +1722,8 @@ struct FileName {
     exts: &'static [&'static str],
     lost: &'static str,
     graphics: bool,
-    /// Read by `\input`, `\include` or `\subfile`: a chapter.
-    chapter: bool,
+    /// A source that names files itself: a chapter, or a local class or style.
+    source: bool,
     /// `\input name`, without braces.
     bare: bool,
     /// Looked up in an `\import`'s folder first. The others open the name as written.
@@ -1870,7 +1870,11 @@ fn file_names(text: &str) -> Vec<FileName> {
                     exts,
                     lost,
                     graphics,
-                    chapter: matches!(command, "input" | "include" | "subfile"),
+                    source: matches!(
+                        command,
+                        "input" | "include" | "subfile" | "includestandalone" | "InputIfFileExists" | "loadglsentries"
+                            | "usepackage" | "RequirePackage" | "documentclass" | "LoadClass"
+                    ),
                     bare: group.is_none(),
                     imports: group.is_some()
                         && matches!(
@@ -2154,31 +2158,45 @@ fn extract_graphics_scope_events(
     events
 }
 
+/// A folder names are looked up in, before the move and after it.
+type Folder = (PathBuf, PathBuf);
 /// The folders a figure is looked up in: the `\import` ones until a
 /// `\graphicspath` replaces them, then the `\graphicspath` ones.
-type FigurePaths = (Vec<PathBuf>, Vec<String>);
+type FigurePaths = (Vec<Folder>, Vec<Folder>);
 type GraphicsTimeline = Vec<(usize, FigurePaths)>;
 /// How one paper reads a file: the main's folder, the `\import` folders in
-/// effect, the innermost first, and the figure folders by offset.
-type Reader = (PathBuf, Vec<PathBuf>, GraphicsTimeline);
+/// effect, the innermost first, the figure folders by offset, and whether it
+/// loads the subfiles package.
+type Reader = (Folder, Vec<Folder>, GraphicsTimeline, bool);
 /// An input's offset, the file it reads and the folder its `\import` names.
-type Child = (usize, usize, Option<PathBuf>);
+type Child = (usize, usize, Option<Folder>);
 /// shortcut: a paper follows a file through this many `\import` paths. A
 /// linked folder that leads back to the project has names without end.
 const MAX_IMPORT_PATHS: usize = 8;
 
 /// The folders in effect below a command that may be an `\import`.
-fn import_folders(import: Option<PathBuf>, outer: &[PathBuf]) -> Vec<PathBuf> {
+fn import_folders(import: Option<Folder>, outer: &[Folder]) -> Vec<Folder> {
     import.into_iter().chain(outer.iter().cloned()).collect()
 }
 
 /// The folders `\subimport` starts from in a file of folder `own`.
-fn subimport_bases(root: &PathBuf, from: &[PathBuf], own: &PathBuf, traced: bool) -> [PathBuf; 2] {
+fn subimport_bases(root: &Folder, from: &[Folder], own: &Folder, traced: bool) -> [Folder; 2] {
     match from.first() {
         Some(import) => [import.clone(), own.clone()],
         None if traced => [root.clone(), own.clone()],
         None => [own.clone(), root.clone()],
     }
+}
+
+/// The name an `\import{dir}{file}` reads from the folder it starts in.
+fn import_name(dir: &str, file: &str) -> String {
+    let slash = if dir.is_empty() || dir.ends_with('/') { "" } else { "/" };
+    format!("{dir}{slash}{file}")
+}
+
+/// `folder` joined with a name written before the move and one written after it.
+fn joined(folder: &Folder, before: &str, after: &str) -> Folder {
+    (lexical_normalize(&folder.0.join(before)), lexical_normalize(&folder.1.join(after)))
 }
 
 fn active_graphics_paths_at(timeline: &[(usize, FigurePaths)], at: usize) -> &FigurePaths {
@@ -2213,18 +2231,28 @@ fn reference_names<'a>(token: &str, default_exts: &[&'a str]) -> Vec<(String, Op
 /// The file a reference to `token` reads now: the first existing name in
 /// search order across every folder.
 fn resolve_reference(token: &str, default_exts: &[&str], search_bases: &[PathBuf]) -> Option<PathBuf> {
+    // Nothing is found in a folder that does not exist, not even by `..`.
+    let bases: Vec<&PathBuf> = search_bases.iter().filter(|base| base.is_dir()).collect();
     reference_names(token, default_exts).iter().find_map(|(name, _)| {
-        search_bases
+        bases
             .iter()
             .map(|base| lexical_normalize(&base.join(name)))
             .find(|resolved| resolved.is_file())
     })
 }
 
+/// The name to write for `raw_token` after the move, when as written it would
+/// no longer read the file it read before: that file moved, a folder it is
+/// looked up in did, or the move put a namesake earlier in the search.
+/// `fallback` holds folders TeX is not known to search, for a name that reads
+/// nothing in the others. `wanted`, the name another paper needs, is taken
+/// when it reads the same file here too.
 fn rewrite_target_for_move(
     raw_token: &str,
     default_exts: &[&str],
-    search_bases: &[PathBuf],
+    search_bases: &[Folder],
+    fallback: &[Folder],
+    wanted: Option<&str>,
     moves: &[(PathBuf, PathBuf)],
 ) -> Option<String> {
     let trimmed = raw_token.trim();
@@ -2248,49 +2276,72 @@ fn rewrite_target_for_move(
     };
     // The file the compiler read before the move: each name in suffix order
     // across every folder, as TeX and graphicx search. A moved file was there;
-    // one a move put in place was not.
-    let (base, new_resolved, implied_ext) = names
-        .iter()
-        .flat_map(|(name, ext)| {
-            search_bases
-                .iter()
-                .map(move |base| (base, lexical_normalize(&base.join(name)), *ext))
-        })
-        .find_map(|(base, resolved, ext)| match moved_to(&resolved) {
-            Some(new_resolved) => Some((base, Some(new_resolved), ext)),
-            None if moves
-                .iter()
-                .any(|(_, new_path)| path_below(&resolved, new_path).is_some()) =>
-            {
-                None
-            }
-            None => resolved.is_file().then_some((base, None, ext)),
-        })?;
-    let new_resolved = new_resolved?;
-    // Found through a `\graphicspath` folder that moved: that entry is
-    // rewritten, and the name read through it stays.
-    if moves.iter().any(|(old_path, _)| path_below(base, old_path).is_some()) {
+    // one a move put in place was not, but may win now.
+    let mut newcomer = false;
+    let mut find = |bases: &[Folder]| {
+        // `..` leads nowhere from a folder that does not exist.
+        let bases: Vec<&Folder> =
+            bases.iter().filter(|(old, new)| !trimmed.starts_with("..") || old.is_dir() || new.is_dir()).collect();
+        names
+            .iter()
+            .flat_map(|(name, ext)| bases.iter().map(move |base| ((*base).clone(), lexical_normalize(&base.0.join(name)), *ext)))
+            .find_map(|(base, resolved, ext)| match moved_to(&resolved) {
+                Some(target) => Some((base, target, true, ext)),
+                None if moves
+                    .iter()
+                    .any(|(_, new_path)| path_below(&resolved, new_path).is_some()) =>
+                {
+                    newcomer = true;
+                    None
+                }
+                None => resolved.is_file().then_some((base, resolved, false, ext)),
+            })
+    };
+    let mut search_bases = search_bases.to_vec();
+    let found = find(&search_bases).or_else(|| {
+        search_bases.extend_from_slice(fallback);
+        find(fallback)
+    });
+    let (base, target, moved, implied_ext) = found?;
+    let after: Vec<PathBuf> = search_bases.iter().map(|(_, new)| new.clone()).collect();
+    let is_target = |found: PathBuf| found == target || is_same_filesystem_entry(&found, &target);
+    if let Some(wanted) = wanted.filter(|name| resolve_reference(name, default_exts, &after).is_some_and(is_target)) {
+        return (wanted != trimmed).then(|| wanted.to_string());
+    }
+    let bases_moved = search_bases.iter().any(|(old, new)| old != new);
+    if !moved && !newcomer && !bases_moved {
         return None;
     }
-    let full_rel = relative_path_between(base, &new_resolved)?;
-    // The rewritten reference must still read the moved file: without its
+    // Read through a folder that moved too (a `\graphicspath` entry is
+    // rewritten itself), or a file that stayed: the name may still be right.
+    if (!moved || base.0 != base.1) && resolve_reference(trimmed, default_exts, &after).is_some_and(is_target) {
+        return None;
+    }
+    // The rewritten reference must still read the same file: without its
     // suffix it could pick another file the search tries first (chart.pdf
     // before chart.png), and in an earlier folder even with it.
-    let mut candidates = Vec::new();
-    if let Some(ext) = implied_ext {
-        candidates.push(strip_extension_ci(&full_rel, ext).to_string());
-    }
-    if !needs_extension(default_exts) {
-        candidates.push(full_rel);
-    } else if candidates.contains(&full_rel) {
-        return None;
-    }
-    let new_rel = candidates.into_iter().find(|candidate| {
-        resolve_reference(candidate, default_exts, search_bases)
-            .map_or(true, |found| found == new_resolved || is_same_filesystem_entry(&found, &new_resolved))
+    let others = after.iter().filter(|_| !moved || bases_moved);
+    let new_rel = std::iter::once(&base.1).chain(others).find_map(|base| {
+        let full_rel = relative_path_between(base, &target)?;
+        let mut candidates = Vec::new();
+        if let Some(ext) = implied_ext {
+            candidates.push(strip_extension_ci(&full_rel, ext).to_string());
+        }
+        if !needs_extension(default_exts) {
+            candidates.push(full_rel);
+        } else if candidates.contains(&full_rel) {
+            return None;
+        }
+        candidates
+            .into_iter()
+            .find(|candidate| resolve_reference(candidate, default_exts, &after).map_or(true, is_target))
     })?;
     (new_rel != trimmed).then_some(new_rel)
 }
+
+/// Where a source changes, from byte to byte, the new text (none where TeX
+/// could not read the new name) and the references that changes.
+type ReferenceEdit = (usize, usize, Option<String>, usize);
 
 /// What a move asks of the `.tex` files that name what moved.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -2310,7 +2361,9 @@ pub struct ReferenceUpdatePlan {
 /// has or reads a `\documentclass`, and that no other reads) that reads it, and changed only
 /// where every such main reads the moved file through them and gets the
 /// same new text. A file no main reads is read from `build_root_dir`.
-/// Either way the file's own folder comes next.
+/// Either way the file's own folder comes last.
+/// `tex_files` hold the paths after the move. Names are looked up as they were
+/// before it, and rewritten where they would read another file after it.
 pub fn plan_reference_updates(
     moves: &[(PathBuf, PathBuf)],
     build_root_dir: &Path,
@@ -2323,7 +2376,17 @@ pub fn plan_reference_updates(
         .iter()
         .map(|(old, new)| (lexical_normalize(old), lexical_normalize(new)))
         .collect();
+    let path_before = |path: &Path| {
+        norm_moves
+            .iter()
+            .find_map(|(old_path, new_path)| {
+                let tail = path_below(path, new_path)?;
+                Some(if tail.as_os_str().is_empty() { old_path.clone() } else { old_path.join(tail) })
+            })
+            .unwrap_or_else(|| path.to_path_buf())
+    };
     let norm_build_root = lexical_normalize(build_root_dir);
+    let build_root: Folder = (path_before(&norm_build_root), norm_build_root);
 
     let re_import =
         Regex::new(r"\\(?:import|includefrom|inputfrom)\*?\s*\{([^}]*)\}\s*\{([^}]+)\}").unwrap();
@@ -2384,9 +2447,12 @@ pub fn plan_reference_updates(
         None
     };
 
-    let file_dirs: Vec<PathBuf> = norm_file_paths
+    let file_dirs: Vec<Folder> = norm_file_paths
         .iter()
-        .map(|p| lexical_normalize(p.parent().unwrap_or(&norm_build_root)))
+        .map(|p| {
+            let dir = |p: &Path, root: &Path| lexical_normalize(p.parent().unwrap_or(root));
+            (dir(&path_before(p), &build_root.0), dir(p, &build_root.1))
+        })
         .collect();
 
     let moved_lookup = |path: &Path| -> Option<PathBuf> {
@@ -2395,25 +2461,64 @@ pub fn plan_reference_updates(
             Some(if tail.as_os_str().is_empty() { new_path.clone() } else { new_path.join(tail) })
         })
     };
-    let resolve_included_idx = |token: &str, bases: &[PathBuf]| -> Option<usize> {
+    let arrived = |path: &Path| norm_moves.iter().any(|(_, new_path)| path_below(path, new_path).is_some());
+    // The source `token` read before the move, and its path then and now.
+    let resolve_included = |token: &str, exts: &[&str], bases: &[Folder]| -> Option<(usize, Folder)> {
         let name = crate::model::TeXProjectResolver::tex_file_name(token.trim());
         if name.is_empty() {
             return None;
         }
-        for (cand, _) in reference_names(&name, &["tex"]) {
-            for base in bases {
-                let resolved = lexical_normalize(&base.join(&cand));
-                if let Some(idx) = file_index(&resolved) {
-                    return Some(idx);
+        for (cand, _) in reference_names(&name, exts) {
+            for (base, _) in bases {
+                let before = lexical_normalize(&base.join(&cand));
+                if let Some(after) = moved_lookup(&before) {
+                    if let Some(idx) = file_index(&after) {
+                        return Some((idx, (before, after)));
+                    }
                 }
-                if let Some(moved) = moved_lookup(&resolved) {
-                    if let Some(idx) = file_index(&moved) {
-                        return Some(idx);
+                if !arrived(&before) {
+                    if let Some(idx) = file_index(&before) {
+                        return Some((idx, (before.clone(), before)));
                     }
                 }
             }
         }
         None
+    };
+    // `\import{dir}{file}` after the move, in the folders it is looked up in.
+    let rewrite_import = |dir: &str, file: &str, bases: &[Folder]| -> Option<(String, String)> {
+        let combined = rewrite_target_for_move(&import_name(dir, file), &["tex"], bases, &[], None, &norm_moves)?;
+        // The folder is where the names inside are looked up. Keep it when the
+        // file's half is a path, or that half when only the folder moved.
+        let stays = file.contains('/')
+            && (dir.is_empty() || dir.ends_with('/'))
+            && combined.starts_with(dir)
+            && bases.iter().all(|base| {
+                let (before, after) = joined(base, dir, dir);
+                before == after
+            });
+        let kept = combined.strip_suffix(file).filter(|dir| dir.is_empty() || dir.ends_with('/'));
+        let at = match kept {
+            _ if stays => dir.len(),
+            Some(dir) => dir.len(),
+            None => combined.rfind('/').map_or(0, |slash| slash + 1),
+        };
+        Some((combined[..at].to_string(), combined[at..].to_string()))
+    };
+    // The folder `base` in which a `\graphicspath` entry names one, with that
+    // folder's place then and now.
+    let graphics_folder = |dir: &str, base: &Folder| -> Option<Folder> {
+        let before = lexical_normalize(&base.0.join(dir));
+        let after = moved_lookup(&before).or_else(|| (!arrived(&before)).then(|| before.clone()))?;
+        (after.is_dir() || before.is_dir()).then_some((before, after))
+    };
+    // Where a file read through `from` starts a `\graphicspath` entry: the
+    // subfiles package has it at the `\import` folder.
+    let graphics_starts = |root: &Folder, from: &[Folder], own: &Folder, subfiles: bool| -> Vec<Folder> {
+        match from.first() {
+            Some(import) if subfiles => vec![import.clone()],
+            _ => vec![root.clone(), own.clone()],
+        }
     };
     /// The folders an input's name is looked up in.
     enum Lookup {
@@ -2421,35 +2526,35 @@ pub fn plan_reference_updates(
         Chapter,
         /// As `Chapter`, for files read from the found one's folder (`\subfile`).
         Subfile,
-        /// The main's, for a plain TeX `\input name`.
+        /// The main's, for a plain TeX `\input name` and for classes and styles.
         Bare,
-        /// The main's (`\import`), for files read from this folder.
-        Import(String),
+        /// The main's (`\import`), for files read from the first of these, the folder and the name.
+        Import(String, String),
         /// The innermost `\import`'s or the main's (`\subimport`), then the
         /// reading file's, which comes first where no main is seen to read
         /// that file: a macro may import it.
-        Subimport(String),
+        Subimport(String, String),
     }
-    // Each file's `.tex` inputs, scanned once: offset, name and lookup.
-    let inputs: Vec<Vec<(usize, String, Lookup)>> = tex_files
+    // Each file's sources, scanned once: offset, name, suffixes and lookup.
+    let inputs: Vec<Vec<(usize, String, &[&str], Lookup)>> = tex_files
         .iter()
         .zip(&excluded_per_file)
         .zip(&blanked_per_file)
         .zip(&names_per_file)
         .map(|((((_, text), excluded), blanked), names)| {
-            let mut found: Vec<(usize, String, Lookup)> = names
+            let mut found: Vec<(usize, String, &[&str], Lookup)> = names
                 .iter()
-                .filter(|name| name.chapter)
+                .filter(|name| name.source)
                 .map(|name| {
                     let lookup = match name.imports {
                         true if text[name.at..].starts_with("\\subfile") => Lookup::Subfile,
                         true => Lookup::Chapter,
                         false => Lookup::Bare,
                     };
-                    (name.at, text[name.range.clone()].to_string(), lookup)
+                    (name.at, text[name.range.clone()].to_string(), name.exts, lookup)
                 })
                 .collect();
-            for (re, lookup) in [(&re_import, Lookup::Import as fn(String) -> Lookup), (&re_subimport, Lookup::Subimport)] {
+            for (re, lookup) in [(&re_import, Lookup::Import as fn(String, String) -> Lookup), (&re_subimport, Lookup::Subimport)] {
                 for cap in re.captures_iter(blanked) {
                     let at = cap.get(0).unwrap().start();
                     if is_excluded(at, excluded) {
@@ -2457,14 +2562,7 @@ pub fn plan_reference_updates(
                     }
                     let dir_arg = cap[1].trim();
                     let file_arg = cap[2].trim();
-                    let combined = if dir_arg.is_empty() {
-                        file_arg.to_string()
-                    } else if dir_arg.ends_with('/') {
-                        format!("{dir_arg}{file_arg}")
-                    } else {
-                        format!("{dir_arg}/{file_arg}")
-                    };
-                    found.push((at, combined, lookup(dir_arg.to_string())));
+                    found.push((at, import_name(dir_arg, file_arg), &["tex"], lookup(dir_arg.to_string(), file_arg.to_string())));
                 }
             }
             found
@@ -2472,28 +2570,41 @@ pub fn plan_reference_updates(
         .collect();
     // The files `idx` reads for a main in folder `root`, itself read through
     // the `\import` folders `from`; `traced` when a main is seen to read it.
-    let children_of = |idx: usize, root: &PathBuf, from: &[PathBuf], traced: bool| -> Vec<Child> {
+    let children_of = |idx: usize, root: &Folder, from: &[Folder], traced: bool| -> Vec<Child> {
         let own = &file_dirs[idx];
-        let finds = |name: &str, base: &PathBuf| resolve_included_idx(name, std::slice::from_ref(base)).is_some();
         inputs[idx]
             .iter()
-            .filter_map(|(at, name, lookup)| {
-                let (bases, import) = match lookup {
-                    Lookup::Chapter => (from.iter().chain([root, own]).cloned().collect(), None),
-                    Lookup::Bare => (vec![root.clone(), own.clone()], None),
-                    Lookup::Import(dir) => (vec![root.clone()], Some(root.join(dir))),
-                    Lookup::Subfile => {
-                        let base = from.iter().chain([root, own]).find(|base| finds(name, base))?;
-                        let file = crate::model::TeXProjectResolver::tex_file_name(name.trim());
-                        (vec![base.clone()], Some(base.join(Path::new(&file).parent().unwrap_or(Path::new("")))))
+            .filter_map(|(at, name, exts, lookup)| {
+                let read = |bases: &[Folder]| resolve_included(name, exts, bases);
+                // The folder an `\import` found from `base` names. Its text
+                // changes only when one end of it moved.
+                let import = |dir: &str, file: &str, base: &Folder, (before, after): &Folder| {
+                    let moved = base.0 != base.1 || before != after;
+                    let new = moved.then(|| rewrite_import(dir, file, std::slice::from_ref(base))).flatten();
+                    joined(base, dir, new.as_ref().map_or(dir, |(dir, _)| dir))
+                };
+                let ((child, _), folder) = match lookup {
+                    Lookup::Chapter => (read(&import_folders(None, from).into_iter().chain([root.clone(), own.clone()]).collect::<Vec<_>>())?, None),
+                    Lookup::Bare => (read(&[root.clone(), own.clone()])?, None),
+                    Lookup::Import(dir, file) => {
+                        let found = read(std::slice::from_ref(root))?;
+                        let folder = import(dir, file, root, &found.1);
+                        (found, Some(folder))
                     }
-                    Lookup::Subimport(dir) => {
-                        let base = subimport_bases(root, from, own, traced).into_iter().find(|base| finds(name, base))?;
-                        (vec![base.clone()], Some(base.join(dir)))
+                    Lookup::Subfile => {
+                        let found = from.iter().chain([root, own]).find_map(|base| read(std::slice::from_ref(base)))?;
+                        let folder = (found.1 .0.parent()?.to_path_buf(), found.1 .1.parent()?.to_path_buf());
+                        (found, Some(folder))
+                    }
+                    Lookup::Subimport(dir, file) => {
+                        let (base, found) = subimport_bases(root, from, own, traced)
+                            .into_iter()
+                            .find_map(|base| Some((base.clone(), read(&[base])?)))?;
+                        let folder = import(dir, file, &base, &found.1);
+                        (found, Some(folder))
                     }
                 };
-                let child = resolve_included_idx(name, &bases)?;
-                Some((*at, child, import.map(|folder| lexical_normalize(&folder))))
+                Some((*at, child, folder))
             })
             .collect()
     };
@@ -2507,9 +2618,19 @@ pub fn plan_reference_updates(
         .zip(&excluded_per_file)
         .map(|((_, text), excluded)| text.match_indices("\\documentclass").any(|(at, _)| !is_excluded(at, excluded)))
         .collect();
+    // Whether subfiles changes a paper's `\graphicspath`, which it does only
+    // when graphicx is already loaded.
+    let mut loads_subfiles: Vec<bool> = tex_files
+        .iter()
+        .zip(&names_per_file)
+        .map(|((_, text), names)| {
+            let loads = |package: &str| names.iter().position(|name| name.exts == ["sty"] && &text[name.range.clone()] == package);
+            loads("subfiles").is_some_and(|at| loads("graphicx").map_or(true, |graphics| graphics < at))
+        })
+        .collect();
     let mut read_by: Vec<Vec<usize>> = vec![Vec::new(); tex_files.len()];
     for main in 0..tex_files.len() {
-        let mut seen: Vec<Vec<Vec<PathBuf>>> = vec![Vec::new(); tex_files.len()];
+        let mut seen: Vec<Vec<Vec<Folder>>> = vec![Vec::new(); tex_files.len()];
         let mut read = vec![(main, Vec::new())];
         let mut next = 0;
         while let Some((idx, from)) = read.get(next).cloned() {
@@ -2527,6 +2648,7 @@ pub fn plan_reference_updates(
                     }),
             );
         }
+        loads_subfiles[main] |= read.iter().any(|(idx, _)| loads_subfiles[*idx]);
         if read.iter().any(|(idx, _)| has_class[*idx]) {
             for (idx, _) in read {
                 if read_by[idx].last() != Some(&main) {
@@ -2535,7 +2657,21 @@ pub fn plan_reference_updates(
             }
         }
     }
-    let children = |idx: usize, root: &PathBuf, from: &[PathBuf]| children_of(idx, root, from, !read_by[idx].is_empty());
+    let children = |idx: usize, root: &Folder, from: &[Folder]| children_of(idx, root, from, !read_by[idx].is_empty());
+    // The figure folders a `\graphicspath` in `idx` sets.
+    let set_graphics_path = |idx: usize, root: &Folder, from: &[Folder], subfiles: bool, dirs: &[String]| -> FigurePaths {
+        let starts = graphics_starts(root, from, &file_dirs[idx], subfiles);
+        // Which one holds is not known for a file no main is seen to read.
+        let taken = if read_by[idx].is_empty() { starts.len() } else { 1 };
+        let folders = dirs
+            .iter()
+            .flat_map(|dir| {
+                let found: Vec<Folder> = starts.iter().filter_map(|base| graphics_folder(dir, base)).take(taken).collect();
+                if found.is_empty() { vec![joined(&starts[0], dir, dir)] } else { found }
+            })
+            .collect();
+        (from.first().filter(|_| subfiles).cloned().into_iter().collect(), folders)
+    };
     // Pre-parse TeX group scopes and `\graphicspath` events for each file once.
     let scope_events_per_file: Vec<Vec<(usize, GraphicsScopeEvent)>> = blanked_per_file
         .iter()
@@ -2553,14 +2689,16 @@ pub fn plan_reference_updates(
     #[allow(clippy::too_many_arguments)]
     fn trace_main_graphics(
         idx: usize,
-        root_dir: &PathBuf,
-        from: &[PathBuf],
+        root_dir: &Folder,
+        from: &[Folder],
         entry_gp: FigurePaths,
         depth: usize,
         scope_events_per_file: &[Vec<(usize, GraphicsScopeEvent)>],
-        children: &dyn Fn(usize, &PathBuf, &[PathBuf]) -> Vec<Child>,
+        children: &dyn Fn(usize, &Folder, &[Folder]) -> Vec<Child>,
+        set_graphics_path: &dyn Fn(usize, &Folder, &[Folder], bool, &[String]) -> FigurePaths,
+        subfiles: bool,
         visiting: &mut HashSet<usize>,
-        exit_cache: &mut std::collections::HashMap<(usize, Vec<PathBuf>, FigurePaths), FigurePaths>,
+        exit_cache: &mut std::collections::HashMap<(usize, Vec<Folder>, FigurePaths), FigurePaths>,
         file_contexts: &mut [Vec<Reader>],
     ) -> FigurePaths {
         let key = (idx, from.to_vec(), entry_gp.clone());
@@ -2573,7 +2711,7 @@ pub fn plan_reference_updates(
         }
         enum Step {
             Scope(GraphicsScopeEvent),
-            Include(usize, Option<PathBuf>),
+            Include(usize, Option<Folder>),
         }
         let mut steps: Vec<(usize, u8, Step)> = scope_events_per_file[idx]
             .iter()
@@ -2604,8 +2742,9 @@ pub fn plan_reference_updates(
                     }
                 }
                 Step::Scope(GraphicsScopeEvent::Set(dirs)) => {
-                    *stack.last_mut().unwrap() = (Vec::new(), dirs.clone());
-                    timeline.push((off, (Vec::new(), dirs)));
+                    let set = set_graphics_path(idx, root_dir, from, subfiles, &dirs);
+                    *stack.last_mut().unwrap() = set.clone();
+                    timeline.push((off, set));
                 }
                 Step::Include(child_idx, import) => {
                     let cur = stack.last().cloned().unwrap_or_default();
@@ -2620,6 +2759,8 @@ pub fn plan_reference_updates(
                         depth + 1,
                         scope_events_per_file,
                         children,
+                        set_graphics_path,
+                        subfiles,
                         visiting,
                         exit_cache,
                         file_contexts,
@@ -2632,7 +2773,7 @@ pub fn plan_reference_updates(
             }
         }
         visiting.remove(&idx);
-        let ctx = (root_dir.clone(), from.to_vec(), timeline);
+        let ctx = (root_dir.clone(), from.to_vec(), timeline, subfiles);
         if !file_contexts[idx].contains(&ctx) {
             file_contexts[idx].push(ctx);
         }
@@ -2653,6 +2794,8 @@ pub fn plan_reference_updates(
             0,
             &scope_events_per_file,
             &children,
+            &set_graphics_path,
+            loads_subfiles[main],
             &mut visiting,
             &mut exit_cache,
             &mut file_contexts,
@@ -2664,12 +2807,14 @@ pub fn plan_reference_updates(
             let mut exit_cache = std::collections::HashMap::new();
             trace_main_graphics(
                 idx,
-                &norm_build_root,
+                &build_root,
                 &[],
                 Default::default(),
                 0,
                 &scope_events_per_file,
                 &children,
+                &set_graphics_path,
+                false,
                 &mut visiting,
                 &mut exit_cache,
                 &mut file_contexts,
@@ -2680,118 +2825,88 @@ pub fn plan_reference_updates(
     let mut plan = ReferenceUpdatePlan::default();
     for (idx, (file_path, text)) in tex_files.iter().enumerate() {
         let excluded = &excluded_per_file[idx];
-        let norm_file_path = &norm_file_paths[idx];
         let file_dir = &file_dirs[idx];
 
-        // The (start, end, replacement) byte edits in `text` for one owning
-        // paper; no replacement where TeX could not read the new name.
-        let edits_from = |(root, from, graphics_timeline): &Reader| -> Vec<(usize, usize, Option<String>)> {
-            let mut standard_bases = vec![root.clone()];
-            if file_dir != root {
-                standard_bases.push(file_dir.clone());
-            }
-            let with_paths = |dirs: &[String]| {
-                let mut bases = standard_bases.clone();
-                for gp in dirs {
-                    bases.push(lexical_normalize(&root.join(gp)));
-                    if file_dir != root {
-                        bases.push(lexical_normalize(&file_dir.join(gp)));
-                    }
-                }
-                bases
+        // The text for one name in one owning paper, when it changes; no text
+        // where TeX could not read the new name.
+        let name_edit = |(root, from, graphics_timeline, _): &Reader, name: &FileName, wanted: Option<&str>| -> Option<Option<String>> {
+            let core = &text[name.range.clone()];
+            let (folders, dirs) = active_graphics_paths_at(graphics_timeline, name.at);
+            let dirs = if name.graphics { &dirs[..] } else { &[] };
+            let mut bases: Vec<Folder> = if name.imports && !from.is_empty() {
+                // Inside an `\import` its folders come first, and the
+                // `\graphicspath` ones before the main's.
+                let folders = if name.graphics { folders } else { from };
+                folders.iter().chain(dirs).chain([root]).cloned().collect()
+            } else {
+                std::iter::once(root).chain(dirs).cloned().collect()
             };
-            let graphic_bases = |at: usize| {
-                let (_, dirs) = active_graphics_paths_at(graphics_timeline, at);
-                with_paths(dirs)
-            };
-            let mut edits: Vec<(usize, usize, Option<String>)> = Vec::new();
-
-            for name in &names_per_file[idx] {
-                let core = &text[name.range.clone()];
-                let mut bases = if name.graphics { graphic_bases(name.at) } else { standard_bases.clone() };
-                if name.imports && !from.is_empty() {
-                    // Inside an `\import` its folders come first, and the
-                    // `\graphicspath` ones before the main's.
-                    let (folders, dirs) = active_graphics_paths_at(graphics_timeline, name.at);
-                    let (folders, dirs) = if name.graphics { (folders, &dirs[..]) } else { (from, &[][..]) };
-                    // The subfiles package reads those from the chapter's folder.
-                    let below = |base: &PathBuf| dirs.iter().map(|dir| lexical_normalize(&base.join(dir))).collect::<Vec<_>>();
-                    bases = folders.iter().cloned().chain(below(root)).chain(standard_bases.iter().cloned()).chain(below(file_dir)).collect();
-                }
-                // `\input{"space here"}`: TeX drops the quotes, so the
-                // name is read without them and written back with them, as
-                // are the braces of `\includegraphics{{fig.v1}.pdf}`.
-                let stem = if name.graphics { braced_stem(core) } else { None };
-                let file = match stem {
-                    Some((stem, rest)) => format!("{stem}{rest}"),
-                    None => crate::model::TeXProjectResolver::tex_file_name(core),
-                };
-                let Some(replaced) = rewrite_target_for_move(&file, name.exts, &bases, &norm_moves) else {
-                    continue;
-                };
-                // A space in the old name was read: biblatex's `\bibliography` keeps one.
-                let lost = if file.contains(' ') { name.lost.trim_end() } else { name.lost };
-                // Without braces a space ends the name, and pdfTeX reads no new accent or Hangul.
-                let protect = name.bare && (replaced.contains(' ') || (file.is_ascii() && !replaced.is_ascii()));
-                let written = is_tex_argument(&replaced, lost).then(|| match stem {
-                    Some((_, rest)) => {
-                        let end = replaced.rfind('.').filter(|_| !rest.is_empty()).unwrap_or(replaced.len());
-                        format!("{{{}}}{}", &replaced[..end], &replaced[end..])
-                    }
-                    None if protect => format!("{{{replaced}}}"),
-                    None if core.contains('"') => format!("\"{replaced}\""),
-                    None => replaced,
-                });
-                edits.push((name.range.start, name.range.end, written));
+            // Where no main is seen to read this file, a macro may read it
+            // from its own folder.
+            let mut fallback = vec![file_dir.clone()];
+            if text[name.at..].starts_with("\\subfile") {
+                // It goes on from the innermost `\import` folder only.
+                fallback.splice(0..0, bases.split_off(1));
             }
-
+            if read_by[idx].is_empty() {
+                bases.append(&mut fallback);
+            }
+            // `\input{"space here"}`: TeX drops the quotes, so the
+            // name is read without them and written back with them, as
+            // are the braces of `\includegraphics{{fig.v1}.pdf}`.
+            let stem = if name.graphics { braced_stem(core) } else { None };
+            let file = match stem {
+                Some((stem, rest)) => format!("{stem}{rest}"),
+                None => crate::model::TeXProjectResolver::tex_file_name(core),
+            };
+            // `wanted` comes as it is written, with its quotes or braces.
+            let wanted = wanted.map(|text| text.replace(['"', '{', '}'], ""));
+            let replaced = rewrite_target_for_move(&file, name.exts, &bases, &fallback, wanted.as_deref(), &norm_moves)?;
+            // A space in the old name was read: biblatex's `\bibliography` keeps one.
+            let lost = if file.contains(' ') { name.lost.trim_end() } else { name.lost };
+            // Without braces a space ends the name, and pdfTeX reads no new accent or Hangul.
+            let protect = name.bare && (replaced.contains(' ') || (file.is_ascii() && !replaced.is_ascii()));
+            Some(is_tex_argument(&replaced, lost).then(|| match stem {
+                Some((_, rest)) => {
+                    let end = replaced.rfind('.').filter(|_| !rest.is_empty()).unwrap_or(replaced.len());
+                    format!("{{{}}}{}", &replaced[..end], &replaced[end..])
+                }
+                None if protect => format!("{{{replaced}}}"),
+                None if core.contains('"') => format!("\"{replaced}\""),
+                None => replaced,
+            }))
+        };
+        // The edits of the `\import`s and the `\graphicspath`s for one owning paper.
+        let edits_from = |(root, from, _, subfiles): &Reader| -> Vec<ReferenceEdit> {
+            let mut edits: Vec<ReferenceEdit> = Vec::new();
             let blanked = blanked_per_file[idx].as_str();
             let scan_import_pair =
-                |edits: &mut Vec<(usize, usize, Option<String>)>, re: &Regex, bases: &[PathBuf]| {
+                |edits: &mut Vec<ReferenceEdit>, re: &Regex, bases: &[Folder]| {
                     for cap in re.captures_iter(blanked) {
-                        let full = cap.get(0).unwrap();
-                        if is_excluded(full.start(), excluded) {
+                        if is_excluded(cap.get(0).unwrap().start(), excluded) {
                             continue;
                         }
-                        let dir_match = cap.get(1).unwrap();
-                        let file_match = cap.get(2).unwrap();
-                        let dir_raw = dir_match.as_str();
-                        let file_raw = file_match.as_str();
-                        let dir_core = dir_raw.trim();
-                        let file_core = file_raw.trim();
+                        let (dir, file) = (cap.get(1).unwrap(), cap.get(2).unwrap());
+                        let (dir_core, file_core) = (dir.as_str().trim(), file.as_str().trim());
                         if file_core.is_empty() {
                             continue;
                         }
-                        let combined = if dir_core.is_empty() {
-                            file_core.to_string()
-                        } else if dir_core.ends_with('/') {
-                            format!("{dir_core}{file_core}")
-                        } else {
-                            format!("{dir_core}/{file_core}")
-                        };
-                        if let Some(new_combined) =
-                            rewrite_target_for_move(&combined, &["tex"], bases, &norm_moves)
-                        {
-                            let (new_dir, new_file) = match new_combined.rsplit_once('/') {
-                                Some((d, f)) => (format!("{d}/"), f.to_string()),
-                                None => (String::new(), new_combined),
-                            };
-                            // Both halves change, or neither: half a name reads no file.
-                            let readable = is_tex_argument(&new_dir, "") && is_tex_argument(&new_file, "");
-                            if new_dir != dir_core {
-                                // An empty name may still hold a comment: insert before it.
-                                let l = if dir_core.is_empty() { 0 } else { dir_raw.len() - dir_raw.trim_start().len() };
-                                let t = dir_raw.len() - dir_raw.trim_end().len();
-                                let written = readable.then_some(new_dir);
-                                edits.push((dir_match.start() + l, dir_match.end() - t, written));
-                            }
-                            if new_file != file_core {
-                                let l = file_raw.len() - file_raw.trim_start().len();
-                                let t = file_raw.len() - file_raw.trim_end().len();
-                                let written = readable.then_some(new_file);
-                                edits.push((file_match.start() + l, file_match.end() - t, written));
-                            }
-                        }
+                        // The one folder it is read from, as the traversal has it.
+                        let name = import_name(dir_core, file_core);
+                        let bases = bases
+                            .chunks(1)
+                            .find(|base| resolve_included(&name, &["tex"], base).is_some())
+                            .unwrap_or(bases);
+                        let Some((new_dir, new_file)) = rewrite_import(dir_core, file_core, bases) else { continue };
+                        // One edit: half a name reads no file. An empty folder
+                        // may still hold a comment: insert before it.
+                        let lead = if dir_core.is_empty() { 0 } else { dir.as_str().len() - dir.as_str().trim_start().len() };
+                        let (start, dir_end) = (dir.start() + lead, dir.start() + lead + dir_core.len());
+                        let file_start = file.end() - file.as_str().trim_start().len();
+                        let (between, end) = (&text[dir_end..file_start], file_start + file_core.len());
+                        let readable = is_tex_argument(&new_dir, "") && is_tex_argument(&new_file, "");
+                        let halves = usize::from(new_dir != dir_core) + usize::from(new_file != file_core);
+                        edits.push((start, end, readable.then(|| format!("{new_dir}{between}{new_file}")), halves));
                     }
                 };
 
@@ -2812,26 +2927,24 @@ pub fn plan_reference_updates(
                     if dir.is_empty() {
                         continue;
                     }
-                    // The first folder where the entry was, or still is, one.
-                    let found = standard_bases.iter().find_map(|base| {
-                        let before = lexical_normalize(&base.join(dir));
-                        match moved_lookup(&before) {
-                            Some(after) => Some(Some((base, after))),
-                            None => before.is_dir().then_some(None),
-                        }
-                    });
-                    let Some(Some((base, after))) = found else { continue };
-                    let Some(mut new_entry) = relative_path_between(base, &after) else { continue };
+                    // The first folder where the entry was one.
+                    let found = graphics_starts(root, from, file_dir, *subfiles)
+                        .into_iter()
+                        .find_map(|base| Some((graphics_folder(dir, &base)?.1, base.1)));
+                    let Some((after, base)) = found.filter(|(after, base)| lexical_normalize(&base.join(dir)) != *after) else {
+                        continue;
+                    };
+                    let Some(mut new_entry) = relative_path_between(&base, &after) else { continue };
                     if written.ends_with('/') {
                         new_entry.push('/');
                     }
                     let s = body.start() + raw.start() + (raw.as_str().len() - raw.as_str().trim_start().len());
-                    edits.push((s, s + written.len(), is_tex_argument(&new_entry, "").then_some(new_entry)));
+                    edits.push((s, s + written.len(), is_tex_argument(&new_entry, "").then_some(new_entry), 1));
                 }
             }
             edits
         };
-        let context_edits: Vec<Vec<(usize, usize, Option<String>)>> = file_contexts[idx]
+        let context_edits: Vec<Vec<ReferenceEdit>> = file_contexts[idx]
             .iter()
             .map(edits_from)
             .collect();
@@ -2845,34 +2958,33 @@ pub fn plan_reference_updates(
             }
             edits.retain(|edit| other.contains(edit));
         }
+        for name in &names_per_file[idx] {
+            let texts: Vec<_> = file_contexts[idx].iter().map(|reader| name_edit(reader, name, None)).collect();
+            let text = if texts.iter().all(|text| *text == texts[0]) {
+                texts[0].clone()
+            } else {
+                // A name one paper needs may read the same file in all of them.
+                let shared = texts.iter().flatten().flatten().find(|text| {
+                    file_contexts[idx].iter().all(|reader| name_edit(reader, name, Some(text.as_str())).flatten().as_ref() == Some(*text))
+                });
+                found_ambiguity |= shared.is_none();
+                shared.cloned().map(Some)
+            };
+            edits.extend(text.map(|text| (name.range.start, name.range.end, text, 1)));
+        }
         if found_ambiguity {
             plan.ambiguous.push(file_path.clone());
         }
-        if edits.iter().any(|(_, _, written)| written.is_none()) {
+        if edits.iter().any(|(_, _, written, _)| written.is_none()) {
             plan.unwritable.push(file_path.clone());
         }
-        let mut edits: Vec<(usize, usize, String)> =
-            edits.into_iter().filter_map(|(s, e, written)| Some((s, e, written?))).collect();
+        let mut edits: Vec<(usize, usize, String, usize)> =
+            edits.into_iter().filter_map(|(s, e, written, changed)| Some((s, e, written?, changed))).collect();
 
         // `% !TeX root = ...` resolves relative to the file's own directory.
         // If this file itself moved to a different directory, rebase its
         // relative root line from its old directory to its new directory.
-        let old_file_path = norm_moves.iter().find_map(|(old_path, new_path)| {
-            if norm_file_path == new_path {
-                Some(old_path.clone())
-            } else {
-                norm_file_path
-                    .strip_prefix(new_path)
-                    .ok()
-                    .map(|tail| old_path.join(tail))
-            }
-        });
-        let old_file_dir = old_file_path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(lexical_normalize)
-            .unwrap_or_else(|| file_dir.clone());
-        let root_bases = vec![file_dir.clone()];
+        let (old_file_dir, file_dir) = file_dir;
         for cap in re_root_magic.captures_iter(text) {
             let target = cap.get(2).unwrap();
             let raw = target.as_str();
@@ -2883,7 +2995,7 @@ pub fn plan_reference_updates(
             } else {
                 trimmed
             };
-            let replaced = if old_file_dir != *file_dir && !Path::new(core).is_absolute() {
+            let replaced = if old_file_dir != file_dir && !Path::new(core).is_absolute() {
                 let names = reference_names(core, &["tex"]);
                 let resolved_target = names
                     .iter()
@@ -2908,7 +3020,7 @@ pub fn plan_reference_updates(
                     (candidate != core).then_some(candidate)
                 })
             } else {
-                rewrite_target_for_move(core, &["tex"], &root_bases, &norm_moves)
+                rewrite_target_for_move(core, &["tex"], &[(file_dir.clone(), file_dir.clone())], &[], None, &norm_moves)
             };
             if let Some(replaced) = replaced {
                 let formatted = if quoted {
@@ -2918,7 +3030,7 @@ pub fn plan_reference_updates(
                 };
                 let leading = raw.len() - raw.trim_start().len();
                 let trailing = raw.len() - raw.trim_end().len();
-                edits.push((target.start() + leading, target.end() - trailing, formatted));
+                edits.push((target.start() + leading, target.end() - trailing, formatted, 1));
             }
         }
 
@@ -2930,11 +3042,11 @@ pub fn plan_reference_updates(
         let mut updated = text.clone();
         let mut count = 0usize;
         let mut last_start = usize::MAX;
-        for (start, end, replacement) in edits.into_iter().rev() {
+        for (start, end, replacement, changed) in edits.into_iter().rev() {
             if end <= last_start && start <= end && end <= updated.len() {
                 updated.replace_range(start..end, &replacement);
                 last_start = start;
-                count += 1;
+                count += changed;
             }
         }
         if count > 0 && updated != *text {
@@ -4956,5 +5068,141 @@ mod tests {
         // The folder ends with the `\import`.
         let after = plan(main("\\import{parts/}{ch}\n\\includegraphics{plot}"), "\\graphicspath{{figs/}}", "plot.pdf", "new.pdf");
         assert_eq!(after, [main("\\import{parts/}{ch}\n\\includegraphics{new}").1]);
+    }
+
+    /// What `moved_project`'s files say after the move and its updates, by
+    /// project path, and the plan's notices.
+    fn after_move(files: &[(&str, &str)], step: (&str, &str)) -> (std::collections::HashMap<String, String>, Vec<String>) {
+        let dir = TempDir::new("ref-after");
+        let root = dir.0.canonicalize().unwrap();
+        let (moves, mut texts) = moved_project(&root, files, &[step]);
+        for (name, text) in files.iter().filter(|(name, _)| name.ends_with(".sty") && root.join(name).is_file()) {
+            texts.push((root.join(name), text.to_string()));
+        }
+        let plan = plan_reference_updates(&moves, &root, &texts);
+        let name = |path: &Path| relative_posix_path(path, &root).unwrap();
+        let mut after: std::collections::HashMap<String, String> =
+            texts.iter().map(|(path, text)| (name(path), text.clone())).collect();
+        after.extend(updated(&plan.updates, &root));
+        (after, plan.unwritable.iter().chain(&plan.ambiguous).map(|path| name(path)).collect())
+    }
+
+    fn paper(packages: &str, body: &str) -> String {
+        format!("\\documentclass{{article}}\n\\usepackage{{{packages}}}\n\\begin{{document}}\n{body}\n\\end{{document}}\n")
+    }
+
+    /// A chapter TeX looks up names in the folder of moves away from what it reads.
+    #[test]
+    fn a_moved_imported_chapter_still_reads_what_stayed() {
+        let chapter = "\\input{../figs/table}\n\\input{near}\n\\includegraphics{../figs/plot}\n\\input{figs/root}\n";
+        let deeper = chapter.replace("../figs", "../../figs");
+        for reads in ["\\subimport{chapters/}{intro}", "\\import{chapters/}{intro}", "\\subfile{chapters/intro}"] {
+            let main = paper("graphicx,import,subfiles", reads);
+            let files = [
+                ("main.tex", main.as_str()),
+                ("chapters/intro.tex", chapter),
+                ("chapters/near.tex", "x"),
+                ("figs/table.tex", "x"),
+                ("figs/root.tex", "x"),
+                ("figs/plot.pdf", "x"),
+            ];
+            // `near` moves along, and `figs/root` is read beside the main file.
+            let (after, told) = after_move(&files, ("chapters", "parts/chapters"));
+            assert_eq!(after["main.tex"], main.replace("chapters", "parts/chapters"), "{reads}");
+            assert_eq!(after["parts/chapters/intro.tex"], deeper, "{reads}");
+            let (alone, told_alone) = after_move(&files, ("chapters/intro.tex", "parts/one/intro.tex"));
+            assert_eq!(alone["parts/one/intro.tex"], deeper.replace("{near}", "{../../chapters/near}"), "{reads}");
+            assert!(told.is_empty() && told_alone.is_empty(), "{reads}: {told:?} {told_alone:?}");
+        }
+    }
+
+    /// Plain names are read from the main file's folder: they stay when a
+    /// chapter moves, and follow when the main file does.
+    #[test]
+    fn plain_names_follow_the_main_file_and_not_the_chapter() {
+        let main = paper("graphicx,look", "\\graphicspath{{figs/}}\n\\input{sections/intro}\n\\includegraphics{plot}\n\\bibliography{refs}");
+        let intro = "\\input{sections/detail}\n\\includegraphics{figs/plot}\n\\input{missing}\n";
+        let files = [
+            ("main.tex", main.as_str()),
+            ("look.sty", "\\input{macros}\n\\RequirePackage{xcolor}\n"),
+            ("macros.tex", "x"),
+            ("sections/intro.tex", intro),
+            ("sections/detail.tex", "x"),
+            ("figs/plot.pdf", "x"),
+            ("refs.bib", "x"),
+        ];
+        let (after, told) = after_move(&files, ("sections/intro.tex", "parts/deep/intro.tex"));
+        assert_eq!(after["parts/deep/intro.tex"], intro);
+        assert!(told.is_empty(), "{told:?}");
+
+        let (after, told) = after_move(&files, ("main.tex", "paper/main.tex"));
+        let moved = main.replace("{figs/}", "{../figs/}").replace("{sections", "{../sections").replace("{refs}", "{../refs}");
+        assert_eq!(after["paper/main.tex"], moved.replace("graphicx,look", "graphicx,../look"));
+        assert_eq!(after["look.sty"], files[1].1.replace("macros", "../macros"));
+        assert_eq!(after["sections/intro.tex"], intro.replace("{sections", "{../sections").replace("{figs", "{../figs"));
+        assert!(told.is_empty(), "{told:?}");
+
+        // The whole paper moves: nothing it reads is anywhere else for it.
+        let inside: Vec<(String, &str)> = files.iter().map(|(name, text)| (format!("thesis/{name}"), *text)).collect();
+        let inside: Vec<(&str, &str)> = inside.iter().map(|(name, text)| (name.as_str(), *text)).collect();
+        let (after, told) = after_move(&inside, ("thesis", "2026/thesis"));
+        assert_eq!(after["2026/thesis/main.tex"], main);
+        assert_eq!(after["2026/thesis/sections/intro.tex"], intro);
+        assert!(told.is_empty(), "{told:?}");
+    }
+
+    /// After a move the old name can read another file of that name.
+    #[test]
+    fn a_name_that_would_read_a_namesake_after_a_move_is_rewritten() {
+        let main = paper("import", "\\input{intro}");
+        let files = [("main.tex", main.as_str()), ("intro.tex", "mine"), ("paper/intro.tex", "another")];
+        let (after, _) = after_move(&files, ("main.tex", "paper/main.tex"));
+        assert_eq!(after["paper/main.tex"], main.replace("{intro}", "{../intro}"));
+
+        // A file moved into the import folder hides the one beside the main file.
+        let main = paper("import", "\\import{parts/}{ch}");
+        let files = [("main.tex", main.as_str()), ("parts/ch.tex", "\\input{detail}\n"), ("detail.tex", "mine"), ("other/detail.tex", "another")];
+        let (after, _) = after_move(&files, ("other/detail.tex", "parts/detail.tex"));
+        assert_eq!(after["parts/ch.tex"], "\\input{../detail}\n");
+    }
+
+    /// Two papers read one chapter: a name both can use is taken, and a
+    /// chapter that would need two different names is reported.
+    #[test]
+    fn a_chapter_two_papers_read_changes_only_where_both_agree() {
+        let paper_text = paper("graphicx", "\\input{shared/ch}");
+        let files = [
+            ("a.tex", paper_text.as_str()),
+            ("b.tex", paper_text.as_str()),
+            ("shared/ch.tex", "\\input{shared/detail}\n"),
+            ("shared/detail.tex", "x"),
+        ];
+        let (after, told) = after_move(&files, ("a.tex", "paper/a.tex"));
+        assert_eq!(after["paper/a.tex"], paper_text.replace("{shared", "{../shared"));
+        assert_eq!(after["shared/ch.tex"], files[2].1);
+        assert_eq!(told, ["shared/ch.tex"]);
+
+        // One imports the folder that moves, one names it from its own.
+        let importing = paper("import", "\\import{shared/}{ch}");
+        let files = [("a.tex", importing.as_str()), ("b.tex", paper_text.as_str()), files[2], files[3]];
+        let (after, told) = after_move(&files, ("shared", "common"));
+        assert_eq!(after["common/ch.tex"], "\\input{common/detail}\n");
+        assert_eq!(told, Vec::<String>::new());
+    }
+
+    /// `\import{dir}{sub/file}`: `dir` stays the folder the names inside start from.
+    #[test]
+    fn an_import_keeps_its_folder_half() {
+        for (reads, step, expected) in [
+            ("\\import{shared/}{sub/ch}", ("shared", "common"), "\\import{common/}{sub/ch}"),
+            ("\\import{shared/}{sub/ch}", ("shared/sub", "shared/new"), "\\import{shared/}{new/ch}"),
+            ("\\import{}{shared/sub/ch}", ("shared", "common"), "\\import{}{common/sub/ch}"),
+        ] {
+            let main = paper("import", reads);
+            let files = [("main.tex", main.as_str()), ("shared/sub/ch.tex", "\\input{near}\n"), ("shared/near.tex", "x"), ("near.tex", "x")];
+            let (after, told) = after_move(&files, step);
+            assert_eq!(after["main.tex"], paper("import", expected));
+            assert!(told.is_empty() && after.values().filter(|text| *text == "\\input{near}\n").count() == 1, "{expected}");
+        }
     }
 }
