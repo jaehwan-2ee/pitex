@@ -492,7 +492,10 @@ public enum SubmissionBundle {
     /// `text` with inline literal command arguments and verbatim/comment
     /// environment blocks blanked to spaces, preserving line breaks and UTF-8 /
     /// UTF-16 offsets so no command shown there names a file or alters groups.
-    public static func blankingLiteralsAndVerbatim(_ text: String, verbatimEnvironments: Set<String> = []) -> String {
+    /// `body` gets the UTF-8 range each such environment prints, with its options.
+    public static func blankingLiteralsAndVerbatim(
+        _ text: String, verbatimEnvironments: Set<String> = [], body: ((_ environment: String, Range<Int>) -> Void)? = nil
+    ) -> String {
         var bytes = Array(text.utf8)
         let n = bytes.count
         var declared = verbatimEnvironments
@@ -546,7 +549,9 @@ public enum SubmissionBundle {
                 let nameRange = (p + 1)..<nameEnd
                 if let (env, nextPos) = matchEnv(at: p, keyword: beginBytes, limit: contentEnd),
                    verbatimEnvs.contains(env) || declared.contains(env) {
-                    i = TeXSourceScan.verbatimEnd(bytes, name: env, from: nextPos)?.upperBound ?? n
+                    let end = TeXSourceScan.verbatimEnd(bytes, name: env, from: nextPos) ?? n..<n
+                    body?(env, nextPos..<end.lowerBound)
+                    i = end.upperBound
                     blank(p..<i)
                     continue lines
                 }
@@ -703,6 +708,123 @@ public enum SubmissionBundle {
         return end
     }
 
+    /// tcolorbox's own listing environments: they typeset their body too.
+    public static let tcolorboxExamples = ["tcblisting": true, "tcblisting*": true]
+
+    /// The tcolorbox listings that `text`, without comments and printed text,
+    /// declares, and whether each runs its body: tcolorbox does unless the
+    /// options say `listing only`.
+    /// shortcut: a style or `\tcbset` that says it is not followed, so such a body still names files.
+    public static func declaredExamples(in text: String) -> [String: Bool] {
+        let bytes = Array(text.utf8)
+        var found: [String: Bool] = [:]
+        for match in exampleDeclarationRegex?.matches(in: text, range: NSRange(location: 0, length: text.utf16.count)) ?? [] {
+            guard let word = Range(match.range(at: 1), in: text) else { continue }
+            let start = text.utf8.distance(from: text.startIndex, to: word.lowerBound)
+            let end = text.utf8.distance(from: text.startIndex, to: word.upperBound)
+            guard let name = TeXSourceScan.verbatimDeclaration(bytes, name: start..<end).first else { continue }
+            var at = end
+            if let options = optionGroup(bytes, from: at), bytes[options.lowerBound - 1] == 0x5B { at = options.upperBound + 1 }
+            guard let nameGroup = bracedGroup(bytes, from: at) else { continue }
+            found[name] = (runsExample(bytes, optionsFrom: nameGroup.upperBound + 1) ?? true) || found[name] == true
+        }
+        return found
+    }
+
+    /// The bodies in `text` that the listings of `examples` also run, each
+    /// apart: one that only prints after all, by a style, hides nothing of another.
+    public static func exampleBodies(in text: String, verbatimEnvironments: Set<String>, examples: [String: Bool]) -> [String] {
+        guard examples.keys.contains(where: text.contains) else { return [] }
+        let bytes = Array(text.utf8)
+        var bodies: [String] = []
+        _ = blankingLiteralsAndVerbatim(text, verbatimEnvironments: verbatimEnvironments) { environment, range in
+            guard let runs = examples[environment], runsExample(bytes, optionsFrom: range.lowerBound) ?? runs else { return }
+            bodies.append(String(decoding: bytes[range], as: UTF8.self))
+        }
+        return bodies
+    }
+
+    private static let exampleDeclarationRegex = try? NSRegularExpression(
+        pattern: #"\\((?:re)?newtcblisting|(?:New|Renew|Provide|Declare)TCBListing)(?![A-Za-z])"#
+    )
+    private static let exampleModeRegex = try? NSRegularExpression(
+        pattern: #"(?:^|,)\s*(?:(listing\s+only)|text\s+only|(?:listing|text)\s+(?:and|side|outside|above\*?)\s+(?:listing|text))\s*(?=,|$)"#
+    )
+
+    /// Whether the options in the groups at `start` make tcolorbox run the
+    /// listing's body, or nil when they do not say. A brace group in them is a value.
+    private static func runsExample(_ code: [UInt8], optionsFrom start: Int) -> Bool? {
+        var at = start
+        var runs: Bool?
+        while let options = optionGroup(code, from: at) {
+            var depth = 0
+            let keys = String(decoding: code[options].filter { byte in
+                if byte == 0x7B { depth += 1 } else if byte == 0x7D { depth -= 1; return false }
+                return depth == 0
+            }, as: UTF8.self)
+            for mode in exampleModeRegex?.matches(in: keys, range: NSRange(location: 0, length: keys.utf16.count)) ?? [] {
+                runs = mode.range(at: 1).location == NSNotFound || runs == true
+            }
+            at = options.upperBound + 1
+        }
+        return runs
+    }
+
+    /// What the `{…}` or `[…]` after `start` holds. A `]` in braces ends no option.
+    private static func optionGroup(_ code: [UInt8], from start: Int) -> Range<Int>? {
+        if let group = bracedGroup(code, from: start) { return group }
+        var open = start
+        while open < code.count, code[open] == 0x20 || code[open] == 0x09 { open += 1 }
+        guard open < code.count, code[open] == 0x5B else { return nil } // '['
+        return optionEnd(code, from: open).map { open + 1..<$0 }
+    }
+
+    /// The first `]` after the `[` at `open` that is outside braces.
+    private static func optionEnd(_ code: [UInt8], from open: Int) -> Int? {
+        var depth = 0
+        var at = open + 1
+        while at < code.count {
+            switch code[at] {
+            case 0x5C: at += 1 // '\'
+            case 0x7B: depth += 1
+            case 0x7D: // '}'
+                depth -= 1
+                if depth < 0 { return nil }
+            case 0x5D where depth == 0: return at
+            default: break
+            }
+            at += 1
+        }
+        return nil
+    }
+
+    private static let optionedCommandRegex = try? NSRegularExpression(
+        pattern: #"\\(?:lstinputlisting|(?:verbatim|[BL]?Verbatim)[iI]nput|inputminted|loadglsentries|pgfplotstable(?:typeset|read)|csv(?:autotabular|reader)|DTLload(?:raw)?db|usepackage|RequirePackage(?:WithOptions)?|documentclass|LoadClass(?:WithOptions)?)\*?\s*\["#
+    )
+
+    /// `text` with the brackets and escaped characters blanked inside the
+    /// `[options]` of the commands `references` reads, so that its patterns
+    /// see where the options really end (R18M-07): `[caption={array[i]}]`.
+    private static func blankingOptionBrackets(_ text: String) -> String {
+        var bytes = Array(text.utf8)
+        for match in optionedCommandRegex?.matches(in: text, range: NSRange(location: 0, length: text.utf16.count)) ?? [] {
+            guard let range = Range(match.range, in: text) else { continue }
+            let open = text.utf8.distance(from: text.startIndex, to: range.upperBound) - 1
+            guard let end = optionEnd(bytes, from: open) else { continue }
+            var at = open + 1
+            while at < end {
+                if bytes[at] == 0x5C, at + 1 < end, [0x5B, 0x5C, 0x5D, 0x7B, 0x7D].contains(bytes[at + 1]) {
+                    (bytes[at], bytes[at + 1]) = (0x20, 0x20)
+                    at += 1
+                } else if bytes[at] == 0x5B || bytes[at] == 0x5D {
+                    bytes[at] = 0x20
+                }
+                at += 1
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
     /// `text` with the printed text of inline literal commands blanked, so
     /// a command shown there names no file. Lengths and line breaks stay.
     static func blankingLiterals(_ text: String) -> String {
@@ -790,7 +912,7 @@ public enum SubmissionBundle {
     private static let dataRegexes = [
         #"\\(?:pgfplotstable(?:typeset|read)|csv(?:autotabular|reader))\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#,
         addplot + #"(?:table|file)"# + plotOptions + #"\s*(?:from\s*)?\{([^{}\\\r\n]+)\}"#,
-        #"\\DTLload(?:raw)?db"# + plotOptions + #"\s*\{[^{}]*\}\s*\{([^{}]+)\}"#,
+        #"\\DTLload(?:raw)?db(?:\s*\[[^\]]*\])?\s*\{[^{}]*\}\s*\{([^{}]+)\}"#,
     ].map { try? NSRegularExpression(pattern: $0) }
 
     /// The imports, the `.sty`/`.cls`/`.bst` names, the literal names a
@@ -801,11 +923,11 @@ public enum SubmissionBundle {
         listings: [String], glossaries: [String], data: [String]
     ) {
         // A list may break its lines with `%`, which `stripComments` keeps.
-        let stripped = blankingLiteralsAndVerbatim(
+        let stripped = blankingOptionBrackets(blankingLiteralsAndVerbatim(
             stripComments(source, verbatimEnvironments: verbatimEnvironments),
             verbatimEnvironments: verbatimEnvironments
         )
-            .replacingOccurrences(of: "%\r\n", with: "\n").replacingOccurrences(of: "%\n", with: "\n")
+            .replacingOccurrences(of: "%\r\n", with: "\n").replacingOccurrences(of: "%\n", with: "\n"))
         let text = stripped as NSString
         let full = NSRange(location: 0, length: text.length)
         func group(_ match: NSTextCheckingResult, _ index: Int) -> String {
@@ -1575,7 +1697,7 @@ public enum SubmissionBundle {
     private static func includesAny(_ text: String, sources: Set<String>) -> Bool {
         let pattern = #"\\(?:(?:sub)?(?:import|includefrom|inputfrom)\*?\s*\{[^}]*\}|loadglsentries(?:\s*\[[^\]]*\])?|(?:input|include|subfile|InputIfFileExists|IfFileExists)\b)\s*(?:\{([^}]*)\}|([^\s{}%\\]+))"#
         guard let directive = try? NSRegularExpression(pattern: pattern) else { return true }
-        let stripped = stripComments(text) as NSString
+        let stripped = blankingOptionBrackets(stripComments(text)) as NSString
         return directive.matches(in: stripped as String, range: NSRange(location: 0, length: stripped.length)).contains { match in
             let range = match.range(at: 1).location == NSNotFound ? match.range(at: 2) : match.range(at: 1)
             let target = stripped.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)

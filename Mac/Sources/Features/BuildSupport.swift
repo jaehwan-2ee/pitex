@@ -459,9 +459,10 @@ struct TeXProjectResolver {
         // import package puts the import path first, then the importing
         // file's directories, so `directories[0]` is the path `\subimport`
         // extends.
-        var queue = [(file: main, directories: [base])]
+        // `example` is the text of a listing in the file that the build also runs.
+        var queue: [(file: URL, directories: [URL], example: String?)] = [(main, [base], nil)]
         var seen: Set<Visit> = [Visit(file: main, path: base)]
-        var sources: [(file: URL, directories: [URL], info: FileInfo?)] = []
+        var sources: [(file: URL, directories: [URL], info: FileInfo?, isExample: Bool)] = []
         var bibStyles: [URL] = []
         var tested: [URL] = []
         var listings: [URL] = []
@@ -483,13 +484,15 @@ struct TeXProjectResolver {
         // not tell, any of them may be the one set last.
         var graphicsPaths: [[String]] = [[]]
         var declaredVerbatim = Set<String>()
+        // R18M-07: the listings among them that may also run their body.
+        var examples = SubmissionBundle.tcolorboxExamples
         // A source may make a file, or name more folders, for `\IfFileExists`.
         var makesFiles = false
         let rootPath = root.path == "/" ? "/" : root.path + "/"
 
         for _ in 0..<4 {
             seen = [Visit(file: main, path: base)]
-            queue = [(main, [base])]
+            queue = [(main, [base], nil)]
             sources = []
             bibStyles = []
             tested = []
@@ -498,38 +501,43 @@ struct TeXProjectResolver {
             graphicsPaths = [[]]
             var nextDeclaredVerbatim = declaredVerbatim
             let knewFiles = makesFiles
+            let knewExamples = examples
             var cursor = 0
 
             while cursor < queue.count {
-                let (file, directories) = queue[cursor]
+                let (file, directories, example) = queue[cursor]
                 cursor += 1
                 // The folder the file really lies in: a linked folder cannot nest names without end.
                 let lookup = directories + [canonical(file).deletingLastPathComponent()]
-                let original = sourceInfo(file)
+                let original = example == nil ? sourceInfo(file) : Self.parseFileInfo(file: file, text: example ?? "")
                 // Blank custom verbatim blocks before computing inactiveBranches
                 // so `\iffalse` inside custom verbatim never drops active chapters,
                 // and links inside custom verbatim never trigger missing warnings.
+                var code = original?.snapshot.source ?? ""
                 let baseText: String
                 let baseInfo: FileInfo?
-                if let snapshot = original?.snapshot, !declaredVerbatim.isEmpty {
-                    let blanked = SubmissionBundle.blankingLiteralsAndVerbatim(
-                        SubmissionBundle.stripComments(snapshot.source, verbatimEnvironments: declaredVerbatim),
-                        verbatimEnvironments: declaredVerbatim
-                    )
+                if original != nil, !declaredVerbatim.isEmpty {
+                    code = SubmissionBundle.stripComments(code, verbatimEnvironments: declaredVerbatim)
+                    let blanked = SubmissionBundle.blankingLiteralsAndVerbatim(code, verbatimEnvironments: declaredVerbatim)
                     baseText = blanked
                     baseInfo = Self.parseFileInfo(file: file, text: blanked, verbatimEnvironments: declaredVerbatim)
                 } else {
-                    baseText = original?.snapshot.source ?? ""
+                    baseText = code
                     baseInfo = original
                 }
                 if let source = original?.snapshot.source, SubmissionBundle.mayMakeTestedFiles(source) { makesFiles = true }
                 var parsed = baseInfo
                 if let snapshot = baseInfo?.snapshot {
                     var bytes = Array(baseText.utf8)
-                    for range in snapshot.inactiveBranches.reversed() { bytes.removeSubrange(range) }
+                    // The same offsets, with the bodies of the listings.
+                    var printed = Array(code.utf8)
+                    for range in snapshot.inactiveBranches.reversed() {
+                        bytes.removeSubrange(range)
+                        printed.removeSubrange(range)
+                    }
                     // R18M-05: nor does what TeX never reads name a file.
                     let unread = SubmissionBundle.unreadRanges(
-                        in: String(decoding: bytes, as: UTF8.self), isMain: file == main, verbatimEnvironments: declaredVerbatim
+                        in: String(decoding: bytes, as: UTF8.self), isMain: file == main && example == nil, verbatimEnvironments: declaredVerbatim
                     ) { name in
                         // The build makes the files of its own name.
                         guard ((name as NSString).lastPathComponent as NSString).deletingPathExtension != jobName else { return .unknown }
@@ -542,25 +550,30 @@ struct TeXProjectResolver {
                               namedTarget(name, ext: "tex", in: lookup) == nil else { return .unknown }
                         return .absent
                     }
-                    for range in unread.reversed() { bytes.removeSubrange(range) }
+                    for range in unread.reversed() {
+                        bytes.removeSubrange(range)
+                        printed.removeSubrange(range)
+                    }
+                    for body in SubmissionBundle.exampleBodies(
+                        in: String(decoding: printed, as: UTF8.self), verbatimEnvironments: declaredVerbatim, examples: examples
+                    ) { queue.append((file, directories, body)) }
                     if !snapshot.inactiveBranches.isEmpty || !unread.isEmpty {
                         parsed = Self.parseFileInfo(file: file, text: String(decoding: bytes, as: UTF8.self), verbatimEnvironments: declaredVerbatim)
                     }
                 }
-                sources.append((file, lookup, parsed))
+                sources.append((file, lookup, parsed, example != nil))
                 guard let info = parsed else { continue }
-                let declaredInFile = SubmissionBundle.declaredVerbatimEnvironments(
-                    in: SubmissionBundle.blankingLiteralsAndVerbatim(
-                        SubmissionBundle.stripComments(info.snapshot.source, verbatimEnvironments: declaredVerbatim),
-                        verbatimEnvironments: declaredVerbatim
-                    )
+                let declarations = SubmissionBundle.blankingLiteralsAndVerbatim(
+                    SubmissionBundle.stripComments(info.snapshot.source, verbatimEnvironments: declaredVerbatim),
+                    verbatimEnvironments: declaredVerbatim
                 )
-                nextDeclaredVerbatim.formUnion(declaredInFile)
+                nextDeclaredVerbatim.formUnion(SubmissionBundle.declaredVerbatimEnvironments(in: declarations))
+                examples.merge(SubmissionBundle.declaredExamples(in: declarations)) { $0 || $1 }
                 for gp in info.graphicsPaths where !graphicsPaths.contains(gp) {
                     graphicsPaths.append(gp)
                 }
                 func push(_ target: URL, _ directories: [URL]) {
-                    if seen.insert(Visit(file: target, path: directories[0])).inserted { queue.append((target, directories)) }
+                    if seen.insert(Visit(file: target, path: directories[0])).inserted { queue.append((target, directories, nil)) }
                 }
                 // The text just parsed: the file may have changed on disk since.
                 let references = SubmissionBundle.references(in: info.snapshot.source, verbatimEnvironments: declaredVerbatim)
@@ -621,7 +634,7 @@ struct TeXProjectResolver {
                 }
             }
 
-            if nextDeclaredVerbatim.isSubset(of: declaredVerbatim), makesFiles == knewFiles {
+            if nextDeclaredVerbatim.isSubset(of: declaredVerbatim), makesFiles == knewFiles, examples == knewExamples {
                 break
             }
             declaredVerbatim = nextDeclaredVerbatim
@@ -672,7 +685,7 @@ struct TeXProjectResolver {
             }
         }
 
-        for (file, directories, parsed) in sources {
+        for (file, directories, parsed, isExample) in sources {
             guard let info = parsed else { continue }
             for link in info.rawLinks where link.ext != "tex" {
                 if let target = namedTarget(link.name, ext: link.ext, in: [base, canonical(file).deletingLastPathComponent()]) {
@@ -685,7 +698,7 @@ struct TeXProjectResolver {
                 let lists: [[String]] = switch graphic.graphicsPath {
                 case let .declared(list): [list]
                 // TeX reads the main file first, with no list set.
-                case .inherited where file == main: [[]]
+                case .inherited where file == main && !isExample: [[]]
                 case .inherited, .unknown: graphicsPaths
                 }
                 let targets = graphicFiles(graphic.name, base: base, graphicsPaths: lists, directories: directories)

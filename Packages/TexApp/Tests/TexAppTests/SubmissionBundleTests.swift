@@ -1850,4 +1850,62 @@ final class SubmissionBundleTests: XCTestCase {
         }
         XCTAssertFalse(SubmissionBundle.mayMakeTestedFiles(paper("\\input{a}")))
     }
+
+    /// R18M-07: a `]` in braces, or an escaped brace, ends no option.
+    func testReferencesReadOptionsUpToTheirOwnBracket() throws {
+        for options in ["caption={Interval [0, 1]}", "language={[LaTeX]TeX}", "caption={\\texttt{\\textbf{a [x]}}}", "caption={50\\% \\{x]\\}}",
+                        "caption={a\\\\]}", "x={\n a[1] % note ]\n},\n y", "plain", ""] {
+            func names(_ source: String) -> ([String], [String], [String], [String]) {
+                let refs = SubmissionBundle.references(in: source + "\nText [a]{b} \\item[c]{d}\n")
+                return (refs.listings, refs.glossaries, refs.data, refs.styles.map(\.name))
+            }
+            for command in ["\\lstinputlisting", "\\VerbatimInput", "\\BVerbatimInput*", "\\verbatiminput", "\\inputminted"] {
+                let file = command == "\\inputminted" ? "{python}{f.txt}" : "{f.txt}"
+                XCTAssertTrue(names("\(command)[\(options)]\(file)") == (["f.txt"], [], [], []), "\(command)[\(options)]")
+            }
+            XCTAssertTrue(names("\\loadglsentries[\(options)]{f}") == ([], ["f"], [], []), options)
+            for command in ["\\pgfplotstabletypeset", "\\csvreader", "\\csvautotabular*", "\\DTLloaddb"] {
+                let file = command == "\\DTLloaddb" ? "{db}{f.txt}" : "{f.txt}"
+                XCTAssertTrue(names("\(command)[\(options)]\(file)") == ([], [], ["f.txt"], []), "\(command)[\(options)]")
+            }
+            XCTAssertTrue(names("\\usepackage[\(options)]{f}") == ([], [], [], ["f"]), options)
+            // latexpand leaves the command, so its file must stay in the bundle.
+            let root = try project([("main.tex", "\\loadglsentries[\(options)]{terms}\n"), ("terms.tex", "x\n")])
+            let files = ["main.tex", "terms.tex"].map { root.appendingPathComponent($0) }
+            XCTAssertNil(SubmissionBundle.flatten(root: root, main: files[0], files: files, bbl: nil, path: try fakeLatexpand("cat \"$3\"", in: root)), options)
+        }
+    }
+
+    /// R18M-07: a tcolorbox listing also runs its body unless it says `listing only`;
+    /// the scanners still take that body for printed text.
+    func testExampleBodiesAreThoseTcolorboxRuns() {
+        let declarations: [(String, [String: Bool])] = [
+            ("\\newtcblisting{ex}{}", ["ex": true]),
+            ("\\newtcblisting{ex}{colback=red}", ["ex": true]),
+            ("\\newtcblisting[auto counter]{ex}[2][]{title={#2},listing only,#1}", ["ex": false]),
+            ("\\DeclareTCBListing{ex}{ O{} m }{listing only}", ["ex": false]),
+            ("\\NewTCBListing{ex}{ O{} m }{\n  title={A listing only #2}, #1}", ["ex": true]),
+            ("\\renewtcblisting{ex}{listing only, listing side text}", ["ex": true]),
+            ("\\newtcblisting{ex}{every box/.style={listing only}}", ["ex": true]),
+            ("\\lstnewenvironment{ex}{}{}", [:]), ("\\newtcolorbox{ex}{}", [:]),
+        ]
+        for (source, expected) in declarations {
+            XCTAssertEqual(SubmissionBundle.declaredExamples(in: source + "\n"), expected, source)
+        }
+
+        let examples = SubmissionBundle.tcolorboxExamples.merging(["ex": true, "only": false]) { $1 }
+        func bodies(_ source: String) -> [String] {
+            SubmissionBundle.exampleBodies(in: source, verbatimEnvironments: ["ex", "only", "code"], examples: examples)
+        }
+        XCTAssertEqual(bodies("é\\begin{tcblisting}{}\n\\input{a}\n\\end{tcblisting}\n\\begin{ex}\n\\input{b}\n\\end{ex}\n"),
+                       ["{}\n\\input{a}\n", "\n\\input{b}\n"])
+        XCTAssertEqual(bodies("\\begin{only}[listing and text]\n\\input{a}\n\\end{only}\n"), ["[listing and text]\n\\input{a}\n"])
+        for source in ["\\begin{tcblisting}{listing only}\n\\input{a}\n\\end{tcblisting}\n", "\\begin{only}\n\\input{a}\n\\end{only}\n",
+                       "\\begin{code}\n\\begin{ex}\n\\input{a}\n\\end{ex}\n\\end{code}\n", "% \\begin{ex}\n", "\\verb|\\begin{ex}|\n", "\\input{ex}\n"] {
+            XCTAssertEqual(bodies(source), [], source)
+        }
+        let listing = "\\begin{tcblisting}{}\n\\lstinputlisting{a} % b\n\\end{tcblisting}\n"
+        XCTAssertEqual(SubmissionBundle.references(in: listing).listings, [])
+        XCTAssertEqual(SubmissionBundle.stripComments(listing), listing)
+    }
 }
