@@ -4436,7 +4436,11 @@ impl AgentCoordinator {
         // backend already ended the turn or its `agent_end` was lost.
         self.is_running = false;
         self.note_turn_duration();
+        // The message still ends later, with the text already shown: its row stays the open one
+        // until then, or that end would add the answer a second time.
+        let open_answer = (self.assistant_entry_index, self.text_content_index);
         self.finalize_entries();
+        (self.assistant_entry_index, self.text_content_index) = open_answer;
         if std::mem::take(&mut self.pending_restart) {
             self.restart();
             return;
@@ -8908,6 +8912,54 @@ mod session_history_tests {
         agent.handle(&event(json!({"type": "message_start", "message": {"role": "assistant"}})));
         agent.handle(&event(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Only end"}]}})));
         assert_eq!(agent.transcript.last().unwrap().text, "Only end");
+    }
+
+    #[test]
+    fn a_stopped_answer_is_shown_once() {
+        let end = |text: &str| event(json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "error",
+            "content": [{"type": "text", "text": text}], "errorMessage": "Claude Code stopped before finishing."}}));
+        let answers = |agent: &AgentCoordinator| -> Vec<String> {
+            agent.transcript.iter().filter(|e| e.role == TranscriptRole::Assistant).map(|e| e.text.clone()).collect()
+        };
+        let mut agent = queue_agent(false);
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.handle(&event(json!({"type": "message_start", "message": {"role": "assistant"}})));
+        agent.handle(&delta("thinking_start", 0, ""));
+        agent.handle(&delta("text_start", 1, ""));
+        agent.handle(&delta("text_delta", 1, "Partial"));
+        agent.stop();
+        assert!(!agent.is_running && agent.queue.paused);
+        assert!(agent.transcript.iter().all(|e| e.status == TranscriptStatus::Done), "nothing is left streaming");
+        // What was on its way when Stop was pressed belongs to the same row.
+        agent.handle(&delta("text_delta", 1, " answer"));
+        agent.handle(&end("Partial answer"));
+        assert_eq!(answers(&agent), ["Partial answer"]);
+        agent.handle(&event(json!({"type": "turn_end"})));
+        agent.handle(&event(json!({"type": "agent_end", "outcome": "canceled"})));
+
+        // The next message is another one, also with the same text and none of it streamed.
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.handle(&event(json!({"type": "message_start", "message": {"role": "assistant"}})));
+        agent.handle(&end("Partial answer"));
+        assert_eq!(answers(&agent), ["Partial answer", "Partial answer"]);
+
+        // Neither the end of the stopped message nor of its turn came.
+        agent.handle(&event(json!({"type": "message_start", "message": {"role": "assistant"}})));
+        agent.handle(&delta("text_start", 0, ""));
+        agent.handle(&delta("text_delta", 0, "Cut"));
+        agent.is_running = true;
+        agent.stop();
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.handle(&event(json!({"type": "message_start", "message": {"role": "assistant"}})));
+        agent.handle(&end("Next"));
+        assert_eq!(answers(&agent)[2..], ["Cut", "Next"]);
+
+        // Stopped before any text came: the end still brings it.
+        agent.handle(&event(json!({"type": "message_start", "message": {"role": "assistant"}})));
+        agent.is_running = true;
+        agent.stop();
+        agent.handle(&end("Late"));
+        assert_eq!(answers(&agent)[2..], ["Cut", "Next", "Late"]);
     }
 
     #[test]
