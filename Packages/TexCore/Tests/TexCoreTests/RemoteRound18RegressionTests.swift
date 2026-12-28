@@ -171,6 +171,7 @@ final class RemoteRound18RegressionTests: XCTestCase {
         for editedHere in [false, true] {
             let fixture = try Fixture(foldsCase: true)
             defer { fixture.cleanup() }
+            try XCTSkipIf(try fixture.merges("Main.pdf", "main.pdf"), "this volume holds both spellings as one")
             try fixture.put("source", "main.tex", in: fixture.remote)
             _ = try await fixture.sync.pull()
             for name in ["main.pdf", "main.log"] { try fixture.put("old", name, in: fixture.remote) }
@@ -179,10 +180,7 @@ final class RemoteRound18RegressionTests: XCTestCase {
             for name in ["Main.pdf", "Main.log"] { try fixture.put("new", name, in: fixture.remote) }
             if editedHere {
                 try fixture.put("mine", "main.pdf", in: fixture.mirror.root)
-                do {
-                    _ = try await fixture.sync.fetch(["Main.pdf", "Main.log"])
-                    XCTFail("fetch must keep the file changed here")
-                } catch {}
+                await assertClash(["Main.pdf", "Main.log"], fixture)
                 XCTAssertEqual(text("main.pdf", in: fixture.mirror.root), "mine")
                 continue
             }
