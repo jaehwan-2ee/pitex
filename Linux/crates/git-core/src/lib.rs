@@ -99,6 +99,9 @@ pub struct GitStatus {
     pub hidden: usize,
     /// The part of `hidden` with a staged change.
     pub hidden_staged: usize,
+    /// `MERGE_HEAD` exists. Porcelain output does not say so: whoever reads
+    /// the `CommitGuardState` sets it.
+    pub merging: bool,
 }
 
 /// A changed path inside one commit (`git show --name-status`).
@@ -718,6 +721,19 @@ impl GitStatus {
         })
     }
 
+    /// A merge resolved to our side: no conflict and nothing staged are left,
+    /// and only its commit is missing. Worktree edits are not part of it.
+    pub fn concludes_merge(&self) -> bool {
+        self.merging
+            && !self.has_committable_staged_changes()
+            && !self.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted)
+    }
+
+    /// Commit records the index alone instead of `commit -a`.
+    pub fn commits_index_only(&self) -> bool {
+        self.has_committable_staged_changes() || self.concludes_merge()
+    }
+
     /// Something the Commit button can commit: staged changes that survive
     /// untracking `.pitex-live`, or tracked unstaged changes it commits with
     /// `commit -a` when nothing else is staged. Not while a file is unmerged:
@@ -725,7 +741,7 @@ impl GitStatus {
     /// Hidden entries the Commit button would commit: the staged ones, or
     /// with nothing visible staged (`commit -a`), every tracked one.
     pub fn hidden_in_commit(&self) -> usize {
-        if self.has_committable_staged_changes() {
+        if self.commits_index_only() {
             self.hidden_staged
         } else {
             self.hidden
@@ -735,7 +751,7 @@ impl GitStatus {
     pub fn has_committable_changes(&self) -> bool {
         // Hidden entries keep Commit enabled so it can say why it refuses.
         self.hidden > 0
-            || self.has_committable_staged_changes()
+            || self.commits_index_only()
             || (self.unstaged.iter().any(|c| c.kind != GitChangeKind::Untracked)
                 && !self.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted))
     }
@@ -748,7 +764,7 @@ impl GitStatus {
 /// every commit untracks them first, unless a merge left them in conflict.
 pub fn commit_scope_changed(shown: &GitStatus, now: &GitStatus) -> bool {
     fn scope(status: &GitStatus) -> Vec<&GitChange> {
-        let staged = status.has_committable_staged_changes();
+        let staged = status.commits_index_only();
         let rows = if staged { &status.staged } else { &status.unstaged };
         let counts = |c: &&GitChange| match c.kind {
             GitChangeKind::Untracked => false,
@@ -759,7 +775,7 @@ pub fn commit_scope_changed(shown: &GitStatus, now: &GitStatus) -> bool {
     }
     shown.branch != now.branch
         || shown.head_oid != now.head_oid
-        || shown.has_committable_staged_changes() != now.has_committable_staged_changes()
+        || shown.commits_index_only() != now.commits_index_only()
         || scope(shown) != scope(now)
 }
 
@@ -878,9 +894,9 @@ pub fn commit_index_stage_args(status: &GitStatus) -> Option<Vec<Vec<String>>> {
 }
 
 /// Worktree files whose current bytes `commit -am` will stage and commit.
-/// Empty when staged changes exist (`commit -m` commits the index only).
+/// Empty when `commit -m` commits the index only.
 pub fn commit_worktree_files(status: &GitStatus) -> Vec<String> {
-    if status.has_committable_staged_changes() {
+    if status.commits_index_only() {
         return Vec::new();
     }
     let mut files: Vec<String> = status
@@ -953,7 +969,7 @@ pub fn commit_steps(status: &GitStatus, message: &str) -> Option<Vec<Vec<String>
     }
     Some(vec![
         untrack_live_output_args().map(String::from).to_vec(),
-        commit_args(message, !status.has_committable_staged_changes()),
+        commit_args(message, !status.commits_index_only()),
     ])
 }
 pub fn fetch_args() -> [&'static str; 3] {
@@ -1947,6 +1963,7 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
         unstaged,
         hidden,
         hidden_staged,
+        merging: false,
     }
 }
 
@@ -2498,6 +2515,7 @@ mod tests {
         let status = |staged: Vec<GitChange>, unstaged: Vec<GitChange>| GitStatus {
             hidden: 0,
             hidden_staged: 0,
+            merging: false,
             root: "/p".into(),
             repo_name: "p".into(),
             branch: "main".into(),
@@ -3196,6 +3214,7 @@ mod tests {
         let status = |staged: Vec<GitChange>, unstaged: Vec<GitChange>| GitStatus {
             hidden: 0,
             hidden_staged: 0,
+            merging: false,
             root: "/p".into(),
             repo_name: "p".into(),
             branch: "main".into(),
@@ -3807,6 +3826,59 @@ mod tests {
         assert_eq!(orphan_head, None);
         assert_eq!(orphan_state.symbolic_head.as_deref(), Some("refs/heads/orphan"));
         assert!(!orphan_state.detached_head);
+    }
+
+    /// A merge resolved to our side has no changed row left, but still needs
+    /// its commit. Unrelated edits stay out of it.
+    #[test]
+    fn a_merge_resolved_to_our_side_is_committed_from_the_index() {
+        let repo = TempRepo::new("merge-ours");
+        repo.write("main.tex", "base\n");
+        repo.write("notes.tex", "notes\n");
+        repo.git(&[], &["add", "."]);
+        repo.git(&[], &["commit", "-qm", "base"]);
+        repo.git(&[], &["switch", "-qc", "theirs"]);
+        repo.write("main.tex", "theirs\n");
+        repo.git(&[], &["commit", "-qam", "theirs"]);
+        repo.git(&[], &["switch", "-q", "main"]);
+        repo.write("main.tex", "ours\n");
+        repo.git(&[], &["commit", "-qam", "ours"]);
+        repo.git(&[], &["merge", "theirs"]);
+        let merging = || GitStatus { merging: true, ..parse_status(repo.git(&[], &status_args()), "") };
+        assert_eq!(commit_steps(&merging(), "merge"), None, "main.tex is still in conflict");
+        repo.git(&[], &checkout_ours_args("main.tex"));
+        repo.git(&[], &stage_tracked_args("main.tex"));
+        let shown = merging();
+        assert!(shown.staged.is_empty() && shown.unstaged.is_empty() && shown.has_committable_changes());
+        // The same rows without a merge have nothing to commit.
+        assert_eq!(commit_steps(&GitStatus { merging: false, ..shown.clone() }, "merge"), None);
+        repo.write("notes.tex", "unrelated edit\n");
+        let edited = merging();
+        assert!(!commit_scope_changed(&shown, &edited), "an unstaged edit does not go in");
+        assert!(commit_worktree_files(&edited).is_empty());
+        let steps = commit_steps(&edited, "merge").unwrap();
+        assert_eq!(steps[1], commit_args("merge", false));
+        assert_eq!(commit_steps(&GitStatus { merging: false, ..edited }, "x").unwrap()[1], commit_args("x", true));
+        for step in &steps {
+            repo.git(&[], step);
+        }
+        assert_eq!(repo.git(&[], &["log", "-1", "--format=%P"]).split_whitespace().count(), 2);
+        assert_eq!(repo.git(&[], &["show", "HEAD:notes.tex"]), "notes\n");
+        assert_eq!(repo.git(&[], &["status", "--porcelain"]), " M notes.tex\n");
+    }
+
+    #[test]
+    fn a_merge_keeps_the_hidden_and_conflict_checks() {
+        let merging = |raw: &[u8]| GitStatus { merging: true, ..parse_status(raw, "/r") };
+        // A hidden unstaged edit stays out of the index-only commit; a hidden
+        // staged or conflicted entry does not.
+        assert!(commit_steps(&merging(b" M b\xFF.tex\0"), "m").is_some());
+        assert_eq!(commit_steps(&merging(b"M  b\xFF.tex\0"), "m"), None);
+        assert_eq!(commit_steps(&merging(b"UU b\xFF.tex\0"), "m"), None);
+        assert_eq!(commit_steps(&merging(b"UU a.tex\0 M b.tex\0"), "m"), None);
+        assert_eq!(commit_steps(&merging(b""), "  "), None);
+        assert!(commit_scope_changed(&merging(b""), &merging(b"M  a.tex\0")), "staged since");
+        assert!(commit_scope_changed(&merging(b""), &merging(b"UU a.tex\0")), "in conflict since");
     }
 
     #[test]

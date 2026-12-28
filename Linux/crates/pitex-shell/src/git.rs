@@ -1158,7 +1158,7 @@ fn compute_commit_content_fingerprint(
     if !status.has_committable_changes() || status.hidden_in_commit() > 0 {
         return Ok(None);
     }
-    if status.has_committable_staged_changes() {
+    if status.commits_index_only() {
         let mut outputs = Vec::new();
         if let Some(stage_commands) = git_core::commit_index_stage_args(status) {
             outputs.reserve(stage_commands.len());
@@ -1337,7 +1337,7 @@ fn read_commit_guard_state(
 fn commit_guard_state_from_remote_read(
     runner: &GitRunner,
     root: &str,
-    status: &git_core::GitStatus,
+    status: &mut git_core::GitStatus,
     status_raw: &[u8],
     remote_commit: RemoteCommitRead,
 ) -> Result<git_core::CommitGuardState, String> {
@@ -1345,13 +1345,14 @@ fn commit_guard_state_from_remote_read(
         return Err(remote_commit.commit_state.error_text());
     }
     let (head_oid, mut state) = git_core::parse_commit_state(&remote_commit.commit_state.text());
+    status.merging = state.merge_head.is_some();
     state.detached_head =
         git_core::is_detached_head_status(status_raw) || (state.symbolic_head.is_none() && head_oid.is_some());
     if !status.has_committable_changes() || status.hidden_in_commit() > 0 {
         state.content_fingerprint = None;
         return Ok(state);
     }
-    if status.has_committable_staged_changes() {
+    if status.commits_index_only() {
         if remote_commit.staged_index.code == 0 {
             let allowed = staged_path_set(status);
             state.content_fingerprint = Some(fingerprint_staged_index_bytes(
@@ -1408,6 +1409,9 @@ fn commit_guard_refusal(
         Err(error) => return Some(error),
     };
     let mut now = git_core::parse_status(&output.stdout, root);
+    // Read `now` as the kind of commit the button was pressed for; a merge
+    // that began or ended since is refused by its `merge_head` below.
+    now.merging = expected.merging;
     let hidden = now.hidden_in_commit();
     if hidden > 0 {
         return Some(format!(
@@ -1532,28 +1536,22 @@ fn read_git_for_request(
     let mut status = git_core::parse_status(&status_raw, &root);
     status.head_oid = refs_raw.lines().find_map(|line| line.strip_suffix(" HEAD")).map(str::to_owned);
     let commit_state = if let Some(remote_commit) = remote_commit {
-        commit_guard_state_from_remote_read(runner, &root, &status, &status_raw, remote_commit)?
-    } else if status.has_committable_changes() && status.hidden_in_commit() == 0 {
-        if !matches!(runner, GitRunner::Remote(_)) {
-            if let Some(mut state) =
-                read_local_commit_state(Path::new(&root), status.head_oid.as_deref(), &status_raw)
-            {
-                state.content_fingerprint =
-                    compute_commit_content_fingerprint(runner, &root, &status)?;
-                state
-            } else {
-                let (_, state) = read_commit_guard_state(runner, &root, &status, &status_raw)?;
-                state
-            }
-        } else {
-            let (_, state) = read_commit_guard_state(runner, &root, &status, &status_raw)?;
-            state
-        }
+        commit_guard_state_from_remote_read(runner, &root, &mut status, &status_raw, remote_commit)?
     } else {
-        git_core::CommitGuardState {
-            detached_head: git_core::is_detached_head_status(&status_raw),
-            ..Default::default()
-        }
+        // Read with no changed rows too: a merge resolved to our side has none.
+        let local = if runner.is_remote() {
+            None
+        } else {
+            read_local_commit_state(Path::new(&root), status.head_oid.as_deref(), &status_raw)
+        };
+        let mut state = match local {
+            Some(state) => state,
+            None => read_commit_guard_state(runner, &root, &status, &status_raw)?.1,
+        };
+        status.merging = state.merge_head.is_some();
+        // What Commit takes depends on `merging`, so this comes after it.
+        state.content_fingerprint = compute_commit_content_fingerprint(runner, &root, &status)?;
+        state
     };
     let mut cache = cache.lock().unwrap();
     cache.select(context, &root);
@@ -6834,6 +6832,70 @@ mod tests {
         project.commit("ours");
         run_git(&project.0, ["merge", "incoming"]).unwrap_err();
         project
+    }
+
+    fn commit_listed(project: &TestProject, status: Arc<git_core::GitStatus>) -> Option<String> {
+        let row = GitChange { path: String::new(), original_path: None, kind: GitChangeKind::Modified, staged: false };
+        act_on_row(project, (status, row), |model, _| {
+            model.git_commit_message = "merge".into();
+            model.git_commit();
+        })
+    }
+
+    #[test]
+    fn commit_concludes_a_merge_resolved_to_our_side() {
+        let project = conflicted_project(false);
+        let root = &project.0;
+        assert!(!listed_status(&project).has_committable_changes(), "a conflict is left");
+        assert_eq!(changes_row(&project, "main.tex", false, |model, change| model.git_resolve_conflict(change, true)), None);
+        let shown = listed_status(&project);
+        assert!(shown.staged.is_empty() && shown.unstaged.is_empty());
+        assert!(shown.concludes_merge() && shown.has_committable_changes());
+        #[cfg(unix)]
+        {
+            let (remote, mirror, _calls) = local_shell_remote(root, "");
+            let cache = Mutex::new(GitCache::default());
+            let device = collect_git(&mirror.root(), &remote, &context(&mirror.root()), &cache).unwrap().unwrap().status;
+            assert_eq!(*device, *shown);
+            let state = lookup_commit_guard_state(&device);
+            assert_eq!(state, lookup_commit_guard_state(&shown));
+            assert_eq!(commit_guard_refusal(&remote, &device.root, &device, state.as_ref()), None);
+            let _ = std::fs::remove_dir_all(root.with_extension("store"));
+        }
+        // An edit made after the list was shown is neither committed nor in the way.
+        std::fs::write(root.join("notes.tex"), "unrelated edit\n").unwrap();
+        assert_eq!(commit_listed(&project, shown.clone()), None);
+        assert_eq!(run_git(root, ["log", "-1", "--format=%P"]).unwrap().split_whitespace().count(), 2);
+        assert_eq!(run_git(root, ["show", "HEAD:notes.tex"]).unwrap(), "notes\n");
+        assert_eq!(run_git(root, ["status", "--porcelain"]).unwrap(), " M notes.tex\n");
+        // The merge is over: the old list may not start an ordinary commit.
+        assert!(commit_listed(&project, shown).unwrap().contains("changed after"));
+        assert!(!listed_status(&project).merging);
+    }
+
+    #[test]
+    fn commit_of_a_merge_refuses_a_merge_that_changed_since() {
+        let project = conflicted_project(false);
+        assert_eq!(changes_row(&project, "main.tex", false, |model, change| model.git_resolve_conflict(change, true)), None);
+        let shown = listed_status(&project);
+        std::fs::write(project.0.join("extra.tex"), "x\n").unwrap();
+        run_git(&project.0, ["add", "extra.tex"]).unwrap();
+        assert!(commit_listed(&project, shown.clone()).unwrap().contains("changed after"), "a file was staged since");
+        run_git(&project.0, ["rm", "-qf", "extra.tex"]).unwrap();
+        run_git(&project.0, ["merge", "--abort"]).unwrap();
+        std::fs::write(project.0.join("notes.tex"), "edit\n").unwrap();
+        assert!(commit_listed(&project, shown).unwrap().contains("changed after"), "the merge was given up");
+        assert_eq!(run_git(&project.0, ["log", "-1", "--format=%s"]).unwrap(), "ours\n");
+    }
+
+    #[test]
+    fn a_cherry_pick_with_nothing_left_stays_uncommittable() {
+        let project = conflicted_project(false);
+        run_git(&project.0, ["merge", "--abort"]).unwrap();
+        run_git(&project.0, ["cherry-pick", "incoming"]).unwrap_err();
+        assert_eq!(changes_row(&project, "main.tex", false, |model, change| model.git_resolve_conflict(change, true)), None);
+        assert!(project.0.join(".git/CHERRY_PICK_HEAD").exists());
+        assert!(!listed_status(&project).has_committable_changes());
     }
 
     #[test]

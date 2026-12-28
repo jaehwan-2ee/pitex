@@ -8077,18 +8077,17 @@ impl AppState {
             *self.git_suggest_started_message.borrow_mut() = None;
         }
         UI.with(|ui| {
-            let committable = self
-                .model
-                .git_status
-                .as_ref()
-                .is_some_and(|s| s.has_committable_changes());
+            let status = self.model.git_status.as_ref();
+            let committable = status.is_some_and(|s| s.has_committable_changes());
+            // A merge resolved to our side has no change to describe.
+            let describable = committable && !status.is_some_and(|s| s.concludes_merge());
             if let Some(button) = ui.git_commit_button.borrow().as_ref() {
                 let empty_message = self.model.git_commit_message.trim().is_empty();
                 button.set_sensitive(!empty_message && !self.model.git_busy && committable);
             }
             if let Some(button) = ui.git_suggest_button.borrow().as_ref() {
                 button.set_sensitive(
-                    !self.model.git_busy && !self.model.git_suggest_busy && committable,
+                    !self.model.git_busy && !self.model.git_suggest_busy && describable,
                 );
                 if self.model.git_suggest_busy {
                     let spinner = gtk4::Spinner::new();
@@ -16716,7 +16715,7 @@ for line in sys.stdin:
             let count: usize = std::env::var("PITEX_AUDIT_GIT_ROWS").unwrap_or_else(|_| "1012101".into()).parse().unwrap();
             let status = std::sync::Arc::new(git_core::GitStatus {
                 root: project.to_string_lossy().into_owned(), repo_name: "large-status".into(),
-                branch: "main".into(), head_oid: None, upstream: None, ahead: 0, behind: 0, staged: Vec::new(), hidden: 0, hidden_staged: 0,
+                branch: "main".into(), head_oid: None, upstream: None, ahead: 0, behind: 0, staged: Vec::new(), hidden: 0, hidden_staged: 0, merging: false,
                 unstaged: (0..count).map(|i| git_core::GitChange {
                     path: format!("files/{i}.txt"), original_path: None,
                     kind: git_core::GitChangeKind::Untracked, staged: false,
@@ -21682,6 +21681,23 @@ mod git_commit_ui_tests {
         assert_eq!(state.borrow().model.git_error, None);
         assert_eq!(git(&["ls-files"]).lines().collect::<Vec<_>>(), vec!["main.tex"]);
         assert_eq!(std::fs::read(project.join(".pitex-live/main/main.pdf")).unwrap(), b"fresh-pdf");
+
+        // A merge resolved to our side lists no change; the button still ends it.
+        view.buffer().set_text("Merge side");
+        drive_until("message taken over", &|| state.borrow().model.git_commit_message == "Merge side");
+        assert!(!button.is_sensitive(), "nothing to commit");
+        let side = git(&["commit-tree", "HEAD^{tree}", "-p", "HEAD~1", "-m", "side"]);
+        git(&["merge", "-q", "--no-commit", "-s", "ours", side.trim()]);
+        state.borrow().refresh_git();
+        drive_until("commit button enabled for the merge", &|| button.is_sensitive());
+        assert!(!UI.with(|ui| ui.git_suggest_button.borrow().as_ref().unwrap().is_sensitive()), "no change to describe");
+        button.emit_clicked();
+        drive_until("merge committed", &|| {
+            let s = state.borrow();
+            !s.model.git_busy && s.model.git_commit_message.is_empty() && s.model.git_status.as_ref().is_some_and(|st| !st.merging)
+        });
+        assert_eq!(state.borrow().model.git_error, None);
+        assert_eq!(git(&["log", "-1", "--format=%P"]).split_whitespace().count(), 2);
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
         app.quit();
