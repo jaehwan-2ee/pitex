@@ -1974,6 +1974,7 @@ impl AppState {
                 Ok((trashed, error))
             },
             move |st, (trashed, error)| {
+                st.show_restore_notice();
                 if !trashed.is_empty() {
                     st.close_removed_documents(&trashed, &agreed);
                     st.model.rescan_project();
@@ -1983,6 +1984,13 @@ impl AppState {
                 error.map_or(Ok(()), Err)
             },
         )
+    }
+
+    /// The device's Trash cannot say where an entry came from; the user hears it once.
+    fn show_restore_notice(&self) {
+        if let Some(notice) = self.model.remote.as_ref().and_then(|remote| remote.sync.take_restore_notice()) {
+            self.toast(&notice);
+        }
     }
 
     // ── Reveal, Open with Default App, Copy Path, Open in Terminal, Main ────
@@ -2324,6 +2332,7 @@ impl AppState {
                 Ok((created, error.map(|e| e.to_string())))
             },
             move |st, (created, error)| {
+                st.show_restore_notice();
                 // Replaced by this batch, or trashed before its copy failed.
                 let replaced: Vec<PathBuf> = replaced_dests
                     .iter()
@@ -2390,6 +2399,7 @@ impl AppState {
                 Ok((moved, error.map(|e| e.to_string())))
             },
             move |st, (moved, error)| {
+                st.show_restore_notice();
                 for (old, new) in &moved {
                     if let (Some(old_rel), Some(new_rel)) = (
                         workspace_ops::relative_posix_path(old, &root),
@@ -3451,6 +3461,8 @@ mod gtk_tests {
         landed("replaced", &|| {
             std::fs::read_to_string(remote_root.join("sections/fig.png")).is_ok_and(|text| text == "png2")
         });
+        let toast = crate::app_ui::LAST_TOAST.take();
+        assert!(toast.contains(remote_root.join("sections/fig.png").to_str().unwrap()), "where to restore it: {toast}");
         // Two dropped items share a name: Replace never lets one take the
         // other's place, as on the Mac and on a local project.
         for dir in ["a", "b"] {
@@ -3516,6 +3528,8 @@ mod gtk_tests {
                     .any(|u| u.ends_with("sections/intro.tex"))
         });
         assert!(data_home.join("Trash/files").is_dir());
+        let toast = crate::app_ui::LAST_TOAST.take();
+        assert!(toast.contains(remote_root.join("sections/intro.tex").to_str().unwrap()), "where to restore it: {toast}");
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {
