@@ -448,7 +448,7 @@ fn pair_row(
 ) -> gtk4::Widget {
     let (left_ranges, right_ranges) = match (left, right) {
         (Some(l), Some(r)) if l.kind == GitDiffLineKind::Removed && r.kind == GitDiffLineKind::Added => {
-            git_core::changed_word_ranges(&l.text, &r.text)
+            git_core::changed_word_ranges(shown_text(l), shown_text(r))
         }
         _ => (Vec::new(), Vec::new()),
     };
@@ -457,6 +457,12 @@ fn pair_row(
     hbox.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
     hbox.append(&diff_cell(right, &right_ranges, dark, bg));
     hbox.upcast()
+}
+
+/// The text a cell draws. A CRLF file's lines keep their carriage return in
+/// the diff, and a label would start a second line for it.
+fn shown_text(line: &GitDiffLine) -> &str {
+    line.text.strip_suffix('\r').unwrap_or(&line.text)
 }
 
 /// One side of a pair row: fixed-width gutter number + wrapping text,
@@ -489,7 +495,7 @@ fn diff_cell(
         if let Some(markup) = intra_line_markup(line, ranges, dark, bg) {
             text.set_markup(&markup);
         } else {
-            text.set_text(&line.text);
+            text.set_text(shown_text(line));
         }
         cell.append(&text);
     }
@@ -534,7 +540,8 @@ fn fold_row(section: usize, id: u32, count: usize, model: &DiffList, lang: &'sta
 /// `highlighted(_:other:)` — when a removed line is paired with an added
 /// one, `changed_word_ranges` finds the edited words and each gets the
 /// darker change-range shading. Returns Pango markup with the span
-/// background pre-blended against the theme colors.
+/// background pre-blended against the theme colors. `ranges` count the
+/// characters of `shown_text`.
 fn intra_line_markup(
     line: &GitDiffLine,
     ranges: &[std::ops::Range<usize>],
@@ -549,18 +556,19 @@ fn intra_line_markup(
         GitDiffLineKind::Added => false,
         GitDiffLineKind::Context => return None,
     };
-    let offsets: Vec<usize> = line.text.char_indices().map(|(i, _)| i).chain([line.text.len()]).collect();
+    let text = shown_text(line);
+    let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
     let color = intra_line_hex(removed, dark, bg);
     let esc = glib::markup_escape_text;
     let mut markup = String::new();
     let mut at = 0;
     for range in ranges {
         let (start, end) = (offsets[range.start], offsets[range.end]);
-        markup.push_str(&esc(&line.text[at..start]));
-        markup.push_str(&format!("<span background=\"{color}\">{}</span>", esc(&line.text[start..end])));
+        markup.push_str(&esc(&text[at..start]));
+        markup.push_str(&format!("<span background=\"{color}\">{}</span>", esc(&text[start..end])));
         at = end;
     }
-    markup.push_str(&esc(&line.text[at..]));
+    markup.push_str(&esc(&text[at..]));
     Some(markup)
 }
 
@@ -599,7 +607,7 @@ fn to_hex((r, g, b): (f64, f64, f64)) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -613,6 +621,26 @@ mod tests {
         assert!(markup.contains(">cat</span> sat on the &lt;<span"), "{markup}");
         assert!(markup.ends_with(">mat</span>&gt;"), "{markup}");
         assert!(intra_line_markup(&old, &[], false, (1.0, 1.0, 1.0)).is_none());
+    }
+
+    /// The text each side of the first row of `raw` draws, and in how many lines.
+    pub(crate) fn drawn_cells(raw: &str) -> Vec<(String, i32)> {
+        let rows = git_core::parse_file_diff(raw);
+        let Some(git_core::GitDiffRow::Pair { left, right }) =
+            rows.iter().find(|row| matches!(row, git_core::GitDiffRow::Pair { .. }))
+        else {
+            panic!("{rows:?}")
+        };
+        let row = pair_row(left.as_ref(), right.as_ref(), false, (1.0, 1.0, 1.0));
+        let mut cells = Vec::new();
+        let mut cell = row.first_child();
+        while let Some(widget) = cell {
+            if let Some(label) = widget.last_child().and_downcast::<gtk4::Label>() {
+                cells.push((label.text().to_string(), label.create_pango_layout(Some(&label.text())).line_count()));
+            }
+            cell = widget.next_sibling();
+        }
+        cells
     }
 
     #[test]

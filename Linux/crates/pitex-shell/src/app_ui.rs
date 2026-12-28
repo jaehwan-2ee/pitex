@@ -21702,6 +21702,7 @@ mod git_panel_tests {
         build_window(&app, "git-panel-test");
         let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
 
+        diff_rows_of_a_crlf_file_are_one_line_tall();
         a_repository_git_refuses_shows_its_reason_and_no_initialize(&state, &root.join("owned"));
         a_failed_pull_still_lists_the_files_it_brought(&state, &root);
         the_stash_list_is_rebuilt_only_when_it_changed(&state, &root.join("stashes"));
@@ -21709,6 +21710,18 @@ mod git_panel_tests {
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
         app.quit();
+    }
+
+    fn diff_rows_of_a_crlf_file_are_one_line_tall() {
+        let drawn = crate::git_diff::tests::drawn_cells;
+        let one_line = |left: &str, right: &str| vec![(left.to_string(), 1), (right.to_string(), 1)];
+        assert_eq!(drawn("@@ -1 +1 @@\n same line\r\n"), one_line("same line", "same line"));
+        // Changed words are marked, up to the end of the line.
+        assert_eq!(drawn("@@ -1 +1 @@\n-the caf\u{e9}\r\n+the mat\r\n"), one_line("the caf\u{e9}", "the mat"));
+        // Only the line ending changed, in either direction.
+        assert_eq!(drawn("@@ -1 +1 @@\n-same\n+same\r\n"), one_line("same", "same"));
+        assert_eq!(drawn("@@ -1 +1 @@\n-same\r\n+same\n"), one_line("same", "same"));
+        assert_eq!(drawn("@@ -1 +1 @@\n \r\n"), one_line("", ""));
     }
 
     fn a_repository_git_refuses_shows_its_reason_and_no_initialize(state: &Rc<RefCell<AppState>>, project: &Path) {
