@@ -837,7 +837,8 @@ public enum SubmissionBundle {
 
         var i = 0
         var atTop = true
-        var verbatimEnd: String? = nil
+        // The `\end{name}` of the verbatim environment being copied.
+        var verbatimEnd: Range<Int>? = nil
         // The `{` a URL-like argument left open at the end of an earlier line.
         var braceDepth = 0
 
@@ -869,16 +870,14 @@ public enum SubmissionBundle {
             return max(depth, 0)
         }
 
-        func matchEnvCommand(at pos: Int, keyword: [UInt8], allowSpace: Bool = true) -> (name: String, end: Int)? {
+        func matchEnvCommand(at pos: Int, keyword: [UInt8]) -> (name: String, end: Int)? {
             var p = pos
             guard p < n, bytes[p] == 0x5C else { return nil } // '\'
             p += 1
             guard p + keyword.count <= n else { return nil }
             for k in 0..<keyword.count where bytes[p + k] != keyword[k] { return nil }
             p += keyword.count
-            if allowSpace {
-                while p < n, bytes[p] == 0x20 || bytes[p] == 0x09 { p += 1 }
-            }
+            while p < n, bytes[p] == 0x20 || bytes[p] == 0x09 { p += 1 }
             guard p < n, bytes[p] == 0x7B else { return nil } // '{'
             p += 1
             let nameStart = p
@@ -907,7 +906,6 @@ public enum SubmissionBundle {
         }
 
         let beginBytes = Array("begin".utf8)
-        let endBytes = Array("end".utf8)
 
         while i < n {
             // Find current line bounds [lineStart, contentEnd) and line ending [contentEnd, lineEnd).
@@ -942,20 +940,11 @@ public enum SubmissionBundle {
             }
 
             while p < contentEnd {
-                if let targetEnd = verbatimEnd {
-                    // Spaced `\end {verbatim}` / `\end {comment}` closes the
-                    // `verbatim` package environments, not listings/fancyvrb.
-                    let allowSpacedEnd = targetEnd == "verbatim" || targetEnd == "verbatim*" || targetEnd == "comment"
-                    if let (name, nextPos) = matchEnvCommand(at: p, keyword: endBytes, allowSpace: allowSpacedEnd),
-                       name == targetEnd {
-                        lineOut.append(contentsOf: bytes[p..<nextPos])
-                        p = nextPos
-                        verbatimEnd = nil
-                        onlyWhitespaceBeforeComment = false
-                        continue
-                    }
-                    lineOut.append(bytes[p])
-                    p += 1
+                if let end = verbatimEnd {
+                    let copied = p < end.lowerBound ? min(contentEnd, end.lowerBound) : end.upperBound
+                    lineOut.append(contentsOf: bytes[p..<copied])
+                    p = copied
+                    if p == end.upperBound { verbatimEnd = nil }
                     onlyWhitespaceBeforeComment = false
                     continue
                 }
@@ -967,7 +956,7 @@ public enum SubmissionBundle {
                        verbatimEnvs.contains(name) || verbatimEnvironments.contains(name) {
                         lineOut.append(contentsOf: bytes[p..<nextPos])
                         p = nextPos
-                        verbatimEnd = name
+                        verbatimEnd = TeXSourceScan.verbatimEnd(bytes, name: name, from: nextPos) ?? n..<n
                         onlyWhitespaceBeforeComment = false
                         atTop = false
                         continue
@@ -1470,9 +1459,7 @@ public enum SubmissionBundle {
         let bytes = Array(text.utf8)
         let n = bytes.count
         var i = 0
-        var verbatimEnd: String? = nil
         let beginBytes = Array("begin".utf8)
-        let endBytes = Array("end".utf8)
 
         func containsDirective(_ slice: ArraySlice<UInt8>) -> Bool {
             let s = String(decoding: slice, as: UTF8.self)
@@ -1495,34 +1482,19 @@ public enum SubmissionBundle {
             return (String(decoding: bytes[start..<p], as: UTF8.self), p + 1)
         }
 
-        while i < n {
+        lines: while i < n {
             let contentEnd = TeXSourceScan.contentEnd(bytes, from: i)
             let lineEnd = contentEnd + TeXSourceScan.lineBreakLength(bytes, at: contentEnd)
             var p = i
             while p < contentEnd {
-                if let targetEnd = verbatimEnd {
-                    if let (name, nextPos) = matchEnv(at: p, keyword: endBytes), name == targetEnd {
-                        p = nextPos
-                        verbatimEnd = nil
-                        continue
-                    }
-                    let spanStart = p
-                    while p < contentEnd {
-                        if bytes[p] == 0x5C, let (name, _) = matchEnv(at: p, keyword: endBytes), name == targetEnd {
-                            break
-                        }
-                        p += 1
-                    }
-                    if containsDirective(bytes[spanStart..<p]) { return true }
-                    continue
-                }
                 if bytes[p] == 0x25 { break } // comment
                 if bytes[p] == 0x5C {
                     if let (name, nextPos) = matchEnv(at: p, keyword: beginBytes),
                        verbatimEnvs.contains(name) || verbatimEnvironments.contains(name) {
-                        verbatimEnd = name
-                        p = nextPos
-                        continue
+                        let end = TeXSourceScan.verbatimEnd(bytes, name: name, from: nextPos) ?? n..<n
+                        if containsDirective(bytes[nextPos..<end.lowerBound]) { return true }
+                        i = end.upperBound
+                        continue lines
                     }
                     var nameEnd = p + 1
                     while nameEnd < contentEnd, (0x41...0x5A).contains(bytes[nameEnd]) || (0x61...0x7A).contains(bytes[nameEnd]) {

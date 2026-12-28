@@ -1781,4 +1781,27 @@ final class SubmissionBundleTests: XCTestCase {
         try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: secBib.path)
         XCTAssertEqual(SubmissionBundle.unusableToolOutputs(([secBBL], []), recorder: recorder, files: files, root: root).outdated, [secBBL])
     }
+
+    // MARK: - Round-18 fixes
+
+    /// R18M-12: LaTeX's own `verbatim` prints `\end {verbatim}`, so the `%`
+    /// lines after it are text too, and latexpand must not expand a command there.
+    func testPercentLinesAfterAPrintedSpacedEndStay() throws {
+        let body = "\\end {verbatim}\nx = 5 % keep this\n% and this line\n\\input{ch}\n"
+        let printed = "\\begin{verbatim}\n" + body + "\\end{verbatim}\n"
+        XCTAssertEqual(SubmissionBundle.stripComments(printed + "After. % drop\n% drop\n"), printed + "After. %\n")
+        // A listing on one line, a second environment, CRLF breaks and no end at all.
+        let pair = "\\begin{verbatim}%a\\end {verbatim}%b\\end{verbatim} c % d\r\n\\begin{comment}\r\n% e\r\n\\end {comment}\r\n% f\r\n"
+        XCTAssertEqual(SubmissionBundle.stripComments(pair),
+                       "\\begin{verbatim}%a\\end {verbatim}%b\\end{verbatim} c %\r\n\\begin{comment}\r\n% e\r\n\\end {comment}\r\n")
+        XCTAssertEqual(SubmissionBundle.stripComments("\\begin{verbatim}\n% open\n"), "\\begin{verbatim}\n% open\n")
+
+        for (body, flattens) in [(printed, false), ("\\begin{lstlisting}\n\\end {lstlisting}\n\\input{ch}\n\\end{lstlisting}\n", false),
+                                 ("\\begin{verbatim}\nx\n\\end {verbatim}\n\\input{ch}\n", true)] {
+            let root = try project([("main.tex", body), ("ch.tex", "Chapter\n")])
+            let files = ["main.tex", "ch.tex"].map { root.appendingPathComponent($0) }
+            let flattened = SubmissionBundle.flatten(root: root, main: files[0], files: files, bbl: nil, path: try fakeLatexpand("echo Flat", in: root))
+            XCTAssertEqual(flattened, flattens ? "Flat\n" : nil, body)
+        }
+    }
 }
