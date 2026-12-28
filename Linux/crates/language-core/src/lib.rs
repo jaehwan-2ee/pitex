@@ -881,15 +881,21 @@ pub struct LanguageFileSnapshot {
 #[serde(rename_all = "camelCase", default)]
 pub struct DiagnosticFacts {
     /// Reads whose file `includes` does not name: the name as written, or
-    /// the reading command where a macro of the paper reads the file.
+    /// the reading command.
     pub unresolved_inputs: Vec<IncludeRecord>,
+    /// The macros and environments whose definition reads a file, by name.
+    pub reader_macros: Vec<(String, SourceRange)>,
+    /// Where a read stands that only runs when its file exists.
+    pub optional_reads: Vec<i64>,
     /// `\zlabel` keys: only zref's own reference commands see them.
     pub zref_labels: Vec<ReferenceRecord>,
+    /// A macro of the paper makes `\zlabel` keys from its arguments.
+    pub defines_hidden_zref_labels: bool,
     /// Where the `\end{document}` that ends this file stands.
     pub document_end: Option<i64>,
-    /// The environments of `\excludecomment` (true) and `\includecomment`
-    /// (false). An `\excludecomment` TeX may not run counts as false.
-    pub comment_switches: Vec<(String, bool)>,
+    /// Where an `\excludecomment` (true) or `\includecomment` (false) stands
+    /// and its environment. An `\excludecomment` TeX may not run counts as false.
+    pub comment_switches: Vec<(i64, String, bool)>,
     pub loads_biblatex: bool,
     /// biblatex runs BibTeX in place of Biber.
     pub bibtex_backend: bool,
@@ -1129,11 +1135,12 @@ impl ProjectLanguageIndex {
         const PACKAGE_LABELS: &[&str] = &["LastPage", "LastPages", "VeryLastPage"];
         let hidden_labels =
             self.snapshots.values().any(|s| s.defines_hidden_labels) || self.reads_unindexed_files(&unread);
+        let hidden_zref_labels = self.snapshots.values().any(|s| s.diagnostic_facts.defines_hidden_zref_labels);
         for (key, location) in sorted_label_uses {
             // `\zref`, `\zcref`, …: no other reference command starts with a `z`.
             let zref_defines = || {
                 let source = &self.snapshots[&location.source_id].source;
-                zref_labels.contains(key.as_str()) && source[location.range.utf8_offset as usize..].starts_with("\\z")
+                (hidden_zref_labels || zref_labels.contains(key.as_str())) && source[location.range.utf8_offset as usize..].starts_with("\\z")
             };
             if !hidden_labels && !labels.contains_key(&key) && !PACKAGE_LABELS.contains(&key.as_str()) && !zref_defines() {
                 result.push(LanguageDiagnostic::MissingLabel {
@@ -1163,51 +1170,86 @@ impl ProjectLanguageIndex {
     /// kept: an `\excludecomment` environment, and what follows the end of
     /// the document.
     fn unread_ranges(&self) -> HashMap<&str, Vec<SourceRange>> {
+        let mut unread: HashMap<&str, Vec<SourceRange>> = HashMap::new();
         let switches = || self.snapshots.values().flat_map(|s| &s.diagnostic_facts.comment_switches);
-        let included: HashSet<&str> = switches().filter(|(_, excludes)| !excludes).map(|(name, _)| name.as_str()).collect();
-        let excluded: HashSet<&str> =
-            switches().map(|(name, _)| name.as_str()).filter(|name| !included.contains(name)).collect();
-        self.snapshots
-            .iter()
-            .map(|(id, snapshot)| {
-                let source = snapshot.source.as_str();
-                let end = snapshot.diagnostic_facts.document_end.map_or(source.len(), |end| end as usize);
-                let mut ranges = if excluded.is_empty() || snapshot.dialect == TeXDialect::Bibtex {
-                    Vec::new()
-                } else {
-                    Self::excluded_blocks(&source[..end], excluded.clone())
-                };
-                if end < source.len() {
-                    ranges.push(SourceRange::lexer_range(end, source.len() - end));
-                }
-                (id.as_str(), ranges)
-            })
-            .collect()
+        let included: HashSet<&str> = switches().filter(|s| !s.2).map(|s| s.1.as_str()).collect();
+        if switches().any(|s| !included.contains(s.1.as_str())) {
+            let read: HashSet<String> = self
+                .snapshots
+                .iter()
+                .flat_map(|(id, s)| s.includes.iter().map(move |i| self.resolve(&i.target, id, "")))
+                .collect();
+            for id in self.snapshots.keys().filter(|id| !read.contains(*id)) {
+                self.skip_excluded_blocks(id, &included, &mut HashSet::new(), &mut unread);
+            }
+        }
+        for (id, snapshot) in &self.snapshots {
+            let ranges = unread.entry(id).or_default();
+            if let Some(end) = snapshot.diagnostic_facts.document_end {
+                ranges.push(SourceRange::lexer_range(end as usize, snapshot.source.len() - end as usize));
+            }
+        }
+        unread
     }
 
-    fn excluded_blocks(source: &str, mut excluded: HashSet<&str>) -> Vec<SourceRange> {
+    /// Follows the reads of `id` as TeX does: an `\excludecomment` hides the
+    /// blocks after it, in this file and in those read later. `excluded` are
+    /// the environments hidden so far.
+    fn skip_excluded_blocks<'a>(
+        &'a self,
+        id: &str,
+        included: &HashSet<&str>,
+        excluded: &mut HashSet<&'a str>,
+        unread: &mut HashMap<&'a str, Vec<SourceRange>>,
+    ) {
+        let Some((id, snapshot)) = self.snapshots.get_key_value(id) else { return };
+        if snapshot.dialect == TeXDialect::Bibtex || unread.contains_key(id.as_str()) {
+            return;
+        }
+        // A file that reads itself is not followed again.
+        unread.insert(id, Vec::new());
+        let facts = &snapshot.diagnostic_facts;
+        let end = facts.document_end.unwrap_or(snapshot.source.len() as i64);
+        // In text order, each read (true) and `\excludecomment` (false).
+        let reads = snapshot.includes.iter().map(|i| (i.range.utf8_offset, i.target.as_str(), true));
+        let reads = reads.filter(|r| range_holding(&snapshot.inactive_branches, r.0).is_none());
+        let switches = facts.comment_switches.iter().filter(|s| !included.contains(s.1.as_str()));
+        let mut events: Vec<(i64, &str, bool)> =
+            reads.chain(switches.map(|s| (s.0, s.1.as_str(), false))).filter(|e| e.0 < end).collect();
+        events.sort_by_key(|e| e.0);
+        let mut events = events.into_iter().peekable();
+        let live = blank_inert(&snapshot.source[..end as usize]);
         let mut ranges = Vec::new();
-        let live = blank_inert(source);
+        // Blocks still being typed hide nothing.
+        let mut unclosed: HashSet<&str> = HashSet::new();
         let mut index = 0;
-        while let Some(found) = live[index..].find("\\begin{") {
-            let begin = index + found;
+        loop {
+            let begin = live[index..].find("\\begin{").map(|found| index + found);
+            while let Some((_, name, is_read)) = events.next_if(|e| begin.map_or(true, |begin| e.0 < begin as i64)) {
+                if is_read {
+                    self.skip_excluded_blocks(&self.resolve(name, id, ""), included, excluded, unread);
+                } else {
+                    excluded.insert(name);
+                }
+            }
+            let Some(begin) = begin else { break };
             index = begin + "\\begin{".len();
-            let Some(name) = live[index..].find('}').map(|close| &live[index..index + close]) else { break };
-            if !excluded.contains(name) {
+            let name = live[index..].split('}').next().unwrap_or("");
+            if !excluded.contains(name) || unclosed.contains(name) {
                 continue;
             }
-            match find_verbatim_end(source.as_bytes(), index, name) {
-                Some(end) => {
-                    ranges.push(SourceRange::lexer_range(begin, end - begin));
-                    index = end;
+            match find_verbatim_end(snapshot.source.as_bytes(), index, name).filter(|&block_end| block_end < live.len()) {
+                Some(block_end) => {
+                    ranges.push(SourceRange::lexer_range(begin, block_end - begin));
+                    index = block_end;
+                    while events.next_if(|e| e.0 < block_end as i64).is_some() {}
                 }
-                // Still being typed: it hides nothing, and neither does a later one.
                 None => {
-                    excluded.remove(name);
+                    unclosed.insert(name);
                 }
             }
         }
-        ranges
+        unread.insert(id, ranges);
     }
 
     /// Whether TeX runs a read whose file is not in the index: any label may
@@ -1222,6 +1264,7 @@ impl ProjectLanguageIndex {
             let runs = |include: &&IncludeRecord| {
                 let at = include.range.utf8_offset;
                 !holds_no_label(&include.target)
+                    && snapshot.diagnostic_facts.optional_reads.binary_search(&at).is_err()
                     && range_holding(&unread[id.as_str()], at).is_none()
                     && range_holding(&snapshot.inactive_branches, at).is_none()
             };
@@ -1235,6 +1278,42 @@ impl ProjectLanguageIndex {
                     .filter(runs)
                     // The name is known, so the app adds the file when it exists.
                     .any(|i| !resolved.contains(&i.range.utf8_offset) && !is_job_file(&i.target))
+        }) || self.uses_reader_macro(unread)
+    }
+
+    /// Whether TeX runs a macro or an environment whose definition reads a file.
+    fn uses_reader_macro(&self, unread: &HashMap<&str, Vec<SourceRange>>) -> bool {
+        let runs = |id: &str, snapshot: &LanguageFileSnapshot, at: i64| {
+            range_holding(&unread[id], at).is_none() && range_holding(&snapshot.inactive_branches, at).is_none()
+        };
+        let readers: HashSet<&str> = self
+            .snapshots
+            .iter()
+            .flat_map(|(id, s)| s.diagnostic_facts.reader_macros.iter().filter(move |m| runs(id, s, m.1.utf8_offset)))
+            .map(|m| m.0.as_str())
+            .collect();
+        if readers.is_empty() {
+            return false;
+        }
+        self.snapshots.iter().filter(|(_, s)| s.dialect == TeXDialect::Latex).any(|(id, snapshot)| {
+            let definitions: Vec<SourceRange> = snapshot.diagnostic_facts.reader_macros.iter().map(|m| m.1).collect();
+            let live = blank_inert(&snapshot.source);
+            let mut before = "";
+            let mut index = 0;
+            live.split(|c: char| !c.is_ascii_alphabetic() && c != '@').any(|word| {
+                let at = index;
+                index = at + word.len() + live[at + word.len()..].chars().next().map_or(0, char::len_utf8);
+                if word.is_empty() {
+                    return false;
+                }
+                let is_command = live[..at].ends_with('\\');
+                let is_name = is_command || matches!(before, "begin" | "csname" | "@nameuse" | "UseName");
+                before = if is_command { word } else { "" };
+                is_name
+                    && readers.contains(word)
+                    && range_holding(&definitions, at as i64).is_none()
+                    && runs(id, snapshot, at as i64)
+            })
         })
     }
 
@@ -1791,6 +1870,8 @@ mod language_parser {
         let mut document: Option<(i64, usize)> = None;
         // Where the open reference section starts, and its own databases.
         let mut section: Option<(usize, Vec<String>)> = None;
+        // The files open `\IfFileExists{…}{…}` branches test, and where each ends.
+        let mut tested_files: Vec<(usize, String)> = Vec::new();
         let mut index = 0usize;
         while index < bytes.len() || inactive.is_some() {
             if inactive.as_ref().is_some_and(|skipped| index >= skipped.end) {
@@ -1863,10 +1944,17 @@ mod language_parser {
                     | "edef" | "xdef" | "let"
             ) {
                 index = skip_definition(index, bytes);
-                result.defines_hidden_labels = result.defines_hidden_labels || makes_label(&bytes[command_start..index], &custom_lists);
-                if reads_file(&bytes[command_start..index]) && bytes.get(index) != Some(&b'@') {
+                let definition = &bytes[command_start..index];
+                result.defines_hidden_labels = result.defines_hidden_labels || makes_label(definition, &custom_lists);
+                result.facts.defines_hidden_zref_labels |= runs_any(definition, &["zlabel"]);
+                if runs_any(definition, READERS) && bytes.get(index) != Some(&b'@') {
                     let range = SourceRange::new(command_start as i64, (index - command_start) as i64)?;
-                    result.facts.unresolved_inputs.push(IncludeRecord::new(format!("\\{command}"), range)?);
+                    let name = defined_name(&source[name_start + command.len()..index]);
+                    if name.is_empty() {
+                        result.facts.unresolved_inputs.push(IncludeRecord::new(format!("\\{command}"), range)?);
+                    } else {
+                        result.facts.reader_macros.push((name.to_string(), range));
+                    }
                 }
                 continue;
             }
@@ -1984,18 +2072,24 @@ mod language_parser {
                         let mut groups = Vec::new();
                         let mut next = index;
                         while groups.len() < before + 2 {
-                            let Some(group) = group_after(next, bytes) else { break };
+                            let Some(group) = group_after(skip_comments(next, bytes), bytes) else { break };
                             groups.push(SourceRange::new(group.0 as i64, (group.1 - group.0) as i64)?);
                             next = group.2;
                         }
                         if groups.len() == before + 2 {
-                            result.conditional_branches.push(groups.split_off(before));
+                            let branches = groups.split_off(before);
+                            if command == "IfFileExists" {
+                                let tested = groups[0].utf8_offset as usize..groups[0].end_utf8_offset() as usize;
+                                tested_files.retain(|(end, _)| *end > command_start);
+                                tested_files.push((branches[0].end_utf8_offset() as usize, tex_name(&source[tested]).to_string()));
+                            }
+                            result.conditional_branches.push(branches);
                         }
                     } else if matches!(command, "excludecomment" | "includecomment" | "specialcomment") {
                         if let Some(name) = group_after(index, bytes).map(|g| trimmed(&group_text(bytes, g.0, g.1)).to_string()) {
                             let certain = braces == 0 && conditionals.is_empty() && result.facts.document_end.is_none();
                             let excludes = command == "excludecomment" && certain;
-                            result.facts.comment_switches.push((name, excludes));
+                            result.facts.comment_switches.push((command_start as i64, name, excludes));
                         }
                     } else if matches!(command, "usepackage" | "RequirePackage") {
                         let options_end = skip_optional_arguments(index, bytes);
@@ -2026,6 +2120,8 @@ mod language_parser {
                         || BOX_DECLARATIONS.contains(&command) && makes_label(&bytes[index..skip_definition(index, bytes)], &custom_lists)
                     {
                         result.defines_hidden_labels = true;
+                    } else if BOX_DECLARATIONS.contains(&command) {
+                        result.facts.defines_hidden_zref_labels |= runs_any(&bytes[index..skip_definition(index, bytes)], &["zlabel"]);
                     }
                     if LABEL_OPTION_COMMANDS.contains(&command) {
                         let star = usize::from(bytes.get(index) == Some(&b'*'));
@@ -2039,12 +2135,20 @@ mod language_parser {
                 index += 1;
             }
             index = skip_optional_arguments(index, bytes);
+            // A name with a macro in it may be another file's.
+            let is_tested = |name: &str| {
+                !name.contains(['\\', '#'])
+                    && tested_files.iter().any(|(end, tested)| command_start < *end && tested == tex_name(name))
+            };
             let Some(group) = group_after(index, bytes) else {
                 let range = SourceRange::new(command_start as i64, (index - command_start) as i64)?;
                 if READERS.contains(&command) && bytes.get(index) != Some(&b'@') {
                     // The primitive `\input name`, or `\let\oldinput\input`.
                     let rest = source[index..].trim_start_matches([' ', '\t']);
                     let name = rest.split(|c: char| c.is_whitespace() || "\\{}%".contains(c)).next().unwrap_or("");
+                    if is_tested(name) {
+                        result.facts.optional_reads.push(command_start as i64);
+                    }
                     let target = if name.is_empty() { format!("\\{command}") } else { name.to_string() };
                     result.facts.unresolved_inputs.push(IncludeRecord::new(target, range)?);
                 }
@@ -2114,6 +2218,9 @@ mod language_parser {
                     result.facts.unresolved_inputs.push(IncludeRecord::new(value, command_range)?);
                 }
                 "include" | "input" | "subfile" | "subfileinclude" => {
+                    if is_tested(&value) {
+                        result.facts.optional_reads.push(command_start as i64);
+                    }
                     result.includes.push(IncludeRecord::new(value, command_range)?);
                     result.minimap.push(MinimapRange {
                         kind: MinimapRangeKind::Include,
@@ -2136,7 +2243,8 @@ mod language_parser {
                     });
                 }
                 // The body of a definition the parser does not know (`\newcommandx`).
-                "label" | "linelabel" | "nllabel" | "zlabel" if value.contains('#') => result.defines_hidden_labels = true,
+                "label" | "linelabel" | "nllabel" if value.contains('#') => result.defines_hidden_labels = true,
+                "zlabel" if value.contains('#') => result.facts.defines_hidden_zref_labels = true,
                 "bibliography" | "addbibresource" => {
                     result.facts.loads_biblatex |= command == "addbibresource";
                     result.bibliography_resources.extend(keys);
@@ -2640,13 +2748,39 @@ mod language_parser {
         byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r'
     }
 
-    /// Whether the text of a definition runs a command that reads a file.
-    fn reads_file(definition: &[u8]) -> bool {
+    /// Whether the text of a definition runs one of `commands`.
+    fn runs_any(definition: &[u8], commands: &[&str]) -> bool {
         let is_name = |b: &u8| is_letter(*b) || *b == b'@';
         definition.split(|&b| b == b'\\').skip(1).any(|word| {
             let end = word.iter().position(|b| !is_name(b)).unwrap_or(word.len());
-            std::str::from_utf8(&word[..end]).is_ok_and(|name| READERS.contains(&name))
+            std::str::from_utf8(&word[..end]).is_ok_and(|name| commands.contains(&name))
         })
+    }
+
+    /// The letters of the name a definition gives, after its command.
+    fn defined_name(definition: &str) -> &str {
+        let name = definition.trim_start_matches(|c: char| c.is_whitespace() || "*{\\".contains(c));
+        name.split(|c: char| !c.is_ascii_alphabetic() && c != '@').next().unwrap_or("")
+    }
+
+    /// The file name as `\input` and `\IfFileExists` both complete it.
+    fn tex_name(name: &str) -> &str {
+        let name = trimmed(name).trim_matches('"');
+        name.strip_suffix(".tex").unwrap_or(name)
+    }
+
+    /// The first byte after the whitespace and the comments at `index`.
+    fn skip_comments(mut index: usize, bytes: &[u8]) -> usize {
+        while index < bytes.len() && (is_whitespace(bytes[index]) || bytes[index] == b'%') {
+            if bytes[index] == b'%' {
+                while index < bytes.len() && !matches!(bytes[index], b'\n' | b'\r') {
+                    index += 1;
+                }
+            } else {
+                index += 1;
+            }
+        }
+        index
     }
 
     /// Whether the text of a definition holds a command or an option that makes a label.
@@ -2664,7 +2798,7 @@ mod language_parser {
             }
             let word = std::str::from_utf8(&definition[start..index]).unwrap_or("");
             let is_command = start > 0 && definition[start - 1] == b'\\';
-            if is_command && matches!(word, "label" | "linelabel" | "nllabel" | "zlabel" | "newlabel" | "externaldocument") {
+            if is_command && matches!(word, "label" | "linelabel" | "nllabel" | "newlabel" | "externaldocument") {
                 return true;
             }
             let environment = if is_command && word == "begin" { group_after(index, definition) } else { None };
@@ -2699,6 +2833,7 @@ mod language_parser {
         if !name.starts_with("if")
             || matches!(name, "iff" | "ifundef")
             || name.starts_with("ifdef") && name != "ifdefined"
+            || BRANCH_ARGUMENT_COMMANDS.iter().any(|(command, _)| *command == name)
         {
             return false;
         }

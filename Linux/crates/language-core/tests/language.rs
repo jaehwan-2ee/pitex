@@ -1162,7 +1162,15 @@ fn a_read_the_index_cannot_follow_silences_undefined_references() {
         "\\input{\\chapterdir/a}",
         "\\newcommand{\\chap}[1]{\\input{chapters/#1}}\\chap{a}",
         "\\newcommandx{\\chap}[1]{\\input{chapters/#1}}\\chap{a}",
-        "\\def\\chap#1{\\subfileinclude{chapters/#1}}",
+        "\\def\\chap#1{\\subfileinclude{chapters/#1}}\\chap{a}",
+        "\\newenvironment{chap}[1]{\\input{chapters/#1}}{}\\begin{chap}{a}\\end{chap}",
+        "\\newcommand{\\chap}[1]{\\input{chapters/#1}}\\newcommand{\\all}{\\chap{a}}\\all",
+        "\\newcommand{\\chap}[1]{\\input{chapters/#1}}\\csname chap\\endcsname{a}",
+        // The tested file is not the one read, or the branch runs without it.
+        "\\IfFileExists{flag}{\\input{b}}{}",
+        "\\IfFileExists{b}{}{\\input{b}}",
+        "\\IfFileExists{b}{}{}\\input{b}",
+        "\\IfFileExists{\\dir/b}{\\input{\\dir/b}}{}",
         "\\foreach \\n in {a}{\\input{chapters/\\n}}",
         "\\makeatletter\\def\\input@path{{elsewhere/}}\\makeatother\\input{b}",
         "\\let\\oldinput\\input \\oldinput{b}",
@@ -1182,6 +1190,12 @@ fn a_read_the_index_cannot_follow_silences_undefined_references() {
         "\\input{glyphtounicode}\\input glyphtounicode\n",
         "\\input{main.bbl}\\InputIfFileExists{local.cfg}{}{}",
         "\\excludecomment{old}\\begin{old}\n\\input{\\dir/b}\n\\end{old}",
+        "\\IfFileExists{local.tex}{\\input{local}}{}",
+        "\\IfFileExists{local}{\\IfFileExists{b}{}{}\\input local.tex }{}",
+        // A macro nothing runs reads nothing.
+        "\\newcommand{\\tbl}[1]{\\input{t/#1}}\\label{tbl:a}",
+        "\\newcommand*\\tbl[1]{\\input{t/#1}}% \\tbl{a}\n\\verb|\\tbl|\\iffalse\\tbl{a}\\fi",
+        "\\newenvironment{tbl}{\\input{t/a}}{}\\tbls",
     ];
     for source in certain {
         assert_eq!(verdicts(&[("main.tex", &format!("{source}\\ref{{gone}}")), chapter]), ["label:gone"], "{source}");
@@ -1199,6 +1213,10 @@ fn package_label_commands_define_labels_in_their_own_namespace() {
     assert_eq!(verdicts(&[("a.tex", "\\label{k}\\zlabel{k}\\ref{k}\\zref{k}")]), [""; 0]);
     assert_eq!(verdicts(&[("a.tex", "\\linelabel{k}\\label{k}")]), ["twice:k:2"]);
     assert_eq!(verdicts(&[("a.tex", "\\newcommand{\\ln}[1]{\\linelabel{l:#1}}\\ln{a}\\ref{l:a}")]), [""; 0]);
+    // A macro that makes zref keys hides those alone.
+    for zref in ["\\newcommand{\\zl}[1]{\\zlabel{#1}}", "\\newcommandx{\\zl}[1]{\\zlabel{#1}}", "\\newtcolorbox{zl}[1]{before upper=\\zlabel{#1}}"] {
+        assert_eq!(verdicts(&[("a.tex", &format!("{zref}\\zl{{a}}\\ref{{a}}\\zref{{a}}"))]), ["label:a"], "{zref}");
+    }
     // Rename follows the definitions it now knows.
     let renamed = ProjectLanguageIndex::rename_label("\\linelabel{k}\\nllabel{k}\\ref{k}", "k", "new");
     assert_eq!(renamed, ("\\linelabel{new}\\nllabel{new}\\ref{new}".to_string(), 3));
@@ -1213,6 +1231,9 @@ fn a_label_tex_defines_once_is_no_duplicate() {
         ("\\ifthenelse{\\equal{a}{b}}{\\label{q}}\n {{\\label{q}}}".to_string(), vec![]),
         ("\\ifbool{x}{\\label{q}}{\\ifstrequal{a}{b}{\\label{q}}{\\label{q}}}".to_string(), vec![]),
         ("\\iftoggle{x}{\\label{q}}{\\iflong a\\else b\\fi\\label{q}}".to_string(), vec![]),
+        ("\\iftoggle{x}{%\n\\label{q}%\n}% short {version\n{%\n\\label{q}%\n}".to_string(), vec![]),
+        ("\\iftoggle{x}%\n{\\label{q}}%\n  % long\n{\\label{q}}".to_string(), vec![]),
+        ("\\iftoggle{x}{\\label{q}}\\%\n{\\label{q}}".to_string(), vec!["twice:q:2"]),
         ("\\iftoggle{x}{\\label{q}\\label{q}}{}".to_string(), vec!["twice:q:2"]),
         ("\\iftoggle{x}{\\label{q}}{}\\iftoggle{y}{}{\\label{q}}".to_string(), vec!["twice:q:2"]),
         ("\\iftoggle{x}{\\label{q}}{\\label{q}}\\label{q}".to_string(), vec!["twice:q:3"]),
@@ -1220,6 +1241,8 @@ fn a_label_tex_defines_once_is_no_duplicate() {
         ("\\excludecomment{x}\\label{q}\\begin{x}\n{\\label{q}\\ref{none}\n\\end{x}\\ref{q}".to_string(), vec![]),
         ("\\excludecomment{x}\\begin{x}\n\\label{q}\n\\end{x}\\ref{q}".to_string(), vec!["label:q"]),
         ("\\excludecomment{x}\\label{q}\\begin{x}\\label{q}".to_string(), vec!["twice:q:2"]),
+        // A block before the command runs, one after it does not.
+        ("\\begin{x}\n\\label{q}\n\\end{x}\n\\excludecomment{x}\n\\begin{x}\n\\label{q}\\label{r}\n\\end{x}\\ref{q}\\ref{r}".to_string(), vec!["label:r"]),
         ("\\excludecomment{x}\\includecomment{x}\\label{q}\\begin{x}\n\\label{q}\n\\end{x}".to_string(), vec!["twice:q:2"]),
         ("\\iflong\\else\\excludecomment{x}\\fi\\label{q}\\begin{x}\n\\label{q}\n\\end{x}".to_string(), vec!["twice:q:2"]),
         (document("\\label{q}\\ref{q}") + "\\label{q}\\ref{none}\n\\iffalse", vec![]),
@@ -1243,6 +1266,14 @@ fn a_label_tex_defines_once_is_no_duplicate() {
     let chapter = ("a.tex", "\\label{q}\\begin{x}\n\\label{q}\n\\end{x}");
     assert_eq!(verdicts(&[main, chapter, ("b.tex", "")]), [""; 0]);
     assert_eq!(verdicts(&[main, chapter, ("b.tex", "\\label{q}")]), ["twice:q:2"]);
+    // So does a file read before, but not one TeX read earlier or never reads.
+    let block = ("a.tex", "\\begin{x}\n\\label{q}\n\\end{x}");
+    let switch = ("b.tex", "\\excludecomment{x}");
+    let reads = |body: &str| verdicts(&[("main.tex", &format!("{body}\\ref{{q}}")), block, switch]);
+    assert_eq!(reads("\\input{b}\\input{a}"), ["label:q"]);
+    assert_eq!(reads("\\input{a}\\input{b}"), [""; 0]);
+    assert_eq!(reads("\\iffalse\\input{b}\\fi\\input{a}"), [""; 0]);
+    assert_eq!(reads("\\input{main}\\input{b}\\input{a}"), [""; 0]);
 }
 
 /// Only the diagnostics skip text TeX does not run: what the outline, the

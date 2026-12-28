@@ -502,6 +502,7 @@ fn a_file_the_index_cannot_follow_may_define_the_label() {
         "\\input{\\chapterdir/a}\\ref{sec:a}",
         "\\input{\\jobname-extra}\\ref{sec:a}",
         "\\def\\input@path{{chapters/}}\\input{a}\\ref{sec:a}",
+        "\\IfFileExists{chapters/a.tex}{\\input{chapters/a}}{}\\ref{sec:a}",
     ] {
         assert_eq!(issues_of("reads", body, &label), [""; 0], "{body}");
     }
@@ -509,6 +510,7 @@ fn a_file_the_index_cannot_follow_may_define_the_label() {
     for body in [
         "\\input{chapters/a}\\input chapters/a \\import{chapters/}{a}\\ref{gone}",
         "\\InputIfFileExists{none}{}{}\\input{\\jobname-none}\\ref{gone}",
+        "\\IfFileExists{none.tex}{\\input{none}}{}\\ref{gone}",
     ] {
         assert_eq!(issues_of("reads-known", body, &label), undefined("gone"), "{body}");
     }
@@ -523,4 +525,13 @@ fn a_reference_section_searches_its_own_database() {
     assert_eq!(issues_of("section", body, &files), [undefined("b"), undefined("gone")]);
     // Without the database nothing is known about the section.
     assert_eq!(issues_of("section-missing", body, &files[..1]), [undefined("b")]);
+}
+
+/// `\excludecomment` hides the block of a chapter read after it, not before.
+#[test]
+fn an_excluded_environment_hides_only_the_blocks_after_it() {
+    let files = [("a.tex", "\\begin{sol}\n\\label{q}\n\\end{sol}\n")];
+    let undefined = [tr1("en", "issues.undefined_reference", "q")];
+    assert_eq!(issues_of("sol-chapter", "\\excludecomment{sol}\\input{a}\\ref{q}", &files), undefined);
+    assert_eq!(issues_of("sol-before", "\\input{a}\\excludecomment{sol}\\ref{q}", &files), [""; 0]);
 }
