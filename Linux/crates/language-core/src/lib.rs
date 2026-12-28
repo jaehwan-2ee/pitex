@@ -28,7 +28,7 @@ pub use symbols::{symbols_in, SymbolCategory, TexSymbol, TEX_SYMBOLS};
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -858,7 +858,8 @@ pub struct LanguageFileSnapshot {
     /// `\bibliography{…}` / `\addbibresource{…}` targets as written.
     #[serde(rename = "bibliographyResources", default)]
     pub bibliography_resources: Vec<String>,
-    /// The branches of each `\if…\else…\fi`: TeX runs one of them.
+    /// The branches of each `\if…\else…\fi` or `\iftoggle{…}{…}{…}`: TeX
+    /// runs one of them.
     #[serde(rename = "conditionalBranches", default)]
     pub conditional_branches: Vec<Vec<SourceRange>>,
     /// UTF-8 ranges skipped by TeX (`\iffalse … \fi`). Navigation still
@@ -869,6 +870,45 @@ pub struct LanguageFileSnapshot {
     /// them from its arguments, or another document does (`xr`).
     #[serde(rename = "definesHiddenLabels", default)]
     pub defines_hidden_labels: bool,
+    #[serde(rename = "diagnosticFacts", default)]
+    pub diagnostic_facts: DiagnosticFacts,
+}
+
+/// What only `ProjectLanguageIndex::diagnostics` asks: what LaTeX, BibTeX and
+/// Biber do that the records do not show. Outline, navigation, rename and the
+/// include graph never read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DiagnosticFacts {
+    /// Reads whose file `includes` does not name: the name as written, or
+    /// the reading command.
+    pub unresolved_inputs: Vec<IncludeRecord>,
+    /// The macros and environments whose definition reads a file, by name.
+    pub reader_macros: Vec<(String, SourceRange)>,
+    /// Where a read stands that only runs when its file exists.
+    pub optional_reads: Vec<i64>,
+    /// `\zlabel` keys: only zref's own reference commands see them.
+    pub zref_labels: Vec<ReferenceRecord>,
+    /// A macro of the paper makes `\zlabel` keys from its arguments.
+    pub defines_hidden_zref_labels: bool,
+    /// Where the `\end{document}` that ends this file stands.
+    pub document_end: Option<i64>,
+    /// Where an `\excludecomment` (true) or `\includecomment` (false) stands
+    /// and its environment. An `\excludecomment` TeX may not run counts as false.
+    pub comment_switches: Vec<(i64, String, bool)>,
+    pub loads_biblatex: bool,
+    /// biblatex runs BibTeX in place of Biber.
+    pub bibtex_backend: bool,
+    /// Reference sections with databases of their own.
+    pub reference_sections: Vec<ReferenceSection>,
+    /// The `ids` of the entries, by which Biber finds them too.
+    pub entry_aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceSection {
+    pub range: SourceRange,
+    pub resources: Vec<String>,
 }
 
 impl LanguageFileSnapshot {
@@ -917,6 +957,7 @@ impl LanguageFileSnapshot {
             conditional_branches: parsed.conditional_branches,
             inactive_branches: parsed.inactive_branches,
             defines_hidden_labels: parsed.defines_hidden_labels,
+            diagnostic_facts: parsed.facts,
         })
     }
 
@@ -1029,9 +1070,15 @@ impl ProjectLanguageIndex {
         let mut citations: BTreeMap<String, Vec<SourceLocation>> = BTreeMap::new();
         let mut label_uses: Vec<(String, SourceLocation)> = Vec::new();
         let mut citation_uses: Vec<(String, SourceLocation)> = Vec::new();
+        let mut zref_labels: HashSet<&str> = HashSet::new();
+        let unread = self.unread_ranges();
+        let citation_keys = CitationKeys::new(self, &unread);
 
         for (source_id, snapshot) in &self.snapshots {
-            for record in &snapshot.references {
+            let is_read = |at: i64| range_holding(&unread[source_id.as_str()], at).is_none();
+            let facts = &snapshot.diagnostic_facts;
+            zref_labels.extend(facts.zref_labels.iter().filter(|r| is_read(r.range.utf8_offset)).map(|r| r.key.as_str()));
+            for record in snapshot.references.iter().filter(|r| is_read(r.range.utf8_offset)) {
                 let location = SourceLocation {
                     source_id: source_id.clone(),
                     range: record.range,
@@ -1051,6 +1098,10 @@ impl ProjectLanguageIndex {
                         .push(location),
                 }
             }
+            // Databases of different reference sections may share keys.
+            if citation_keys.section_only.contains(source_id.as_str()) {
+                continue;
+            }
             for entry in &snapshot.bibliography {
                 citations.entry(entry.key.clone()).or_default().push(SourceLocation {
                     source_id: source_id.clone(),
@@ -1058,10 +1109,12 @@ impl ProjectLanguageIndex {
                 });
             }
         }
+        let nested: HashMap<&str, NestedBranches> =
+            self.snapshots.iter().map(|(id, s)| (id.as_str(), NestedBranches::new(&s.conditional_branches))).collect();
         for (key, definitions) in labels.iter().filter(|(_, definitions)| definitions.len() > 1) {
             let clashing: Vec<SourceLocation> = definitions
                 .iter()
-                .filter(|one| definitions.iter().any(|other| other != *one && !self.are_alternatives(other, one)))
+                .filter(|one| definitions.iter().any(|other| other != *one && !Self::are_alternatives(&nested, other, one)))
                 .cloned()
                 .collect();
             if !clashing.is_empty() {
@@ -1080,9 +1133,16 @@ impl ProjectLanguageIndex {
         sorted_label_uses.sort_by(|a, b| language_parser::key_location_order(a, b));
         // Labels that packages write to the .aux (lastpage) never appear in source.
         const PACKAGE_LABELS: &[&str] = &["LastPage", "LastPages", "VeryLastPage"];
-        let hidden_labels = self.snapshots.values().any(|s| s.defines_hidden_labels);
+        let hidden_labels =
+            self.snapshots.values().any(|s| s.defines_hidden_labels) || self.reads_unindexed_files(&unread);
+        let hidden_zref_labels = self.snapshots.values().any(|s| s.diagnostic_facts.defines_hidden_zref_labels);
         for (key, location) in sorted_label_uses {
-            if !hidden_labels && !labels.contains_key(&key) && !PACKAGE_LABELS.contains(&key.as_str()) {
+            // `\zref`, `\zcref`, …: no other reference command starts with a `z`.
+            let zref_defines = || {
+                let source = &self.snapshots[&location.source_id].source;
+                (hidden_zref_labels || zref_labels.contains(key.as_str())) && source[location.range.utf8_offset as usize..].starts_with("\\z")
+            };
+            if !hidden_labels && !labels.contains_key(&key) && !PACKAGE_LABELS.contains(&key.as_str()) && !zref_defines() {
                 result.push(LanguageDiagnostic::MissingLabel {
                     key,
                     use_location: location,
@@ -1091,45 +1151,12 @@ impl ProjectLanguageIndex {
         }
         let mut sorted_citation_uses = citation_uses;
         sorted_citation_uses.sort_by(|a, b| language_parser::key_location_order(a, b));
-        // A citation is only known missing when every bibliography the
-        // project declares is in the index (one in TEXMF or a reference
-        // manager's folder can hold any key), or, with none declared, when
-        // \bibitem entries are the bibliography.
-        let bibliography_ids: Vec<&str> = self
-            .snapshots
-            .values()
-            .filter(|s| s.dialect == TeXDialect::Bibtex)
-            .map(|s| s.source_id())
-            .collect();
-        let declared: Vec<(&String, &String)> = self
-            .snapshots
-            .iter()
-            .flat_map(|(id, s)| s.bibliography_resources.iter().map(move |r| (id, r)))
-            .collect();
-        let indexed_bibliography = declared.iter().all(|(id, resource)| {
-            let target = if resource.ends_with(".bib") {
-                resource.to_string()
-            } else {
-                format!("{resource}.bib")
-            };
-            let joined = Self::join_with_extension(&target, id, "bib");
-            let suffix = format!("/{target}");
-            bibliography_ids
-                .iter()
-                .any(|b| *b == joined || *b == target || b.ends_with(&suffix))
-        });
-        let can_report_citations = if declared.is_empty() {
-            self.references()
-                .iter()
-                .any(|(_, r)| r.kind == ReferenceKind::BibliographyEntry)
-        } else {
-            indexed_bibliography
-        };
-        for (key, location) in sorted_citation_uses {
-            if can_report_citations && !citations.contains_key(&key) {
+        let cited = CitationKeys::spellings(sorted_citation_uses.iter().map(|(key, _)| key.as_str()));
+        for (key, location) in &sorted_citation_uses {
+            if citation_keys.misses(key, location, &cited) {
                 result.push(LanguageDiagnostic::MissingCitation {
-                    key,
-                    use_location: location,
+                    key: key.clone(),
+                    use_location: location.clone(),
                 });
             }
         }
@@ -1139,13 +1166,161 @@ impl ProjectLanguageIndex {
         result
     }
 
+    /// Per file, in order, the text TeX never runs although its records are
+    /// kept: an `\excludecomment` environment, and what follows the end of
+    /// the document.
+    fn unread_ranges(&self) -> HashMap<&str, Vec<SourceRange>> {
+        let mut unread: HashMap<&str, Vec<SourceRange>> = HashMap::new();
+        let switches = || self.snapshots.values().flat_map(|s| &s.diagnostic_facts.comment_switches);
+        let included: HashSet<&str> = switches().filter(|s| !s.2).map(|s| s.1.as_str()).collect();
+        if switches().any(|s| !included.contains(s.1.as_str())) {
+            let read: HashSet<String> = self
+                .snapshots
+                .iter()
+                .flat_map(|(id, s)| s.includes.iter().map(move |i| self.resolve(&i.target, id, "")))
+                .collect();
+            for id in self.snapshots.keys().filter(|id| !read.contains(*id)) {
+                self.skip_excluded_blocks(id, &included, &mut HashSet::new(), &mut unread);
+            }
+        }
+        for (id, snapshot) in &self.snapshots {
+            let ranges = unread.entry(id).or_default();
+            if let Some(end) = snapshot.diagnostic_facts.document_end {
+                ranges.push(SourceRange::lexer_range(end as usize, snapshot.source.len() - end as usize));
+            }
+        }
+        unread
+    }
+
+    /// Follows the reads of `id` as TeX does: an `\excludecomment` hides the
+    /// blocks after it, in this file and in those read later. `excluded` are
+    /// the environments hidden so far.
+    fn skip_excluded_blocks<'a>(
+        &'a self,
+        id: &str,
+        included: &HashSet<&str>,
+        excluded: &mut HashSet<&'a str>,
+        unread: &mut HashMap<&'a str, Vec<SourceRange>>,
+    ) {
+        let Some((id, snapshot)) = self.snapshots.get_key_value(id) else { return };
+        if snapshot.dialect == TeXDialect::Bibtex || unread.contains_key(id.as_str()) {
+            return;
+        }
+        // A file that reads itself is not followed again.
+        unread.insert(id, Vec::new());
+        let facts = &snapshot.diagnostic_facts;
+        let end = facts.document_end.unwrap_or(snapshot.source.len() as i64);
+        // In text order, each read (true) and `\excludecomment` (false).
+        let reads = snapshot.includes.iter().map(|i| (i.range.utf8_offset, i.target.as_str(), true));
+        let reads = reads.filter(|r| range_holding(&snapshot.inactive_branches, r.0).is_none());
+        let switches = facts.comment_switches.iter().filter(|s| !included.contains(s.1.as_str()));
+        let mut events: Vec<(i64, &str, bool)> =
+            reads.chain(switches.map(|s| (s.0, s.1.as_str(), false))).filter(|e| e.0 < end).collect();
+        events.sort_by_key(|e| e.0);
+        let mut events = events.into_iter().peekable();
+        let live = blank_inert(&snapshot.source[..end as usize]);
+        let mut ranges = Vec::new();
+        // Blocks still being typed hide nothing.
+        let mut unclosed: HashSet<&str> = HashSet::new();
+        let mut index = 0;
+        loop {
+            let begin = live[index..].find("\\begin{").map(|found| index + found);
+            while let Some((_, name, is_read)) = events.next_if(|e| begin.map_or(true, |begin| e.0 < begin as i64)) {
+                if is_read {
+                    self.skip_excluded_blocks(&self.resolve(name, id, ""), included, excluded, unread);
+                } else {
+                    excluded.insert(name);
+                }
+            }
+            let Some(begin) = begin else { break };
+            index = begin + "\\begin{".len();
+            let name = live[index..].split('}').next().unwrap_or("");
+            if !excluded.contains(name) || unclosed.contains(name) {
+                continue;
+            }
+            match find_verbatim_end(snapshot.source.as_bytes(), index, name).filter(|&block_end| block_end < live.len()) {
+                Some(block_end) => {
+                    ranges.push(SourceRange::lexer_range(begin, block_end - begin));
+                    index = block_end;
+                    while events.next_if(|e| e.0 < block_end as i64).is_some() {}
+                }
+                None => {
+                    unclosed.insert(name);
+                }
+            }
+        }
+        unread.insert(id, ranges);
+    }
+
+    /// Whether TeX runs a read whose file is not in the index: any label may
+    /// be defined there.
+    fn reads_unindexed_files(&self, unread: &HashMap<&str, Vec<SourceRange>>) -> bool {
+        // What a build writes or TeX ships, and no label is in.
+        let holds_no_label = |target: &str| {
+            let name = target.trim_matches('"').rsplit('/').next().unwrap_or("");
+            name.ends_with(".bbl") || language_parser::is_drawing(name) || name.starts_with("glyphtounicode")
+        };
+        self.snapshots.iter().any(|(id, snapshot)| {
+            let runs = |include: &&IncludeRecord| {
+                let at = include.range.utf8_offset;
+                !holds_no_label(&include.target)
+                    && snapshot.diagnostic_facts.optional_reads.binary_search(&at).is_err()
+                    && range_holding(&unread[id.as_str()], at).is_none()
+                    && range_holding(&snapshot.inactive_branches, at).is_none()
+            };
+            // The app resolves some of these reads itself, at the same offset.
+            let resolved: HashSet<i64> = snapshot.includes.iter().map(|i| i.range.utf8_offset).collect();
+            snapshot.includes.iter().filter(runs).any(|i| !self.snapshots.contains_key(&self.resolve(&i.target, id, "")))
+                || snapshot
+                    .diagnostic_facts
+                    .unresolved_inputs
+                    .iter()
+                    .filter(runs)
+                    // The name is known, so the app adds the file when it exists.
+                    .any(|i| !resolved.contains(&i.range.utf8_offset) && !is_job_file(&i.target))
+        }) || self.uses_reader_macro(unread)
+    }
+
+    /// Whether TeX runs a macro or an environment whose definition reads a file.
+    fn uses_reader_macro(&self, unread: &HashMap<&str, Vec<SourceRange>>) -> bool {
+        let runs = |id: &str, snapshot: &LanguageFileSnapshot, at: i64| {
+            range_holding(&unread[id], at).is_none() && range_holding(&snapshot.inactive_branches, at).is_none()
+        };
+        let readers: HashSet<&str> = self
+            .snapshots
+            .iter()
+            .flat_map(|(id, s)| s.diagnostic_facts.reader_macros.iter().filter(move |m| runs(id, s, m.1.utf8_offset)))
+            .map(|m| m.0.as_str())
+            .collect();
+        if readers.is_empty() {
+            return false;
+        }
+        self.snapshots.iter().filter(|(_, s)| s.dialect == TeXDialect::Latex).any(|(id, snapshot)| {
+            let definitions: Vec<SourceRange> = snapshot.diagnostic_facts.reader_macros.iter().map(|m| m.1).collect();
+            let live = blank_inert(&snapshot.source);
+            let mut before = "";
+            let mut index = 0;
+            live.split(|c: char| !c.is_ascii_alphabetic() && c != '@').any(|word| {
+                let at = index;
+                index = at + word.len() + live[at + word.len()..].chars().next().map_or(0, char::len_utf8);
+                if word.is_empty() {
+                    return false;
+                }
+                let is_command = live[..at].ends_with('\\');
+                let is_name = is_command || matches!(before, "begin" | "csname" | "@nameuse" | "UseName");
+                before = if is_command { word } else { "" };
+                is_name
+                    && readers.contains(word)
+                    && range_holding(&definitions, at as i64).is_none()
+                    && runs(id, snapshot, at as i64)
+            })
+        })
+    }
+
     /// Whether TeX runs at most one of two definitions: they are in
     /// different branches of one conditional.
-    fn are_alternatives(&self, a: &SourceLocation, b: &SourceLocation) -> bool {
-        let Some(snapshot) = self.snapshots.get(&a.source_id).filter(|_| a.source_id == b.source_id) else {
-            return false;
-        };
-        snapshot.conditional_branches.iter().any(|branches| {
+    fn are_alternatives(nested: &HashMap<&str, NestedBranches>, a: &SourceLocation, b: &SourceLocation) -> bool {
+        a.source_id == b.source_id && nested[a.source_id.as_str()].before(a.range.utf8_offset).any(|branches| {
             let branch = |at: &SourceLocation| {
                 branches.iter().position(|r| (r.utf8_offset..r.end_utf8_offset()).contains(&at.range.utf8_offset))
             };
@@ -1379,6 +1554,170 @@ impl ProjectLanguageIndex {
     }
 }
 
+/// Whether `target` is a file name whose only macro is `\jobname`.
+pub fn is_job_file(target: &str) -> bool {
+    target.contains("\\jobname") && !target.replace("\\jobname", "").contains(['\\', '#'])
+}
+
+/// The one of the ordered, disjoint `ranges` that holds `at`.
+fn range_holding(ranges: &[SourceRange], at: i64) -> Option<usize> {
+    let after = ranges.partition_point(|r| r.utf8_offset <= at);
+    after.checked_sub(1).filter(|&i| at < ranges[i].end_utf8_offset())
+}
+
+/// The branches of a file's conditionals by position, each with the
+/// conditional around it: a label is compared with those that may hold it,
+/// not with every one of the file.
+struct NestedBranches<'a>(Vec<(&'a [SourceRange], Option<usize>)>);
+
+impl<'a> NestedBranches<'a> {
+    fn new(conditionals: &'a [Vec<SourceRange>]) -> Self {
+        let end = |branches: &[SourceRange]| branches[branches.len() - 1].end_utf8_offset();
+        let mut sorted: Vec<&[SourceRange]> = conditionals.iter().filter(|b| !b.is_empty()).map(Vec::as_slice).collect();
+        sorted.sort_by_key(|branches| branches[0].utf8_offset);
+        let mut nested: Vec<(&[SourceRange], Option<usize>)> = Vec::new();
+        let mut around = None;
+        for branches in sorted {
+            while let Some(outer) = around.filter(|&outer: &usize| end(nested[outer].0) <= branches[0].utf8_offset) {
+                around = nested[outer].1;
+            }
+            nested.push((branches, around));
+            around = Some(nested.len() - 1);
+        }
+        Self(nested)
+    }
+
+    /// The last conditional that starts before `at` and those around it.
+    fn before(&self, at: i64) -> impl Iterator<Item = &'a [SourceRange]> + '_ {
+        let last = self.0.partition_point(|(branches, _)| branches[0].utf8_offset <= at).checked_sub(1);
+        std::iter::successors(last, |&i| self.0[i].1).map(|i| self.0[i].0)
+    }
+}
+
+/// Which cited keys BibTeX or Biber finds, and in which databases it looks.
+struct CitationKeys<'a> {
+    /// Per database, its keys: exact for Biber, by lowercase spelling for BibTeX.
+    databases: HashMap<&'a str, (HashSet<&'a str>, HashMap<String, HashSet<&'a str>>)>,
+    bibitems: HashSet<&'a str>,
+    /// The databases outside reference sections. None while one is not in the
+    /// index (in TEXMF or a reference manager's folder it can hold any key).
+    shared: Option<Vec<&'a str>>,
+    /// The same for each reference section of each file.
+    sections: HashMap<&'a str, (Vec<SourceRange>, Vec<Option<Vec<&'a str>>>)>,
+    /// The same where a file is read inside a section. Which one is not
+    /// followed: any database may hold its keys.
+    read_in_any: Option<Vec<&'a str>>,
+    /// Databases only a reference section names.
+    section_only: HashSet<&'a str>,
+    /// The files a reference section with its own databases reads.
+    read_in_section: HashSet<String>,
+}
+
+impl<'a> CitationKeys<'a> {
+    fn new(index: &'a ProjectLanguageIndex, unread: &HashMap<&str, Vec<SourceRange>>) -> Self {
+        let files = || index.snapshots.iter().map(|(id, s)| (id.as_str(), s));
+        let facts = || index.snapshots.values().map(|s| &s.diagnostic_facts);
+        let biber = facts().any(|f| f.loads_biblatex) && !facts().any(|f| f.bibtex_backend);
+        let databases: HashMap<_, _> = files()
+            .filter(|(_, s)| s.dialect == TeXDialect::Bibtex)
+            .map(|(id, s)| {
+                let keys = s.bibliography.iter().map(|e| e.key.as_str());
+                let folded = if biber { HashMap::new() } else { Self::spellings(keys.clone()) };
+                let aliases = s.diagnostic_facts.entry_aliases.iter().filter(|_| biber).map(String::as_str);
+                (id, (keys.chain(aliases).collect(), folded))
+            })
+            .collect();
+        let find = |id: &str, resource: &str| {
+            let target = if resource.ends_with(".bib") {
+                resource.to_string()
+            } else {
+                format!("{resource}.bib")
+            };
+            let joined = ProjectLanguageIndex::join_with_extension(&target, id, "bib");
+            let suffix = format!("/{target}");
+            let exact = databases.get_key_value(joined.as_str()).or_else(|| databases.get_key_value(target.as_str()));
+            exact.map(|(b, _)| *b).or_else(|| databases.keys().copied().filter(|b| b.ends_with(&suffix)).min())
+        };
+        let declared: Vec<Option<&'a str>> =
+            files().flat_map(|(id, s)| s.bibliography_resources.iter().map(move |r| (id, r))).map(|(id, r)| find(id, r)).collect();
+        let sections: HashMap<&'a str, (Vec<SourceRange>, Vec<Option<Vec<&'a str>>>)> = files()
+            .map(|(id, s)| {
+                let sections = s.diagnostic_facts.reference_sections.iter();
+                (id, sections.map(|s| (s.range, s.resources.iter().map(|r| find(id, r)).collect())).unzip())
+            })
+            .collect();
+        let own = || sections.values().flat_map(|(_, databases)| databases);
+        let mut section_only: HashSet<&str> = own().flatten().flatten().copied().collect();
+        for shared in declared.iter().flatten() {
+            section_only.remove(shared);
+        }
+        // With no database declared, `\bibitem` entries are the bibliography.
+        let bibitems: HashSet<&str> = files()
+            .flat_map(|(id, s)| s.references.iter().filter(move |r| range_holding(&unread[id], r.range.utf8_offset).is_none()))
+            .filter(|r| r.kind == ReferenceKind::BibliographyEntry)
+            .map(|r| r.key.as_str())
+            .collect();
+        let shared: Option<Vec<&str>> = if declared.is_empty() {
+            (!bibitems.is_empty()).then(|| databases.keys().copied().filter(|id| !section_only.contains(id)).collect())
+        } else if declared.iter().all(Option::is_some) {
+            Some(databases.keys().copied().filter(|id| !section_only.contains(id)).collect())
+        } else {
+            None
+        };
+        let read_in_any = (shared.is_some() && own().all(Option::is_some)).then(|| databases.keys().copied().collect());
+        let mut pending: Vec<String> = files()
+            .flat_map(|(id, s)| {
+                let ranges = &sections[id].0;
+                s.includes
+                    .iter()
+                    .filter(|i| range_holding(ranges, i.range.utf8_offset).is_some())
+                    .map(move |i| index.resolve(&i.target, id, ""))
+            })
+            .collect();
+        let mut read_in_section = HashSet::new();
+        while let Some(id) = pending.pop() {
+            let Some(snapshot) = index.snapshots.get(&id) else { continue };
+            if read_in_section.insert(id.clone()) {
+                pending.extend(snapshot.includes.iter().map(|i| index.resolve(&i.target, &id, "")));
+            }
+        }
+        Self { databases, bibitems, shared, sections, read_in_any, section_only, read_in_section }
+    }
+
+    /// The spellings of each key, by the lowercase one BibTeX compares.
+    fn spellings<'k>(keys: impl Iterator<Item = &'k str>) -> HashMap<String, HashSet<&'k str>> {
+        let mut spellings: HashMap<String, HashSet<&str>> = HashMap::new();
+        for key in keys {
+            spellings.entry(key.to_ascii_lowercase()).or_default().insert(key);
+        }
+        spellings
+    }
+
+    /// Whether no database `key` is looked up in at `location` holds it.
+    /// `cited` are the `spellings` of every citation.
+    fn misses(&self, key: &str, location: &SourceLocation, cited: &HashMap<String, HashSet<&str>>) -> bool {
+        if self.bibitems.contains(key) {
+            return false;
+        }
+        let id = location.source_id.as_str();
+        let (ranges, own) = &self.sections[id];
+        let applicable = match range_holding(ranges, location.range.utf8_offset) {
+            Some(section) => &own[section],
+            None if self.read_in_section.contains(id) => &self.read_in_any,
+            None => &self.shared,
+        };
+        let Some(applicable) = applicable else { return false };
+        let applicable = || applicable.iter().map(|id| &self.databases[id]);
+        if applicable().any(|(exact, _)| exact.contains(key)) {
+            return false;
+        }
+        // BibTeX ignores case, but stops at a key the paper cites in two spellings.
+        let folded = key.to_ascii_lowercase();
+        let spellings: HashSet<&str> = applicable().filter_map(|(_, by_case)| by_case.get(&folded)).flatten().copied().collect();
+        spellings.len() != 1 || cited.get(&folded).is_some_and(|c| c.len() > 1)
+    }
+}
+
 pub struct LanguageIndex;
 
 impl LanguageIndex {
@@ -1427,7 +1766,21 @@ mod language_parser {
         pub conditional_branches: Vec<Vec<SourceRange>>,
         pub inactive_branches: Vec<SourceRange>,
         pub defines_hidden_labels: bool,
+        pub facts: DiagnosticFacts,
     }
+
+    /// Commands that read a file which may define labels.
+    const READERS: &[&str] = &[
+        "input", "include", "subfile", "subfileinclude", "InputIfFileExists",
+        "import", "subimport", "includefrom", "inputfrom", "subincludefrom", "subinputfrom",
+    ];
+
+    /// Conditionals that take their two branches as arguments, after this
+    /// many others.
+    const BRANCH_ARGUMENT_COMMANDS: &[(&str, usize)] = &[
+        ("iftoggle", 1), ("nottoggle", 1), ("ifbool", 1), ("notbool", 1), ("ifboolexpr", 1),
+        ("ifthenelse", 1), ("IfFileExists", 1), ("ifstrequal", 2),
+    ];
 
     /// Commands whose `label=` option is a `\label`. Any other command's is
     /// not: TikZ prints the one of `\node[label=above:A]`.
@@ -1497,6 +1850,7 @@ mod language_parser {
         before: Parsed,
         custom_verbatim: Vec<String>,
         custom_lists: Vec<String>,
+        braces: i64,
     }
 
     fn parse_latex(source_id: &str, source: &str, reads_inactive: bool) -> Result<Parsed, LanguageCoreError> {
@@ -1510,6 +1864,14 @@ mod language_parser {
         // The open conditionals: their finished branches, where the current one starts, and whether it is `\iftrue`.
         let mut conditionals: Vec<(Vec<SourceRange>, usize, bool)> = Vec::new();
         let mut inactive: Option<Inactive> = None;
+        // Open braces, and open environments inside `document`.
+        let (mut braces, mut environments) = (0i64, 0i64);
+        // The open braces and conditionals at `\begin{document}`.
+        let mut document: Option<(i64, usize)> = None;
+        // Where the open reference section starts, and its own databases.
+        let mut section: Option<(usize, Vec<String>)> = None;
+        // The files open `\IfFileExists{…}{…}` branches test, and where each ends.
+        let mut tested_files: Vec<(usize, String)> = Vec::new();
         let mut index = 0usize;
         while index < bytes.len() || inactive.is_some() {
             if inactive.as_ref().is_some_and(|skipped| index >= skipped.end) {
@@ -1520,6 +1882,7 @@ mod language_parser {
                 result.includes.extend(links);
                 custom_verbatim = skipped.custom_verbatim;
                 custom_lists = skipped.custom_lists;
+                braces = skipped.braces;
                 index = skipped.end;
                 verbatim_body = None;
                 continue;
@@ -1538,6 +1901,7 @@ mod language_parser {
                 continue;
             }
             if bytes[index] != b'\\' {
+                braces += i64::from(bytes[index] == b'{') - i64::from(bytes[index] == b'}');
                 index += 1;
                 continue;
             }
@@ -1580,7 +1944,32 @@ mod language_parser {
                     | "edef" | "xdef" | "let"
             ) {
                 index = skip_definition(index, bytes);
-                result.defines_hidden_labels = result.defines_hidden_labels || makes_label(&bytes[command_start..index], &custom_lists);
+                let definition = &bytes[command_start..index];
+                result.defines_hidden_labels = result.defines_hidden_labels || makes_label(definition, &custom_lists);
+                result.facts.defines_hidden_zref_labels |= runs_any(definition, &["zlabel"]);
+                if reads_a_file(definition) && bytes.get(index) != Some(&b'@') {
+                    let range = SourceRange::new(command_start as i64, (index - command_start) as i64)?;
+                    let name = defined_name(&source[name_start + command.len()..index]);
+                    if name.is_empty() {
+                        result.facts.unresolved_inputs.push(IncludeRecord::new(format!("\\{command}"), range)?);
+                    } else {
+                        result.facts.reader_macros.push((name.to_string(), range));
+                    }
+                }
+                continue;
+            }
+            if command == "end" && inactive.is_none() {
+                match group_after(index, bytes).map(|g| trimmed(&group_text(bytes, g.0, g.1)).to_string()).as_deref() {
+                    // Not one a conditional may skip or an example prints.
+                    Some("document") if environments == 0 && document == Some((braces, conditionals.len())) => {
+                        result.facts.document_end = result.facts.document_end.or(Some(command_start as i64));
+                    }
+                    Some("refsection") => {
+                        close_section(&mut section, command_start, &mut result)?;
+                        environments -= 1;
+                    }
+                    _ => environments -= 1,
+                }
                 continue;
             }
             if command == "hyperref" {
@@ -1616,7 +2005,8 @@ mod language_parser {
             let (reference_command, citation_command) = if sectioning.is_some()
                 || matches!(
                     command,
-                    "include" | "input" | "subfile" | "label" | "bibitem" | "begin"
+                    "include" | "input" | "subfile" | "subfileinclude" | "label" | "linelabel" | "nllabel" | "zlabel"
+                        | "bibitem" | "begin"
                         | "bibliography" | "addbibresource"
                 )
             {
@@ -1640,6 +2030,7 @@ mod language_parser {
                                             before,
                                             custom_verbatim: custom_verbatim.clone(),
                                             custom_lists: custom_lists.clone(),
+                                            braces,
                                         });
                                     }
                                     index = body_start;
@@ -1664,6 +2055,7 @@ mod language_parser {
                                             before,
                                             custom_verbatim: custom_verbatim.clone(),
                                             custom_lists: custom_lists.clone(),
+                                            braces,
                                         });
                                     }
                                 }
@@ -1676,12 +2068,60 @@ mod language_parser {
                                 );
                             }
                         }
+                    } else if let Some(&(_, before)) = BRANCH_ARGUMENT_COMMANDS.iter().find(|(name, _)| *name == command) {
+                        let mut groups = Vec::new();
+                        let mut next = index;
+                        while groups.len() < before + 2 {
+                            let Some(group) = group_after(skip_comments(next, bytes), bytes) else { break };
+                            groups.push(SourceRange::new(group.0 as i64, (group.1 - group.0) as i64)?);
+                            next = group.2;
+                        }
+                        if groups.len() == before + 2 {
+                            let branches = groups.split_off(before);
+                            if command == "IfFileExists" {
+                                let tested = groups[0].utf8_offset as usize..groups[0].end_utf8_offset() as usize;
+                                tested_files.retain(|(end, _)| *end > command_start);
+                                tested_files.push((branches[0].end_utf8_offset() as usize, tex_name(&source[tested]).to_string()));
+                            }
+                            result.conditional_branches.push(branches);
+                        }
+                    } else if matches!(command, "excludecomment" | "includecomment" | "specialcomment") {
+                        if let Some(name) = group_after(index, bytes).map(|g| trimmed(&group_text(bytes, g.0, g.1)).to_string()) {
+                            let certain = braces == 0 && conditionals.is_empty() && result.facts.document_end.is_none();
+                            let excludes = command == "excludecomment" && certain;
+                            result.facts.comment_switches.push((command_start as i64, name, excludes));
+                        }
+                    } else if matches!(command, "usepackage" | "RequirePackage") {
+                        let options_end = skip_optional_arguments(index, bytes);
+                        let packages = group_after(options_end, bytes).map(|g| group_text(bytes, g.0, g.1)).unwrap_or_default();
+                        if packages.split(',').any(|p| trimmed(p).starts_with("biblatex")) {
+                            result.facts.loads_biblatex = true;
+                            let options: String =
+                                group_text(bytes, index, options_end).chars().filter(|c| !c.is_whitespace()).collect();
+                            result.facts.bibtex_backend |= options.contains("backend=bibtex");
+                        }
+                    } else if matches!(command, "newrefsection" | "endrefsection") && inactive.is_none() {
+                        close_section(&mut section, command_start, &mut result)?;
+                        if command == "newrefsection" {
+                            section = own_databases(index, bytes).map(|resources| (index, resources));
+                        }
+                    } else if READERS.contains(&command) && bytes.get(index) != Some(&b'@') {
+                        // The parser does not follow these; an `\InputIfFileExists`
+                        // with a plain name is certain, as the file is optional.
+                        let name = group_after(index, bytes).map(|g| group_text(bytes, g.0, g.1)).unwrap_or_default();
+                        if command != "InputIfFileExists" || name.contains(['\\', '#']) {
+                            let target = if command == "InputIfFileExists" { name } else { format!("\\{command}") };
+                            let range = SourceRange::new(command_start as i64, (index - command_start) as i64)?;
+                            result.facts.unresolved_inputs.push(IncludeRecord::new(target, range)?);
+                        }
                     } else if command == "newlist" {
                         custom_lists.extend(group_after(index, bytes).map(|g| trimmed(&group_text(bytes, g.0, g.1)).to_string()));
                     } else if LABEL_MAKERS.contains(&command)
                         || BOX_DECLARATIONS.contains(&command) && makes_label(&bytes[index..skip_definition(index, bytes)], &custom_lists)
                     {
                         result.defines_hidden_labels = true;
+                    } else if BOX_DECLARATIONS.contains(&command) {
+                        result.facts.defines_hidden_zref_labels |= runs_any(&bytes[index..skip_definition(index, bytes)], &["zlabel"]);
                     }
                     if LABEL_OPTION_COMMANDS.contains(&command) {
                         let star = usize::from(bytes.get(index) == Some(&b'*'));
@@ -1695,8 +2135,23 @@ mod language_parser {
                 index += 1;
             }
             index = skip_optional_arguments(index, bytes);
+            // A name with a macro in it may be another file's.
+            let is_tested = |name: &str| {
+                !name.contains(['\\', '#'])
+                    && tested_files.iter().any(|(end, tested)| command_start < *end && tested == tex_name(name))
+            };
             let Some(group) = group_after(index, bytes) else {
                 let range = SourceRange::new(command_start as i64, (index - command_start) as i64)?;
+                if READERS.contains(&command) && bytes.get(index) != Some(&b'@') {
+                    // The primitive `\input name`, or `\let\oldinput\input`.
+                    let rest = source[index..].trim_start_matches([' ', '\t']);
+                    let name = rest.split(|c: char| c.is_whitespace() || "\\{}%".contains(c)).next().unwrap_or("");
+                    if is_tested(name) {
+                        result.facts.optional_reads.push(command_start as i64);
+                    }
+                    let target = if name.is_empty() { format!("\\{command}") } else { name.to_string() };
+                    result.facts.unresolved_inputs.push(IncludeRecord::new(target, range)?);
+                }
                 result.diagnostics.push(LanguageDiagnostic::MalformedGroup {
                     source_id: source_id.to_string(),
                     command: command.to_string(),
@@ -1739,6 +2194,7 @@ mod language_parser {
                 }
                 // `\section{Intro\label{sec:intro}}`: the title may hold labels.
                 index = group.0;
+                braces += 1;
                 continue;
             }
             if reference_command || citation_command {
@@ -1758,18 +2214,27 @@ mod language_parser {
             }
             let single_key = keys.len() == 1 && keys[0] == value;
             match command {
-                "include" | "input" | "subfile" if !value.contains('\\') => {
+                "include" | "input" | "subfile" | "subfileinclude" if value.contains('\\') => {
+                    result.facts.unresolved_inputs.push(IncludeRecord::new(value, command_range)?);
+                }
+                "include" | "input" | "subfile" | "subfileinclude" => {
+                    if is_tested(&value) {
+                        result.facts.optional_reads.push(command_start as i64);
+                    }
                     result.includes.push(IncludeRecord::new(value, command_range)?);
                     result.minimap.push(MinimapRange {
                         kind: MinimapRangeKind::Include,
                         range: command_range,
                     });
                 }
-                "label" | "bibitem" if single_key => {
-                    let kind = if command == "label" {
-                        ReferenceKind::Label
-                    } else {
+                "zlabel" if single_key => {
+                    result.facts.zref_labels.push(ReferenceRecord::new(ReferenceKind::Label, value, command_range)?);
+                }
+                "label" | "linelabel" | "nllabel" | "bibitem" if single_key => {
+                    let kind = if command == "bibitem" {
                         ReferenceKind::BibliographyEntry
+                    } else {
+                        ReferenceKind::Label
                     };
                     result.references.push(ReferenceRecord::new(kind, value, command_range)?);
                     result.minimap.push(MinimapRange {
@@ -1778,8 +2243,10 @@ mod language_parser {
                     });
                 }
                 // The body of a definition the parser does not know (`\newcommandx`).
-                "label" if value.contains('#') => result.defines_hidden_labels = true,
+                "label" | "linelabel" | "nllabel" if value.contains('#') => result.defines_hidden_labels = true,
+                "zlabel" if value.contains('#') => result.facts.defines_hidden_zref_labels = true,
                 "bibliography" | "addbibresource" => {
+                    result.facts.loads_biblatex |= command == "addbibresource";
                     result.bibliography_resources.extend(keys);
                 }
                 "begin" => {
@@ -1794,6 +2261,18 @@ mod language_parser {
                     } else {
                         collect_option_labels(bytes, index, !prints_label(&value, &custom_lists), &mut result)?
                     };
+                    if inactive.is_none() && !verbatim {
+                        if value == "document" && document.is_none() {
+                            document = Some((braces, conditionals.len()));
+                            environments = 0;
+                        } else {
+                            environments += 1;
+                        }
+                        if value == "refsection" {
+                            close_section(&mut section, command_start, &mut result)?;
+                            section = own_databases(index, bytes).map(|resources| (index, resources));
+                        }
+                    }
                     if verbatim {
                         if let Some(end) = super::find_verbatim_end(bytes, options_end, &value) {
                             let mut close = end + 4;
@@ -1809,7 +2288,30 @@ mod language_parser {
                 _ => {}
             }
         }
+        close_section(&mut section, bytes.len(), &mut result)?;
         Ok(result)
+    }
+
+    /// The databases in the `[…]` of a reference section; without any it
+    /// searches the shared ones.
+    fn own_databases(start: usize, bytes: &[u8]) -> Option<Vec<String>> {
+        let end = skip_optional_arguments(start, bytes);
+        let options = group_text(bytes, start, end);
+        let names = trimmed(&options).strip_prefix('[')?.split(']').next()?;
+        let names: Vec<String> = names.split(',').map(trimmed).filter(|n| !n.is_empty()).map(str::to_string).collect();
+        (!names.is_empty()).then_some(names)
+    }
+
+    fn close_section(
+        section: &mut Option<(usize, Vec<String>)>,
+        end: usize,
+        result: &mut Parsed,
+    ) -> Result<(), LanguageCoreError> {
+        if let Some((start, resources)) = section.take() {
+            let range = SourceRange::new(start as i64, (end - start) as i64)?;
+            result.facts.reference_sections.push(ReferenceSection { range, resources });
+        }
+        Ok(())
     }
 
     fn parse_bibtex(source_id: &str, source: &str) -> Result<Parsed, LanguageCoreError> {
@@ -1893,7 +2395,10 @@ mod language_parser {
             let stop = end.map_or_else(unclosed_end, |end| end - 1);
             let range = SourceRange::new(start as i64, (end.unwrap_or(stop) - start) as i64)?;
             let mut entry = BibTeXEntry::new(entry_type.clone(), key, range)?;
-            (entry.title, entry.author, entry.year, entry.author_short) = bibtex_fields(bytes, index + 1, stop);
+            let ids;
+            (entry.title, entry.author, entry.year, entry.author_short, ids) = bibtex_fields(bytes, index + 1, stop);
+            let ids = ids.unwrap_or_default();
+            result.facts.entry_aliases.extend(ids.split(',').map(trimmed).filter(|id| !id.is_empty()).map(str::to_string));
             result.bibliography.push(entry);
             let Some(end) = end else {
                 result.diagnostics.push(LanguageDiagnostic::MalformedGroup {
@@ -1913,7 +2418,7 @@ mod language_parser {
         Ok(result)
     }
 
-    /// `(title, author, year, author_short)` from the `name = value` list of
+    /// `(title, author, year, author_short, ids)` from the `name = value` list of
     /// one entry body. Values may be `{…}`, `"…"`, bare, or `#`-joined; braces
     /// are dropped and whitespace collapsed for display. Macros stay unexpanded.
     #[allow(clippy::type_complexity)]
@@ -1921,8 +2426,8 @@ mod language_parser {
         bytes: &[u8],
         mut index: usize,
         stop: usize,
-    ) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
-        let (mut title, mut author, mut year, mut author_short) = (None, None, None, None);
+    ) -> (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>) {
+        let (mut title, mut author, mut year, mut author_short, mut ids) = (None, None, None, None, None);
         loop {
             while index < stop && (is_whitespace(bytes[index]) || bytes[index] == b',' || bytes[index] == b'%') {
                 if bytes[index] == b'%' {
@@ -2000,6 +2505,7 @@ mod language_parser {
                 "title" => &mut title,
                 "author" => &mut author,
                 "year" => &mut year,
+                "ids" => &mut ids,
                 _ => continue,
             };
             let value = value.replace(['{', '}'], "").split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2007,7 +2513,7 @@ mod language_parser {
                 *slot = Some(value);
             }
         }
-        (title, author, year, author_short)
+        (title, author, year, author_short, ids)
     }
 
     /// (contentStart, contentEnd, end) of a `{…}` group after `start`.
@@ -2242,6 +2748,64 @@ mod language_parser {
         byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r'
     }
 
+    /// Whether the text of a definition runs one of `commands`.
+    fn runs_any(definition: &[u8], commands: &[&str]) -> bool {
+        let is_name = |b: &u8| is_letter(*b) || *b == b'@';
+        definition.split(|&b| b == b'\\').skip(1).any(|word| {
+            let end = word.iter().position(|b| !is_name(b)).unwrap_or(word.len());
+            std::str::from_utf8(&word[..end]).is_ok_and(|name| commands.contains(&name))
+        })
+    }
+
+    /// What Inkscape and matplotlib write for `\input`: no label is in it.
+    pub(crate) fn is_drawing(name: &str) -> bool {
+        name.ends_with(".pdf_tex") || name.ends_with(".pgf")
+    }
+
+    /// Whether the text of a definition reads a file that may hold labels, so
+    /// not `\import{figs/}{#1.pdf_tex}`.
+    fn reads_a_file(definition: &[u8]) -> bool {
+        definition.iter().enumerate().filter(|(_, b)| **b == b'\\').any(|(at, _)| {
+            let start = at + 1;
+            let end = start + definition[start..].iter().position(|b| !is_letter(*b) && *b != b'@').unwrap_or(definition.len() - start);
+            let command = std::str::from_utf8(&definition[start..end]).unwrap_or("");
+            if !READERS.contains(&command) {
+                return false;
+            }
+            // `\import` and its kin name a folder first.
+            let has_folder = command.contains("import") || command.ends_with("from");
+            let after = if has_folder { group_after(end, definition).map(|g| g.2) } else { Some(end) };
+            let name = after.and_then(|at| group_after(at, definition)).map(|g| group_text(definition, g.0, g.1));
+            !name.is_some_and(|name| is_drawing(trimmed(&name).trim_matches('"')))
+        })
+    }
+
+    /// The letters of the name a definition gives, after its command.
+    fn defined_name(definition: &str) -> &str {
+        let name = definition.trim_start_matches(|c: char| c.is_whitespace() || "*{\\".contains(c));
+        name.split(|c: char| !c.is_ascii_alphabetic() && c != '@').next().unwrap_or("")
+    }
+
+    /// The file name as `\input` and `\IfFileExists` both complete it.
+    fn tex_name(name: &str) -> &str {
+        let name = trimmed(name).trim_matches('"');
+        name.strip_suffix(".tex").unwrap_or(name)
+    }
+
+    /// The first byte after the whitespace and the comments at `index`.
+    fn skip_comments(mut index: usize, bytes: &[u8]) -> usize {
+        while index < bytes.len() && (is_whitespace(bytes[index]) || bytes[index] == b'%') {
+            if bytes[index] == b'%' {
+                while index < bytes.len() && !matches!(bytes[index], b'\n' | b'\r') {
+                    index += 1;
+                }
+            } else {
+                index += 1;
+            }
+        }
+        index
+    }
+
     /// Whether the text of a definition holds a command or an option that makes a label.
     /// The options of a list, a picture or `\node` hold none, as in document text.
     fn makes_label(definition: &[u8], custom_lists: &[String]) -> bool {
@@ -2257,7 +2821,7 @@ mod language_parser {
             }
             let word = std::str::from_utf8(&definition[start..index]).unwrap_or("");
             let is_command = start > 0 && definition[start - 1] == b'\\';
-            if is_command && matches!(word, "label" | "newlabel" | "externaldocument") {
+            if is_command && matches!(word, "label" | "linelabel" | "nllabel" | "newlabel" | "externaldocument") {
                 return true;
             }
             let environment = if is_command && word == "begin" { group_after(index, definition) } else { None };
@@ -2292,6 +2856,7 @@ mod language_parser {
         if !name.starts_with("if")
             || matches!(name, "iff" | "ifundef")
             || name.starts_with("ifdef") && name != "ifdefined"
+            || BRANCH_ARGUMENT_COMMANDS.iter().any(|(command, _)| *command == name)
         {
             return false;
         }

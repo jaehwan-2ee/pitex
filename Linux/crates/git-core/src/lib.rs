@@ -99,12 +99,18 @@ pub struct GitStatus {
     pub hidden: usize,
     /// The part of `hidden` with a staged change.
     pub hidden_staged: usize,
+    /// `MERGE_HEAD` exists. Porcelain output does not say so: whoever reads
+    /// the `CommitGuardState` sets it.
+    pub merging: bool,
 }
 
 /// A changed path inside one commit (`git show --name-status`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCommitFile {
     pub path: String,
+    /// The old name of a rename, from `parse_commit_files`. A copy leaves its
+    /// source alone, so it carries none.
+    pub original_path: Option<String>,
     pub kind: GitChangeKind,
 }
 
@@ -312,6 +318,19 @@ pub fn literal_pathspec(path: &str) -> String {
 pub fn stage_args(path: &str) -> [String; 3] {
     ["add".into(), "--".into(), literal_pathspec(path)]
 }
+/// `stage_args` for a path the index holds: a plain `add` stages a tracked
+/// file in an ignored folder but still fails over the ignored folder.
+pub fn stage_tracked_args(path: &str) -> [String; 4] {
+    ["add".into(), "-u".into(), "--".into(), literal_pathspec(path)]
+}
+/// Stage for one Changes row; every kind but untracked is in the index.
+pub fn stage_change_args(change: &GitChange) -> Vec<String> {
+    if change.kind == GitChangeKind::Untracked {
+        stage_args(&change.path).to_vec()
+    } else {
+        stage_tracked_args(&change.path).to_vec()
+    }
+}
 /// `restore --staged` fails on repositories with no commits — callers
 /// retry with `reset HEAD --` (see `unstage_fallback_args`).
 pub fn unstage_args(change: &GitChange) -> Vec<String> {
@@ -432,6 +451,24 @@ impl RowGuard {
             ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--"].map(String::from).to_vec();
         args.extend(self.names().map(|name| literal_pathspec(name)));
         args
+    }
+
+    /// Whether the row is a wholly untracked folder, which may hold a nested
+    /// repository.
+    pub fn is_untracked_folder(&self) -> bool {
+        is_untracked_folder(&self.row)
+    }
+
+    /// The error for Discard when `snapshot_status_args` output lists a nested
+    /// repository, the only untracked entry it prints as `dir/`. `git clean`
+    /// skips one without failing, and nothing here may delete its history.
+    pub fn nested_repository_refusal(&self, raw: &[u8]) -> Option<String> {
+        let nested = porcelain_records_bytes(raw).find_map(|field| field.strip_prefix(b"?? ").filter(|path| path.ends_with(b"/")))?;
+        Some(format!(
+            "Cannot discard '{}': '{}' is a separate Git repository. Manage it on its own; nothing was changed.",
+            self.row.path,
+            String::from_utf8_lossy(nested)
+        ))
     }
 
     pub fn snapshot_index_args(&self) -> Vec<String> {
@@ -684,6 +721,19 @@ impl GitStatus {
         })
     }
 
+    /// A merge resolved to our side: no conflict and nothing staged are left,
+    /// and only its commit is missing. Worktree edits are not part of it.
+    pub fn concludes_merge(&self) -> bool {
+        self.merging
+            && !self.has_committable_staged_changes()
+            && !self.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted)
+    }
+
+    /// Commit records the index alone instead of `commit -a`.
+    pub fn commits_index_only(&self) -> bool {
+        self.has_committable_staged_changes() || self.concludes_merge()
+    }
+
     /// Something the Commit button can commit: staged changes that survive
     /// untracking `.pitex-live`, or tracked unstaged changes it commits with
     /// `commit -a` when nothing else is staged. Not while a file is unmerged:
@@ -691,7 +741,7 @@ impl GitStatus {
     /// Hidden entries the Commit button would commit: the staged ones, or
     /// with nothing visible staged (`commit -a`), every tracked one.
     pub fn hidden_in_commit(&self) -> usize {
-        if self.has_committable_staged_changes() {
+        if self.commits_index_only() {
             self.hidden_staged
         } else {
             self.hidden
@@ -701,7 +751,7 @@ impl GitStatus {
     pub fn has_committable_changes(&self) -> bool {
         // Hidden entries keep Commit enabled so it can say why it refuses.
         self.hidden > 0
-            || self.has_committable_staged_changes()
+            || self.commits_index_only()
             || (self.unstaged.iter().any(|c| c.kind != GitChangeKind::Untracked)
                 && !self.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted))
     }
@@ -714,7 +764,7 @@ impl GitStatus {
 /// every commit untracks them first, unless a merge left them in conflict.
 pub fn commit_scope_changed(shown: &GitStatus, now: &GitStatus) -> bool {
     fn scope(status: &GitStatus) -> Vec<&GitChange> {
-        let staged = status.has_committable_staged_changes();
+        let staged = status.commits_index_only();
         let rows = if staged { &status.staged } else { &status.unstaged };
         let counts = |c: &&GitChange| match c.kind {
             GitChangeKind::Untracked => false,
@@ -725,7 +775,7 @@ pub fn commit_scope_changed(shown: &GitStatus, now: &GitStatus) -> bool {
     }
     shown.branch != now.branch
         || shown.head_oid != now.head_oid
-        || shown.has_committable_staged_changes() != now.has_committable_staged_changes()
+        || shown.commits_index_only() != now.commits_index_only()
         || scope(shown) != scope(now)
 }
 
@@ -844,9 +894,9 @@ pub fn commit_index_stage_args(status: &GitStatus) -> Option<Vec<Vec<String>>> {
 }
 
 /// Worktree files whose current bytes `commit -am` will stage and commit.
-/// Empty when staged changes exist (`commit -m` commits the index only).
+/// Empty when `commit -m` commits the index only.
 pub fn commit_worktree_files(status: &GitStatus) -> Vec<String> {
-    if status.has_committable_staged_changes() {
+    if status.commits_index_only() {
         return Vec::new();
     }
     let mut files: Vec<String> = status
@@ -919,7 +969,7 @@ pub fn commit_steps(status: &GitStatus, message: &str) -> Option<Vec<Vec<String>
     }
     Some(vec![
         untrack_live_output_args().map(String::from).to_vec(),
-        commit_args(message, !status.has_committable_staged_changes()),
+        commit_args(message, !status.commits_index_only()),
     ])
 }
 pub fn fetch_args() -> [&'static str; 3] {
@@ -1088,6 +1138,14 @@ pub fn file_diff_args(hash: &str, path: &str) -> Vec<String> {
     args
 }
 
+/// `file_diff_args` for a row of the commit's file list. A rename names both
+/// paths, since git pairs only files the pathspecs select.
+pub fn commit_file_diff_args(hash: &str, file: &GitCommitFile) -> Vec<String> {
+    let mut args = file_diff_args(hash, &file.path);
+    args.extend(file.original_path.as_deref().map(literal_pathspec));
+    args
+}
+
 /// Every file's patch inside a commit — the "Open Changes" payload.
 pub fn commit_diff_args(hash: &str) -> Vec<String> {
     let mut args = patch_command("show");
@@ -1129,7 +1187,7 @@ pub fn working_file_diff_args(change: &GitChange) -> Vec<String> {
 }
 
 /// `commit_files_args` output → badge + path rows. Rename/copy rows end
-/// with the new path — the diff targets that name.
+/// with the new path; a rename keeps the old one as well.
 pub fn parse_commit_files(raw: &str) -> Vec<GitCommitFile> {
     if raw.contains('\0') {
         let mut fields = raw.split('\0');
@@ -1137,11 +1195,13 @@ pub fn parse_commit_files(raw: &str) -> Vec<GitCommitFile> {
         while let Some(status) = fields.next() {
             let Some(code) = status.trim_start_matches('\n').chars().next() else { continue };
             let Some(mut path) = fields.next() else { break };
+            let mut original_path = None;
             if matches!(code, 'R' | 'C') {
                 let Some(destination) = fields.next() else { break };
+                original_path = (code == 'R').then(|| path.to_string());
                 path = destination;
             }
-            files.push(GitCommitFile { path: path.into(), kind: kind_from(code) });
+            files.push(GitCommitFile { path: path.into(), original_path, kind: kind_from(code) });
         }
         return files;
     }
@@ -1149,9 +1209,15 @@ pub fn parse_commit_files(raw: &str) -> Vec<GitCommitFile> {
         .filter_map(|line| {
             let mut fields = line.split('\t');
             let code = fields.next().and_then(|c| c.chars().next())?;
-            let path = fields.last()?;
+            let mut path = fields.next()?;
+            let mut original_path = None;
+            if let Some(destination) = fields.next() {
+                original_path = (code == 'R').then(|| unquote_git_path(path));
+                path = destination;
+            }
             Some(GitCommitFile {
                 path: unquote_git_path(path),
+                original_path,
                 kind: kind_from(code),
             })
         })
@@ -1200,6 +1266,7 @@ pub fn parse_file_diff(raw: &str) -> Vec<GitDiffRow> {
     let mut added: Vec<GitDiffLine> = Vec::new();
     let mut old_line = 0u32;
     let mut new_line = 0u32;
+    let mut old_end = 0u32;
     let mut in_hunk = false;
 
     fn flush(rows: &mut Vec<GitDiffRow>, removed: &mut Vec<GitDiffLine>, added: &mut Vec<GitDiffLine>) {
@@ -1214,10 +1281,13 @@ pub fn parse_file_diff(raw: &str) -> Vec<GitDiffRow> {
         }
     }
 
-    for line in raw.split('\n') {
+    // Without the empty piece after the last line break: while the hunk still
+    // has lines to come, an empty line is one (`diff.suppressBlankEmpty`).
+    for line in raw.strip_suffix('\n').unwrap_or(raw).split('\n') {
         if line.starts_with("@@") {
             flush(&mut rows, &mut removed, &mut added);
             (old_line, new_line) = hunk_starts(line);
+            old_end = old_line.saturating_add(hunk_old_count(line));
             rows.push(GitDiffRow::Hunk(line.strip_suffix('\r').unwrap_or(line).to_string()));
             in_hunk = true;
         } else if in_hunk && line.starts_with('-') {
@@ -1234,9 +1304,9 @@ pub fn parse_file_diff(raw: &str) -> Vec<GitDiffRow> {
                 kind: GitDiffLineKind::Added,
             });
             new_line += 1;
-        } else if in_hunk && line.starts_with(' ') {
+        } else if in_hunk && (line.starts_with(' ') || (line.is_empty() && old_line < old_end)) {
             flush(&mut rows, &mut removed, &mut added);
-            let text = line[1..].to_string();
+            let text = line.get(1..).unwrap_or_default().to_string();
             rows.push(GitDiffRow::Pair {
                 left: Some(GitDiffLine {
                     number: old_line,
@@ -1451,6 +1521,7 @@ pub fn parse_commit_diff(raw: &str) -> Vec<(String, bool, Vec<GitDiffRow>)> {
 pub fn parse_commit_diff_sections(raw: &str) -> Vec<GitDiffFileSection> {
     parse_commit_diff(raw).into_iter().map(|(mut path, binary, rows)| {
         let mut kind = GitChangeKind::Modified;
+        let mut original_path = None;
         for row in &rows {
             if matches!(row, GitDiffRow::Hunk(_)) {
                 break;
@@ -1458,6 +1529,7 @@ pub fn parse_commit_diff_sections(raw: &str) -> Vec<GitDiffFileSection> {
             let GitDiffRow::Meta(line) = row else { continue };
             if line.starts_with("new file mode ") { kind = GitChangeKind::Added; }
             else if line.starts_with("deleted file mode ") { kind = GitChangeKind::Deleted; }
+            else if let Some(name) = line.strip_prefix("rename from ") { original_path = Some(unquote_git_path(name)); }
             else if let Some(name) = line.strip_prefix("rename to ") {
                 kind = GitChangeKind::Renamed;
                 path = unquote_git_path(name);
@@ -1472,7 +1544,7 @@ pub fn parse_commit_diff_sections(raw: &str) -> Vec<GitDiffFileSection> {
                 }
             }
         }
-        GitDiffFileSection { file: GitCommitFile { path, kind }, binary, rows }
+        GitDiffFileSection { file: GitCommitFile { path, original_path, kind }, binary, rows }
     }).collect()
 }
 
@@ -1722,6 +1794,12 @@ fn hunk_starts(header: &str) -> (u32, u32) {
     (old, new)
 }
 
+/// How many old lines the hunk covers; `-old` alone means one.
+fn hunk_old_count(header: &str) -> u32 {
+    let old = header.split_whitespace().nth(1).and_then(|range| range.strip_prefix('-'));
+    old.map_or(0, |range| range.split_once(',').map_or(1, |(_, count)| count.parse().unwrap_or(0)))
+}
+
 fn kind_from(code: char) -> GitChangeKind {
     match code {
         'A' => GitChangeKind::Added,
@@ -1885,6 +1963,7 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
         unstaged,
         hidden,
         hidden_staged,
+        merging: false,
     }
 }
 
@@ -2195,6 +2274,33 @@ pub fn checkout_theirs_args(path: &str) -> [String; 4] {
     ["checkout".into(), "--theirs".into(), "--".into(), literal_pathspec(path)]
 }
 
+/// The conflict's versions of `path`, for `resolve_conflict_steps`.
+pub fn unmerged_args(path: &str) -> [String; 5] {
+    ["ls-files".into(), "-u".into(), "-z".into(), "--".into(), literal_pathspec(path)]
+}
+
+/// Accept Ours/Theirs: checks the chosen version out and stages it, or removes
+/// the file when that side deleted it. `raw` is what `unmerged_args` printed;
+/// `None` when it does not show `path` in conflict, so an empty listing never
+/// reads as a deletion.
+pub fn resolve_conflict_steps(path: &str, ours: bool, raw: &[u8]) -> Option<Vec<Vec<String>>> {
+    let mut stages = Vec::new();
+    for entry in raw.split(|&byte| byte == 0).filter(|entry| !entry.is_empty()) {
+        let tab = entry.iter().position(|&byte| byte == b'\t')?;
+        if &entry[tab + 1..] == path.as_bytes() {
+            stages.push(*entry[..tab].last().filter(|stage| matches!(stage, b'1'..=b'3'))?);
+        }
+    }
+    if stages.is_empty() {
+        return None;
+    }
+    if !stages.contains(if ours { &b'2' } else { &b'3' }) {
+        return Some(vec![vec!["rm".into(), "--".into(), literal_pathspec(path)]]);
+    }
+    let checkout = if ours { checkout_ours_args(path) } else { checkout_theirs_args(path) };
+    Some(vec![checkout.to_vec(), stage_tracked_args(path).to_vec()])
+}
+
 /// One Git merge-conflict marker block (`<<<<<<<` ... `=======` ... `>>>>>>>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitConflictBlock {
@@ -2409,6 +2515,7 @@ mod tests {
         let status = |staged: Vec<GitChange>, unstaged: Vec<GitChange>| GitStatus {
             hidden: 0,
             hidden_staged: 0,
+            merging: false,
             root: "/p".into(),
             repo_name: "p".into(),
             branch: "main".into(),
@@ -2463,9 +2570,9 @@ mod tests {
     fn nul_commit_files_preserve_control_paths_and_rename_destinations() {
         let files = parse_commit_files("A\0한글\tname\n.tex\0R100\0old name.tex\0new\nname.tex\0D\0gone.tex\0");
         assert_eq!(files, [
-            GitCommitFile { path: "한글\tname\n.tex".into(), kind: GitChangeKind::Added },
-            GitCommitFile { path: "new\nname.tex".into(), kind: GitChangeKind::Renamed },
-            GitCommitFile { path: "gone.tex".into(), kind: GitChangeKind::Deleted },
+            GitCommitFile { path: "한글\tname\n.tex".into(), original_path: None, kind: GitChangeKind::Added },
+            GitCommitFile { path: "new\nname.tex".into(), original_path: Some("old name.tex".into()), kind: GitChangeKind::Renamed },
+            GitCommitFile { path: "gone.tex".into(), original_path: None, kind: GitChangeKind::Deleted },
         ]);
     }
 
@@ -2512,7 +2619,7 @@ mod tests {
                  @@ -0,0 +1 @@{newline}+first\r\n",
             );
             let sections = parse_commit_diff_sections(&patch);
-            assert_eq!(sections[0].file, GitCommitFile { path: "한글 name.tex".into(), kind: GitChangeKind::Added });
+            assert_eq!(sections[0].file, GitCommitFile { path: "한글 name.tex".into(), original_path: None, kind: GitChangeKind::Added });
             let right = sections[0].rows.iter().find_map(|row| match row {
                 GitDiffRow::Pair { right, .. } => right.as_ref(), _ => None,
             }).unwrap();
@@ -2536,7 +2643,7 @@ mod tests {
             assert!(sections[0].binary);
             let mode = format!("{header}\r\nold mode 100644\r\nnew mode 100755\r\n");
             assert_eq!(parse_commit_diff_sections(&mode)[0].file,
-                GitCommitFile { path: expected.into(), kind: GitChangeKind::TypeChanged });
+                GitCommitFile { path: expected.into(), original_path: None, kind: GitChangeKind::TypeChanged });
         }
     }
 
@@ -2671,10 +2778,10 @@ mod tests {
         assert_eq!(
             files,
             vec![
-                GitCommitFile { path: "main.tex".into(), kind: GitChangeKind::Modified },
-                GitCommitFile { path: "refs.bib".into(), kind: GitChangeKind::Added },
+                GitCommitFile { path: "main.tex".into(), original_path: None, kind: GitChangeKind::Modified },
+                GitCommitFile { path: "refs.bib".into(), original_path: None, kind: GitChangeKind::Added },
                 // Rename rows carry the new path last — the diff targets it.
-                GitCommitFile { path: "new.tex".into(), kind: GitChangeKind::Renamed },
+                GitCommitFile { path: "new.tex".into(), original_path: Some("old.tex".into()), kind: GitChangeKind::Renamed },
             ]
         );
         assert!(parse_commit_files("").is_empty());
@@ -2751,7 +2858,7 @@ mod tests {
         assert!(!sections[0].1);
         // One removal+one addition aligned into a single pair row.
         let section0 = GitDiffFileSection {
-            file: GitCommitFile { path: "a.tex".into(), kind: GitChangeKind::Modified },
+            file: GitCommitFile { path: "a.tex".into(), original_path: None, kind: GitChangeKind::Modified },
             binary: sections[0].1,
             rows: sections[0].2.clone(),
         };
@@ -3107,6 +3214,7 @@ mod tests {
         let status = |staged: Vec<GitChange>, unstaged: Vec<GitChange>| GitStatus {
             hidden: 0,
             hidden_staged: 0,
+            merging: false,
             root: "/p".into(),
             repo_name: "p".into(),
             branch: "main".into(),
@@ -3384,7 +3492,7 @@ mod tests {
         repo.write("main.tex", "one\nTWO\nthree\n");
         repo.write("new.tex", "new\n");
         let counts = |raw: &str| {
-            let file = GitCommitFile { path: String::new(), kind: GitChangeKind::Modified };
+            let file = GitCommitFile { path: String::new(), original_path: None, kind: GitChangeKind::Modified };
             let section = GitDiffFileSection { file, binary: false, rows: parse_file_diff(raw) };
             (section.additions(), section.deletions())
         };
@@ -3434,7 +3542,7 @@ mod tests {
         assert!(hash.starts_with(&commits[0].hash), "{:?}", commits[0].hash);
         assert!(validate_latexdiff_inputs(&commits[0].hash, "main.tex").is_ok());
         let files = parse_commit_files(&repo.git(&on, &commit_files_args(&hash)));
-        assert_eq!(files, [GitCommitFile { path: "main.tex".into(), kind: GitChangeKind::Added }]);
+        assert_eq!(files, [GitCommitFile { path: "main.tex".into(), original_path: None, kind: GitChangeKind::Added }]);
         for args in [commit_diff_args(&hash), file_diff_args(&hash, "main.tex")] {
             assert_eq!(repo.git(&on, &args), repo.git(&[], &args));
         }
@@ -3718,5 +3826,152 @@ mod tests {
         assert_eq!(orphan_head, None);
         assert_eq!(orphan_state.symbolic_head.as_deref(), Some("refs/heads/orphan"));
         assert!(!orphan_state.detached_head);
+    }
+
+    /// A merge resolved to our side has no changed row left, but still needs
+    /// its commit. Unrelated edits stay out of it.
+    #[test]
+    fn a_merge_resolved_to_our_side_is_committed_from_the_index() {
+        let repo = TempRepo::new("merge-ours");
+        repo.write("main.tex", "base\n");
+        repo.write("notes.tex", "notes\n");
+        repo.git(&[], &["add", "."]);
+        repo.git(&[], &["commit", "-qm", "base"]);
+        repo.git(&[], &["switch", "-qc", "theirs"]);
+        repo.write("main.tex", "theirs\n");
+        repo.git(&[], &["commit", "-qam", "theirs"]);
+        repo.git(&[], &["switch", "-q", "main"]);
+        repo.write("main.tex", "ours\n");
+        repo.git(&[], &["commit", "-qam", "ours"]);
+        repo.git(&[], &["merge", "theirs"]);
+        let merging = || GitStatus { merging: true, ..parse_status(repo.git(&[], &status_args()), "") };
+        assert_eq!(commit_steps(&merging(), "merge"), None, "main.tex is still in conflict");
+        repo.git(&[], &checkout_ours_args("main.tex"));
+        repo.git(&[], &stage_tracked_args("main.tex"));
+        let shown = merging();
+        assert!(shown.staged.is_empty() && shown.unstaged.is_empty() && shown.has_committable_changes());
+        // The same rows without a merge have nothing to commit.
+        assert_eq!(commit_steps(&GitStatus { merging: false, ..shown.clone() }, "merge"), None);
+        repo.write("notes.tex", "unrelated edit\n");
+        let edited = merging();
+        assert!(!commit_scope_changed(&shown, &edited), "an unstaged edit does not go in");
+        assert!(commit_worktree_files(&edited).is_empty());
+        let steps = commit_steps(&edited, "merge").unwrap();
+        assert_eq!(steps[1], commit_args("merge", false));
+        assert_eq!(commit_steps(&GitStatus { merging: false, ..edited }, "x").unwrap()[1], commit_args("x", true));
+        for step in &steps {
+            repo.git(&[], step);
+        }
+        assert_eq!(repo.git(&[], &["log", "-1", "--format=%P"]).split_whitespace().count(), 2);
+        assert_eq!(repo.git(&[], &["show", "HEAD:notes.tex"]), "notes\n");
+        assert_eq!(repo.git(&[], &["status", "--porcelain"]), " M notes.tex\n");
+    }
+
+    #[test]
+    fn a_merge_keeps_the_hidden_and_conflict_checks() {
+        let merging = |raw: &[u8]| GitStatus { merging: true, ..parse_status(raw, "/r") };
+        // A hidden unstaged edit stays out of the index-only commit; a hidden
+        // staged or conflicted entry does not.
+        assert!(commit_steps(&merging(b" M b\xFF.tex\0"), "m").is_some());
+        assert_eq!(commit_steps(&merging(b"M  b\xFF.tex\0"), "m"), None);
+        assert_eq!(commit_steps(&merging(b"UU b\xFF.tex\0"), "m"), None);
+        assert_eq!(commit_steps(&merging(b"UU a.tex\0 M b.tex\0"), "m"), None);
+        assert_eq!(commit_steps(&merging(b""), "  "), None);
+        assert!(commit_scope_changed(&merging(b""), &merging(b"M  a.tex\0")), "staged since");
+        assert!(commit_scope_changed(&merging(b""), &merging(b"UU a.tex\0")), "in conflict since");
+    }
+
+    #[test]
+    fn a_renamed_file_in_a_commit_shows_only_its_change() {
+        let repo = TempRepo::new("rename-diff");
+        repo.write("old[1].tex", "l1\nl2\nl3\nl4\nl5\n");
+        repo.write("source.tex", "s1\ns2\ns3\ns4\ns5\n");
+        repo.git(&[], &["add", "."]);
+        repo.git(&[], &["commit", "-qm", "add"]);
+        repo.git(&[], &["mv", "old[1].tex", "new.tex"]);
+        repo.write("new.tex", "l1\nl2\nl3\nl4\nl5\nl6\n");
+        repo.write("copy.tex", "s1\ns2\ns3\ns4\ns5\n");
+        repo.write("source.tex", "S1\ns2\ns3\ns4\ns5\n");
+        repo.git(&[], &["add", "."]);
+        repo.git(&[], &["commit", "-qm", "rename and copy"]);
+        let copies = ["diff.renames=copies"];
+        let files = parse_commit_files(&repo.git(&copies, &commit_files_args("HEAD")));
+        let of = |path: &str| files.iter().find(|file| file.path == path).unwrap();
+        assert_eq!((of("new.tex").kind, of("new.tex").original_path.as_deref()), (GitChangeKind::Renamed, Some("old[1].tex")));
+        let sections = parse_commit_diff_sections(&repo.git(&copies, &commit_file_diff_args("HEAD", of("new.tex"))));
+        assert_eq!(sections.len(), 1);
+        assert_eq!(&sections[0].file, of("new.tex"));
+        assert_eq!((sections[0].additions(), sections[0].deletions()), (1, 0));
+        // The source of a copy has a change of its own, which is not the copy's.
+        assert_eq!((of("copy.tex").kind, of("copy.tex").original_path.as_deref()), (GitChangeKind::Copied, None));
+        assert_eq!(commit_file_diff_args("HEAD", of("copy.tex")), file_diff_args("HEAD", "copy.tex"));
+    }
+
+    #[test]
+    fn accept_removes_a_file_only_when_the_listing_shows_that_side_deleted_it() {
+        let entry = |stage: u32, path: &str| format!("100644 {} {stage}\t{path}\0", "a".repeat(40));
+        let remove = Some(vec![vec!["rm".to_string(), "--".into(), ":(literal)s.tex".into()]]);
+        let stage = stage_tracked_args("s.tex").to_vec();
+        let ours = Some(vec![checkout_ours_args("s.tex").to_vec(), stage.clone()]);
+        let theirs = Some(vec![checkout_theirs_args("s.tex").to_vec(), stage]);
+        let steps = |ours, raw: &str| resolve_conflict_steps("s.tex", ours, raw.as_bytes());
+        let they_deleted = entry(1, "s.tex") + &entry(2, "s.tex");
+        assert_eq!((steps(true, &they_deleted), steps(false, &they_deleted)), (ours.clone(), remove.clone()));
+        let we_deleted = entry(1, "s.tex") + &entry(3, "s.tex");
+        assert_eq!((steps(true, &we_deleted), steps(false, &we_deleted)), (remove.clone(), theirs));
+        assert_eq!(steps(true, &entry(1, "s.tex")), remove, "both sides deleted it");
+        // No evidence of a conflict on this very path.
+        for raw in ["", "garbage\0", &entry(0, "s.tex"), &entry(3, "s.tex/inner"), &entry(3, "other.tex")] {
+            assert_eq!((steps(true, raw), steps(false, raw)), (None, None), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn stage_updates_a_tracked_file_in_an_ignored_folder() {
+        let row = |path: &str, kind| GitChange { path: path.into(), original_path: None, kind, staged: false };
+        assert_eq!(stage_change_args(&row("a.tex", GitChangeKind::Untracked)), stage_args("a.tex"));
+        assert_eq!(stage_change_args(&row("a.tex", GitChangeKind::Deleted)), ["add", "-u", "--", ":(literal)a.tex"]);
+        let repo = TempRepo::new("ignored-folder");
+        std::fs::create_dir(repo.0.join("build")).unwrap();
+        repo.write("build/kept.tex", "x\n");
+        repo.write("gone.tex", "x\n");
+        repo.write(".gitignore", "build/\n");
+        repo.git(&[], &["add", "-f", "build/kept.tex", "gone.tex", ".gitignore"]);
+        repo.git(&[], &["commit", "-qm", "base"]);
+        repo.write("build/kept.tex", "y\n");
+        repo.write("build/other.tex", "ignored\n");
+        repo.write("later.tex", "new\n");
+        repo.git(&[], &["add", "-N", "later.tex"]);
+        std::fs::remove_file(repo.0.join("gone.tex")).unwrap();
+        for change in parse_status(repo.git(&[], &status_args()), "").unstaged {
+            let done = std::process::Command::new("git").args(stage_change_args(&change)).current_dir(&repo.0).output().unwrap();
+            assert!(done.status.success(), "{change:?}: {}", String::from_utf8_lossy(&done.stderr));
+        }
+        assert_eq!(repo.git(&[], &["status", "--porcelain"]), "M  build/kept.tex\nD  gone.tex\nA  later.tex\n");
+    }
+
+    #[test]
+    fn suppressed_blank_context_lines_keep_the_line_numbers() {
+        let repo = TempRepo::new("blank-empty");
+        repo.write("main.tex", "a\n\n\nb\r\nc");
+        repo.write("second.tex", "x\n\ny\n\n");
+        repo.git(&[], &["config", "core.autocrlf", "false"]);
+        repo.git(&[], &["add", "."]);
+        repo.git(&[], &["commit", "-qm", "base"]);
+        repo.write("main.tex", "a\n\n\nb\r\nC");
+        repo.write("second.tex", "X\n\ny\n\n");
+        let raw = repo.git(&["diff.suppressBlankEmpty=true"], &diff_args(false));
+        assert!(raw.contains("\n\n"), "git leaves the space out here: {raw:?}");
+        let plain = parse_commit_diff_sections(&repo.git(&[], &diff_args(false)));
+        assert_eq!(parse_commit_diff_sections(&raw), plain);
+        assert_eq!(parse_file_diff(&raw), parse_file_diff(&repo.git(&[], &diff_args(false))));
+        let left: Vec<_> = plain[0].rows.iter().filter_map(|row| match row {
+            GitDiffRow::Pair { left: Some(line), .. } => Some((line.number, line.text.as_str())),
+            _ => None,
+        }).collect();
+        assert_eq!(left, [(2, ""), (3, ""), (4, "b\r"), (5, "c")]);
+        // An empty line after the last line of a hunk is no part of it.
+        let tool = "@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(parse_file_diff(&format!("{tool}\n\n")), parse_file_diff(tool));
     }
 }

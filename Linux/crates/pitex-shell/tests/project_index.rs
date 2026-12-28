@@ -472,3 +472,66 @@ fn lines_count_lone_carriage_returns_and_crlf() {
         assert!(p.outline().contains(&("Methods".into(), p.chapter.clone(), 1, 2)), "{ending:?}");
     }
 }
+
+/// The static issues of `main.tex` with `body` beside `files`, by message.
+fn issues_of(tag: &str, body: &str, files: &[(&str, &str)]) -> Vec<String> {
+    let mut p = project(tag);
+    p.model.project_files = files.iter().map(|(name, text)| write(&p.root.join(name), text)).collect();
+    p.model.project_files.push(p.main.clone());
+    std::fs::write(&p.main, body).unwrap();
+    p.model.active_document_url = Some(p.main.clone());
+    let file = ProjectFile {
+        document_id: StableDocumentID::new("main").unwrap(),
+        path: NormalizedRelativePath::new("main.tex").unwrap(),
+    };
+    p.model.document_snapshot = Some(DocumentSession::new(&file, body.into(), None).snapshot());
+    p.model.refresh_structure();
+    p.model.static_issues.iter().map(|issue| issue.message.clone()).collect()
+}
+
+#[test]
+fn a_file_the_index_cannot_follow_may_define_the_label() {
+    let undefined = |key: &str| vec![tr1("en", "issues.undefined_reference", key)];
+    let label = [("chapters/a.tex", "\\label{sec:a}\n"), ("main-extra.tex", "\\label{sec:a}\n")];
+    for body in [
+        "\\input{chapters/a}\\ref{sec:a}",
+        "\\input chapters/a \\ref{sec:a}",
+        "\\import{chapters/}{a}\\ref{sec:a}",
+        "\\subfileinclude{chapters/a}\\ref{sec:a}",
+        "\\InputIfFileExists{chapters/a}{}{}\\ref{sec:a}",
+        "\\input{\\chapterdir/a}\\ref{sec:a}",
+        "\\input{\\jobname-extra}\\ref{sec:a}",
+        "\\def\\input@path{{chapters/}}\\input{a}\\ref{sec:a}",
+        "\\IfFileExists{chapters/a.tex}{\\input{chapters/a}}{}\\ref{sec:a}",
+    ] {
+        assert_eq!(issues_of("reads", body, &label), [""; 0], "{body}");
+    }
+    // Each of these files is in the index, or does not exist.
+    for body in [
+        "\\input{chapters/a}\\input chapters/a \\import{chapters/}{a}\\ref{gone}",
+        "\\InputIfFileExists{none}{}{}\\input{\\jobname-none}\\ref{gone}",
+        "\\IfFileExists{none.tex}{\\input{none}}{}\\ref{gone}",
+    ] {
+        assert_eq!(issues_of("reads-known", body, &label), undefined("gone"), "{body}");
+    }
+}
+
+/// `\begin{refsection}[two.bib]` names a database no other command does.
+#[test]
+fn a_reference_section_searches_its_own_database() {
+    let body = "\\usepackage{biblatex}\\addbibresource{refs.bib}\\cite{a}\\cite{b}\n\\begin{refsection}[two.bib]\\cite{b}\\cite{gone}\\end{refsection}";
+    let files = [("refs.bib", "@book{a, title={A}}\n"), ("two.bib", "@book{b, title={B}}\n@book{a, title={A}}\n")];
+    let undefined = |key: &str| tr1("en", "issues.undefined_citation", key);
+    assert_eq!(issues_of("section", body, &files), [undefined("b"), undefined("gone")]);
+    // Without the database nothing is known about the section.
+    assert_eq!(issues_of("section-missing", body, &files[..1]), [undefined("b")]);
+}
+
+/// `\excludecomment` hides the block of a chapter read after it, not before.
+#[test]
+fn an_excluded_environment_hides_only_the_blocks_after_it() {
+    let files = [("a.tex", "\\begin{sol}\n\\label{q}\n\\end{sol}\n")];
+    let undefined = [tr1("en", "issues.undefined_reference", "q")];
+    assert_eq!(issues_of("sol-chapter", "\\excludecomment{sol}\\input{a}\\ref{q}", &files), undefined);
+    assert_eq!(issues_of("sol-before", "\\input{a}\\excludecomment{sol}\\ref{q}", &files), [""; 0]);
+}

@@ -1243,10 +1243,20 @@ impl AppState {
     }
 
     pub fn toast(&self, message: &str) {
+        self.toast_with_button(message, None);
+    }
+
+    /// `button`: its label and the window action it runs.
+    pub(crate) fn toast_with_button(&self, message: &str, button: Option<(&str, &str)>) {
         #[cfg(test)]
         LAST_TOAST.set(message.to_string());
         if let Some(overlay) = UI.with(|ui| ui.toast_overlay.borrow().clone()) {
-            let toast = adw::Toast::new(message);
+            // The title is markup: a bare `&` or `<` would leave it empty.
+            let toast = adw::Toast::new(&glib::markup_escape_text(message));
+            if let Some((label, action)) = button {
+                toast.set_button_label(Some(label));
+                toast.set_action_name(Some(action));
+            }
             // Airspace: a WebView2 child HWND can't be overdrawn by the
             // in-surface toast layer — the preview hides while one is open.
             // Engines GTK composites itself ignore the hint.
@@ -1948,7 +1958,7 @@ impl AppState {
             let current = highlight.as_ref().unwrap();
             if let Some(fold) = &self.fold {
                 match &update {
-                    Some(update) if !update.fold_touched => fold.cancel_scheduled_recompute(),
+                    Some(update) if !update.fold_touched && fold.keep_index_regions() => {}
                     _ => fold.recompute_from_index(&current.index.borrow(), &snapshot.text),
                 }
             }
@@ -2463,7 +2473,7 @@ impl AppState {
                 }
             }
             if let Some(map) = &map {
-                map.set_view(editor.view());
+                crate::fold::set_map_view(map, editor.view());
                 editor.track_view(map);
             }
             if let Some(overlay) = ui.editor_overlay.borrow().as_ref() {
@@ -2988,10 +2998,12 @@ impl AppState {
     /// submission), so it must not borrow it again.
     /// The editor shows the session's newest text; a changed text gets
     /// highlighted again (an older revision's tokens are dropped with it).
+    /// So does the other pane: a click there passes an offset of its text.
     pub(crate) fn refresh_editor_from_session(&self) {
         if self.editor.as_ref().is_some_and(|editor| editor.refresh_from_session()) {
             self.schedule_rehighlight();
         }
+        self.sync_split_pane();
     }
 
     fn schedule_rehighlight(&self) {
@@ -3702,6 +3714,24 @@ impl AppState {
         self.arm_embedded_timer();
     }
 
+    /// Closes the documents under files that went to the Trash or were
+    /// replaced, except those edited after the user `agreed`.
+    pub(crate) fn close_removed_documents(&mut self, removed: &[PathBuf], agreed: &[(PathBuf, u64)]) {
+        self.model.close_documents_under(removed, agreed);
+        // Opened again, a file starts afresh, as after closing its tab.
+        let open: HashSet<PathBuf> =
+            self.model.open_documents.iter().map(|url| crate::model::standardize(url.clone())).collect();
+        self.kept_editors.retain(|path, _| open.contains(path));
+        if self.editor_path.as_ref().is_some_and(|path| !open.contains(path)) {
+            self.editor_path = None;
+        }
+        // Bind the editor to the next tab now, or typing goes into that file
+        // from the text of the closed one.
+        self.drain_side_effects();
+        self.drop_split_under(removed);
+        self.refresh_after_document_change();
+    }
+
     pub fn reload_active(&mut self) {
         self.model.reload_active_document_from_disk();
         self.refresh_editor_from_session();
@@ -4351,8 +4381,7 @@ impl AppState {
                 declared.clone(),
                 |_, _| crate::model::TexLibrary::Missing,
             );
-            let bib = self.import_target_text(&target.0);
-            if let Some(key) = id.doi().and_then(|doi| BibliographyImport::key_for_doi(&bib, &doi)) {
+            if let Some(key) = self.linked_key_for(&id, &target.0) {
                 self.cite_imported(&[key], None, None);
                 return;
             }
@@ -4399,8 +4428,7 @@ impl AppState {
             return self.clear_bibliography_note_if(&tr(lang, "bibimport.fetching"));
         }
         // Another import may have added this reference while the request ran.
-        let bib = self.import_target_text(target);
-        if let Some(key) = id.doi().and_then(|doi| BibliographyImport::key_for_doi(&bib, &doi)) {
+        if let Some(key) = self.linked_key_for(id, target) {
             self.cite_imported(&[key], None, None);
             return;
         }
@@ -4515,6 +4543,27 @@ impl AppState {
             Some(editor) => editor.text(),
             None => self.model.background_text(target),
         }
+    }
+
+    /// The key under which the import target or another .bib the document
+    /// links already has the work `id` names. The sidebar's list will not
+    /// do: without a linked .bib it shows files the build never reads.
+    fn linked_key_for(&mut self, id: &ReferenceIdentifier, target: &Path) -> Option<String> {
+        let doi = id.doi()?;
+        let in_target = self.import_target_text(target);
+        if let Some(key) = BibliographyImport::key_for_doi(&in_target, &doi) {
+            return Some(key);
+        }
+        let mut linked = self.model.bibliography_import_inputs().map(|(_, linked, _)| linked).unwrap_or_default();
+        linked.sort();
+        linked.retain(|file| file != target);
+        let texts: Vec<String> = std::iter::once(in_target).chain(linked.iter().map(|file| self.import_target_text(file))).collect();
+        // A key that two files use may cite the other work.
+        let is_unique = |key: &String| {
+            let has_key = |text: &&String| LanguageIndex::bibliography_entries(text).iter().any(|entry| entry.key.eq_ignore_ascii_case(key));
+            texts.iter().filter(has_key).count() == 1
+        };
+        texts[1..].iter().filter_map(|text| BibliographyImport::key_for_doi(text, &doi)).find(is_unique)
     }
 
     /// Keys an imported entry must not reuse: the project's citation keys
@@ -8047,18 +8096,17 @@ impl AppState {
             *self.git_suggest_started_message.borrow_mut() = None;
         }
         UI.with(|ui| {
-            let committable = self
-                .model
-                .git_status
-                .as_ref()
-                .is_some_and(|s| s.has_committable_changes());
+            let status = self.model.git_status.as_ref();
+            let committable = status.is_some_and(|s| s.has_committable_changes());
+            // A merge resolved to our side has no change to describe.
+            let describable = committable && !status.is_some_and(|s| s.concludes_merge());
             if let Some(button) = ui.git_commit_button.borrow().as_ref() {
                 let empty_message = self.model.git_commit_message.trim().is_empty();
                 button.set_sensitive(!empty_message && !self.model.git_busy && committable);
             }
             if let Some(button) = ui.git_suggest_button.borrow().as_ref() {
                 button.set_sensitive(
-                    !self.model.git_busy && !self.model.git_suggest_busy && committable,
+                    !self.model.git_busy && !self.model.git_suggest_busy && describable,
                 );
                 if self.model.git_suggest_busy {
                     let spinner = gtk4::Spinner::new();
@@ -9082,6 +9130,8 @@ impl AppState {
         }
         if self.model.active_document_url.as_ref().is_some_and(|a| paths.contains(a)) {
             self.refresh_editor_from_session();
+        } else {
+            self.sync_split_pane();
         }
         self.refresh_after_document_change();
         // TeX may have read them (an unopened \input, a figure, a .bib): the
@@ -9753,6 +9803,10 @@ impl AppState {
                             "submission.missing_figures",
                             &report.missing_figures.join(", "),
                         ));
+                    }
+                    if let Some(key) = report.build_first {
+                        msg.push(' ');
+                        msg.push_str(&tr(self.language, key));
                     }
                     self.toast(&msg);
                 }
@@ -11407,6 +11461,18 @@ fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) -> g
     })
 }
 
+/// The place in the text a click at `x`, `y` of the view means.
+pub(crate) fn iter_at_point(view: &sourceview5::View, x: f64, y: f64) -> gtk4::TextIter {
+    let (x, y) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
+    view.iter_at_location(x, y).unwrap_or_else(|| {
+        let (mut end, _top) = view.line_at_y(y);
+        if !end.ends_line() {
+            end.forward_to_line_end();
+        }
+        end
+    })
+}
+
 /// R12W-11: on Windows GTK turns every line break of copied text into LF, so
 /// there pasted and dropped text takes the document's own. Elsewhere the text
 /// arrives as it was copied, and stays so.
@@ -11425,14 +11491,7 @@ fn install_paste_line_break(view: &sourceview5::View) {
         }
         gesture.set_state(gtk4::EventSequenceState::Claimed);
         view.grab_focus();
-        let (x, y) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
-        let at = view.iter_at_location(x, y).unwrap_or_else(|| {
-            let (mut end, _top) = view.line_at_y(y);
-            if !end.ends_line() {
-                end.forward_to_line_end();
-            }
-            end
-        });
+        let at = iter_at_point(&view, x, y);
         paste_with_line_break(&view, &view.primary_clipboard(), Some(&at));
     });
     view.add_controller(middle);
@@ -14215,6 +14274,10 @@ fn build_chrome(
     }
     window.add_action(&clean_action);
     UI.with(|ui| ui.clean_action.replace(Some(clean_action.clone())));
+    let places_action = gio::SimpleAction::new("trashedplaces", None);
+    places_action.connect_activate(|_, _| with_app_state_mut(|st| st.present_trashed_places()));
+    window.add_action(&places_action);
+
     let comment_action = gio::SimpleAction::new("comment", None);
     {
         let state = state.clone();
@@ -15502,6 +15565,7 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     editor_row.append(&editor_overlay);
     let minimap = sourceview5::Map::new();
     minimap.set_visible(state.borrow().store.minimap());
+    crate::fold::withhold_primary(minimap.upcast_ref());
     a11y(&minimap, "pitex.minimap", "editor.title");
     ui.minimap.replace(Some(minimap.clone()));
     editor_row.append(&minimap);
@@ -16678,7 +16742,7 @@ for line in sys.stdin:
             let count: usize = std::env::var("PITEX_AUDIT_GIT_ROWS").unwrap_or_else(|_| "1012101".into()).parse().unwrap();
             let status = std::sync::Arc::new(git_core::GitStatus {
                 root: project.to_string_lossy().into_owned(), repo_name: "large-status".into(),
-                branch: "main".into(), head_oid: None, upstream: None, ahead: 0, behind: 0, staged: Vec::new(), hidden: 0, hidden_staged: 0,
+                branch: "main".into(), head_oid: None, upstream: None, ahead: 0, behind: 0, staged: Vec::new(), hidden: 0, hidden_staged: 0, merging: false,
                 unstaged: (0..count).map(|i| git_core::GitChange {
                     path: format!("files/{i}.txt"), original_path: None,
                     kind: git_core::GitChangeKind::Untracked, staged: false,
@@ -16797,6 +16861,7 @@ for line in sys.stdin:
         let section = git_core::GitDiffFileSection {
             file: git_core::GitCommitFile {
                 path: "main.tex".into(),
+                original_path: None,
                 kind: git_core::GitChangeKind::Modified,
             },
             binary: false,
@@ -18157,6 +18222,8 @@ mod reference_import_tests {
         a_zotero_pick_never_cites_another_work_of_a_second_bib();
         a_fetched_reference_is_re_keyed_appended_and_cited();
         a_doi_already_in_the_bib_is_cited_without_a_request();
+        a_doi_of_a_second_bib_is_cited_not_added();
+        a_doi_of_an_unlinked_bib_is_added_not_cited();
         without_a_linked_bib_references_bib_is_created_and_named();
         a_declared_bib_is_created_without_the_preamble_hint();
         failures_and_a_missing_tex_document_are_reported();
@@ -18334,6 +18401,71 @@ mod reference_import_tests {
         assert_eq!(note(), "");
     }
 
+    fn a_doi_of_a_second_bib_is_cited_not_added() {
+        let refs = "@misc{other, title = {Other}}\n";
+        let project = Project::new("doi-second", "\\bibliography{refs,second}", Some(refs));
+        let url = project.dir.join("second.bib");
+        let second = "@misc{vaswani,\n  doi = {10.48550/ARXIV.1706.03762}\n}\n";
+        std::fs::write(&url, second).unwrap();
+        project.state.borrow_mut().model.bibliography_items = LanguageIndex::bibliography_entries(second)
+            .into_iter()
+            .map(|entry| crate::model::BibliographyItem { entry, file: "second.bib".into(), url: url.clone(), line: 1 })
+            .collect();
+        let id = ReferenceIdentifier::Arxiv("1706.03762".into());
+        let target = (project.dir.join("refs.bib"), true);
+        // Known before the request.
+        project.state.borrow_mut().import_reference(id.clone());
+        assert_eq!((project.editor_tail().as_str(), note().as_str()), ("See \\cite{vaswani}.", ""));
+        // Added there while the request ran.
+        project.fetched(&id, &target, Ok(DATACITE.into()));
+        assert_eq!(project.file("refs.bib"), refs);
+        assert!(!project.editor_tail().contains("vaswani2017attention"), "{}", project.editor_tail());
+
+        // The open buffer decides, not the disk: the entry was deleted there and is not saved yet.
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("second").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("second.bib").unwrap(),
+        };
+        {
+            let mut st = project.state.borrow_mut();
+            st.model.project_url = Some(project.dir.clone());
+            st.model.registered_sessions.push(DocumentSession::new(&file, String::new(), None));
+        }
+        project.fetched(&id, &target, Ok(DATACITE.into()));
+        assert!(project.file("refs.bib").contains("@misc{vaswani2017attention,"), "{}", project.file("refs.bib"));
+        assert_eq!(project.file("second.bib"), second);
+
+        // BibTeX reads another work under that key from the first file.
+        let project = Project::new("doi-same-key", "\\bibliography{refs,second}", Some("@misc{Vaswani, title = {Other}}\n"));
+        std::fs::write(project.dir.join("second.bib"), second).unwrap();
+        project.fetched(&id, &(project.dir.join("refs.bib"), true), Ok(DATACITE.into()));
+        assert_eq!(project.editor_tail(), "See \\cite{vaswani2017attention}.");
+    }
+
+    /// With no linked .bib, the sidebar lists those beside the main file.
+    /// The build reads none of them.
+    fn a_doi_of_an_unlinked_bib_is_added_not_cited() {
+        let old = "@misc{vaswani, doi = {10.48550/ARXIV.1706.03762}}\n";
+        for (tag, preamble, created) in [
+            ("unlinked-declared", "\\bibliography{refs}", "refs.bib"),
+            ("unlinked-none", "\\documentclass{article}", "references.bib"),
+        ] {
+            let project = Project::new(tag, preamble, None);
+            std::fs::write(project.dir.join("old.bib"), old).unwrap();
+            let target = {
+                let mut st = project.state.borrow_mut();
+                st.model.project_url = Some(project.dir.clone());
+                st.model.rescan_project();
+                assert!(st.model.bibliography_items.iter().any(|item| item.entry.key == "vaswani"));
+                st.model.bibliography_import_target(|_, _| crate::model::TexLibrary::Missing).unwrap()
+            };
+            project.fetched(&ReferenceIdentifier::Arxiv("1706.03762".into()), &target, Ok(DATACITE.into()));
+            assert_eq!(project.editor_tail(), "See \\cite{vaswani2017attention}.", "{tag}");
+            assert!(project.file(created).starts_with("@misc{vaswani2017attention,\n"), "{tag}");
+            assert_eq!(project.file("old.bib"), old);
+        }
+    }
+
     fn without_a_linked_bib_references_bib_is_created_and_named() {
         let project = Project::new("created", "\\documentclass{article}", None);
         let id = ReferenceIdentifier::Arxiv("1706.03762".into());
@@ -18494,6 +18626,7 @@ mod symbol_insert_tests {
         format_result_skips_a_hidden_editor();
         what_the_editor_inserts_breaks_lines_as_the_document_does();
         what_is_pasted_on_windows_breaks_lines_as_the_document_does();
+        folded_text_is_pasted_whole_on_windows();
         a_paste_on_windows_scrolls_to_the_caret();
         alt_and_a_letter_stay_out_of_every_text_field_on_windows();
     }
@@ -18562,6 +18695,32 @@ mod symbol_insert_tests {
         view.settings().set_gtk_enable_primary_paste(true);
         middle.emit_by_name::<()>("pressed", &[&1i32, &0f64, &0f64]);
         shows("middle click past the end of a line", "onex\r\ny\r\ntwo");
+    }
+
+    /// That paste reads plain text, where GTK leaves out what a fold hides.
+    fn folded_text_is_pasted_whole_on_windows() {
+        let source = "\\section{A}\nBody of A.\n\\section{B}\nBody of B.\n";
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_text(source);
+        let view = sourceview5::View::with_buffer(&buffer);
+        install_paste_line_break(&view);
+        let fold = crate::fold::FoldEngine::attach(&view, TeXDialect::Latex, true);
+        let window = gtk4::Window::builder().child(&view).build();
+        window.present();
+        let shown = || buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+        for cut in [true, false] {
+            fold.set_all_folded(true);
+            buffer.select_range(&buffer.start_iter(), &buffer.iter_at_line(2).unwrap());
+            if cut { view.emit_cut_clipboard() } else { view.emit_copy_clipboard() }
+            buffer.place_cursor(&buffer.end_iter());
+            let before = shown();
+            view.emit_by_name::<()>("paste-clipboard", &[]);
+            drive_until("the paste arrives", || shown() != before);
+            assert_eq!(shown(), format!("{before}\\section{{A}}\nBody of A.\n"), "cut: {cut}");
+            buffer.set_text(source);
+            fold.recompute();
+        }
+        window.destroy();
     }
 
     /// The caret at the end of a long paste is in sight, as after GTK's own.
@@ -21555,6 +21714,23 @@ mod git_commit_ui_tests {
         assert_eq!(state.borrow().model.git_error, None);
         assert_eq!(git(&["ls-files"]).lines().collect::<Vec<_>>(), vec!["main.tex"]);
         assert_eq!(std::fs::read(project.join(".pitex-live/main/main.pdf")).unwrap(), b"fresh-pdf");
+
+        // A merge resolved to our side lists no change; the button still ends it.
+        view.buffer().set_text("Merge side");
+        drive_until("message taken over", &|| state.borrow().model.git_commit_message == "Merge side");
+        assert!(!button.is_sensitive(), "nothing to commit");
+        let side = git(&["commit-tree", "HEAD^{tree}", "-p", "HEAD~1", "-m", "side"]);
+        git(&["merge", "-q", "--no-commit", "-s", "ours", side.trim()]);
+        state.borrow().refresh_git();
+        drive_until("commit button enabled for the merge", &|| button.is_sensitive());
+        assert!(!UI.with(|ui| ui.git_suggest_button.borrow().as_ref().unwrap().is_sensitive()), "no change to describe");
+        button.emit_clicked();
+        drive_until("merge committed", &|| {
+            let s = state.borrow();
+            !s.model.git_busy && s.model.git_commit_message.is_empty() && s.model.git_status.as_ref().is_some_and(|st| !st.merging)
+        });
+        assert_eq!(state.borrow().model.git_error, None);
+        assert_eq!(git(&["log", "-1", "--format=%P"]).split_whitespace().count(), 2);
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
         app.quit();
@@ -21647,6 +21823,7 @@ mod git_panel_tests {
         build_window(&app, "git-panel-test");
         let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
 
+        diff_rows_of_a_crlf_file_are_one_line_tall();
         a_repository_git_refuses_shows_its_reason_and_no_initialize(&state, &root.join("owned"));
         a_failed_pull_still_lists_the_files_it_brought(&state, &root);
         the_stash_list_is_rebuilt_only_when_it_changed(&state, &root.join("stashes"));
@@ -21654,6 +21831,18 @@ mod git_panel_tests {
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
         app.quit();
+    }
+
+    fn diff_rows_of_a_crlf_file_are_one_line_tall() {
+        let drawn = crate::git_diff::tests::drawn_cells;
+        let one_line = |left: &str, right: &str| vec![(left.to_string(), 1), (right.to_string(), 1)];
+        assert_eq!(drawn("@@ -1 +1 @@\n same line\r\n"), one_line("same line", "same line"));
+        // Changed words are marked, up to the end of the line.
+        assert_eq!(drawn("@@ -1 +1 @@\n-the caf\u{e9}\r\n+the mat\r\n"), one_line("the caf\u{e9}", "the mat"));
+        // Only the line ending changed, in either direction.
+        assert_eq!(drawn("@@ -1 +1 @@\n-same\n+same\r\n"), one_line("same", "same"));
+        assert_eq!(drawn("@@ -1 +1 @@\n-same\r\n+same\n"), one_line("same", "same"));
+        assert_eq!(drawn("@@ -1 +1 @@\n \r\n"), one_line("", ""));
     }
 
     fn a_repository_git_refuses_shows_its_reason_and_no_initialize(state: &Rc<RefCell<AppState>>, project: &Path) {
@@ -22393,12 +22582,17 @@ mod fold_multi_cursor_tests {
         a_document_opened_again_has_no_undo_history();
         jumps_and_find_open_the_fold_they_land_in();
         undo_and_redo_open_the_fold_they_change();
+        selected_folded_text_is_offered_whole();
+        a_quick_undo_below_a_fold_keeps_the_triangles();
+        a_removed_file_leaves_the_editor();
+        the_other_pane_follows_its_file();
         replace_all_reaches_folded_text();
         a_block_typed_above_takes_no_fold_over();
         a_diff_over_the_editor_blocks_edits_to_the_document_behind_it();
         accepting_a_merge_side_keeps_the_place();
         updated_references_keep_the_caret();
         own_colors_show_as_custom_in_the_theme_row();
+        the_tab_width_row_names_the_chosen_width();
         the_first_window_leaves_room_for_the_preview();
     }
 
@@ -22785,6 +22979,209 @@ mod fold_multi_cursor_tests {
         close(state, root);
     }
 
+    /// The minimap shows the same buffer, and a tab switch changes both.
+    fn selected_folded_text_is_offered_whole() {
+        let source = "\\section{A}\nhidden\n\\section{B}\nhidden\n";
+        let (state, root) = open("PrimaryInFold", source);
+        std::fs::write(root.join("other.tex"), "other\n").unwrap();
+        state.borrow_mut().model.rescan_project();
+        for turn in 0..3 {
+            let map = UI.with(|ui| ui.minimap.borrow().clone().unwrap());
+            map.set_visible(turn != 1);
+            settled_top(&state);
+            let fold = state.borrow().fold.clone().unwrap();
+            fold.set_all_folded(true);
+            let buffer = editor(&state).buffer().clone();
+            buffer.select_range(&buffer.start_iter(), &buffer.iter_at_line(2).unwrap());
+            buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+            assert_eq!(buffer.selection_bounds().map(|(start, end)| (start.offset(), end.offset())), Some((0, buffer.char_count())));
+            let pasted = Rc::new(RefCell::new(None));
+            editor(&state).view().primary_clipboard().read_text_async(gio::Cancellable::NONE, {
+                let pasted = pasted.clone();
+                move |text| *pasted.borrow_mut() = Some(text.unwrap().unwrap_or_default().to_string())
+            });
+            drive_until("the primary selection is read", || pasted.borrow().is_some());
+            assert_eq!(pasted.take().unwrap(), source, "turn {turn}");
+            assert!(fold.is_line_hidden(1), "selecting opens no fold");
+            buffer.place_cursor(&buffer.start_iter());
+            activate(&state, &root, "other.tex");
+            activate(&state, &root, "main.tex");
+        }
+        close(state, root);
+    }
+
+    fn a_quick_undo_below_a_fold_keeps_the_triangles() {
+        let source = "\\begin{itemize}\n\\item a\n\\end{itemize}\nText.\n\\section{One}\nBody.\n\\section{Two}\nBody.\n";
+        let (state, root) = open("QuickUndo", source);
+        let fold = state.borrow().fold.clone().unwrap();
+        let headers = || fold.regions().iter().map(|region| region.header_line).collect::<Vec<_>>();
+        state.borrow().rehighlight();
+        assert_eq!(headers(), [0, 4, 6]);
+        fold.toggle(0);
+        let buffer = editor(&state).buffer().clone();
+        let mut below = buffer.iter_at_line(3).unwrap();
+        buffer.place_cursor(&below);
+        buffer.backspace(&mut below, true, true);
+        assert_eq!(headers(), [0, 3, 5], "the fold that opens reads the text again");
+        buffer.undo();
+        state.borrow().rehighlight();
+        assert_eq!(text(&buffer), source);
+        assert_eq!(headers(), [0, 4, 6]);
+        close(state, root);
+    }
+
+    /// The editor of a file that went to the Trash or was replaced shows the
+    /// next tab at once: text typed later goes into that file.
+    fn a_removed_file_leaves_the_editor() {
+        use crate::workspace_ops::{plan_copy_in, plan_move, ConflictChoice};
+        let base = std::env::temp_dir().join(format!("pitex-removed-{}", crate::model::uuid_v4()));
+        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+        let (state, _) = open_in(base.join("paper"), "Removed", "MAIN\n", None);
+        let root = std::fs::canonicalize(base.join("paper")).unwrap();
+        let (old, main) = (root.join("old.tex"), root.join("main.tex"));
+        let shown = || text(editor(&state).buffer());
+        let finished = |what: &str| {
+            // Checked as soon as the operation ends, before any later refresh.
+            while state.borrow().file_op_running() {
+                glib::MainContext::default().iteration(true);
+            }
+            let st = state.borrow();
+            let session = st.active_session.as_ref().map(|session| session.path().raw_value().to_string());
+            let tab = st.model.active_document_url.as_ref().map(|url| url.file_name().unwrap().to_string_lossy().into_owned());
+            assert_eq!(session, tab, "{what}: the editor holds the tab's document");
+        };
+        let show = |content: &str| {
+            std::fs::write(&old, content).unwrap();
+            state.borrow_mut().model.rescan_project();
+            activate(&state, &root, "old.tex");
+            assert_eq!(shown(), content);
+            assert!(!editor(&state).buffer().can_undo(), "a file opened again starts afresh");
+        };
+        let show_old = || show("OLD\n");
+        let trash = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            state.borrow_mut().workspace_trash_entries(&names).unwrap();
+        };
+
+        show_old();
+        trash(&["old.tex"]);
+        finished("Trash");
+        assert_eq!(shown(), "MAIN\n");
+        editor(&state).buffer().insert_interactive_at_cursor("hello", true);
+        drain();
+        let text_of_main = || state.borrow().model.session_for_url(&main).unwrap().snapshot().text.to_string();
+        assert!(text_of_main().contains("hello") && text_of_main().contains("MAIN"), "{:?}", text_of_main());
+        editor(&state).buffer().undo();
+        drain();
+
+        // One of two items fails.
+        show_old();
+        trash(&["old.tex", "missing.tex"]);
+        finished("a partly failed Trash");
+        assert!(!old.exists());
+        assert_eq!(shown(), "MAIN\n");
+
+        // A tab in the background: the open document keeps its editor.
+        show_old();
+        editor(&state).buffer().insert_interactive_at_cursor("EDIT ", true);
+        drain();
+        let edited = shown();
+        activate(&state, &root, "main.tex");
+        let kept = editor(&state);
+        trash(&["old.tex"]);
+        finished("Trash of a background tab");
+        assert!(Rc::ptr_eq(&kept, &editor(&state)));
+        drop(kept);
+        // The same text under that name is still another file.
+        show(&edited);
+        trash(&["old.tex"]);
+        finished("Trash of the new file");
+
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        show_old();
+        std::fs::write(base.join("outside/old.tex"), "NEW\n").unwrap();
+        let ops = plan_copy_in(&[base.join("outside/old.tex")], &root, &root).unwrap();
+        state.borrow_mut().apply_workspace_copy_in(&ops, ConflictChoice::Replace).unwrap();
+        finished("Replace with a copy");
+        assert_eq!((shown().as_str(), std::fs::read_to_string(&old).unwrap().as_str()), ("MAIN\n", "NEW\n"));
+
+        show_old();
+        std::fs::write(root.join("sub/old.tex"), "MOVED\n").unwrap();
+        let ops = plan_move(&[root.join("sub/old.tex")], &root, &root).unwrap();
+        state.borrow_mut().apply_workspace_move(&ops, ConflictChoice::Replace, false).unwrap();
+        finished("Replace with a move");
+        assert_eq!((shown().as_str(), std::fs::read_to_string(&old).unwrap().as_str()), ("MAIN\n", "MOVED\n"));
+
+        // Edited after the Trash was confirmed: it stays, with its editor.
+        show_old();
+        let kept = editor(&state);
+        trash(&["old.tex"]);
+        kept.buffer().insert_interactive_at_cursor("LATER ", true);
+        finished("an edit during the Trash");
+        assert!(Rc::ptr_eq(&kept, &editor(&state)));
+        drop(kept);
+        assert!(shown().contains("LATER"));
+        assert!(state.borrow().active_session.as_ref().unwrap().snapshot().conflict.is_some());
+        state.borrow_mut().model.close_document(&old);
+        state.borrow_mut().drain_side_effects();
+
+        // The last tab.
+        show_old();
+        trash(&["old.tex", "main.tex"]);
+        finished("Trash of every open file");
+        assert!(state.borrow().active_session.is_none());
+        show_old();
+        close(state, base);
+    }
+
+    /// A click there passes an offset of the text it shows.
+    fn the_other_pane_follows_its_file() {
+        let root = std::env::temp_dir().join(format!("pitex-split-disk-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("b.tex"), "First.\n\nThird.\n").unwrap();
+        let (state, root) = open_in(root, "SplitDisk", "MAIN\n", None);
+        let root = std::fs::canonicalize(root).unwrap();
+        let b = root.join("b.tex");
+        activate(&state, &root, "b.tex");
+        state.borrow_mut().toggle_split_editor();
+        activate(&state, &root, "main.tex");
+        let pane = || {
+            let buffer = UI.with(|ui| ui.split_view.borrow().clone().unwrap().buffer());
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+        };
+        assert_eq!(pane(), "First.\n\nThird.\n");
+        state.borrow_mut().watchers.clear();
+
+        let changed = "Written outside.\n\nFirst.\n\nThird.\n";
+        std::fs::write(&b, changed).unwrap();
+        state.borrow_mut().apply_disk_changes(&HashSet::from([b.clone()]));
+        assert_eq!(pane(), changed, "the watcher");
+        let third = pane().find("Third").unwrap();
+        state.borrow_mut().focus_passive_pane_at(Some(third));
+        drive_until("b.tex is active", || state.borrow().editor_path.as_ref() == Some(&b));
+        assert_eq!(caret_line(&state), 4);
+
+        // Edits not saved yet stay in the pane, and the change is a conflict.
+        editor(&state).buffer().insert_interactive_at_cursor("DRAFT ", true);
+        drain();
+        state.borrow_mut().focus_passive_pane();
+        drive_until("main.tex is active", || state.borrow().editor_path.as_ref() == Some(&root.join("main.tex")));
+        state.borrow_mut().watchers.clear();
+        std::fs::write(&b, "Again.\n").unwrap();
+        state.borrow_mut().apply_disk_changes(&HashSet::from([b.clone()]));
+        assert!(pane().contains("DRAFT Third"), "{:?}", pane());
+        let session = state.borrow().model.session_for_url(&b).unwrap();
+        assert!(session.snapshot().conflict.is_some());
+        assert!(session.snapshot().text.contains("DRAFT"));
+
+        // An agent turn or a pull adopts the files without the watcher.
+        state.borrow_mut().model.close_document(&b);
+        state.borrow_mut().dispatch(WorkspaceMessage::AgentActivityFinished);
+        assert_eq!(pane(), "Again.\n");
+        close(state, root);
+    }
+
     fn replace_all_reaches_folded_text() {
         let (state, root) = open("ReplaceInFold", "\\section{A}\nword one\nword two\n\\section{B}\nword three\n");
         let fold = state.borrow().fold.clone().unwrap();
@@ -22937,6 +23334,44 @@ mod fold_multi_cursor_tests {
         let presets = AppearanceThemePreset::ALL.len() as u32;
         drive_until("Custom leaves the list", || row.model().unwrap().n_items() == presets);
         assert_eq!(shown().as_deref(), Some(AppearanceThemePreset::ALL[0].title()));
+        close(state, root);
+    }
+
+    fn the_tab_width_row_names_the_chosen_width() {
+        let (state, root) = open("TabWidth", "x\n");
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        crate::panes::show_settings(&state, window.upcast_ref());
+        let lang = state.borrow().language;
+        let named = |width: u8| tr1(lang, "settings.editor.tab_width", &width.to_string());
+        let before = state.borrow().store.settings.editor.tab_width;
+        // Another case may have left its own settings window behind.
+        let mut stack: Vec<gtk4::Widget> = gtk4::Window::list_toplevels();
+        stack.retain(|top| {
+            let parent = top.downcast_ref::<adw::PreferencesWindow>().and_then(|settings| settings.transient_for());
+            parent.as_ref() == Some(window.upcast_ref::<gtk4::Window>())
+        });
+        let (mut row, mut spin) = (None, None);
+        while let Some(widget) = stack.pop() {
+            if let Some(found) = widget.downcast_ref::<adw::ActionRow>().filter(|row| row.title() == named(before)) {
+                // Only this row's own widgets are left to search for its spin button.
+                row = Some(found.clone());
+                stack.clear();
+            }
+            if row.is_some() {
+                spin = widget.clone().downcast::<gtk4::SpinButton>().ok().or(spin);
+            }
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                child = c.next_sibling();
+                stack.push(c);
+            }
+        }
+        let (row, spin) = (row.expect("the tab width row"), spin.expect("its spin button"));
+        for width in [16, 1, before] {
+            spin.set_value(f64::from(width));
+            assert_eq!(row.title(), named(width));
+            drive_until("the width is stored", || state.borrow().store.settings.editor.tab_width == width);
+        }
         close(state, root);
     }
 

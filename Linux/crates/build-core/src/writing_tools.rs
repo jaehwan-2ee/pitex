@@ -263,6 +263,12 @@ fn run_in(
             let detail = if detail.is_empty() { format!("{:?}", result.termination) } else { detail };
             return Err(failed(tool.name, detail));
         }
+        // chktex exits 0 after it could not open the file, for example one
+        // whose name the Windows code page cannot hold: nothing was checked.
+        let stderr = String::from_utf8_lossy(&result.standard_error);
+        if tool.name == CHKTEX.name && stderr.contains("Unable to open the TeX file") {
+            return Err(failed(tool.name, stderr.trim().to_string()));
+        }
         return Ok((String::from_utf8_lossy(&result.standard_output).into_owned(), file));
     }
     Err(WritingToolFailure::NotInstalled)

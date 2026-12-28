@@ -428,11 +428,11 @@ impl EmbeddedTerminal {
         let keys = gtk4::EventControllerKey::new();
         keys.connect_key_pressed({
             let weak = Rc::downgrade(inner);
-            move |ctl, keyval, _keycode, state| {
+            move |ctl, keyval, keycode, state| {
                 let Some(inner) = weak.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
-                inner.key_pressed(ctl, keyval, state)
+                inner.key_pressed(ctl, keyval, keycode, state)
             }
         });
         keys.connect_key_released({
@@ -803,6 +803,7 @@ impl Inner {
         &self,
         ctl: &gtk4::EventControllerKey,
         keyval: gdk::Key,
+        keycode: u32,
         state: gdk::ModifierType,
     ) -> glib::Propagation {
         let consumed = crate::app_ui::consumed_modifiers(ctl);
@@ -818,6 +819,9 @@ impl Inner {
         if state.contains(gdk::ModifierType::SUPER_MASK) {
             return glib::Propagation::Proceed;
         }
+        let entries = self.area.display().map_keycode(keycode).unwrap_or_default();
+        let entries: Vec<_> = entries.iter().map(|(at, key)| (at.group(), at.level(), *key)).collect();
+        let keyval = latin_ctrl_key(keyval, state, &entries);
         let mods = Modifiers {
             shift: state.contains(gdk::ModifierType::SHIFT_MASK),
             ctrl: state.contains(gdk::ModifierType::CONTROL_MASK),
@@ -1241,6 +1245,9 @@ impl Inner {
             if cell.flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
+            if cell.flags.contains(Flags::DIM) {
+                fg = dim(fg, bg);
+            }
             if cell.flags.contains(Flags::HIDDEN) {
                 fg = bg;
             }
@@ -1307,7 +1314,7 @@ impl Inner {
                     (run.fg.1 * 65535.0) as u16,
                     (run.fg.2 * 65535.0) as u16,
                 ));
-                if run.flags.intersects(Flags::BOLD | Flags::DIM_BOLD) {
+                if run.flags.contains(Flags::BOLD) {
                     attrs.insert(pango::AttrInt::new_weight(pango::Weight::Bold));
                 }
                 if run.flags.contains(Flags::ITALIC) {
@@ -1391,7 +1398,7 @@ impl Inner {
 }
 
 /// Resolve a cell's fg/bg: OSC palette overrides first, then the theme
-/// palette; bold selects the bright slot like VTE, DIM fades toward bg.
+/// palette; bold selects the bright slot like VTE.
 fn cell_colors(
     fg: Color,
     bg: Color,
@@ -1440,6 +1447,25 @@ fn resolve_color(
             indexed_rgb(i, pal)
         }
     }
+}
+
+/// The key a Ctrl chord means. A layout such as Russian or Greek has no Latin
+/// letters, so the letter on the same key in another installed layout is used;
+/// without one the key stays as it is. `entries` are the key's (group, level,
+/// key). A layout that does have a letter there made its character with AltGr,
+/// which is no chord.
+fn latin_ctrl_key(keyval: gdk::Key, state: gdk::ModifierType, entries: &[(i32, i32, gdk::Key)]) -> gdk::Key {
+    if !state.contains(gdk::ModifierType::CONTROL_MASK) || !keyval.to_unicode().is_some_and(|c| !c.is_ascii()) {
+        return keyval;
+    }
+    let mut letters = entries
+        .iter()
+        .filter(|(_, level, key)| *level == 0 && key.to_unicode().is_some_and(|c| c.is_ascii_alphabetic()));
+    let own = entries.iter().find(|(.., key)| *key == keyval).map(|(group, ..)| *group);
+    if letters.clone().any(|(group, ..)| Some(*group) == own) {
+        return keyval;
+    }
+    letters.next().map_or(keyval, |(.., key)| *key)
 }
 
 /// Encodes a GTK key event for the PTY after stripping Windows AltGr
@@ -1589,10 +1615,62 @@ mod application_input_tests {
     use super::*;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    fn ctrl_letters_reach_the_pty_from_a_cyrillic_layout() {
+        // The C and V keys of every layout. setxkbmap comes with Xvfb.
+        const C: u32 = 54;
+        const V: u32 = 55;
+        let layout = |name: &str, c: gdk::Key| {
+            assert!(std::process::Command::new("setxkbmap").args(["-layout", name]).status().unwrap().success());
+            let display = gdk::Display::default().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !display.map_keycode(C).is_some_and(|keys| keys.iter().any(|(at, key)| at.group() == 0 && *key == c)) {
+                assert!(Instant::now() < deadline, "the layout {name} never arrived");
+                while glib::MainContext::default().pending() { glib::MainContext::default().iteration(false); }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        layout("ru,us", gdk::Key::Cyrillic_es);
+        let capture = std::env::temp_dir().join(format!("pitex-terminal-layout-{}", crate::model::uuid_v4()));
+        let terminal = EmbeddedTerminal::new();
+        let inner = &terminal.inner;
+        inner.session.borrow_mut().spawn(terminal_core::SpawnOptions {
+            shell: Some(terminal_core::Shell::new("/bin/bash".into(), vec!["-c".into(),
+                format!("stty raw -echo; printf ready; cat > '{}'", capture.display())])),
+            working_directory: None, env: Vec::new(),
+            cols: 80, rows: 24, cell_width: 9, cell_height: 17,
+        }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !capture.exists() {
+            assert!(Instant::now() < deadline, "the program did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let controller = gtk4::EventControllerKey::new();
+        let (ctrl, shift) = (gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::SHIFT_MASK);
+        assert_eq!(inner.key_pressed(&controller, gdk::Key::Cyrillic_es, C, ctrl), glib::Propagation::Stop);
+        inner.key_pressed(&controller, gdk::Key::Cyrillic_es, C, gdk::ModifierType::empty());
+        // Copy and paste are the terminal's own chords.
+        inner.session.borrow().feed(b"\x1b[2J\x1b[Hword");
+        inner.selection_pressed(2, 0.0, 0.0);
+        assert_eq!(inner.key_pressed(&controller, gdk::Key::Cyrillic_ES, C, ctrl | shift), glib::Propagation::Stop);
+        assert_eq!(inner.key_pressed(&controller, gdk::Key::Cyrillic_EM, V, ctrl | shift), glib::Propagation::Stop);
+        let expected = "\x03сword".as_bytes();
+        while std::fs::read(&capture).unwrap() != expected {
+            while glib::MainContext::default().pending() { glib::MainContext::default().iteration(false); }
+            assert!(Instant::now() < deadline, "the program read {:?}", String::from_utf8_lossy(&std::fs::read(&capture).unwrap()));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // No Latin layout: nothing to send, and the key is left alone.
+        layout("ru", gdk::Key::Cyrillic_es);
+        assert_eq!(inner.key_pressed(&controller, gdk::Key::Cyrillic_es, C, ctrl), glib::Propagation::Proceed);
+        layout("us", gdk::Key::c);
+        let _ = std::fs::remove_file(&capture);
+    }
+
     #[test]
     #[ignore = "requires a GTK display; run alone"]
     fn application_mouse_focus_and_shift_selection_reach_the_pty() {
         gtk4::init().unwrap();
+        ctrl_letters_reach_the_pty_from_a_cyrillic_layout();
         let root = std::env::temp_dir().join(format!("pitex-terminal-input-{}-{}",
             std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::create_dir(&root).unwrap();
@@ -1651,13 +1729,13 @@ mod application_input_tests {
             gdk::Key::KP_F3, gdk::Key::KP_F4, gdk::Key::KP_Space,
             gdk::Key::KP_Tab, gdk::Key::KP_Separator, gdk::Key::KP_Enter]
         {
-            assert_eq!(inner.key_pressed(&controller, key, none), glib::Propagation::Stop);
+            assert_eq!(inner.key_pressed(&controller, key, 0, none), glib::Propagation::Stop);
         }
         inner.session.borrow().feed(b"\x1b>\x1b[?1h");
         for key in [gdk::Key::KP_Begin, gdk::Key::KP_Space, gdk::Key::KP_Tab,
             gdk::Key::KP_Separator, gdk::Key::KP_Enter]
         {
-            assert_eq!(inner.key_pressed(&controller, key, none), glib::Propagation::Stop);
+            assert_eq!(inner.key_pressed(&controller, key, 0, none), glib::Propagation::Stop);
         }
         let expected = b"\x1b[O\x1b[I\x1b[<0;5;3M\x1b[<0;5;3m\x1b[<64;5;3M\x1b[<64;5;3M\x1b[<64;5;3M\x1b[<26;5;3M\x1b[<32;7;4M\x1b[<35;8;4M\x1b[E\x1bOP\x1bOQ\x1bOR\x1bOS\x1bO \x1bOI\x1bOl\r\x1bOE \t,\r";
         while std::fs::read(&capture).unwrap() != expected {
@@ -1666,22 +1744,22 @@ mod application_input_tests {
         }
         // Local navigation/copy must not send application key sequences.
         for _ in 0..40 { inner.session.borrow().feed(b"history\r\n"); }
-        assert_eq!(inner.key_pressed(&controller, gdk::Key::Home, shift), glib::Propagation::Stop);
+        assert_eq!(inner.key_pressed(&controller, gdk::Key::Home, 0, shift), glib::Propagation::Stop);
         {
             let session = inner.session.borrow();
             let term = session.term.lock();
             assert!(term.grid().history_size() > 0);
             assert_eq!(term.grid().display_offset(), term.grid().history_size());
         }
-        assert_eq!(inner.key_pressed(&controller, gdk::Key::End, shift), glib::Propagation::Stop);
+        assert_eq!(inner.key_pressed(&controller, gdk::Key::End, 0, shift), glib::Propagation::Stop);
         assert_eq!(inner.session.borrow().term.lock().grid().display_offset(), 0);
         inner.session.borrow().feed(b"\x1b[2J\x1b[Hcopy-me");
         inner.selection_pressed(2, 0.0, 0.0);
         let selection = inner.session.borrow().term.lock().selection_to_string().unwrap();
         assert_eq!(selection, "copy-me");
-        assert_eq!(inner.key_pressed(&controller, gdk::Key::Insert, gdk::ModifierType::CONTROL_MASK),
+        assert_eq!(inner.key_pressed(&controller, gdk::Key::Insert, 0, gdk::ModifierType::CONTROL_MASK),
             glib::Propagation::Stop);
-        assert_eq!(inner.key_pressed(&controller, gdk::Key::Insert, shift), glib::Propagation::Stop);
+        assert_eq!(inner.key_pressed(&controller, gdk::Key::Insert, 0, shift), glib::Propagation::Stop);
         let deadline = Instant::now() + Duration::from_secs(5);
         let expected = [expected.as_slice(), b"copy-me"].concat();
         while std::fs::read(&capture).unwrap() != expected {
@@ -1691,7 +1769,7 @@ mod application_input_tests {
         }
         inner.area.clipboard().set_text("한글\r\nsecond\nthird");
         inner.session.borrow().feed(b"\x1b[?2004h");
-        assert_eq!(inner.key_pressed(&controller, gdk::Key::Insert, shift), glib::Propagation::Stop);
+        assert_eq!(inner.key_pressed(&controller, gdk::Key::Insert, 0, shift), glib::Propagation::Stop);
         let expected = [expected, "\x1b[200~한글\rsecond\rthird\x1b[201~".as_bytes().to_vec()].concat();
         while std::fs::read(&capture).unwrap() != expected {
             while glib::MainContext::default().pending() { glib::MainContext::default().iteration(false); }
@@ -1749,6 +1827,7 @@ mod pointer_and_wide_text_tests {
         the_scrollbar_and_the_wheel_move_the_view_their_way();
         a_smooth_scroll_keeps_its_fraction_until_it_makes_a_line();
         text_after_wide_characters_is_drawn_in_its_own_cells();
+        dim_text_is_fainter_and_only_bold_text_is_bold();
     }
 
     fn a_drag_selects_the_cell_halves_it_crosses() {
@@ -1901,6 +1980,34 @@ mod pointer_and_wide_text_tests {
         assert!(inked.iter().all(|&ink| ink), "{inked:?}");
         window.close();
     }
+
+    fn dim_text_is_fainter_and_only_bold_text_is_bold() {
+        let terminal = EmbeddedTerminal::new();
+        let inner = &terminal.inner;
+        let (cw, ch) = inner.cell.get();
+        // How far the pixels of ten letters are from their own background.
+        let ink = |style: &str| -> u64 {
+            screen(inner, &format!("\x1b[?25l\x1b[{style}mNNNNNNNNNN \x1b[0m"));
+            let mut surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, (cw * 11.0) as i32, ch as i32).unwrap();
+            let cr = gtk4::cairo::Context::new(&surface).unwrap();
+            inner.paint(&cr);
+            drop(cr);
+            let stride = surface.stride() as usize;
+            let data = surface.data().unwrap();
+            let background = i64::from(data[(cw * 10.5) as usize * 4]);
+            (0..ch as usize)
+                .flat_map(|y| (0..(cw * 10.0) as usize).map(move |x| y * stride + x * 4))
+                .map(|at| (i64::from(data[at]) - background).unsigned_abs())
+                .sum()
+        };
+        for inverse in ["", ";7"] {
+            let [plain, faint, bold, both] = ["0", "2", "1", "1;2"].map(|style| ink(&format!("{style}{inverse}")));
+            assert!(faint * 3 < plain * 2 && faint * 3 > plain, "dim{inverse}: {faint} of {plain}");
+            assert!(bold > plain, "bold{inverse}: {bold} of {plain}");
+            assert!(faint < both && both < bold, "bold and dim{inverse}: {both}, dim {faint}, bold {bold}");
+        }
+        assert_eq!((ink("8"), ink("2;8")), (0, 0), "hidden text stays hidden");
+    }
 }
 
 /// R9W-04: the terminal library joins the program into a command line
@@ -1960,7 +2067,7 @@ fn shell_program(
 
 #[cfg(test)]
 mod shell_program_tests {
-    use super::{encode_terminal_key, gdk, quoted_shell_program, shell_program, KeyModes};
+    use super::{encode_terminal_key, gdk, latin_ctrl_key, quoted_shell_program, shell_program, KeyModes};
 
     /// R12W-02: a `powershell.exe` that came with a project was run.
     #[test]
@@ -2055,6 +2162,28 @@ mod shell_program_tests {
             encode_terminal_key(gdk::Key::c, gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::empty(), modes),
             Some(b"\x03".to_vec())
         );
+    }
+
+    #[test]
+    fn a_ctrl_chord_uses_the_latin_letter_of_another_layout() {
+        use gdk::Key;
+        let (none, ctrl) = (gdk::ModifierType::empty(), gdk::ModifierType::CONTROL_MASK);
+        let shift = gdk::ModifierType::SHIFT_MASK;
+        let ru_us = [(0, 0, Key::Cyrillic_es), (0, 1, Key::Cyrillic_ES), (1, 0, Key::c), (1, 1, Key::C)];
+        assert_eq!(latin_ctrl_key(Key::Cyrillic_es, ctrl, &ru_us), Key::c);
+        assert_eq!(latin_ctrl_key(Key::Cyrillic_ES, ctrl | shift, &ru_us), Key::c);
+        assert_eq!(latin_ctrl_key(Key::Cyrillic_es, ctrl | gdk::ModifierType::ALT_MASK, &ru_us), Key::c);
+        // Typed text, no Latin layout, or no letter on that key.
+        assert_eq!(latin_ctrl_key(Key::Cyrillic_es, none, &ru_us), Key::Cyrillic_es);
+        assert_eq!(latin_ctrl_key(Key::Cyrillic_es, ctrl, &ru_us[..2]), Key::Cyrillic_es);
+        assert_eq!(latin_ctrl_key(Key::Cyrillic_es, ctrl, &[]), Key::Cyrillic_es);
+        assert_eq!(latin_ctrl_key(Key::eacute, ctrl, &[(0, 0, Key::eacute), (1, 0, Key::_2)]), Key::eacute);
+        // Keys that already mean something keep it, whatever else is installed.
+        for key in [Key::c, Key::bracketleft, Key::Insert, Key::Left, Key::KP_Enter] {
+            assert_eq!(latin_ctrl_key(key, ctrl, &[(0, 0, key), (1, 0, Key::x)]), key);
+        }
+        // Polish AltGr+L.
+        assert_eq!(latin_ctrl_key(Key::lstroke, ctrl, &[(0, 0, Key::l), (0, 2, Key::lstroke), (1, 0, Key::l)]), Key::lstroke);
     }
 
     #[test]

@@ -10,6 +10,7 @@
 
 use gtk4::prelude::*;
 use gtk4::glib;
+use gtk4::subclass::prelude::ObjectSubclassIsExt;
 use language_core::{DeterministicTeXLexer, LanguageToken, Mark, SyntaxIndex, TeXDialect};
 use sourceview5::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -33,6 +34,103 @@ const RECOMPUTE_DEBOUNCE: std::time::Duration =
 /// fold over from a block with the same header.
 pub type FoldMarks = HashMap<(usize, String), gtk4::TextMark>;
 
+mod selected_text {
+    use gtk4::gdk::{self, prelude::*, subclass::prelude::*};
+    use gtk4::glib;
+    use gtk4::prelude::*;
+
+    #[derive(Default)]
+    pub struct SelectedText(pub glib::WeakRef<gtk4::TextBuffer>);
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for SelectedText {
+        const NAME: &'static str = "PitexSelectedText";
+        type Type = super::SelectedText;
+        type ParentType = gdk::ContentProvider;
+    }
+
+    impl ObjectImpl for SelectedText {}
+
+    impl ContentProviderImpl for SelectedText {
+        fn formats(&self) -> gdk::ContentFormats {
+            gdk::ContentFormats::for_type(glib::Type::STRING)
+        }
+
+        fn value(&self, type_: glib::Type) -> Result<glib::Value, glib::Error> {
+            let buffer = self.0.upgrade().filter(|_| type_ == glib::Type::STRING);
+            match buffer.and_then(|buffer| Some((buffer.selection_bounds()?, buffer))) {
+                Some(((start, end), buffer)) => Ok(buffer.text(&start, &end, true).to_value()),
+                None => self.parent_value(type_),
+            }
+        }
+
+        /// As GTK does: text selected elsewhere takes the selection away here.
+        fn detach_clipboard(&self, _: &gdk::Clipboard) {
+            let buffer = self.0.upgrade();
+            // Let go first: `offer_primary` hears of the next line, and must
+            // not withdraw what replaces this.
+            self.0.set(None);
+            if let Some(buffer) = buffer.filter(|buffer| buffer.selection_bounds().is_some()) {
+                buffer.move_mark(&buffer.selection_bound(), &buffer.iter_at_mark(&buffer.get_insert()));
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    /// The selected text for the primary selection, read when it is pasted.
+    /// GTK's own leaves out the lines a fold hides.
+    pub struct SelectedText(ObjectSubclass<selected_text::SelectedText>) @extends gtk4::gdk::ContentProvider;
+}
+
+/// Keeps GTK from offering the selection of the view's buffer as the primary
+/// one, which it does for as long as a view of that buffer is realized.
+/// `offer_primary` does it instead: with both, each would end the selection.
+pub(crate) fn withhold_primary(view: &gtk4::TextView) {
+    if view.is_realized() {
+        view.buffer().remove_selection_clipboard(&view.primary_clipboard());
+    }
+    view.connect_realize(|view| view.buffer().remove_selection_clipboard(&view.primary_clipboard()));
+    view.connect_unrealize(|view| view.buffer().add_selection_clipboard(&view.primary_clipboard()));
+}
+
+/// Shows another view in the minimap. Realized, it registers the buffer it
+/// takes and unregisters the one it leaves (`withhold_primary`).
+pub(crate) fn set_map_view(map: &sourceview5::Map, view: &sourceview5::View) {
+    let primary = map.primary_clipboard();
+    if map.is_realized() {
+        map.buffer().add_selection_clipboard(&primary);
+    }
+    map.set_view(view);
+    if map.is_realized() {
+        map.buffer().remove_selection_clipboard(&primary);
+    }
+}
+
+fn offers_primary(clipboard: &gtk4::gdk::Clipboard, buffer: &sourceview5::Buffer) -> bool {
+    clipboard.content().and_downcast::<SelectedText>().is_some_and(|content| {
+        content.imp().0.upgrade().as_ref() == Some(buffer.upcast_ref())
+    })
+}
+
+/// Offers `buffer`'s selection as the primary one, or withdraws it.
+fn offer_primary(view: &sourceview5::View, buffer: &sourceview5::Buffer) {
+    if !view.is_realized() {
+        return;
+    }
+    let clipboard = view.primary_clipboard();
+    // `has-selection` still has its old value while a mark moves.
+    let selected = buffer.selection_bounds().is_some();
+    let offered = offers_primary(&clipboard, buffer);
+    if selected && !offered {
+        let content: SelectedText = glib::Object::new();
+        content.imp().0.set(Some(buffer.upcast_ref()));
+        let _ = clipboard.set_content(Some(&content));
+    } else if offered && !selected {
+        let _ = clipboard.set_content(None::<&gtk4::gdk::ContentProvider>);
+    }
+}
+
 /// The fold engine bound to one `sourceview5::View`/`Buffer` pair —
 /// `FoldEngine` + `FoldChipOverlayView` in one GTK-native unit. Recomputes
 /// on buffer changes (debounced behind `scheduleHighlight`), carries
@@ -50,6 +148,10 @@ pub struct FoldEngine {
     tagged: Rc<Cell<bool>>,
     enabled: Cell<bool>,
     recompute_source: RefCell<Option<glib::SourceId>>,
+    /// The regions come from the syntax index, not from a scan of its own.
+    from_index: Cell<bool>,
+    /// Where the pointer went down, and the selection it found there.
+    pressed: Cell<Option<(f64, f64, (i32, i32))>>,
     dialect: TeXDialect,
     /// Chip rects in overlay coordinates: (x, y, w, h, header_line) rebuilt
     /// each draw for hit-testing — `FoldChipOverlayView.chipRects`.
@@ -143,6 +245,8 @@ impl FoldEngine {
             tagged,
             enabled: Cell::new(enabled),
             recompute_source: RefCell::new(None),
+            from_index: Cell::new(false),
+            pressed: Cell::new(None),
             dialect,
             chip_rects: RefCell::new(Vec::new()),
             chip_area,
@@ -213,9 +317,36 @@ impl FoldEngine {
             if let Some(engine) = weak.upgrade() {
                 engine.schedule_recompute();
                 engine.reveal_edit(false);
+                offer_primary(&engine.view, &engine.buffer);
             }
         });
         self.buffer_handlers.borrow_mut().push(changed_id);
+
+        withhold_primary(self.view.upcast_ref());
+        let weak = Rc::downgrade(self);
+        let selected_id = self.buffer.connect_mark_set(move |buffer, _, mark| {
+            if mark != &buffer.get_insert() && mark != &buffer.selection_bound() {
+                return;
+            }
+            if let Some(engine) = weak.upgrade() {
+                offer_primary(&engine.view, &engine.buffer);
+            }
+        });
+        self.buffer_handlers.borrow_mut().push(selected_id);
+
+        // GTK leaves invisible text out of what it copies, cuts or drags.
+        let weak = Rc::downgrade(self);
+        self.view.connect_copy_clipboard(move |_| {
+            if let Some(engine) = weak.upgrade() {
+                engine.reveal_selection();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.view.connect_cut_clipboard(move |_| {
+            if let Some(engine) = weak.upgrade() {
+                engine.reveal_selection();
+            }
+        });
 
         // GTK moves the caret to an undone edit after `changed`, so the fold
         // that hides it opens once the buffer's own handler has run.
@@ -275,12 +406,51 @@ impl FoldEngine {
         click.set_propagation_phase(gtk4::PropagationPhase::Capture);
         click.connect_pressed(move |gesture, _n, x, y| {
             let Some(engine) = weak.upgrade() else { return };
+            engine.pressed.set(engine.selection_offsets().map(|selection| (x, y, selection)));
             if let Some(line) = engine.chip_at(x, y) {
                 gesture.set_state(gtk4::EventSequenceState::Claimed);
                 engine.unfold(line);
             }
         });
         self.view.add_controller(click);
+
+        // GTK pastes no selection over itself, but cannot tell from plain text
+        // that this is one.
+        let weak = Rc::downgrade(self);
+        let middle = gtk4::GestureClick::new();
+        middle.set_button(gtk4::gdk::BUTTON_MIDDLE);
+        middle.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        middle.connect_pressed(move |gesture, _n, x, y| {
+            let Some(engine) = weak.upgrade() else { return };
+            let Some((start, end)) = engine.buffer.selection_bounds() else { return };
+            let at = crate::app_ui::iter_at_point(&engine.view, x, y);
+            if at >= start && at <= end && offers_primary(&engine.view.primary_clipboard(), &engine.buffer) {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                engine.view.grab_focus();
+            }
+        });
+        self.view.add_controller(middle);
+
+        // A press on the selected text leaves it selected, and GTK starts to
+        // drag it at the threshold: the capture phase comes right before.
+        let weak = Rc::downgrade(self);
+        let motion = gtk4::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        motion.connect_motion(move |motion, x, y| {
+            let Some(engine) = weak.upgrade() else { return };
+            let Some((from_x, from_y, selection)) = engine.pressed.get() else { return };
+            if !motion.current_event_state().contains(gtk4::gdk::ModifierType::BUTTON1_MASK)
+                || engine.selection_offsets() != Some(selection)
+            {
+                engine.pressed.set(None);
+            } else if (x - from_x).abs().max((y - from_y).abs())
+                > f64::from(engine.view.settings().gtk_dnd_drag_threshold())
+            {
+                engine.pressed.set(None);
+                engine.reveal_selection();
+            }
+        });
+        self.view.add_controller(motion);
 
         // The chip layer overlays the scroller (fixed to the visible area),
         // so scroll/zoom must redraw it — rects are recomputed per draw.
@@ -327,6 +497,7 @@ impl FoldEngine {
         self.cancel_scheduled_recompute();
         if !self.enabled.get() { return; }
         let starts = compute_line_starts(&text);
+        self.from_index.set(false);
         self.set_regions(find_regions_with_tokens(text, &starts, tokens));
     }
 
@@ -341,7 +512,18 @@ impl FoldEngine {
             let end = text[start..].find(['\n', '\r']).map_or(text.len(), |i| start + i);
             format!("{command}|{}", text[start..end].trim())
         });
+        self.from_index.set(true);
         self.set_regions(regions);
+    }
+
+    /// The index still describes the folds after an edit that touched none.
+    /// A scan since then may have read the text between an edit and its Undo.
+    pub fn keep_index_regions(&self) -> bool {
+        let keep = self.from_index.get() || !self.enabled.get();
+        if keep {
+            self.cancel_scheduled_recompute();
+        }
+        keep
     }
 
     /// The regions with the folded state carried over by `FoldMarks`.
@@ -555,6 +737,17 @@ impl FoldEngine {
         }
     }
 
+    fn selection_offsets(&self) -> Option<(i32, i32)> {
+        self.buffer.selection_bounds().map(|(start, end)| (start.offset(), end.offset()))
+    }
+
+    /// Opens the folds that hide selected text.
+    fn reveal_selection(&self) {
+        let Some((start, end)) = self.selection_offsets() else { return };
+        // A selection that ends at the start of a line has none of that line.
+        self.reveal(&[start as usize..end as usize - 1]);
+    }
+
     /// Opens the fold an edit left the caret in, as Backspace at the start of
     /// the line below a folded block does; after Undo and Redo also the one
     /// that hides the text they select. The tag moves with the text, so it
@@ -748,8 +941,218 @@ mod tests {
         fold.set_all_folded(true);
         assert_eq!(shown(), text);
 
+        an_own_scan_gives_up_the_index_regions();
+        folded_text_leaves_the_editor_whole();
+        a_dragged_folded_block_arrives_whole();
         folding_one_duplicate_block_leaves_sibling_unfolded();
         backspace_below_folded_block_unfolds_instead_of_pulling_line_in();
+    }
+
+    const SECTIONS: &str = "\\section{A}\nBody of A.\nMore of A.\n\\section{B}\nBody of B.\n\\section{C}\nBody of C.\n";
+    const SECTION_A: &str = "\\section{A}\nBody of A.\nMore of A.\n";
+
+    fn settle(ms: u64) {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn all(buffer: &sourceview5::Buffer) -> String {
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+    }
+
+    /// What another program gets.
+    fn pasted(clipboard: &gtk4::gdk::Clipboard) -> Option<String> {
+        let got = Rc::new(RefCell::new(None));
+        let slot = got.clone();
+        clipboard.read_text_async(gtk4::gio::Cancellable::NONE, move |text| {
+            *slot.borrow_mut() = Some(text.ok().flatten().map(|text| text.to_string()));
+        });
+        while got.borrow().is_none() {
+            settle(5);
+        }
+        got.take().unwrap()
+    }
+
+    fn sections(folded: &[usize]) -> (gtk4::Window, sourceview5::View, sourceview5::Buffer, Rc<FoldEngine>) {
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_text(SECTIONS);
+        let view = sourceview5::View::with_buffer(&buffer);
+        // Attached before the view is realized, as in the app.
+        let fold = FoldEngine::attach(&view, TeXDialect::Latex, true);
+        let window = gtk4::Window::builder().default_width(600).default_height(400).decorated(false).child(&view).build();
+        window.present();
+        settle(500);
+        for line in folded {
+            fold.toggle(*line);
+        }
+        buffer.place_cursor(&buffer.start_iter());
+        (window, view, buffer, fold)
+    }
+
+    fn select_lines(buffer: &sourceview5::Buffer, from: i32, to: i32) {
+        buffer.select_range(&buffer.iter_at_line(from).unwrap(), &buffer.iter_at_line(to).unwrap());
+    }
+
+    fn an_own_scan_gives_up_the_index_regions() {
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_text(SECTIONS);
+        let fold = FoldEngine::attach_deferred(&sourceview5::View::with_buffer(&buffer), TeXDialect::Latex, true);
+        assert!(!fold.keep_index_regions(), "no regions yet");
+        fold.recompute_from_index(&SyntaxIndex::new(SECTIONS, TeXDialect::Latex), SECTIONS);
+        fold.toggle(0);
+        fold.schedule_recompute();
+        assert!(fold.keep_index_regions());
+        assert!(fold.recompute_source.borrow().is_none(), "an unchanged document is not scanned again");
+        fold.recompute();
+        assert!(!fold.keep_index_regions());
+    }
+
+    /// GTK leaves the lines a fold hides out of copied, cut and selected text.
+    fn folded_text_leaves_the_editor_whole() {
+        let (window, view, buffer, fold) = sections(&[0, 3, 5]);
+        let closed = || [1, 4, 6].map(|line| fold.is_line_hidden(line));
+        let caret = || buffer.selection_bounds().map(|(start, end)| (start.line(), end.line()));
+
+        select_lines(&buffer, 0, 3);
+        let primary = view.primary_clipboard();
+        assert_eq!(pasted(&primary).as_deref(), Some(SECTION_A));
+        assert_eq!(closed(), [true; 3], "selecting opens no fold");
+        select_lines(&buffer, 0, 5);
+        assert_eq!(pasted(&primary).unwrap().lines().count(), 5, "the selection grew");
+        buffer.place_cursor(&buffer.start_iter());
+        assert_eq!(pasted(&primary), None, "nothing is selected");
+
+        // Only a header: its fold stays.
+        select_lines(&buffer, 0, 1);
+        view.emit_copy_clipboard();
+        assert_eq!(pasted(&view.clipboard()).as_deref(), Some("\\section{A}\n"));
+        assert_eq!(closed(), [true; 3]);
+
+        select_lines(&buffer, 0, 3);
+        view.emit_copy_clipboard();
+        assert_eq!(pasted(&view.clipboard()).as_deref(), Some(SECTION_A));
+        assert_eq!(closed(), [false, true, true], "other folds stay");
+        assert_eq!(caret(), Some((0, 3)), "the selection stays");
+
+        fold.toggle(0);
+        select_lines(&buffer, 0, 3);
+        view.emit_cut_clipboard();
+        assert_eq!(pasted(&view.clipboard()).as_deref(), Some(SECTION_A));
+        assert_eq!(all(&buffer), SECTIONS[SECTION_A.len()..]);
+        fold.recompute();
+        assert!(fold.is_line_hidden(1), "section B stays folded");
+        assert_eq!(pasted(&primary), None, "the selected text is gone");
+        buffer.undo();
+        assert_eq!(all(&buffer), SECTIONS, "one undo step");
+
+        // Text selected in another window ends the selection, as in any
+        // text view of GTK.
+        let plain = gtk4::TextView::new();
+        plain.buffer().set_text("elsewhere");
+        let other = gtk4::Window::builder().child(&plain).build();
+        other.present();
+        settle(200);
+        for (buffer, name) in [(buffer.upcast_ref::<gtk4::TextBuffer>(), "editor"), (&plain.buffer(), "GtkTextView")] {
+            buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+            assert!(pasted(&primary).is_some());
+            primary.set_text("other");
+            assert!(!buffer.has_selection(), "{name}");
+            assert_eq!(pasted(&primary).as_deref(), Some("other"), "{name}");
+        }
+        other.destroy();
+
+        // A second engine on the buffer, as after a tab switch.
+        buffer.select_range(&buffer.start_iter(), &buffer.iter_at_line(3).unwrap());
+        window.destroy();
+        drop(fold);
+        let view = sourceview5::View::with_buffer(&buffer);
+        let fold = FoldEngine::attach(&view, TeXDialect::Latex, true);
+        let window = gtk4::Window::builder().child(&view).build();
+        window.present();
+        settle(200);
+        select_lines(&buffer, 0, 3);
+        assert!(buffer.has_selection());
+        fold.recompute();
+        assert_eq!(pasted(&primary).as_deref(), Some(SECTION_A));
+        window.destroy();
+    }
+
+    fn a_dragged_folded_block_arrives_whole() {
+        let mouse = |steps: String| {
+            let mut mouse = std::process::Command::new("sh").arg("-c").arg(steps).spawn().unwrap();
+            while mouse.try_wait().unwrap().is_none() {
+                settle(5);
+            }
+            settle(800);
+        };
+        let (window, view, buffer, fold) = sections(&[0, 3]);
+        let at = |line: i32, dx: i32| {
+            let rect = view.iter_location(&buffer.iter_at_line(line).unwrap());
+            let (x, y) = view.buffer_to_window_coords(gtk4::TextWindowType::Widget, rect.x() + dx, rect.y() + rect.height() / 2);
+            let point = view.compute_point(&window, &gtk4::graphene::Point::new(x as f32, y as f32)).unwrap();
+            let (left, top) = window.surface_transform();
+            ((f64::from(point.x()) + left) as i32, (f64::from(point.y()) + top) as i32)
+        };
+        let drag = |from: (i32, i32), to: (i32, i32)| {
+            let mut steps = format!("xdotool mousemove {} {} sleep 0.2 mousedown 1 sleep 0.2", from.0, from.1);
+            for step in 1..=20 {
+                let (x, y) = (from.0 + (to.0 - from.0) * step / 20, from.1 + (to.1 - from.1) * step / 20);
+                steps += &format!(" mousemove {x} {y} sleep 0.03");
+            }
+            mouse(steps + " sleep 0.3 mouseup 1");
+        };
+        // A selection made with the mouse over a fold opens none.
+        drag(at(0, 4), at(5, 30));
+        assert!(buffer.has_selection());
+        assert!(fold.is_line_hidden(1) && fold.is_line_hidden(4), "selecting opens no fold");
+
+        // A press on the selection that does not move opens none either.
+        settle(500);
+        select_lines(&buffer, 0, 3);
+        let from = at(0, 30);
+        mouse(format!("xdotool mousemove {} {} sleep 0.2 click 1", from.0, from.1));
+        assert!(!buffer.has_selection());
+        assert!(fold.is_line_hidden(1), "a click opens no fold");
+
+        // A middle click on the selected text pastes nothing over it, at its
+        // end neither; elsewhere it pastes a copy.
+        let middle = |(x, y): (i32, i32)| mouse(format!("xdotool mousemove {x} {y} sleep 0.2 click 2"));
+        view.settings().set_gtk_enable_primary_paste(true);
+        for (to, line, dx) in [(3, 0, 30), (1, 0, 30), (1, 1, 1)] {
+            settle(500);
+            // The end of the selection is not to be clicked while it is hidden.
+            if to == 1 {
+                fold.unfold(0);
+                settle(200);
+            }
+            select_lines(&buffer, 0, to);
+            let undo = buffer.can_undo();
+            middle(at(line, dx));
+            assert_eq!(buffer.selection_bounds().map(|(start, end)| (start.line(), end.line())), Some((0, to)));
+            assert_eq!((all(&buffer).as_str(), buffer.can_undo()), (SECTIONS, undo));
+            assert_eq!(fold.is_line_hidden(1), to == 3, "the fold stays as it was");
+        }
+        fold.toggle(0);
+        settle(200);
+        select_lines(&buffer, 0, 3);
+        middle(at(5, 1));
+        assert_eq!(all(&buffer), SECTIONS.replace("\\section{C}", &format!("{SECTION_A}\\section{{C}}")));
+        buffer.undo();
+        assert_eq!(all(&buffer), SECTIONS);
+
+        // Past the end of the last line, which the opened fold moves down.
+        settle(500);
+        select_lines(&buffer, 0, 3);
+        let to = at(6, 200);
+        drag(at(0, 30), (to.0, to.1 + 150));
+        assert_eq!(all(&buffer), format!("{}{SECTION_A}", &SECTIONS[SECTION_A.len()..]));
+        fold.recompute();
+        assert!(fold.is_line_hidden(1), "section B stays folded");
+        window.destroy();
+        settle(100);
     }
 
     /// R6-49: folding one `\begin{itemize}` must not fold other `\begin{itemize}`

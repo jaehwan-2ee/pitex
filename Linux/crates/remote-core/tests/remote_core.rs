@@ -4447,3 +4447,369 @@ fn r15l_26_move_out_of_readonly_remote_dir_fails_and_cleans_up_link() {
     assert!(remote.join("ro/a.tex").exists(), "source must remain on remote");
     assert!(!remote.join("dest.tex").exists(), "hard-linked destination must be cleaned up");
 }
+
+/// Sync never lists a link or a file of 50 MB, so another sync cannot help a
+/// folder that holds one: the refusal names it, and nothing moves.
+#[cfg(unix)]
+#[test]
+fn a_folder_kept_by_an_unsynced_child_names_that_child() {
+    let limit = remote_core::RemoteSyncRules::MAXIMUM_FILE_SIZE;
+    for (tag, held) in [
+        ("plain", None),
+        ("link", Some("sub/refs.bib (a link)")),
+        ("large", Some("video.mp4 (50 MB or larger)")),
+        ("unreadable", Some("sub/secret.tex (the SSH user can't read it)")),
+        ("tab", Some("x\u{FFFD}y.tex (its name has a control character)")),
+        ("newline", Some("x\u{FFFD}y.tex (its name has a control character)")),
+        ("bytes", Some("x\u{FFFD}.tex (its name is not valid UTF-8)")),
+        ("new", None),
+    ] {
+        let directory = TempDir::new(&format!("unsynced-{tag}"));
+        let (remote, trash) = (directory.join("remote"), directory.join("xdg"));
+        std::fs::create_dir_all(&trash).unwrap();
+        for (path, text) in [("figs/a.tex", "a"), ("figs/sub/b.tex", "b"), ("src.tex", "source"), ("shared.bib", "s")] {
+            write(&remote.join(path), text);
+        }
+        match tag {
+            "link" => std::os::unix::fs::symlink("../../shared.bib", remote.join("figs/sub/refs.bib")).unwrap(),
+            "large" => std::fs::File::create(remote.join("figs/video.mp4")).unwrap().set_len(limit).unwrap(),
+            "unreadable" => {
+                use std::os::unix::fs::PermissionsExt;
+                let secret = remote.join("figs/sub/secret.tex");
+                write(&secret, "secret");
+                std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+                if std::fs::read(&secret).is_ok() {
+                    continue; // root reads everything
+                }
+            }
+            "tab" => write(&remote.join("figs/x\ty.tex"), "x"),
+            "newline" => write(&remote.join("figs/x\ny.tex"), "x"),
+            "bytes" => {
+                use std::os::unix::ffi::OsStrExt;
+                if std::fs::write(remote.join("figs").join(std::ffi::OsStr::from_bytes(b"x\xff.tex")), "x").is_err() {
+                    continue; // macOS holds no such name
+                }
+            }
+            _ => {}
+        }
+        let client = local_shell_client_with_trash(&directory, &trash);
+        let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()), &directory.join("store")).unwrap();
+        let sync = RemoteSync::new(mirror.clone(), client, None);
+        sync.pull().unwrap();
+        if tag == "new" {
+            // One byte under the limit: a file the next sync does bring.
+            std::fs::File::create(remote.join("figs/late.dat")).unwrap().set_len(limit - 1).unwrap();
+        }
+        let before = walk(&remote);
+        if tag == "plain" {
+            sync.trash_entry("figs", &no_local_trash).unwrap();
+            assert!(!remote.join("figs").exists() && !mirror.root().join("figs").exists());
+            continue;
+        }
+        for refused in [
+            sync.trash_entry("figs", &no_local_trash),
+            sync.trash_replaced_entry("figs", &no_local_trash),
+            sync.move_entry("src.tex", "figs", Some(&no_local_trash)),
+        ] {
+            let message = refused.unwrap_err().to_string();
+            match held {
+                Some(held) => assert!(message.contains(held) && !message.contains("Sync the project"), "{tag}: {message}"),
+                None => assert!(message.contains("Sync the project"), "{tag}: {message}"),
+            }
+            assert_eq!(walk(&remote), before, "{tag}");
+            assert_eq!(read(&mirror.root().join("figs/a.tex")).as_deref(), Some("a"));
+        }
+        assert!(!trash.join("Trash/files").exists());
+        assert!(sync.take_trashed_places().is_empty());
+    }
+}
+
+/// The device's Trash records the temporary folder the verified entry was
+/// moved to, so the user is told once where a restored entry belongs.
+#[cfg(unix)]
+#[test]
+fn a_trashed_device_entry_reports_where_it_belongs() {
+    let directory = TempDir::new("restore-notice");
+    let (remote, trash) = (directory.join("remote"), directory.join("xdg"));
+    std::fs::create_dir_all(&trash).unwrap();
+    for (path, text) in [("chapters/intro.tex", "intro"), ("chapters/b.tex", "b"), ("src.tex", "source"), ("c.tex", "c"), ("c1/intro.tex", "1"), ("c2/intro.tex", "2"), ("c3/intro.tex", "3")] {
+        write(&remote.join(path), text);
+    }
+    let client = local_shell_client_with_trash(&directory, &trash);
+    let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()), &directory.join("store")).unwrap();
+    let sync = RemoteSync::new(mirror, client, None);
+    sync.pull().unwrap();
+
+    sync.trash_entry("chapters/intro.tex", &no_local_trash).unwrap();
+    assert_eq!(read(&trash.join("Trash/files/intro.tex")).as_deref(), Some("intro"));
+    if let Some(record) = read(&trash.join("Trash/info/intro.tex.trashinfo")) {
+        assert!(!record.contains("/chapters/intro.tex"), "the Trash records the place itself, drop the notice: {record}");
+    }
+    let place = |path: &str| remote.join(path).to_str().unwrap().to_string();
+    assert_eq!(sync.take_trashed_places(), [place("chapters/intro.tex")]);
+    assert!(sync.take_trashed_places().is_empty());
+
+    // A replaced entry and the ones after it: every one is named.
+    sync.move_entry("src.tex", "chapters/b.tex", Some(&no_local_trash)).unwrap();
+    for name in ["c1", "c2", "c3"] {
+        sync.trash_entry(&format!("{name}/intro.tex"), &no_local_trash).unwrap();
+    }
+    assert_eq!(read(&remote.join("chapters/b.tex")).as_deref(), Some("source"));
+    // A concurrent edit is refused and put back, so there is nothing to restore.
+    write(&remote.join("c.tex"), "edited on the device");
+    assert!(sync.trash_entry("c.tex", &no_local_trash).is_err());
+    assert_eq!(read(&remote.join("c.tex")).as_deref(), Some("edited on the device"));
+    assert_eq!(sync.take_trashed_places(), ["chapters/b.tex", "c1/intro.tex", "c2/intro.tex", "c3/intro.tex"].map(place));
+    // Moving to a free name trashes nothing.
+    sync.pull().unwrap();
+    sync.move_entry("c.tex", "d.tex", Some(&no_local_trash)).unwrap();
+    assert!(sync.take_trashed_places().is_empty());
+}
+
+/// A folder that ignores letter case: `PITEX_TEST_CASEFOLD_DIR` or a
+/// temporary folder that does.
+#[cfg(unix)]
+fn casefold_dir(directory: &TempDir) -> Option<TempDir> {
+    let set = std::env::var_os("PITEX_TEST_CASEFOLD_DIR").map(PathBuf::from);
+    let folder = TempDir(set.clone().unwrap_or_else(|| directory.0.clone()).join(uuid_like()));
+    std::fs::create_dir_all(&folder.0).unwrap();
+    if is_case_insensitive(&folder.0) {
+        return Some(folder);
+    }
+    assert!(set.is_none(), "PITEX_TEST_CASEFOLD_DIR is not case-insensitive");
+    eprintln!("skipped: the temporary folder is case-sensitive; set PITEX_TEST_CASEFOLD_DIR");
+    None
+}
+
+/// A local-shell client whose device finds the tools put into the returned
+/// folder first.
+#[cfg(unix)]
+fn client_with_tools(directory: &TempDir) -> (SshClient, PathBuf) {
+    let tools = directory.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let executable = directory.join("ssh-tools");
+    write_test_executable(
+        &executable,
+        &format!(
+            "#!/bin/sh\nfor argument do command=$argument; done\nPATH={}:$PATH exec /bin/sh -c \"exec $command\"\n",
+            SshClient::quote(tools.to_str().unwrap())
+        ),
+        0o700,
+    );
+    let mut client = SshClient::new(SshConnection::new("lab", "lab", None, None, None));
+    client.ssh_executable = executable;
+    client.control_directory = None;
+    (transport(client), tools)
+}
+
+#[cfg(unix)]
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// A device that ignores letter case finds a file under its new name too:
+/// the rename still goes through, and a failure puts the file back.
+#[cfg(unix)]
+#[test]
+fn case_only_rename_works_on_a_device_that_ignores_letter_case() {
+    let directory = TempDir::new("case-device");
+    let Some(remote) = casefold_dir(&directory) else { return };
+    write(&remote.join("main.tex"), "main");
+    write(&remote.join("figs/plot.tex"), "plot");
+    let (client, shims) = client_with_tools(&directory);
+    let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), remote.path().to_str().unwrap()), &directory.join("store")).unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+
+    sync.move_entry("main.tex", "Main.tex", None).unwrap();
+    sync.move_entry("figs/plot.tex", "figs/Plot.tex", None).unwrap();
+    sync.move_entry("figs", "Figs", None).unwrap();
+    assert_eq!((names_in(remote.path()), names_in(&remote.join("Figs"))), (vec!["Figs".into(), "Main.tex".into()], vec!["Plot.tex".to_string()]));
+    assert_eq!(read(&remote.join("Main.tex")).as_deref(), Some("main"));
+    assert_eq!(read(&mirror.root().join("Main.tex")).as_deref(), Some("main"));
+    let report = sync.pull().unwrap();
+    assert!(!report.changed_locally() && !report.is_partial() && report.conflicts.is_empty(), "{report:?}");
+
+    // The move to the new name fails: the file keeps its old one.
+    write_test_executable(&shims.join("ln"), "#!/bin/sh\nexit 1\n", 0o700);
+    write_test_executable(&shims.join("mv"), "#!/bin/sh\ncase $3 in ./MAIN.tex) exit 1 ;; esac\nexec /bin/mv \"$@\"\n", 0o700);
+    assert!(sync.move_entry("Main.tex", "MAIN.tex", None).is_err());
+    assert_eq!(names_in(remote.path()), ["Figs", "Main.tex"]);
+    assert_eq!(read(&remote.join("Main.tex")).as_deref(), Some("main"));
+
+    // Another program takes the name meanwhile: its file stays, and the
+    // message says where the renamed one is.
+    std::fs::remove_file(shims.join("ln")).unwrap();
+    write_test_executable(
+        &shims.join("mv"),
+        "#!/bin/sh\n/bin/mv \"$@\" || exit\ncase $3 in ./.pitex-case-*) printf theirs > ./MAIN.tex ;; esac\n",
+        0o700,
+    );
+    let message = sync.move_entry("Main.tex", "MAIN.tex", None).unwrap_err().to_string();
+    assert_eq!(read(&remote.join("MAIN.tex")).as_deref(), Some("theirs"));
+    let kept = message.split("Recover it at ").nth(1).unwrap_or_else(|| panic!("{message}")).trim().trim_end_matches('.');
+    assert_eq!(read(&remote.join(kept)).as_deref(), Some("main"), "{message}");
+    assert_eq!(read(&mirror.root().join("Main.tex")).as_deref(), Some("main"));
+}
+
+/// Two entries whose names differ only in letter case stay two entries,
+/// also when they are hard links or links to one file.
+#[cfg(unix)]
+#[test]
+fn a_case_only_rename_never_takes_the_name_of_a_twin() {
+    for twin in ["file", "hard link", "link"] {
+        let directory = TempDir::new("case-twin");
+        let remote = directory.join("remote");
+        write(&remote.join("main.tex"), "main");
+        if is_case_insensitive(&remote) {
+            return;
+        }
+        let client = local_shell_client(&directory);
+        let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()), &directory.join("store")).unwrap();
+        let sync = RemoteSync::new(mirror, client, None);
+        sync.pull().unwrap();
+        let other = remote.join("Main.tex");
+        match twin {
+            "file" => write(&other, "other"),
+            "hard link" => std::fs::hard_link(remote.join("main.tex"), &other).unwrap(),
+            _ => std::os::unix::fs::symlink("main.tex", &other).unwrap(),
+        }
+        let held = read(&other);
+        let error = sync.move_entry("main.tex", "Main.tex", None).unwrap_err().to_string();
+        assert!(error.contains("already exists"), "{twin}: {error}");
+        assert_eq!(names_in(&remote), ["Main.tex", "main.tex"], "{twin}");
+        assert_eq!((read(&remote.join("main.tex")).as_deref(), read(&other)), (Some("main"), held), "{twin}");
+        std::fs::remove_file(&other).unwrap();
+        sync.move_entry("main.tex", "Main.tex", None).unwrap();
+        assert_eq!(names_in(&remote), ["Main.tex"]);
+    }
+}
+
+/// In a mirror that ignores letter case `Plot.pdf` replaces the synced
+/// `plot.pdf`: the old entry goes to the Trash under its own name, and the
+/// new one arrives under the name asked for.
+#[cfg(unix)]
+#[test]
+fn case_only_different_name_replaces_the_existing_entry() {
+    let directory = TempDir::new("case-replace");
+    let Some(folder) = casefold_dir(&directory) else { return };
+    // The real tool picks another Trash for each mounted file system.
+    let (client, tools) = client_with_tools(&directory);
+    write_test_executable(&tools.join("gio"), &format!("#!/bin/sh\nexec mv -- \"$3\" {}/\n", SshClient::quote(directory.join("bin").to_str().unwrap())), 0o700);
+    // A device that tells the names apart, and one that does not.
+    for (index, remote) in [directory.join("remote"), folder.join("remote")].into_iter().enumerate() {
+        let bin = directory.join("bin");
+        let _ = std::fs::remove_dir_all(&bin);
+        std::fs::create_dir_all(&bin).unwrap();
+        for (path, text) in [
+            ("figures/plot.pdf", "old plot"),
+            ("main.tex", "old main"),
+            ("sub/Main.tex", "new main"),
+            ("Data/a.csv", "old data"),
+            ("sub/data/b.csv", "new data"),
+            ("Pics/0.png", "0"),
+            ("one/pics/1.png", "1"),
+            ("two/PICS/2.png", "2"),
+            ("notes.tex", "notes"),
+        ] {
+            write(&remote.join(path), text);
+        }
+        std::fs::create_dir(remote.join("Empty")).unwrap();
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+            &folder.join(&format!("store{index}")),
+        )
+        .unwrap();
+        let sync = RemoteSync::new(mirror.clone(), client.clone(), None);
+        sync.pull().unwrap();
+
+        // Copy in, as dropping a file on the folder does.
+        sync.trash_replaced_entry("figures/Plot.pdf", &no_local_trash).unwrap();
+        write(&mirror.root().join("figures/Plot.pdf"), "new plot");
+        assert_eq!(sync.push_paths(&["figures/Plot.pdf".to_string()]).unwrap().uploaded, ["figures/Plot.pdf"]);
+        assert_eq!(names_in(&remote.join("figures")), ["Plot.pdf"]);
+        assert_eq!(read(&remote.join("figures/Plot.pdf")).as_deref(), Some("new plot"));
+        assert_eq!(read(&bin.join("plot.pdf")).as_deref(), Some("old plot"));
+
+        // A move over a file and over a folder.
+        sync.move_entry("sub/Main.tex", "Main.tex", Some(&no_local_trash)).unwrap();
+        sync.move_entry("sub/data", "data", Some(&no_local_trash)).unwrap();
+        for root in [&remote, &mirror.root()] {
+            assert_eq!(names_in(root), ["Empty", "Main.tex", "Pics", "data", "figures", "notes.tex", "one", "sub", "two"]);
+            assert_eq!(read(&root.join("Main.tex")).as_deref(), Some("new main"));
+            assert_eq!(names_in(&root.join("data")), ["b.csv"]);
+        }
+        assert_eq!(read(&bin.join("main.tex")).as_deref(), Some("old main"));
+        assert_eq!(read(&bin.join("Data/a.csv")).as_deref(), Some("old data"));
+        let report = sync.pull().unwrap();
+        assert!(!report.changed_locally() && report.conflicts.is_empty() && !report.is_partial(), "{report:?}");
+
+        // Twice in a row, each time in another spelling.
+        for (from, to) in [("one/pics", "pics"), ("two/PICS", "PICS")] {
+            sync.move_entry(from, to, Some(&no_local_trash)).unwrap();
+        }
+        for root in [&remote, &mirror.root()] {
+            assert_eq!(names_in(&root.join("PICS")), ["2.png"]);
+        }
+        assert_eq!((names_in(&bin.join("Pics")), names_in(&bin.join("pics"))), (vec!["0.png".into()], vec!["1.png".to_string()]));
+        // After a pull that found the folder renamed on the device.
+        std::fs::rename(remote.join("Empty"), remote.join("tmp")).unwrap();
+        std::fs::rename(remote.join("tmp"), remote.join("empty")).unwrap();
+        sync.pull().unwrap();
+        sync.move_entry("one", "EMPTY", Some(&no_local_trash)).unwrap();
+        assert!(bin.join("empty").is_dir(), "{:?}", names_in(&bin));
+        for spare in ["EMPTY", "two", "PICS"] {
+            sync.trash_entry(spare, &no_local_trash).unwrap();
+        }
+
+        // An edit that never reached the device is still refused.
+        write(&mirror.root().join("notes.tex"), "my edit");
+        let error = sync.move_entry("Main.tex", "Notes.tex", Some(&no_local_trash)).unwrap_err().to_string();
+        assert!(error.contains("unuploaded"), "{error}");
+        assert_eq!(read(&mirror.root().join("notes.tex")).as_deref(), Some("my edit"));
+        assert_eq!(read(&remote.join("notes.tex")).as_deref(), Some("notes"));
+        write(&mirror.root().join("notes.tex"), "notes");
+
+        // So is a twin the device got since the last pull.
+        if index == 0 {
+            write(&remote.join("Notes.tex"), "a colleague's");
+            for refused in [
+                sync.move_entry("Main.tex", "Notes.tex", Some(&no_local_trash)),
+                sync.trash_replaced_entry("Notes.tex", &no_local_trash),
+            ] {
+                assert!(refused.unwrap_err().to_string().contains("already exists"));
+            }
+            assert_eq!(read(&remote.join("Notes.tex")).as_deref(), Some("a colleague's"));
+            assert_eq!(read(&remote.join("notes.tex")).as_deref(), Some("notes"));
+            assert_eq!(read(&remote.join("Main.tex")).as_deref(), Some("new main"));
+            assert!(!bin.join("notes.tex").exists());
+        }
+        // An entry cannot replace the folder it is in, whatever the spelling.
+        assert!(sync.move_entry("data/b.csv", "Data", Some(&no_local_trash)).is_err());
+        assert_eq!(names_in(&remote.join("data")), ["b.csv"]);
+    }
+}
+
+/// Two entries here, even hard links to one file, are never one alias.
+#[cfg(unix)]
+#[test]
+fn replace_never_displaces_a_hard_linked_twin() {
+    let directory = TempDir::new("replace-twin");
+    let remote = directory.join("remote");
+    write(&remote.join("plot.pdf"), "plot");
+    write(&remote.join("src.pdf"), "source");
+    if is_case_insensitive(&remote) {
+        return;
+    }
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()), &directory.join("store")).unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    std::fs::hard_link(mirror.root().join("plot.pdf"), mirror.root().join("Plot.pdf")).unwrap();
+    assert!(sync.move_entry("src.pdf", "Plot.pdf", Some(&no_local_trash)).is_err());
+    assert_eq!(names_in(&remote), ["plot.pdf", "src.pdf"]);
+    assert_eq!(names_in(&mirror.root()), ["Plot.pdf", "plot.pdf", "src.pdf"]);
+}

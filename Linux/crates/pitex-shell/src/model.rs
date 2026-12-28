@@ -1318,6 +1318,9 @@ pub struct SubmissionInputs {
     /// Inputs no project directory has, as written, except those an
     /// `\IfFileExists` lets be absent; TeX may still find them in its tree.
     pub missing_inputs: Vec<String>,
+    /// Reads whose file the sources alone do not tell (`\input{\dir/x}`), as
+    /// written, and frames of an `\animategraphics` that are not there.
+    pub unresolved: Vec<String>,
     /// Sources that are not text by `decode_text`, unreadable or too large:
     /// what they read is unknown, so no bundle of them is complete.
     pub unreadable_sources: Vec<PathBuf>,
@@ -1353,6 +1356,18 @@ macro_rules! addplot {
         concat!(r"\\addplot3?\s*\+?", plot_options!(), r"\s*(?:plot", plot_options!(), r"\s*)?")
     };
 }
+
+/// etoolbox's other tests, which take their branches as arguments and end
+/// without a `\fi`. A paper may give a real conditional one of these names.
+const ETOOLBOX_TESTS: &[&str] = &[
+    "ifboolexpe", "ifboolexpr", "ifcscounter", "ifcsdef", "ifcsdimen", "ifcsempty",
+    "ifcsequal", "ifcslength", "ifcsltxprotect", "ifcsmacro", "ifcsparam", "ifcsprefix", "ifcsprotected",
+    "ifcsstrequal", "ifcsstring", "ifcsundef", "ifcsvoid", "ifdef", "ifdefcounter", "ifdefdimen", "ifdefempty",
+    "ifdefequal", "ifdeflength", "ifdefltxprotect", "ifdefmacro", "ifdefparam", "ifdefprefix", "ifdefprotected",
+    "ifdefstrequal", "ifdefstring", "ifdefvoid", "ifdimcomp", "ifdimequal", "ifdimgreater", "ifdimless",
+    "ifinlist", "ifinlistcs", "ifltxcounter", "ifnumcomp", "ifnumequal", "ifnumgreater", "ifnumless", "ifnumodd",
+    "ifpatchable", "ifrmnum", "ifundef",
+];
 
 #[derive(Clone)]
 pub struct TeXProjectResolver {
@@ -1937,9 +1952,11 @@ impl TeXProjectResolver {
         // Each source with the directories its names are looked up in. The
         // import package puts the import path first, then the importing
         // file's directories, so `dirs[0]` is the path `\subimport` extends.
-        let mut queue = vec![(main.clone(), vec![base.clone()])];
+        // A `tcblisting` body the build may run is a source of its own, with the
+        // index of the one that shows it, so what it shows changes nothing there.
+        let mut queue = vec![(main.clone(), vec![base.clone()], None::<(usize, String)>)];
         let mut seen = HashSet::from([(main.clone(), Self::canonical(&base))]);
-        let mut sources: Vec<(PathBuf, Vec<PathBuf>, std::sync::Arc<SnapshotScan>)> = Vec::new();
+        let mut sources: Vec<(PathBuf, Vec<PathBuf>, std::sync::Arc<SnapshotScan>, usize)> = Vec::new();
         // Every name a source is read by: two links to one file are two inputs.
         let mut source_names = vec![main.clone()];
         let mut checked: Vec<PathBuf> = Vec::new();
@@ -1956,10 +1973,35 @@ impl TeXProjectResolver {
         let mut example_bodies = String::new();
         // Pages `\includepdf`/`\includesvg` and `overpic` environments read,
         // looked up like figures: (index into `sources`, name, graphics scope,
-        // optional extension — `None` uses `find_graphic`).
-        let mut page_figures: Vec<(usize, String, Option<usize>, Option<&'static str>)> = Vec::new();
+        // optional extension — `None` uses `find_graphic`, and what `unresolved`
+        // says when there is no such file — `None` reports a missing figure).
+        let mut page_figures: Vec<(usize, String, Option<usize>, Option<&'static str>, Option<String>)> = Vec::new();
+        let frames = regex::Regex::new(concat!(
+            r"\\animategraphics", figure_options!(), r"\s*\{[^{}]*\}\s*\{([^{}]*)\}\s*\{([^{}]*)\}\s*\{([^{}]*)\}"
+        ))
+        .unwrap();
+        let frame_step = regex::Regex::new(r"\bevery\s*=\s*\{?(\d+)").unwrap();
+        // `\includestandalone` reads the source, or its built image in these
+        // modes: (index into `sources`, name, graphics scope, source found).
+        let standalone_mode = regex::Regex::new(
+            r"\\(?:(?:usepackage|RequirePackage|includestandalone)\s*\[|standaloneconfig\s*\{|PassOptionsToPackage\s*\{)[^\[\]{}]*\bmode\s*=\s*\{?\s*(?:image|build)",
+        )
+        .unwrap();
+        let mut standalones: Vec<(usize, String, Option<usize>, bool)> = Vec::new();
+        let mut standalone_images = false;
+        // Reads whose file only a build can name, each with the macro that holds
+        // it and whether a style or class has it. The texts have the same mark.
+        let mut dynamic: Vec<(String, Option<String>, bool)> = Vec::new();
+        let mut texts: Vec<(String, bool)> = Vec::new();
 
-        while let Some((file, dirs)) = queue.pop() {
+        // `\jobname` is the main file's name. The paper's own `.bbl` stays as
+        // written: the export picks and refreshes that one itself.
+        let job = main.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let in_job = |name: &str| {
+            if name.contains("\\jobname.bbl") { name.to_string() } else { name.replace("\\jobname", &job) }
+        };
+
+        while let Some((file, dirs, shown)) = queue.pop() {
             let mut lookup = dirs.clone();
             lookup.extend(file.parent().map(Path::to_path_buf));
             let Some((parsed, scan)) = self
@@ -1970,6 +2012,17 @@ impl TeXProjectResolver {
                     unreadable_sources.push(file);
                 }
                 continue;
+            };
+            let (parsed, scan) = match &shown {
+                None => (parsed, scan),
+                Some((_, body)) => {
+                    let id = index_source_id(&file);
+                    let Ok(parsed) = LanguageFileSnapshot::parse_structure(&id, 0, body, TeXDialect::Latex) else {
+                        continue;
+                    };
+                    let scan = Self::build_snapshot_scan(&parsed.source);
+                    (std::sync::Arc::new(parsed), std::sync::Arc::new(scan))
+                }
             };
             // Navigation keeps all links; export scans only the active text
             // so existing private files inside `\iffalse ... \fi` never enter
@@ -1983,7 +2036,7 @@ impl TeXProjectResolver {
                 &dirs,
                 &lookup,
                 root,
-                file == main,
+                file == main && shown.is_none(),
             ));
             let active_source = Self::blank_inactive(&parsed.source, &inactive);
             let active_scan = if inactive.is_empty() && seeded_verbatim.is_empty() {
@@ -1991,46 +2044,64 @@ impl TeXProjectResolver {
             } else {
                 std::sync::Arc::new(Self::build_snapshot_scan_with(&active_source, seeded_verbatim))
             };
-            sources.push((file.clone(), dirs.clone(), active_scan.clone()));
-            let index = sources.len() - 1;
+            let is_style =
+                file.extension().is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
+            let index = sources.len();
+            let owner = shown.as_ref().map_or(index, |(owner, _)| *owner);
+            sources.push((file.clone(), dirs.clone(), active_scan.clone(), owner));
+            for (at, mut body) in Self::running_listings(&active_source, seeded_verbatim) {
+                if let Some(scope) = Self::scope_at(&active_scan.graphics_path_decls, at) {
+                    let paths = active_scan.graphics_path_decls[scope].1.join("}{");
+                    body.insert_str(0, &format!("\\graphicspath{{{{{paths}}}}}\n"));
+                }
+                queue.push((file.clone(), dirs.clone(), Some((index, body))));
+            }
             graphics_scopes.extend(
                 active_scan
                     .graphics_path_decls
                     .iter()
-                    .map(|(_, decl)| (index, decl.clone())),
+                    .map(|(_, decl)| (owner, decl.clone())),
             );
             let mut push = |target: PathBuf, dirs: Vec<PathBuf>| {
                 if !source_names.contains(&target) {
                     source_names.push(target.clone());
                 }
                 if seen.insert((Self::canonical(&target), Self::canonical(&dirs[0]))) {
-                    queue.push((target, dirs));
+                    queue.push((target, dirs, None));
                 }
             };
             // The commands the build runs, at their offsets: no comment,
             // verbatim body, inline literal argument, or inactive `\iffalse`
             // branch names an exported file.
             let stripped = Self::blank_inert_with_custom_verbatim(&active_source, seeded_verbatim);
-            for env in Self::custom_verbatim_envs(&stripped, &mut examples) {
-                if !custom_verbatim.contains(&env) {
-                    custom_verbatim.push(env);
+            if shown.is_none() {
+                for env in Self::custom_verbatim_envs(&stripped, &mut examples) {
+                    if !custom_verbatim.contains(&env) {
+                        custom_verbatim.push(env);
+                    }
                 }
             }
-            if includeonly.is_none() {
+            if includeonly.is_none() && shown.is_none() {
                 includeonly = Self::captures(r"\\includeonly\s*\{([^}]*)\}", &stripped).pop().map(|list| {
                     list.split(',').map(Self::include_name).collect()
                 });
             }
             // Where a use may not run, so the file it names may be absent.
             let mut unsure = Self::conditional_ranges(&stripped, &lookup);
-            // A tcolorbox style or `\tcbset` may still make an example only print.
             for env in seeded_examples {
                 let end = format!("\\end{{{env}}}");
-                for (at, _) in stripped.match_indices(&format!("\\begin{{{env}}}")) {
+                for (at, _) in stripped.match_indices(&format!("{{{env}}}")) {
+                    if !stripped[..at].trim_end_matches([' ', '\t']).ends_with("\\begin") {
+                        continue;
+                    }
                     let body = at..stripped[at..].find(&end).map_or(stripped.len(), |n| at + n);
                     example_bodies.push_str(&stripped[body.clone()]);
                     unsure.push(body);
                 }
+            }
+            // A tcolorbox style or `\tcbset` may still make a listing only print.
+            if shown.is_some() {
+                unsure.push(0..stripped.len());
             }
             let runs = |at: usize| !unsure.iter().any(|r| r.contains(&at));
             let in_inactive = |at: usize| {
@@ -2042,8 +2113,7 @@ impl TeXProjectResolver {
             };
             // A file `\IfFileExists` tests may be absent on purpose.
             for found in conditional.captures_iter(&stripped) {
-                let name = found[2].trim();
-                if let Some(target) = Self::find_named(&lookup, name, "tex") {
+                if let Some(target) = Self::find_named(&lookup, &in_job(found[2].trim()), "tex") {
                     if found.get(1).is_some() {
                         push(target, dirs.clone());
                     } else {
@@ -2051,6 +2121,8 @@ impl TeXProjectResolver {
                     }
                 }
             }
+            // A name built from a macro is only known after expansion.
+            let is_absent = |name: &str| !name.contains(['#', '\\']);
             // Each use as (name, lookup directories, whether it must exist).
             let source = parsed.source.as_str();
             let mut required: Vec<(String, Vec<PathBuf>, bool)> = parsed
@@ -2071,6 +2143,84 @@ impl TeXProjectResolver {
                     Some((inc.target.clone(), dirs.clone(), runs(at) && !skipped))
                 })
                 .collect();
+            // `\subfileinclude` runs `\include`, which `\includeonly` can skip.
+            required.extend(
+                Self::captures_at(r"\\subfileinclude\s*\{([^}]+)\}", &stripped)
+                    .into_iter()
+                    .map(|(at, name)| (name, dirs.clone(), runs(at) && includeonly.is_none())),
+            );
+            // standalone reads its files as graphicx does, so on `\graphicspath` too.
+            let graphic_dirs: Vec<PathBuf> = lookup
+                .iter()
+                .cloned()
+                .chain(graphics_scopes.iter().flat_map(|(_, paths)| paths).map(|path| base.join(path)))
+                .collect();
+            standalone_images |= standalone_mode.is_match(&stripped);
+            for (at, name) in
+                Self::balanced_arg_captures_at(concat!(r"\\includestandalone", figure_options!()), &stripped)
+            {
+                let found = Self::find_named(&graphic_dirs, &name, "tex");
+                if found.is_some() || is_absent(&name) {
+                    let scope = Self::scope_at(&active_scan.graphics_path_decls, at);
+                    standalones.push((index, name, scope, found.is_some()));
+                }
+                if let Some(target) = found {
+                    push(target, dirs.clone());
+                }
+            }
+            for found in frames.captures_iter(&stripped) {
+                let at = found.get(0).map_or(0, |m| m.start());
+                let (name, first, last) = (found[1].trim(), found[2].trim(), found[3].trim());
+                let scope = Self::scope_at(&active_scan.graphics_path_decls, at);
+                // One file with a page per frame wins over numbered files.
+                if Self::find_graphic(&graphic_dirs, name).is_some() {
+                    page_figures.push((index, name.to_string(), scope, None, None));
+                    continue;
+                }
+                let label = format!("\\animategraphics{{{name}}}{{{first}}}{{{last}}}");
+                let step = frame_step.captures(&found[0]).and_then(|step| step[1].parse().ok()).unwrap_or(1).max(1);
+                match (first.parse::<usize>(), last.parse::<usize>()) {
+                    (Ok(from), Ok(to)) if is_absent(name) && from.abs_diff(to) < 10_000 => {
+                        // The smaller number gives the leading zeros.
+                        let width = if from > to { last.len() } else { first.len() };
+                        for offset in (0..=from.abs_diff(to)).step_by(step) {
+                            let frame = if from > to { from - offset } else { from + offset };
+                            let label = Some(if runs(at) { label.clone() } else { String::new() });
+                            page_figures.push((index, format!("{name}{frame:0width$}"), scope, None, label));
+                        }
+                    }
+                    _ if runs(at) => dynamic.push((label, Self::enclosing_macro(&stripped, at), is_style)),
+                    _ => {}
+                }
+            }
+            // animate's timeline names files of its own.
+            for (at, name) in Self::captures_at(
+                r"\\(?:animategraphics|begin\s*\{animateinline\})\s*\[(?:[^\[\]{}]|\{[^{}]*\})*?\btimeline\s*=\s*\{?([^,\[\]{}]+)",
+                &stripped,
+            ) {
+                let plain = in_job(&name);
+                let ext = Path::new(&plain).extension().and_then(|e| e.to_str()).unwrap_or("");
+                if let Some(target) = Self::find_named(&lookup, &plain, ext) {
+                    checked.push(target);
+                } else if runs(at) {
+                    dynamic.push((format!("timeline={name}"), Self::enclosing_macro(&stripped, at), is_style));
+                }
+            }
+            for (at, label, names) in Self::dynamic_readers(&stripped) {
+                let ext = if Self::reads_database(&label) { "bib" } else { "tex" };
+                let targets: Option<Vec<PathBuf>> =
+                    names.iter().map(|name| Self::find_named(&lookup, &in_job(name), ext)).collect();
+                if let Some(targets) = targets {
+                    // The parser names no `\input{\jobname-x}`, so follow it here.
+                    if ["\\input{", "\\include{"].iter().any(|command| label.starts_with(command)) {
+                        targets.into_iter().for_each(|target| push(target, dirs.clone()));
+                    } else {
+                        checked.extend(targets);
+                    }
+                } else if runs(at) {
+                    dynamic.push((label, Self::enclosing_macro(&stripped, at), is_style));
+                }
+            }
             let subfiles = Self::captures_at(r"\\subfile\s*\{([^}]+)\}", &stripped);
             let glsentries = Self::captures_at(r"\\loadglsentries(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", &stripped);
             let plain = plain_input
@@ -2084,7 +2234,8 @@ impl TeXProjectResolver {
                     .map(|(at, name)| (name, dirs.clone(), runs(at))),
             );
             for found in import.captures_iter(&stripped) {
-                let (path, name) = (Path::new(found[2].trim()), found[3].trim());
+                let (path, name) = (in_job(found[2].trim()), found[3].trim());
+                let path = Path::new(&path);
                 let from = if found.get(1).is_some() { &dirs[0] } else { &base };
                 // TeX itself stops at 15 nested files.
                 if dirs.len() < 15 {
@@ -2096,10 +2247,8 @@ impl TeXProjectResolver {
                     required.push((path.join(name).to_string_lossy().into_owned(), dirs, runs(at)));
                 }
             }
-            // A name built from a macro is only known after expansion.
-            let is_absent = |name: &str| !name.contains(['#', '\\']);
             for (name, dirs, must) in required {
-                if let Some(target) = Self::find_named(&lookup, &name, "tex") {
+                if let Some(target) = Self::find_named(&lookup, &in_job(&name), "tex") {
                     push(target, dirs);
                 } else if must && is_absent(&name) {
                     let name = Self::tex_file_name(&name);
@@ -2122,7 +2271,7 @@ impl TeXProjectResolver {
                     } else {
                         ext
                     };
-                    if let Some(target) = Self::find_named(&lookup, &name, ext) {
+                    if let Some(target) = Self::find_named(&lookup, &in_job(&name), ext) {
                         listings.push(target.clone());
                         checked.push(target);
                     } else if runs(at) && is_absent(&name) {
@@ -2156,7 +2305,7 @@ impl TeXProjectResolver {
                 (concat!(addplot!(), "graphics", figure_options!()), None),
             ] {
                 page_figures.extend(Self::balanced_arg_captures_at(pattern, &stripped).into_iter().map(|(at, name)| {
-                    (index, name, Self::scope_at(&active_scan.graphics_path_decls, at), ext)
+                    (index, name, Self::scope_at(&active_scan.graphics_path_decls, at), ext, None)
                 }));
             }
             // Data files read by pgfplotstable, csvsimple, pgfplots and
@@ -2193,6 +2342,45 @@ impl TeXProjectResolver {
                     }
                 }
             }
+            texts.push((stripped, is_style));
+        }
+        for (index, name, scope, found) in standalones {
+            if !found || standalone_images {
+                page_figures.push((index, name, scope, None, found.then(String::new)));
+            }
+        }
+        let aliases: Vec<(String, String)> = {
+            let copy = regex::Regex::new(r"\\let\s*\\([A-Za-z@]+)\s*=?\s*\\([A-Za-z@]+)").unwrap();
+            texts
+                .iter()
+                .flat_map(|(text, _)| copy.captures_iter(text).map(|c| (c[1].to_string(), c[2].to_string())))
+                .collect()
+        };
+        // A macro no source uses, itself or by a `\let` copy, reads nothing.
+        // A package reads its own parts in TeX's tree this way (`\input{size1\@ptsize.clo}`), so in a style only a
+        // name with a folder, or a macro the paper itself uses, is the project's.
+        let mut unresolved: Vec<String> = Vec::new();
+        for (label, holder, in_style) in dynamic {
+            let own = !in_style || label.contains('/') && !label.contains('@');
+            let used = holder.map_or(own, |name| {
+                let mut names = vec![name];
+                let mut next = 0;
+                while let Some(name) = names.get(next).cloned() {
+                    if texts.iter().any(|(text, is_style)| (own || !is_style) && Self::uses_macro(text, &name)) {
+                        return true;
+                    }
+                    for (alias, target) in &aliases {
+                        if *target == name && !names.contains(alias) {
+                            names.push(alias.clone());
+                        }
+                    }
+                    next += 1;
+                }
+                false
+            });
+            if used && !unresolved.contains(&label) {
+                unresolved.push(label);
+            }
         }
 
         let mut files: Vec<PathBuf> = Vec::new();
@@ -2216,7 +2404,7 @@ impl TeXProjectResolver {
         // it, the order of expansion decides, so each one is tried: every
         // file a build could pick ships.
         let unscoped = Vec::new();
-        for (index, (file, dirs, scan)) in sources.iter().enumerate() {
+        for (index, (file, dirs, scan, owner)) in sources.iter().enumerate() {
             let parent = file.parent().unwrap_or(&base);
             for (name, ext) in &scan.extra_links {
                 if !ext.eq_ignore_ascii_case("tex") {
@@ -2229,20 +2417,20 @@ impl TeXProjectResolver {
             let is_style = file
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
-            let figures = scan.graphics.iter().map(|(name, scope)| (name, *scope, None)).chain(
+            let figures = scan.graphics.iter().map(|(name, scope)| (name, *scope, None, None)).chain(
                 page_figures
                     .iter()
                     .filter(|(source, ..)| *source == index)
-                    .map(|(_, name, scope, ext)| (name, *scope, *ext)),
+                    .map(|(_, name, scope, ext, label)| (name, *scope, *ext, label.as_ref())),
             );
-            for (name, scope, ext) in figures {
+            for (name, scope, ext, label) in figures {
                 let find = |directories: &[PathBuf]| match ext {
                     Some(ext) => Self::find_named(directories, name, ext),
                     None => Self::find_graphic(directories, name),
                 };
                 let mut scopes: Vec<&Vec<String>> = match scope {
                     Some(own) => std::iter::once(&scan.graphics_path_decls[own].1)
-                        .chain(graphics_scopes.iter().filter(|(source, _)| *source != index).map(|(_, d)| d))
+                        .chain(graphics_scopes.iter().filter(|(source, _)| source != owner).map(|(_, d)| d))
                         .collect(),
                     None => graphics_scopes.iter().map(|(_, d)| d).collect(),
                 };
@@ -2267,7 +2455,12 @@ impl TeXProjectResolver {
                         found = true;
                     }
                 }
-                if !found
+                if let Some(label) = label {
+                    if !found && !label.is_empty() && !unresolved.contains(label) {
+                        unresolved.push(label.clone());
+                    }
+                } else if !found
+                    && *owner == index
                     && !missing_figures.contains(name)
                     && !example_bodies.contains(&format!("{{{name}}}"))
                     && !(is_style && name.contains(['#', '\\']))
@@ -2285,6 +2478,7 @@ impl TeXProjectResolver {
                 unflattened: Vec::new(),
                 missing_figures,
                 missing_inputs,
+                unresolved,
                 unreadable_sources,
             },
             (custom_verbatim, examples),
@@ -2483,6 +2677,156 @@ impl TeXProjectResolver {
             .collect()
     }
 
+    /// The body of each `tcblisting` in `source` that may also run, with the
+    /// offset of its `\begin`. Only `listing only` just prints it.
+    fn running_listings(source: &str, extra_verbatim: &[String]) -> Vec<(usize, String)> {
+        const END: &str = "\\end{tcblisting}";
+        let mut bodies = Vec::new();
+        if !source.contains("{tcblisting}") {
+            return bodies;
+        }
+        let begin = regex::Regex::new(r"\\begin[ \t]*\{tcblisting\}").unwrap();
+        // The text since the last listing: does it print or comment out this one?
+        let mut from = 0;
+        for found in begin.find_iter(source) {
+            if found.start() < from {
+                continue;
+            }
+            let before = format!("{}\\begin", &source[from..found.start()]);
+            if !Self::blank_inert_with_custom_verbatim(&before, extra_verbatim).ends_with("\\begin") {
+                continue;
+            }
+            let end = source[found.end()..].find(END).map_or(source.len(), |n| found.end() + n);
+            from = (end + END.len()).min(source.len());
+            let inside = &source[found.end()..end];
+            let blanked = language_core::blank_inert(inside);
+            if let Some((options, body)) = Self::group_at(&blanked, 0) {
+                if !blanked[options].contains("listing only") {
+                    bodies.push((found.start(), inside[body..].to_string()));
+                }
+            }
+        }
+        bodies
+    }
+
+    /// The commands of the blanked `source` that read a file whose name holds a
+    /// macro or an argument, each as (offset, command and names, files).
+    fn dynamic_readers(source: &str) -> Vec<(usize, String, Vec<String>)> {
+        thread_local! {
+            static READERS: Vec<(regex::Regex, usize, bool)> = [
+                (r"\\(?:input|include|subfile|subfileinclude)\b", 1, false),
+                (r"\\(?:sub)?(?:import|includefrom|inputfrom)\b\*?", 2, false),
+                (
+                    concat!(
+                        r"\\(?:loadglsentries|lstinputlisting|includestandalone|(?:verbatiminput|[BL]?VerbatimInput)\*?)",
+                        listing_options!()
+                    ),
+                    1,
+                    false,
+                ),
+                (concat!(r"\\inputminted", listing_options!(), r"\s*\{[^{}]*\}"), 1, false),
+                (r"\\(?:bibliography\b|addbibresource\b(?:\s*\[[^\]]*\])?)", 1, false),
+                (r"\\(?:pgfplotstable(?:typeset|read)|csv(?:autotabular|reader))\*?(?:\s*\[[^\]]*\])?", 1, true),
+                (concat!(addplot!(), "(?:table|file)", plot_options!(), r"(?:\s*from)?"), 1, true),
+                (concat!(r"\\DTLload(?:raw)?db", plot_options!(), r"\s*\{[^{}]*\}"), 1, true),
+            ]
+            .into_iter()
+            .map(|(pattern, groups, data)| (regex::Regex::new(pattern).unwrap(), groups, data))
+            .collect();
+            // The primitive: `\input\file`, `\input \dir/a`.
+            static PLAIN: regex::Regex =
+                regex::Regex::new(r#"\\input((?:[ \t]+[^\s{}%"]|[\\#])[^\s{}%"]*)"#).unwrap();
+        }
+        let is_dynamic = |name: &str| name.contains(['#', '\\']);
+        let mut reads = Vec::new();
+        READERS.with(|readers| {
+            for (reader, groups, data) in readers {
+                for found in reader.find_iter(source) {
+                    let word = found.as_str()[1..].find(|c: char| !c.is_ascii_alphabetic()).map_or(found.len(), |n| n + 1);
+                    let mut label = found.as_str()[..word].to_string();
+                    let (mut end, mut names) = (found.end(), String::new());
+                    for _ in 0..*groups {
+                        let Some((inner, after)) = Self::group_at(source, end) else { break };
+                        names.push_str(source[inner.clone()].trim());
+                        label.push_str(&format!("{{{}}}", source[inner].trim()));
+                        end = after;
+                    }
+                    // These also take the data itself, or a table a macro holds.
+                    let is_path = !names.contains("\\\\")
+                        && !names.contains(char::is_whitespace)
+                        && names.contains(['/', '.', '#']);
+                    if is_dynamic(&names) && (!data || is_path) {
+                        // An `\import` folder ends in `/`; `\bibliography` takes a list.
+                        let files = if Self::reads_database(&label) {
+                            names.split(',').map(|name| name.trim().to_string()).collect()
+                        } else {
+                            vec![names]
+                        };
+                        reads.push((found.start(), label, files));
+                    }
+                }
+            }
+        });
+        PLAIN.with(|plain| {
+            for found in plain.captures_iter(source) {
+                let at = found.get(0).map_or(0, |m| m.start());
+                if is_dynamic(&found[1]) && !Self::is_only_named(source, at) {
+                    reads.push((at, format!("\\input {}", found[1].trim()), vec![found[1].trim().to_string()]));
+                }
+            }
+        });
+        reads
+    }
+
+    /// Whether `label`, one of `unresolved`, reads a bibliography database.
+    pub(crate) fn reads_database(label: &str) -> bool {
+        label.starts_with("\\bibliography{") || label.starts_with("\\addbibresource{")
+    }
+
+    /// Whether the control word at `at` is only defined, copied or compared there.
+    fn is_only_named(source: &str, at: usize) -> bool {
+        thread_local! {
+            static NAMES: regex::Regex = regex::Regex::new(
+                r"\\(?:(?:let|ifx)\s*(?:\\[A-Za-z@]+\s*=?)?|[egx]?def|(?:re)?newcommand\*?|providecommand\*?|DeclareRobustCommand\*?|(?:New|Renew|Provide|Declare)DocumentCommand|string|noexpand)\s*\{?\s*$"
+            ).unwrap();
+        }
+        let line = source[..at].rfind('\n').map_or(0, |n| n + 1);
+        NAMES.with(|names| names.is_match(&source[line..at]))
+    }
+
+    /// The macro whose definition holds the offset `at`.
+    fn enclosing_macro(source: &str, at: usize) -> Option<String> {
+        thread_local! {
+            static DEFINITION: regex::Regex = regex::Regex::new(
+                r"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand|((?:New|Renew|Provide|Declare)DocumentCommand)|([egx]?def))\b\*?\s*(?:\{\s*)?\\([A-Za-z@]+)(?:\s*\})?(?:\s*\[(?:[^\[\]{}]|\{[^{}]*\})*\])*"
+            ).unwrap();
+        }
+        DEFINITION.with(|definition| {
+            let mut holder = None;
+            for found in definition.captures_iter(&source[..at]) {
+                let mut open = found.get(0).map_or(0, |m| m.end());
+                // The body follows a `\def`'s argument text or a `{specification}`.
+                if found.get(2).is_some() {
+                    open += source[open..].find('{').unwrap_or(0);
+                } else if found.get(1).is_some() {
+                    open = Self::group_at(source, open).map_or(open, |(_, after)| after);
+                }
+                if Self::group_at(source, open).is_some_and(|(body, _)| body.contains(&at)) {
+                    holder = Some(found[3].to_string());
+                }
+            }
+            holder
+        })
+    }
+
+    /// Whether `source` runs the macro `name` anywhere.
+    fn uses_macro(source: &str, name: &str) -> bool {
+        source.match_indices(&format!("\\{name}")).any(|(at, word)| {
+            !source[at + word.len()..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '@')
+                && !Self::is_only_named(source, at)
+        })
+    }
+
     /// The offset after the `\end{document}` that ends the blanked `source`.
     /// The first that surely runs: outside braces, conditionals and other
     /// environments, with nothing after it on its line. Else the last one
@@ -2490,8 +2834,23 @@ impl TeXProjectResolver {
     /// nothing; none when the braces do not balance, as after printed text
     /// the scan does not know.
     fn document_end(source: &str) -> Option<usize> {
-        let mark =
-            regex::Regex::new(r"^\\(?:(begin|end)\s*\{([^{}]*)\}|newif\s*\\[A-Za-z@]+|([A-Za-z@]+))").unwrap();
+        // `\let`, `\ifdefined`, `\ifx` and etoolbox's `\ifdef` only name the
+        // conditional after them: it opens nothing.
+        let mark = regex::Regex::new(concat!(
+            r"^\\(?:(begin|end)\s*\{([^{}]*)\}|newif\s*\\[A-Za-z@]+",
+            r"|let\s*(?:\\csname[^{}\r\n]*?\\endcsname|\\[A-Za-z@]+)(?:\s*=?\s*\\(?:if|fi)[A-Za-z@]*)?",
+            r"|if(?:un)?def(?:empty|void|macro|param|prefix|protected|ltxprotect|string|strequal|equal|counter|length|dimen)?\s*\\if[A-Za-z@]*",
+            r"|(ifdefined)\s*\\[A-Za-z@]+",
+            r"|(ifx)\s*(?:\\csname[^{}\r\n]*?\\endcsname|\\[A-Za-z@]+)(?:\s*\\(?:if|fi)[A-Za-z@]*)?",
+            r"|([A-Za-z@]+))",
+        ))
+        .unwrap();
+        // What etoolbox's tests take: names, then groups. A conditional of the
+        // same name, which a local package may declare, has none after it.
+        let branches = regex::Regex::new(
+            r"^(?:\s*\\[A-Za-z@]+)*\s*\{(?:\\(?s:.)|[^{}\\]|\{(?:\\(?s:.)|[^{}\\]|\{(?:\\(?s:.)|[^{}\\])*\})*\})*\}\s*\{"
+        )
+        .unwrap();
         let bytes = source.as_bytes();
         let (mut depth, mut begun, mut end, mut at) = (0usize, false, None, 0);
         // Conditionals open here, and the environments outside them.
@@ -2522,11 +2881,17 @@ impl TeXProjectResolver {
                                     open.pop();
                                 }
                             }
-                            None => match found.get(3).map_or("", |word| word.as_str()) {
+                            None => match found.get(3).or(found.get(4)).or(found.get(5)).map_or("", |word| word.as_str()) {
                                 "fi" => ifs = ifs.saturating_sub(1),
                                 // `\iff` is a symbol, `\ifthenelse{…}{…}{…}` has no `\fi`.
-                                word @ ("iff" | "ifthenelse" | "iftoggle" | "ifbool" | "ifblank" | "ifstrempty" | "ifstrequal")
-                                    if !source.contains(&format!("\\newif\\{word}")) => {}
+                                word if (matches!(
+                                    word,
+                                    "iff" | "ifthenelse" | "iftoggle" | "ifbool" | "ifblank" | "ifstrempty" | "ifstrequal"
+                                ) || ETOOLBOX_TESTS.contains(&word) && branches.is_match(&source[at..]))
+                                    && !source.match_indices(&format!("\\{word}")).any(|(at, _)| {
+                                        let before = source[..at].trim_end();
+                                        before.ends_with("\\newif") || before.ends_with("\\let")
+                                    }) => {}
                                 word if word.starts_with("if") => ifs += 1,
                                 _ => {}
                             },
@@ -3134,6 +3499,99 @@ fn settled_stamp(path: &Path) -> Option<SettledStamp> {
 fn index_source_id(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     format!("/{}", raw.split('/').filter(|c| !c.is_empty()).collect::<Vec<_>>().join("/"))
+}
+
+/// Where a build command's template is, for the values placed into it.
+struct QuoteLevel<'a> {
+    /// The shell that reads this text.
+    shell: &'a str,
+    /// The quote open in this text.
+    open: Option<char>,
+    /// The quotes this text is in, outermost first, each with the shell that
+    /// reads it: `bash -c "…"` is a text of its own inside a `"`.
+    layers: Vec<(char, &'a str)>,
+    /// The text so far, as `shell` sees it.
+    before: String,
+}
+
+impl QuoteLevel<'_> {
+    /// `value` as one literal word (or a part of the open one) for `shell`
+    /// that also gets through every shell around it unchanged.
+    fn place(&self, value: &str) -> String {
+        use crate::compat::WindowsShell;
+        let mut text = match self.open {
+            Some(quote) => WorkspaceModel::shell_quote_inside(self.shell, quote, value),
+            // The `"` of a cmd.exe string do not get through WSL: only where needed.
+            None if self.shell == "cmd" && value.chars().all(|c| c.is_alphanumeric() || "/._-+:@".contains(c)) => value.to_string(),
+            None => WorkspaceModel::shell_quote(self.shell, value),
+        };
+        let dialect = |shell| crate::compat::windows_shell(Some(shell));
+        let is_powershell = |shell| dialect(shell) == WindowsShell::PowerShell;
+        if !is_powershell(self.shell) && self.layers.iter().any(|(_, shell)| is_powershell(shell)) {
+            // Windows PowerShell drops a `"` inside an argument.
+            text = text.replace("'\"'\"'", "'\\''");
+        }
+        for &(quote, shell) in self.layers.iter().rev() {
+            text = match (dialect(shell), quote) {
+                (WindowsShell::Cmd, _) => text,
+                (WindowsShell::PowerShell, _) => WorkspaceModel::shell_quote_inside(shell, quote, &text),
+                (_, '\'') => text.replace('\'', "'\\''"),
+                _ => {
+                    let mut escaped = String::with_capacity(text.len());
+                    for ch in text.chars() {
+                        if matches!(ch, '\\' | '$' | '`') || ch == '"' && quote == '"' {
+                            escaped.push('\\');
+                        }
+                        escaped.push(ch);
+                    }
+                    escaped
+                }
+            };
+        }
+        text
+    }
+}
+
+/// The quotes of `shell` and its escape character.
+fn quote_rules(shell: &str) -> (&'static [char], Option<char>) {
+    match crate::compat::windows_shell(Some(shell)) {
+        crate::compat::WindowsShell::Cmd => (&['"'], None),
+        crate::compat::WindowsShell::PowerShell => (&['"', '\''], Some('`')),
+        _ => (&['"', '\''], Some('\\')),
+    }
+}
+
+/// The first character of `text` for a shell inside `layers`, and the bytes it
+/// takes: in `sh -c "x \"a\""` the inner shell sees `\"` as `"`.
+fn next_unit(text: &str, layers: &[(char, &str)]) -> Option<(char, usize)> {
+    use crate::compat::WindowsShell;
+    let Some((&(quote, shell), outer)) = layers.split_last() else {
+        return text.chars().next().map(|ch| (ch, ch.len_utf8()));
+    };
+    // Each stands for its last character.
+    let escapes: &[&str] = match (crate::compat::windows_shell(Some(shell)), quote) {
+        (WindowsShell::Cmd, _) => &[],
+        (WindowsShell::PowerShell, '"') => &["`\"", "`$", "``", "\"\""],
+        (WindowsShell::PowerShell, _) => &["''"],
+        // The usual ways to write a `'` in a single-quoted string.
+        (_, '\'') => &["'\\''", "'\"'\"'"],
+        (_, '"') => &["\\\"", "\\$", "\\`", "\\\\"],
+        _ => &["\\$", "\\`", "\\\\"],
+    };
+    for escape in escapes {
+        let mut length = 0;
+        let is_here = escape.chars().all(|wanted| match next_unit(&text[length..], outer) {
+            Some((ch, bytes)) if ch == wanted => {
+                length += bytes;
+                true
+            }
+            _ => false,
+        });
+        if is_here {
+            return escape.chars().last().map(|ch| (ch, length));
+        }
+    }
+    next_unit(text, outer)
 }
 
 // ─── WorkspaceModel ─────────────────────────────────────────────────────────
@@ -5585,9 +6043,21 @@ impl WorkspaceModel {
         let base = root.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut paths = HashMap::new();
         let mut snapshots = Vec::new();
-        for file in files {
+        let job = root.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let mut pending: Vec<PathBuf> = files.iter().cloned().collect();
+        let mut section_databases = HashSet::new();
+        while let Some(file) = pending.pop() {
             let Some((_, snapshot, scan)) = self.project_resolver.snapshot_entry(&file) else { continue };
             let (mut snapshot, scan) = (snapshot.as_ref().clone(), scan.clone());
+            // `\input{\jobname-extra}`: naming the file keeps its labels from
+            // counting as missing. One that does not exist defines none.
+            for input in &snapshot.diagnostic_facts.unresolved_inputs {
+                if language_core::is_job_file(&input.target) {
+                    let name = input.target.replace("\\jobname", &job);
+                    let target = TeXProjectResolver::link_target(&file, &base, &name, "tex");
+                    snapshot.includes.extend(target.and_then(|t| language_core::IncludeRecord::new(index_source_id(&t), input.range).ok()));
+                }
+            }
             // The index joins targets as written; name the file each one
             // resolves to, which a symlink or a case variant would miss.
             for include in &mut snapshot.includes {
@@ -5606,6 +6076,15 @@ impl WorkspaceModel {
             for resource in &mut snapshot.bibliography_resources {
                 if let Some(target) = TeXProjectResolver::link_target(&file, &base, resource, "bib") {
                     *resource = index_source_id(&target);
+                }
+            }
+            // `\begin{refsection}[two.bib]`: a database only that section searches.
+            for resource in snapshot.diagnostic_facts.reference_sections.iter_mut().flat_map(|s| &mut s.resources) {
+                if let Some(target) = TeXProjectResolver::link_target(&file, &base, resource, "bib") {
+                    *resource = index_source_id(&target);
+                    if !files.contains(&target) && section_databases.insert(target.clone()) {
+                        pending.push(target);
+                    }
                 }
             }
             paths.insert(snapshot.source_id().to_string(), file);
@@ -8342,16 +8821,11 @@ impl WorkspaceModel {
         // span wins over the bare token, `{filename}` over `{file}`.
         const KEYS: [(&str, usize); 3] = [("{filename}", 1), ("{outdir}", 2), ("{file}", 0)];
         let raws = [relative, stem.as_str(), directory.as_str()];
-        let (quotes, escape): (&[char], _) = match crate::compat::windows_shell(Some(shell)) {
-            crate::compat::WindowsShell::Cmd => (&['"'], None),
-            crate::compat::WindowsShell::PowerShell => (&['"', '\''], Some('`')),
-            _ => (&['"', '\''], Some('\\')),
-        };
-        // The template's own quote around this place, as in `"{outdir}/main.pdf"`.
-        let mut open: Option<char> = None;
-        // Each command substitution or command string around it: what closes
-        // it, and the quote around it.
-        let mut substitutions: Vec<(char, Option<char>)> = Vec::new();
+        let mut level = QuoteLevel { shell, open: None, layers: Vec::new(), before: String::new() };
+        // What each command substitution or command string is in: the
+        // character that closes it, whether an outer shell runs it, and the
+        // level it returns to.
+        let mut around: Vec<(char, bool, QuoteLevel)> = Vec::new();
         let mut result = String::with_capacity(template.len());
         let mut i = 0;
         while i < template.len() {
@@ -8360,8 +8834,11 @@ impl WorkspaceModel {
             for quote in ['"', '\''] {
                 for (key, slot) in KEYS {
                     let span = format!("{quote}{key}{quote}");
-                    if open.is_none() && rest.starts_with(&span) {
-                        result.push_str(&Self::shell_quote(shell, raws[slot]));
+                    // A manual `bash -c 'x "{file}"'` keeps its verbatim value.
+                    let is_replaced = quoted || key == "{outdir}" || level.layers.iter().all(|(around, _)| *around != '\'');
+                    if level.open.is_none() && is_replaced && rest.starts_with(&span) {
+                        result.push_str(&level.place(raws[slot]));
+                        level.before.push('x');
                         i += span.len();
                         matched = true;
                         break;
@@ -8380,73 +8857,218 @@ impl WorkspaceModel {
                     // commands — quoting them changed existing templates.
                     // `{outdir}` is new, so it gets quoting in every mode.
                     if quoted || key == "{outdir}" {
-                        result.push_str(&match open {
-                            Some(quote) => Self::shell_quote_inside(shell, quote, raws[slot]),
-                            None => Self::shell_quote(shell, raws[slot]),
-                        });
+                        result.push_str(&level.place(raws[slot]));
                     } else {
                         result.push_str(raws[slot]);
                     }
+                    level.before.push('x');
                     i += key.len();
                     matched = true;
                     break;
                 }
             }
-            if !matched {
-                let ch = rest.chars().next().unwrap();
-                result.push(ch);
-                i += ch.len_utf8();
-                let next = template[i..].chars().next();
-                if open == Some('\'') && ch != '\'' {
-                    // Nothing else counts between single quotes.
-                } else if Some(ch) == escape && next.is_some_and(|next| next == ch || "$`".contains(next) || quotes.contains(&next)) {
-                    // `\"` is a character, not a quote.
-                    result.extend(next);
-                    i += 1;
-                } else if escape.is_some() && ch == '$' && next == Some('(') {
-                    // `"$(cat {file})"`: a substitution has quotes of its own.
-                    result.push('(');
-                    i += 1;
-                    substitutions.push((')', open.take()));
-                } else if ch == '(' && open.is_none() && !substitutions.is_empty() {
-                    substitutions.push((')', None));
-                } else if open.is_none() && substitutions.last().is_some_and(|(close, _)| *close == ch) {
-                    open = substitutions.pop().and_then(|(_, around)| around);
-                } else if escape == Some('\\') && ch == '`' {
-                    substitutions.push(('`', open.take()));
-                } else if ch == '"' && open.is_none() && Self::opens_command_string(&template[..i - 1]) {
-                    // `bash -c "latexmk {file}"`: the inner shell needs the quotes.
-                    substitutions.push(('"', None));
-                } else if open == Some(ch) {
-                    open = None;
-                } else if open.is_none() && quotes.contains(&ch) {
-                    open = Some(ch);
+            if matched {
+                continue;
+            }
+            // An outer shell ends its string whatever is open inside.
+            let string = around.iter().rposition(|(close, by_outer, _)| *close != ')' || *by_outer);
+            if let (Some(n), Some((_, outer))) = (string, level.layers.split_last()) {
+                let close = around[n].0;
+                let end = next_unit(rest, outer);
+                if close != ')' && end.is_some_and(|(ch, _)| ch == close) && end == next_unit(rest, &level.layers) {
+                    let length = end.map_or(1, |(_, length)| length);
+                    result.push_str(&rest[..length]);
+                    i += length;
+                    level = around.swap_remove(n).2;
+                    around.truncate(n);
+                    level.before.push('x');
+                    continue;
                 }
             }
+            let Some((ch, length)) = next_unit(rest, &level.layers) else { break };
+            let next = next_unit(&rest[length..], &level.layers);
+            let next_is = |wanted: &dyn Fn(char) -> bool| next.is_some_and(|(next, _)| wanted(next));
+            let (quotes, escape) = quote_rules(level.shell);
+            if ch == '`' || ch == '$' && next_is(&|next| next == '(') {
+                // The outermost shell that reads it between double quotes runs it.
+                let outer = (0..level.layers.len()).find(|&n| {
+                    let (quote, shell) = level.layers[n];
+                    let escape = quote_rules(shell).1;
+                    let seen = next_unit(rest, &level.layers[..n]);
+                    quote == '"' && escape.is_some() && (ch == '$' || escape == Some('\\'))
+                        && seen.is_some_and(|(seen, _)| seen == ch)
+                        && seen == next_unit(rest, &level.layers[..=n])
+                });
+                let runs_here = level.open != Some('\'') && escape.is_some() && (ch == '$' || escape == Some('\\'));
+                if outer.is_some() || runs_here {
+                    // `"$(cat {file})"`: a substitution has quotes of its own.
+                    let mut inside = QuoteLevel { shell: level.shell, open: None, layers: level.layers.clone(), before: String::new() };
+                    if let Some(n) = outer {
+                        inside.shell = level.layers[n].1;
+                        inside.layers.truncate(n);
+                    }
+                    let mut length = length;
+                    if ch == '$' {
+                        length += next.map_or(0, |(_, length)| length);
+                    } else {
+                        inside.layers.push(('`', inside.shell));
+                    }
+                    result.push_str(&rest[..length]);
+                    i += length;
+                    let close = if ch == '$' { ')' } else { '`' };
+                    around.push((close, outer.is_some(), std::mem::replace(&mut level, inside)));
+                    continue;
+                }
+            }
+            result.push_str(&rest[..length]);
+            i += length;
+            if level.open == Some('\'') && ch != '\'' {
+                // Nothing else counts between single quotes.
+            } else if let (true, Some((next, length))) =
+                (Some(ch) == escape && next_is(&|next| next == ch || "$`".contains(next) || quotes.contains(&next)), next)
+            {
+                // `\"` is a character, not a quote.
+                result.push_str(&template[i..i + length]);
+                i += length;
+                level.before.extend([ch, next]);
+                continue;
+            } else if ch == '(' && level.open.is_none() && !around.is_empty() {
+                let inside = QuoteLevel { shell: level.shell, open: None, layers: level.layers.clone(), before: String::new() };
+                around.push((')', false, std::mem::replace(&mut level, inside)));
+                continue;
+            } else if level.open.is_none() && ch == ')' && around.last().is_some_and(|(close, ..)| *close == ')') {
+                if let Some((_, _, outer)) = around.pop() {
+                    level = outer;
+                }
+                level.before.push('x');
+                continue;
+            } else if level.open == Some(ch) {
+                level.open = None;
+            } else if level.open.is_none() && quotes.contains(&ch) {
+                if let Some(shell) = Self::command_string_shell(&level.before, level.shell, ch) {
+                    // `bash -c "latexmk {file}"`: the inner shell needs quotes of its own.
+                    let mut layers = level.layers.clone();
+                    layers.push((ch, level.shell));
+                    let inside = QuoteLevel { shell, open: None, layers, before: String::new() };
+                    around.push((ch, false, std::mem::replace(&mut level, inside)));
+                    continue;
+                }
+                level.open = Some(ch);
+            }
+            level.before.push(ch);
         }
         result
     }
 
-    /// Whether a quote after `before` holds a command line for another shell:
-    /// `bash -lc "…"`, `cmd /c "…"`, `eval "…"` or latexmk's `-pdflatex="…"`.
-    fn opens_command_string(before: &str) -> bool {
-        let lower = before.to_ascii_lowercase();
-        let mut words = lower.split_whitespace().rev();
-        let Some(last) = words.next() else { return false };
-        if before.ends_with("latex=") {
-            return last.starts_with('-');
+    /// The shell that runs the string `quote` opens after `before`, a command
+    /// line of `shell`: `bash -lc "…"`, `cmd /c "…"`, `eval "…"` or latexmk's
+    /// `-pdflatex="…"`. None for any other quote.
+    fn command_string_shell<'a>(before: &str, shell: &'a str, quote: char) -> Option<&'a str> {
+        /// Commands that run the command after them.
+        const PREFIXES: [&str; 16] =
+            ["env", "exec", "command", "nohup", "nice", "time", "timeout", "sudo", "stdbuf", "{", "!", "if", "then", "else", "do", "while"];
+        let (quotes, escape) = quote_rules(shell);
+        // The words, and whether the last part of each path has a quote.
+        let mut words: Vec<(String, bool)> = Vec::new();
+        // Where the command under way starts in them.
+        let mut start = 0;
+        let mut word: Option<(String, bool)> = None;
+        let mut open: Option<char> = None;
+        let mut chars = before.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let literal = (Some(ch) == escape && open != Some('\''))
+                .then(|| chars.next_if(|next| matches!(next, ' ' | '\n') || Some(*next) == escape || quotes.contains(next)))
+                .flatten();
+            if literal == Some('\n') {
+                // The command goes on in the next line.
+            } else if let Some(next) = literal {
+                word.get_or_insert_with(Default::default).0.push(next);
+            } else if open == Some(ch) {
+                open = None;
+            } else if open.is_none() && quotes.contains(&ch) {
+                open = Some(ch);
+                word.get_or_insert_with(Default::default).1 = true;
+            } else if open.is_none() && matches!(ch, ' ' | '\t') {
+                words.extend(word.take());
+            } else if open.is_none() && ";|&(\n".contains(ch) && !(ch == '&' && word.as_ref().is_some_and(|(word, _)| word.ends_with('>'))) {
+                words.extend(word.take());
+                start = words.len();
+            } else {
+                let word = word.get_or_insert_with(Default::default);
+                word.0.push(ch);
+                word.1 &= open.is_some() || !matches!(ch, '/' | '\\');
+            }
         }
-        if !before.ends_with([' ', '\t']) {
-            return false;
+        if let Some((word, _)) = word {
+            if !word.starts_with('-') || !word.ends_with("latex=") {
+                return None;
+            }
+            // latexmk runs it, on Windows with cmd.exe whatever shell started latexmk.
+            use crate::compat::WindowsShell;
+            return Some(match crate::compat::windows_shell(Some(shell)) {
+                WindowsShell::PowerShell if cfg!(windows) => "cmd",
+                WindowsShell::Posix if cfg!(windows) && quote == '\'' => "cmd",
+                WindowsShell::PowerShell => "sh",
+                _ => shell,
+            });
         }
-        let flag = matches!(last, "/c" | "/k" | "-command")
+        let last = words.pop()?.0.to_ascii_lowercase();
+        if matches!(last.as_str(), "eval" | "iex") {
+            return Some(shell);
+        }
+        let is_flag = matches!(last.as_str(), "/c" | "/k" | "-command")
             || last.strip_prefix('-').is_some_and(|f| f.len() <= 4 && f.ends_with('c') && f.bytes().all(|b| b.is_ascii_lowercase()));
-        matches!(last, "eval" | "iex")
-            || flag
-                && words.any(|word| {
-                    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-                    matches!(name.strip_suffix(".exe").unwrap_or(name), "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "cmd" | "pwsh" | "powershell")
-                })
+        if !is_flag {
+            return None;
+        }
+        words.iter().enumerate().rev().find_map(|(at, (word, is_quoted))| {
+            let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+            let name = name.strip_suffix(".exe").unwrap_or(&name);
+            let is_posix = matches!(name, "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish");
+            if !is_posix && !matches!(name, "cmd" | "pwsh" | "powershell") {
+                return None;
+            }
+            // A quoted word can be any argument: it must stand where a command
+            // does. A bare name counts anywhere (`docker run --entrypoint sh
+            // image -c "…"`): a shell missed here would run a file name as code.
+            // Before single quotes only in the same command: `sh a.sh && python3 -c '…'`.
+            if quote == '\'' && at < start {
+                return None;
+            }
+            if *is_quoted {
+                if escape.is_none() || at < start {
+                    return None;
+                }
+                let first = words[start..at].iter().find(|(word, _)| word.starts_with('-') || !word.contains('='));
+                if first.is_some_and(|(word, _)| !PREFIXES.contains(&word.as_str())) {
+                    return None;
+                }
+                // `"bash" build.sh -c "…"`: the flag is the script's.
+                let options = &words[at + 1..];
+                let is_script = |n: usize| {
+                    let takes_value = n > 0 && (options[n - 1].0.starts_with("--") || options[n - 1].0.ends_with(['o', 'O']));
+                    !options[n].0.starts_with(['-', '+', '$']) && !takes_value
+                };
+                if is_posix && (0..options.len()).any(is_script) {
+                    return None;
+                }
+            }
+            Some(match name {
+                // cmd.exe has one kind of quote for every program.
+                _ if escape.is_none() => shell,
+                "cmd" => "cmd",
+                "pwsh" | "powershell" => "pwsh",
+                _ => "sh",
+            })
+        })
+    }
+
+    /// Keeps TeX from cutting its messages at column 79, as for the built-in
+    /// commands, unless the user set a width where the build runs.
+    fn custom_build_environment(&self) -> std::collections::HashMap<String, String> {
+        const WIDTH: &str = "max_print_line";
+        let is_set = self.remote.is_none() && std::env::var_os(WIDTH).is_some();
+        (!is_set).then(|| (WIDTH.to_string(), "10000".to_string())).into_iter().collect()
     }
 
     /// `value` for a place inside the template's own `quote`, which stays open around it.
@@ -9227,9 +9849,7 @@ impl WorkspaceModel {
                 shell,
                 command,
                 WorkingDirectoryPolicy::ProjectRoot,
-                build_core::EnvironmentPolicy::Inherit {
-                    overrides: std::collections::HashMap::new(),
-                },
+                build_core::EnvironmentPolicy::Inherit { overrides: self.custom_build_environment() },
                 authority,
             ) {
                 Ok(plan) => BuildPipeline::Custom(plan),
@@ -12402,6 +13022,220 @@ mod wave2a_fixes {
                 assert_eq!(String::from_utf8(output.stdout).unwrap(), expected, "{command}");
             }
         }
+    }
+
+    /// The lines `template` prints, one for each argument, run by a real `shell`.
+    #[cfg(unix)]
+    fn live_arguments(shell: &str, source: &str, out_dir: &str, template: &str) -> Vec<String> {
+        let command = WorkspaceModel::substitute_placeholders_for_source(source, template, out_dir, shell, true);
+        // Several tests run this at once: the time alone may name one folder twice.
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let folder = temp_dir(&format!("live-arguments-{call}"));
+        let output = std::process::Command::new(shell)
+            .args(["-c", &command])
+            .current_dir(&folder)
+            .output()
+            .unwrap();
+        assert!(output.status.success() && output.stderr.is_empty(), "{command}: {}", String::from_utf8_lossy(&output.stderr));
+        std::fs::remove_dir(&folder).unwrap_or_else(|error| panic!("a name ran as code: {command}: {error}"));
+        String::from_utf8(output.stdout).unwrap().lines().map(str::to_string).collect()
+    }
+
+    /// Shells on this machine: `/bin/sh` is dash on Debian and bash elsewhere.
+    #[cfg(unix)]
+    const REAL_SHELLS: [&str; 2] = ["/bin/sh", "/bin/bash"];
+
+    /// A name reaches the compiler as one argument however the template
+    /// quotes it for the shell inside, and never runs as code.
+    #[cfg(unix)]
+    #[test]
+    fn a_nested_shell_gets_each_name_as_one_argument() {
+        let names = [
+            "main", "my paper", "it's", "a $HOME", "a `touch ran`", "a $(touch ran)", "say \"hi\"", "a; touch ran; b",
+            "a'; touch ran; '", "a\"; touch ran; \"", "a'\"'; touch ran; '\"'", "a\\", "a\\' b", "a & b | c > ran", "(논문) [1] *", "'\\''",
+        ];
+        for shell in REAL_SHELLS {
+            for name in names {
+                let (file, folder) = (format!("my dir/{name}.tex"), format!(".pitex-live/{name}"));
+                let both = vec![folder.clone(), file.clone()];
+                let print = "printf '%s\\n'";
+                for template in [
+                    r#"SHELL -c "printf %s\\\\n {outdir} {file}""#,
+                    "SHELL -c 'printf %s\\\\n {outdir} {file}'",
+                    "SHELL -c 'printf \"%s\\n\" \"{outdir}\" \"{file}\"'",
+                    "SHELL -c 'printf \"%s\\n\" '\\''{outdir}'\\'' '\"'\"'{file}'\"'\"''",
+                    "SHELL -c \"printf '%s\\n' '{outdir}' '{file}'\"",
+                    "SHELL -c \"printf '%s\\n' \\\"{outdir}\\\" \\\"{file}\\\"\"",
+                    "\"SHELL\" -ec 'printf \"%s\\n\" {outdir} {file}'",
+                    "'SHELL' -ec \"printf '%s\\n' {outdir} {file}\"",
+                    "env A=1 \"SHELL\" -c \"printf '%s\\n' {outdir} {file}\"",
+                    "true && A=1 \"SHELL\" -c \"printf '%s\\n' {outdir} {file}\"",
+                    "SHELL -c 'SHELL -c \"printf %s\\\\\\\\n {outdir} {file}\"'",
+                    "SHELL -c \"SHELL -c 'printf \\\"%s\\n\\\" {outdir} {file}'\"",
+                    "SHELL -c \"SHELL -c \\\"printf '%s\\n' {outdir} \\\\\\\"{file}\\\\\\\"\\\"\"",
+                    "eval 'printf \"%s\\n\" {outdir} {file}'",
+                    "eval \"printf '%s\\n' {outdir} {file}\"",
+                    "SHELL -c 'printf \"%s\\n\" \"$(printf %s {outdir})\" {file}'",
+                    "SHELL -c 'printf \"%s\\n\" \"`printf %s {outdir}`\" {file}'",
+                    "SHELL -c \"printf '%s\\n' \\\"\\$(printf %s {outdir})\\\" {file}\"",
+                    "SHELL -c 'printf \"%s\\n\" {outdir}'; printf '%s\\n' \"{file}\"",
+                    "printf '%s\\n' \"$(printf %s \"{outdir}\")\" \"`printf %s {file}`\"",
+                    "SHELL -c 'printf \"%s\\n\" \"$1\" {file}' x {outdir}",
+                    "SHELL -o errexit -c 'printf \"%s\\n\" {outdir} {file}'",
+                ] {
+                    let template = template.replace("SHELL", shell);
+                    assert_eq!(live_arguments(shell, &file, &folder, &template), both, "{shell} {template}");
+                }
+                // Parts of a word, inside the inner shell's own quotes.
+                let template = format!("{shell} -c '{} \"{{outdir}}/a.pdf\" x={{filename}}'", print.replace('\'', "\""));
+                assert_eq!(
+                    live_arguments(shell, &file, &folder, &template),
+                    [format!("{folder}/a.pdf"), format!("x=my dir/{name}")],
+                    "{shell} {template}"
+                );
+            }
+        }
+    }
+
+    /// The outer shell runs a `$(…)` of its double quotes itself, and its text is the inner shell's code.
+    #[cfg(unix)]
+    #[test]
+    fn a_substitution_inside_a_command_string_belongs_to_the_shell_that_runs_it() {
+        for shell in REAL_SHELLS {
+            for name in ["my paper", "it's", "a $HOME `b`"] {
+                let template = format!("{shell} -c \"printf '%s\\n' $(printf '%s|' {{file}} | wc -l) '$(printf %s {{file}} | wc -c)' {{outdir}}\"");
+                let file = format!("{name}.tex");
+                assert_eq!(live_arguments(shell, &file, name, &template), ["0", &file.len().to_string(), name], "{template}");
+                let template = format!("{shell} -c \"printf '%s\\n' `printf %s {{file}} | wc -c` {{outdir}}\"");
+                assert_eq!(live_arguments(shell, &file, name, &template), [&file.len().to_string(), name], "{template}");
+            }
+        }
+    }
+
+    /// Only the shell a command starts opens a command string.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_named_elsewhere_does_not_change_the_quoting() {
+        for shell in REAL_SHELLS {
+            for (template, expected) in [
+                ("printf '%s\\n' \"bash\" -c \"{outdir}/a\"", vec!["bash", "-c", "my dir/a"]),
+                ("printf '%s\\n' '/bin/bash' -c '{outdir}/a'", vec!["/bin/bash", "-c", "my dir/a"]),
+                ("\"bash\" -c true; printf '%s\\n' -c \"{outdir}/a\"", vec!["-c", "my dir/a"]),
+                ("printf '%s\\n' \"a bash\" -c \"{outdir}/a\" '{outdir}/b'", vec!["a bash", "-c", "my dir/a", "my dir/b"]),
+            ] {
+                assert_eq!(live_arguments(shell, "my dir/main.tex", "my dir", template), expected, "{template}");
+            }
+        }
+        let script = WorkspaceModel::substitute_placeholders_for_source("a.tex", "\"bash\" build.sh -c \"{outdir}/a\"", "my dir", "/bin/sh", true);
+        assert_eq!(script, "\"bash\" build.sh -c \"\"'my dir'\"/a\"");
+    }
+
+    /// A bare shell name counts wherever it stands: missing one would run a file name as code.
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_shell_name_before_other_words_still_opens_a_command_string() {
+        let run = "() { while [ $# -gt 0 ]; do case $1 in --entrypoint) p=$2; shift 2;; image) shift; break;; *) shift;; esac; done; \"$p\" \"$@\"; }";
+        for shell in REAL_SHELLS {
+            for name in ["my paper", "a; touch ran; b", "it's $(touch ran)"] {
+                let (file, folder) = (format!("{name}.tex"), format!(".pitex-live/{name}"));
+                for start in [
+                    &format!("docker{run}\ndocker run --rm --entrypoint sh image -c"),
+                    "bash $UNSET_OPTIONS -c",
+                    "\"bash\" $UNSET_OPTIONS -c",
+                    "bash 2>&1 -c",
+                    "bash \\\n -c",
+                    "\"bash\" \\\n -c \\\n",
+                    &format!("X=/bin\ndocker{run}\ndocker run --rm --entrypoint \"$X\"/bash image -c"),
+                    "X=/bin\n\"$X\"/bash 2>&1 -c",
+                ] {
+                    let template = format!("{start} \"printf '%s\\n' {{outdir}} {{file}}\"");
+                    assert_eq!(live_arguments(shell, &file, &folder, &template), [folder.as_str(), &file], "{shell} {template}");
+                }
+            }
+        }
+    }
+
+    /// The single quotes of another program's argument are the outer shell's.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_in_an_earlier_command_leaves_a_single_quoted_argument_alone() {
+        let line = |template: &str| WorkspaceModel::substitute_placeholders_for_source("main.tex", template, "out", "/bin/sh", true);
+        assert_eq!(line(r#"bash pre.sh && python3 -c 'print("{file}")'"#), r#"bash pre.sh && python3 -c 'print("'main.tex'")'"#);
+        for shell in REAL_SHELLS {
+            let template = r#"bash -c true && printf '%s\n' {outdir} && bash 2>&1 -c 'printf "%s\n" {file}'"#;
+            assert_eq!(live_arguments(shell, "my paper.tex", "my dir", template), ["my dir", "my paper.tex"], "{shell}");
+        }
+    }
+
+    /// cmd.exe knows only `"`, also in a string that another shell reads first.
+    #[test]
+    fn a_string_for_cmd_gets_the_quotes_of_cmd() {
+        let line = |shell: &str, source: &str, template: &str, quoted: bool| {
+            WorkspaceModel::substitute_placeholders_for_source(source, template, "my dir", shell, quoted)
+        };
+        for shell in ["pwsh", "powershell.exe", "wsl.exe"] {
+            for quoted in [true, false] {
+                assert_eq!(
+                    line(shell, "my paper.tex", "cmd /c 'latexmk -outdir=\"{outdir}\" \"{file}\"'", quoted),
+                    "cmd /c 'latexmk -outdir=\"my dir\" \"my paper.tex\"'"
+                );
+            }
+            assert_eq!(line(shell, "R & P.tex", "cmd /c 'latexmk {file}'", true), "cmd /c 'latexmk \"R & P.tex\"'");
+            assert_eq!(line(shell, "논문.tex", "cmd.exe /c 'latexmk {file}'", true), "cmd.exe /c 'latexmk 논문.tex'");
+        }
+        assert_eq!(line("pwsh", "it's (1).tex", "cmd /c 'latexmk {file}'", true), "cmd /c 'latexmk \"it''s (1).tex\"'");
+        assert_eq!(line("pwsh", "my paper.tex", "cmd /c \"latexmk {file}\"", true), "cmd /c \"latexmk `\"my paper.tex`\"\"");
+        // The nearest shell is the one that reads the string.
+        assert_eq!(line("pwsh", "my paper.tex", "cmd /c dir; bash -c \"latexmk {file}\"", true), "cmd /c dir; bash -c \"latexmk 'my paper.tex'\"");
+        // latexmk runs its own commands with cmd.exe on Windows and with sh elsewhere.
+        let template = "latexmk -pdflatex='pdflatex -output-directory=\"{outdir}\" %O %S'";
+        for (shell, posix) in [("pwsh", "''my dir''"), (r"C:\Git\bin\bash.exe", "'\\''my dir'\\''")] {
+            let value = if cfg!(windows) { "\"my dir\"" } else { posix };
+            assert_eq!(line(shell, "a.tex", template, true), template.replace("\"{outdir}\"", value), "{shell}");
+        }
+    }
+
+    /// Git Bash from PowerShell, by a bare name and by a quoted path.
+    #[test]
+    fn a_quoted_shell_path_gets_the_quoting_of_a_bare_name() {
+        let line = |shell: &str, source: &str, template: &str| {
+            WorkspaceModel::substitute_placeholders_for_source(source, template, ".pitex-live/my paper", shell, true)
+        };
+        for (shell, program) in [
+            ("powershell.exe", "bash"),
+            ("powershell.exe", r#"& "C:\Program Files\Git\bin\bash.exe""#),
+            ("pwsh", r"& 'C:\Program Files\Git\bin\bash.exe'"),
+            ("bash", r#""/c/Program Files/Git/bin/bash.exe""#),
+            ("bash", r"/c/Program\ Files/Git/bin/bash.exe"),
+        ] {
+            assert_eq!(
+                line(shell, "my paper.tex", &format!("{program} -lc \"latexmk -outdir={{outdir}} {{file}}\"")),
+                format!("{program} -lc \"latexmk -outdir='.pitex-live/my paper' 'my paper.tex'\"")
+            );
+            let quote = if shell == "bash" { "'\\''" } else { "''" };
+            assert_eq!(
+                line(shell, "my paper.tex", &format!("{program} -lc 'latexmk {{file}}'")),
+                format!("{program} -lc 'latexmk {quote}my paper.tex{quote}'")
+            );
+        }
+        // PowerShell reads its own string first, then Bash.
+        assert_eq!(line("pwsh", "it's $(x).tex", "bash -c \"latexmk {file}\""), "bash -c \"latexmk 'it'\\''s `$(x).tex'\"");
+        assert_eq!(line("pwsh", "it's.tex", "pwsh -c 'P {file}'"), "pwsh -c 'P ''it''''s.tex'''");
+        // cmd.exe keeps its one way to quote.
+        assert_eq!(line("cmd.exe", "my paper.tex", r#""C:\Git\bin\bash.exe" -lc "latexmk {file}""#), r#""C:\Git\bin\bash.exe" -lc "latexmk my paper.tex""#);
+        assert_eq!(line("cmd.exe", "my paper.tex", "bash -c 'latexmk {file}'"), "bash -c 'latexmk \"my paper.tex\"'");
+    }
+
+    /// A manual command keeps `{file}` verbatim; `{outdir}` is quoted in every mode.
+    #[test]
+    fn a_manual_command_string_keeps_the_file_name_as_it_is() {
+        let line = |template: &str| WorkspaceModel::substitute_placeholders_for_source("my dir/a b.tex", template, "", "/bin/sh", false);
+        assert_eq!(line("bash -c 'latexmk {file}'"), "bash -c 'latexmk my dir/a b.tex'");
+        assert_eq!(line("bash -c 'latexmk \"{file}\"'"), "bash -c 'latexmk \"my dir/a b.tex\"'");
+        assert_eq!(line("bash -c \"latexmk '{file}'\""), "bash -c \"latexmk 'my dir/a b.tex'\"");
+        assert_eq!(line("bash -c \"latexmk {filename}\""), "bash -c \"latexmk my dir/a b\"");
+        assert_eq!(line("bash -c 'cd {outdir}'"), "bash -c 'cd '\\''my dir'\\'''");
     }
 
     #[test]

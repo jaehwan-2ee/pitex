@@ -184,6 +184,7 @@ fn git_diff_surface_folds_and_expands() {
     let section = git_core::GitDiffFileSection {
         file: git_core::GitCommitFile {
             path: "main.tex".into(),
+            original_path: None,
             kind: git_core::GitChangeKind::Modified,
         },
         binary: false,
@@ -205,6 +206,7 @@ fn git_diff_surface_folds_and_expands() {
     list.set_sections(1, true, std::sync::Arc::new(git_core::GitDiffContent::new(vec![git_core::GitDiffFileSection {
         file: git_core::GitCommitFile {
             path: "main.tex".into(),
+            original_path: None,
             kind: git_core::GitChangeKind::Modified,
         },
         binary: false,

@@ -614,10 +614,14 @@ fn collect_commit_diff(
         }
     }
     let sections = if let Some(file) = file {
-        let raw = runner.read_diff(root, &git_core::file_diff_args(hash, &file.path), &[0], cancel)?;
-        vec![git_core::GitDiffFileSection {
+        let raw = runner.read_diff(root, &git_core::commit_file_diff_args(hash, &file), &[0], cancel)?;
+        // The old name's pathspec also selects a folder that took its place.
+        let renamed = file.original_path.as_ref().and_then(|_| {
+            git_core::parse_commit_diff_sections(&raw).into_iter().find(|section| section.file.path == file.path)
+        });
+        vec![renamed.unwrap_or_else(|| git_core::GitDiffFileSection {
             binary: is_binary_diff(&raw), rows: git_core::parse_file_diff(&raw), file,
-        }]
+        })]
     } else {
         let raw = runner.read_diff(root, &git_core::commit_diff_args(hash), &[0], cancel)?;
         git_core::parse_commit_diff_sections(&raw)
@@ -719,6 +723,7 @@ fn collect_working_diff(
                             )],
                             file: GitCommitFile {
                                 path: display,
+                                original_path: None,
                                 kind: GitChangeKind::Untracked,
                             },
                         });
@@ -744,6 +749,7 @@ fn collect_working_diff(
                     rows: git_core::parse_file_diff(&stdout),
                     file: GitCommitFile {
                         path,
+                        original_path: None,
                         kind: GitChangeKind::Untracked,
                     },
                 });
@@ -763,6 +769,7 @@ fn collect_working_diff(
                         )],
                         file: GitCommitFile {
                             path: display_path,
+                            original_path: None,
                             kind: GitChangeKind::Untracked,
                         },
                     });
@@ -800,6 +807,7 @@ fn collect_working_diff(
                                     )],
                                     file: GitCommitFile {
                                         path: display_path,
+                                        original_path: None,
                                         kind: GitChangeKind::Untracked,
                                     },
                                 });
@@ -813,6 +821,7 @@ fn collect_working_diff(
                     rows: git_core::parse_file_diff(&stdout),
                     file: GitCommitFile {
                         path: display_path,
+                        original_path: None,
                         kind: GitChangeKind::Untracked,
                     },
                 });
@@ -834,6 +843,7 @@ fn collect_working_diff(
             rows: git_core::parse_file_diff(&stdout),
             file: GitCommitFile {
                 path: change.path.clone(),
+                original_path: None,
                 kind: change.kind,
             },
         },
@@ -856,6 +866,41 @@ fn guard_refusal(
         Ok(output) => Some(output.error_text()),
         Err(error) => Some(error),
     }
+}
+
+/// `git clean` skips a nested repository and still succeeds, so a Discard that
+/// would leave one behind stops here and says why.
+fn nested_repository_refusal(
+    runner: &GitRunner,
+    root: &str,
+    steps: &[Vec<String>],
+    guard: Option<&git_core::RowGuard>,
+) -> Option<String> {
+    let guard = guard.filter(|guard| guard.is_untracked_folder())?;
+    if !steps.iter().any(|args| args[0] == "clean") {
+        return None;
+    }
+    match runner.output(root, &guard.snapshot_status_args()) {
+        Ok(output) if output.code == 0 => guard.nested_repository_refusal(&output.stdout),
+        Ok(output) => Some(output.error_text()),
+        Err(error) => Some(error),
+    }
+}
+
+/// The steps of Accept Ours/Theirs from the row's unmerged entries now. A read
+/// that failed or no longer lists the conflict is an error, never a deletion.
+fn conflict_steps(
+    runner: &GitRunner,
+    root: &str,
+    guard: &git_core::RowGuard,
+    path: &str,
+    ours: bool,
+) -> Result<Vec<Vec<String>>, String> {
+    let output = runner.output(root, &git_core::unmerged_args(path))?;
+    if output.code != 0 {
+        return Err(output.error_text());
+    }
+    git_core::resolve_conflict_steps(path, ours, &output.stdout).ok_or_else(|| guard.changed_message())
 }
 
 /// The row's content captured before its confirmation prompt can be answered (`git_row_snapshot`).
@@ -1113,7 +1158,7 @@ fn compute_commit_content_fingerprint(
     if !status.has_committable_changes() || status.hidden_in_commit() > 0 {
         return Ok(None);
     }
-    if status.has_committable_staged_changes() {
+    if status.commits_index_only() {
         let mut outputs = Vec::new();
         if let Some(stage_commands) = git_core::commit_index_stage_args(status) {
             outputs.reserve(stage_commands.len());
@@ -1292,7 +1337,7 @@ fn read_commit_guard_state(
 fn commit_guard_state_from_remote_read(
     runner: &GitRunner,
     root: &str,
-    status: &git_core::GitStatus,
+    status: &mut git_core::GitStatus,
     status_raw: &[u8],
     remote_commit: RemoteCommitRead,
 ) -> Result<git_core::CommitGuardState, String> {
@@ -1300,13 +1345,14 @@ fn commit_guard_state_from_remote_read(
         return Err(remote_commit.commit_state.error_text());
     }
     let (head_oid, mut state) = git_core::parse_commit_state(&remote_commit.commit_state.text());
+    status.merging = state.merge_head.is_some();
     state.detached_head =
         git_core::is_detached_head_status(status_raw) || (state.symbolic_head.is_none() && head_oid.is_some());
     if !status.has_committable_changes() || status.hidden_in_commit() > 0 {
         state.content_fingerprint = None;
         return Ok(state);
     }
-    if status.has_committable_staged_changes() {
+    if status.commits_index_only() {
         if remote_commit.staged_index.code == 0 {
             let allowed = staged_path_set(status);
             state.content_fingerprint = Some(fingerprint_staged_index_bytes(
@@ -1363,6 +1409,9 @@ fn commit_guard_refusal(
         Err(error) => return Some(error),
     };
     let mut now = git_core::parse_status(&output.stdout, root);
+    // Read `now` as the kind of commit the button was pressed for; a merge
+    // that began or ended since is refused by its `merge_head` below.
+    now.merging = expected.merging;
     let hidden = now.hidden_in_commit();
     if hidden > 0 {
         return Some(format!(
@@ -1425,6 +1474,25 @@ fn collect_git_for_request(
     cache: &Mutex<GitCache>,
     request: u64,
 ) -> Result<Option<GitRefresh>, String> {
+    let result = read_git_for_request(project_root, runner, context, cache, request);
+    // The pane drops its history over a local error, so the next refresh has
+    // to send it again. Over a device error the pane keeps it.
+    if result.is_err() && !runner.is_remote() {
+        let mut cache = cache.lock().unwrap();
+        if request >= cache.min_valid_request {
+            cache.refs = None;
+        }
+    }
+    result
+}
+
+fn read_git_for_request(
+    project_root: &Path,
+    runner: &GitRunner,
+    context: &GitWorkspaceContext,
+    cache: &Mutex<GitCache>,
+    request: u64,
+) -> Result<Option<GitRefresh>, String> {
     // An unreachable device is `Err`, never "not a repo".
     let RepositoryRead {
         top,
@@ -1468,28 +1536,22 @@ fn collect_git_for_request(
     let mut status = git_core::parse_status(&status_raw, &root);
     status.head_oid = refs_raw.lines().find_map(|line| line.strip_suffix(" HEAD")).map(str::to_owned);
     let commit_state = if let Some(remote_commit) = remote_commit {
-        commit_guard_state_from_remote_read(runner, &root, &status, &status_raw, remote_commit)?
-    } else if status.has_committable_changes() && status.hidden_in_commit() == 0 {
-        if !matches!(runner, GitRunner::Remote(_)) {
-            if let Some(mut state) =
-                read_local_commit_state(Path::new(&root), status.head_oid.as_deref(), &status_raw)
-            {
-                state.content_fingerprint =
-                    compute_commit_content_fingerprint(runner, &root, &status)?;
-                state
-            } else {
-                let (_, state) = read_commit_guard_state(runner, &root, &status, &status_raw)?;
-                state
-            }
-        } else {
-            let (_, state) = read_commit_guard_state(runner, &root, &status, &status_raw)?;
-            state
-        }
+        commit_guard_state_from_remote_read(runner, &root, &mut status, &status_raw, remote_commit)?
     } else {
-        git_core::CommitGuardState {
-            detached_head: git_core::is_detached_head_status(&status_raw),
-            ..Default::default()
-        }
+        // Read with no changed rows too: a merge resolved to our side has none.
+        let local = if runner.is_remote() {
+            None
+        } else {
+            read_local_commit_state(Path::new(&root), status.head_oid.as_deref(), &status_raw)
+        };
+        let mut state = match local {
+            Some(state) => state,
+            None => read_commit_guard_state(runner, &root, &status, &status_raw)?.1,
+        };
+        status.merging = state.merge_head.is_some();
+        // What Commit takes depends on `merging`, so this comes after it.
+        state.content_fingerprint = compute_commit_content_fingerprint(runner, &root, &status)?;
+        state
     };
     let mut cache = cache.lock().unwrap();
     cache.select(context, &root);
@@ -1684,6 +1746,7 @@ impl WorkspaceModel {
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
             let refusal = guard_refusal(&runner, &root, guard.as_ref())
+                .or_else(|| nested_repository_refusal(&runner, &root, &steps, guard.as_ref()))
                 .or_else(|| confirmed.and_then(|confirmed| confirmed.refusal(&runner, &root, guard.as_ref()?)))
                 .or_else(|| {
                     commit_guard.as_ref().and_then(|(expected, state)| {
@@ -1762,7 +1825,7 @@ impl WorkspaceModel {
     }
 
     pub fn git_stage(&mut self, change: &GitChange) {
-        let stage = vec![git_core::stage_args(&change.path).to_vec()];
+        let stage = vec![git_core::stage_change_args(change)];
         let guard = self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown));
         self.git_operation_with_rollback(stage, None, guard, None, None, false);
     }
@@ -1890,14 +1953,31 @@ impl WorkspaceModel {
     }
 
     pub fn git_resolve_conflict(&mut self, change: &GitChange, ours: bool) {
-        let checkout = if ours {
-            git_core::checkout_ours_args(&change.path).to_vec()
-        } else {
-            git_core::checkout_theirs_args(&change.path).to_vec()
-        };
-        let stage = git_core::stage_args(&change.path).map(String::from).to_vec();
-        let guard = self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown));
-        self.git_operation_with_rollback(vec![checkout, stage], None, guard, None, None, false);
+        if self.git_busy { return; }
+        let Some(shown) = self.git_status.as_deref() else { return };
+        let Some(tx) = self.sink() else { return };
+        let (root, guard) = (shown.root.clone(), git_core::row_guard(change, shown));
+        self.git_busy = true;
+        self.git_error = None;
+        self.invalidate_git_refresh();
+        let context = self.git_context();
+        let runner = GitRunner::for_workspace(self.remote.as_ref());
+        let path = change.path.clone();
+        std::thread::spawn(move || {
+            let steps = match guard_refusal(&runner, &root, Some(&guard)) {
+                Some(error) => Err(error),
+                None => conflict_steps(&runner, &root, &guard, &path, ours),
+            };
+            let error = match steps {
+                Ok(steps) => {
+                    let error = steps.iter().find_map(|args| runner.run(&root, args).err());
+                    report_pull(&tx, &runner);
+                    error
+                }
+                Err(error) => Some(error),
+            };
+            let _ = tx.send(WorkspaceMessage::GitOpFinished { context, error, clear_commit: false });
+        });
     }
 
     pub fn blame_line(&mut self, line_1based: usize) {
@@ -2483,6 +2563,7 @@ impl WorkspaceModel {
             change.kind == GitChangeKind::Untracked && change.path.ends_with('/');
         let file = (!is_untracked_dir).then(|| GitCommitFile {
             path: change.path.clone(),
+            original_path: None,
             kind: change.kind,
         });
         let id = self.next_git_diff_id();
@@ -4936,7 +5017,7 @@ mod tests {
         load(&mut model);
         assert_eq!(
             model.git_commit_files.get(&commit.full_hash).map(Vec::as_slice),
-            Some(&[GitCommitFile { path: "main.tex".into(), kind: GitChangeKind::Added }][..])
+            Some(&[GitCommitFile { path: "main.tex".into(), original_path: None, kind: GitChangeKind::Added }][..])
         );
     }
 
@@ -5044,8 +5125,8 @@ mod tests {
         let cancel = build_core::CancellationToken::new();
         let root = project.0.to_string_lossy();
         let first = collect_commit_diff(&runner, &root, &context, &cache, &hash, None, &cancel).unwrap();
-        assert!(first.sections.iter().any(|section| section.file == GitCommitFile { path: path.into(), kind: GitChangeKind::Added }));
-        assert!(first.sections.iter().any(|section| section.file == GitCommitFile { path: spaced_path.into(), kind: GitChangeKind::Added }));
+        assert!(first.sections.iter().any(|section| section.file == GitCommitFile { path: path.into(), original_path: None, kind: GitChangeKind::Added }));
+        assert!(first.sections.iter().any(|section| section.file == GitCommitFile { path: spaced_path.into(), original_path: None, kind: GitChangeKind::Added }));
         assert_eq!(calls.lock().unwrap().len(), 1);
         let next = collect_commit_diff(&runner, &root, &context, &cache, &hash, None, &cancel).unwrap();
         assert!(Arc::ptr_eq(&first, &next)); assert_eq!(calls.lock().unwrap().len(), 1);
@@ -5113,7 +5194,7 @@ mod tests {
             left: Some(context_line.clone()), right: Some(context_line.clone()),
         }).collect();
         let large = Arc::new(git_core::GitDiffContent::new(vec![git_core::GitDiffFileSection {
-            file: GitCommitFile { path: "empty-lines.tex".into(), kind: GitChangeKind::Modified },
+            file: GitCommitFile { path: "empty-lines.tex".into(), original_path: None, kind: GitChangeKind::Modified },
             binary: false, rows,
         }]));
         assert_eq!(large.text_bytes, 0);
@@ -5122,7 +5203,7 @@ mod tests {
         assert!(cache.diffs.is_empty()); assert_eq!(cache.diff_bytes, 0);
 
         let payload = || Arc::new(git_core::GitDiffContent::new(vec![git_core::GitDiffFileSection {
-            file: GitCommitFile { path: "large-metadata.tex".into(), kind: GitChangeKind::Modified },
+            file: GitCommitFile { path: "large-metadata.tex".into(), original_path: None, kind: GitChangeKind::Modified },
             binary: false, rows: vec![git_core::GitDiffRow::Meta("x".repeat(9 * 1024 * 1024))],
         }]));
         cache.remember_diff(("first".into(), None), payload());
@@ -5537,6 +5618,7 @@ mod tests {
             &hash,
             Some(GitCommitFile {
                 path: "notes.tex".into(),
+                original_path: None,
                 kind: GitChangeKind::Added,
             }),
             &cancel,
@@ -5553,6 +5635,7 @@ mod tests {
             &hash,
             Some(GitCommitFile {
                 path: "img.bin".into(),
+                original_path: None,
                 kind: GitChangeKind::Added,
             }),
             &cancel,
@@ -6727,5 +6810,275 @@ mod tests {
             marked.contains("\\DIFdel{OldMacro") && marked.contains("\\DIFadd{NewMacro"),
             "expected diff across ../shared/macros.tex despite unrelated docs/README.md symlink:\n{marked}"
         );
+    }
+
+    /// `main` and `incoming` both changed `main.tex` and wait for the merge.
+    /// `theirs_deletes` has `incoming` delete the file instead.
+    fn conflicted_project(theirs_deletes: bool) -> TestProject {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
+        std::fs::write(project.0.join("notes.tex"), "notes\n").unwrap();
+        project.commit("base");
+        run_git(&project.0, ["switch", "-qc", "incoming"]).unwrap();
+        if theirs_deletes {
+            std::fs::remove_file(project.0.join("main.tex")).unwrap();
+        } else {
+            std::fs::write(project.0.join("main.tex"), "theirs\n").unwrap();
+        }
+        project.commit("incoming");
+        run_git(&project.0, ["switch", "-q", "main"]).unwrap();
+        std::fs::write(project.0.join("main.tex"), "ours\n").unwrap();
+        project.commit("ours");
+        run_git(&project.0, ["merge", "incoming"]).unwrap_err();
+        project
+    }
+
+    fn commit_listed(project: &TestProject, status: Arc<git_core::GitStatus>) -> Option<String> {
+        let row = GitChange { path: String::new(), original_path: None, kind: GitChangeKind::Modified, staged: false };
+        act_on_row(project, (status, row), |model, _| {
+            model.git_commit_message = "merge".into();
+            model.git_commit();
+        })
+    }
+
+    #[test]
+    fn commit_concludes_a_merge_resolved_to_our_side() {
+        let project = conflicted_project(false);
+        let root = &project.0;
+        assert!(!listed_status(&project).has_committable_changes(), "a conflict is left");
+        assert_eq!(changes_row(&project, "main.tex", false, |model, change| model.git_resolve_conflict(change, true)), None);
+        let shown = listed_status(&project);
+        assert!(shown.staged.is_empty() && shown.unstaged.is_empty());
+        assert!(shown.concludes_merge() && shown.has_committable_changes());
+        #[cfg(unix)]
+        {
+            let (remote, mirror, _calls) = local_shell_remote(root, "");
+            let cache = Mutex::new(GitCache::default());
+            let device = collect_git(&mirror.root(), &remote, &context(&mirror.root()), &cache).unwrap().unwrap().status;
+            assert_eq!(*device, *shown);
+            let state = lookup_commit_guard_state(&device);
+            assert_eq!(state, lookup_commit_guard_state(&shown));
+            assert_eq!(commit_guard_refusal(&remote, &device.root, &device, state.as_ref()), None);
+            let _ = std::fs::remove_dir_all(root.with_extension("store"));
+        }
+        // An edit made after the list was shown is neither committed nor in the way.
+        std::fs::write(root.join("notes.tex"), "unrelated edit\n").unwrap();
+        assert_eq!(commit_listed(&project, shown.clone()), None);
+        assert_eq!(run_git(root, ["log", "-1", "--format=%P"]).unwrap().split_whitespace().count(), 2);
+        assert_eq!(run_git(root, ["show", "HEAD:notes.tex"]).unwrap(), "notes\n");
+        assert_eq!(run_git(root, ["status", "--porcelain"]).unwrap(), " M notes.tex\n");
+        // The merge is over: the old list may not start an ordinary commit.
+        assert!(commit_listed(&project, shown).unwrap().contains("changed after"));
+        assert!(!listed_status(&project).merging);
+    }
+
+    #[test]
+    fn commit_of_a_merge_refuses_a_merge_that_changed_since() {
+        let project = conflicted_project(false);
+        assert_eq!(changes_row(&project, "main.tex", false, |model, change| model.git_resolve_conflict(change, true)), None);
+        let shown = listed_status(&project);
+        std::fs::write(project.0.join("extra.tex"), "x\n").unwrap();
+        run_git(&project.0, ["add", "extra.tex"]).unwrap();
+        assert!(commit_listed(&project, shown.clone()).unwrap().contains("changed after"), "a file was staged since");
+        run_git(&project.0, ["rm", "-qf", "extra.tex"]).unwrap();
+        run_git(&project.0, ["merge", "--abort"]).unwrap();
+        std::fs::write(project.0.join("notes.tex"), "edit\n").unwrap();
+        assert!(commit_listed(&project, shown).unwrap().contains("changed after"), "the merge was given up");
+        assert_eq!(run_git(&project.0, ["log", "-1", "--format=%s"]).unwrap(), "ours\n");
+    }
+
+    #[test]
+    fn a_cherry_pick_with_nothing_left_stays_uncommittable() {
+        let project = conflicted_project(false);
+        run_git(&project.0, ["merge", "--abort"]).unwrap();
+        run_git(&project.0, ["cherry-pick", "incoming"]).unwrap_err();
+        assert_eq!(changes_row(&project, "main.tex", false, |model, change| model.git_resolve_conflict(change, true)), None);
+        assert!(project.0.join(".git/CHERRY_PICK_HEAD").exists());
+        assert!(!listed_status(&project).has_committable_changes());
+    }
+
+    #[test]
+    fn accepting_the_side_that_deleted_the_file_stages_the_deletion() {
+        for (ours, left) in [(false, "D  main.tex\n"), (true, "")] {
+            let project = conflicted_project(true);
+            let accept: fn(&mut WorkspaceModel, &GitChange) =
+                if ours { |model, change| model.git_resolve_conflict(change, true) } else { |model, change| model.git_resolve_conflict(change, false) };
+            assert_eq!(changes_row(&project, "main.tex", false, accept), None);
+            assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), left);
+            assert_eq!(project.0.join("main.tex").exists(), ours);
+        }
+    }
+
+    #[test]
+    fn a_conflict_that_cannot_be_read_or_is_gone_removes_nothing() {
+        let project = conflicted_project(true);
+        let (status, change) = listed_row(&project, "main.tex", false);
+        let guard = git_core::row_guard(&change, &status);
+        let steps = |root: &Path| conflict_steps(&GitRunner::Local, root.to_str().unwrap(), &guard, "main.tex", false);
+        assert_eq!(steps(&project.0).unwrap()[0][0], "rm");
+        let elsewhere = TestProject::new();
+        assert!(steps(&elsewhere.0).is_err(), "a failed read is an error");
+        run_git(&project.0, ["add", "main.tex"]).unwrap();
+        assert_eq!(steps(&project.0).unwrap_err(), guard.changed_message());
+        assert!(act_on_row(&project, (status, change), |model, change| model.git_resolve_conflict(change, false)).is_some());
+        assert_eq!(std::fs::read_to_string(project.0.join("main.tex")).unwrap(), "ours\n");
+    }
+
+    #[test]
+    fn a_tracked_file_in_an_ignored_folder_stages_and_resolves_without_an_error() {
+        let project = TestProject::new();
+        project.init();
+        let kept = project.0.join("build/kept.tex");
+        std::fs::create_dir(project.0.join("build")).unwrap();
+        std::fs::write(project.0.join(".gitignore"), "build/\n").unwrap();
+        std::fs::write(&kept, "base\n").unwrap();
+        run_git(&project.0, ["add", "-f", "build/kept.tex"]).unwrap();
+        project.commit("base");
+        run_git(&project.0, ["switch", "-qc", "incoming"]).unwrap();
+        std::fs::write(&kept, "theirs\n").unwrap();
+        run_git(&project.0, ["commit", "-qam", "incoming"]).unwrap();
+        run_git(&project.0, ["switch", "-q", "main"]).unwrap();
+        std::fs::write(&kept, "ours\n").unwrap();
+        assert_eq!(changes_row(&project, "build/kept.tex", false, |model, change| model.git_stage(change)), None);
+        run_git(&project.0, ["commit", "-qm", "ours"]).unwrap();
+        run_git(&project.0, ["merge", "incoming"]).unwrap_err();
+        assert_eq!(changes_row(&project, "build/kept.tex", false, |model, change| model.git_resolve_conflict(change, false)), None);
+        assert_eq!(run_git(&project.0, ["show", ":build/kept.tex"]).unwrap(), "theirs\n");
+        // A new file still takes the plain add.
+        std::fs::write(project.0.join("new.tex"), "new\n").unwrap();
+        assert_eq!(changes_row(&project, "new.tex", false, |model, change| model.git_stage(change)), None);
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "M  build/kept.tex\nA  new.tex\n");
+    }
+
+    #[test]
+    fn discard_refuses_a_nested_repository_and_says_why() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "a\n").unwrap();
+        project.commit("base");
+        // One repository is the row itself, one lies deeper in an untracked folder.
+        for nested in ["lib", "outer/inner"] {
+            let nested = project.0.join(nested);
+            std::fs::create_dir_all(&nested).unwrap();
+            run_git(&nested, ["init", "-q"]).unwrap();
+            std::fs::write(nested.join("x.tex"), "x\n").unwrap();
+        }
+        std::fs::write(project.0.join("outer/loose.tex"), "loose\n").unwrap();
+        let confirmed: fn(&mut WorkspaceModel, &GitChange) = |model, change| {
+            let snapshot = model.git_row_snapshot(change).unwrap()();
+            model.git_discard_confirmed(change, Some(snapshot));
+        };
+        for (row, nested) in [("lib/", "'lib/'"), ("outer/", "'outer/inner/'")] {
+            for discard in [confirmed, |model: &mut WorkspaceModel, change: &GitChange| model.git_discard(change)] {
+                let error = changes_row(&project, row, false, discard).unwrap();
+                assert!(error.contains(nested) && error.contains("separate Git repository"), "{error}");
+            }
+        }
+        assert!(project.0.join("lib/x.tex").exists() && project.0.join("lib/.git").exists());
+        assert!(project.0.join("outer/loose.tex").exists() && project.0.join("outer/inner/x.tex").exists());
+        // Without a repository inside, the folder still goes.
+        std::fs::remove_dir_all(project.0.join("outer/inner")).unwrap();
+        assert_eq!(changes_row(&project, "outer/", false, confirmed), None);
+        assert!(!project.0.join("outer").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_rows_find_a_nested_repository_and_a_deleted_side() {
+        let project = conflicted_project(true);
+        let nested = project.0.join("lib");
+        std::fs::create_dir(&nested).unwrap();
+        run_git(&nested, ["init", "-q"]).unwrap();
+        let (remote, _mirror, _calls) = local_shell_remote(&project.0, "");
+        let root = project.0.to_str().unwrap();
+        let (status, lib) = listed_row(&project, "lib/", false);
+        let guard = git_core::row_guard(&lib, &status);
+        let refusal = nested_repository_refusal(&remote, root, &git_core::discard_steps(&lib), Some(&guard));
+        assert!(refusal.unwrap().contains("separate Git repository"));
+        let (status, change) = listed_row(&project, "main.tex", false);
+        let guard = git_core::row_guard(&change, &status);
+        for step in conflict_steps(&remote, root, &guard, "main.tex", false).unwrap() {
+            remote.run(root, &step).unwrap();
+        }
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "D  main.tex\n?? lib/\n");
+        let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+    }
+
+    #[test]
+    fn a_renamed_file_opened_from_the_history_shows_its_change() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("chapter"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        project.commit("add");
+        // The old name comes back as a folder, which its pathspec also selects.
+        run_git(&project.0, ["mv", "chapter", "new.tex"]).unwrap();
+        std::fs::write(project.0.join("new.tex"), "l1\nl2\nl3\nl4\nl5\nl6\n").unwrap();
+        std::fs::create_dir(project.0.join("chapter")).unwrap();
+        std::fs::write(project.0.join("chapter/other.tex"), "one\ntwo\n").unwrap();
+        let hash = project.commit("rename");
+        let files = git_core::parse_commit_files(&run_git(&project.0, git_core::commit_files_args(&hash)).unwrap());
+        let file = files.into_iter().find(|file| file.path == "new.tex").unwrap();
+        let content = collect_commit_diff(
+            &GitRunner::Local, project.0.to_str().unwrap(), &context(&project.0), &Mutex::new(GitCache::default()),
+            &hash, Some(file.clone()), &build_core::CancellationToken::new(),
+        ).unwrap();
+        assert_eq!((content.sections.len(), &content.sections[0].file), (1, &file));
+        assert_eq!(content.stats, [(1, 0)]);
+    }
+
+    #[test]
+    fn the_history_returns_after_a_failed_local_refresh() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "a\n").unwrap();
+        project.commit("first");
+        let cache = Mutex::new(GitCache::default());
+        let context = context(&project.0);
+        let mut model = WorkspaceModel::new();
+        let mut poll = || {
+            let result = collect_git(&project.0, &GitRunner::Local, &context, &cache);
+            model.apply_git_refreshed(&result);
+            (model.git_commits.len(), model.git_branches.clone())
+        };
+        let before = poll();
+        assert_eq!(before, (1, vec!["main".to_string()]));
+        let config = project.0.join(".git/config");
+        let saved = std::fs::read(&config).unwrap();
+        std::fs::write(&config, b"[broken\n").unwrap();
+        assert_eq!(poll(), (0, vec![]));
+        // A superseded request may not touch what a newer one recorded.
+        let refs = || cache.lock().unwrap().refs.clone();
+        cache.lock().unwrap().refs = Some("newer".into());
+        cache.lock().unwrap().min_valid_request = 5;
+        assert!(collect_git_for_request(&project.0, &GitRunner::Local, &context, &cache, 4).is_err());
+        assert_eq!(refs().as_deref(), Some("newer"));
+        assert!(collect_git_for_request(&project.0, &GitRunner::Local, &context, &cache, 5).is_err());
+        assert_eq!(refs(), None);
+        std::fs::write(&config, saved).unwrap();
+        assert_eq!([poll(), poll()], [before.clone(), before]);
+    }
+
+    /// The pane keeps its history while the device is away, so the refresh
+    /// after that has nothing to send again.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_error_keeps_the_known_history() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "a\n").unwrap();
+        project.commit("first");
+        let (remote, mirror, _calls) = local_shell_remote(&project.0, "");
+        let cache = Mutex::new(GitCache::default());
+        let context = context(&mirror.root());
+        assert!(collect_git(&mirror.root(), &remote, &context, &cache).unwrap().unwrap().commits.is_some());
+        let away = project.0.with_extension("away");
+        std::fs::rename(&project.0, &away).unwrap();
+        let failed = collect_git(&mirror.root(), &remote, &context, &cache);
+        std::fs::rename(&away, &project.0).unwrap();
+        assert!(failed.is_err());
+        let back = collect_git(&mirror.root(), &remote, &context, &cache).unwrap().unwrap();
+        assert!(back.commits.is_none() && back.branches.is_none());
+        let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
     }
 }

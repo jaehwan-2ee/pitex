@@ -770,7 +770,8 @@ pub struct BuildLogParser {
     echo: Echo,
     /// The last line that reported nothing: BibTeX names the place of an error on the next one.
     unreported_line: String,
-    /// A BibTeX warning, until the next line tells whether it has a place.
+    /// A BibTeX warning, until the next line tells whether it has a place, or
+    /// a package's warning, until a line that does not go on with it.
     pending_warning: Option<PendingIssue>,
     /// The `.bib` file biber reads, and the one behind each of its temporary copies.
     biber_source: Option<String>,
@@ -918,6 +919,13 @@ impl BuildLogParser {
             warning.line = Some(number);
             return vec![self.make_record(warning)];
         }
+        if let Some(text) = continued_warning(&warning.message, &line) {
+            // LaTeX puts the place at the end of the last line.
+            warning.line = first_positive_integer("on input line ", text).or(warning.line);
+            warning.message = format!("{} {text}", warning.message).trim_end().to_string();
+            self.pending_warning = Some(warning);
+            return self.parse(&line, data);
+        }
         let mut records = vec![self.make_record(warning)];
         records.extend(self.parse(&line, data));
         records
@@ -946,6 +954,10 @@ impl BuildLogParser {
 
         let location_file = self.file_stack.last().cloned();
         self.update_file_stack(data, is_full);
+        // The warning this line goes on with already has its text.
+        if self.pending_warning.is_some() {
+            return vec![];
+        }
 
         if let Some(pending) = self.pending_classic_error.take() {
             if !self.is_diagnostic_start(line) {
@@ -1142,7 +1154,7 @@ impl BuildLogParser {
             return issues.into_iter().map(|issue| self.make_record(issue)).collect();
         }
         if let Some(diagnostic) = self.parse_tool_diagnostic(trimmed, location_file) {
-            if trimmed.starts_with("Warning--") {
+            if trimmed.starts_with("Warning--") || warning_package(trimmed).is_some() {
                 self.pending_warning = Some(diagnostic);
                 return vec![];
             }
@@ -1470,6 +1482,20 @@ fn severity_for(message: &str) -> BuildIssueSeverity {
     } else {
         BuildIssueSeverity::Error
     }
+}
+
+/// The package or class whose own warning `line` starts: `Package hyperref Warning: …`.
+fn warning_package(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("Package ").or_else(|| line.strip_prefix("Class "))?;
+    let (name, _) = rest.split_once(" Warning:")?;
+    (!name.contains(char::is_whitespace)).then_some(name)
+}
+
+/// The text of a `line` that goes on with a package's `warning`:
+/// `(hyperref)                removing `math shift' on input line 5.`
+fn continued_warning<'a>(warning: &str, line: &'a str) -> Option<&'a str> {
+    let rest = line.strip_prefix('(')?.strip_prefix(warning_package(warning)?)?.strip_prefix(')')?;
+    (rest.is_empty() || rest.starts_with(' ')).then(|| rest.trim())
 }
 
 fn first_positive_integer(marker: &str, text: &str) -> Option<i64> {
@@ -2181,10 +2207,10 @@ fn resolved_executable(
     }
     let names = pathext_candidates(executable, environment);
     let path = windows_variable(environment, "PATH").cloned().unwrap_or_default();
-    for entry in std::env::split_paths(&path) {
-        let folder = if entry.as_os_str().is_empty() {
-            directory.to_path_buf()
-        } else if entry.is_absolute() {
+    // An empty entry means the working directory on Unix only: here a trailing
+    // `;` must not run a program that lies in the project.
+    for entry in std::env::split_paths(&path).filter(|entry| !entry.as_os_str().is_empty()) {
+        let folder = if entry.is_absolute() {
             entry
         } else {
             directory.join(entry)
@@ -3270,6 +3296,97 @@ fn code_page_text(bytes: &[u8], code_page: u32) -> String {
         return String::from_utf8_lossy(bytes).into_owned();
     }
     String::from_utf16_lossy(&wide[..written as usize])
+}
+
+/// `bytes` a Windows program such as pdfTeX, makeindex or kpsewhich wrote in
+/// the system's ANSI code page. `None` unless they are that text exactly: a
+/// best-fit or replacement character would name another file.
+pub fn ansi_text(bytes: &[u8]) -> Option<String> {
+    #[cfg(windows)]
+    return exact_code_page_text(bytes, system_ansi_code_page()?);
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+/// The one path `bytes` from such a program stand for, read as UTF-8 or with
+/// `ansi`. Bytes that are both are the reading that `exists`; `None` when that
+/// leaves both or neither.
+pub fn recorded_path(
+    bytes: &[u8],
+    ansi: impl Fn(&[u8]) -> Option<String>,
+    exists: impl Fn(&str) -> bool,
+) -> Option<String> {
+    match (std::str::from_utf8(bytes).ok().map(str::to_owned), ansi(bytes)) {
+        (Some(utf8), Some(ansi)) if utf8 != ansi => match (exists(&utf8), exists(&ansi)) {
+            (true, false) => Some(utf8),
+            (false, true) => Some(ansi),
+            _ => None,
+        },
+        (utf8, ansi) => utf8.or(ansi),
+    }
+}
+
+/// The code page of programs without a manifest. `GetACP` says UTF-8 here:
+/// pitex.exe asks for that in its own manifest.
+#[cfg(windows)]
+fn system_ansi_code_page() -> Option<u32> {
+    use windows_sys::Win32::Globalization::{
+        GetLocaleInfoW, LOCALE_IDEFAULTANSICODEPAGE, LOCALE_RETURN_NUMBER, LOCALE_SYSTEM_DEFAULT,
+    };
+    let mut code_page = 0u32;
+    // As a number, the answer fills two UTF-16 units.
+    let written = unsafe {
+        GetLocaleInfoW(
+            LOCALE_SYSTEM_DEFAULT,
+            LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+            (&mut code_page as *mut u32).cast(),
+            2,
+        )
+    };
+    // 0 is a locale without an ANSI code page.
+    (written > 0 && code_page != 0).then_some(code_page)
+}
+
+/// `bytes` in `code_page`, when encoding the text again gives them back.
+#[cfg(windows)]
+fn exact_code_page_text(bytes: &[u8], code_page: u32) -> Option<String> {
+    use windows_sys::Win32::Globalization::{
+        MultiByteToWideChar, WideCharToMultiByte, MB_ERR_INVALID_CHARS, WC_NO_BEST_FIT_CHARS,
+    };
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let size = i32::try_from(bytes.len()).ok()?;
+    // No code page needs more UTF-16 units than bytes.
+    let mut wide = vec![0u16; bytes.len()];
+    let written = unsafe {
+        MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes.as_ptr(), size, wide.as_mut_ptr(), size)
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    let mut again = vec![0u8; bytes.len()];
+    let mut replaced = 0;
+    let encoded = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            WC_NO_BEST_FIT_CHARS,
+            wide.as_ptr(),
+            written,
+            again.as_mut_ptr(),
+            size,
+            std::ptr::null(),
+            &mut replaced,
+        )
+    };
+    if encoded != size || replaced != 0 || again != bytes {
+        return None;
+    }
+    String::from_utf16(&wide).ok()
 }
 
 struct OrchestratorState {
@@ -5001,7 +5118,18 @@ pub fn index_tool_wrote(output: &Path, log: &Path) -> bool {
     };
     let Some(name) = output.file_name().and_then(|name| name.to_str()) else { return false };
     time(log).is_some_and(|logged| time(output).is_none_or(|written| logged >= written))
-        && std::fs::read(log).is_ok_and(|text| String::from_utf8_lossy(&text).contains(name))
+        && std::fs::read(log).is_ok_and(|text| log_names(&text, name, ansi_text))
+}
+
+/// Whether `log` has `name`, in UTF-8 or in a line `ansi` reads. A line that
+/// is UTF-8 is only that: Clean deletes what the log names, so bytes that
+/// could mean two names prove nothing.
+fn log_names(log: &[u8], name: &str, ansi: impl Fn(&[u8]) -> Option<String>) -> bool {
+    log.windows(name.len()).any(|bytes| bytes == name.as_bytes())
+        || log
+            .split(|&byte| byte == b'\n')
+            .filter(|line| std::str::from_utf8(line).is_err())
+            .any(|line| ansi(line).is_some_and(|line| line.contains(name)))
 }
 
 fn read_recorder_bytes(
@@ -5909,6 +6037,78 @@ mod windows_command_tests {
     fn console_output_is_read_in_its_code_page() {
         let korean = b"'latexmkk'\xc0\xba(\xb4\xc2) \xb3\xbb\xba\xce \xb6\xc7\xb4\xc2 \xbf\xdc\xba\xce \xb8\xed\xb7\xc9\r\n";
         assert_eq!(code_page_text(korean, 949), "'latexmkk'은(는) 내부 또는 외부 명령\r\n");
+    }
+
+    /// Stands in for a code page: "é" and "논문" as CP1252 and CP949 write
+    /// them, and "홍", whose CP949 bytes are also UTF-8.
+    fn table(entries: &'static [(&'static [u8], &'static str)]) -> impl Fn(&[u8]) -> Option<String> {
+        move |bytes| {
+            let mut text = String::new();
+            let mut rest = bytes;
+            while let Some(&first) = rest.first() {
+                let (code, read) = match entries.iter().find(|(code, _)| rest.starts_with(code)) {
+                    Some((code, read)) => (code.len(), read.to_string()),
+                    None if first.is_ascii() => (1, (first as char).to_string()),
+                    None => return None,
+                };
+                text.push_str(&read);
+                rest = &rest[code..];
+            }
+            Some(text)
+        }
+    }
+    const CP949: &[(&[u8], &str)] = &[(b"\xb3\xed", "논"), (b"\xb9\xae", "문"), (b"\xc8\xab", "홍")];
+    const CP1252: &[(&[u8], &str)] = &[(b"\xe9", "é"), (b"\xb3", "³"), (b"\xed", "í"), (b"\xb9", "¹"), (b"\xae", "®")];
+
+    /// R18W-10: makeindex names its output in the ANSI code page.
+    #[test]
+    fn an_index_log_names_its_output_in_the_code_page_or_utf8_only_exactly() {
+        let korean = b"Generating output file \xb3\xed\xb9\xae.ind..done.\r\nOutput written in \xb3\xed\xb9\xae.ind.\r\n";
+        assert!(log_names(korean, "논문.ind", table(CP949)));
+        assert!(log_names(b"Output written in r\xe9sum\xe9.gls.\n", "résumé.gls", table(CP1252)));
+        assert!(log_names("Output written in 논문.ind.\n".as_bytes(), "논문.ind", |_| None));
+        // Another extension, code page or no code page at all.
+        assert!(!log_names(korean, "논문.nls", table(CP949)));
+        assert!(!log_names(korean, "논문.ind", table(CP1252)));
+        assert!(!log_names(korean, "논문.ind", |_| None));
+        // A lossy reading, and bytes that are UTF-8 for another name.
+        assert!(!log_names(b"Output written in \xff.ind.\n", "\u{fffd}.ind", |_| None));
+        assert!(!log_names(b"Output written in \xc8\xab.ind.\n", "홍.ind", table(CP949)));
+    }
+
+    #[test]
+    fn a_recorded_path_that_reads_two_ways_is_the_one_that_exists() {
+        let read = |bytes: &[u8], files: &[&str]| recorded_path(bytes, table(CP949), |path| files.contains(&path));
+        assert_eq!(read(b"a/main.tex", &[]).as_deref(), Some("a/main.tex"));
+        assert_eq!(read(b"\xb3\xed\xb9\xae.tex", &[]).as_deref(), Some("논문.tex"));
+        assert_eq!(read(b"\xc8\xab.tex", &["홍.tex"]).as_deref(), Some("홍.tex"));
+        assert_eq!(read(b"\xc8\xab.tex", &["ȫ.tex"]).as_deref(), Some("ȫ.tex"));
+        assert_eq!(read(b"\xc8\xab.tex", &["ȫ.tex", "홍.tex"]), None);
+        assert_eq!(read(b"\xc8\xab.tex", &[]), None);
+        assert_eq!(read(b"\xff.tex", &["\u{fffd}.tex"]), None);
+        assert_eq!(recorded_path("논문.tex".as_bytes(), |_| None, |_| false).as_deref(), Some("논문.tex"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn code_page_bytes_are_read_only_when_they_come_back_unchanged() {
+        assert_eq!(exact_code_page_text(b"C:/\xb3\xed\xb9\xae/main.tex", 949).as_deref(), Some("C:/논문/main.tex"));
+        assert_eq!(exact_code_page_text(b"r\xe9sum\xe9.tex", 1252).as_deref(), Some("résumé.tex"));
+        assert_eq!(exact_code_page_text(b"\x93\xfa\x96\x7b.tex", 932).as_deref(), Some("日本.tex"));
+        assert_eq!(exact_code_page_text(b"", 949).as_deref(), Some(""));
+        // A lone lead byte, a byte that is not a character, a UTF-8 code page.
+        assert_eq!(exact_code_page_text(b"\xb3", 949), None);
+        assert_eq!(exact_code_page_text(b"a\xff.tex", 949), None);
+        assert_eq!(exact_code_page_text(b"\xe9", 65001), None);
+    }
+
+    /// The test program has no manifest, so its own code page is the system's.
+    #[cfg(windows)]
+    #[test]
+    fn the_system_code_page_is_the_one_of_programs_without_a_manifest() {
+        let own = unsafe { windows_sys::Win32::Globalization::GetACP() };
+        // The system-wide UTF-8 setting leaves the locale's code page as it is.
+        assert!(own == 65001 || system_ansi_code_page() == Some(own), "{own} {:?}", system_ansi_code_page());
     }
 
     /// R9W-02: `Path` (Explorer's spelling) is found as `PATH`.

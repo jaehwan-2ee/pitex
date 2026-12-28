@@ -1133,6 +1133,21 @@ impl AppState {
             });
             box_list.append(&button);
         }
+        if self.model.remote.as_ref().is_some_and(|remote| !remote.trashed_places.is_empty()) {
+            let button = gtk4::Button::with_label("Original Places of Trashed Items…");
+            button.add_css_class("flat");
+            if let Some(child) = button.child().and_then(|c| c.downcast::<gtk4::Label>().ok()) {
+                child.set_xalign(0.0);
+            }
+            let weak_pop = popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(pop) = weak_pop.upgrade() {
+                    pop.popdown();
+                }
+                glib::idle_add_local_once(|| with_app_state_mut(|s| s.present_trashed_places()));
+            });
+            box_list.append(&button);
+        }
 
         popover.set_child(Some(&box_list));
         popover.connect_closed(|pop| {
@@ -1646,6 +1661,17 @@ impl AppState {
                         names.join(", ")
                     ));
                 }
+                if !plan.outside_includes.is_empty() {
+                    let names: Vec<String> = plan
+                        .outside_includes
+                        .iter()
+                        .map(|f| workspace_ops::relative_posix_path(f, &root).unwrap_or_else(|| f.display().to_string()))
+                        .collect();
+                    notices.push(format!(
+                        "Check \\include in {}. Its chapters are now outside the main file's folder, where TeX may refuse to write their .aux files. Use \\input or move the chapters too.",
+                        names.join(", ")
+                    ));
+                }
                 if !notices.is_empty() {
                     st.toast(&notices.join(" "));
                 }
@@ -1974,9 +2000,9 @@ impl AppState {
                 Ok((trashed, error))
             },
             move |st, (trashed, error)| {
+                st.note_trashed_places();
                 if !trashed.is_empty() {
-                    st.model.close_documents_under(&trashed, &agreed);
-                    st.drop_split_under(&trashed);
+                    st.close_removed_documents(&trashed, &agreed);
                     st.model.rescan_project();
                     st.restart_embedded_preview();
                     st.refresh_after_document_change();
@@ -1984,6 +2010,51 @@ impl AppState {
                 error.map_or(Ok(()), Err)
             },
         )
+    }
+
+    /// The device's Trash cannot say where an entry came from. The toast says
+    /// so; its button and the context menu list every place of this session.
+    fn note_trashed_places(&mut self) {
+        let Some(remote) = self.model.remote.as_mut() else { return };
+        let places = remote.sync.take_trashed_places();
+        let what = match places.as_slice() {
+            [] => return,
+            [place] => format!("where {} was", place.rsplit('/').next().unwrap_or(place)),
+            places => format!("where {} items were", places.len()),
+        };
+        let message = format!("The Trash on {} did not record {what}.", remote.device_name());
+        remote.trashed_places.extend(places);
+        self.toast_with_button(&message, Some(("Show Places", "win.trashedplaces")));
+    }
+
+    #[allow(deprecated)]
+    pub(crate) fn present_trashed_places(&self) {
+        let Some(remote) = self.model.remote.as_ref().filter(|remote| !remote.trashed_places.is_empty()) else { return };
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Info,
+            gtk4::ButtonsType::Close,
+            "Original Places of Trashed Items",
+        );
+        dialog.set_secondary_text(Some(&format!(
+            "The Trash on {} recorded temporary folders. To restore an item, move it from there back to its place yourself:",
+            remote.device_name()
+        )));
+        let places = gtk4::Label::new(Some(&remote.trashed_places.join("\n")));
+        places.set_selectable(true);
+        places.set_wrap(true);
+        places.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        places.set_xalign(0.0);
+        let scroller = gtk4::ScrolledWindow::new();
+        scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        scroller.set_propagate_natural_height(true);
+        scroller.set_max_content_height(320);
+        scroller.set_child(Some(&places));
+        dialog.message_area().downcast::<gtk4::Box>().unwrap().append(&scroller);
+        dialog.connect_response(|d, _| d.close());
+        dialog.present();
     }
 
     // ── Reveal, Open with Default App, Copy Path, Open in Terminal, Main ────
@@ -2325,6 +2396,7 @@ impl AppState {
                 Ok((created, error.map(|e| e.to_string())))
             },
             move |st, (created, error)| {
+                st.note_trashed_places();
                 // Replaced by this batch, or trashed before its copy failed.
                 let replaced: Vec<PathBuf> = replaced_dests
                     .iter()
@@ -2332,8 +2404,7 @@ impl AppState {
                     .cloned()
                     .collect();
                 if !replaced.is_empty() {
-                    st.model.close_documents_under(&replaced, &agreed);
-                    st.drop_split_under(&replaced);
+                    st.close_removed_documents(&replaced, &agreed);
                 }
                 if !created.is_empty() {
                     st.model.rescan_project();
@@ -2392,6 +2463,7 @@ impl AppState {
                 Ok((moved, error.map(|e| e.to_string())))
             },
             move |st, (moved, error)| {
+                st.note_trashed_places();
                 for (old, new) in &moved {
                     if let (Some(old_rel), Some(new_rel)) = (
                         workspace_ops::relative_posix_path(old, &root),
@@ -2409,8 +2481,7 @@ impl AppState {
                     .cloned()
                     .collect();
                 if !replaced.is_empty() {
-                    st.model.close_documents_under(&replaced, &agreed);
-                    st.drop_split_under(&replaced);
+                    st.close_removed_documents(&replaced, &agreed);
                 }
                 if !moved.is_empty() {
                     st.finish_after_moves(&moved, offer_ref_update);
@@ -2630,6 +2701,11 @@ mod gtk_tests {
         (0..list.n_items())
             .filter_map(|i| list.item(i)?.downcast::<gtk4::MessageDialog>().ok())
             .collect()
+    }
+
+    fn shows_text(widget: &gtk4::Widget, text: &str) -> bool {
+        widget.downcast_ref::<gtk4::Label>().is_some_and(|label| label.text() == text)
+            || std::iter::successors(widget.first_child(), |child| child.next_sibling()).any(|child| shows_text(&child, text))
     }
 
     fn file_op_running() -> bool {
@@ -3329,6 +3405,11 @@ mod gtk_tests {
             matches!(state.borrow().model.phase, WorkspacePhase::Ready)
                 && state.borrow().editor.is_some()
         });
+        // The toast title is markup; names are not.
+        state.borrow().toast("R&D <a> was kept");
+        let overlay = UI.with(|ui| ui.toast_overlay.borrow().clone().unwrap());
+        drive("toast text", Duration::from_secs(5), &|| shows_text(overlay.upcast_ref(), "R&D <a> was kept"));
+
         // Attach the installed RemoteWorkspace (open_selected uses default_store; wire our test mirror).
         {
             let mut s = state.borrow_mut();
@@ -3454,6 +3535,8 @@ mod gtk_tests {
         landed("replaced", &|| {
             std::fs::read_to_string(remote_root.join("sections/fig.png")).is_ok_and(|text| text == "png2")
         });
+        let toast = crate::app_ui::LAST_TOAST.take();
+        assert!(toast.contains("did not record where fig.png was"), "{toast}");
         // Two dropped items share a name: Replace never lets one take the
         // other's place, as on the Mac and on a local project.
         for dir in ["a", "b"] {
@@ -3519,6 +3602,18 @@ mod gtk_tests {
                     .any(|u| u.ends_with("sections/intro.tex"))
         });
         assert!(data_home.join("Trash/files").is_dir());
+        let toast = crate::app_ui::LAST_TOAST.take();
+        assert!(toast.contains("did not record where intro.tex was"), "{toast}");
+        // Both ways to the list name every place in full, the earlier one too.
+        let places = [remote_root.join("sections/fig.png"), remote_root.join("sections/intro.tex")].map(|path| path.to_str().unwrap().to_string()).join("\n");
+        state.borrow().workspace_open_context_menu(&list_widget, None, &["main.tex".to_string()]);
+        assert!(popover_buttons().iter().any(|(label, on)| label.starts_with("Original Places") && *on));
+        dismiss_workspace_popover();
+        let window = UI.with(|ui| ui.window.borrow().clone().unwrap());
+        gtk4::prelude::WidgetExt::activate_action(&window, "win.trashedplaces", None).unwrap();
+        drive("places listed", Duration::from_secs(5), &|| dialogs().iter().any(|dialog| shows_text(dialog.upcast_ref(), &places)));
+        #[allow(deprecated)]
+        dialogs()[0].response(gtk4::ResponseType::Close);
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {
